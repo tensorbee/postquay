@@ -1,0 +1,140 @@
+{
+  "summary": "Completed read-only Round 49 specialist audit of the remote sync and client subsystem (commit 8691f52). Verified Cycle 48 fixes (SC48-001, CLI48-001, LC48B-001) and prior pending-review client/sync fixes directly in code. Identified two confirmed non-blocking defects: SC49-001 (P2), where late WorkerEvent::Stream events from a worker stopped via workers.stop_current on auth loss overwrite sync_runtime.streams back to connected/reconnecting and reopen_profile/login_complete fail to reset stream state (permanently misreporting stream state and suppressing polling fallback after unlock/re-login); and SC49-002 (P3), where DeferredKind::Sync falls through to invalid_response on GrantRevoked/Locked/MissingSecret cursor errors and treats non-passing 4xx/auth failures as successful fetches that reset backoff and flip Reconnecting to Polling.",
+  "findings": [
+    {
+      "id": "SC49-001",
+      "title": "Late WorkerEvent::Stream from stopped auth-lost worker corrupts sync_runtime.streams and reopen_profile/login_complete never reset stream state",
+      "category": "state-machine-concurrency",
+      "location": "src/service.rs:23134-23146 (drain_worker_events), src/service.rs:17559-17582 (stop_auth_lost_worker), src/service.rs:21378-21401 (reopen_profile), src/service.rs:9735-9755 (login_complete), src/workers.rs:1419-1425 (WorkerRegistry::stop_current)",
+      "evidence": "stop_auth_lost_worker (src/service.rs:17559-17582) resets sync_runtime.note_stream(profile_id, Polling, 0), marks stream_paused (on ReauthRequired) or removes stream_started (on Locked), and calls workers.stop_current(profile_id). WorkerRegistry::stop_current (src/workers.rs:1419-1425) removes the handle from self.workers without advancing self.latest_sign_in so sibling same-sign-in revocation reports remain eligible (LC42-003/LC42D-003). In drain_worker_events (src/service.rs:23134-23146), WorkerEvent::Stream is filtered solely by `if workers.has_newer(&profile_id, sign_in) => {}` with no check for whether the worker is still active, whether profile_auth_stopped is true, or whether stream_paused is set; it unconditionally calls sync_runtime.note_stream(&profile_id, state.as_str(), backoff_ms). Meanwhile run_worker (src/workers.rs:1451-1635) and try_open_stream (src/workers.rs:1686-1751) emit WorkerEvent::Stream { state: Connected | Reconnecting, sign_in } while finishing an in-flight connect/poll/ping before observing RecvTimeoutError::Disconnected, or between drain_worker_events (daemon_loop line 882) and pending_uploads/pending_hydrations/resolve_deferred (lines 927/975/1020) in the same tick. Furthermore, neither reopen_profile (src/service.rs:21378-21390) nor login_complete (src/service.rs:9738-9748) calls sync_runtime.note_stream(profile_id, Polling, 0) when calling workers.stop(profile_id).",
+      "reproduction": "1. Start a signed-in profile P with worker sign_in = 1 and a running remote channel. 2. Have the worker's main thread emit WorkerEvent::Stream { profile_id: P, sign_in: 1, state: StreamState::Connected, backoff_ms: 0 } (either queued after line 882 drain_worker_events in the same daemon tick, or emitted by try_open_stream/poll before the stopped worker loops back to recv_timeout). 3. Process WorkerStatus::Locked or WorkerStatus::ReauthRequired from a concurrent HTTP/upload/hydration job on sign_in = 1: apply_worker_status_guarded persists the auth loss and calls stop_auth_lost_worker, which sets sync_runtime.streams[P] = Polling and calls workers.stop_current(&P) without advancing latest_sign_in. 4. On the next tick, drain_worker_events receives the queued WorkerEvent::Stream with sign_in = 1. workers.has_newer(&P, 1) returns false, so sync_runtime.note_stream(&P, \"connected\", 0) overwrites sync_runtime.streams[P] to Connected. 5. Query `postquay sync status` or `snapshot`: stream is permanently reported as \"connected\" while the profile is reauth_required/locked and has no running worker. 6. If P was Locked and subsequently unlocks via StoreCheck -> reopen_profile (or re-logs in via login_complete), reopen_profile/login_complete does not reset sync_runtime.streams[P]; poll_sync (src/service.rs:23254) sees stream_connected(&P) == true and skips baseline polling fallback until the new worker emits a new Stream event.",
+      "root_cause": "WorkerRegistry::stop_current intentionally preserves latest_sign_in so same-generation StreamAuth/HTTP revocation reports can escalate non-revocation auth loss, but drain_worker_events reuses the same workers.has_newer guard for WorkerEvent::Stream without checking whether that sign-in's worker is still running or whether the profile is auth-stopped/paused. In addition, reopen_profile and login_complete clear stream_started and paused_streams when replacing a worker but omit resetting sync_runtime.streams[profile_id] to Polling.",
+      "impact": "1. Permanent misleading operator/TUI telemetry: after a concurrent auth loss stops a profile's worker and closes its socket, `sync status` (src/sync.rs:3443-3447) and `snapshot` (src/service.rs:8325-8350) report `stream: \"connected\"` (or stale `\"reconnecting\"` with non-zero `backoff_ms`) indefinitely until restart or re-login. 2. Polling fallback suppression after unlock/re-login: because reopen_profile and login_complete leave sync_runtime.streams[profile_id] as \"connected\" from the dead worker, poll_sync (src/service.rs:23254) skips baseline polling on all running channels of that profile until the new worker's WebSocket attempt eventually fails or reconnects (e.g., for the full handshake timeout on a stalled/firewalled WebSocket endpoint).",
+      "recommendation": "1. Add a helper on WorkerRegistry (e.g. `is_running_sign_in(&self, profile_id: &str, sign_in: u64) -> bool` returning `self.workers.get(profile_id).is_some_and(|h| h.sign_in.number == sign_in)`). 2. In drain_worker_events (src/service.rs:23134-23146), ignore WorkerEvent::Stream whenever `!workers.is_running_sign_in(&profile_id, sign_in) || profile_auth_stopped(profiles, sync_runtime, &profile_id) || sync_runtime.stream_paused(&profile_id)`, while keeping WorkerEvent::StreamAuth guarded only by `workers.has_newer(&profile_id, sign_in)` so same-sign-in revocation escalation remains intact. 3. In reopen_profile (src/service.rs:21378-21390) and login_complete (src/service.rs:9738-9748), reset `sync_runtime.note_stream(profile_id, StreamState::Polling.as_str(), 0)` alongside `workers.stop(profile_id)` and `sync_runtime.stream_started.remove(profile_id)`.",
+      "tradeoffs": "Checking `is_running_sign_in` for WorkerEvent::Stream discards any post-stop stream transition from a stopped worker; this is strictly desirable because a stopped worker's socket is being torn down and cannot represent live stream connectivity, and StreamAuth remains unaffected.",
+      "verification": "Add a unit test in src/service.rs that (a) starts a worker with sign_in = s, applies HTTP WorkerStatus::Locked and WorkerStatus::ReauthRequired via apply_worker_status_guarded, feeds a queued WorkerEvent::Stream { sign_in: s, state: Connected } into drain_worker_events, and asserts sync_runtime.stream_connected(&profile_id) stays false and `sync::status` reports \"polling\"; (b) sets sync_runtime.streams[profile_id] = Connected, invokes reopen_profile and login_complete, and asserts sync_runtime.stream_connected(&profile_id) is reset to false so poll_sync does not suppress polling fallback; and (c) confirms a same-sign-in WorkerEvent::StreamAuth { error: \"device_revoked\" } still escalates a non-revocation ReauthRequired/Locked profile.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC49-002",
+      "title": "DeferredKind::Sync mislabels GrantRevoked/Locked/MissingSecret sync cursors as invalid_response and treats non-passing 4xx/auth sync failures as successful fetches",
+      "category": "error-handling-observability",
+      "location": "src/service.rs:20978-21045 (resolve_deferred, DeferredKind::Sync)",
+      "evidence": "In resolve_deferred for DeferredKind::Sync (src/service.rs:20978-21045): (1) The WorkerOutcome::Failed match at lines 21007-21018 handles only ReauthRequired, Unavailable, and Remote(code), falling into `WorkerOutcome::Failed(_) => { mark_sync_blocked(journal, &channel_id, &device_id, \"invalid_response\"); Ok(()) }` for WorkerFailure::GrantRevoked, WorkerFailure::Locked, and WorkerFailure::MissingSecret. Neither mark_profile_reauth nor mark_profile_locked updates sync_cursors.last_error, so \"invalid_response\" is durably written to sync_cursors. (2) Line 21023 computes `let failed = passing || result.is_err();`, where `passing` is false for WorkerFailure::{ReauthRequired, GrantRevoked, Locked, MissingSecret, Remote(non-passing)} (crate::workers::is_passing at src/workers.rs:3219-3228) and for EventsPage/SnapshotPage with status 400 or 404 (line 20980: `matches!(page.status, 408 | 429 | 500..)`), while `result` is Ok(()). Consequently, `!failed` is true on all those failed fetches, causing lines 21024-21043 to call `sync_runtime.fetch_worked(&channel_id)`, queue an immediate follow-up via `else if hinted { sync_runtime.continue_with(&channel_id); }`, and call `sync_runtime.note_polling(&profile_id)` (commented \"A successful fetch without a socket is the polling fallback in action (SC48-001)\").",
+      "reproduction": "Case A: Trigger DeferredKind::Sync with WorkerOutcome::Failed(WorkerFailure::GrantRevoked), WorkerFailure::Locked, or WorkerFailure::MissingSecret. Observe `sync_cursors.state == \"blocked\"` and `sync_cursors.last_error == \"invalid_response\"` in SQLite and in `postquay sync status` / `snapshot`. Case B: Put a profile's stream in StreamState::Reconnecting (e.g. backoff_ms = 5000) and resolve DeferredKind::Sync with EventsPage { status: 404 } or EventsPage { status: 400 } or WorkerOutcome::Failed(WorkerFailure::Remote(\"forbidden\")). Observe `failed == false`, `sync_runtime.fetch_worked` clears failed_fetches backoff, and `sync_runtime.note_polling(&profile_id)` overwrites stream state from \"reconnecting\" to \"polling\" despite the fetch failing and marking the cursor blocked.",
+      "root_cause": "DeferredKind::Sync omits explicit match arms for GrantRevoked, Locked, and MissingSecret when recording sync_cursors.last_error, and conflates \"transiently retryable failure\" (`passing || result.is_err()`) with \"fetch did not succeed\" when deciding whether to reset backoff, mark polling fallback active, or trigger hint follow-up.",
+      "impact": "1. Operators inspecting `postquay sync status` or `snapshot` after a device revocation, locked OS keychain, or missing credential see `last_error: \"invalid_response\"` on channel sync cursors, misdirecting diagnosis toward server/protocol corruption instead of auth/keychain state. 2. When WebSocket is reconnecting and a poll fails with HTTP 400, 404, or a non-passing Remote error (such as 403 forbidden), the daemon falsely reports StreamState::Polling (breaking the SC48-001 invariant that only successful fetches activate polling fallback), resets fetch failure backoff, and schedules redundant hint follow-ups.",
+      "recommendation": "1. Add explicit match arms in DeferredKind::Sync (src/service.rs:21007-21018) mapping WorkerFailure::GrantRevoked -> \"grant_revoked\", WorkerFailure::Locked -> \"credential_store_unavailable\", and WorkerFailure::MissingSecret -> \"credential_not_found\". 2. Separate `retryable_failure` (`passing || result.is_err()`, gating `retry_fetch`) from `fetch_succeeded` (`result.is_ok()` and the outcome was a 200 EventsPage/SnapshotPage), and gate `fetch_worked`, `note_polling`, and `else if hinted { continue_with }` on `fetch_succeeded`.",
+      "tradeoffs": "No functional downside; 409/410 repair scheduling already runs inside apply_events_page/apply_snapshot_page via schedule_retry/refuse_for_repair, and 404 already triggers require_purge_check, so gating fetch_worked/note_polling/hinted-continue_with on 200 success preserves all existing repair flows.",
+      "verification": "Extend cycle48_sync_503_and_context_overlay_regressions (or add a cycle49 test in src/service.rs) asserting that: (a) DeferredKind::Sync with GrantRevoked, Locked, and MissingSecret writes \"grant_revoked\", \"credential_store_unavailable\", and \"credential_not_found\" respectively to sync_cursors.last_error (never \"invalid_response\"); and (b) DeferredKind::Sync with HTTP 400, HTTP 404, or WorkerFailure::Remote(\"forbidden\") while stream is \"reconnecting\" preserves \"reconnecting\" instead of flipping to \"polling\" and does not reset failed_fetches or enqueue a hinted follow-up.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict thread-isolation discipline: the single service thread owns SQLite writes in short BEGIN IMMEDIATE transactions, profile workers own network I/O and token/session state, FilePool owns file copies/hashing/atomic cache finalization, and WakeSupervisor owns bounded launcher spawns.",
+    "Robust S4-R3 revocation and logout durability: revocation_epoch, pending_stream_auth, pending_logout, pending_accepted, pending_uncertain, and pending_revoked_holds survive transient SQLite and keychain failures without losing delivery doubt or permitting silent replay under a new sign-in.",
+    "Solid HTTP/WS hardening: SSRF-safe origin validation (HTTPS or localhost-only HTTP), redirect disabling, bounded response/stream/frame caps, proxy non-JSON error handling, Retry-After capping, single-flight refresh token rotation with Zeroizing secrets and SignIn::while_current protection against stopped workers touching a newer sign-in's keychain entry.",
+    "Strong sync integrity invariants: strict sequence monotonicity with gap detection and snapshot fallback, pinned snapshot_head + snapshot_generation + mandatory post-snapshot tail replay, durable drain_pending recovery across restarts, purge tombstone + retirement feed gating before replay/ingest, and server/generation regression quarantine preserving local history and staged files.",
+    "Attachment verification integrity: deterministic cache paths with atomic finalize-after-SHA256 verification, quarantine on digest/size mismatch, synchronous unlink on conflict/detach/startup orphan sweep to prevent async FilePool removal races, and re-verification before returning verified paths or resolution evidence."
+  ],
+  "coverage": [
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3525): SyncRuntime scheduling, hint coalescing, purge/retirement gates, events/snapshot parsing and ingest, regression detection, drain_pending, thread rehydration, sync status/repair. Verified SYNC-013 (rehydrate_thread eviction/already_present at lines 2960-3056)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5564) and Cycle 45-48 tests (lines 10700-11038): WorkerRegistry, SignIn/TokenCache/SessionCache, run_worker WS loop, run_job, fetch_events/fetch_snapshot/fetch_tombstone/fetch_retirements, download_attachment, upload pipeline, queue_pass, logout. Verified SC48-001 (lines 2899-2945), SC47-001 (lines 3013-3063), SYNC-002 (lines 4851-4876), SYNC-004 (lines 5363-5396), SYNC-006 (lines 4592-4605), SYNC-007/CONC-03 (lines 1066-1091, 1216-1275), SYNC-013 (lines 5277-5303), SC40-004 (lines 4750-4850)."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-489): origin validation, profile name validation, invitation parsing and secret zeroization."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-274): CredentialStore trait, Zeroizing secret handling, OS keychain backends, MemoryStore, no plaintext fallback."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-2189): persistent ureq::Agent pool (PERF-02 verified at lines 61-127), bounded response reading, Retry-After parsing, proxy non-JSON handling, streaming download with Content-Range/200/206 handling (SYNC-002 verified at lines 941-952), upload/publish/sync/reconcile/coordination/history APIs."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-860): TungsteniteStreamClient, connect/handshake timeouts, non-blocking poll, close code/upgrade status classification (1008 vs 4001 vs 429/503), StreamBackoff, poll_interval."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-648) plus tests to line 800: ProfileRuntime restore/status/connection_label, upsert_signed_in/replacing, pause/reopen channel helpers, is_revoked. Verified LC-001 (lines 463-506)."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1458) plus tests to line 1600: snapshot assembly, runtime connection overlay (lines 416-423), pre-aggregated spool/bindings/outbox summaries, CoordinationCache, bounded thread/message/roster budgets."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1339): portable filename validation, cache/quarantine paths, hydration state machine, orphan cache sweep, channel cache clearing, evidence digest/parsing."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1718) plus tests to line 2000: WakeSupervisor bounded launcher execution, delivery/handled stage recording, profile_allows/channel_running/stop_closed, cancellation and sweep."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read all remote/sync/worker/profile/upload/hydration/logout/login/auth-loss/queue-reconcile/resubmit/daemon-loop production code (lines 1-25600) plus Cycle 47-48 tests (lines 45500-46158); did not read legacy-only test suites in lines 25601-45499. Found SC49-001 and SC49-002. Verified SC48-001 (lines 20980-21041, 22911-22929, 23055-23073), CLI48-001 (lines 24695-24745), LC47D-001 (lines 17559-17582), LC47D-002 (lines 7470-7552, 18339-18445), LC-003/SYNC-001 (lines 5146-5157), LC-005/SYNC-005 (lines 7180-7218, 7237-7321), LC-010 (lines 6218-6225), SYNC-009 (lines 23180-23196), SYNC-010 (lines 4803-4834, 6830-6870), SYNC-014 (lines 20845-20863, 20922-20940), SC39-001/SC40-001/SC40-002 (lines 7237-7321, 7599-7670, 24200-24450)."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-605): quarantine_regression, quarantine_purged, discard, count. Verified SYNC-011 (lines 78-100, rewind clamp, retention revision reset, staged_files preservation)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read production code lines 1-2300: channel lifecycle, detach/reattach, apply_purged, session validation, adopt_remote_channel, channel_list, remote_session_target. Verified LC48B-001 (lines 230-275, SAVEPOINT set_resolved_state) and SYNC-003 (lines 1788-1884, atomic adopt_remote_channel)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1601-3200: queue reconciliation helpers, waits_behind, operation_target, expire_queued_excluding, doubt_operation, barrier_for, hold_draft/hold_channel_drafts/hold_profile_drafts_with_reason/hold_retired_in_transaction, mark_membership_revoked, queue_values, discard, resubmit_source."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 to cross-verify server events_page/snapshot_page/message_json/event_json attribution payload format against client sync::rehydrate_thread (confirmed message_json includes attribution inside message)."
+    },
+    {
+      "module": "review-context/findings.md+baseline.md+coverage.md+evidence.md",
+      "depth": "full",
+      "note": "Read full Cycle 1 and Cycles 38-48 finding ledgers, baseline, coverage, and evidence context; verified every fixed-pending-review finding in the sync/client area directly against /tmp/pq-audit/neon source code."
+    }
+  ],
+  "checks_run": [
+    "Static code audit and end-to-end control-flow/state-machine tracing across src/sync.rs, src/workers.rs, src/client/*, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, src/sync_quarantine.rs, and sync/client paths in src/service.rs, src/bindings.rs, src/messages.rs, and src/server/sync.rs.",
+    "Cross-verification of all fixed-pending-review sync/client findings from review-context/findings.md against commit 8691f52 source code.",
+    "Adversarial refutation checks on candidate defects (refuted rehydrate_thread attribution omission via src/server/sync.rs:115-159, refuted apply_tombstone 404 observed_state omission via src/messages.rs:2376-2378, refuted QueueReconcile last_sync misuse via src/service.rs:17534-17556)."
+  ],
+  "limitations": [
+    "Strictly read-only static audit per brief: no cargo build, cargo test, live network, or OS keychain execution was performed.",
+    "Legacy-adapter-only sections and lines 25601-45499 of src/service.rs (test code outside Cycle 47-48) were not read in full; coverage focused on remote sync/client production paths and recent regression tests."
+  ],
+  "release_blockers": []
+}

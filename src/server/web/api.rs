@@ -183,11 +183,13 @@ impl Guard {
     }
 }
 
-/// Start a browser session from an unauthenticated write.
+/// Start a browser session from an unauthenticated write inside one
+/// `BEGIN IMMEDIATE` transaction so session creation and replacing any prior
+/// cookie share a single fsync and commit atomically (ARCH49-003).
 async fn begin_session<S: Into<Option<NewSession>> + Send + 'static>(
     state: &AppState,
     guard: Guard,
-    work: impl FnOnce(&mut Connection, SystemTime) -> Result<S, AuthError> + Send + 'static,
+    work: impl FnOnce(&rusqlite::Transaction<'_>, SystemTime) -> Result<S, AuthError> + Send + 'static,
 ) -> Reply {
     let runtime = runtime(state)?;
     let secure = address(state, &runtime).await.starts_with("https://");
@@ -195,10 +197,12 @@ async fn begin_session<S: Into<Option<NewSession>> + Send + 'static>(
     let begun = runtime
         .writer
         .run(move |connection, now| {
-            let session: Option<NewSession> = work(connection, now)?.into();
+            let transaction = sessions::begin(connection)?;
+            let session: Option<NewSession> = work(&transaction, now)?.into();
             if let (Some(session), Some(replaced)) = (&session, replaces) {
-                sessions::replace(connection, &replaced, session, now)?;
+                sessions::replace_in(&transaction, &replaced, session, now)?;
             }
+            transaction.commit().map_err(|_| AuthError::Internal)?;
             Ok(session)
         })
         .await;
@@ -335,8 +339,8 @@ async fn open_link(
     let guard = Guard::check(&state, &extensions, &headers)?;
     let code = Zeroizing::new(body.ok_or(AuthError::InvalidPayload)?.0.code);
     let current = super::read_session(&state, &headers).await.ok();
-    begin_session(&state, guard, move |connection, now| {
-        sessions::redeem_link(connection, &code, current.as_ref(), now)
+    begin_session(&state, guard, move |transaction, now| {
+        sessions::redeem_link_in(transaction, &code, current.as_ref(), now)
     })
     .await
 }
@@ -428,9 +432,9 @@ async fn join_finish(
     let code = Zeroizing::new(body.code.ok_or(AuthError::InvalidPayload)?);
     open_invite(&state, &guard, &code).await?;
     let passkey = passkeys::register(&body.passkey, &site(&state).await?)?;
-    begin_session(&state, guard, move |connection, now| {
-        sessions::finish_registration(
-            connection,
+    begin_session(&state, guard, move |transaction, now| {
+        sessions::finish_registration_in(
+            transaction,
             &Registrant::Invite(code),
             &passkey,
             &body.label,
@@ -472,8 +476,8 @@ async fn sign_in(
     let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
     let site = site(&state).await?;
     let assertion = passkeys::read_assertion(&body, &site)?;
-    begin_session(&state, guard, move |connection, now| {
-        sessions::sign_in(connection, &assertion, &site, now)
+    begin_session(&state, guard, move |transaction, now| {
+        sessions::sign_in_in(transaction, &assertion, &site, now)
     })
     .await
 }
@@ -530,8 +534,8 @@ async fn join_password(
     let invite = open_invite(&state, &guard, &code).await?;
     passwords::check_new(&password, &[&invite.handle, &invite.name, &invite.org_name])?;
     let hash = state.passwords().hash(password).await?;
-    let reply = begin_session(&state, guard, move |connection, now| {
-        sessions::join_with_password(connection, code, &hash, now)
+    let reply = begin_session(&state, guard, move |transaction, now| {
+        sessions::join_with_password_in(transaction, code, &hash, now)
     })
     .await?;
     if reply.status().is_success() {
@@ -576,8 +580,8 @@ async fn sign_in_password(
         })));
     }
     let checked = opened.pop().ok_or(AuthError::WrongPassword)?;
-    begin_session(&state, guard, move |connection, now| {
-        sessions::sign_in_with_password(connection, &checked, now)
+    begin_session(&state, guard, move |transaction, now| {
+        sessions::sign_in_with_password_in(transaction, &checked, now)
     })
     .await
 }
@@ -660,8 +664,8 @@ async fn confirm_password(
     let guard = Guard::check(&state, &extensions, &headers)?;
     let password = body.ok_or(AuthError::InvalidPayload)?.0.password;
     let checked = check_own_password(&state, &guard, &context, password).await?;
-    begin_session(&state, guard, move |connection, now| {
-        sessions::sign_in_with_password(connection, &checked, now)
+    begin_session(&state, guard, move |transaction, now| {
+        sessions::sign_in_with_password_in(transaction, &checked, now)
     })
     .await
 }
@@ -1251,8 +1255,14 @@ async fn add_passkey(
     let guard = Guard::check(&state, &extensions, &headers)?;
     let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
     let passkey = passkeys::register(&body.passkey, &site(&state).await?)?;
-    begin_session(&state, guard, move |connection, now| {
-        sessions::finish_registration(connection, &signed_in(&session), &passkey, &body.label, now)
+    begin_session(&state, guard, move |transaction, now| {
+        sessions::finish_registration_in(
+            transaction,
+            &signed_in(&session),
+            &passkey,
+            &body.label,
+            now,
+        )
     })
     .await
 }

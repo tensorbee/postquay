@@ -1,0 +1,58 @@
+{
+  "summary": "Independent read-only Round 49 audit of Postquay web app (web/src/, web/dist/ build parity), server web routes (src/server/web/*, src/server/routes/uploads.rs), terminal UI (src/tui.rs, src/ui.rs, src/terminal.rs), and HTML guides (docs/guide/index.html, docs/guide/operator-reference.html) at snapshot commit 8691f52. Zero actionable defects were proven. All Cycle 48 fixed-pending-review items in scope (WT48-001/4SS48-001, TESTA48-001, C48-OPS-001 guide schema parity, ARCH48-003 approvals touchpoint) as well as earlier pending-review records (WT-01 through WT-13, PQ-074) were independently verified directly in code and compiled web/dist/app.js.",
+  "findings": [],
+  "strengths": [
+    "Strict browser security boundary in src/server/web/mod.rs and src/server/web/api.rs: per-request CSP nonce with default-src 'none', script-src 'self', frame-ancestors 'none', form-action 'none', no-store on HTML and all /web/api/* routes, __Host- Secure HttpOnly SameSite=Strict cookies on HTTPS, double-submit CSRF tokens bound to sessions, Origin checks on all non-GET routes, and clean separation from /v1 bearer tokens.",
+    "Cross-tab identity pinning in web/src/lib/session.ts and web/src/main.tsx prevents a stale browser tab from mutating state for a newly signed-in account, remounts SignedIn cleanly on identity changes, and strips Unicode bidi controls across all user/organisation/device/key/passkey/filename render sites with verified web/dist/app.js build parity.",
+    "Attachment downloads (src/server/routes/uploads.rs) force application/octet-stream, X-Content-Type-Options: nosniff, Cache-Control: no-store, bidi-stripped Content-Disposition: attachment headers, and periodic mid-stream browser session rechecks.",
+    "Live web SSE (/web/api/live) enforces per-account connection caps (MAX_STREAMS_PER_ACCOUNT = 100), uses pooled WAL readers, checks sessions on lag before emitting reload hints, shuts down promptly via watch::Receiver, and pauses EventSource in background tabs (web/src/lib/live.ts).",
+    "TUI state machine (src/tui.rs, src/ui.rs, src/terminal.rs) enforces strict mutation gates (including HistoryApply, UpdateApply, RollbackPreview, RollbackApply), pins selection by immutable IDs, sanitizes untrusted text, measures wrapped popup heights dynamically, intercepts all keys in the roster overlay, refuses quit mid-update, and restores raw mode/cursor/alternate screen deterministically on exit, panic, or Unix signals."
+  ],
+  "coverage": [
+    {
+      "module": "web/src/ (main.tsx, app.css, lib/*, components/*, pages/*, tests)",
+      "depth": "full",
+      "note": "Read all production and test modules in full. Verified WT48-001/4SS48-001 fixed across all 6 render sites: web/src/main.tsx:167-168, web/src/pages/channels.tsx:307, web/src/pages/computers.tsx:306,335,338, web/src/pages/welcome.tsx:208,372. Verified TESTA48-001 in web/src/pages/pages.test.tsx:1443-1534 (<Frame> assertion, contract-aligned Channels mock, all 6 WT48-001 surfaces). Verified WT-05 (web/src/pages/channels.tsx:107-124, web/src/lib/threads.ts:46-52), WT-10 (web/src/pages/welcome.tsx:103-110, web/src/lib/api.ts:144-169, web/src/pages/people.tsx, web/src/pages/computers.tsx), WT-11 (web/src/lib/live.ts:10,20, web/src/pages/channels.tsx:229,240,254,339, web/src/components/ui/dialog.tsx:54), and WT35-01 (web/src/pages/people.tsx:76-82,141-149)."
+    },
+    {
+      "module": "web/dist/ (index.html, app.js build parity)",
+      "depth": "partial",
+      "note": "Read web/dist/index.html in full and inspected compiled application code in web/dist/app.js (bytes 250000-416080), verifying CSP nonce placeholder __NONCE__, no inline scripts, and compiled presence of all 6 Cycle 48 stripBidi (F(...)) call sites matching web/src/."
+    },
+    {
+      "module": "src/server/web/ (mod.rs, api.rs, sessions.rs, passwords.rs, passkeys.rs)",
+      "depth": "full",
+      "note": "Read all five modules in full. Verified WT-02 (src/server/web/api.rs:265 address_is_set checks runtime.public_origin().await.is_some()), WT-05 (src/server/web/api.rs:1376-1402 thread_id query and retention_revision), WT-06 (src/server/web/api.rs:1510-1615 stream().open connection cap and pooled runtime.read), and PQ-074 (src/server/web/passwords.rs:607-637 deterministic channel synchronization in hanging_up_does_not_start_more_slow_work_than_allowed)."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 covering download_attachment, mid-stream web_session recheck, and disposition(). Verified WT-12 at src/server/routes/uploads.rs:658-734 (X-Content-Type-Options: nosniff, Cache-Control: no-store, Content-Disposition: attachment with bidi control stripping and RFC 5987 encoding)."
+    },
+    {
+      "module": "src/server/ (error.rs, people.rs, approvals.rs, stream.rs, routes/admin.rs, routes/channels.rs, lifecycle.rs, retention.rs, messages.rs)",
+      "depth": "partial",
+      "note": "Read cross-boundary contracts used by the web app and TUI: AuthError codes/statuses vs web/src/lib/api.ts, people::create_key/add_person/view_invite/may_make_link, approvals::ApprovalView/record/approve_in (verified ARCH48-003 at src/server/approvals.rs:124-169 PRUNE_EXPIRED_APPROVALS_SQL LIMIT 100 inside single BEGIN IMMEDIATE transaction), stream::StreamHub/open/REAUTH_INTERVAL/SEND_TIMEOUT, and channel/member/approval summary JSON shapes."
+    },
+    {
+      "module": "src/tui.rs, src/ui.rs, src/terminal.rs",
+      "depth": "full",
+      "note": "Read all production code of src/tui.rs (lines 1-7705; skimmed test section), src/ui.rs (lines 1-3447 in full), and src/terminal.rs (lines 1-682 in full). Verified WT-01 (src/tui.rs:647-670,3315-3338,7045-7054), WT-03 (src/tui.rs:3566-3604,7127-7138), WT-04 (src/tui.rs:5028-5035,5413-5470 and src/ui.rs:1244-1275), WT-07 (src/tui.rs:6948-6958), WT-08 (src/ui.rs:2574-2645), WT-09 (src/ui.rs:413-439,2336-2510), and WT-13 (src/ui.rs:583 and src/tui.rs:6967-6970)."
+    },
+    {
+      "module": "docs/guide/ (index.html, operator-reference.html), docs/hld/17-keys-and-web-app.md, tests/guide.rs, tests/web.rs",
+      "depth": "full",
+      "note": "Read docs/guide/operator-reference.html, docs/hld/17-keys-and-web-app.md, tests/guide.rs, and tests/web.rs (lines 1-1600) in full; read docs/guide/index.html prose and terminal SVG sections (skipping embedded base64 WebP payloads). Verified C48-OPS-001 guide parity at docs/guide/operator-reference.html:957 (server schema 26 and local journal 21) and docs/guide/index.html:1762 (journal: ok schema 21)."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code trace of web authentication, CSRF/Origin enforcement, CSP/headers, cross-tab session pinning, SSE live updates, attachment downloads, and bidi sanitization across web/src/, web/dist/app.js, and src/server/web/.",
+    "Static state-machine and layout trace of TUI mutation gates, key routing, modal sizing, sidebar scrolling, departure successor indexing, and terminal raw-mode/signal/panic restoration across src/tui.rs, src/ui.rs, and src/terminal.rs.",
+    "Direct code-level verification of all fixed-pending-review findings in scope from review-context/findings.md (WT48-001, 4SS48-001, TESTA48-001, C48-OPS-001 guide portion, ARCH48-003 touchpoint, PQ-074, and WT-01 through WT-13)."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no builds (cargo/vite), no automated tests (cargo test, vitest, tests/web.rs, tests/guide.rs), no live browser rendering or axe-core/WCAG contrast execution, and no live terminal emulator verification were run.",
+    "Inline base64 WebP image payloads inside docs/guide/index.html and vendor/library bundle sections of web/dist/app.js were not decoded or visually inspected."
+  ],
+  "release_blockers": []
+}

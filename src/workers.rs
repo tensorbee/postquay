@@ -1423,6 +1423,12 @@ impl WorkerRegistry {
         }
     }
 
+    pub fn is_running_sign_in(&self, profile_id: &str, sign_in: u64) -> bool {
+        self.workers
+            .get(profile_id)
+            .is_some_and(|handle| handle.sign_in.number == sign_in)
+    }
+
     #[cfg(test)]
     pub fn is_running(&self, profile_id: &str) -> bool {
         self.workers.contains_key(profile_id)
@@ -4275,9 +4281,18 @@ fn parse_published(response: &HttpResponse) -> Result<(String, i64, bool), Worke
     ))
 }
 
-/// The server took the message, so an answer nobody can read leaves it uncertain.
-fn read_published(response: &HttpResponse) -> Result<(String, i64, bool), WorkerFailure> {
-    parse_published(response).map_err(|_| WorkerFailure::Uncertain)
+/// The server took the message, so an answer nobody can read — or one naming
+/// another message (LC49C-001) — leaves it uncertain for receipt reconciliation.
+fn read_published(
+    response: &HttpResponse,
+    expected_message_id: &str,
+) -> Result<(String, i64, bool), WorkerFailure> {
+    let (message_id, seq, replayed) =
+        parse_published(response).map_err(|_| WorkerFailure::Uncertain)?;
+    if message_id != expected_message_id {
+        return Err(WorkerFailure::Uncertain);
+    }
+    Ok((message_id, seq, replayed))
 }
 
 /// One publish attempt. A response is definitive only when it is a 2xx or
@@ -4355,7 +4370,7 @@ fn publish_message(
         &request.channel_id,
         &publish_body(request, &session_id),
     ) {
-        PublishAttempt::Published(response) => read_published(&response),
+        PublishAttempt::Published(response) => read_published(&response, &request.message_id),
         PublishAttempt::Refused(WorkerFailure::Remote(code)) if code == "session_closed" => {
             let session_id = renew_session(
                 cache,
@@ -4375,7 +4390,9 @@ fn publish_message(
                 &request.channel_id,
                 &publish_body(request, &session_id),
             ) {
-                PublishAttempt::Published(response) => read_published(&response),
+                PublishAttempt::Published(response) => {
+                    read_published(&response, &request.message_id)
+                }
                 PublishAttempt::Refused(failure) => Err(failure),
                 PublishAttempt::Ambiguous => reconcile_publish(
                     cache,
@@ -4449,7 +4466,9 @@ fn reconcile_publish(
             &request.channel_id,
             &publish_body(request, &session_id),
         ) {
-            PublishAttempt::Published(response) => return read_published(&response),
+            PublishAttempt::Published(response) => {
+                return read_published(&response, &request.message_id);
+            }
             PublishAttempt::Refused(WorkerFailure::Remote(code))
                 if code == "session_closed" && !session_refreshed =>
             {
@@ -5413,20 +5432,24 @@ fn queue_pass(
                     };
                 }
                 match attempt {
-                    PublishAttempt::Published(response) => match parse_published(&response) {
-                        Ok((message_id, seq, replayed)) => outcomes.push(QueueOutcome::Accepted {
-                            operation_id,
-                            message_id,
-                            seq,
-                            replayed,
-                        }),
-                        // The server took it, whatever its answer says.
-                        Err(failure) => {
-                            again = Some(QUEUE_BACKOFF);
-                            merge_status(&mut status, &failure);
-                            outcomes.push(QueueOutcome::Uncertain { operation_id });
+                    PublishAttempt::Published(response) => {
+                        match read_published(&response, &request.message_id) {
+                            Ok((message_id, seq, replayed)) => {
+                                outcomes.push(QueueOutcome::Accepted {
+                                    operation_id,
+                                    message_id,
+                                    seq,
+                                    replayed,
+                                })
+                            }
+                            // The server took it, whatever its answer says.
+                            Err(failure) => {
+                                again = Some(QUEUE_BACKOFF);
+                                merge_status(&mut status, &failure);
+                                outcomes.push(QueueOutcome::Uncertain { operation_id });
+                            }
                         }
-                    },
+                    }
                     // Not written, and the server has too much to do already.
                     PublishAttempt::Refused(failure) if is_passing(&failure) => {
                         again = Some(QUEUE_BACKOFF);
@@ -11034,5 +11057,160 @@ mod tests {
                 other => panic!("expected SnapshotPage, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn cycle49_mismatched_publish_message_id_is_uncertain() {
+        struct WrongIdPublishRemote {
+            returned_message_id: String,
+        }
+
+        impl RemoteApi for WrongIdPublishRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn fetch_operation(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: 404,
+                    body: serde_json::json!({"error": {"code": "not_found"}}),
+                    retry_after: None,
+                })
+            }
+            fn create_session(
+                &self,
+                _: &str,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: 201,
+                    body: serde_json::json!({ "session_id": "sess-1" }),
+                    retry_after: None,
+                })
+            }
+            fn publish_message(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: 201,
+                    body: serde_json::json!({
+                        "message_id": self.returned_message_id,
+                        "seq": 99,
+                        "replayed": false,
+                    }),
+                    retry_after: None,
+                })
+            }
+        }
+
+        let store = crate::client::credential::MemoryStore::new();
+        let identity = identity();
+        let remote = WrongIdPublishRemote {
+            returned_message_id: "99999999-9999-4999-8999-999999999999".to_owned(),
+        };
+        let request = PublishRequest {
+            channel_id: "ch-1".to_owned(),
+            agent_id: "ag-1".to_owned(),
+            operation_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            message_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+            generation: 1,
+            kind: "question".to_owned(),
+            recipient: None,
+            reply_to: None,
+            subject: "Hi".to_owned(),
+            body: "Body".to_owned(),
+            attachments: Vec::new(),
+            evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
+        };
+
+        // 1. Direct publish_message treats a 2xx with mismatched message_id as Uncertain.
+        let (mut cache, mut sessions) = cached_state();
+        let res = publish_message(
+            &mut cache,
+            &mut sessions,
+            &identity,
+            &store,
+            &remote,
+            &request,
+        );
+        assert_eq!(
+            res,
+            Err(WorkerFailure::Uncertain),
+            "publish_message must return Uncertain on mismatched 2xx message_id"
+        );
+
+        // 2. queue_pass emits QueueOutcome::Uncertain rather than Accepted.
+        let (mut cache, mut sessions) = cached_state();
+        let (outcomes, _status, _again) = queue_pass(
+            &mut cache,
+            &mut sessions,
+            &identity,
+            &store,
+            &remote,
+            &[QueueReconcileEntry {
+                operation_id: request.operation_id.clone(),
+                channel_id: request.channel_id.clone(),
+                agent_id: request.agent_id.clone(),
+                message_id: request.message_id.clone(),
+                thread_id: request.message_id.clone(),
+                allow_queue: true,
+                replay: Some(request),
+            }],
+            Duration::from_secs(10),
+        );
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(outcomes[0], QueueOutcome::Uncertain { .. }),
+            "queue_pass must emit Uncertain on mismatched 2xx message_id, got {:?}",
+            outcomes[0]
+        );
     }
 }

@@ -291,6 +291,7 @@ pub enum WriteRequest {
     LifecyclePreview {
         context: AuthContext,
         input: crate::server::lifecycle::PreviewInput,
+        prepared: Option<crate::server::lifecycle::PreparedLifecyclePreview>,
         reply: oneshot::Sender<Result<crate::server::lifecycle::PreviewOutcome, AuthError>>,
     },
     /// Mint one retention preview ticket (F-044).
@@ -1193,14 +1194,16 @@ impl Writer {
                         WriteRequest::LifecyclePreview {
                             context,
                             input,
+                            prepared,
                             reply,
                         } => {
-                            let result = crate::server::lifecycle::preview(
+                            let result = crate::server::lifecycle::preview_with_prepared(
                                 &mut connection,
                                 &context,
                                 &input,
                                 clock.now(),
                                 &lifecycle,
+                                prepared,
                             );
                             let _ = reply.send(result);
                         }
@@ -2500,6 +2503,7 @@ impl WriterClient {
         &self,
         context: AuthContext,
         input: crate::server::lifecycle::PreviewInput,
+        prepared: Option<crate::server::lifecycle::PreparedLifecyclePreview>,
     ) -> Result<
         oneshot::Receiver<Result<crate::server::lifecycle::PreviewOutcome, AuthError>>,
         WriterError,
@@ -2513,6 +2517,7 @@ impl WriterClient {
             WriteRequest::LifecyclePreview {
                 context,
                 input,
+                prepared,
                 reply,
             },
         )?;

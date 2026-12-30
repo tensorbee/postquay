@@ -1,0 +1,116 @@
+{
+  "summary": "Completed a full read-only Round 49 specialist audit (8c-tests-client) of commit 8691f52 across all 47 client integration test targets in tests/*.rs, all 9 helpers in tests/support/*.rs, all 6 Python suites in tests/*.py, all 7 scripts and unit-test modules in scripts/*.py, .github/workflows/preview.yml, .github/workflows/release.yml, and .gitattributes. Verified all Cycle 48 fixed-pending-review items in scope (TESTB48-001 in tests/tui_wake.rs and tests/tui_retention.rs, TESTB48-002 in tests/service.rs, and the schema-parity guard for C48-OPS-001/CLI48-002 in tests/deploy.rs) directly against the snapshot code. Found one confirmed P4 test-harness temp-directory leak (TESTB49-001): tests/lifecycle_admin.rs is a missed sibling of TESTB46-001 that unconditionally leaks its POSTQUAY_HOME scratch directory on every passing run, and tests/session.rs::a_session_reaches_commands_of_programs_that_close_the_handle omits stop/cleanup and leaks its POSTQUAY_HOME scratch directory when executed singly (--exact) or with --test-threads=1. No release blockers were found.",
+  "findings": [
+    {
+      "id": "TESTB49-001",
+      "title": "tests/lifecycle_admin.rs unconditionally leaks its POSTQUAY_HOME scratch directory on every run, and tests/session.rs::a_session_reaches_commands_of_programs_that_close_the_handle leaks on single-test or serial runs",
+      "category": "testing",
+      "location": "tests/lifecycle_admin.rs:95-106,204-209,293,564; tests/session.rs:19-22,213-263",
+      "evidence": "1) tests/lifecycle_admin.rs defines only one test (acceptance::lifecycle_admin_requires_sign_in_and_keeps_the_channel_stopped, line 286), which re-executes itself under dbus-run-session with `<exe> <TEST_NAME> --exact --nocapture` (lines 204-209). Its `home(name: &str) -> PathBuf` helper (lines 95-106) calls `support::agent::scratch::dir(...)` (tests/support/scratch.rs:25-29, which relies solely on `thread_local! static MADE` destruction) and returns a bare `PathBuf` rather than an RAII `TempHome` drop guard. Line 293 binds `let state = home(\"acceptance\");` and line 564 ends with `stop(&state, guard);` without ever calling `fs::remove_dir_all(&state)`. Because the inner invocation runs a single `--exact` test on the main thread where POSIX TLS destructors do not execute at process exit (the exact root cause fixed in sibling single-test targets tests/cli_lifecycle.rs, tests/trim_job.rs, tests/tui_coordination.rs, and tests/tui_lifecycle.rs under TESTB46-001), `pq-lifecycle-acceptance-<pid>-<id>` is unconditionally left behind in TMPDIR on every run. 2) In tests/session.rs, `home()` (lines 19-22) returns a bare `PathBuf` from `scratch::dir`. While the other 10 tests in tests/session.rs explicitly stop the daemon and call `cleanup(&home)`, `a_session_reaches_commands_of_programs_that_close_the_handle` (lines 213-263) binds `let home = home(); let _service = start(&home);` and returns at line 263 without calling `service stop`, `wait_exit`, or `cleanup(&home)`. When run via `--exact` or `--test-threads=1` (main thread execution), `pq-session-<pid>-<id>` leaks in TMPDIR.",
+      "reproduction": "1) Run `TMPDIR=/tmp/pq-leak-check cargo test --locked --test lifecycle_admin` on a Linux host with dbus-run-session and gnome-keyring-daemon; after exit 0, inspect `/tmp/pq-leak-check` and observe a leftover `pq-lifecycle-acceptance-<pid>-<id>` directory containing `journal.sqlite`, WAL/SHM files, and `service.lock`. 2) Run `TMPDIR=/tmp/pq-leak-check2 cargo test --locked --test session a_session_reaches_commands_of_programs_that_close_the_handle -- --exact` (or `-- --test-threads=1`) and observe a leftover `pq-session-<pid>-<id>` directory in `/tmp/pq-leak-check2`.",
+      "root_cause": "Both tests rely on `tests/support/scratch.rs`'s `thread_local! static MADE` destructor without an RAII drop guard or explicit `remove_dir_all`. When libtest executes a test on the main thread (always true for single-test `--exact` re-exec targets like `tests/lifecycle_admin.rs`, and true for any test invoked with `--exact` or `--test-threads=1`), POSIX `pthread_key_create` TLS destructors do not run on process exit. `tests/lifecycle_admin.rs` was missed when the sibling targets (`cli_lifecycle.rs`, `trim_job.rs`, `tui_coordination.rs`, `tui_lifecycle.rs`) were converted to `TempHome` in TESTB46-001.",
+      "impact": "Every passing or failing run of `tests/lifecycle_admin.rs` (and every isolated/serial run of `tests/session.rs::a_session_reaches_commands_of_programs_that_close_the_handle`) leaks a full Postquay state directory (`journal.sqlite`, WAL/SHM, sockets, lockfiles) in TMPDIR, gradually consuming scratch disk space on CI and developer hosts and breaking clean-TMPDIR assertions.",
+      "recommendation": "In `tests/lifecycle_admin.rs`, wrap `home()` in an RAII `TempHome(PathBuf)` drop guard declared before `start_service(&state)` (matching `tests/cli_lifecycle.rs:101-131` and `tests/trim_job.rs:99-130`), so `ServiceGuard` drops before `TempHome::drop` removes `&state` on both pass and panic. In `tests/session.rs`, either wrap `home()` in an RAII `TempHome` drop guard declared before `start(&home)` (which also protects all 11 tests against panic leaks under `--test-threads=1`) or at minimum add graceful `service stop`, `wait_exit`, and `cleanup(&home)` at the end of `a_session_reaches_commands_of_programs_that_close_the_handle` alongside a `TempHome` guard.",
+      "tradeoffs": "Adding a ~20-line RAII `TempHome` wrapper (or migrating `tests/lifecycle_admin.rs` and `tests/session.rs` to `tempfile::tempdir()` / `private_tempdir()`) adds negligible boilerplate and guarantees cleanup order (`ServiceGuard` drops before directory removal) regardless of thread scheduling or panic unwinding.",
+      "verification": "Run `POSTQUAY_SCRATCH=$(mktemp -d) && TMPDIR=$POSTQUAY_SCRATCH cargo test --locked --test lifecycle_admin` and `TMPDIR=$POSTQUAY_SCRATCH cargo test --locked --test session a_session_reaches_commands_of_programs_that_close_the_handle -- --exact` and assert `ls -A \"$POSTQUAY_SCRATCH\"` is empty afterwards.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All Cycle 48 fixed-pending-review fixes in the client test and CI/script scope verified cleanly: TESTB48-001 (RAII TempHome declared before ServiceGuard plus early try_wait return in ServiceGuard::drop in tests/tui_wake.rs and tests/tui_retention.rs), TESTB48-002 (RAII CleanupDir guards declared before start(&home) in both tests/service.rs cases), and the C48-OPS-001/CLI48-002 schema-parity test guard in tests/deploy.rs parsing SCHEMA_VERSION directly from src/server/migrate.rs and src/journal.rs.",
+    "Zero free_port() helpers remain across all 47 client tests/*.rs targets; every server binds 127.0.0.1:0 and every DroppingProxy binds an ephemeral listener directly via from_listener or start(..., 0) (verifying TESTB37-003/TESTA38-001).",
+    "Every SQLite connection opened against a live daemon or server across all client tests sets an explicit busy_timeout (5 s via support::server::open_db or local open_db helpers, 2 s in tests/attachments.rs:661), and stdin-writing helpers uniformly tolerate ErrorKind::BrokenPipe when a command rejects arguments before reading stdin.",
+    "Strong RAII child/process-group and PTY lifecycle hygiene across tests/self_update.rs (StubServiceGuard, StopInstalledOnDrop, ChildGuard, deterministic lock-based update recovery verifying TESTB37-004 and TESTB44-001), tests/profiles.rs (bounded 60 s PtyRun::finish joining reader handle before leak assertions verifying TESTB43-001), tests/support/terminal.rs (concurrent stdout/stderr/PTY master draining), tests/lifecycle.rs (GroupGuard with waitid WNOWAIT + kill(-pgid, SIGKILL)), and tests/test_pipe_install.py (try/finally killpg teardown verifying TESTB43-003).",
+    "CI workflows (.github/workflows/preview.yml and .github/workflows/release.yml) pin every third-party action by commit SHA, container images by @sha256 digest, Rust toolchain (1.98.1), rustup-init 1.28.2, and cargo-deny 0.19.6 by SHA-256, set SOURCE_DATE_EPOCH and POSTQUAY_REQUIRE_SECRET_SERVICE=1 on Linux, run npm audit --omit=dev and web/dist parity checks (scripts/verify.py verifying TEST-01), and enforce UTF-8 encoding and LF script endings via tests/test_portable.py (TESTB33-001), .gitattributes, and tests/test_deploy.py (TESTB35-001)."
+  ],
+  "coverage": [
+    {
+      "module": "tests/tui_wake.rs, tests/tui_retention.rs",
+      "depth": "full",
+      "note": "Verified TESTB48-001 fixed pending review: TempHome RAII guard declared before start(&home) and ServiceGuard::drop returns early when self.child.try_wait().ok().flatten().is_some() (tests/tui_wake.rs:20-52,92-109,514-522; tests/tui_retention.rs:20-57,97-114,509-518). No leaks or races found."
+    },
+    {
+      "module": "tests/service.rs",
+      "depth": "full",
+      "note": "Verified TESTB48-002 fixed pending review: RAII CleanupDir guards wrap home and base and are declared before start(&home) in resolves_a_local_thread_only_for_the_requester_and_surfaces_the_derived_state (lines 1106-1116) and pending_waits_are_bounded_and_report_service_busy (lines 2167-2177). All other tests stop service and clean up; open_db sets 5 s busy_timeout."
+    },
+    {
+      "module": "tests/deploy.rs",
+      "depth": "full",
+      "note": "Verified C48-OPS-001 / CLI48-002 fixed pending review test guard at lines 280-346: parses SCHEMA_VERSION from ../src/server/migrate.rs and ../src/journal.rs and asserts parity across deploy/pilot-check.sh, RELEASE_CANDIDATE.md, RELEASE_DECISION.md, operator-reference.html, and docs/installation.md."
+    },
+    {
+      "module": "tests/lifecycle_admin.rs",
+      "depth": "full",
+      "note": "Found TESTB49-001: single-test dbus-run-session re-exec target (lines 204-209) uses bare PathBuf home(\"acceptance\") via scratch::dir (lines 95-106,293) and ends at line 564 with stop(&state, guard) without TempHome or remove_dir_all, unconditionally leaking TMPDIR state on every run."
+    },
+    {
+      "module": "tests/session.rs",
+      "depth": "full",
+      "note": "Found TESTB49-001 (second site): a_session_reaches_commands_of_programs_that_close_the_handle (lines 213-263) uses bare PathBuf home() via scratch::dir and omits service stop/wait_exit/cleanup(&home), leaking on --exact or --test-threads=1 runs. Other 10 tests clean up properly; SessionHandle wraps launch child in LaunchGuard; open_db sets 5 s busy_timeout."
+    },
+    {
+      "module": "tests/support/{mod,server,agent,host,scratch,terminal,skip,leak,proxy}.rs",
+      "depth": "full",
+      "note": "All 9 shared support helpers audited in full. Confirmed TestServer ephemeral 127.0.0.1:0 binding, pin_origin/pin_origin_as, 5 s busy_timeout in open_db, DroppingProxy::from_listener, terminal.rs concurrent pipe/PTY draining, and scratch.rs thread_local MADE limitation on main-thread tests."
+    },
+    {
+      "module": "tests/self_update.rs, tests/installer.rs, tests/release.rs, tests/release_reproduction.rs",
+      "depth": "full",
+      "note": "Verified TESTB37-004 (deterministic service.lock hold in a_start_that_finishes_an_update_runs_the_new_program, tests/self_update.rs:997-1126), TESTB44-001 (StubServiceGuard and StopInstalledOnDrop in cycle43/cycle44 tests), C46-OPS-001 symlinked-parent test in tests/installer.rs, and TempRoot/ChildGuard drop ordering in tests/release_reproduction.rs."
+    },
+    {
+      "module": "tests/agent_contract.rs, tests/agent_wait.rs, tests/legacy_adapter.rs, tests/legacy_cutover.rs, tests/legacy_import.rs, tests/legacy_inventory.rs",
+      "depth": "full",
+      "note": "Verified TESTB44-002 and TESTB46-001: Harness/Node Drop guards drop ServiceGuard before agent::cleanup(&self.home), all legacy_adapter/cutover/import tests clean up root directories, and legacy_inventory.rs verifies read-only mtime/mode preservation with RestoreModes RAII guard."
+    },
+    {
+      "module": "tests/cli_lifecycle.rs, tests/trim_job.rs, tests/tui_coordination.rs, tests/tui_lifecycle.rs, tests/tui.rs, tests/doctor.rs",
+      "depth": "full",
+      "note": "Verified TESTB46-001 TempHome drop guards declared before ServiceGuard, TESTB37-005 demo-key assertions in tests/tui_coordination.rs, and 5 s busy_timeout in all open_db helpers."
+    },
+    {
+      "module": "tests/onboard.rs, tests/profiles.rs, tests/queue.rs, tests/sync.rs, tests/threads.rs, tests/wake.rs, tests/leave.rs, tests/coordination.rs, tests/transitions.rs, tests/claims.rs, tests/retirement_convergence.rs, tests/restore_regression.rs, tests/credential_store.rs",
+      "depth": "full",
+      "note": "Verified TESTB43-001 (bounded PtyRun::finish joining reader in tests/profiles.rs), TESTB43-002 (SessionGuard on join_child in tests/queue.rs), TESTB40-001 (Harness graceful stop before kill in tests/wake.rs), private_tempdir/TempDir cleanup, and ephemeral port binding throughout."
+    },
+    {
+      "module": "tests/attachments.rs, tests/attribution.rs, tests/auth.rs, tests/cli.rs, tests/cli_retention.rs, tests/detach.rs, tests/guide.rs, tests/journal_schema.rs, tests/lifecycle.rs, tests/local_trim.rs, tests/native_macos.rs, tests/retention_eligibility.rs, tests/skills.rs",
+      "depth": "full",
+      "note": "Audited in full. Confirmed GroupGuard process-group cleanup in tests/lifecycle.rs, TESTB39-003 UTF-8 split-chunk fix in tests/native_macos.rs, TESTB46-001 workspace placement in tests/detach.rs, and clean SQLite/tempdir/child teardown across all 13 targets."
+    },
+    {
+      "module": "tests/test_{deploy,installer,pipe_install,release,portable,preview}.py",
+      "depth": "full",
+      "note": "All 44 Python integration tests audited in full. Verified TESTB43-003 (try/finally killpg cleanup in test_pipe_install.py), TESTB35-001 (POSIX guards and .gitattributes checks in test_deploy.py), and TESTB33-001 (UTF-8 encoding check across tracked .py files in test_portable.py)."
+    },
+    {
+      "module": "scripts/{verify,release,host_pilot,test_host_pilot,sprint_workflow,test_sprint_workflow,sync_agent_skills,test_sync_agent_skills}.py",
+      "depth": "full",
+      "note": "All scripts and 25 script unit tests audited in full. Verified TEST-01 (web npm test and web/dist parity check in scripts/verify.py:11-33,66), explicit UTF-8 encodings, and atomic/signed release and rotation workflows in scripts/release.py."
+    },
+    {
+      "module": ".github/workflows/{preview,release}.yml, .gitattributes",
+      "depth": "full",
+      "note": "Verified OPS-10 / BUILD-01 (SHA-pinned actions, @sha256 container digests, pinned Rust 1.98.1 / rustup-init 1.28.2 / cargo-deny 0.19.6 checksums, SOURCE_DATE_EPOCH, POSTQUAY_REQUIRE_SECRET_SERVICE=1, npm audit --omit=dev) and TESTB35-001 (*.sh text eol=lf in .gitattributes:5)."
+    }
+  ],
+  "checks_run": [
+    "Static read-only inspection of all 47 client Rust integration test targets in /tmp/pq-audit/neon/tests/*.rs",
+    "Static read-only inspection of all 9 shared test harness helpers in /tmp/pq-audit/neon/tests/support/*.rs",
+    "Static read-only inspection of all 6 Python test files in /tmp/pq-audit/neon/tests/*.py and all 7 Python scripts/tests in /tmp/pq-audit/neon/scripts/*.py",
+    "Static read-only inspection of /tmp/pq-audit/neon/.github/workflows/preview.yml, /tmp/pq-audit/neon/.github/workflows/release.yml, and /tmp/pq-audit/neon/.gitattributes",
+    "Direct line-by-line verification of Cycle 48 fixed-pending-review entries in scope (TESTB48-001, TESTB48-002, C48-OPS-001/CLI48-002) and prior-cycle test-harness fixes against snapshot commit 8691f52",
+    "No builds, cargo tests, Python unittests, git commands, or network calls were executed per strict read-only audit rules"
+  ],
+  "limitations": [
+    "Strictly static read-only audit against /tmp/pq-audit/neon (commit 8691f52); no compilation, test execution, or runtime timing/TMPDIR measurement was performed.",
+    "macOS-only integration suite (tests/native_macos.rs) and Windows cross-platform paths were verified by static code review only and not executed on macOS or Windows hosts.",
+    "Server, exit-demonstration, web, backup, purge, retention-policy, and operational-drills integration targets (tests/server*.rs, tests/exit_*.rs, tests/web.rs, tests/operational_drills.rs, tests/backup.rs, tests/purge_job.rs, tests/retention_policy.rs) were out of scope for pass 8c-tests-client and are covered by pass 8b-tests-server."
+  ],
+  "release_blockers": []
+}

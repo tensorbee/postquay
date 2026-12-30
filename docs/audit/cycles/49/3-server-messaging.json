@@ -1,0 +1,97 @@
+{
+  "summary": "Round 49 read-only specialist audit of server messaging, coordination, claims, transitions, uploads, sync, live stream, lifecycle/purge/retention, migrations/schema, and SQLite writer/reader architecture at commit 8691f52 found zero proven defects. All Cycle 48 fixed-pending-review items in scope (3SM48-001, ARCH48-001, ARCH48-002, ARCH48-003) and prior open-review architectural fixes (OPS-11, PERF-03, CONC-04, ARCH38-003, ARCH40-001, ARCH40-002) were directly verified against source code and schema migrations 1 through 26.",
+  "findings": [],
+  "strengths": [
+    "Single-writer BEGIN IMMEDIATE serialization with bounded channel backpressure, pooled WAL readers (IDLE_READERS = 8), and WriterEpochGuard combining monotonic in-process write_epoch with cross-process PRAGMA data_version prevents stale WAL-prepared retention/policy plans from committing.",
+    "Immutability triggers on events, messages, blobs, and message_attachments are narrowly scoped to purging channels or active trim_items in retiring/reclaiming phases, preserving audit/history integrity while enabling bounded batch deletion.",
+    "Consistent account- and operation-scoped idempotency receipts (message_receipts and mutation_receipts) with SHA-256 request digests and non-blocking counterparty receipt writes (write_receipt_if_absent) prevent replay conflicts and duplicate mutations.",
+    "Shared conversation reply/state derivation rules in src/threads.rs are enforced transactionally inside publish_with_hints alongside work_assignments, claim fencing, and evidence validation.",
+    "Bounded live-stream fan-out (MAX_STREAMS_PER_ACCOUNT = 100, bounded broadcast channels, 10s send timeout, fail-closed reauth/recheck and members_changed refresh) and pre-authorization download drain guards keep slow consumers and concurrent purges safe."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "partial",
+      "note": "Read production code (lines 1-2400). Verified 3SM48-001: write_receipt_if_absent (lines 344-376) uses ON CONFLICT(channel_id, actor_account_id, operation_id) DO NOTHING. Verified ARCH48-002: END_LEASES_FOR_DEVICE_SQL and END_LEASES_FOR_ACCOUNT_SQL (lines 2046-2060) filter active leases via device_id for coordinator_leases_active_by_device. Audited role request/release/grant/policy/lease/acknowledge, notice_receipts, and coordination_view_with bounds."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-4800). Verified 3SM48-001: commit_transfer (lines 1564-1597) uses write_receipt for caller account and write_receipt_if_absent for non-caller counterparty accounts. Audited preview/apply/offer/request/accept/decline/cancel/leave/override, stateless leave tokens, handover checks, reconcile_required_for_work, and read_state."
+    },
+    {
+      "module": "src/server/schema/026_query_plan_indexes.sql & src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Read 026_query_plan_indexes.sql in full (lines 1-18) and migrate.rs production code (lines 1-950) plus schemas 001, 004-016, 018-025. Verified ARCH48-001 (channel_memberships_active_by_account, lines 5-7), ARCH48-002 (claims_active_by_device, coordinator_leases_active_by_device, lines 9-15), ARCH48-003 (approvals_by_expiry, lines 17-18), OPS-11 (events_work_transferred, migrate.rs:722), ARCH40-001 (message_retirements_by_job, migrate.rs:747), and validate_objects checks for schema version 26 (migrate.rs:804-815)."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-800). Verified ARCH48-001: VISIBLE_CHANNELS_SQL (lines 285-290) drives via channel_memberships m CROSS JOIN channels c using channel_memberships_active_by_account. Verified CONC-04: MAX_STREAMS_PER_ACCOUNT = 100 (line 116), SEND_TIMEOUT = 10s, bounded broadcast with lagged disconnect, recheck/reauth, and members_changed refresh."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-2300). Verified ARCH48-001: LIST_CHANNELS_SQL (lines 1188-1195) drives via channel_memberships m CROSS JOIN channels c. Audited channel creation, invitations, preview/redeem, join_channel, can_take_work, and visibility rules."
+    },
+    {
+      "module": "src/server/tenancy.rs & src/server/claims.rs",
+      "depth": "partial",
+      "note": "Read tenancy.rs (lines 1-800) and claims.rs production code (lines 1-1620). Verified ARCH48-002: DEVICE_CLOSED_CLAIMS_FILTER and ACCOUNT_CLOSED_CLAIMS_FILTER (tenancy.rs:514-515) interpolated into end_claims_of_closed_sessions (claims.rs:647-670) using claims_active_by_device and devices_by_account. Audited claim/renew/release/record_effect/resolve_effect, fencing monotonicity, lazy expiry, and uncertain effect promotion."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "full",
+      "note": "Read lines 1-502. Verified ARCH48-003: PRUNE_EXPIRED_APPROVALS_SQL deletes with LIMIT 100 using approvals_by_expiry inside a single BEGIN IMMEDIATE transaction in record() (lines 125-169)."
+    },
+    {
+      "module": "src/server/db.rs & src/server/mod.rs",
+      "depth": "partial",
+      "note": "Read mod.rs in full (lines 1-1046) and db.rs production code (lines 1-2400). Verified PERF-03 (db::Readers pool with IDLE_READERS = 8 at db.rs:568-633, closed on shutdown at mod.rs:818), CONC-04 (background workers on JoinSet shut down cleanly at mod.rs:811), and ARCH40-002 (write_epoch + last_data_version WriterEpochGuard at db.rs:734,1400-1415,1538)."
+    },
+    {
+      "module": "src/server/messages.rs & src/threads.rs",
+      "depth": "partial",
+      "note": "Read messages.rs production code (lines 1-1200) and threads.rs production code (lines 1-550). Audited publish_with_hints, message_receipts replay/conflict handling, duplicate message_id detection across live and retired messages, thread reply rules, work_holder entitlement, lease fencing checks, evidence validation, and receipt scoping."
+    },
+    {
+      "module": "src/server/sync.rs & src/server/events.rs & src/server/work.rs",
+      "depth": "partial",
+      "note": "Read events.rs (lines 1-531) and work.rs (lines 1-196) in full; sync.rs production code (lines 1-800). Audited contiguous event sequencing, attribution snapshots, events_page and snapshot_page visibility/cursor/retirement handling, and serialized page size bounds."
+    },
+    {
+      "module": "src/server/agents.rs & src/server/sessions.rs & src/server/roster.rs & src/server/duties.rs",
+      "depth": "partial",
+      "note": "Read duties.rs in full (lines 1-578), agents.rs (lines 1-800), sessions.rs (lines 1-1150), roster.rs (lines 1-800). Audited session lifecycle, device hostname labels, agent rename/assign replay and lease/claim/session cleanup, stream members_changed hints, and roster bounding."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Read lines 1-468. Audited last-admin transfer guard, uncertain effect refusal, work/duty unassignment, coordinator vacancy, claim revocation, session termination, and bounded receipt overflow handling."
+    },
+    {
+      "module": "src/server/uploads.rs & src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read uploads.rs production code (lines 1-2000) and routes/uploads.rs production code (lines 1-750). Verified ARCH38-003 (uploads_in_flight, uploads_retired_pending, pooled-reader disk reclamation in apply_sweep at uploads.rs:1388-1748), settle/restore completion atomicity, pre-auth download drain guard, Range handling, and mid-stream recheck."
+    },
+    {
+      "module": "src/server/lifecycle.rs & src/server/purge.rs & src/server/retention.rs",
+      "depth": "partial",
+      "note": "Read lifecycle.rs (lines 1-1200), purge.rs production code (lines 1-3600), retention.rs production code (lines 1-5400). Verified ARCH40-001 (job-scoped message_retirements_by_job queries), ARCH40-002 (two-phase WAL prepare with WriterEpochGuard and ChannelStamp fallback at retention.rs:892-1210,1796-2050,4950-5320), archive/restore/purge/trim state machines, legal hold, and resumable failure checkpoints."
+    },
+    {
+      "module": "src/server/http.rs & src/server/routes/{mod,messages,channels,coordination,transitions,claims,sessions,lifecycle,invitations,retention}.rs",
+      "depth": "partial",
+      "note": "Read http.rs production code (lines 1-800) and all listed route modules in full. Audited route auth classification, body limits, per-route timeouts, strict payload/identity field rejection, and writer/reader dispatch."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code and SQL schema audit across /tmp/pq-audit/neon at commit 8691f52",
+    "End-to-end verification of Cycle 48 and prior fixed-pending-review items in scope against source code and schema migrations 1..=26"
+  ],
+  "limitations": [
+    "Strictly read-only audit environment: no builds, cargo test, EXPLAIN QUERY PLAN executions, fuzzing, or live runtime/concurrency testing were run.",
+    "Unit test blocks inside large server modules were skipped where production code was read in full; verification relied on static code path tracing and schema inspection."
+  ],
+  "release_blockers": []
+}

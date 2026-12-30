@@ -5606,10 +5606,16 @@ impl PendingUpload {
                 false
             }
             WorkerOutcome::MessagePublished {
-                message_id: _,
+                message_id,
                 seq,
                 replayed: _,
-            } => self.commit_accepted(journal, files, spool_dir, seq),
+            } => {
+                if message_id != self.message_id {
+                    self.commit_uncertain_with_revocation(journal, sync_runtime)
+                } else {
+                    self.commit_accepted(journal, files, spool_dir, seq)
+                }
+            }
             WorkerOutcome::Failed(failure) => {
                 self.handle_failure(journal, sync_runtime, files, spool_dir, failure)
             }
@@ -9742,6 +9748,11 @@ fn dispatch_async(
                 // Start the profile worker with the fresh access token. The
                 // worker owns all network I/O and the token stays in its memory.
                 workers.stop(&row.profile_id);
+                sync_runtime.note_stream(
+                    &row.profile_id,
+                    crate::client::ws::StreamState::Polling.as_str(),
+                    0,
+                );
                 sync_runtime.stream_started.remove(&row.profile_id);
                 sync_runtime.clear_stream_paused(&row.profile_id);
                 sync_runtime.pending_stream_auth.remove(&row.profile_id);
@@ -18874,6 +18885,26 @@ fn resolve_deferred(
                     {
                         sync_runtime.reconcile_due.insert(profile_id.clone());
                     }
+                    // Apply channel/membership refusal side effects even on
+                    // default non-consented sends (LC49D-001).
+                    if let Some(("membership_revoked", _)) =
+                        crate::workers::held_reason(&worker_failure)
+                    {
+                        note_membership_revoked(
+                            journal,
+                            sync_runtime,
+                            &channel_id,
+                            &agent_id,
+                            wake,
+                        );
+                    } else if crate::workers::archived_refusal(&worker_failure) {
+                        let _ = bindings::set_observed_lifecycle(
+                            journal.connection_mut(),
+                            &channel_id,
+                            "archived",
+                            0,
+                        );
+                    }
                     failure(request_id, body)
                 }
                 WorkerOutcome::Panicked => {
@@ -20974,6 +21005,11 @@ fn resolve_deferred(
             }
             let last_sync = report.last_sync.clone().unwrap_or_else(sync::now_text);
             // Any other refusal has its own way on, or none.
+            let succeeded_page = matches!(
+                &report.outcome,
+                WorkerOutcome::EventsPage { page, .. } | WorkerOutcome::SnapshotPage { page, .. }
+                    if page.status == 200
+            );
             let passing = match &report.outcome {
                 WorkerOutcome::EventsPage { page, .. }
                 | WorkerOutcome::SnapshotPage { page, .. } => {
@@ -21017,6 +21053,23 @@ fn resolve_deferred(
                     mark_sync_blocked(journal, &channel_id, &device_id, "reauth_required");
                     Ok(())
                 }
+                WorkerOutcome::Failed(WorkerFailure::GrantRevoked) => {
+                    mark_sync_blocked(journal, &channel_id, &device_id, "grant_revoked");
+                    Ok(())
+                }
+                WorkerOutcome::Failed(WorkerFailure::Locked) => {
+                    mark_sync_blocked(
+                        journal,
+                        &channel_id,
+                        &device_id,
+                        "credential_store_unavailable",
+                    );
+                    Ok(())
+                }
+                WorkerOutcome::Failed(WorkerFailure::MissingSecret) => {
+                    mark_sync_blocked(journal, &channel_id, &device_id, "credential_not_found");
+                    Ok(())
+                }
                 WorkerOutcome::Failed(WorkerFailure::Unavailable) => {
                     mark_sync_blocked(journal, &channel_id, &device_id, "remote_unavailable");
                     Ok(())
@@ -21035,8 +21088,9 @@ fn resolve_deferred(
                 }
                 _ => Err(invalid_remote_response()),
             };
-            let failed = passing || result.is_err();
-            if !failed {
+            let retryable_failure = passing || result.is_err();
+            let fetch_succeeded = succeeded_page && result.is_ok();
+            if fetch_succeeded {
                 sync_runtime.fetch_worked(&channel_id);
             }
             match result {
@@ -21052,14 +21106,14 @@ fn resolve_deferred(
                         // A reconnect arrived while this fetch was in flight:
                         // ask again at once without waiting on the old backoff.
                         sync_runtime.continue_with(&channel_id);
-                    } else if failed {
+                    } else if retryable_failure {
                         sync_runtime.retry_fetch(&channel_id);
-                    } else if hinted {
+                    } else if fetch_succeeded && hinted {
                         sync_runtime.continue_with(&channel_id);
                     }
-                    // A successful fetch without a socket is the polling
-                    // fallback in action (SC48-001).
-                    if !failed {
+                    // Only a successful 200 fetch without a socket is the
+                    // polling fallback in action (SC48-001, SC49-002).
+                    if fetch_succeeded {
                         sync_runtime.note_polling(&profile_id);
                     }
                     success(request_id, json!({"sync": "fetched"}))
@@ -21376,6 +21430,11 @@ fn reopen_profile(
     }
     // The old worker still remembers that it could not read the secret.
     workers.stop(profile_id);
+    sync_runtime.note_stream(
+        profile_id,
+        crate::client::ws::StreamState::Polling.as_str(),
+        0,
+    );
     sync_runtime.stream_started.remove(profile_id);
     sync_runtime.clear_stream_paused(profile_id);
     if sync_runtime
@@ -23129,12 +23188,15 @@ fn drain_worker_events(
                     .collect();
                 sync_runtime.note_ready(&profile_id, &channels);
             }
-            // These were on their way when the person signed in again.
+            // Ignore stream telemetry from a stopped or superseded worker, or
+            // while the profile is auth-stopped / stream-paused (SC49-001).
             WorkerEvent::Stream {
                 profile_id,
                 sign_in,
                 ..
-            } if workers.has_newer(&profile_id, sign_in) => {}
+            } if !workers.is_running_sign_in(&profile_id, sign_in)
+                || profile_auth_stopped(profiles, sync_runtime, &profile_id)
+                || sync_runtime.stream_paused(&profile_id) => {}
             WorkerEvent::Stream {
                 profile_id,
                 state,
@@ -46153,6 +46215,720 @@ mod tests {
             entry.last_error = Some("credential_store_unavailable".to_owned());
             let locked = context_with_session(&context, &grant, &harness.journal, &harness.runtime);
             assert_eq!(locked["connection"].as_str(), Some("reauth_required"));
+        }
+    }
+
+    #[test]
+    fn cycle49_stream_sync_upload_and_publish_refusal_regressions() {
+        let setup_remote = |harness: &mut Harness, name: &str| -> (String, String, String) {
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            let cred_ref = credential_ref(&profile_id);
+            harness
+                .store
+                .store(&cred_ref, "pqr_synthetic_c49_secret")
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE profiles
+                     SET name = ?1, credential_ref = ?2,
+                         desired_state = 'signed_in', observed_state = 'connected', last_error = NULL
+                     WHERE profile_id = ?3",
+                    rusqlite::params![name, &cred_ref, &profile_id],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE channels
+                     SET name = 'ops', desired_state = 'running', observed_state = 'running'
+                     WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                )
+                .unwrap();
+            harness.journal = journal;
+            harness.runtime = ProfileRuntime::restore(
+                harness.journal.connection_mut(),
+                harness.store.as_ref(),
+                SystemTime::now(),
+            )
+            .unwrap();
+            if let Some(entry) = harness.runtime.by_id_mut(&profile_id) {
+                entry.status = profiles::CONNECTED.to_owned();
+                entry.last_error = None;
+            }
+            (profile_id, channel_id, agent_id)
+        };
+
+        // 1. SC49-001: Late WorkerEvent::Stream from an auth-stopped worker must
+        //    not overwrite sync_runtime.streams back to connected, while
+        //    same-sign-in StreamAuth still escalates non-revocation auth loss;
+        //    reopen_profile and login_complete must also reset stream state.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, _channel_id, _agent_id) = setup_remote(&mut harness, "p-c49-stream");
+            let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+                .unwrap()
+                .unwrap();
+            assert!(harness.workers.ensure(WorkerIdentity::from_row(&row), None));
+            let sign_in = harness
+                .workers
+                .current_sign_in(&profile_id)
+                .expect("running worker sign_in");
+
+            // Apply HTTP WorkerStatus::Locked -> stop_auth_lost_worker calls stop_current.
+            let _ = apply_worker_status_guarded(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &mut harness.sync_runtime,
+                &profile_id,
+                &WorkerStatus::Locked,
+                None,
+                None,
+            );
+            assert!(!harness.workers.is_running(&profile_id));
+            assert!(!harness.sync_runtime.stream_connected(&profile_id));
+
+            // Feed a late WorkerEvent::Stream from the stopped same-sign-in worker.
+            let (tx, rx) = mpsc::channel();
+            tx.send(crate::workers::WorkerEvent::Stream {
+                profile_id: profile_id.clone(),
+                sign_in,
+                state: crate::client::ws::StreamState::Connected,
+                backoff_ms: 0,
+            })
+            .unwrap();
+            drain_worker_events(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &rx,
+                &mut harness.sync_runtime,
+                None,
+            );
+            assert!(
+                !harness.sync_runtime.stream_connected(&profile_id),
+                "late Stream event from stopped worker must not mark stream connected"
+            );
+            assert_eq!(
+                harness
+                    .sync_runtime
+                    .streams
+                    .get(&profile_id)
+                    .map(|info| info.state.as_str()),
+                Some("polling")
+            );
+
+            // Same-sign-in StreamAuth(device_revoked) must still escalate Locked -> REAUTH_REQUIRED.
+            let rev_before = harness.sync_runtime.revocation_epoch(&profile_id);
+            tx.send(crate::workers::WorkerEvent::StreamAuth {
+                profile_id: profile_id.clone(),
+                sign_in,
+                error: "device_revoked".to_owned(),
+            })
+            .unwrap();
+            drain_worker_events(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &rx,
+                &mut harness.sync_runtime,
+                None,
+            );
+            assert_eq!(
+                harness.runtime.status(&profile_id),
+                Some(profiles::REAUTH_REQUIRED)
+            );
+            assert!(harness.sync_runtime.revocation_epoch(&profile_id) > rev_before);
+
+            // reopen_profile must reset sync_runtime.streams[profile_id] to Polling.
+            let mut harness2 = Harness::new();
+            let (p2, _, _) = setup_remote(&mut harness2, "p-c49-reopen");
+            let _ = apply_worker_status_guarded(
+                &mut harness2.journal,
+                &mut harness2.runtime,
+                &mut harness2.workers,
+                &mut harness2.sync_runtime,
+                &p2,
+                &WorkerStatus::Locked,
+                None,
+                None,
+            );
+            harness2.sync_runtime.note_stream(&p2, "connected", 0);
+            assert!(harness2.sync_runtime.stream_connected(&p2));
+            reopen_profile(
+                &mut harness2.journal,
+                &mut harness2.runtime,
+                &mut harness2.workers,
+                &mut harness2.sync_runtime,
+                &p2,
+            )
+            .expect("reopen_profile");
+            assert!(
+                !harness2.sync_runtime.stream_connected(&p2),
+                "reopen_profile must reset stale stream state to polling"
+            );
+
+            // login_complete must also reset sync_runtime.streams[profile_id] to Polling.
+            let row2 = profiles::find_by_id(harness2.journal.connection(), &p2)
+                .unwrap()
+                .unwrap();
+            let account_uuid = Uuid::new_v4().to_string();
+            let device_uuid = Uuid::new_v4().to_string();
+            harness2
+                .journal
+                .connection()
+                .execute(
+                    "UPDATE profiles SET account_id = ?1, device_id = ?2, observed_state = 'reauth_required'
+                     WHERE profile_id = ?3",
+                    rusqlite::params![&account_uuid, &device_uuid, &p2],
+                )
+                .unwrap();
+            harness2.sync_runtime.note_stream(&p2, "connected", 0);
+            assert!(harness2.sync_runtime.stream_connected(&p2));
+            let pre = harness2.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "login_preflight",
+                "profile": row2.name,
+                "origin": row2.origin,
+            }));
+            assert_eq!(pre.error, None, "login_preflight failed: {pre:?}");
+            let mut complete_req = json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "login_complete",
+                "profile": row2.name,
+                "origin": row2.origin,
+                "access_token": "pqa_synthetic_access_token_c49_ok",
+                "refresh_secret": "pqr_synthetic_refresh_secret_c49_ok",
+                "access_expires_at": "2027-01-01T00:00:00Z",
+                "account": {
+                    "account_id": account_uuid,
+                    "subject": row2.subject.as_deref().unwrap_or("sub-c49"),
+                },
+                "device": {
+                    "device_id": device_uuid,
+                    "hostname_label": "host-c49",
+                },
+            });
+            if let (Some(org_id), Some(org_name)) = (&row2.organisation_id, &row2.organisation_name)
+            {
+                complete_req["organisation_id"] = json!(org_id);
+                complete_req["organisation_name"] = json!(org_name);
+            }
+            let done = harness2.dispatch(&complete_req);
+            assert_eq!(done.error, None, "login_complete failed: {done:?}");
+            assert!(
+                !harness2.sync_runtime.stream_connected(&p2),
+                "login_complete must reset stale stream state to polling"
+            );
+        }
+
+        // 2. SC49-002: DeferredKind::Sync maps GrantRevoked/Locked/MissingSecret
+        //    to exact sync_cursors.last_error codes (not invalid_response), and
+        //    non-200 4xx/auth failures preserve Reconnecting, failed_fetches, and
+        //    do not enqueue hinted follow-ups.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, _agent_id) = setup_remote(&mut harness, "p-c49-sync-err");
+            let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+                .unwrap()
+                .unwrap();
+            let device_id = row.device_id.clone().expect("device_id");
+            let remote_channel_id: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT remote_channel_id FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO sync_cursors (channel_id, device_id, last_seq, updated_at)
+                     VALUES (?1, ?2, 0, '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&channel_id, &device_id],
+                )
+                .unwrap();
+
+            for (failure, expected_err) in [
+                (WorkerFailure::GrantRevoked, "grant_revoked"),
+                (WorkerFailure::Locked, "credential_store_unavailable"),
+                (WorkerFailure::MissingSecret, "credential_not_found"),
+            ] {
+                let epoch = harness.sync_runtime.epoch(&channel_id);
+                let (_tx, rx) = mpsc::channel();
+                let _ = resolve_deferred(
+                    DeferredRemote {
+                        request_id: format!("req-c49-{expected_err}"),
+                        kind: DeferredKind::Sync {
+                            channel_id: channel_id.clone(),
+                            device_id: device_id.clone(),
+                            epoch,
+                        },
+                        replies: vec![PendingReply {
+                            profile_id: profile_id.clone(),
+                            receiver: WorkerReply::from_receiver(rx, 1),
+                            report: Some(WorkerReport {
+                                outcome: WorkerOutcome::Failed(failure),
+                                status: WorkerStatus::Connected,
+                                last_sync: None,
+                            }),
+                        }],
+                    },
+                    &mut harness.journal,
+                    &mut harness.runtime,
+                    &mut harness.workers,
+                    harness.store.as_ref(),
+                    &mut harness.sync_runtime,
+                    &mut harness.coordination,
+                    &harness.files,
+                    false,
+                    None,
+                );
+                let cursor_err: Option<String> = harness
+                    .journal
+                    .connection()
+                    .query_row(
+                        "SELECT last_error FROM sync_cursors WHERE channel_id = ?1",
+                        rusqlite::params![&channel_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    cursor_err.as_deref(),
+                    Some(expected_err),
+                    "DeferredKind::Sync must record {expected_err}, not invalid_response"
+                );
+            }
+
+            // Non-200 400/404 and non-passing Remote("forbidden") must NOT flip
+            // Reconnecting to Polling, must NOT clear failed_fetches, and must
+            // NOT enqueue a hinted follow-up.
+            for (label, outcome) in [
+                (
+                    "http400",
+                    WorkerOutcome::EventsPage {
+                        channel_id: remote_channel_id.clone(),
+                        page: crate::workers::RemotePage {
+                            status: 400,
+                            body: r#"{"error":{"code":"invalid_request"}}"#.to_owned(),
+                            retry_after: None,
+                        },
+                    },
+                ),
+                (
+                    "http404",
+                    WorkerOutcome::EventsPage {
+                        channel_id: remote_channel_id.clone(),
+                        page: crate::workers::RemotePage {
+                            status: 404,
+                            body: r#"{"error":{"code":"not_found"}}"#.to_owned(),
+                            retry_after: None,
+                        },
+                    },
+                ),
+                (
+                    "forbidden",
+                    WorkerOutcome::Failed(WorkerFailure::Remote(crate::workers::Refusal::from(
+                        "forbidden",
+                    ))),
+                ),
+            ] {
+                harness
+                    .sync_runtime
+                    .note_stream(&profile_id, "reconnecting", 5000);
+                harness.sync_runtime.retry_fetch(&channel_id);
+                assert!(
+                    harness
+                        .sync_runtime
+                        .failed_fetches
+                        .contains_key(&channel_id)
+                );
+                harness
+                    .sync_runtime
+                    .note_hint(&profile_id, &channel_id, 2, 1);
+                harness.sync_runtime.more.remove(&channel_id);
+                let epoch = harness.sync_runtime.epoch(&channel_id);
+                let (_tx, rx) = mpsc::channel();
+                let _ = resolve_deferred(
+                    DeferredRemote {
+                        request_id: format!("req-c49-{label}"),
+                        kind: DeferredKind::Sync {
+                            channel_id: channel_id.clone(),
+                            device_id: device_id.clone(),
+                            epoch,
+                        },
+                        replies: vec![PendingReply {
+                            profile_id: profile_id.clone(),
+                            receiver: WorkerReply::from_receiver(rx, 1),
+                            report: Some(WorkerReport {
+                                outcome,
+                                status: WorkerStatus::Connected,
+                                last_sync: None,
+                            }),
+                        }],
+                    },
+                    &mut harness.journal,
+                    &mut harness.runtime,
+                    &mut harness.workers,
+                    harness.store.as_ref(),
+                    &mut harness.sync_runtime,
+                    &mut harness.coordination,
+                    &harness.files,
+                    false,
+                    None,
+                );
+                assert_eq!(
+                    harness
+                        .sync_runtime
+                        .streams
+                        .get(&profile_id)
+                        .map(|info| info.state.as_str()),
+                    Some("reconnecting"),
+                    "{label} must preserve Reconnecting stream state"
+                );
+                assert!(
+                    harness
+                        .sync_runtime
+                        .failed_fetches
+                        .contains_key(&channel_id),
+                    "{label} must not clear failed_fetches backoff"
+                );
+                assert!(
+                    !harness.sync_runtime.more.contains(&channel_id),
+                    "{label} must not enqueue a hinted follow-up"
+                );
+            }
+        }
+
+        // 3. LC49C-001: PendingUpload::handle_report must treat a mismatched
+        //    returned message_id on MessagePublished as uncertain and preserve
+        //    spool files + upload_progress instead of marking accepted.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) = setup_remote(&mut harness, "p-c49-upload-id");
+            let op_id = Uuid::new_v4().to_string();
+            let msg_id = Uuid::new_v4().to_string();
+            let wrong_msg_id = Uuid::new_v4().to_string();
+            let spool_id = Uuid::new_v4().to_string();
+            let bytes = b"synthetic attachment payload";
+            let sha = "a".repeat(64);
+            let spool_path = harness.spool_dir.file_path(&spool_id);
+            std::fs::create_dir_all(spool_path.parent().unwrap()).unwrap();
+            std::fs::write(&spool_path, bytes).unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO spool_files (spool_id, channel_id, profile_id, name, size_bytes, sha256, state, created_at, staged_at)
+                     VALUES (?1, ?2, ?3, 'doc.txt', ?4, ?5, 'staged', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&spool_id, &channel_id, &profile_id, bytes.len() as i64, &sha],
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, allow_queue, queued_at, expires_at,
+                      payload, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', 'queued', 1,
+                             '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', '{}',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&channel_id, &agent_id, &op_id, &msg_id],
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO upload_progress
+                     (channel_id, sender_agent_id, operation_id, manifest_index, upload_id,
+                      spool_id, name, size_bytes, sha256, offset, state, expires_at, updated_at)
+                     VALUES (?1, ?2, ?3, 1, '11111111-1111-4111-8111-111111111111', ?4, 'doc.txt', ?5, ?6, ?5, 'complete',
+                             NULL, '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&channel_id, &agent_id, &op_id, &spool_id, bytes.len() as i64, &sha],
+                )
+                .unwrap();
+
+            let mut upload = PendingUpload {
+                profile_id,
+                channel_id: channel_id.clone(),
+                remote_channel_id: channel_id.clone(),
+                agent_id: agent_id.clone(),
+                operation_id: op_id.clone(),
+                message_id: msg_id.clone(),
+                generation: 1,
+                entries: vec![UploadEntry {
+                    manifest_index: 1,
+                    spool_id: spool_id.clone(),
+                    name: "doc.txt".to_owned(),
+                    size_bytes: bytes.len() as u64,
+                    sha256: sha,
+                    upload_id: Some("11111111-1111-4111-8111-111111111111".to_owned()),
+                    offset: bytes.len() as u64,
+                    state: "complete".to_owned(),
+                    expires_at: None,
+                    expired_resets: 0,
+                }],
+                current: 1,
+                phase: UploadPhase::Publish,
+                receiver: None,
+                chunk_receiver: None,
+                next_attempt: Instant::now(),
+                attempts: 0,
+                publish_resets: 0,
+                revocation_epoch: 0,
+                sign_in_lost: None,
+                membership_revoked: false,
+                end: UploadEnd::Settled,
+            };
+
+            let done = upload.handle_report(
+                &mut harness.journal,
+                &harness.sync_runtime,
+                &harness.files,
+                &harness.spool_dir,
+                1,
+                WorkerReport {
+                    outcome: WorkerOutcome::MessagePublished {
+                        message_id: wrong_msg_id,
+                        seq: 99,
+                        replayed: false,
+                    },
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+            );
+            assert!(done);
+            let (state, result_code, uncertain_since, remote_seq): (
+                String,
+                Option<String>,
+                Option<String>,
+                Option<i64>,
+            ) = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT state, result, uncertain_since, remote_seq FROM outbox WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                state, "uncertain",
+                "mismatched message_id must stay uncertain"
+            );
+            assert_eq!(result_code.as_deref(), Some("uncertain_outcome"));
+            assert!(uncertain_since.is_some());
+            assert_eq!(remote_seq, None);
+            assert!(spool_path.exists(), "spool file must remain intact on disk");
+            let progress_rows: i64 = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM upload_progress WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(progress_rows, 1, "upload_progress must remain intact");
+        }
+
+        // 4. LC49D-001: Default non-consented (allow_queue: false) Publish
+        //    refusals must still trigger note_membership_revoked on
+        //    membership_revoked/not_found and update observed_state to archived
+        //    on channel_not_open.
+        for code in ["membership_revoked", "not_found"] {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) =
+                setup_remote(&mut harness, &format!("p-c49-pub-{code}"));
+            harness
+                .sync_runtime
+                .note_stream(&profile_id, "connected", 0);
+            harness
+                .sync_runtime
+                .purge_checked
+                .insert(channel_id.clone());
+            let epoch_before = harness.sync_runtime.epoch(&channel_id);
+            let op_id = Uuid::new_v4().to_string();
+            let msg_id = Uuid::new_v4().to_string();
+            let binding_id = Uuid::new_v4().to_string();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO bindings (binding_id, channel_id, agent_id, canonical_root, enabled, created_at)
+                     VALUES (?1, ?2, ?3, '/tmp/c49-ws', 1, '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&binding_id, &channel_id, &agent_id],
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO wake_records (channel_id, message_id, agent_id, binding_id,
+                                               received_at, wake_requested_at, wake_outcome, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'launched', '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&channel_id, &msg_id, &agent_id, &binding_id],
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, allow_queue, queued_at, expires_at,
+                      payload, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', 'queued', 0,
+                             NULL, NULL, '{}',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&channel_id, &agent_id, &op_id, &msg_id],
+                )
+                .unwrap();
+            let (_tx, rx) = mpsc::channel();
+            let reply = resolve_deferred(
+                DeferredRemote {
+                    request_id: format!("req-c49-pub-{code}"),
+                    kind: DeferredKind::Publish {
+                        channel_id: channel_id.clone(),
+                        agent_id: agent_id.clone(),
+                        operation_id: op_id.clone(),
+                        message_id: msg_id.clone(),
+                        thread_id: msg_id.clone(),
+                        kind: "question".to_owned(),
+                        allow_queue: false,
+                        revocation_epoch: harness.sync_runtime.revocation_epoch(&profile_id),
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
+                                crate::workers::Refusal::from(code),
+                            )),
+                            status: WorkerStatus::Connected,
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert!(reply.error.is_some());
+            assert!(
+                harness.sync_runtime.purge_due.contains(&channel_id),
+                "non-consented Publish {code} must schedule tombstone probe"
+            );
+            assert!(
+                !harness.sync_runtime.purge_checked.contains(&channel_id),
+                "non-consented Publish {code} must clear purge_checked"
+            );
+            assert!(
+                harness.sync_runtime.epoch(&channel_id) > epoch_before,
+                "non-consented Publish {code} must bump channel epoch"
+            );
+            let wake_outcome: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT wake_outcome FROM wake_records WHERE channel_id = ?1 AND message_id = ?2",
+                    rusqlite::params![&channel_id, &msg_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                wake_outcome, "cancelled",
+                "non-consented Publish {code} must cancel pending wake records"
+            );
+        }
+
+        // Non-consented Publish channel_not_open -> observed_state = 'archived'.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) =
+                setup_remote(&mut harness, "p-c49-pub-archived");
+            let op_id = Uuid::new_v4().to_string();
+            let msg_id = Uuid::new_v4().to_string();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, allow_queue, queued_at, expires_at,
+                      payload, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', 'queued', 0,
+                             NULL, NULL, '{}',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&channel_id, &agent_id, &op_id, &msg_id],
+                )
+                .unwrap();
+            let (_tx, rx) = mpsc::channel();
+            let reply = resolve_deferred(
+                DeferredRemote {
+                    request_id: "req-c49-pub-archived".to_owned(),
+                    kind: DeferredKind::Publish {
+                        channel_id: channel_id.clone(),
+                        agent_id: agent_id.clone(),
+                        operation_id: op_id.clone(),
+                        message_id: msg_id.clone(),
+                        thread_id: msg_id.clone(),
+                        kind: "question".to_owned(),
+                        allow_queue: false,
+                        revocation_epoch: harness.sync_runtime.revocation_epoch(&profile_id),
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
+                                crate::workers::Refusal::from("channel_not_open"),
+                            )),
+                            status: WorkerStatus::Connected,
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert!(reply.error.is_some());
+            let obs: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                obs, "archived",
+                "non-consented Publish channel_not_open must record archived observed_state"
+            );
         }
     }
 }

@@ -1686,3 +1686,204 @@ fn cycle46_symlinked_parent_dir_install_update_and_uninstall() {
         "fallback uninstall must remove canonical-path login unit"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cycle49_fallback_uninstall_purge_overlap_and_preflight_conflict() {
+    // 1. C49-OPS-001: require_purge_consent catches symlink-aliased overlaps
+    //    (canonical parent, canonical equal, canonical child) and does not
+    //    falsely match `/*` when both HOME and POSTQUAY_HOME are unset.
+    {
+        let directory = temp_home();
+        let real_parent = directory.join("real/work");
+        let sym_base = directory.join("sym");
+        fs::create_dir_all(&real_parent).expect("real parent");
+        std::os::unix::fs::symlink(directory.join("real"), &sym_base).expect("symlink");
+
+        let (key, public) = keypair(&directory);
+        let mirror = directory.join("mirror");
+        let real_bin = Path::new(env!("CARGO_BIN_EXE_postquay"));
+        build_release(
+            &mirror,
+            target(),
+            "0.1.0",
+            1,
+            real_bin,
+            &key,
+            "2099-01-01T00:00:00Z",
+        );
+
+        let sym_root = sym_base.join("work/postquay");
+        let sym_bin_dir = sym_base.join("work/bin");
+        let mut args = mirror_args(&mirror, &public);
+        args.extend([
+            "--dir".to_owned(),
+            sym_root.to_str().expect("sym root").to_owned(),
+            "--bin-dir".to_owned(),
+            sym_bin_dir.to_str().expect("sym bin").to_owned(),
+            "--no-path".to_owned(),
+            "--yes".to_owned(),
+        ]);
+        let installed = run_install_args(&directory, &args);
+        assert_eq!(installed.status.code(), Some(0));
+
+        // Force fallback uninstall by removing the installed binary.
+        fs::remove_file(sym_root.join("current/postquay")).expect("remove binary");
+        let sentinel = real_parent.join("keep.txt");
+        fs::write(&sentinel, "do not delete").expect("sentinel");
+
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/install.sh");
+        let canonical_parent = real_parent.clone();
+        let canonical_equal = real_parent.join("postquay");
+        let canonical_child = real_parent.join("postquay/state");
+        for (label, overlapping_state) in [
+            ("canonical parent", &canonical_parent),
+            ("canonical equal", &canonical_equal),
+            ("canonical child", &canonical_child),
+        ] {
+            let output = Command::new("sh")
+                .arg(&script)
+                .args([
+                    "--dir",
+                    sym_root.to_str().expect("sym root"),
+                    "--bin-dir",
+                    sym_bin_dir.to_str().expect("sym bin"),
+                    "--uninstall",
+                    "--purge-data",
+                    "--yes",
+                ])
+                .env("HOME", &*directory)
+                .env("POSTQUAY_HOME", overlapping_state)
+                .env("XDG_CONFIG_HOME", directory.join("xdg-config"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .expect("run fallback uninstall");
+            assert_eq!(
+                output.status.code(),
+                Some(6),
+                "{label} overlap must exit 6 uninstall_conflict: stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("uninstall_conflict"),
+                "{label} overlap must report uninstall_conflict"
+            );
+            assert!(sentinel.exists(), "{label} overlap must preserve sentinel");
+            assert!(
+                sym_root.join("install.json").exists(),
+                "{label} overlap must preserve install.json"
+            );
+        }
+
+        // Unset HOME and POSTQUAY_HOME with explicit --dir and --bin-dir must
+        // NOT falsely match `/*` as an overlap.
+        let unset = Command::new("sh")
+            .arg(&script)
+            .args([
+                "--dir",
+                sym_root.to_str().expect("sym root"),
+                "--bin-dir",
+                sym_bin_dir.to_str().expect("sym bin"),
+                "--no-path",
+                "--uninstall",
+                "--purge-data",
+                "--yes",
+            ])
+            .env_remove("HOME")
+            .env_remove("POSTQUAY_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run fallback uninstall without HOME/POSTQUAY_HOME");
+        assert_eq!(
+            unset.status.code(),
+            Some(0),
+            "unset HOME+POSTQUAY_HOME must not fail uninstall_conflict: stderr={}",
+            String::from_utf8_lossy(&unset.stderr)
+        );
+        assert!(sentinel.exists(), "sentinel outside install must remain");
+        assert!(!sym_root.exists(), "install root must be removed");
+    }
+
+    // 2. C49-OPS-002: fallback uninstall validates all owned_files (including
+    //    rejecting symlinks), current, and bin_link BEFORE removing the login
+    //    unit or deleting any owned file.
+    {
+        // (a) Unmanaged regular file at $BIN_DIR/postquay
+        let directory = temp_home();
+        let made = hand_made_install(&directory);
+        fs::remove_file(&made.binary).expect("remove binary");
+        let bin_link = directory.join("custom-bin/postquay");
+        fs::remove_file(&bin_link).expect("remove bin link");
+        fs::write(&bin_link, "unmanaged binary").expect("write unmanaged bin");
+        let root = made.root.to_str().expect("root path");
+        let output = run_install(&directory, &["--dir", root, "--uninstall", "--yes"]);
+        assert_error(&output, "uninstall_conflict", 6);
+        assert!(
+            made.root.join("trust/keys.json").exists(),
+            "bin_link conflict must not delete trust/keys.json"
+        );
+        assert!(
+            made.root.join("current").symlink_metadata().is_ok(),
+            "bin_link conflict must not delete current"
+        );
+        assert!(
+            made.root.join("install.json").exists(),
+            "bin_link conflict must not delete install.json"
+        );
+        assert!(
+            made.login_unit.exists(),
+            "bin_link conflict must not delete owned login unit"
+        );
+    }
+    {
+        // (b) Digest mismatch on trust/keys.json
+        let directory = temp_home();
+        let made = hand_made_install(&directory);
+        fs::remove_file(&made.binary).expect("remove binary");
+        fs::write(made.root.join("trust/keys.json"), "{\"tampered\":true}\n")
+            .expect("tamper trust keys");
+        let root = made.root.to_str().expect("root path");
+        let output = run_install(&directory, &["--dir", root, "--uninstall", "--yes"]);
+        assert_error(&output, "uninstall_conflict", 6);
+        assert!(
+            made.login_unit.exists(),
+            "digest mismatch must not delete owned login unit"
+        );
+        assert!(
+            made.root.join("current").symlink_metadata().is_ok(),
+            "digest mismatch must not delete current"
+        );
+        assert!(
+            made.root.join("install.json").exists(),
+            "digest mismatch must not delete install.json"
+        );
+    }
+    {
+        // (c) Owned file replaced with a symlink pointing to a file with the same bytes
+        let directory = temp_home();
+        let made = hand_made_install(&directory);
+        fs::remove_file(&made.binary).expect("remove binary");
+        let keys_path = made.root.join("trust/keys.json");
+        let external = directory.join("external-keys.json");
+        fs::copy(&keys_path, &external).expect("copy keys externally");
+        fs::remove_file(&keys_path).expect("remove real keys");
+        std::os::unix::fs::symlink(&external, &keys_path).expect("symlink owned file");
+        let root = made.root.to_str().expect("root path");
+        let output = run_install(&directory, &["--dir", root, "--uninstall", "--yes"]);
+        assert_error(&output, "uninstall_conflict", 6);
+        assert!(
+            keys_path.symlink_metadata().is_ok(),
+            "symlinked owned file must not be removed"
+        );
+        assert!(external.exists(), "external target must remain");
+        assert!(
+            made.login_unit.exists(),
+            "symlinked owned file must not remove owned login unit"
+        );
+    }
+}

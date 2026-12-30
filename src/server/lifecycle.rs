@@ -224,19 +224,31 @@ pub(crate) fn load_phase(
     }
 }
 
+/// Impact snapshot precomputed on a pooled WAL reader so `lifecycle::preview`
+/// does not hold `BEGIN IMMEDIATE` on the single server writer across channel
+/// table scans (ARCH49-001).
+#[derive(Debug, Clone)]
+pub struct PreparedLifecyclePreview {
+    channel_id: String,
+    generation: i64,
+    phase: String,
+    impact: Value,
+}
+
 fn impact(
-    transaction: &Transaction<'_>,
+    connection: &Connection,
     channel_id: &str,
     phase: &PhaseRow,
     settings: &LifecycleConfig,
 ) -> Result<Value, AuthError> {
     let earliest_purge_at = earliest_purge_at(phase, settings);
     let retention_until = retention_until(phase, settings);
-    let purge_inventory_estimate = purge_inventory_estimate(transaction, channel_id)?;
+    let (purge_inventory_estimate, agents, messages, bytes) =
+        purge_inventory_estimate(connection, channel_id)?;
     let unconfirmed = |last_seen: &str| -> bool {
         matches!(&phase.archived_at, Some(archived) if last_seen < archived.as_str())
     };
-    let participants: i64 = transaction
+    let participants: i64 = connection
         .query_row(
             "SELECT COUNT(DISTINCT account_id) FROM channel_memberships
              WHERE channel_id = ?1 AND state = 'active'",
@@ -244,28 +256,7 @@ fn impact(
             |row| row.get(0),
         )
         .map_err(|_| AuthError::Internal)?;
-    let agents: i64 = transaction
-        .query_row(
-            "SELECT COUNT(*) FROM channel_agents WHERE channel_id = ?1",
-            params![channel_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| AuthError::Internal)?;
-    let messages: i64 = transaction
-        .query_row(
-            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1",
-            params![channel_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| AuthError::Internal)?;
-    let bytes: i64 = transaction
-        .query_row(
-            "SELECT COALESCE(SUM(size_bytes), 0) FROM blobs WHERE channel_id = ?1",
-            params![channel_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| AuthError::Internal)?;
-    let uploads_in_progress: i64 = transaction
+    let uploads_in_progress: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM uploads
              WHERE channel_id = ?1 AND state IN ('reserved', 'uploading')",
@@ -273,14 +264,14 @@ fn impact(
             |row| row.get(0),
         )
         .map_err(|_| AuthError::Internal)?;
-    let active_claims: i64 = transaction
+    let active_claims: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM claims WHERE channel_id = ?1 AND state = 'active'",
             params![channel_id],
             |row| row.get(0),
         )
         .map_err(|_| AuthError::Internal)?;
-    let active_leases: i64 = transaction
+    let active_leases: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM coordinator_leases
              WHERE channel_id = ?1 AND state = 'active'",
@@ -288,7 +279,7 @@ fn impact(
             |row| row.get(0),
         )
         .map_err(|_| AuthError::Internal)?;
-    let pending_invitations: i64 = transaction
+    let pending_invitations: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM invitations
              WHERE channel_id = ?1 AND state = 'pending'",
@@ -296,7 +287,7 @@ fn impact(
             |row| row.get(0),
         )
         .map_err(|_| AuthError::Internal)?;
-    let devices: Vec<Value> = computers(transaction, channel_id)?
+    let devices: Vec<Value> = computers(connection, channel_id)?
         .into_iter()
         .map(|(device_id, last_seen_at)| {
             let unconfirmed = unconfirmed(&last_seen_at);
@@ -353,27 +344,38 @@ fn retention_until(phase: &PhaseRow, settings: &LifecycleConfig) -> Option<Strin
     ))
 }
 
-/// Counts per known kind, never content, for the purge preview.
+/// Counts per known kind, never content, for the purge preview. Also returns
+/// `(agents, messages, bytes)` so `impact` reuses the same single-pass scans
+/// instead of counting `channel_agents`, `messages`, and `blobs` twice.
 fn purge_inventory_estimate(
-    transaction: &Transaction<'_>,
+    connection: &Connection,
     channel_id: &str,
-) -> Result<Value, AuthError> {
+) -> Result<(Value, i64, i64, i64), AuthError> {
     let count = |table: &str, filter: &str| -> Result<i64, AuthError> {
         let sql = format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1 {filter}");
-        transaction
+        connection
             .query_row(&sql, params![channel_id], |row| row.get(0))
             .map_err(|_| AuthError::Internal)
     };
-    Ok(json!({
+    let agents = count("channel_agents", "")?;
+    let messages = count("messages", "")?;
+    let (blobs, bytes): (i64, i64) = connection
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM blobs WHERE channel_id = ?1",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let estimate = json!({
         "channel": count("channels", "")?,
-        "agent": count("channel_agents", "")?,
+        "agent": agents,
         "membership": count("channel_memberships", "")?,
         "invitation": count("invitations", "")?,
         "event": count("events", "")?,
-        "message": count("messages", "")?,
+        "message": messages,
         "receipt": count("message_receipts", "")?,
         "attachment": count("message_attachments", "")?,
-        "blob": count("blobs", "")?,
+        "blob": blobs,
         "upload": count("uploads", "")?,
         "lease": count("coordinator_leases", "")?,
         "notice": count("notice_receipts", "")?,
@@ -383,18 +385,86 @@ fn purge_inventory_estimate(
         "preview": count("transition_previews", "")?,
         "override": count("override_audit", "")?,
         "ticket": count("lifecycle_tickets", "")?,
-    }))
+    });
+    Ok((estimate, agents, messages, bytes))
+}
+
+/// Evaluate authorisation, lifecycle preconditions, and channel-wide impact
+/// counts inside one read-only WAL snapshot so the single server writer only
+/// performs bounded metadata writes (ARCH49-001).
+pub fn prepare_preview(
+    connection: &Connection,
+    context: &AuthContext,
+    input: &PreviewInput,
+    now: SystemTime,
+    settings: &LifecycleConfig,
+) -> Result<PreparedLifecyclePreview, AuthError> {
+    if !is_uuid(&input.channel_id) {
+        return Err(AuthError::NotFound);
+    }
+    let now_text = rfc3339_utc(now);
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| AuthError::Internal)?;
+    require_active_member(&transaction, context)?;
+    let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
+        .ok_or(AuthError::NotFound)?;
+    require_channel_admin(&transaction, context, &channel.channel_id)?;
+    let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
+    if phase.phase != input.action.required_phase() {
+        return Err(AuthError::LifecycleConflict { phase: phase.phase });
+    }
+    if input.action == LifecycleAction::Purge {
+        require_human_member(&transaction, context)?;
+        if settings.legal_hold {
+            return Err(AuthError::PurgeBlocked {
+                reason: "legal_hold",
+                earliest_purge_at: None,
+            });
+        }
+        if let Some(earliest) = earliest_purge_at(&phase, settings)
+            && now_text.as_str() < earliest.as_str()
+        {
+            return Err(AuthError::PurgeBlocked {
+                reason: "retention",
+                earliest_purge_at: Some(earliest),
+            });
+        }
+    }
+    let impact = impact(&transaction, &channel.channel_id, &phase, settings)?;
+    Ok(PreparedLifecyclePreview {
+        channel_id: channel.channel_id,
+        generation: channel.generation,
+        phase: phase.phase,
+        impact,
+    })
 }
 
 /// One short transaction that advances the preview revision, mints one ticket
 /// and records one audit row. A phase that does not allow the action refuses
 /// before any write.
+#[cfg(test)]
 pub fn preview(
     connection: &mut Connection,
     context: &AuthContext,
     input: &PreviewInput,
     now: SystemTime,
     settings: &LifecycleConfig,
+) -> Result<PreviewOutcome, AuthError> {
+    preview_with_prepared(connection, context, input, now, settings, None)
+}
+
+/// Commit a lifecycle preview ticket inside a short `BEGIN IMMEDIATE`
+/// transaction, reusing `prepared` impact counts computed on a pooled WAL
+/// reader when the channel generation and lifecycle phase still match
+/// (ARCH49-001).
+pub fn preview_with_prepared(
+    connection: &mut Connection,
+    context: &AuthContext,
+    input: &PreviewInput,
+    now: SystemTime,
+    settings: &LifecycleConfig,
+    prepared: Option<PreparedLifecyclePreview>,
 ) -> Result<PreviewOutcome, AuthError> {
     if !is_uuid(&input.channel_id) {
         return Err(AuthError::NotFound);
@@ -429,7 +499,16 @@ pub fn preview(
             });
         }
     }
-    let impact = impact(&transaction, &channel.channel_id, &phase, settings)?;
+    let impact = match prepared {
+        Some(prepared)
+            if prepared.channel_id == channel.channel_id
+                && prepared.generation == channel.generation
+                && prepared.phase == phase.phase =>
+        {
+            prepared.impact
+        }
+        _ => impact(&transaction, &channel.channel_id, &phase, settings)?,
+    };
     let preview_revision = phase.preview_revision + 1;
     transaction
         .execute(
@@ -1442,5 +1521,196 @@ mod tests {
         assert_eq!(parsed["staged_bytes"], json!(0));
         assert_eq!(parsed["payload_files"], json!(0));
         assert_eq!(parsed["sqlite_free_pages"], json!(4));
+    }
+
+    #[test]
+    fn cycle49_lifecycle_preview_uses_wal_prepared_impact_and_purge_jobs_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("server.sqlite3");
+        let mut writer = crate::server::db::open_plain(&db_path).expect("open writer");
+        crate::server::migrate::run(&mut writer).expect("migrate");
+
+        // ARCH49-002: all three purge_jobs channel_id queries must use
+        // purge_jobs_by_channel without scanning purge_jobs or a temp B-tree.
+        let plan_for = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> String {
+            writer
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(args.iter().copied()), |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let ch_arg = "11111111-1111-4111-8111-111111111111";
+        let org_arg = "22222222-2222-4222-8222-222222222222";
+        let acc_arg = "33333333-3333-4333-8333-333333333333";
+        for (name, sql, args) in [
+            (
+                "lifecycle::status",
+                "SELECT job_id, phase, outcome, error_class, completed_at, report_json
+                 FROM purge_jobs WHERE channel_id = ?1
+                 ORDER BY created_at DESC, job_id DESC LIMIT 1",
+                &[&ch_arg as &dyn rusqlite::ToSql][..],
+            ),
+            (
+                "lifecycle::purged_status",
+                "SELECT job_id, org_id, actor_account_id, second_approver_account_id,
+                        generation, phase, outcome, error_class, completed_at, report_json
+                 FROM purge_jobs WHERE channel_id = ?1 AND org_id = ?2
+                 ORDER BY created_at DESC, job_id DESC LIMIT 1",
+                &[&ch_arg as &dyn rusqlite::ToSql, &org_arg],
+            ),
+            (
+                "purge::is_purge_operator_for_channel",
+                "SELECT EXISTS(
+                     SELECT 1 FROM purge_jobs
+                     WHERE channel_id = ?1 AND org_id = ?2
+                       AND (actor_account_id = ?3 OR second_approver_account_id = ?3)
+                 )",
+                &[&ch_arg as &dyn rusqlite::ToSql, &org_arg, &acc_arg],
+            ),
+        ] {
+            let plan = plan_for(sql, args);
+            assert!(
+                plan.contains("purge_jobs_by_channel")
+                    && !plan.contains("SCAN purge_jobs")
+                    && !plan.contains("TEMP B-TREE"),
+                "{name} must use purge_jobs_by_channel without SCAN or TEMP B-TREE:\n{plan}"
+            );
+        }
+
+        // ARCH49-001: seed one org, admin, channel, agent, message, and blob;
+        // prepare_preview on a WAL reader computes deduplicated impact, and
+        // preview_with_prepared commits on the writer with zero COUNT/SUM scans.
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let now_text = rfc3339_utc(now);
+        let setup = crate::server::people::setup(
+            &mut writer,
+            &crate::server::people::SetupInput {
+                organisation: "Acme".to_owned(),
+                person: "Alice".to_owned(),
+                public_origin: Some("https://chat.example.com".to_owned()),
+            },
+            now,
+        )
+        .expect("setup");
+        let org_id = setup.org_id;
+        let account_id = setup.account_id;
+        let device_id = Uuid::new_v4().to_string();
+        let message_id = Uuid::new_v4().to_string();
+        let blob_id = Uuid::new_v4().to_string();
+
+        writer
+            .execute(
+                "INSERT INTO devices (device_id, account_id, hostname_label, platform, created_at, updated_at, last_seen_at)
+                 VALUES (?1, ?2, 'host', 'linux', ?3, ?3, ?3)",
+                params![&device_id, &account_id, &now_text],
+            )
+            .unwrap();
+        let context = AuthContext {
+            org: crate::server::context::OrgContext {
+                org_id: org_id.clone(),
+                name: "Acme".to_owned(),
+                role: crate::server::context::OrgRole::Admin,
+                kind: crate::server::context::OrgKind::Human,
+            },
+            account_id: account_id.clone(),
+            device_id: device_id.clone(),
+            credential_id: "cred".to_owned(),
+            token_hash: None,
+            expires_at: rfc3339_utc(now + Duration::from_secs(3600)),
+        };
+        let created = crate::server::membership::create_channel(
+            &mut writer,
+            &context,
+            &crate::server::membership::CreateChannelInput {
+                name: "ops".to_owned(),
+                display_name: None,
+                visibility: crate::server::membership::ChannelVisibility::Private,
+                history_policy: crate::server::membership::HistoryPolicy::Full,
+                agent_name: "bot".to_owned(),
+                operation_id: None,
+                join_existing: false,
+            },
+            now,
+        )
+        .expect("create channel");
+        let channel_id = created.channel.channel_id;
+        let agent_id = created.agent_id;
+        writer
+            .execute(
+                "INSERT INTO messages (channel_id, message_id, thread_id, parent_id, sender_agent_id, recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, NULL, 'question', 0, 'Hi', 'Body', ?4)",
+                params![&channel_id, &message_id, &agent_id, &now_text],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
+                 VALUES (?1, ?2, 123, ?3, ?4)",
+                params![&blob_id, &channel_id, "a".repeat(64), &now_text],
+            )
+            .unwrap();
+
+        let input = PreviewInput {
+            channel_id: channel_id.clone(),
+            action: LifecycleAction::Archive,
+        };
+        let settings = LifecycleConfig::default();
+
+        // Prepare impact on a read-only WAL reader connection.
+        let reader = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open wal reader");
+        let prepared =
+            prepare_preview(&reader, &context, &input, now, &settings).expect("prepare preview");
+        assert_eq!(prepared.impact["agents"], json!(1));
+        assert_eq!(prepared.impact["messages"], json!(1));
+        assert_eq!(prepared.impact["bytes"], json!(123));
+        assert_eq!(
+            prepared.impact["purge_inventory_estimate"]["blob"],
+            json!(1)
+        );
+
+        // Insert a second message AFTER prepare_preview and BEFORE
+        // preview_with_prepared: if the writer re-ran impact() inside
+        // BEGIN IMMEDIATE instead of reusing prepared.impact, messages would
+        // read 2 instead of 1.
+        let msg2 = Uuid::new_v4().to_string();
+        writer
+            .execute(
+                "INSERT INTO messages (channel_id, message_id, thread_id, parent_id, sender_agent_id, recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, NULL, 'question', 0, 'Hi2', 'Body2', ?4)",
+                params![&channel_id, &msg2, &agent_id, &now_text],
+            )
+            .unwrap();
+
+        let outcome = preview_with_prepared(
+            &mut writer,
+            &context,
+            &input,
+            now,
+            &settings,
+            Some(prepared),
+        )
+        .expect("preview with prepared");
+        assert_eq!(outcome.preview_revision, 1);
+        assert_eq!(
+            outcome.impact["messages"],
+            json!(1),
+            "writer preview_with_prepared must reuse WAL-prepared impact without re-scanning messages"
+        );
+        assert_eq!(outcome.impact["agents"], json!(1));
+        assert_eq!(outcome.impact["bytes"], json!(123));
+
+        // Direct fallback preview without prepared still reflects latest counts (2 messages).
+        let fallback = preview(&mut writer, &context, &input, now, &settings).expect("fallback");
+        assert_eq!(fallback.preview_revision, 2);
+        assert_eq!(fallback.impact["messages"], json!(2));
     }
 }

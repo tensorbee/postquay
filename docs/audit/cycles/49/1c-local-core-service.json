@@ -1,0 +1,100 @@
+{
+  "summary": "Completed Round 49 specialist pass 1c-local-core-service on /tmp/pq-audit/neon (commit 8691f52), auditing src/service.rs lines 4404..13850 in full (PendingHydration, PendingWait, UnsettledHydrations, settle_hydration, PendingUpload, PendingChecksums, hydration/evidence helpers, remote slot/timeout/auth-loss/logout/revocation-hold helpers, dispatch_async command handlers, legacy ingest/import/cutover state machines, and history preview/apply commands) and tracing execution paths into surrounding service.rs runtime loops and dependent modules (bindings.rs, messages.rs, profiles.rs, sync.rs, workers.rs, attachments.rs, retention.rs, wake.rs, legacy/import.rs, legacy/adapter.rs). All prior fixed-pending-review items in this area (including Cycle 48 CLI48-001, SC48-001, LC48B-001 and Cycle 1-47 durability, revocation-barrier, hydration, detach, and legacy cutover/import fixes) were verified directly in source with no regressions or release blockers. One confirmed P3 messaging-integrity defect (LC49C-001) was identified in PendingUpload::handle_report (src/service.rs:5621-5625), where WorkerOutcome::MessagePublished discards the returned message_id instead of checking returned == self.message_id before committing accepted and deleting local spool files.",
+  "findings": [
+    {
+      "id": "LC49C-001",
+      "title": "PendingUpload::handle_report ignores returned message_id on MessagePublished before marking accepted and deleting spool copies",
+      "category": "messaging-integrity",
+      "location": "src/service.rs:5621-5625 (PendingUpload::handle_report); related src/workers.rs:4260-4274 (parse_published/read_published)",
+      "evidence": "In src/service.rs:5621-5625, PendingUpload::handle_report handles WorkerOutcome::MessagePublished with `WorkerOutcome::MessagePublished { message_id: _, seq, replayed: _ } => self.commit_accepted(journal, files, spool_dir, seq)`. Unlike every other publish/reconciliation consumer in src/service.rs—DeferredKind::Publish (src/service.rs:18584-18590: `if returned != message_id { return failure(request_id, invalid_remote_response()); }`), apply_queue_outcomes (src/service.rs:24448-24456: `if stored_message_id != *message_id { continue; }`), and preserve_failed_queue_outcomes (src/service.rs:24197: `stored_mid == *message_id`)—PendingUpload discards `message_id` without comparing it against `self.message_id`. Upstream in src/workers.rs:4260-4274, `parse_published` / `read_published` parses `message_id` and `seq` from a 2xx POST /v1/channels/{id}/messages response without validating that `returned_message_id == request.message_id` (only `fetch_operation` at src/workers.rs:5014-5016 enforces `found == message_id`). Meanwhile, PendingUpload::handle_report explicitly validates server response invariants on UploadStatus (src/service.rs:5504-5511) and UploadCompleted (src/service.rs:5592-5599). Once `commit_accepted` runs (src/service.rs:5752-5775), it marks the outbox row `state = 'accepted'` with the returned `seq`, releases and deletes all local spool copies via `spool::release`, and clears `upload_progress`.",
+      "reproduction": "1. Stage a remote send or reply with at least one attachment so PendingAttach hands off a PendingUpload with `self.message_id = M1` and `self.operation_id = O1`.\n2. Allow UploadReserved, ChunkAccepted, and UploadCompleted to succeed so PendingUpload enters UploadPhase::Publish and submits WorkerRequest::PublishMessage.\n3. Have the remote server (or a faulty/misrouted HTTP proxy) return HTTP 200/201 with JSON `{\"message_id\": \"<M2 != M1>\", \"seq\": 99, \"replayed\": false}`.\n4. `publish_message` calls `read_published` (src/workers.rs:4333) without checking `M2 == M1` and emits `WorkerOutcome::MessagePublished { message_id: M2, seq: 99, replayed: false }`.\n5. `PendingUpload::handle_report` (src/service.rs:5621-5625) ignores `message_id: _` and calls `self.commit_accepted(..., 99)`, marking outbox operation `O1` (`message_id = M1`) as `accepted` at `remote_seq = 99` and deleting the local spool files.",
+      "root_cause": "PendingUpload::handle_report destructures `WorkerOutcome::MessagePublished { message_id: _, seq, replayed: _ }` and omits the `returned == self.message_id` identity check enforced by DeferredKind::Publish, apply_queue_outcomes, preserve_failed_queue_outcomes, and fetch_operation, while workers::read_published does not verify returned `message_id` against `request.message_id`.",
+      "impact": "If a buggy, misrouted, or compromised remote server or HTTP intermediary returns a 2xx publish response carrying another message's `message_id` and `seq`, the client falsely records the attachment send as `accepted` with the wrong `remote_seq` and irreversibly deletes the local spool attachment copies and upload progress, violating the documented receipt invariant (`src/workers.rs:4999-5000`: a receipt for another message settles nothing and must preserve the row and payload).",
+      "recommendation": "In PendingUpload::handle_report (src/service.rs:5621-5625), bind `message_id` and check `if message_id != self.message_id { return self.commit_uncertain_with_revocation(journal, sync_runtime); }` so a mismatched 2xx publish response marks the row `uncertain` (`may_have_arrived = 1`), preserves the local spool files and upload progress, and lets receipt reconciliation (`fetch_operation`, which enforces `found == message_id`) settle it safely (and honours any active S4-R3 revocation barrier). For defense-in-depth across all publish paths, also validate `returned == request.message_id` inside `read_published` (`src/workers.rs:4270-4274`), mapping a mismatch to `Err(WorkerFailure::Uncertain)`.",
+      "tradeoffs": "Treating a mismatched 2xx `message_id` as uncertain instead of accepted adds one receipt lookup (`GET /v1/operations/{id}`) on a protocol violation and keeps local spool files until reconciled, with zero cost on well-behaved servers.",
+      "verification": "Add a unit test in src/service.rs::tests feeding `WorkerOutcome::MessagePublished { message_id: other_uuid, seq: 99, replayed: false }` into `PendingUpload::handle_report` (and a worker test in src/workers.rs returning a mismatched `message_id` on 200 publish) and assert that the outbox row transitions to `uncertain` with `may_have_arrived = 1` (or held under revocation barrier), `state` is not `accepted`, and local spool files remain intact on disk and in `spool_files` / `upload_progress`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong durability and S4-R3 revocation-barrier discipline in PendingUpload (src/service.rs:4832-6150): transient SQLite write errors keep in-flight uploads in MarkUncertain/MarkAccepted/MarkHeld protected by being_sent, shutdown runs best-effort stop_on_shutdown, and revocation/logout barriers hold pre-revocation uploads even after mid-flight re-login without re-reserving or silently replaying.",
+    "Comprehensive single-writer and crash-recovery design across hydrations, legacy imports/cutovers, and local retention: UnsettledHydrations (src/service.rs:4757-4789) retries stuck hydrating rows after transient SQLite faults; settle_hydration (src/service.rs:4795-4830) pairs the readability/detach check with the state update inside one BEGIN IMMEDIATE transaction; PendingImport and PendingCutover keep expensive filesystem scans and copies off the service thread while re-checking channel_is_importable inside each commit transaction.",
+    "Well-bounded daemon concurrency and backpressure: remote_full/downloads_full/attachments_full/imports_full gates run before spawning work, local-channel commands bypass remote slot exhaustion via needs_a_remote_slot (src/service.rs:7090-7135), and channel_detach checks all three pending tables against being_sent (LC44B-001) before mutating SQLite or resetting sync_runtime.",
+    "Consistent auth-loss ranking and pending-logout/stream-auth retry machinery (src/service.rs:7400-7765) ensures transient SQLite failures never allow lower-ranked auth states or store-unlock checks to overwrite a revocation or explicit logout, and context_with_session overlays live ProfileRuntime connection status (CLI48-001)."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs (lines 4404..13850, assigned pass scope)",
+      "depth": "full",
+      "note": "Read every line from struct PendingHydration through history_apply_command/history_policy_command boundary. Verified prior fixes: LC-003/SYNC-001 (5139-5152, 5395-5401, 5636-5638), LC-004/SYNC-008/CONC-02 (6316-6490, 10100-10113, 10220-10240), LC-005/SYNC-005 (7166-7325), LC-006 (6913-6927, 7821-7827), LC-010 (6154-6170), SYNC-009 (6972), SYNC-010 (4760-4797, 6913-6927), LC31B-01 (6470-6480, 6952-6963), LC35C-01/LC36C-01 (4514, 6837, 6958, 13792), LC36C-02 (5167-5198), LC38C-01 (4849, 5120-5122, 5688-5725, 7336-7344), LC38D-01/LC39C-01/LC39C-02/LC39C-03/LC39D-01/SC39-001/LC40-001/LC40-002/LC40C-001/LC40C-002/LC40C-004/LC40D-001/LC40D-003/SC40-001/SC40-002 (4857-4862, 4964-4974, 5123-5125, 5139-5141, 5698-5782, 5810-6059, 7245-7365, 7470-7765), LC40B-001 (9300-9303, 9371-9373), LC41-001/LC41D-001/SC41-002 (4412, 4852, 5390), LC41-002/LC41C-001 (5520-5534, 5642-5690), LC41-003/LC41C-002 (7220-7330), LC42C-001 (6102-6110), LC42C-004/LC43-001/LC43C-001/LC43D-001/SC43-001/SC43-002/SC43-003/LC44-001/SC44-001 (7400-7650), LC44B-001 (9272-9283), LC45D-002/LC47D-002 (7470-7595), CLI48-001 (4498, 4681, 4700, 4710, 6677, 9778, 9898, 10025, 10134, 10277, 10315, 10378). Found LC49C-001 at 5621-5625."
+    },
+    {
+      "module": "src/service.rs (lines 1..4403 and 13851..25450, caller/callee paths)",
+      "depth": "partial",
+      "note": "Read daemon_loop, AcceptLoop, PendingAttach, history_policy/history_policy_status/run_local_policy_due_at/history_retrieve, resolve_deferred, StoreCheck, reopen_profile, profile_access/remote_profile/ready_profile, background sync/queue/purge/retirement loops, hold_after_revocation/preserve_failed_queue_outcomes/apply_queue_outcomes, and context_with_session/wait_command/start_attachment. Verified LC-008 (3601, 17327, 18049), LC-012 (618-629, 1395-1485), PQ-089 (18749-18785), LC31D-02 (18697-18725), LC35-02/LC36-01/LC36D-01 (483, 9652, 21378, 21489), LC36D-04 (20020, 20705, 23664-23703), LC36D-05 (resolve_deferred Panicked arms), LC42-001/LC42D-001/SC42-003 (24448-24505), LC42-004/LC42C-002/LC42D-002/SC42-002/LC43D-002 (24170-24295), LC42B-002 (14196-14210), SC45-002 (21350-21365), CLI48-001 (24722-24735), SC48-001 (21006-21010, 22773-22778, 22940-22945). Unit test section past line 25450 was not read."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 120..750 and 950..2300 covering set_resolved_state SAVEPOINT (verified LC48B-001 at 265-307), resolve_lifecycle_channel, detach/discard_pending_rows/export_pending, resolve_channel, bind_resolved, validate_session_context, and remote_session_target. Remaining helper/test lines not read."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 250..600 and 801..2750 covering send/reply/resolve remote staging, upload_progress queries/mutations, mark_accepted/mark_state/mark_unanswered/doubt_operation, expire_queued_excluding, hold_draft/hold_draft_archived/hold_profile_drafts_with_reason, and channel_pending_operation_ids. Remaining query/test lines not read."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 1..1760, 2500..3300, 3950..5350 covering WorkerRegistry, WorkerReply, stream auth/retry, fetch_events/fetch_snapshot/fetch_tombstone/fetch_retirements (verified SC47-001 and SC48-001 at 2882-2928, 3044-3100), publish_message/parse_published/read_published/reconcile_publish, reserve_upload/upload_chunk/download_attachment, fetch_operation, held_reason, and queue_pass. Remaining HTTP client and test lines not read."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1..2650 covering SyncRuntime state/epochs/pending_logout/pending_accepted/pending_revoked_holds, parse/apply_retirements (verified LC41B-001 at 1403-1416), ingest_events_notifying (verified SC42-001 and LC40B-001), ingest_snapshot, and record_arrival/record_answer (confirming remote replies including reply --attach record wake handled on ingest). Remaining helper/test lines not read."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1..1000 covering VerificationState, mark_hydrating/mark_verified/mark_corrupt/reconcile_hydrations/reset_hydration, cache/quarantine/temp path helpers, orphan_cache_files, clear_channel_cache_rows, and manifest/evidence validation. Remaining test lines not read."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 1..650 covering upsert_signed_in_replacing, set_observed_and_pause_channels, pause/resume/reopen profile channels, and ProfileRuntime::restore. Remaining test lines not read."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Read lines 1..350 and 550..1350 covering evaluate, local_preview_inner (confirmed local_only_history excludes unpublished legacy messages), HistoryPreviewStore, local_policy_set, and local_policy_status. Remaining lines not read."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Read lines 1..1300 covering status_block, configure, cancel_binding/channel/profile/agent, record_delivery, record_handled, record_claimed, record_session_started, apply_report, and WakeSupervisor. Remaining lines not read."
+    },
+    {
+      "module": "src/legacy/import.rs and src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Read import.rs lines 1..900 (channel_is_importable, commit_chunk, scan_share, parents_first, build_plan confirming oversized single-message run handling prevents empty-plan has_more) and adapter.rs lines 1..350. Remaining lines not read."
+    },
+    {
+      "module": "review-context/findings.md, review-context/changes.diff, docs/retention.md, tests/detach.rs",
+      "depth": "skimmed",
+      "note": "Reviewed prior findings ledger (Cycles 1-2, 17-26, 30-48), changes.diff lines 1..800, docs/retention.md in full, and tests/detach.rs lines 1..350 to ground contract expectations and verify fixed-pending-review claims."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code trace of src/service.rs lines 4404..13850 and all direct callers/callees in /tmp/pq-audit/neon (commit 8691f52).",
+    "Direct source verification of all prior fixed-pending-review finding IDs in the assigned area (Cycles 1 through 48) against /tmp/pq-audit/neon."
+  ],
+  "limitations": [
+    "Read-only static audit only: no cargo build, cargo test, clippy, runtime execution, fault injection, or live network/IPC testing could be run in this sandbox.",
+    "Review focused on domains 1, 2, 5, and 9 in src/service.rs lines 4404..13850 and their direct cross-module call paths; server, web UI, TUI, packaging, and Windows-only code paths belong to other specialist passes."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,77 @@
+{
+  "summary": "Full read-only Round 49 specialist audit of Pass 1-local-core (src/messages.rs non-test code lines 1-4914 and src/service.rs lines 1-4403, tracing execution paths into the rest of src/service.rs, src/workers.rs, src/client/http.rs, src/profiles.rs, src/bindings.rs, src/sync.rs, src/ipc/unix.rs, src/journal.rs, and schema_020/021.sql at commit 8691f52). All Cycle 48 and earlier 'fixed pending review' items in this area—including CLI48-001, SC48-001, LC-001 through LC-012, LC35-02, LC35C-01/LC36C-01, LC35D-04/LC36D-03, LC35D-05/LC36D-05, LC36-01/LC36D-01, LC36C-02, LC36D-04, LC39C-01/LC39D-01/SC39-001, LC40-002/LC40B-001/LC40C-001/LC40D-003/SC40-001/SC40-002, CONC-01, and PERF-04—were verified directly against the snapshot code and confirmed complete with no regressions or parallel gaps. Zero new actionable defects were found in this area.",
+  "findings": [],
+  "strengths": [
+    "Atomic SQLite transaction boundaries across src/messages.rs (stage_remote, publish, mark_accepted SAVEPOINT reconciliation across outbox/held_drafts/sync_quarantine, resubmit_commit re-validation, accept_held, and expire_queued_with_timestamps_excluding single-timestamp + being_sent exclusion) prevent message loss, rowid collisions, and delivery-doubt erasure.",
+    "Comprehensive S4-R3 revocation and logout barrier tracking via per-profile revocation_epochs/revocation_reasons, pending_stream_auth, pending_logout, pending_revoked_holds, pending_uncertain, and pending_accepted ensures transient SQLite or keychain failures never silently auto-replay pre-revocation or pre-logout drafts.",
+    "Strict isolation of blocking I/O off the single-threaded daemon_loop via bounded Attendants IPC reader/writer pools (MAX_SLOW_CLIENTS=32, MAX_CALLS=128), FilePool for attachment inspection/copy/checksums, per-profile WorkerRegistry threads, and Room slot reservations (MAX_PENDING_REMOTE=64, MAX_BACKGROUND_REMOTE=48, MAX_PROFILE_BACKGROUND=16).",
+    "Ordered daemon startup and shutdown in run_daemon/daemon_loop executes all fallible SQLite crash-recovery steps before IPC bind/readiness and drains unanswered remote mutations, in-flight uploads, pending holds/logouts, and client replies cleanly before exit.",
+    "Context and profile projection consistently overlays live in-memory ProfileRuntime auth/logout state onto SQLite rows (CLI47-001 and CLI48-001), preventing stale 'online' reports during transient SQLite write failures."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs (lines 1-4914, all non-test code)",
+      "depth": "full",
+      "note": "Audited end-to-end: send/reply/resolve (local and remote), stage_remote, upload progress/completion/expiry, mark_accepted/mark_state/mark_refused/mark_unanswered/doubt_operation, expire_queued_with_timestamps_excluding, barrier_for, hold_draft/hold_draft_archived/hold_agent_drafts/hold_channel_drafts/hold_retired_in_transaction/hold_older_generation/hold_profile_drafts_with_reason, queue_values, discard, resubmit_source/refuse_before_older/resubmit_commit/accept_held, inbox/thread cursor pagination with ONLY_HERE, and receipt. Verified LC35D-04/LC36D-03 in mark_membership_revoked (lines 2589-2610) and mark_archived_in_transaction (lines 2395-2416), and PERF-04 prepared caching in pending_upload_operations/settled_upload_operations/load_thread (lines 856, 1937, 4410)."
+    },
+    {
+      "module": "src/service.rs (lines 1-4403, assigned core + daemon_loop + IPC + PendingAttach)",
+      "depth": "full",
+      "note": "Audited end-to-end: ServiceError, state_dir, start/run/run_foreground, lock_after_a_stop, run_daemon, Room, daemon_loop, calls_not_begun, give_up, Attendants/Seat/AcceptLoop, all IPC client wrappers, change_lifecycle, client_read_timeout, request_at_with, validate_response, DeferredRemote/DeferredKind, and PendingAttach::poll. Verified LC35-02 startup ordering and error propagation (lines 433-480), LC-012 graceful shutdown drain/replies (lines 586-596, 1363-1444), LC-005/SYNC-005 timeout handling (lines 1070-1091, 1456-1479), LC39-01/LC41-004/LC41D-003 PendingAttach post-copy revalidation (lines 4189-4235), CLI48-001 context_with_session overlay in PendingAttach (lines 4291, 4322, 4363), and PERF-04 single running_targets query per tick (lines 1174-1185)."
+    },
+    {
+      "module": "src/service.rs (lines 4404-25600, traced execution paths outside lines 1-4403)",
+      "depth": "partial",
+      "note": "Traced all callees from lines 1-4403 and verified prior 'fixed pending review' items: PendingHydration (lines 4405-4605, CLI48-001 line 4490, LC35C-01/LC36C-01 line 4502), PendingWait (lines 4615-4703, CLI48-001 lines 4652/4675/4688), PendingUpload (lines 4800-6130, LC-003/SYNC-001 lines 5119-5142/5198-5203/5740-5742, LC36C-02 lines 5143-5197/5233, LC39C-01/LC40C-001 lines 4995/5129-5132/5807-5855/6016-6043), resume_uploads (lines 6145-6215, LC-010), PendingChecksums/check_resolution_evidence/start_hydration (lines 6381-7025, LC-004/SYNC-008/CONC-02, LC-006 lines 6919-6945, LC35C-01/LC36C-01 lines 6845/6967-6971, CLI48-001 line 6722), keep_for_a_late_result/settle_unanswered/drain_pending_revoked_holds/drain_pending_logout/drain_pending_stream_auth (lines 7315-7733, LC-005, LC40-002/LC40C-001/LC40C-004/LC40D-001/SC40-001/SC40-002), dispatch_async (lines 7735-10499, LC-006 line 7742, LC40B-001 lines 9288/9362, LC36-01/LC37-02 line 9772, CLI48-001 lines 9847/9926/10025/10112/10256/10287/10346), resolve_deferred (lines 17865-21100, LC-008 lines 17347/18106-18113, LC35D-05/LC36D-05 mutating panic arms, LC40D-003 Logout lines 18253-18430, LC39D-01/SC39-001 Publish/QueueReconcile, LC40B-001 Sync lines 20976-20985, SC48-001 Sync note_polling line 21048), reopen_profile/set_profile_connected/collect_purge_checks (lines 21349-21528, 23650-23700, LC36-01/LC36D-01), stop_departed_channel (lines 23702-23740, LC36D-04), apply_events_page/apply_snapshot_page (lines 22749-23055, SC48-001 lines 22866-22870/23027-23031), and context_with_session/queued_envelope/wait_command (lines 21849, 24729-24840, CLI48-001). Test module lines 25601-46158 not read."
+    },
+    {
+      "module": "src/workers.rs (lines 1-3200, 4200-4800)",
+      "depth": "partial",
+      "note": "Traced WorkerRegistry/WorkerReply/TokenCache/run_job/fetch_events/fetch_snapshot/publish_message/reconcile_publish/upload_* /download_attachment. Verified SC48-001 in run_job (lines 2747-2790: HTTP 429/503 emit WorkerStatus::Offline { error: 'remote_unavailable' } with last_sync: None while preserving RemotePage retry_after)."
+    },
+    {
+      "module": "src/client/http.rs (lines 1-800)",
+      "depth": "partial",
+      "note": "Traced refusal() and read_body_with_limit() (lines 130-175) to confirm non-JSON proxy 429/503 bodies normalize to Value::Null (serialized as valid JSON 'null' in RemotePage.body) so SC48-001's apply_events_page/apply_snapshot_page fallback to 'remote_unavailable' works end-to-end."
+    },
+    {
+      "module": "src/profiles.rs (lines 1-700)",
+      "depth": "partial",
+      "note": "Verified LC-001 in pause_profile_channels/resume_profile_channels (lines 514-565), RuntimeProfile::connection() (lines 354-368) used by CLI48-001, and profile_values overlay (lines 586-645)."
+    },
+    {
+      "module": "src/bindings.rs (lines 1-1000)",
+      "depth": "partial",
+      "note": "Verified LC-002 (lines 568-574), LC-009/SYNC-011 (lines 614-621, 694-715), LC35C-01/LC36C-01/LC37B-001 synchronous cache removal in detach (lines 560-574), and LC48B-001 SAVEPOINT in set_resolved_state (lines 285-320)."
+    },
+    {
+      "module": "src/sync.rs (lines 1-800)",
+      "depth": "partial",
+      "note": "Verified SyncRuntime fields, queue_revoked_hold_with_archived, allows_relogin, revocation_epochs/revocation_reasons, and reset_channel (LC40B-001 lines 699-725)."
+    },
+    {
+      "module": "src/ipc/unix.rs (lines 1-550)",
+      "depth": "partial",
+      "note": "Verified CONC-01 whole-message deadline enforcement in read_message (lines 32-69) and LC-011 private per-user fallback directory in fallback_dirs/private_runtime_dir (lines 455-518)."
+    },
+    {
+      "module": "src/schema_020.sql, src/schema_021.sql, src/journal.rs (lines 1-250)",
+      "depth": "partial",
+      "note": "Verified event_sequence triggers (message_after_its_event, event_after_its_message, event_leaves_its_message), outbox_by_operation, messages_by_recipient/messages_by_sender, held_drafts_new schema, and schema 21 drain_pending column."
+    },
+    {
+      "module": "review-context/findings.md, evidence.md, changes.diff (lines 1-800)",
+      "depth": "partial",
+      "note": "Reviewed full prior finding history through Cycle 48, verification evidence, and diff header to identify every 'fixed pending review' item in this specialist area."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code audit and end-to-end execution-path tracing across src/messages.rs, src/service.rs, src/workers.rs, src/client/http.rs, src/profiles.rs, src/bindings.rs, src/sync.rs, src/ipc/unix.rs, src/journal.rs, src/schema_020.sql, and src/schema_021.sql at commit 8691f52 (no commands, builds, or tests executed per read-only audit rules)."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: could not compile, execute cargo test/clippy/fmt, run SQLite EXPLAIN QUERY PLAN dynamically, or run live daemon/network/filesystem fault-injection tests.",
+    "Windows IPC/platform paths are unsupported in this release and were not dynamically exercised.",
+    "Non-assigned modules (server routes/storage, CLI, TUI, web frontend, packaging, and test suites) were not audited in full outside paths directly traced from src/messages.rs and src/service.rs lines 1-4403."
+  ],
+  "release_blockers": []
+}

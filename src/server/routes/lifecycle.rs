@@ -124,7 +124,31 @@ pub async fn preview(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let receiver = match runtime.writer.try_lifecycle_preview(context, input) {
+    let readers = runtime.readers.clone();
+    let lifecycle = runtime.lifecycle.clone();
+    let now = state.clock().now();
+    let read_context = context.clone();
+    let read_input = input.clone();
+    let prepared = match tokio::task::spawn_blocking(move || {
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
+        crate::server::lifecycle::prepare_preview(
+            &connection,
+            &read_context,
+            &read_input,
+            now,
+            &lifecycle,
+        )
+    })
+    .await
+    {
+        Ok(Ok(prepared)) => Some(prepared),
+        Ok(Err(error)) => return error.into_response(),
+        Err(_) => return AuthError::Internal.into_response(),
+    };
+    let receiver = match runtime
+        .writer
+        .try_lifecycle_preview(context, input, prepared)
+    {
         Ok(receiver) => receiver,
         Err(error) => return writer_error_response(error),
     };

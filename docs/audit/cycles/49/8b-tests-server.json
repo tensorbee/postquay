@@ -1,0 +1,248 @@
+{
+  "summary": "Full read-only Round 49 audit (8b-tests-server) of all 41 files in scope across tests/server*.rs (15), tests/exit_*.rs (5), tests/web.rs, tests/sync.rs, tests/operational_drills.rs, tests/backup.rs, tests/purge_job.rs, tests/retention_policy.rs, tests/support/ (9), and web/src/**/*.test.* (6) at commit 8691f52. All three fixed-pending-review findings in scope (TESTA48-001, TESTA38-001, TESTB37-003) and all previously verified TESTA* fixes remain intact and verified against source. One new low-severity defect (TESTA49-001, P4) was confirmed in web/src/pages/pages.test.tsx: the WT47-001 Channels mock omits head_seq, causing useMessages to compute from.current = NaN and request GET /channels/c-bidi/messages?after_seq=NaN, alongside next_after_seq: null, omitted Message fields, and a 409 status instead of 403 for POST /keys account_disabled. Zero release blockers found.",
+  "findings": [
+    {
+      "id": "TESTA49-001",
+      "title": "WT47-001 Channels and script-key mock fixtures diverge from server API contract, issuing after_seq=NaN",
+      "category": "testing",
+      "location": "web/src/pages/pages.test.tsx:1395-1462",
+      "evidence": "In web/src/pages/pages.test.tsx:1395-1415, answers['GET /channels/c-bidi'] omits head_seq (required as number by ChannelDetail in web/src/lib/api.ts:212-215 and always emitted by src/server/web/api.rs:1310). When <Channels channelId=\"c-bidi\" /> mounts at pages.test.tsx:1511, useMessages in web/src/pages/channels.tsx:146 executes from.current = Math.max(0, channel.head_seq - WINDOW) = Math.max(0, undefined - 200) = NaN, so readPages (channels.tsx:91) requests GET /channels/c-bidi/messages?after_seq=NaN. The real server rejects non-integer after_seq with 400 invalid_request (src/server/web/api.rs:1322-1325), but the test fetch stub (pages.test.tsx:71) strips query strings via path.split('?')[0] and silently returns the mocked page. In addition, answers['GET /channels/c-bidi/messages'] (pages.test.tsx:1416-1444) returns next_after_seq: null instead of a number (MessagePage in api.ts:246 and src/server/web/api.rs:1344) and omits sender_agent_id, sender, and recipient (Message in api.ts:226-243), while answers['POST /keys'] (pages.test.tsx:1462) returns new Refusal(409, 'account_disabled') instead of HTTP 403 (src/server/error.rs:367 maps AuthError::AccountDisabled to StatusCode::FORBIDDEN, matching pages.test.tsx:1110).",
+      "reproduction": "Inspect web/src/pages/pages.test.tsx:1395-1462 and trace <Channels channelId=\"c-bidi\" /> (line 1511) through web/src/pages/channels.tsx:146 (Math.max(0, channel.head_seq - 200) -> NaN) and channels.tsx:91 (GET /channels/c-bidi/messages?after_seq=NaN); compare against src/server/web/api.rs:1310, 1322-1325, 1344 and src/server/error.rs:367. Recording or asserting the queried URLs in asked confirms GET /channels/c-bidi/messages?after_seq=NaN is requested during the test.",
+      "root_cause": "answers in web/src/pages/pages.test.tsx:15 is typed as Record<string, () => unknown> with no per-endpoint contract typing, and the fetch mock at line 71 ignores query-string parameters completely, allowing an incomplete ChannelDetail/MessagePage/Refusal fixture to pass without error.",
+      "impact": "The WT47-001 test exercises Channels in a degenerate state (range.from = NaN, next.current = null, missing sender/recipient fields) with an invalid ?after_seq=NaN request that production rejects with 400, and tests Computers against a non-existent 409 account_disabled status. Any future extension of the test to follow/earlier pagination, writer() fallback to message.sender, or strict query validation in the fetch mock will fail or mask real regressions.",
+      "recommendation": "Update the WT47-001 fixtures in web/src/pages/pages.test.tsx:1395-1462 to match the real server contract: add head_seq: 1 to GET /channels/c-bidi (and drop the unused agent_id field if matching api.rs:1299-1305), set next_after_seq: 1 and include sender_agent_id, sender, and recipient on the message in GET /channels/c-bidi/messages, and change POST /keys to new Refusal(403, 'account_disabled'). Optionally guard the fetch stub against NaN/undefined query values so future tests fail fast if a numeric cursor is omitted.",
+      "tradeoffs": "Adding a query-parameter NaN guard in the shared fetch stub could surface other incomplete mocks if any exist, which is desirable; updating only the WT47-001 fixture has zero risk.",
+      "verification": "Run npm test in web/ after updating the fixture and assert that asked includes 'GET /channels/c-bidi/messages?after_seq=0' and no entry contains 'NaN' or 'undefined'.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Consistent SQLite concurrency hygiene across all live-server integration tests: every rusqlite connection opened against a running server configures a 5 s busy_timeout (via TestServer::open_db or explicit busy_timeout) and asserts setup/mutation writes, preventing transient SQLITE_BUSY flakes.",
+    "Deterministic process and resource lifecycle management across tests/support/ and integration suites: SpawnGuard, StartGuard, ChildGuard, SessionChild, StepGuard, UploadLauncher, UnlockOnDrop, and ResumeOnDrop ensure child daemons, servers, PTYs, and chmod-locked directories are reliably cleaned up even on panic.",
+    "Zero racy bind-and-drop port allocation across the entire audited surface: all servers bind 127.0.0.1:0 and DroppingProxy accepts pre-bound ephemeral TcpListeners via from_listener or start(..., 0).",
+    "Strong concurrency and crash-recovery oracles: Barrier::new(2) synchronizes race tests in server_tenancy.rs, server_membership.rs, and server_transfers.rs; exit_s11.rs uses deterministic SIGSTOP + wrapper gates for crash/restart drills; operational_drills.rs, backup.rs, and exit_s07..s10 cover end-to-end backup, restore, legal-hold, purge, retention, and trim invariants.",
+    "Broad web unit-test coverage (6 Vitest suites) including axe-core accessibility checks, cross-tab identity switching, passkey/password re-auth error attribution, and comprehensive Unicode bidi-control stripping across Frame, SignedIn, Computers, People, Settings, Channels, Join, and SignIn."
+  ],
+  "coverage": [
+    {
+      "module": "tests/support/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-11. Re-exports shared test support modules cleanly."
+    },
+    {
+      "module": "tests/support/server.rs",
+      "depth": "full",
+      "note": "Read lines 1-560. Verified TESTA38-001 fixed: TestServer::open_db (106-112) sets 5s busy_timeout, pin_origin/pin_origin_as (116-148) replace existing public_origin lines and assert writes. Verified TESTB37-003 (127.0.0.1:0 binding), TESTA41-002 (SpawnGuard), and continuous stderr draining via read_log (437-444)."
+    },
+    {
+      "module": "tests/support/agent.rs",
+      "depth": "full",
+      "note": "Read lines 1-273. Verified TESTA41-001 (SessionChild Drop kills and waits, preventing zombie children), BrokenPipe tolerance in run_stdin, and clean session/daemon wrappers."
+    },
+    {
+      "module": "tests/support/scratch.rs",
+      "depth": "full",
+      "note": "Read lines 1-30. Owner-only 0700 temp dirs via TempDir with explicit chmod."
+    },
+    {
+      "module": "tests/support/proxy.rs",
+      "depth": "full",
+      "note": "Read lines 1-443. Verified TESTB37-003: binds ephemeral 127.0.0.1:0 via from_listener/start; bounded IO_TIMEOUT and clean shutdown on Drop."
+    },
+    {
+      "module": "tests/support/leak.rs",
+      "depth": "full",
+      "note": "Read lines 1-14. Secret-leak assertion helper checked."
+    },
+    {
+      "module": "tests/support/skip.rs",
+      "depth": "full",
+      "note": "Read lines 1-15. Explicit opt-in/platform skip helper checked."
+    },
+    {
+      "module": "tests/support/host.rs",
+      "depth": "full",
+      "note": "Read lines 1-216. Verified TESTA41-003 intact: StepGuard kills/waits child on unwind and run_in_with_stdin tolerates BrokenPipe."
+    },
+    {
+      "module": "tests/support/terminal.rs",
+      "depth": "full",
+      "note": "Read lines 1-120. Verified concurrent stdout/stderr/PTY master draining (TESTB40-002), parent slave-FD drop, and 20s bounded timeout with kill+wait."
+    },
+    {
+      "module": "tests/server.rs",
+      "depth": "full",
+      "note": "Read lines 1-954. Verified TESTA40-002 (ChildGuard + bounded wait_timeout), TESTA41-002 (StartGuard), and TESTB37-003 (127.0.0.1:0). Direct SQLite opens without busy_timeout occur only when server is not running."
+    },
+    {
+      "module": "tests/server_tenancy.rs",
+      "depth": "full",
+      "note": "Read lines 1-770. Verified TESTA40-004 (Barrier::new(2)) and strong tenancy/device/org-isolation assertions."
+    },
+    {
+      "module": "tests/server_membership.rs",
+      "depth": "full",
+      "note": "Read lines 1-986. Verified TESTA40-004 (3 Barrier::new(2) concurrency tests) and membership/invite/role invariants."
+    },
+    {
+      "module": "tests/server_sync.rs",
+      "depth": "full",
+      "note": "Read lines 1-412. Verified TESTA42-002 intact (seed_escaped_message uses TransactionBehavior::Immediate with 5s busy_timeout)."
+    },
+    {
+      "module": "tests/server_messages.rs",
+      "depth": "full",
+      "note": "Read lines 1-1686. Verified kind/parent/actor, attribution, idempotency, and session assertions; live DB opens configure 5s busy_timeout."
+    },
+    {
+      "module": "tests/server_uploads.rs",
+      "depth": "full",
+      "note": "Read lines 1-1672. Verified resumable upload, quota, eviction, and revoked download recheck (<= 20 MiB vs 16 MiB RECHECK_BYTES in src/server/uploads.rs:41)."
+    },
+    {
+      "module": "tests/server_claims.rs",
+      "depth": "full",
+      "note": "Read lines 1-1034. Verified lease fencing, expiry, and uncertain effect promotion/resolution tests; live DB opens use 5s busy_timeout."
+    },
+    {
+      "module": "tests/server_coordination.rs",
+      "depth": "full",
+      "note": "Read lines 1-1123. Verified coordinator grant/request/release/acknowledge, stale_revision, and policy assertions."
+    },
+    {
+      "module": "tests/server_transitions.rs",
+      "depth": "full",
+      "note": "Read lines 1-1373. Verified preview/offer/request/accept/decline/cancel/leave/override transition invariants."
+    },
+    {
+      "module": "tests/server_transfers.rs",
+      "depth": "full",
+      "note": "Read lines 1-2805. Verified TESTA40-004 (Barrier::new(2)), handover_required, effect_uncertain, account-leave, and override assertions."
+    },
+    {
+      "module": "tests/server_lifecycle.rs",
+      "depth": "full",
+      "note": "Read lines 1-1807. Verified channel archive/restore/purge lifecycle state machine and approval workflows."
+    },
+    {
+      "module": "tests/server_purge.rs",
+      "depth": "full",
+      "note": "Read lines 1-2108. Verified TESTA40-003 intact (UnlockOnDrop restores directory permissions on unwind) and purge job/tombstone/legal-hold coverage."
+    },
+    {
+      "module": "tests/server_retention.rs",
+      "depth": "full",
+      "note": "Read lines 1-736. Verified retention policy bounds, legal hold refusal, and live DB busy_timeout."
+    },
+    {
+      "module": "tests/server_trim.rs",
+      "depth": "full",
+      "note": "Read lines 1-988. Verified trim preview/start/cancel/restart recovery and retired thread invariants."
+    },
+    {
+      "module": "tests/server_stream.rs",
+      "depth": "full",
+      "note": "Read lines 1-494. Verified WebSocket /v1/events auth, chunked ready frames, close codes, and content-free hint assertions."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "full",
+      "note": "Read lines 1-1073. Verified TESTA38-001 fixed at lines 365-384 (5s busy_timeout + .expect() on DB mutations) and full S07 lifecycle/purge exit checks."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "full",
+      "note": "Read lines 1-1218. Verified TESTA38-001 fixed at lines 732-751 (5s busy_timeout + .expect()) and S08 retention/trim/export exit checks."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "full",
+      "note": "Read lines 1-1873. Verified TESTA38-001 fixed at lines 739-752 (5s busy_timeout + .expect()) and S09 backup/restore/deletion-reapplication checks."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read lines 1-572. Verified TESTA37-02 intact (verify_bundle validates bundle integrity, hashes, and manifest) and S10 operator workflow checks."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read lines 1-851. Verified TESTA37-01/TESTA38-002 intact (deterministic SIGSTOP + ResumeOnDrop + gated wrapper + KillChildOnDrop)."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read lines 1-1641. Verified TESTA38-003 intact (web_approvals_attachments_and_setup_security_surfaces including PTY-guarded setup flow with StopChild) and 5s busy_timeout on all direct DB opens."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "full",
+      "note": "Read lines 1-1464. Verified TESTB37-003 (ephemeral proxy/server binding), WebSocket fallback/polling, snapshot rebuild, and outbox/queue durability tests."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "Read lines 1-1355. Verified TESTA38-001 fixed at lines 711-735 (5s busy_timeout + .expect()) and TESTA42-001 intact (UploadLauncher guard)."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "Read lines 1-1389. Verified backup create/verify/restore/deletions tests, tamper checks, and 5s busy_timeout on live DB opens."
+    },
+    {
+      "module": "tests/purge_job.rs",
+      "depth": "full",
+      "note": "Read lines 1-501. Verified purge job state machine, resumability, legal-hold interruption, and tombstone guarantees."
+    },
+    {
+      "module": "tests/retention_policy.rs",
+      "depth": "full",
+      "note": "Read lines 1-805. Verified retention floor calculation, override/policy validation, and trim interaction tests."
+    },
+    {
+      "module": "web/src/pages/pages.test.tsx",
+      "depth": "full",
+      "note": "Read lines 1-1534. Verified TESTA48-001 fixed at lines 1464-1479 (Frame renders stripped AcmeCorp and Signed in as AlexAdmin; SignedIn switched banner renders You are now AlexAdmin at AcmeCorp.). Identified TESTA49-001 (P4) in WT47-001 mock fixtures at lines 1395-1462."
+    },
+    {
+      "module": "web/src/lib/threads.test.ts",
+      "depth": "full",
+      "note": "Read lines 1-85. Verified thread grouping, ordering, coalesced batching, and missing-root detection tests."
+    },
+    {
+      "module": "web/src/lib/session.test.ts",
+      "depth": "full",
+      "note": "Read lines 1-156. Verified cross-tab identity sync, BroadcastChannel/storage fallback, and sign-out event handling tests."
+    },
+    {
+      "module": "web/src/lib/utils.test.ts",
+      "depth": "full",
+      "note": "Read lines 1-15. Verified stripBidi and helper unit tests."
+    },
+    {
+      "module": "web/src/lib/clipboard.test.ts",
+      "depth": "full",
+      "note": "Read lines 1-17. Verified clipboard writeText and fallback behavior tests."
+    },
+    {
+      "module": "web/src/lib/approvals.test.ts",
+      "depth": "full",
+      "note": "Read lines 1-33. Verified approval countdown/formatting helper tests."
+    }
+  ],
+  "checks_run": [
+    "Static read-only line-by-line review of all 41 test and test-support files in scope under /tmp/pq-audit/neon (commit 8691f52)",
+    "Cross-reference verification of web/src/pages/pages.test.tsx mocks against web/src/pages/channels.tsx, web/src/pages/computers.tsx, web/src/lib/api.ts, web/src/main.tsx, src/server/web/api.rs, and src/server/error.rs",
+    "Cross-reference verification of download revocation threshold in tests/server_uploads.rs against src/server/uploads.rs",
+    "Direct code-level verification of all fixed-pending-review findings in scope (TESTA48-001, TESTA38-001, TESTB37-003) and previously verified TESTA* fixes from review-context/findings.md"
+  ],
+  "limitations": [
+    "Strictly read-only audit sandbox: no cargo test, vitest, clippy, or runtime timing/flake stress execution was performed; runtime pass/fail status relies on review-context/evidence.md plus static code-path tracing.",
+    "Platform-specific macOS and Windows test execution was not run in this read-only audit."
+  ],
+  "release_blockers": []
+}

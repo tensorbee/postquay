@@ -71,6 +71,9 @@ beforeEach(() => {
     'fetch',
     async (url: string, { method, body }: { method: string; body?: string }) => {
       const path = url.replace('/web/api', '')
+      if (/[?&][^=]+=(?:NaN|undefined)(?:&|$)/.test(path)) {
+        throw new Error(`invalid query parameter in test request: ${method} ${path}`)
+      }
       asked.push(`${method} ${path}`)
       if (body !== undefined) sent.push(String(body))
       const answer = await answers[`${method} ${path.split('?')[0]}`]?.()
@@ -1399,9 +1402,9 @@ test('WT47-001: script key, passkey, person, org, and attribution labels strip b
     phase: 'open',
     role: 'admin',
     visibility: 'private',
+    head_seq: 1,
     agents: [
       {
-        agent_id: 'ag-1',
         name: 'agent-1',
         person: 'Roster\u202eOwner',
         state: 'active',
@@ -1415,6 +1418,9 @@ test('WT47-001: script key, passkey, person, org, and attribution labels strip b
         seq: 1,
         thread_id: 'm-1',
         parent_id: null,
+        sender_agent_id: 'ag-1',
+        sender: 'agent-1',
+        recipient: null,
         kind: 'question',
         subject: 'Hello',
         body: 'World',
@@ -1428,7 +1434,7 @@ test('WT47-001: script key, passkey, person, org, and attribution labels strip b
         attachments: [],
       },
     ],
-    next_after_seq: null,
+    next_after_seq: 1,
     has_more: false,
     visible_from_seq: 1,
     head_seq: 1,
@@ -1450,7 +1456,7 @@ test('WT47-001: script key, passkey, person, org, and attribution labels strip b
       { organisation_id: 'o-2', name: 'Other\u2066Org' },
     ],
   })
-  answers['POST /keys'] = () => new Refusal(409, 'account_disabled')
+  answers['POST /keys'] = () => new Refusal(403, 'account_disabled')
 
   // TESTA48-001: Frame renders stripped me.organisation and me.name.
   const v0 = render(
@@ -1507,6 +1513,8 @@ test('WT47-001: script key, passkey, person, org, and attribution labels strip b
   window.history.replaceState(null, '', '/channels/c-bidi')
   const v4 = render(<Channels channelId="c-bidi" />)
   await screen.findByText(/agent-1 \(RosterOwner\)/)
+  expect(asked).toContain('GET /channels/c-bidi/messages?after_seq=0')
+  expect(asked.some((req) => req.includes('NaN') || req.includes('undefined'))).toBe(false)
   expect(screen.queryByText(/Roster\u202eOwner/)).toBeNull()
   const threadBtn = await screen.findByRole('button', { name: /Hello/ })
   fireEvent.click(threadBtn)

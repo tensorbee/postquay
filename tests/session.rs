@@ -16,9 +16,29 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-fn home() -> PathBuf {
+struct TempHome(PathBuf);
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn home() -> TempHome {
     let id = Uuid::new_v4().to_string();
-    scratch::dir(format!("pq-session-{}-{}", std::process::id(), &id[..8]))
+    TempHome(scratch::dir(format!(
+        "pq-session-{}-{}",
+        std::process::id(),
+        &id[..8]
+    )))
 }
 
 fn command(home: &Path, args: &[&str]) -> Command {
@@ -222,7 +242,7 @@ const PRINT_HANDLE: &str = "python3 -c 'import mmap; print(mmap.mmap(3, 4096, mm
 #[test]
 fn a_session_reaches_commands_of_programs_that_close_the_handle() {
     let home = home();
-    let _service = start(&home);
+    let mut service = start(&home);
     wait_ready(&home);
     let root = workspace(&home);
     let binding = prepare(&home, "cleanroom", "infra", &root);
@@ -269,6 +289,10 @@ fn a_session_reaches_commands_of_programs_that_close_the_handle() {
     let listed = stranger(&["channel", "list", "--all"]);
     assert!(listed.contains("cleanroom"), "{listed}");
     assert!(!home.join(format!("r{launcher}")).exists());
+    let stop = run(&home, &["service", "stop"]);
+    assert!(stop.status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
 }
 
 struct SessionHandle {

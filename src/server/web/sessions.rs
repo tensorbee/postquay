@@ -123,7 +123,7 @@ fn internal<T>(result: rusqlite::Result<T>) -> Result<T, AuthError> {
     result.map_err(|_| AuthError::Internal)
 }
 
-fn begin(connection: &mut Connection) -> Result<Transaction<'_>, AuthError> {
+pub(crate) fn begin(connection: &mut Connection) -> Result<Transaction<'_>, AuthError> {
     internal(connection.transaction_with_behavior(TransactionBehavior::Immediate))
 }
 
@@ -153,6 +153,10 @@ const PRUNE_EXPIRED_WEB_SESSIONS_SQL: &str = "DELETE FROM web_sessions WHERE row
 const PRUNE_EXPIRED_CHALLENGES_SQL: &str = "DELETE FROM passkey_challenges WHERE rowid IN (
          SELECT rowid FROM passkey_challenges WHERE expires_at < ?1
          ORDER BY expires_at LIMIT 100)";
+
+const PRUNE_EXCESS_CHALLENGES_SQL: &str = "DELETE FROM passkey_challenges WHERE rowid IN (
+         SELECT rowid FROM passkey_challenges WHERE account_id IS ?1
+         ORDER BY rowid DESC LIMIT 100 OFFSET ?2)";
 
 const PRUNE_EXPIRED_WEB_LINKS_SQL: &str = "DELETE FROM web_links WHERE rowid IN (
          SELECT rowid FROM web_links WHERE expires_at < ?1
@@ -310,23 +314,42 @@ pub fn sign_out(
     Ok(())
 }
 
-/// End the session that a new one of the same browser replaces.
-pub fn replace(
-    connection: &mut Connection,
+/// End the session that a new one of the same browser replaces inside the
+/// caller's `BEGIN IMMEDIATE` transaction in one atomic statement (ARCH49-003).
+pub(crate) fn replace_in(
+    transaction: &Transaction<'_>,
     old: &[u8; 32],
     new: &NewSession,
     now: SystemTime,
 ) -> Result<(), AuthError> {
     let new = hash_secret(&new.session);
     // Another person's downloads end with their session.
-    internal(connection.execute(
-        "UPDATE web_sessions SET replaced_by = ?1
-         WHERE session_hash = ?2 AND revoked_at IS NULL
-           AND (account_id, org_id) =
-               (SELECT account_id, org_id FROM web_sessions WHERE session_hash = ?1)",
-        params![new.as_slice(), old.as_slice()],
+    internal(transaction.execute(
+        "UPDATE web_sessions
+         SET replaced_by = CASE
+                 WHEN (account_id, org_id) =
+                      (SELECT account_id, org_id FROM web_sessions WHERE session_hash = ?1)
+                 THEN ?1
+                 ELSE replaced_by
+             END,
+             revoked_at = ?2
+         WHERE session_hash = ?3 AND revoked_at IS NULL",
+        params![new.as_slice(), rfc3339_utc(now), old.as_slice()],
     ))?;
-    sign_out(connection, old, now)
+    Ok(())
+}
+
+/// End the session that a new one of the same browser replaces.
+#[cfg(test)]
+pub fn replace(
+    connection: &mut Connection,
+    old: &[u8; 32],
+    new: &NewSession,
+    now: SystemTime,
+) -> Result<(), AuthError> {
+    let transaction = begin(connection)?;
+    replace_in(&transaction, old, new, now)?;
+    internal(transaction.commit())
 }
 
 /// Whether what this session began may go on: it is valid, or the one that
@@ -350,29 +373,23 @@ pub fn goes_on(
     lookup_hash(connection, &newest, now).map(|_| ())
 }
 
-/// Make a random value for a passkey to sign once.
-pub fn new_challenge(
-    connection: &mut Connection,
+fn new_challenge_in(
+    transaction: &Transaction<'_>,
     purpose: ChallengePurpose,
     account_id: Option<&str>,
     subject: Option<&str>,
     now: SystemTime,
 ) -> Result<String, AuthError> {
     let challenge = random();
-    internal(connection.execute(PRUNE_EXPIRED_CHALLENGES_SQL, params![rfc3339_utc(now)]))?;
+    internal(transaction.execute(PRUNE_EXPIRED_CHALLENGES_SQL, params![rfc3339_utc(now)]))?;
     // Only the newest are kept: for one person, or for everyone signing in.
     let keep = if account_id.is_some() {
         MAX_CHALLENGES_PER_PERSON
     } else {
         MAX_SIGN_IN_CHALLENGES
     };
-    internal(connection.execute(
-        "DELETE FROM passkey_challenges WHERE rowid IN (
-             SELECT rowid FROM passkey_challenges WHERE account_id IS ?1
-             ORDER BY rowid DESC LIMIT -1 OFFSET ?2)",
-        params![account_id, keep - 1],
-    ))?;
-    internal(connection.execute(
+    internal(transaction.execute(PRUNE_EXCESS_CHALLENGES_SQL, params![account_id, keep - 1]))?;
+    internal(transaction.execute(
         "INSERT INTO passkey_challenges (challenge_hash, purpose, account_id, subject, expires_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
@@ -384,6 +401,21 @@ pub fn new_challenge(
         ],
     ))?;
     Ok(challenge.to_string())
+}
+
+/// Make a random value for a passkey to sign once inside one `BEGIN IMMEDIATE`
+/// transaction so prune, cap, and insert share a single fsync (ARCH49-003).
+pub fn new_challenge(
+    connection: &mut Connection,
+    purpose: ChallengePurpose,
+    account_id: Option<&str>,
+    subject: Option<&str>,
+    now: SystemTime,
+) -> Result<String, AuthError> {
+    let transaction = begin(connection)?;
+    let challenge = new_challenge_in(&transaction, purpose, account_id, subject, now)?;
+    internal(transaction.commit())?;
+    Ok(challenge)
 }
 
 /// Spend a challenge. It must have been made for exactly this purpose, person
@@ -482,14 +514,15 @@ pub fn start_registration(
     who: &Registrant,
     now: SystemTime,
 ) -> Result<RegistrationStart, AuthError> {
-    let person = registrant(connection, who, now)?;
-    let (handle, name): (String, String) = internal(connection.query_row(
+    let transaction = begin(connection)?;
+    let person = registrant(&transaction, who, now)?;
+    let (handle, name): (String, String) = internal(transaction.query_row(
         "SELECT subject, COALESCE(username, subject) FROM accounts WHERE account_id = ?1",
         params![person.account_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ))?;
     let existing = {
-        let mut statement = internal(connection.prepare(
+        let mut statement = internal(transaction.prepare(
             "SELECT credential_id FROM passkeys
              WHERE account_id = ?1 AND org_id = ?2",
         ))?;
@@ -498,13 +531,14 @@ pub fn start_registration(
         )?;
         internal(rows.collect::<Result<_, _>>())?
     };
-    let challenge = new_challenge(
-        connection,
+    let challenge = new_challenge_in(
+        &transaction,
         ChallengePurpose::Register,
         Some(&person.account_id),
         Some(&person.subject),
         now,
     )?;
+    internal(transaction.commit())?;
     Ok(RegistrationStart {
         challenge,
         user_id: hash_secret(&format!("{}:{}", person.org_id, person.account_id)),
@@ -607,41 +641,38 @@ fn save_password(
     Ok(())
 }
 
-/// Save the password chosen on a link's page and sign this browser in. A reset
-/// link replaces every earlier passkey and password.
-pub fn join_with_password(
-    connection: &mut Connection,
+pub(crate) fn join_with_password_in(
+    transaction: &Transaction<'_>,
     code: Zeroizing<String>,
     hash: &str,
     now: SystemTime,
 ) -> Result<NewSession, AuthError> {
     let now_text = rfc3339_utc(now);
-    let transaction = begin(connection)?;
-    let person = registrant(&transaction, &Registrant::Invite(code), now)?;
+    let person = registrant(transaction, &Registrant::Invite(code), now)?;
     // Replacing a password always ends the browsers the old one opened and the
     // links it made.
     if person.replaces {
-        forget_ways_in(&transaction, &person.org_id, &person.account_id, &now_text)?;
-    } else if passwords::of(&transaction, &person.org_id, &person.account_id)?.is_some() {
+        forget_ways_in(transaction, &person.org_id, &person.account_id, &now_text)?;
+    } else if passwords::of(transaction, &person.org_id, &person.account_id)?.is_some() {
         end_browsers(
-            &transaction,
+            transaction,
             &person.org_id,
             &person.account_id,
             None,
             &now_text,
         )?;
-        end_computer_links(&transaction, &person.org_id, &person.account_id, &now_text)?;
+        end_computer_links(transaction, &person.org_id, &person.account_id, &now_text)?;
     }
     save_password(
-        &transaction,
+        transaction,
         &person.org_id,
         &person.account_id,
         hash,
         &now_text,
     )?;
-    spend_invite(&transaction, &person, &now_text)?;
+    spend_invite(transaction, &person, &now_text)?;
     tenancy::write_audit(
-        &transaction,
+        transaction,
         &person.org_id,
         Some(&person.account_id),
         if person.replaces {
@@ -653,7 +684,20 @@ pub fn join_with_password(
         None,
         &now_text,
     )?;
-    let session = open_for_password(&transaction, &person.org_id, &person.account_id, now)?;
+    open_for_password(transaction, &person.org_id, &person.account_id, now)
+}
+
+/// Save the password chosen on a link's page and sign this browser in. A reset
+/// link replaces every earlier passkey and password.
+#[cfg(test)]
+pub fn join_with_password(
+    connection: &mut Connection,
+    code: Zeroizing<String>,
+    hash: &str,
+    now: SystemTime,
+) -> Result<NewSession, AuthError> {
+    let transaction = begin(connection)?;
+    let session = join_with_password_in(&transaction, code, hash, now)?;
     internal(transaction.commit())?;
     Ok(session)
 }
@@ -675,19 +719,28 @@ fn open_for_password(
     )
 }
 
+pub(crate) fn sign_in_with_password_in(
+    transaction: &Transaction<'_>,
+    checked: &Saved,
+    now: SystemTime,
+) -> Result<NewSession, AuthError> {
+    if !passwords::is_current(transaction, checked)? {
+        return Err(AuthError::WrongPassword);
+    }
+    // Refuses anyone who is no longer an active member.
+    people::org_context(transaction, &checked.org_id, &checked.account_id)?;
+    open_for_password(transaction, &checked.org_id, &checked.account_id, now)
+}
+
 /// Open a browser session for a password that was just checked.
+#[cfg(test)]
 pub fn sign_in_with_password(
     connection: &mut Connection,
     checked: &Saved,
     now: SystemTime,
 ) -> Result<NewSession, AuthError> {
     let transaction = begin(connection)?;
-    if !passwords::is_current(&transaction, checked)? {
-        return Err(AuthError::WrongPassword);
-    }
-    // Refuses anyone who is no longer an active member.
-    people::org_context(&transaction, &checked.org_id, &checked.account_id)?;
-    let session = open_for_password(&transaction, &checked.org_id, &checked.account_id, now)?;
+    let session = sign_in_with_password_in(&transaction, checked, now)?;
     internal(transaction.commit())?;
     Ok(session)
 }
@@ -772,10 +825,8 @@ pub fn approve_with_password(
     Ok(view)
 }
 
-/// Save a passkey and sign this browser in. A reset link replaces every earlier
-/// passkey and password and ends every browser session they opened.
-pub fn finish_registration(
-    connection: &mut Connection,
+pub(crate) fn finish_registration_in(
+    transaction: &Transaction<'_>,
     who: &Registrant,
     passkey: &NewPasskey,
     label: &str,
@@ -783,10 +834,9 @@ pub fn finish_registration(
 ) -> Result<NewSession, AuthError> {
     let label = people::clean_name(label, MAX_PASSKEY_LABEL)?;
     let now_text = rfc3339_utc(now);
-    let transaction = begin(connection)?;
-    let person = registrant(&transaction, who, now)?;
+    let person = registrant(transaction, who, now)?;
     spend_challenge(
-        &transaction,
+        transaction,
         &passkey.challenge,
         ChallengePurpose::Register,
         Some(&person.account_id),
@@ -794,7 +844,7 @@ pub fn finish_registration(
         now,
     )?;
     if person.replaces {
-        forget_ways_in(&transaction, &person.org_id, &person.account_id, &now_text)?;
+        forget_ways_in(transaction, &person.org_id, &person.account_id, &now_text)?;
     }
     let count: i64 = internal(transaction.query_row(
         "SELECT COUNT(*) FROM passkeys
@@ -827,9 +877,9 @@ pub fn finish_registration(
     if added != 1 {
         return Err(AuthError::PasskeyRejected);
     }
-    spend_invite(&transaction, &person, &now_text)?;
+    spend_invite(transaction, &person, &now_text)?;
     tenancy::write_audit(
-        &transaction,
+        transaction,
         &person.org_id,
         Some(&person.account_id),
         if person.replaces {
@@ -841,15 +891,29 @@ pub fn finish_registration(
         None,
         &now_text,
     )?;
-    let device_id = browser_device(&transaction, &person.org_id, &person.account_id, &now_text)?;
-    let session = new_session(
-        &transaction,
+    let device_id = browser_device(transaction, &person.org_id, &person.account_id, &now_text)?;
+    new_session(
+        transaction,
         &person.org_id,
         &person.account_id,
         &device_id,
         Opened::Passkey(&passkey_id),
         now,
-    )?;
+    )
+}
+
+/// Save a passkey and sign this browser in. A reset link replaces every earlier
+/// passkey and password and ends every browser session they opened.
+#[cfg(test)]
+pub fn finish_registration(
+    connection: &mut Connection,
+    who: &Registrant,
+    passkey: &NewPasskey,
+    label: &str,
+    now: SystemTime,
+) -> Result<NewSession, AuthError> {
+    let transaction = begin(connection)?;
+    let session = finish_registration_in(&transaction, who, passkey, label, now)?;
     internal(transaction.commit())?;
     Ok(session)
 }
@@ -899,6 +963,40 @@ fn check_assertion(
     Ok(signed)
 }
 
+pub(crate) fn sign_in_in(
+    transaction: &Transaction<'_>,
+    assertion: &Assertion,
+    site: &Site,
+    now: SystemTime,
+) -> Result<NewSession, AuthError> {
+    spend_challenge(
+        transaction,
+        &assertion.challenge,
+        ChallengePurpose::SignIn,
+        None,
+        None,
+        now,
+    )?;
+    let signed = check_assertion(transaction, assertion, site, now)?;
+    // Refuses anyone who is no longer an active member.
+    people::org_context(transaction, &signed.org_id, &signed.account_id)?;
+    let device_id = browser_device(
+        transaction,
+        &signed.org_id,
+        &signed.account_id,
+        &rfc3339_utc(now),
+    )?;
+    new_session(
+        transaction,
+        &signed.org_id,
+        &signed.account_id,
+        &device_id,
+        Opened::Passkey(&signed.passkey_id),
+        now,
+    )
+}
+
+#[cfg(test)]
 pub fn sign_in(
     connection: &mut Connection,
     assertion: &Assertion,
@@ -906,31 +1004,7 @@ pub fn sign_in(
     now: SystemTime,
 ) -> Result<NewSession, AuthError> {
     let transaction = begin(connection)?;
-    spend_challenge(
-        &transaction,
-        &assertion.challenge,
-        ChallengePurpose::SignIn,
-        None,
-        None,
-        now,
-    )?;
-    let signed = check_assertion(&transaction, assertion, site, now)?;
-    // Refuses anyone who is no longer an active member.
-    people::org_context(&transaction, &signed.org_id, &signed.account_id)?;
-    let device_id = browser_device(
-        &transaction,
-        &signed.org_id,
-        &signed.account_id,
-        &rfc3339_utc(now),
-    )?;
-    let session = new_session(
-        &transaction,
-        &signed.org_id,
-        &signed.account_id,
-        &device_id,
-        Opened::Passkey(&signed.passkey_id),
-        now,
-    )?;
+    let session = sign_in_in(&transaction, assertion, site, now)?;
     internal(transaction.commit())?;
     Ok(session)
 }
@@ -1019,15 +1093,12 @@ pub fn create_link(
     Ok(code)
 }
 
-/// Spend the code and open a view-only session. A browser that is already signed
-/// in as this person keeps that session and gets nothing new.
-pub fn redeem_link(
-    connection: &mut Connection,
+pub(crate) fn redeem_link_in(
+    transaction: &Transaction<'_>,
     code: &str,
     current: Option<&WebSession>,
     now: SystemTime,
 ) -> Result<Option<NewSession>, AuthError> {
-    let transaction = begin(connection)?;
     let row: Option<(String, String, String, String)> = internal(
         transaction
             .query_row(
@@ -1043,7 +1114,7 @@ pub fn redeem_link(
         return Err(AuthError::InviteExpired);
     }
     // Refuses anyone whose organisation membership is disabled or removed.
-    people::org_context(&transaction, &org_id, &account_id)?;
+    people::org_context(transaction, &org_id, &account_id)?;
     let device_active: bool = internal(transaction.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM devices d
@@ -1062,18 +1133,31 @@ pub fn redeem_link(
             && session.context.account_id == account_id
             && session.context.org.org_id == org_id
     });
-    let session = if keeps {
-        None
+    if keeps {
+        Ok(None)
     } else {
-        Some(new_session(
-            &transaction,
+        Ok(Some(new_session(
+            transaction,
             &org_id,
             &account_id,
             &device_id,
             Opened::Link,
             now,
-        )?)
-    };
+        )?))
+    }
+}
+
+/// Spend the code and open a view-only session. A browser that is already signed
+/// in as this person keeps that session and gets nothing new.
+#[cfg(test)]
+pub fn redeem_link(
+    connection: &mut Connection,
+    code: &str,
+    current: Option<&WebSession>,
+    now: SystemTime,
+) -> Result<Option<NewSession>, AuthError> {
+    let transaction = begin(connection)?;
+    let session = redeem_link_in(&transaction, code, current, now)?;
     internal(transaction.commit())?;
     Ok(session)
 }
@@ -1935,12 +2019,7 @@ mod tests {
                 && !p_chal.contains("SCAN passkey_challenges"),
             "PRUNE_EXPIRED_CHALLENGES_SQL must use passkey_challenges_by_expiry:\n{p_chal}"
         );
-        let p_cap = plan_for(
-            "DELETE FROM passkey_challenges WHERE rowid IN (
-                 SELECT rowid FROM passkey_challenges WHERE account_id IS ?1
-                 ORDER BY rowid DESC LIMIT -1 OFFSET ?2)",
-            &[&Some(acc), &offset],
-        );
+        let p_cap = plan_for(PRUNE_EXCESS_CHALLENGES_SQL, &[&Some(acc), &offset]);
         assert!(
             p_cap.contains("passkey_challenges_by_account")
                 && !p_cap.contains("SCAN passkey_challenges")
@@ -1970,5 +2049,218 @@ mod tests {
             p_rm_pk.contains("web_sessions_by_account") && !p_rm_pk.contains("SCAN web_sessions"),
             "REVOKE_PASSKEY_SESSIONS_SQL must use web_sessions_by_account:\n{p_rm_pk}"
         );
+    }
+
+    #[test]
+    fn cycle49_challenges_and_session_replacement_commit_atomically_in_one_tx() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("sessions.sqlite3");
+        let mut writer = crate::server::db::open_plain(&db_path).expect("writer");
+        crate::server::migrate::run(&mut writer).expect("migrate");
+        let observer = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("observer");
+        let data_version = |conn: &Connection| -> i64 {
+            conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+                .expect("data_version")
+        };
+
+        // Seed an org, account, and invite.
+        let outcome = people::setup(
+            &mut writer,
+            &SetupInput {
+                organisation: "Acme".to_owned(),
+                person: "Alex".to_owned(),
+                public_origin: Some("https://chat.example.com".to_owned()),
+            },
+            at(10),
+        )
+        .expect("setup");
+
+        // Seed expired and excess sign-in challenges so prune + cap + insert all execute.
+        for i in 0..3 {
+            writer
+                .execute(
+                    "INSERT INTO passkey_challenges (challenge_hash, purpose, account_id, subject, expires_at)
+                     VALUES (?1, 'sign_in', NULL, NULL, ?2)",
+                    params![hash_secret(&format!("exp-{i}")).as_slice(), rfc3339_utc(at(5))],
+                )
+                .unwrap();
+        }
+        for i in 0..(MAX_CHALLENGES_PER_PERSON + 2) {
+            writer
+                .execute(
+                    "INSERT INTO passkey_challenges (challenge_hash, purpose, account_id, subject, expires_at)
+                     VALUES (?1, 'approve', ?2, 'sub', ?3)",
+                    params![
+                        hash_secret(&format!("acc-{i}")).as_slice(),
+                        &outcome.account_id,
+                        rfc3339_utc(at(500))
+                    ],
+                )
+                .unwrap();
+        }
+
+        // 1. new_challenge must execute prune + cap + insert in ONE transaction (one commit).
+        let mut prev = data_version(&observer);
+        // Count commits via SQLite commit_hook on writer.
+        let commit_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_counter = std::sync::Arc::clone(&commit_count);
+        let _ = writer.commit_hook(Some(move || {
+            hook_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            false
+        }));
+
+        commit_count.store(0, std::sync::atomic::Ordering::SeqCst);
+        let _c = new_challenge(
+            &mut writer,
+            ChallengePurpose::Approve,
+            Some(&outcome.account_id),
+            Some("sub"),
+            at(20),
+        )
+        .expect("new_challenge");
+        let commits = commit_count.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            commits, 1,
+            "new_challenge must commit prune+cap+insert in 1 transaction, saw {commits}"
+        );
+        let dv1 = data_version(&observer);
+        assert!(dv1 > prev);
+        prev = dv1;
+
+        // 2. start_registration must commit in ONE transaction.
+        commit_count.store(0, std::sync::atomic::Ordering::SeqCst);
+        let _reg = start_registration(
+            &mut writer,
+            &Registrant::Invite(outcome.code.clone()),
+            at(25),
+        )
+        .expect("start_registration");
+        assert_eq!(
+            commit_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "start_registration must commit in 1 transaction"
+        );
+        let dv2 = data_version(&observer);
+        assert!(dv2 > prev);
+
+        // 3. Atomic session creation + replacement commits in ONE transaction and
+        //    sets both replaced_by and revoked_at in one UPDATE statement.
+        let pw_hash = "synthetic-password-hash";
+        let first = join_with_password(&mut writer, outcome.code.clone(), pw_hash, at(30))
+            .expect("first session");
+        let first_hash = hash_secret(&first.session);
+        let saved = passwords::of(&writer, &outcome.org_id, &outcome.account_id)
+            .expect("saved")
+            .expect("present");
+
+        commit_count.store(0, std::sync::atomic::Ordering::SeqCst);
+        let second = {
+            let tx = begin(&mut writer).expect("tx");
+            let session = sign_in_with_password_in(&tx, &saved, at(35)).expect("second");
+            replace_in(&tx, &first_hash, &session, at(35)).expect("replace_in");
+            tx.commit().expect("commit");
+            session
+        };
+        assert_eq!(
+            commit_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "begin_session + replace_in must commit in 1 transaction"
+        );
+        let (replaced_by, revoked_at): (Option<Vec<u8>>, Option<String>) = writer
+            .query_row(
+                "SELECT replaced_by, revoked_at FROM web_sessions WHERE session_hash = ?1",
+                params![first_hash.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("replaced row");
+        assert_eq!(
+            replaced_by.as_deref(),
+            Some(hash_secret(&second.session).as_slice()),
+            "same-account replace_in must set replaced_by"
+        );
+        assert_eq!(
+            revoked_at.as_deref(),
+            Some(rfc3339_utc(at(35)).as_str()),
+            "same-account replace_in must set revoked_at"
+        );
+
+        // 4. Standalone replace() must also commit in 1 transaction (1 UPDATE, not 2).
+        let second_hash = hash_secret(&second.session);
+        let third = sign_in_with_password(&mut writer, &saved, at(40)).expect("third");
+        commit_count.store(0, std::sync::atomic::Ordering::SeqCst);
+        replace(&mut writer, &second_hash, &third, at(40)).expect("replace");
+        assert_eq!(
+            commit_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "standalone replace() must commit in 1 transaction"
+        );
+        let (rep2, rev2): (Option<Vec<u8>>, Option<String>) = writer
+            .query_row(
+                "SELECT replaced_by, revoked_at FROM web_sessions WHERE session_hash = ?1",
+                params![second_hash.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("replaced2");
+        assert_eq!(
+            rep2.as_deref(),
+            Some(hash_secret(&third.session).as_slice())
+        );
+        assert_eq!(rev2.as_deref(), Some(rfc3339_utc(at(40)).as_str()));
+
+        // 5. Cross-account replace_in revokes old session without linking replaced_by.
+        let bob_code = {
+            let tx = begin(&mut writer).expect("tx");
+            let bob_id = people::add_person(
+                &tx,
+                &outcome.org_id,
+                &people::NewPerson {
+                    name: "Bob",
+                    role: crate::server::context::OrgRole::Member,
+                    kind: crate::server::context::OrgKind::Human,
+                    returning: people::Returning::New,
+                },
+                Some(&outcome.account_id),
+                "member_add",
+                &rfc3339_utc(at(41)),
+            )
+            .expect("bob");
+            let code = people::create_invite(
+                &tx,
+                &outcome.org_id,
+                &bob_id,
+                InvitePurpose::Person,
+                None,
+                at(41),
+            )
+            .expect("bob invite");
+            tx.commit().expect("commit");
+            code
+        };
+        let third_hash = hash_secret(&third.session);
+        commit_count.store(0, std::sync::atomic::Ordering::SeqCst);
+        {
+            let tx = begin(&mut writer).expect("tx");
+            let bob_sess = join_with_password_in(&tx, bob_code, pw_hash, at(42)).expect("bob");
+            replace_in(&tx, &third_hash, &bob_sess, at(42)).expect("cross replace");
+            tx.commit().expect("commit");
+        }
+        assert_eq!(commit_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let (rep3, rev3): (Option<Vec<u8>>, Option<String>) = writer
+            .query_row(
+                "SELECT replaced_by, revoked_at FROM web_sessions WHERE session_hash = ?1",
+                params![third_hash.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("replaced3");
+        assert_eq!(
+            rep3, None,
+            "cross-account replace must not link replaced_by"
+        );
+        assert_eq!(rev3.as_deref(), Some(rfc3339_utc(at(42)).as_str()));
+        let _ = writer.commit_hook::<fn() -> bool>(None);
     }
 }

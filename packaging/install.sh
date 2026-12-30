@@ -954,6 +954,44 @@ finish() {
   fi
 }
 
+# True when path $1 equals $2 or is nested inside $2.
+path_contains_or_equals() {
+  case ${1%/}/ in
+    "${2%/}"/*) return 0 ;;
+  esac
+  return 1
+}
+
+# Canonicalize an existing directory, or walk up to the nearest existing
+# ancestor when the leaf does not exist yet.
+canonical_path() {
+  p=${1%/}
+  [ -n "$p" ] || { printf '/\n'; return 0; }
+  suffix=
+  probe=$p
+  while [ ! -d "$probe" ]; do
+    parent=$(dirname "$probe")
+    [ "$parent" != "$probe" ] || break
+    base=$(basename "$probe")
+    if [ -n "$suffix" ]; then
+      suffix=$base/$suffix
+    else
+      suffix=$base
+    fi
+    probe=$parent
+  done
+  if [ -d "$probe" ]; then
+    real_probe=$(cd "$probe" 2>/dev/null && pwd -P) || real_probe=$probe
+    if [ -n "$suffix" ]; then
+      printf '%s/%s\n' "${real_probe%/}" "$suffix"
+    else
+      printf '%s\n' "$real_probe"
+    fi
+    return 0
+  fi
+  printf '%s\n' "$p"
+}
+
 # Erasing local data cannot be undone. Ask for --yes before anything is removed.
 require_purge_consent() {
   [ "$PURGE_DATA" -eq 1 ] || return 0
@@ -961,12 +999,21 @@ require_purge_consent() {
     fail confirmation_required 2 "erasing local data requires --yes"
   fi
   state=$(state_dir)
-  case $INSTALL_ROOT/ in
-    "${state%/}"/*) fail uninstall_conflict 6 "the install directory is inside the state directory" ;;
-  esac
-  case ${state%/}/ in
-    "$INSTALL_ROOT"/*) fail uninstall_conflict 6 "the state directory is inside the install directory" ;;
-  esac
+  [ -n "$state" ] || return 0
+  state=${state%/}
+  [ -n "$state" ] || state=/
+  real_root=$(canonical_path "$INSTALL_ROOT")
+  real_state=$(canonical_path "$state")
+  for r in "$INSTALL_ROOT" "$real_root"; do
+    for s in "$state" "$real_state"; do
+      if path_contains_or_equals "$r" "$s"; then
+        fail uninstall_conflict 6 "the install directory is inside the state directory"
+      fi
+      if path_contains_or_equals "$s" "$r"; then
+        fail uninstall_conflict 6 "the state directory is inside the install directory"
+      fi
+    done
+  done
 }
 
 # True while a daemon still holds the lock of the state directory.
@@ -984,7 +1031,9 @@ state_in_use() {
   return 1
 }
 
-fallback_uninstall() {
+# Validate every owned file, the current link, and the bin link before stopping
+# the service, removing login units, or unlinking anything (C49-OPS-002).
+check_fallback_uninstall() {
   record=$INSTALL_ROOT/install.json
   [ -f "$record" ] || return 0
   entries=$(grep -o '{"path":"[^"]*","sha256":"[^"]*"}' "$record" 2>/dev/null || true)
@@ -1004,18 +1053,58 @@ fallback_uninstall() {
       *..*) fail uninstall_conflict 6 "the install record contains an unsafe path" ;;
     esac
     file=$INSTALL_ROOT/$rel
-    if [ -f "$file" ]; then
+    if [ -L "$file" ]; then
+      fail uninstall_conflict 6 "an owned file is a symbolic link"
+    elif [ -f "$file" ]; then
       actual=$(sha256_file "$file") || fail uninstall_conflict 6 "could not hash an owned file"
       if [ "$actual" != "$expected" ]; then
         fail uninstall_conflict 6 "an owned file does not match the install record"
       fi
+    elif [ -e "$file" ]; then
+      fail uninstall_conflict 6 "an owned path is not a regular file"
     fi
   done
+  IFS=$old_ifs
+  current=$INSTALL_ROOT/current
+  if [ -L "$current" ]; then
+    target=$(readlink "$current" 2>/dev/null || true)
+    case $target in
+      "$INSTALL_ROOT"/releases/*|releases/*) ;;
+      *) fail uninstall_conflict 6 "the current link is not managed by Postquay" ;;
+    esac
+  elif [ -e "$current" ]; then
+    fail uninstall_conflict 6 "the current path is not a managed link"
+  fi
+  bin_dir=$(json_field "$record" bin_dir)
+  if [ -n "$bin_dir" ]; then
+    bin_link=$bin_dir/$PROGRAM
+    if [ -L "$bin_link" ]; then
+      target=$(readlink "$bin_link" 2>/dev/null || true)
+      case $target in
+        "$INSTALL_ROOT/current/$PROGRAM"|"$INSTALL_ROOT"/releases/*/"$PROGRAM") ;;
+        *) fail uninstall_conflict 6 "the bin link is not managed by Postquay" ;;
+      esac
+    elif [ -e "$bin_link" ]; then
+      fail uninstall_conflict 6 "an unmanaged file exists at the bin path"
+    fi
+  fi
+}
+
+fallback_uninstall() {
+  record=$INSTALL_ROOT/install.json
+  [ -f "$record" ] || return 0
+  check_fallback_uninstall
+  entries=$(grep -o '{"path":"[^"]*","sha256":"[^"]*"}' "$record" 2>/dev/null || true)
+  old_ifs=$IFS
+  IFS='
+'
   for entry in $entries; do
     rel=$(printf '%s\n' "$entry" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
     [ -n "$rel" ] || continue
     file=$INSTALL_ROOT/$rel
-    [ -f "$file" ] || continue
+    if [ -L "$file" ] || [ ! -f "$file" ]; then
+      continue
+    fi
     rm -f "$file" || fail uninstall_conflict 6 "could not remove an owned file"
   done
   IFS=$old_ifs
@@ -1207,6 +1296,7 @@ do_uninstall() {
     fi
     if [ -f "$record" ]; then
       require_purge_consent
+      check_fallback_uninstall
       stop_owned_service
       remove_owned_login_unit
       fallback_uninstall
@@ -1216,6 +1306,7 @@ do_uninstall() {
     exit 0
   fi
   require_purge_consent
+  check_fallback_uninstall
   stop_owned_service
   remove_owned_login_unit
   fallback_uninstall
