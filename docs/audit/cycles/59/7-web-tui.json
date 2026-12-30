@@ -1,0 +1,101 @@
+{
+  "summary": "Static web and terminal review of Postquay at 8971433. Three confirmed findings cover hidden mobile refresh errors, hidden invitation facts in the smallest supported terminal, and a reset command missing its required account argument. The three Cycle 58 fixes are present in the reviewed source. The invitation rendering gap remains after the preview field contract was corrected.",
+  "findings": [
+    {
+      "id": "WT59-001",
+      "title": "The mobile conversation hides message refresh errors",
+      "category": "Web error feedback and accessibility",
+      "location": "web/src/pages/channels.tsx:62–68, 343–353, 402–409, 451–468 (useMessages and ChannelView), web/src/lib/api.ts:73–81",
+      "evidence": "A failed follow stores an error and retains the last successful messages on ordinary network or server failures. ChannelView renders the sole error alert inside the conversation list, which has display:none below the md breakpoint while reading is true. The visible conversation pane has no error alert. A successful SSE connection can continue displaying Live because its status is independent of the message API response.",
+      "reproduction": "In a synthetic browser fixture at 375 px, open a conversation with one message. Keep the SSE connection open and trigger a channel hint while returning 503 for the subsequent messages request. Keep the channel detail request successful. The currently open conversation continues showing the prior message and Live without exposing the refresh failure. The alert is visible after returning to the conversation list.",
+      "root_cause": "The alert belongs to a pane that is hidden on small screens rather than to the message view state shared by both panes.",
+      "impact": "Mobile readers can mistake retained messages for current messages and miss a partial outage. The alert is also excluded from the accessibility tree while its ancestor is hidden.",
+      "recommendation": "Render one refresh alert outside the responsive pane switch, or render it in whichever pane is visible. Keep the previously loaded messages and clear the alert after a successful refresh.",
+      "tradeoffs": "A shared alert uses vertical space above both desktop panes. A pane-specific alert needs care to avoid announcing the same failure twice.",
+      "verification": "Add a narrow real-browser check with a successful initial load, a live hint whose messages read fails, and a later successful hint. Assert that the alert is visible in the open conversation, announced once, and cleared when the messages catch up. Check desktop with both panes shown as well.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT59-002",
+      "title": "The Join confirmation covers invitation facts at 64 by 20",
+      "category": "Terminal confirmation layout",
+      "location": "src/tui.rs:4097–4104, 6172–6193, 6297–6305 (Join result, open_join_confirm, handle_coord_form_key), src/ui.rs:329–331, 403–434, 1181–1205, 2469–2475 (draw_live, draw_popup, view_join, draw_coord_form)",
+      "evidence": "The successful lookup opens the confirmation immediately. The Join view writes the inviter, history policy, and expiry behind it. The confirmation includes only profile, channel, organisation, and offered agent. At 64 by 20 its centred, full-width rectangle overwrites the background rows for history and expiry, plus the wrapped inviter value when a normal account UUID follows an agent such as builder. Escape drops the preview and returns to Channels, so the operator cannot close the modal to inspect those rows and then continue the same confirmation.",
+      "reproduction": "Use a Ratatui TestBackend at 64 by 20 with a synthetic valid invitation for agent builder and the standard 36-character account UUID. Deliver the preview through the normal action-result handler. Inspect whether its inviter, history policy, and expiry can be read in the resulting confirmation. The existing check renders at 140 by 40.",
+      "root_cause": "Invitation facts are split between the background preview and an automatically opened modal whose opaque rectangle can cover those facts.",
+      "impact": "Operators on a supported terminal size can confirm membership without seeing what earlier history is available, who invited them, or when the invitation expires. The corrected preview fields are still available in state.",
+      "recommendation": "Put the invitation facts in the confirmation itself and keep those facts and the input reachable at the minimum supported size. Use compact separate rows or a scrollable details section where necessary.",
+      "tradeoffs": "Showing the whole preview uses more space or adds scrolling. Confirmation input and its validation message still need to stay visible.",
+      "verification": "Render the real service envelope in TestBackend at 64 by 20 and 140 by 40. Verify that channel, offered agent, inviter, history and expiry are readable before JOIN submits, with a separate legacy-server case that says expiry is unknown.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT59-003",
+      "title": "The used-link recovery page omits the account from the reset command",
+      "category": "Web onboarding and recovery instructions",
+      "location": "web/src/pages/welcome.tsx:296–303 (Join), src/cli/server_admin.rs:120–135 (command parser), web/src/pages/pages.test.tsx:195–208",
+      "evidence": "A used person link with adds_passkey=false offers the server operator the inline command `postquay server reset`. The parser accepts reset only with exactly one positional account name. The invite already exposes the account handle, and the operator guide supplies a complete example at docs/guide/operator-reference.html:226–231. The web test explicitly requires the incomplete string.",
+      "reproduction": "Render Join with the used-link response already present in pages.test.tsx, whose account handle is sam. Compare the displayed command to the reset branch of the parser. Its missing positional argument falls through to unsupported.",
+      "root_cause": "The recovery sentence names the command without including its operand, despite receiving the handle needed to identify the account.",
+      "impact": "The server operator following the recovery instructions must diagnose the CLI refusal or find the missing syntax before they can issue a replacement link.",
+      "recommendation": "Show the reset syntax with the account argument and display the invite handle. Where the command must remain a template, label which value replaces NAME.",
+      "tradeoffs": "A concrete handle makes the instruction easier to relay. A template also works for installations where the operator supplies organisation options.",
+      "verification": "Change the used-link test to check complete syntax and the displayed handle. Verify the example against the CLI parser with a synthetic handle.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "The terminal pins channel and thread selections by immutable ID and clears the message scroll position when the selected thread changes. Wake selection similarly follows a binding ID across snapshot refreshes.",
+    "Channel refresh uses ordered reads and retention revisions to avoid mixing pages from opposite sides of a deletion. The SSE stream carries hints and the browser reads the actual content through the normal authorisation checks.",
+    "The browser uses named form controls and an alert component. Dialog focus restoration covers a surviving trigger and a page heading fallback. Reduced-motion styling is explicit."
+  ],
+  "coverage": [
+    {
+      "module": "Cycle 58 web and terminal remediation",
+      "depth": "full",
+      "note": "WT58-001 wire contract verified in src/server/membership.rs:847–853, src/server/routes/invitations.rs:99–107, src/workers.rs:3383–3395, src/service.rs:25183–25196, src/tui.rs:1260–1273 and 4097–4107. tests/server_membership.rs:270–290 compares server expiry with the stored value. src/tui.rs:10508–10541 constructs the reply through the service function and checks missing channel, missing agent, and legacy expiry. WT59-002 is the remaining layout gap. WT58-002 verified at src/server/web/sessions.rs:551–569, 591–605, 645–665, 760–784 and 1661–1721. Reset revokes all browser rows for the account and organisation. An in-session password change preserves only the caller's session, and lookup rejects revoked rows at 252–287. WT58-003 verified at web/src/pages/computers.tsx:183–215 and web/src/pages/pages.test.tsx:536–552. The non-admin section distinguishes failure from a successful empty key list."
+    },
+    {
+      "module": "Earlier web and terminal fixes still marked pending",
+      "depth": "full",
+      "note": "WT-01: src/tui.rs:3286–3322, 4216–4233 and 7022–7030 enforce submission gating even for follow-up trim and rollback actions. WT-02: src/server/web/api.rs:235–274 calls src/server/web/mod.rs:280–285 for the saved origin. WT-03: src/tui.rs:3461–3473 and 3487–3499 pass the selected profile to start, stop and bind. WT-04: src/tui.rs:5010–5040 reads coordination on opening Departure and 5352–5364 and 5399–5404 count the no-successor row. WT-05: web/src/pages/channels.tsx:109–125 fetches a missing root and 165–180 follows only after the cursor except when retention changes. WT-06: src/server/web/api.rs:1509–1523 and 1616–1628 acquire a stream slot and use runtime readers, with the pool in src/server/db.rs:513–588. WT-07: src/tui.rs:6908–6918 gives the roster exclusive key handling. WT-08: src/ui.rs:2611 and 2682–2697 account for the selected row and its metadata. WT-09: src/ui.rs:417–434 sizes modal rows after wrapping, with its regression example at src/tui.rs:8954–8978. WT-10: web/src/pages/welcome.tsx:26–30 and 96–107 reset the question on bad code. web/src/pages/people.tsx:55–59 and web/src/pages/computers.tsx:74–78 clear per-dialog state through web/src/lib/api.ts:155–167. WT-11: web/src/lib/live.ts:18–25 waits for onopen, web/src/pages/channels.tsx:234–260 and 355–359 supply headings, and web/src/components/ui/dialog.tsx:53–56 omits an absent description. WT-12: browser download routing at src/server/web/api.rs:73–74 leads to src/server/routes/uploads.rs:665 and src/server/web/mod.rs:126–130 and 187–190 add nosniff. WT-13: src/ui.rs:2036–2043 describes the actual local action and src/tui.rs:6928–6930 activates the detail pane. WT35-01: web/src/pages/people.tsx:70–84 and 145–153 scope the disabled-target error and allow links only for active accounts. WT38-03: src/tui.rs:4192–4202, 4558–4575, 4821–4838 and 5171–5203 use pinned lifecycle and history targets for follow-up reads and confirmations."
+    },
+    {
+      "module": "Selected independently verified web and terminal fixes",
+      "depth": "partial",
+      "note": "WT29-02 correctly names the server operator at web/src/pages/welcome.tsx:295–302, with the incomplete syntax tracked in WT59-003. WT39-01 and WT41-001 use pinned targets at src/tui.rs:5204–5217 and 4558–4575. WT51-001 checks Help before form dispatch and opens forms with Help cleared at src/tui.rs:4813–4818 and 6893–6906. WT52-001 gates hidden input at src/tui.rs:6881–6892 and renders the notice in src/ui.rs:198–225. WT56-001 re-pins and clamps Wake by binding ID at src/tui.rs:3184–3228. For rejected WT35-03 the render path uses inner_width consistently for wrapped messages and documents the library contract at src/ui.rs:2999–3009. This pass did not have the dependency source inside the snapshot to independently re-check that contract."
+    },
+    {
+      "module": "web/src and browser-facing routes",
+      "depth": "partial",
+      "note": "Traced setup, sign-in, join recovery, Channels history and live updates, People, Computers, Settings, Approve, shared API and dialog state, session renewal and browser password changes. Inspected the shell, responsive classes, focus behavior, form labels and alert semantics in source. Did not inspect every Rust API/session helper or verify the built bundle against its source."
+    },
+    {
+      "module": "src/tui.rs, src/ui.rs, terminal operator guide and CLI command contracts",
+      "depth": "partial",
+      "note": "Traced normal input dispatch, overlays, render order, minimum window rules, snapshot selection, help, roster, history, departure, join, wake, and asynchronous status results. Checked selected CLI and guide contracts for invite recovery and terminal controls. Did not read all TUI and browser fixtures or all guide sections."
+    }
+  ],
+  "checks_run": [
+    "Static source and line-number inspection of both UI entry points and selected browser API, service, worker, and CLI paths.",
+    "Static inspection of the regression test definitions cited in coverage and the reported evidence notes. No repository tests or product commands were executed."
+  ],
+  "limitations": [
+    "No browser, terminal, build, live-service, or network execution was permitted. Screen behavior and accessibility conclusions are source-based and were not reproduced in an actual browser, terminal, or assistive technology.",
+    "No independent measurements or asset parity checks. Reported Linux x86-64 and Chrome results are historical evidence supplied in the snapshot. macOS and other browsers remain unverified in this pass. Windows is outside release support.",
+    "Coverage is concentrated on the assigned interfaces and their immediate contracts. Other product domains were not independently audited by this pass."
+  ],
+  "release_blockers": []
+}

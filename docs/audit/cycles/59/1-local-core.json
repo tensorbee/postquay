@@ -1,0 +1,97 @@
+{
+  "summary": "Static review of local messaging and the daemon at 8971433 found three gaps in how the daemon applies asynchronous membership results. The Cycle 58 fixes are present for the cases their tests describe. Other orderings still allow an earlier result to affect newer local membership or replay state.",
+  "findings": [
+    {
+      "id": "LC59-001",
+      "title": "A membership hold can become stale before its journal retry",
+      "category": "Messaging integrity and recovery",
+      "location": "src/sync.rs:300 PendingRevokedHold and :605 SyncRuntime::queue_hold, src/service.rs:8025 drain_pending_revoked_holds, :5012 UploadPhase::MarkHeld and :5247 PendingUpload::poll",
+      "evidence": "Publish and queue reconciliation record the boolean is_superseded when a hold fails at src/service.rs:19121 and :24820. The retry at :8039 uses that saved boolean. Replacement sign-in advances the worker identity at :10047 and the channel epochs at :10071, but neither change is consulted when draining the hold. The attachment path likewise saves only a boolean at :6254 and reuses it at :5253 and :6047. With a false value, messages::hold_draft at src/messages.rs:2251 calls revoke_agent_in_transaction at :2273, which demotes the local agent and may stop the channel.",
+      "reproduction": "In the existing synthetic daemon harness, make a current worker return membership_revoked and inject a failure limited to inserting held drafts. Replace the sign-in and apply a current membership result for the agent while the hold remains pending. Clear the injected fault and allow the retry to run. The old draft moves to held and the current remote_self membership is demoted. Repeat with an attachment upload in MarkHeld.",
+      "root_cause": "The retry records whether a worker was superseded at the time of the first attempt. It discards the identity needed to reevaluate that decision later.",
+      "impact": "A recovered journal write can undo a fresh membership, hold newer valid drafts and stop the channel when this is its only local agent. The old draft itself is preserved.",
+      "recommendation": "Carry the refusal's worker identity through the deferred journal write and check freshness immediately before applying membership effects. Preserve the old draft through hold_draft_local when that authority has been replaced. Apply the same check to upload retries and shutdown.",
+      "tradeoffs": "Profile-level logout and grant-revocation barriers still need to hold payloads across a replacement. Keep those durable decisions distinct from a worker's channel-membership observation.",
+      "verification": "Extend the synthetic failure test at src/service.rs:51882 to replace the worker between the failed write and retry. Check agent origin, observed state, epoch, a sibling draft, and staged files. The current test selects superseded status before the initial answer.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "LC59-002",
+      "title": "A superseded join reply can restore a departed local membership",
+      "category": "Channel state and recovery",
+      "location": "src/service.rs:18308 resolve_deferred DeferredKind::Join and :22081 complete_join, src/bindings.rs:1995 adopt_remote_channel",
+      "evidence": "resolve_deferred records whether the worker is superseded and neutralizes its profile status at src/service.rs:18175. The Join arm still calls complete_join unconditionally at :18324. The adoption transaction writes remote_self, overwrites the membership's name and visibility floor even if it was a peer, then clears the channel's membership_revoked marker. The terminal purge guard in src/bindings.rs:1947 covers only confirmed purges. In contrast, ChannelList skips superseded outcomes at src/service.rs:18356.",
+      "reproduction": "In the synthetic worker harness, retain the successful response to an invitation redeem from the first worker. Replace the sign-in and apply a newer account departure for the same channel. Deliver the old Joined outcome. The daemon re-adopts the departed agent and clears the channel's membership-revoked marker.",
+      "root_cause": "Invitation completion treats an earlier successful redeem as current membership authority after the worker has been replaced.",
+      "impact": "The local journal can present a departed agent as bindable again and clear the channel's revocation state. Subsequent server operations still depend on the server's current membership.",
+      "recommendation": "Fence local membership adoption on join completion using the worker's sign-in identity. Preserve the earlier operation result for the caller and refresh membership using the current worker before changing the journal.",
+      "tradeoffs": "A legitimate redeem may have committed while the old worker was shutting down. Reconcile that operation without requiring the user to reuse the one-time invitation.",
+      "verification": "Add a delayed Joined report case beside the existing late-leave tests and assert that a current departure remains recorded. Cover the case where the current worker does confirm the joined membership.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "LC59-003",
+      "title": "An in-flight tombstone probe can satisfy a fresh check requested by a late leave",
+      "category": "Replay ordering and recovery",
+      "location": "src/service.rs:20439 DeferredKind::AccountLeave, :21101 DeferredKind::TransitionApply and :21307 DeferredKind::Tombstone, src/sync.rs:838 SyncRuntime::require_purge_check",
+      "evidence": "A late successful leave from a superseded worker requests a membership probe without advancing the channel epoch. require_purge_check reopens purge_due but retains the current probe. A probe from the replacement worker can therefore pass both checks at src/service.rs:21312 despite having observed membership before the leave committed. A present result calls mark_purge_checked at :23154, which removes the newly requested check at src/sync.rs:873. Pending queue work consumes purge_checked at src/service.rs:24620.",
+      "reproduction": "In a synthetic daemon and worker harness, start a replacement worker's tombstone probe and hold its present answer. Deliver a superseded worker's AccountLeft outcome, representing a departure committed after the probe's observation. Then deliver the probe answer. The runtime accepts it, clears the fresh probe request and permits checked replay without observing the departure.",
+      "root_cause": "The runtime represents a fresh check as a due bit. It has no ordering marker for this leave-driven invalidation of the earlier in-flight check.",
+      "impact": "The daemon can leave stale membership in place and resume queued send attempts before it observes the committed departure. The server can still refuse those sends. If the stale answer is a 404 observed before a newer join, the same ordering can apply the obsolete refusal and stop a valid local channel.",
+      "recommendation": "Fence the existing probe when a superseded leave requires current membership confirmation, then require a result from a later probe. For agent-only leaves, also schedule current agent membership catch-up.",
+      "tradeoffs": "Use the existing channel epoch if discarding concurrent sync and retirement work is acceptable. A probe-specific generation avoids discarding unrelated reads.",
+      "verification": "Add a test extending the late-leave fixture at src/service.rs:51941 with a current-worker probe already in flight. Assert that its result cannot clear the fresh check or release replay. Assert the following probe settles each outcome.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "medium"
+    }
+  ],
+  "strengths": [
+    "Local publication commits the message, ordered event, idempotency row, attachment references and legacy publication row in one transaction at src/messages.rs:4339-4506.",
+    "Remote attachment staging commits the outbox reference and per-file progress before network activity at src/messages.rs:646-817.",
+    "The daemon revalidates sessions, bindings, service pause and profile state after an asynchronous attachment copy at src/service.rs:4245-4295. Upload scheduling has per-profile and global bounds at :6499-6518.",
+    "Startup resolves interrupted hydrations and marks ambiguous queue rows before readiness at src/service.rs:389-488. Shutdown attempts to settle unknown sends before responding to pending callers at :1433-1513."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs production code",
+      "depth": "partial",
+      "note": "Traced send, reply and resolve preparation, local publish and legacy handoff, remote staging, upload settlement and file preservation, outbox lifecycle and expiry, inbox and thread paging, and receipt paths. Administrative queue formatting and resubmit edges received less review. Verified PQ-005 at :1072-1088 and PQ-007 at :4700-4714 and :4353-4360. Verified LC53-002 for current direct archive and membership holds at :2272-2325 and :2456-2482."
+    },
+    {
+      "module": "src/service.rs assigned lines 1-4520",
+      "depth": "partial",
+      "note": "Reviewed startup, daemon loop scheduling and shutdown, IPC accept and answer lifecycle, client timeout handling and attachment staging. Public wrappers and deferred kind declarations were sampled. LC55C-001 retains previously computed hashes and the deadline through re-dispatch at :1240-1284, with the constructor and disconnect check at :6582-6603."
+    },
+    {
+      "module": "src/service.rs followed call paths outside the assigned range",
+      "depth": "partial",
+      "note": "Verified LC58D-001 on successful queue apply at :19519-19539 and :25159-25174. Verified the already-superseded paths for LC58-001, LC58C-001, LC58D-002 and SC58-001 at :8039-8052, :19121-19128 and :24819-24827. LC59-001 covers replacement after the hold has already been queued. Verified LC58-002, LC58C-002, LC58D-003 and SC58-002 skip direct destructive leave changes at :20439-20460 and :21084-21128. LC59-003 covers an earlier probe consuming the newly requested check. Verified LC58C-003 at :6310-6338 and LC49C-001 at :5762-5770. Verified LC53-001 at :24089-24113 and the ChannelList and purge-adoption parts of LC56-001 at :18354-18379 and src/bindings.rs:1947-1952. Sampled LC57-001 archive generation fences at :19251-19261 and src/messages.rs:2472-2482. This was not a comprehensive review of the service outside the assigned range."
+    },
+    {
+      "module": "src/sync.rs, src/bindings.rs, src/workers.rs, src/snapshot.rs and docs/agents.md",
+      "depth": "partial",
+      "note": "Read supporting sign-in identity, membership adoption, archive marker, epoch and tombstone contracts. Verified LC58B-001 at src/bindings.rs:526-537 and :895-903, and late archive preservation at src/messages.rs:2492-2510. Verified the current-sign-in merge guard at src/sync.rs:605-625 for the cases as initially observed. Reviewed source for the Round 58 synthetic hold tests at src/service.rs:51882-51941 without executing them."
+    }
+  ],
+  "checks_run": [
+    "Read-only source inspection and call-path tracing in the isolated snapshot. Confirmed the recorded revision in review-context/revision.txt.",
+    "Compared relevant Cycle 58 ledger claims with production code and selected test source."
+  ],
+  "limitations": [
+    "No builds, tests, product operations, network calls, fault injection or performance measurements were run. Reported triggers are static traces for synthetic verification.",
+    "Runtime behavior on Linux and macOS, live server interoperability, and desktop keychain behavior were not exercised. Windows is outside release support.",
+    "The full history of local-core fixes was not independently reverified in this pass. Coverage names the fixes checked directly. This specialist pass did not cover the server, UI, packaging or operations as standalone areas."
+  ],
+  "release_blockers": []
+}

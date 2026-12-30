@@ -3866,6 +3866,7 @@ enum DeferredKind {
         channel_id: String,
         channel: String,
         thread_id: String,
+        epoch: u64,
     },
     /// One authorised server history trim request (F-046).
     HistoryTrim {
@@ -8401,6 +8402,7 @@ fn dispatch_async(
                 journal,
                 profiles,
                 workers,
+                sync_runtime,
             ));
             (success(domain::request_id(), Value::Null), false)
         }
@@ -14678,6 +14680,7 @@ fn history_retrieve_command(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
 ) -> DispatchResult {
     let result = (|| -> Result<DispatchResult, ErrorBody> {
         reject_fields(
@@ -14799,6 +14802,7 @@ fn history_retrieve_command(
             kind: DeferredKind::HistoryRetrieve {
                 profile,
                 profile_id: row.profile_id.clone(),
+                epoch: sync_runtime.epoch(&resolved.channel_id),
                 channel_id: resolved.channel_id,
                 channel: resolved.name,
                 thread_id: thread_id.to_owned(),
@@ -18307,6 +18311,7 @@ fn resolve_deferred(
         }
         DeferredKind::Join { row } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
+            let is_superseded = superseded.pop().unwrap_or(false);
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
@@ -18320,6 +18325,11 @@ fn resolve_deferred(
                 return failure(request_id, error);
             }
             match report.outcome {
+                WorkerOutcome::Joined(_) if is_superseded => {
+                    // The current sign-in must confirm membership before this
+                    // computer grants access to the channel.
+                    failure(request_id, ErrorBody::local_record_failed())
+                }
                 WorkerOutcome::Joined(membership) => {
                     match complete_join(journal, &row, &membership) {
                         Ok(local_channel_id) => success(
@@ -20590,8 +20600,10 @@ fn resolve_deferred(
             channel_id,
             channel,
             thread_id,
+            epoch,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
+            let is_superseded = superseded.pop().unwrap_or(false);
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
@@ -20615,6 +20627,16 @@ fn resolve_deferred(
                         Ok(true) => return failure(request_id, ErrorBody::channel_detached()),
                         Err(error) => return failure(request_id, error),
                         Ok(false) => {}
+                    }
+                    if is_superseded || epoch != sync_runtime.epoch(&channel_id) {
+                        return failure(
+                            request_id,
+                            ErrorBody::new(
+                                "service_busy",
+                                true,
+                                "The channel or sign-in changed while this conversation was read. Try again.",
+                            ),
+                        );
                     }
                     // A deletion that was applied while the pages were read is
                     // not in all of them.
@@ -51933,6 +51955,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_join_from_a_replaced_sign_in_cannot_restore_departed_membership() {
+        let mut replaced = Replaced::new();
+        stop_departed_channel(
+            &mut replaced.harness.journal,
+            &mut replaced.harness.sync_runtime,
+            &replaced.channel_id,
+            None,
+        )
+        .expect("current departure");
+        let row = profiles::find_by_id(replaced.harness.journal.connection(), &replaced.profile_id)
+            .expect("read profile")
+            .expect("profile");
+        let membership = crate::workers::RemoteMembership {
+            channel_id: replaced.remote_channel_id.clone(),
+            name: "remote".to_owned(),
+            agent_id: replaced.agent_id.clone(),
+            agent_name: "infra".to_owned(),
+            generation: 1,
+            visible_from_seq: 1,
+            history_policy: None,
+        };
+        let stale = replaced.answer(
+            1,
+            DeferredKind::Join { row: row.clone() },
+            WorkerOutcome::Joined(membership.clone()),
+        );
+        assert_eq!(
+            stale.error.expect("stale join refused").code,
+            "local_record_failed"
+        );
+        assert_eq!(replaced.channel().2, "remote_peer");
+        let current = replaced.answer(
+            replaced.current(),
+            DeferredKind::Join { row },
+            WorkerOutcome::Joined(membership),
+        );
+        assert!(current.error.is_none(), "{current:?}");
+        assert_eq!(replaced.channel().2, "remote_self");
+    }
+
+    #[test]
+    fn history_read_before_a_channel_reset_cannot_refill_the_cache() {
+        let mut replaced = Replaced::new();
+        let message_id = Uuid::new_v4().to_string();
+        let epoch = replaced.harness.sync_runtime.epoch(&replaced.channel_id);
+        replaced
+            .harness
+            .sync_runtime
+            .reset_channel(&replaced.channel_id);
+        let kind = |epoch| DeferredKind::HistoryRetrieve {
+            profile: "engineering".to_owned(),
+            profile_id: replaced.profile_id.clone(),
+            channel_id: replaced.channel_id.clone(),
+            channel: "remote".to_owned(),
+            thread_id: message_id.clone(),
+            epoch,
+        };
+        let stale_kind = kind(epoch);
+        let current_kind = kind(replaced.harness.sync_runtime.epoch(&replaced.channel_id));
+        let outcome = WorkerOutcome::HistoryRetrieved(json!({
+            "events": [{
+                "seq": 1,
+                "message": {
+                    "seq": 1,
+                    "message_id": message_id,
+                    "thread_id": message_id,
+                    "parent_id": null,
+                    "sender_agent_id": replaced.agent_id,
+                    "recipient_agent_id": null,
+                    "sender": "infra",
+                    "recipient": null,
+                    "kind": "status",
+                    "requires_response": false,
+                    "subject": "synthetic history",
+                    "body": "test body",
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+            }]
+        }));
+        let current_sign_in = replaced.current();
+        let stale = replaced.answer(current_sign_in, stale_kind, outcome.clone());
+        assert_eq!(
+            stale.error.expect("stale history refused").code,
+            "service_busy"
+        );
+        let current = replaced.answer(current_sign_in, current_kind, outcome);
+        assert!(current.error.is_none(), "{current:?}");
+        assert_eq!(
+            current.data.expect("current history")["counts"]["inserted"],
+            1
+        );
     }
 
     /// LC58-002: the answer to a leave can come minutes later, when the person

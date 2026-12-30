@@ -28,8 +28,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -80,7 +80,7 @@ pub enum DeletionSource<'a> {
 pub const ENCRYPTION_NONE: &str = "none";
 pub const MAX_RECIPIENT: usize = 512;
 pub const MAX_IDENTITY: usize = 1024;
-/// A leftover restore sibling older than this is removed by the next attempt.
+/// An abandoned restore sibling older than this is removed by the next attempt.
 pub const RESTORE_LEFTOVER_SECONDS: u64 = 60 * 60;
 const HASH_BUFFER: usize = 64 * 1024;
 const BACKUP_PAGES_PER_STEP: i32 = 128;
@@ -1046,6 +1046,19 @@ fn create_set(
     let checksums = checksums_text(&stored);
     write_atomic(&set_dir.join(CHECKSUMS_FILE), checksums.as_bytes())?;
 
+    // The blob files are flushed, but their directory entries and the channel
+    // directories need to survive a crash before the manifest says complete.
+    let channels: BTreeSet<_> = snapshot
+        .blobs
+        .iter()
+        .map(|blob| blob.channel_id.as_str())
+        .collect();
+    for channel in channels {
+        sync_dir(&files_dir.join(channel)).map_err(|_| BackupError::write_failed())?;
+        lease.renew(clock)?;
+    }
+    sync_dir(&files_dir).map_err(|_| BackupError::write_failed())?;
+
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
         complete: true,
@@ -1104,19 +1117,29 @@ pub fn restore(
     prepare_restore_target(&target)?;
     let parent = target.parent().ok_or_else(BackupError::target_not_empty)?;
     std::fs::create_dir_all(parent).map_err(|_| BackupError::restore_failed())?;
-    remove_leftover_restores(parent, &target)?;
-
     let name = target
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(BackupError::target_not_empty)?;
+    // Keep the lock file beside the target across attempts. Every restore of
+    // this target uses the same inode while cleaning up and publishing.
+    let _restore_lock =
+        server_fs::DataDirLock::acquire_file(&parent.join(format!(".{name}.restore.lock")))
+            .map_err(|error| match error {
+                server_fs::FsError::Locked(_) => {
+                    BackupError::failed("A restore is already running for this data directory.")
+                }
+                _ => BackupError::restore_failed(),
+            })?;
+    prepare_restore_target(&target)?;
+    remove_leftover_restores(parent, &target)?;
+
     let temporary = parent.join(format!(".{name}.restore-{}", uuid::Uuid::new_v4()));
     server_fs::prepare_state_dir(&temporary).map_err(|_| {
         BackupError::failed(
             "The restore needs to create a folder beside data_dir and may not. Run it as root, then give data_dir to the service account with chown -R.",
         )
     })?;
-
     let outcome = restore_into(
         &temporary,
         set_dir,
@@ -2333,8 +2356,7 @@ fn prepare_restore_target(target: &Path) -> Result<(), BackupError> {
     Ok(())
 }
 
-/// Remove a sibling restore directory left by a crashed attempt. Only an old
-/// leftover is removed, so a concurrent restore is never disturbed.
+/// Remove old staging directories while the target's restore lock is held.
 fn remove_leftover_restores(parent: &Path, target: &Path) -> Result<(), BackupError> {
     let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
         return Ok(());
@@ -2351,9 +2373,12 @@ fn remove_leftover_restores(parent: &Path, target: &Path) -> Result<(), BackupEr
         if !candidate.starts_with(&prefix) {
             continue;
         }
-        let Ok(metadata) = entry.metadata() else {
+        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
             continue;
         };
+        if !metadata.is_dir() {
+            continue;
+        }
         let age = metadata
             .modified()
             .ok()
@@ -3781,6 +3806,85 @@ mod tests {
             .unwrap(),
             fixture.blob_bytes
         );
+    }
+
+    #[test]
+    fn a_missing_blob_directory_prevents_a_complete_manifest() {
+        struct MissingBlobDirectory(String);
+
+        impl Encryptor for MissingBlobDirectory {
+            fn encrypt(
+                &self,
+                plaintext: &Path,
+                ciphertext: &Path,
+                recipient: &str,
+            ) -> Result<(), BackupError> {
+                FakeTool.encrypt(plaintext, ciphertext, recipient)?;
+                if plaintext
+                    .file_name()
+                    .is_some_and(|name| name == DELETIONS_FILE)
+                {
+                    let set = plaintext.parent().expect("backup set");
+                    std::fs::remove_dir_all(set.join(SET_FILES_DIR).join(&self.0))
+                        .expect("simulate a missing directory during the final sync");
+                }
+                Ok(())
+            }
+        }
+
+        let fixture = fixture();
+        let output = fixture.root.path().join("backups");
+        let result = create(
+            &fixture.config,
+            &output,
+            Some("age1synthetic"),
+            &MissingBlobDirectory(fixture.channel_id),
+            &TestClock::at(NOW),
+        );
+        assert!(
+            result.is_err(),
+            "a set missing its blob directory is incomplete"
+        );
+        assert_eq!(
+            std::fs::read_dir(output).expect("output directory").count(),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_cleanup_leaves_an_old_staging_directory_while_another_restore_is_running() {
+        let fixture = fixture();
+        let (_, set, _) = create_set(&fixture);
+        let parent = fixture.root.path();
+        let target = parent.join("restored-data");
+        let config = restored_config(parent, &target);
+        let staging = parent.join(".restored-data.restore-synthetic");
+        server_fs::prepare_state_dir(&staging).expect("staging directory");
+        let lock =
+            server_fs::DataDirLock::acquire_file(&parent.join(".restored-data.restore.lock"))
+                .expect("active restore");
+        let old = SystemTime::now() - Duration::from_secs(RESTORE_LEFTOVER_SECONDS + 60);
+        File::open(&staging)
+            .expect("directory")
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .expect("old staging directory");
+
+        let attempt = || {
+            restore(
+                &config,
+                &set,
+                None,
+                Some(DeletionSource::AcceptedUnverified),
+                &NoopTool,
+                &TestClock::at(NOW),
+            )
+        };
+        assert!(attempt().is_err());
+        assert!(staging.is_dir());
+        drop(lock);
+        attempt().expect("restore after lock released");
+        assert!(!staging.exists());
     }
 
     #[test]

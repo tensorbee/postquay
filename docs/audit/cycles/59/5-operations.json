@@ -1,0 +1,140 @@
+{
+  "summary": "Static operations review of 897143316f03417228e88ae9eed3b0ee8d03e1d1 found four actionable defects. The installer lock fix closes the ordinary Linux path with flock and the current Rust uninstall entry point. Fallback installer paths still lack mutual exclusion. Rollback can undo a committed folder binding change, backup success can precede durable attachment directory entries, and a retry can delete a live restore tree.",
+  "findings": [
+    {
+      "id": "C59-OPS-001",
+      "title": "Installer mutations can still overlap a self-update when the installer only probes the lock",
+      "category": "Operations concurrency and recovery",
+      "location": "packaging/install.sh:1061–1101 (is_locked, take_update_lock), :1394–1423 (do_uninstall), :1579–1611 (main); src/self_update.rs:1954–1972, :3187–3199, :3530–3553; docs/installation.md:64",
+      "evidence": "The Rust updater and rollback take File::try_lock on updates/update.lock. The script's take_update_lock calls refuse_during_update, then returns success at line 1093 if flock is unavailable. An available lockf is invoked with true during the probe and releases the lock before the probe returns. The script subsequently replaces trust, the current link and the install record, or takes the destructive fallback uninstall path. The delegate branch also does only a probe before invoking a candidate, and its own comment confirms that older binaries do not acquire the lock. The documented contract says installer mutations take the same lock and refuse with update_in_progress.",
+      "reproduction": "In a disposable managed install with flock absent and lockf available, coordinate a repeated install or fallback uninstall with an updater starting after the probe but before the first install-tree mutation. A native lock probe should succeed while the script is paused at that boundary, establishing the missing exclusion without changing either process. The old-binary delegate can be checked with a synthetic legacy candidate on Linux.",
+      "root_cause": "A transient probe substitutes for locking for the lifetime of the mutation in supported configurations.",
+      "impact": "A supported installer invocation can interleave changes to current, trust and install or updater records with update or rollback. This can leave the release link and its metadata disagreeing, or remove an updater's files during uninstall.",
+      "recommendation": "Use a lock holder that shares the Rust lock protocol on each supported Unix platform and holds it across preflight revalidation and all mutations. Use an explicit lock handoff for capable delegates and protect the legacy or missing-binary fallback under the installer lock. Fail closed for managed-tree mutations when the lock cannot be held.",
+      "tradeoffs": "A portable lock holder or an explicit dependency is required for managed-tree changes on hosts with no flock utility. Delegation must avoid acquiring the same lock twice.",
+      "verification": "Add process-barrier tests with the installer already past its lock attempt, then start a Rust updater and assert update_in_progress plus unchanged records. Exercise the no-flock branch, old delegate, and missing-binary fallback, including native macOS.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "C59-OPS-002",
+      "title": "Rollback can silently revert an existing folder binding change",
+      "category": "Local journal durability",
+      "location": "src/self_update.rs:2965–3024, :3162–3170, :3237–3255, :3305–3326, :4243–4311 (journal_fingerprint); src/bindings.rs:1221–1253 (bind_resolved); src/schema.sql:52–61; src/service.rs:9692–9719",
+      "evidence": "Rollback's two checks compare the same journal fingerprint. For each table it includes count, highest rowid and, when present, highest updated_at. The bindings table has enabled and created_at with no updated_at. When the binding and agent already exist, bind_resolved changes enabled in a committed UPDATE without touching another journal table. This leaves all fingerprint input fields unchanged. If the previous binary cannot read the current journal schema, rollback then replaces the database with the pre-update snapshot.",
+      "reproduction": "In a synthetic managed schema-changing update fixture, start with a previously created disabled folder binding in the pre-update snapshot. After update completes, re-enable that existing binding through the normal bind command without creating an agent or binding, then request rollback. With other journal writes isolated, the check accepts the unchanged aggregate fingerprint and restores the disabled value.",
+      "root_cause": "The durable-state change detector summarizes row cardinality, rowid order and a partial timestamp convention. It omits in-place writes to tables without updated_at.",
+      "impact": "An accepted operator change can silently disappear after rollback. A folder can resolve to its former agent or channel selection after the operator changed it. The same detection gap extends to other journal mutations that leave the observed aggregates unchanged.",
+      "recommendation": "Use a transactionally maintained journal mutation revision or a transaction-consistent comparison that detects in-place changes. Version rollback metadata and refuse snapshot replacement when older metadata cannot establish that the journal is unchanged.",
+      "tradeoffs": "A mutation revision adds writes or triggers and needs migration and old-release handling. A broader comparison costs time on larger journals and must respect the content-free diagnostics contract.",
+      "verification": "Extend the schema-changing rollback fixture with a rebinding of existing rows and assert rollback_would_lose_writes, the current release remaining active, and the new binding surviving. Keep the unchanged-journal rollback fixture as the success control.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "C59-OPS-003",
+      "title": "A complete backup can be published before its nested attachment directories are durable",
+      "category": "Server backup durability",
+      "location": "src/backup.rs:916–919, :986–999, :1023–1039, :1046–1069 (create_set), :2270–2272 (blob_relative_path), :2473–2495 (copy_file), :2603–2615 (sync_tree); src/server/fs.rs:293–327 (prepare_state_dir)",
+      "evidence": "A blob is stored at files/<channel>/<blob>. Plaintext copy syncs the destination file only. Encryption additionally syncs its immediate channel directory after replacing the file. Neither path syncs the files directory after creating the channel directories. Before returning success, create_set writes the complete manifest and syncs only the set directory and its parent. prepare_state_dir creates and checks directories without syncing their parents. The existing recursive directory sync is called on restore, not on creation.",
+      "reproduction": "Create a synthetic backup containing one published attachment and trace its file and directory sync operations. The channel entry in files/ is not explicitly flushed before the complete manifest is published. A crash-recovery test should use a controlled filesystem fault model that can persist the completed top-level entries while dropping an unsynced nested directory entry.",
+      "root_cause": "File and top-level directory durability are handled separately, with no bottom-up flush of the newly created directory hierarchy.",
+      "impact": "After an abrupt power loss a backup whose manifest says complete may be missing an attachment path. Restore correctly rejects the incomplete set, leaving the operator with an older recovery point or no usable copy.",
+      "recommendation": "Flush the changed child directories bottom-up, including files/ and the channel directories, before publishing the complete manifest. Keep the outer output-directory sync after publishing.",
+      "tradeoffs": "Batched directory flushes increase completion latency with many channels and avoid repeating a flush for every attachment.",
+      "verification": "Check that both plaintext and encrypted backup creation sync attachment data and nested directory entries before the manifest is published. Inject a directory sync failure and assert no completed set is returned.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C59-OPS-004",
+      "title": "Restore cleanup can delete the staging tree of a concurrent live restore",
+      "category": "Server restore concurrency",
+      "location": "src/backup.rs:83–84, :1103–1129 (restore), :1173–1198 (restore_into), :2336–2366 (remove_leftover_restores)",
+      "evidence": "Each restore verifies the target and sweeps siblings with the matching restore prefix before creating its own staging tree. Cleanup treats the staging root directory's mtime being at least one hour old as proof that the attempt has crashed. Writing or decrypting content in an existing file under that root does not update the root's mtime. There is no restore lock, ownership marker or liveness check. The nonempty-target guard runs against the final target and cannot protect an unpublished tree.",
+      "reproduction": "In a synthetic same-target test, pause the first restore inside a fake decryptor after its sibling staging directory is created. Age the staging root beyond the cleanup threshold and start a second restore against the still-empty target. The second attempt removes the first attempt's staging tree even though its owner is active.",
+      "root_cause": "The stale-directory sweep uses a filesystem age heuristic as an ownership test.",
+      "impact": "Overlapping retries can abort a long-running restore and discard its partially verified data. The backup set is still available, but recovery time can increase substantially.",
+      "recommendation": "Take a stable, per-target restore lock across stale cleanup, copying, validation and publication, or use a lock held by each active staging directory and check it before removal.",
+      "tradeoffs": "A same-target lock makes competing restores fail early with an explicit busy result. The lock pathname needs to remain stable across the replacement of the target directory.",
+      "verification": "Add a process-barrier or fake-decryptor test for an old but live staging tree and a separate crashed-attempt test that still removes abandoned data.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Rust uninstall now rereads the ownership plan while holding the same nonblocking lock used by update and rollback.",
+    "The installer rechecks release order and trust inside the held flock path. The repeat-install test checks that the previous version is recorded after the lock becomes available.",
+    "Restore verifies stored and plaintext digests before opening the staged database, applies recovery gates in staging and uses a final sibling rename.",
+    "Server configuration diagnostics read the SQLite header without opening a database or creating WAL files. Server schema 31 matches the pilot default.",
+    "Release CI gates signing on preview and build jobs, pins actions and release container digests, and attempts clean installation on each supported target."
+  ],
+  "coverage": [
+    {
+      "module": "Operations history and Cycle 58 remediation",
+      "depth": "partial",
+      "note": "Mapped operations findings and reviewed the current, older pending operations rows and observable source guards. C58-OPS-001 verified for Rust uninstall at src/self_update.rs:847–870 and shell with flock at packaging/install.sh:1086–1101 and :1579–1586. Source tests are tests/self_update.rs:587 and tests/installer.rs:1526–1593. Reopened the no-flock and legacy delegate portions in C59-OPS-001. Earlier findings below record direct source checks; the full operations history was not independently revalidated."
+    },
+    {
+      "module": "src/self_update.rs, tests/self_update.rs and CLI update entry",
+      "depth": "partial",
+      "note": "Traced updater lock, staging, resume, health, restore, fingerprint and uninstall. OPS-02 reads data protocol/schema/checks at :4050–4105. OPS-03 verifies signed metadata before current at :1983–1998. OPS-07 rereads records after recovery at :3194–3199. C37-OPS-003 restart depends on successful put_previous_back at :2925–2939. C37-OPS-004/C38-OPS-001 switch and health-before-record paths at :3329–3381 and :3428–3429, recovery health before record at :2280–2310. C39-OPS-001 avoids service-lock reacquisition on foreground recovery at :2345–2356. C39-OPS-002 rejects unrelated active releases at :2451–2468. C39-OPS-003 stop failure returns without resuming the target at :3388–3395. C40-OPS-002 carries the actual prior version at :3028–3048. C42-OPS-001 foreground recovery releases pause after recovery at :2086–2104, C43-OPS-001/C44-OPS-001 pause under lock at :3290–3302 and :2681–2696. C42-OPS-002 empty/unknown handling at :3162–3170 and :3313–3318 still holds, with a separate coverage gap in C59-OPS-002. C46-OPS-002 ends a safely reverted health abort at :3419–3448. C56-OPS-001 recovery precedes network preview in src/cli.rs:4376–4388."
+    },
+    {
+      "module": "src/backup.rs and server filesystem helpers",
+      "depth": "partial",
+      "note": "Traced lease, online copy, manifest, attachment paths, encryption, staged restore, validation, stale cleanup and publish. OPS-08 repeated Busy/Locked is bounded and renewals limited at :613–626 and :941–959. C6-OPS-002 pins the source transaction at :931–943. C40-OPS-001 filters retired uploads when the column exists at :1579–1612. C34-OPS-001/C34-OPS-002 ciphertext sync and wrong-key diagnostic at :1023–1039 and :529–545. C59-OPS-003 concerns the additional nested directory durability step. Historical SQL migrations and all deletion log cases were not traced."
+    },
+    {
+      "module": "packaging/install.sh and tests/installer.rs",
+      "depth": "partial",
+      "note": "Traced managed install, trust, replay order, CLI delegation, fallback uninstall, lock paths and recent test assertions. OPS-06 replay floor and safe base URL inputs at :604–634 and :1488–1497. C49-OPS-001 compares lexical and canonical overlap :1040–1054. C49-OPS-002/C50-OPS-001 preflight and candidate ownership gates at :1374–1390 and :1418–1423. The remaining C58 lock gap is reported."
+    },
+    {
+      "module": "src/service.rs, src/supervisor.rs, src/doctor.rs, src/server/check.rs",
+      "depth": "partial",
+      "note": "Read service entry and stop-lock behavior and supervisor registration/ownership paths. OPS-04 login follows current through src/supervisor.rs:174–178 and src/self_update.rs:140–148. C29-OPS-001 explicit start checks the executable before and after service lock at src/service.rs:254–272. OPS-01 doctor chooses managed install records at src/doctor.rs:304–310 and :363. OPS-09/C37-OPS-001 diagnostic uses the constant at src/server/check.rs:113–120 and :185–193, matched by deploy/pilot-check.sh:52 and src/server/migrate.rs:13. OPS-11 index validation at src/server/migrate.rs:739. Full daemon and platform runtime behavior were outside this pass."
+    },
+    {
+      "module": "src/legacy",
+      "depth": "partial",
+      "note": "Read share scan and parent ordering, role dispatch, millisecond timestamp and export validation points. OPS-05 peer-role resolution at src/legacy/adapter.rs:884–894, :989 and :1959–1960. C27-OPS-001 parent dependency ordering at src/legacy/import.rs:702–746. C37-OPS-002 timestamp writers at src/legacy/adapter.rs:1445 and src/legacy/cutover.rs:2108, with staging verification at :2166 and :2325. Inventory and writer implementations received no full pass."
+    },
+    {
+      "module": "deploy, release/preview CI, scripts, build.rs, manifests and lockfiles",
+      "depth": "partial",
+      "note": "Reviewed provision ordering, service unit, proxy and firewall templates, pilot schema gate, release jobs, publication guard and manifest generation. OPS-10/BUILD-01 pinned actions and release toolchain, dependency job, committed-web parity and SOURCE_DATE_EPOCH at .github/workflows/release.yml:15–63 and .github/workflows/preview.yml:75–104, and updater default base at src/self_update.rs:1237 and :1785. C31-OPS-002 publish is push-only in .github/workflows/release.yml:147–151. C26-OPS-002 earlier-sequence publish guard at :178–189. Checked manifest and lockfile source patterns and sampled package metadata. Did not resolve dependency graphs, review every helper or inspect all committed assets."
+    },
+    {
+      "module": "docs/installation.md, docs/publishing.md, docs/release",
+      "depth": "full",
+      "note": "Reviewed applicable install, update and publishing contracts, candidate support matrix and release decision. Current schema notes distinguish schema 31/22 from historical candidate numbers. The decision remains conditional."
+    }
+  ],
+  "checks_run": [
+    "Static source and regression-test inspection of the frozen snapshot only. No runtime, build, deployment or dependency audit check was executed in this pass."
+  ],
+  "limitations": [
+    "Prior Linux x86-64 verification and mutation evidence was supplied in review-context/evidence.md and was not independently rerun.",
+    "No native macOS Intel or Apple Silicon, Linux arm64, Windows, CI, hardware crash simulation, or live service check ran for this pass. Windows is unsupported for this release.",
+    "No network, licence resolver, vulnerability database, npm audit, cargo audit or cargo deny execution. The dependency review was limited to committed metadata and CI configuration."
+  ],
+  "release_blockers": [
+    "Resolve C59-OPS-001 and verify installer/updater mutual exclusion on each supported Unix target before representing update and uninstall as serialized.",
+    "Resolve C59-OPS-002 and verify that schema-changing rollback refuses to replace a journal after an in-place operator change.",
+    "Resolve C59-OPS-003 before treating reported complete backups with attachments as crash-durable.",
+    "Existing operator gates remain conditional in docs/release/RELEASE_DECISION.md, including native macOS shipping evidence, production trust and the shipping HTTPS installer test, DigitalOcean and coding-host pilots, the legacy-share inventory, and shipping-artifact checklist."
+  ]
+}

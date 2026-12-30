@@ -161,17 +161,19 @@ pub fn active_leases(connection: &Connection) -> Result<Vec<LeaseRow>, ErrorBody
 
 /// Move a lease to a terminal local state. A lease is never moved back to
 /// `active`. An unresolved `intent` or `started` effect on that lease is
-/// promoted to `uncertain` in the same call, so the local hold applies as soon
-/// as the lease ends; a crash between the two statements is recovered by
-/// `mark_interrupted_uncertain` on the next start.
+/// promoted to `uncertain` in the same transaction, so the local hold applies
+/// as soon as the lease ends.
 pub fn set_state(connection: &Connection, lease_id: &str, state: &str) -> Result<(), ErrorBody> {
-    connection
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| journal_error())?;
+    transaction
         .execute(
             "UPDATE claim_leases SET state = ?1 WHERE lease_id = ?2 AND state = 'active'",
             params![state, lease_id],
         )
         .map_err(|_| journal_error())?;
-    connection
+    transaction
         .execute(
             "UPDATE claim_effect_intents
              SET phase = 'uncertain', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
@@ -179,7 +181,7 @@ pub fn set_state(connection: &Connection, lease_id: &str, state: &str) -> Result
             params![lease_id],
         )
         .map_err(|_| journal_error())?;
-    Ok(())
+    transaction.commit().map_err(|_| journal_error())
 }
 
 /// How long after its end a lease is still asked about. The clock of the server
@@ -528,6 +530,26 @@ mod tests {
         // Or that of the server a little behind.
         end_lapsed(connection, at(end + 60)).expect("early");
         assert_eq!(active_leases(connection).expect("leases").len(), 1);
+        connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_effect_update BEFORE UPDATE OF phase
+                 ON claim_effect_intents BEGIN
+                     SELECT RAISE(ABORT, 'injected write failure');
+                 END;",
+            )
+            .expect("inject an effect update failure");
+        assert!(end_lapsed(connection, at(end + 3600)).is_err());
+        assert_eq!(active_leases(connection).expect("retryable lease").len(), 1);
+        assert_eq!(
+            find_effect(connection, effect_id)
+                .expect("find")
+                .expect("effect")
+                .phase,
+            PHASE_INTENT
+        );
+        connection
+            .execute_batch("DROP TRIGGER refuse_effect_update")
+            .expect("remove the injected failure");
         end_lapsed(connection, at(end + 3600)).expect("late");
         let lease = find_lease(connection, LEASE).expect("find").expect("lease");
         assert_eq!(lease.state, EXPIRED);
