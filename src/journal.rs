@@ -26,7 +26,8 @@
 //! schema 18 adds the idempotent legacy history import batches and provenance
 //! records (F-055); schema 19 adds the cutover state machine and its
 //! content-free quarantine (F-056); schema 20 indexes the event that published
-//! each message (PQ-021).
+//! each message (PQ-021); schema 21 tracks the draining of a stopped channel;
+//! schema 22 indexes the leases and effects that are still open.
 //! Unknown future versions, nonempty unversioned databases and incomplete
 //! journals are refused before any migration runs. Each migration is one
 //! transaction, so a failure leaves the previous version intact.
@@ -35,7 +36,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 21;
+pub const SCHEMA_VERSION: i64 = 22;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -59,6 +60,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (19, include_str!("schema_019.sql")),
     (20, include_str!("schema_020.sql")),
     (21, include_str!("schema_021.sql")),
+    (22, include_str!("schema_022.sql")),
 ];
 
 #[derive(Debug)]
@@ -519,6 +521,11 @@ const V19_INDEXES: &[&str] = &["legacy_cutover_one_open"];
 
 const V20_OUTBOX_COLUMNS: &[&str] = &["may_have_arrived"];
 const V20_SHARE_COLUMNS: &[&str] = &["share_channel_id"];
+const V22_INDEXES: &[&str] = &[
+    "claim_leases_active",
+    "claim_effects_open_by_lease",
+    "claim_effects_uncertain",
+];
 const V20_INDEXES: &[&str] = &[
     "events_by_message",
     "messages_by_sender",
@@ -836,6 +843,13 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             "sync_cursors",
             &["drain_pending"],
         )?);
+    }
+    if version >= 22 {
+        for index in V22_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(*index);
+            }
+        }
     }
     if !missing.is_empty() {
         return Err(JournalError::IncompleteSchema { missing });
@@ -1666,19 +1680,19 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_twenty_two_journal() {
+    fn refuses_a_version_twenty_three_journal() {
         let path = temp_path();
         {
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 22).unwrap();
+            connection.pragma_update(None, "user_version", 23).unwrap();
         }
         let error = match Journal::open(&path) {
-            Ok(_) => panic!("schema 22 must be refused"),
+            Ok(_) => panic!("schema 23 must be refused"),
             Err(error) => error,
         };
         match error {
             JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 22);
+                assert_eq!(found, 23);
                 assert_eq!(supported, SCHEMA_VERSION);
             }
             other => panic!("unexpected error: {other}"),
@@ -2015,7 +2029,7 @@ mod tests {
             }
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 21);
+        assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
         let connection = journal.connection();
         let from_now: String = connection
             .query_row(

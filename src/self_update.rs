@@ -765,14 +765,19 @@ fn append_index(directory: &Path, entry: &Value) -> Result<(), ErrorBody> {
     write_atomic(&path, &bytes, 0o600)
 }
 
-/// Remove only the paths recorded as owned by `install.json`. A digest mismatch
-/// or an unmanaged executable refuses with `uninstall_conflict` before any
-/// removal. `--purge-data` additionally erases the state directory after the
-/// exact `DELETE` phrase or `--yes`.
-pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<UninstallReport, ErrorBody> {
-    let root = managed_install_root().ok_or_else(ErrorBody::uninstall_conflict)?;
-    let record = read_install_record(&root).map_err(|_| ErrorBody::uninstall_conflict())?;
-    if !same_path(&record.install_root, &root) {
+/// What one uninstall removes. Finding it changes nothing.
+struct UninstallPlan {
+    record: InstallRecord,
+    owned: Vec<PathBuf>,
+    current_link: Option<PathBuf>,
+    bin_removal: Option<PathBuf>,
+    path_edit: Option<PathEdit>,
+    state: Option<PathBuf>,
+}
+
+fn plan_uninstall(root: &Path, purge_data: bool) -> Result<UninstallPlan, ErrorBody> {
+    let record = read_install_record(root).map_err(|_| ErrorBody::uninstall_conflict())?;
+    if !same_path(&record.install_root, root) {
         return Err(ErrorBody::uninstall_conflict());
     }
 
@@ -794,13 +799,13 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
         .current
         .clone()
         .unwrap_or_else(|| root.join("current"));
-    let current_link = symlink_under(&current, &root, &record.install_root)?;
+    let current_link = symlink_under(&current, root, &record.install_root)?;
     let bin_dir = record
         .bin_dir
         .clone()
         .ok_or_else(ErrorBody::uninstall_conflict)?;
     let bin_link = bin_dir.join(BIN_NAME);
-    let bin_removal = symlink_under(&bin_link, &root, &record.install_root)?;
+    let bin_removal = symlink_under(&bin_link, root, &record.install_root)?;
     let path_edit = record.path_edit.clone().filter(|edit| edit.added);
     if let Some(edit) = &path_edit {
         // It may be a link, for people who keep these files elsewhere. The
@@ -816,17 +821,33 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
         }
     }
 
-    let root_real = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let state = if purge_data {
         let state = service::state_dir().map_err(|_| invalid_record())?;
-        if purge_paths_overlap(&state, &root, &record.install_root) {
+        if purge_paths_overlap(&state, root, &record.install_root) {
             return Err(ErrorBody::uninstall_conflict());
         }
         Some(state)
     } else {
         None
     };
-    if state.is_some() && !yes {
+    Ok(UninstallPlan {
+        record,
+        owned,
+        current_link,
+        bin_removal,
+        path_edit,
+        state,
+    })
+}
+
+/// Remove only the paths recorded as owned by `install.json`. A digest mismatch
+/// or an unmanaged executable refuses with `uninstall_conflict` before any
+/// removal. `--purge-data` additionally erases the state directory after the
+/// exact `DELETE` phrase or `--yes`.
+pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<UninstallReport, ErrorBody> {
+    let root = managed_install_root().ok_or_else(ErrorBody::uninstall_conflict)?;
+    let plan = plan_uninstall(&root, purge_data)?;
+    if plan.state.is_some() && !yes {
         if !may_ask || !io::stdin().is_terminal() {
             return Err(ErrorBody::confirmation_required());
         }
@@ -834,6 +855,20 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
             return Err(ErrorBody::confirmation_required());
         }
     }
+
+    // An update or rollback changes the same files and would put some of them
+    // back. One may have run while the question was open, so what is there is
+    // read again now that no updater can change it (C58-OPS-001).
+    let mut update_lock = Some(acquire_update_lock(&root)?);
+    let UninstallPlan {
+        record,
+        owned,
+        current_link,
+        bin_removal,
+        path_edit,
+        state,
+    } = plan_uninstall(&root, purge_data)?;
+    let root_real = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
 
     // A running daemon and the owned login unit are stopped/removed before the
     // binary is deleted, so uninstall cannot leave a process running from a
@@ -886,6 +921,10 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
     // The updater's own notes are about an install that is gone, and would keep
     // the installer from using this folder again.
     let _ = cleanup_staging(&root);
+    if cfg!(windows) {
+        // An open file cannot be deleted there.
+        update_lock = None;
+    }
     for name in [UPDATE_LOCK, UPDATE_STATE, UPDATE_PENDING] {
         let _ = fs::remove_file(root.join(name));
     }
@@ -893,6 +932,7 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
     remove_empty_directories(&root);
     fs::remove_file(root.join(INSTALL_RECORD)).map_err(|_| ErrorBody::uninstall_conflict())?;
     remove_empty_directories(&root);
+    drop(update_lock);
 
     let mut data_purged = false;
     let mut state_present = false;
@@ -5049,7 +5089,7 @@ mod tests {
     #[test]
     fn an_update_that_was_almost_recorded_knows_what_the_old_release_reads() {
         let state = synthetic_state();
-        assert_eq!(readable_before(&state, "5"), 21);
+        assert_eq!(readable_before(&state, "5"), 22);
         assert_eq!(readable_before(&state, "4"), 20, "recorded already");
     }
 
@@ -5059,7 +5099,7 @@ mod tests {
             current_version: "4".to_owned(),
             current_seq: 4,
             current_schema_min: 1,
-            current_schema_max: 21,
+            current_schema_max: 22,
             current_protocol_major: 1,
             previous_version: Some("3".to_owned()),
             previous_seq: 3,
@@ -5321,7 +5361,7 @@ mod tests {
             archive_sha256: "0".repeat(64),
             archive_size: 1,
             local_schema_min: 1,
-            local_schema_max: 21,
+            local_schema_max: 22,
             protocol_major: 1,
             snapshot_id: Some("snap-1".to_owned()),
             from_limits: None,
@@ -5442,12 +5482,12 @@ mod tests {
             current_seq: 2,
             last_release_seq: 2,
             current_schema_min: 1,
-            current_schema_max: 21,
+            current_schema_max: 22,
             current_protocol_major: 1,
             previous_version: Some("0.1.0".to_owned()),
             previous_seq: 1,
             previous_schema_min: 1,
-            previous_schema_max: 21,
+            previous_schema_max: 22,
             previous_protocol_major: 1,
             previous_archive_sha256: Some(digest_010.clone()),
             snapshot_id: None,
@@ -5627,7 +5667,7 @@ mod tests {
         let bin_010 = root.join("releases/0.1.0").join(BIN_NAME);
         let bin_011 = root.join("releases/0.1.1").join(BIN_NAME);
         let script_010 = "#!/bin/sh\necho postquay 0.1.0\n";
-        let script_011 = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo postquay 0.1.1; exit 0; fi\nprintf '{\"ok\":true,\"data\":{\"ok\":true,\"protocol_major\":1,\"schema_version\":21,\"checks\":[{\"name\":\"journal\",\"status\":\"ok\"}]}}\\n'\n";
+        let script_011 = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo postquay 0.1.1; exit 0; fi\nprintf '{\"ok\":true,\"data\":{\"ok\":true,\"protocol_major\":1,\"schema_version\":22,\"checks\":[{\"name\":\"journal\",\"status\":\"ok\"}]}}\\n'\n";
         fs::write(&bin_010, script_010).unwrap();
         fs::write(&bin_011, script_011).unwrap();
         fs::set_permissions(&bin_010, fs::Permissions::from_mode(0o755)).unwrap();
@@ -5667,12 +5707,12 @@ mod tests {
             current_version: "0.1.1".to_owned(),
             current_seq: 2,
             current_schema_min: 1,
-            current_schema_max: 21,
+            current_schema_max: 22,
             current_protocol_major: 1,
             previous_version: Some("0.1.0".to_owned()),
             previous_seq: 1,
             previous_schema_min: 1,
-            previous_schema_max: 21,
+            previous_schema_max: 22,
             previous_protocol_major: 1,
             previous_archive_sha256: Some(digest_010),
             trust_rotation_seq: 0,
@@ -5697,7 +5737,7 @@ mod tests {
             expires_at: "2030-01-01T00:00:00Z".to_owned(),
             key_id: "test-key".to_owned(),
             local_schema_min: 1,
-            local_schema_max: 21,
+            local_schema_max: 22,
             protocol_major: 1,
             notes: String::new(),
         };
@@ -5709,7 +5749,7 @@ mod tests {
             archive_sha256: "0".repeat(64),
             archive_size: 1,
             local_schema_min: 1,
-            local_schema_max: 21,
+            local_schema_max: 22,
             protocol_major: 1,
             snapshot_id: None,
             from_limits: None,
@@ -5785,7 +5825,7 @@ mod tests {
                 archive_sha256: "0".repeat(64),
                 archive_size: 1,
                 local_schema_min: 1,
-                local_schema_max: 21,
+                local_schema_max: 22,
                 protocol_major: 1,
                 snapshot_id: None,
                 from_limits: None,

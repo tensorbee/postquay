@@ -305,6 +305,10 @@ pub struct PendingRevokedHold {
     /// True when the refusal was `channel_not_open` and must use
     /// `messages::hold_draft_archived` (SC44-003).
     pub archived: bool,
+    /// True when the refusal came from a sign-in that a newer one replaced.
+    /// Only the draft is set aside then; what the refusal says about the
+    /// channel and the membership may be out of date (LC58-001).
+    pub superseded: bool,
 }
 
 /// An explicit logout whose server revocation already succeeded but whose
@@ -583,20 +587,42 @@ impl SyncRuntime {
         uncertain: bool,
         archived: bool,
     ) {
-        self.pending_revoked_holds
-            .entry(operation_id)
-            .and_modify(|existing| {
-                if reason == "grant_revoked" {
-                    existing.reason = "grant_revoked";
-                }
-                existing.uncertain |= uncertain;
-                existing.archived |= archived;
-            })
-            .or_insert(PendingRevokedHold {
+        self.queue_hold(
+            operation_id,
+            PendingRevokedHold {
                 reason,
                 uncertain,
                 archived,
-            });
+                superseded: false,
+            },
+        );
+    }
+
+    /// Keep one hold for the next tick. A reason of the current sign-in always
+    /// replaces one of a superseded sign-in and never the other way round, so
+    /// an old refusal cannot gain effects on the channel by being combined
+    /// with a newer hold (LC58-001).
+    pub fn queue_hold(&mut self, operation_id: String, hold: PendingRevokedHold) {
+        self.pending_revoked_holds
+            .entry(operation_id)
+            .and_modify(|existing| {
+                existing.uncertain |= hold.uncertain;
+                if existing.superseded && !hold.superseded {
+                    existing.superseded = false;
+                    existing.archived = hold.archived;
+                    if existing.reason != "grant_revoked" {
+                        existing.reason = hold.reason;
+                    }
+                    return;
+                }
+                if hold.reason == "grant_revoked" {
+                    existing.reason = "grant_revoked";
+                }
+                if existing.superseded == hold.superseded {
+                    existing.archived |= hold.archived;
+                }
+            })
+            .or_insert(hold);
     }
 
     pub fn pending_auth_loss(&self, profile_id: &str) -> Option<&str> {
@@ -8181,5 +8207,35 @@ mod tests {
             drain_pending, 1,
             "was_running channel cleared from archived by post-regression snapshot must set drain_pending=1"
         );
+    }
+
+    /// LC58-001: a hold from a replaced sign-in gains nothing by being combined.
+    #[test]
+    fn a_hold_of_the_current_sign_in_replaces_one_of_an_older() {
+        let hold = |reason, archived, superseded| PendingRevokedHold {
+            reason,
+            uncertain: false,
+            archived,
+            superseded,
+        };
+        let old = hold("membership_revoked", false, true);
+        let combined = |first, second| {
+            let mut runtime = SyncRuntime::default();
+            runtime.queue_hold("op".to_owned(), first);
+            runtime.queue_hold("op".to_owned(), second);
+            runtime.pending_revoked_holds["op"]
+        };
+        let logout = hold("profile_logged_out", false, false);
+        assert_eq!(combined(old, logout), logout);
+        assert_eq!(combined(logout, old), logout);
+        let archive = hold("stale_generation", true, false);
+        assert_eq!(combined(old, archive), archive);
+        assert_eq!(combined(archive, old), archive);
+        assert_eq!(combined(old, old), old);
+        let mut unsure = old;
+        unsure.uncertain = true;
+        assert!(combined(logout, unsure).uncertain);
+        let revoked = hold("grant_revoked", false, true);
+        assert_eq!(combined(revoked, logout).reason, "grant_revoked");
     }
 }

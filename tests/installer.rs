@@ -178,7 +178,7 @@ fn build_release_with_key_id(
             "--local-schema-min",
             "1",
             "--local-schema-max",
-            "21",
+            "22",
             "--protocol-major",
             "1",
         ])
@@ -1514,6 +1514,83 @@ fn fallback_uninstall_waits_for_the_service_to_end() {
         "erased under a running service"
     );
     assert!(!made.state.exists());
+}
+
+/// C58-OPS-001: the updater holds this lock while it changes the same files.
+#[test]
+fn the_installer_changes_nothing_while_an_update_runs() {
+    let directory = temp_home();
+    let made = hand_made_install(&directory);
+    let root = made.root.to_str().expect("root path");
+    fs::create_dir_all(made.root.join("updates")).expect("updates");
+    let lock = fs::File::create(made.root.join("updates/update.lock")).expect("lock file");
+    lock.lock().expect("lock");
+    let untouched = |label: &str| {
+        assert!(made.root.join("install.json").exists(), "{label}");
+        assert!(made.root.join("trust/keys.json").exists(), "{label}");
+        assert!(made.bin.join("postquay").is_symlink(), "{label}");
+        assert!(made.login_unit.exists(), "{label}");
+        assert!(made.state.join("journal.sqlite").exists(), "{label}");
+    };
+    let uninstall = ["--dir", root, "--uninstall", "--purge-data", "--yes"];
+    // A program from before it took the lock itself is not even started.
+    let called = directory.join("called");
+    let program = format!("#!/bin/sh\nprintf x > \"{}\"\n", called.display());
+    let old = fs::read(&made.binary).expect("program");
+    let record = fs::read_to_string(made.root.join("install.json")).expect("record");
+    let digest = sha256_file(&made.binary);
+    fs::write(&made.binary, program).expect("program");
+    let changed = record.replace(&digest, &sha256_file(&made.binary));
+    fs::write(made.root.join("install.json"), changed).expect("record");
+    let output = run_install(&directory, &uninstall);
+    assert_error(&output, "update_in_progress", 6);
+    assert!(!called.exists(), "the program ran");
+    untouched("delegated");
+    fs::write(&made.binary, old).expect("program");
+    fs::write(made.root.join("install.json"), &record).expect("record");
+
+    // Without a program the script does it alone.
+    fs::remove_file(&made.binary).expect("remove binary");
+    let output = run_install(&directory, &uninstall);
+    assert_error(&output, "update_in_progress", 6);
+    untouched("fallback");
+
+    drop(lock);
+    let output = run_install(&directory, &uninstall);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!made.root.exists());
+    assert!(!made.state.exists());
+}
+
+/// Installing over an install is a change as well.
+#[test]
+fn a_repeated_install_changes_nothing_while_an_update_runs() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let fake = fake_binary(&directory, &directory.join("uninstall-called"));
+    let expires = "2099-01-01T00:00:00Z";
+    build_release(&mirror, target(), "0.1.0", 1, &fake, &key, expires);
+    let mut args = mirror_args(&mirror, &public);
+    args.extend(["--yes", "--no-path"].map(str::to_owned));
+    let output = run_install_args(&directory, &args);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    build_release(&mirror, target(), "0.1.1", 2, &fake, &key, expires);
+    let root = install_root(&directory);
+    let before = fs::read(root.join("install.json")).expect("record");
+    fs::create_dir_all(root.join("updates")).expect("updates");
+    let lock = fs::File::create(root.join("updates/update.lock")).expect("lock file");
+    lock.lock().expect("lock");
+    let output = run_install_args(&directory, &args);
+    assert_error(&output, "update_in_progress", 6);
+    assert!(!root.join("releases/0.1.1").exists());
+    assert_eq!(fs::read(root.join("install.json")).expect("kept"), before);
+    drop(lock);
+    let output = run_install_args(&directory, &args);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(root.join("releases/0.1.1/postquay").exists());
+    let record = read_json(&root.join("install.json"));
+    assert_eq!(record["previous_release"].as_str(), Some("0.1.0"));
 }
 
 #[test]

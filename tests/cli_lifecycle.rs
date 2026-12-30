@@ -611,7 +611,8 @@ mod acceptance {
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
             .expect("channel row");
-        assert_eq!(observed, "stopped");
+        // The server reported an archive before the client went offline.
+        assert_eq!(observed, "archived");
         assert_eq!(desired, "stopped");
 
         stop(&state, guard);

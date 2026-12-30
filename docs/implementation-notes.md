@@ -501,7 +501,7 @@ See [deploy/README.md](../deploy/README.md) for provisioning, DNS, TLS, firewall
 - `binary`: compiled version, managed release version from `install.json` when present, target triple and protocol major;
 - `install`: managed or source install, a valid install record, release directory and `current` link, trust store presence and expiry, and a PATH warning only;
 - `state`: state directory presence, owner-only mode, no symlink, lifecycle file validity, and bounded spool and cache byte counts;
-- `journal`: `journal.sqlite` presence and 0600 mode, schema version 20, the schema object list, and `quick_check`; an older schema is a warning and a newer one is a refusal, and neither is migrated;
+- `journal`: `journal.sqlite` presence and 0600 mode, schema version 22, the schema object list, and `quick_check`; an older schema is a warning and a newer one is a refusal, and neither is migrated;
 - `service`: running, stopped, paused or manual-stop, IPC reachability and protocol; a stopped service is `ok` with an informational detail because a fresh install is not required to be running;
 - `profiles`: counts by `connected`, `offline`, `reauth_required`, `locked`, `signed_out` and `logged_out`, with no names, tokens or paths;
 - `channels`: counts by desired and observed state plus queued, uncertain, held and quarantined work, with no names or IDs;

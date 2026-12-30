@@ -525,8 +525,17 @@ pub fn detach(
                      ELSE cache_cleared_at END,
                  -- A revoked server membership and a purge are durable and
                  -- cannot be rediscovered offline, so keep them across a detach.
-                 last_error = CASE WHEN last_error IN ('membership_revoked', 'channel_purged')
-                     THEN last_error ELSE NULL END,
+                 -- The same goes for an archive: its event is behind the cursor
+                 -- and is not sent again (LC58B-001). One from before the server
+                 -- went back to a backup proves nothing.
+                 last_error = CASE
+                     WHEN last_error IN
+                          ('membership_revoked', 'channel_purged', 'channel_not_open')
+                          THEN last_error
+                     WHEN observed_state = 'archived'
+                          AND COALESCE(last_error, '') <> 'server_regression'
+                          THEN 'channel_not_open'
+                 END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?2",
             params![cache_cleared as i64, &resolved.channel_id],
@@ -887,7 +896,9 @@ pub fn reattach(
         .execute(
             "UPDATE channels
              SET detached_at = NULL, desired_state = 'stopped',
-                 observed_state = 'stopped', last_error = NULL,
+                 observed_state = CASE WHEN last_error = 'channel_not_open'
+                     THEN 'archived' ELSE 'stopped' END,
+                 last_error = NULL,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?1",
             params![&resolved.channel_id],
@@ -1086,6 +1097,9 @@ pub fn set_observed_lifecycle_checked(
                      WHEN observed_state = 'purged' THEN last_error
                      WHEN 'membership_revoked' IN (observed_state, last_error)
                           THEN 'membership_revoked'
+                     -- `reattach` reads this back (LC58B-001).
+                     WHEN detached_at IS NOT NULL AND ?2 = 'archived'
+                          THEN 'channel_not_open'
                  END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?1",
@@ -2523,6 +2537,44 @@ mod tests {
                 .expect("state");
             assert_eq!(state, (after.to_owned(), None), "{observed}");
         }
+    }
+
+    /// LC58B-001: an archive or restore that is answered after the detach.
+    #[test]
+    fn a_detached_channel_remembers_the_last_lifecycle_change() {
+        let mut journal = crate::journal::Journal::open_in_memory().expect("journal");
+        let connection = journal.connection_mut();
+        connection
+            .execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("no profile is needed");
+        let own = [(Uuid::new_v4().to_string(), "infra".to_owned())];
+        let channel_id =
+            adopt_remote_channel(connection, "p1", "r1", "pilot", 1, 4, &own).expect("joined");
+        connection
+            .execute(
+                "UPDATE channels SET observed_state = 'detached',
+                     detached_at = '2026-01-01T00:00:00Z'",
+                [],
+            )
+            .expect("detached");
+        let known = |connection: &Connection| -> (String, Option<String>) {
+            connection
+                .query_row(
+                    "SELECT observed_state, last_error FROM channels",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("state")
+        };
+        let archived = ("detached".to_owned(), Some("channel_not_open".to_owned()));
+        set_observed_lifecycle(connection, &channel_id, "archived", 2).expect("archive");
+        assert_eq!(known(connection), archived);
+        set_observed_lifecycle(connection, &channel_id, "stopped", 3).expect("restore");
+        assert_eq!(known(connection), ("detached".to_owned(), None));
+        let transaction = connection.transaction().expect("transaction");
+        crate::messages::mark_archived_in_transaction(&transaction, &channel_id).expect("refused");
+        transaction.commit().expect("commit");
+        assert_eq!(known(connection), archived);
     }
 
     /// A server restored from a backup has forgotten the first agent.

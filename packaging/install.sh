@@ -29,6 +29,7 @@ YES=0
 DRY_RUN=0
 UNINSTALL=0
 PURGE_DATA=0
+UPDATE_LOCKED=0
 ALLOW_DOWNGRADE=0
 REPLACE_TRUST=0
 TMP_DIR=
@@ -552,22 +553,22 @@ install_is_complete() {
 # anything is extracted. A revoked key, a conflicting public key or an unknown
 # supplied key without --replace-trust refuses with release_unverified (S11-R13).
 validate_trust() {
-  existing=$INSTALL_ROOT/trust/keys.json
-  [ -f "$existing" ] || return 0
-  if ! grep -q '"format_version":1' "$existing" 2>/dev/null \
-    || ! grep -q '"keys":\[' "$existing" 2>/dev/null \
-    || ! grep -q '"revoked":' "$existing" 2>/dev/null \
-    || [ -z "$(json_number "$existing" rotation_seq)" ]; then
+  pinned_store=$INSTALL_ROOT/trust/keys.json
+  [ -f "$pinned_store" ] || return 0
+  if ! grep -q '"format_version":1' "$pinned_store" 2>/dev/null \
+    || ! grep -q '"keys":\[' "$pinned_store" 2>/dev/null \
+    || ! grep -q '"revoked":' "$pinned_store" 2>/dev/null \
+    || [ -z "$(json_number "$pinned_store" rotation_seq)" ]; then
     fail release_unverified 8 "the existing pinned trust store is invalid"
   fi
-  revoked=$(store_revoked_ids "$existing")
+  revoked=$(store_revoked_ids "$pinned_store")
   if [ -n "$TRUST_KEY" ]; then
     candidate_public=$(key_words < "$TRUST_KEY")
     if printf '%s\n' "$revoked" | grep -Fxq "$key_id"; then
       fail release_unverified 8 "the release signing key is revoked in the pinned trust store"
     fi
-    if store_has_key "$existing" "$key_id"; then
-      stored_public=$(store_key_public "$existing" "$key_id")
+    if store_has_key "$pinned_store" "$key_id"; then
+      stored_public=$(store_key_public "$pinned_store" "$key_id")
       if [ "$stored_public" != "$candidate_public" ]; then
         fail release_unverified 8 "the supplied key conflicts with the pinned trust store"
       fi
@@ -587,8 +588,8 @@ validate_trust() {
       if printf '%s\n' "$revoked" | grep -Fxq "$id"; then
         fail release_unverified 8 "an embedded release key is revoked in the pinned trust store"
       fi
-      if store_has_key "$existing" "$id"; then
-        stored_public=$(store_key_public "$existing" "$id")
+      if store_has_key "$pinned_store" "$id"; then
+        stored_public=$(store_key_public "$pinned_store" "$id")
         if [ "$stored_public" != "$key" ]; then
           fail release_unverified 8 "an embedded key conflicts with the pinned trust store"
         fi
@@ -1054,7 +1055,12 @@ require_purge_consent() {
 
 # True while a daemon still holds the lock of the state directory.
 state_in_use() {
-  lock=$1/service.lock
+  is_locked "$1/service.lock"
+}
+
+# True while another program holds this lock file. It is never created here.
+is_locked() {
+  lock=$1
   [ -f "$lock" ] || return 1
   if command -v flock >/dev/null 2>&1; then
     flock -n "$lock" true 2>/dev/null && return 1
@@ -1065,6 +1071,34 @@ state_in_use() {
     return 0
   fi
   return 1
+}
+
+# Refuse to change an install while `postquay self update` or `self rollback`
+# does (C58-OPS-001).
+refuse_during_update() {
+  if is_locked "$INSTALL_ROOT/updates/update.lock"; then
+    fail update_in_progress 6 "an update of this install is running; try again when it has finished"
+  fi
+}
+
+# The same, and keep an updater from starting until this script ends. Without
+# flock the script can only look whether one is running now.
+take_update_lock() {
+  [ "$UPDATE_LOCKED" -eq 0 ] || return 0
+  update_lock=$INSTALL_ROOT/updates/update.lock
+  if [ -L "$INSTALL_ROOT/updates" ] || [ -L "$update_lock" ]; then
+    fail uninstall_conflict 6 "the update lock is a symbolic link"
+  fi
+  refuse_during_update
+  command -v flock >/dev/null 2>&1 || return 0
+  mkdir "$INSTALL_ROOT/updates" 2>/dev/null || true
+  # A failed redirection of exec would end the script without a message.
+  if ! (: >> "$update_lock") 2>/dev/null; then
+    fail uninstall_conflict 6 "the update lock could not be opened"
+  fi
+  exec 9>> "$update_lock"
+  flock -n 9 || fail update_in_progress 6 "an update of this install is running; try again when it has finished"
+  UPDATE_LOCKED=1
 }
 
 # Validate every owned file, the current link, and the bin link before executing
@@ -1358,6 +1392,8 @@ do_uninstall() {
     fi
   fi
   if [ -n "$candidate" ]; then
+    # The program takes the lock itself, but one from before it did does not.
+    refuse_during_update
     set -- uninstall
     if [ "$YES" -eq 1 ]; then set -- "$@" --yes; fi
     if [ "$PURGE_DATA" -eq 1 ]; then set -- "$@" --purge-data; fi
@@ -1369,6 +1405,7 @@ do_uninstall() {
     fi
     if [ -f "$record" ]; then
       require_purge_consent
+      take_update_lock
       check_fallback_uninstall
       stop_owned_service
       remove_owned_login_unit
@@ -1379,6 +1416,8 @@ do_uninstall() {
     exit 0
   fi
   require_purge_consent
+  take_update_lock
+  check_fallback_uninstall
   stop_owned_service
   remove_owned_login_unit
   fallback_uninstall
@@ -1536,6 +1575,17 @@ main() {
     fi
   else
     if [ "$DO_PATH" = ask ]; then DO_PATH=no; fi
+  fi
+  if [ "$existing" = yes ]; then
+    take_update_lock
+    # An update may have finished since the release and its key were compared.
+    if [ -f "$INSTALL_ROOT/install.json" ]; then
+      existing_version=$(json_field "$INSTALL_ROOT/install.json" release_version)
+      check_release_order
+      validate_trust
+    else
+      fail uninstall_conflict 6 "the install was removed meanwhile; run the installer again"
+    fi
   fi
   if [ "$existing" = yes ] && [ "$existing_version" = "$manifest_version" ] && install_is_complete; then
     apply_path

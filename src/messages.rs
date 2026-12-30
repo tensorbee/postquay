@@ -2503,6 +2503,7 @@ pub fn mark_archived_in_transaction(
                      WHEN observed_state = 'purged' THEN last_error
                      WHEN 'membership_revoked' IN (observed_state, last_error)
                           THEN 'membership_revoked'
+                     WHEN detached_at IS NOT NULL THEN 'channel_not_open'
                      ELSE NULL
                  END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
@@ -8164,7 +8165,7 @@ mod tests {
             (
                 "UPDATE channels SET detached_at = '2026-01-01T00:00:00Z', observed_state = 'detached', last_error = NULL WHERE channel_id = ?1",
                 "detached",
-                None,
+                Some("channel_not_open"),
             ),
             (
                 "UPDATE channels SET detached_at = NULL, observed_state = 'membership_revoked', last_error = 'membership_revoked' WHERE channel_id = ?1",

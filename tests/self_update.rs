@@ -128,7 +128,7 @@ fn build_release_with_key_id(
         key,
         key_id,
         expires_at,
-        "21",
+        "22",
     );
 }
 
@@ -581,6 +581,47 @@ fn a_second_updater_is_refused_while_the_lock_is_held() {
     drop(lock);
 }
 
+/// C58-OPS-001: an update that is running would put back what an uninstall
+/// removed.
+#[test]
+fn an_uninstall_waits_for_no_update_and_changes_nothing_while_one_runs() {
+    let directory = temp_home();
+    let _ = prepare(&directory);
+    let root = install_root(&directory);
+    let path = root.join("updates/update.lock");
+    // Without the confirmation nothing is written, not even the lock.
+    let _ = fs::remove_file(&path);
+    let output = run_installed(&directory, &["uninstall", "--purge-data", "--json"]);
+    assert_error(&output, "confirmation_required", 2);
+    assert!(!path.exists());
+
+    ensure_journal(&directory);
+    let guard = start_service(&directory);
+    fs::create_dir_all(root.join("updates")).expect("updates directory");
+    let lock = fs::File::create(&path).expect("open lock");
+    lock.try_lock().expect("hold the update lock");
+    let record = fs::read(root.join("install.json")).expect("record");
+    for args in [
+        &["uninstall", "--yes", "--json"][..],
+        &["uninstall", "--yes", "--purge-data", "--json"],
+    ] {
+        let output = run_installed(&directory, args);
+        assert_error(&output, "update_in_progress", 6);
+        assert_eq!(fs::read(root.join("install.json")).expect("kept"), record);
+        assert!(root.join("current/postquay").exists());
+        assert!(state_dir(&directory).join("journal.sqlite").exists());
+        assert!(
+            !service_lock_free(&state_dir(&directory)),
+            "the service was stopped"
+        );
+    }
+    drop(lock);
+    stop_service(&directory, guard);
+    let output = run_installed(&directory, &["uninstall", "--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!root.exists(), "something was left");
+}
+
 #[test]
 fn a_package_managed_install_refuses_and_never_replaces_the_binary() {
     let directory = temp_home();
@@ -879,7 +920,7 @@ fn an_update_that_may_change_the_journal_copies_it_first() {
     ensure_journal(&directory);
     let expires = "2099-01-01T00:00:00Z";
     build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "22",
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "23",
     );
     let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -897,7 +938,7 @@ fn a_message_that_arrives_while_an_update_ends_is_not_lost_by_a_rollback() {
     let (key, _, mirror, binary) = prepare(&directory);
     let expires = "2099-01-01T00:00:00Z";
     build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "22",
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "23",
     );
     let guard = start_service(&directory);
     let lifecycle = state_dir(&directory).join("lifecycle.json");
@@ -2046,10 +2087,10 @@ fn cycle46_rollback_health_abort_after_snapshot_restore_ends_pending() {
     let (key, _, mirror, binary) = prepare(&directory);
     ensure_journal(&directory);
     let expires = "2099-01-01T00:00:00Z";
-    // Build 0.1.1 declaring local_schema_max=22 so update creates a real
+    // Build 0.1.1 declaring local_schema_max=23 so update creates a real
     // pre-migration snapshot recorded in updates/state.json.
     build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "22",
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "23",
     );
     let updated = run_installed(&directory, &["self", "update", "--yes", "--json"]);
     assert_eq!(updated.status.code(), Some(0), "{updated:?}");
@@ -2079,7 +2120,7 @@ fn cycle46_rollback_health_abort_after_snapshot_restore_ends_pending() {
     }
     fs::write(&install_path, install.to_string()).expect("update install.json");
 
-    // Set previous_schema_max below the current journal schema (21) so rollback
+    // Set previous_schema_max below the current journal schema (22) so rollback
     // restores the snapshot (`snapshot_restored = true`) before running health.
     let state_path = root.join("updates/state.json");
     let mut state = read_json(&state_path);
@@ -2118,7 +2159,7 @@ fn cycle56_self_update_without_yes_recovers_pending_rollback_and_late_crash() {
     ensure_journal(&directory);
     let expires = "2099-01-01T00:00:00Z";
     build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "21",
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "22",
     );
     let root = install_root(&directory);
 

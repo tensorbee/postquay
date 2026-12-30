@@ -1090,6 +1090,69 @@ fn a_revoked_membership_survives_detach_and_blocks_reattach() {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// LC58B-001: the event of an archive is behind the cursor and does not come
+/// again, so what is known about it must survive a detach.
+#[test]
+fn an_archived_channel_is_still_archived_after_a_reattach() {
+    for (error, after) in [
+        (None, "archived"),
+        // The server went back to a backup since, which may not know it.
+        (Some("server_regression"), "stopped"),
+    ] {
+        let home = home("archived");
+        let guard = start(&home);
+        {
+            let connection = open(&home);
+            seed_profile(&connection);
+            seed_channel(&connection, &home, true, "pilot");
+            connection
+                .execute(
+                    "UPDATE channels SET desired_state = 'stopped',
+                         observed_state = 'archived', last_error = ?2
+                     WHERE channel_id = ?1",
+                    rusqlite::params![CHANNEL_ID, error],
+                )
+                .expect("archived");
+        }
+        let detach = |more: Value| {
+            let mut fields = json!({"channel": "pilot", "profile": "ops"});
+            fields
+                .as_object_mut()
+                .expect("fields")
+                .extend(more.as_object().expect("more").clone());
+            let detached = raw_request(&home, "channel_detach", fields);
+            assert_eq!(detached["ok"].as_bool(), Some(true), "{detached}");
+            assert_eq!(channel_state(&home, CHANNEL_ID).1, "detached");
+        };
+        detach(json!({}));
+        // Removing the history afterwards does not forget it either.
+        detach(json!({"remove_cache": true}));
+        let workspace = home.join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let attached = raw_request(
+            &home,
+            "channel_reattach",
+            json!({
+                "channel": "pilot",
+                "profile": "ops",
+                "root": workspace.to_str().expect("workspace"),
+            }),
+        );
+        assert_eq!(attached["ok"].as_bool(), Some(true), "{attached}");
+        assert_eq!(channel_state(&home, CHANNEL_ID).1, after, "{error:?}");
+        let left: Option<String> = open(&home)
+            .query_row(
+                "SELECT last_error FROM channels WHERE channel_id = ?1",
+                rusqlite::params![CHANNEL_ID],
+                |row| row.get(0),
+            )
+            .expect("last error");
+        assert_eq!(left, None, "{error:?}");
+        stop(&home, guard);
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
 /// A channel that was deleted for everybody stays deleted here, whatever is done
 /// to its rest.
 #[test]

@@ -704,4 +704,46 @@ mod tests {
             "an effect reference is never empty"
         );
     }
+
+    /// ARCH58-001: what the service asks for every 30 seconds and each time a
+    /// lease ends must not read every lease and effect there ever was.
+    #[test]
+    fn open_leases_and_effects_are_found_by_an_index() {
+        let journal = journal();
+        let connection = journal.connection();
+        for (sql, index) in [
+            (
+                "SELECT lease_id FROM claim_leases WHERE state = 'active'
+                 ORDER BY created_at, lease_id",
+                "claim_leases_active",
+            ),
+            (
+                "UPDATE claim_effect_intents SET phase = 'uncertain'
+                 WHERE lease_id = 'x' AND phase IN ('intent','started')
+                   AND resolution IS NULL",
+                "claim_effects_open_by_lease",
+            ),
+            (
+                "UPDATE claim_effect_intents SET phase = 'uncertain'
+                 WHERE phase IN ('intent','started') AND resolution IS NULL",
+                "claim_effects_open_by_lease",
+            ),
+            (
+                "SELECT effect_id FROM claim_effect_intents
+                 WHERE phase = 'uncertain' AND resolution IS NULL",
+                "claim_effects_uncertain",
+            ),
+        ] {
+            let plan = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("plan")
+                .query_map([], |row| row.get::<_, String>(3))
+                .expect("plan")
+                .map(|line| line.expect("line"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(plan.contains(index), "{sql}\n{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
+        }
+    }
 }
