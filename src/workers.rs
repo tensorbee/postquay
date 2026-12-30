@@ -5316,12 +5316,17 @@ fn read_thread(
             events.extend(items);
         }
         let next = body.get("next_after_seq").and_then(Value::as_i64);
-        let next = next.unwrap_or(after);
         if kept > bytes {
             return Err(WorkerFailure::Remote("response_too_large".into()));
         }
-        if body.get("has_more").and_then(Value::as_bool) != Some(true) || next <= after {
+        if body.get("has_more").and_then(Value::as_bool) != Some(true) {
             return Ok(());
+        }
+        let Some(next) = next else {
+            return Err(WorkerFailure::InvalidResponse);
+        };
+        if next <= after {
+            return Err(WorkerFailure::InvalidResponse);
         }
         if started.elapsed() >= time {
             return Err(WorkerFailure::Remote("service_busy".into()));
@@ -11634,5 +11639,69 @@ mod tests {
             );
             assert_eq!(report.status, WorkerStatus::Locked);
         }
+    }
+
+    #[test]
+    fn cycle52_read_thread_rejects_non_advancing_or_missing_cursor_when_has_more() {
+        // SC52-004: has_more=true with next_after_seq <= after must fail with
+        // InvalidResponse rather than silently returning a truncated thread.
+        let mut events = Vec::new();
+        let err = read_thread(
+            &mut events,
+            5,
+            Duration::from_secs(5),
+            1024 * 1024,
+            |after| {
+                assert_eq!(after, 5);
+                Ok(serde_json::json!({
+                    "events": [{"seq": 5}],
+                    "has_more": true,
+                    "next_after_seq": 5,
+                }))
+            },
+        )
+        .expect_err("non-advancing next_after_seq with has_more=true must fail");
+        assert_eq!(err, WorkerFailure::InvalidResponse);
+
+        // Missing next_after_seq with has_more=true also fails with InvalidResponse.
+        let mut events2 = Vec::new();
+        let err2 = read_thread(&mut events2, 0, Duration::from_secs(5), 1024 * 1024, |_| {
+            Ok(serde_json::json!({
+                "events": [{"seq": 1}],
+                "has_more": true,
+            }))
+        })
+        .expect_err("missing next_after_seq with has_more=true must fail");
+        assert_eq!(err2, WorkerFailure::InvalidResponse);
+
+        // Compliant multi-page retrieval advances and terminates cleanly on has_more=false.
+        let mut events3 = Vec::new();
+        let mut calls = 0;
+        read_thread(
+            &mut events3,
+            0,
+            Duration::from_secs(5),
+            1024 * 1024,
+            |after| {
+                calls += 1;
+                if after == 0 {
+                    Ok(serde_json::json!({
+                        "events": [{"seq": 1}],
+                        "has_more": true,
+                        "next_after_seq": 1,
+                    }))
+                } else {
+                    assert_eq!(after, 1);
+                    Ok(serde_json::json!({
+                        "events": [{"seq": 2}],
+                        "has_more": false,
+                        "next_after_seq": 2,
+                    }))
+                }
+            },
+        )
+        .expect("compliant multi-page thread retrieval succeeds");
+        assert_eq!(calls, 2);
+        assert_eq!(events3.len(), 2);
     }
 }

@@ -1242,15 +1242,26 @@ pub fn parse_snapshot_page(value: &Value) -> Result<SnapshotPage, ErrorBody> {
     for message in messages {
         parsed.push(parse_message(message)?);
     }
+    let snapshot_head = integer(value, "snapshot_head")?;
+    let visible_from_seq = integer(value, "visible_from_seq")?;
+    let next_after_seq = integer(value, "next_after_seq")?;
+    let has_more = boolean(value, "has_more")?;
+    if snapshot_head < 0
+        || visible_from_seq < 0
+        || next_after_seq < 0
+        || (has_more && next_after_seq > snapshot_head)
+    {
+        return Err(invalid_remote_response());
+    }
     Ok(SnapshotPage {
         channel_id: string(value, "channel_id")?,
         phase: lifecycle_phase(value)?,
         generation: integer(value, "generation")?,
-        snapshot_head: integer(value, "snapshot_head")?,
-        visible_from_seq: integer(value, "visible_from_seq")?,
+        snapshot_head,
+        visible_from_seq,
         messages: parsed,
-        next_after_seq: integer(value, "next_after_seq")?,
-        has_more: boolean(value, "has_more")?,
+        next_after_seq,
+        has_more,
         retention_revision: retention_revision(value)?,
         own_agents: value
             .get("own_agents")
@@ -7293,5 +7304,53 @@ mod tests {
         assert_eq!(subject, "kept subject");
         assert_eq!(body, "kept body");
         assert!(evicted.is_none());
+    }
+
+    #[test]
+    fn cycle52_parse_snapshot_page_validates_bounds() {
+        let base = |head: i64, visible: i64, next: i64, has_more: bool| {
+            serde_json::json!({
+                "channel_id": "00000000-0000-4000-8000-0000000000c1",
+                "phase": "open",
+                "generation": 1,
+                "snapshot_head": head,
+                "visible_from_seq": visible,
+                "messages": [],
+                "next_after_seq": next,
+                "has_more": has_more,
+                "retention_revision": 0,
+            })
+        };
+        // Valid pages pass.
+        assert!(parse_snapshot_page(&base(10, 1, 5, true)).is_ok());
+        assert!(parse_snapshot_page(&base(10, 1, 10, true)).is_ok());
+        assert!(parse_snapshot_page(&base(10, 1, 10, false)).is_ok());
+
+        // SC52-003: has_more=true with next_after_seq > snapshot_head or any
+        // negative sequence bound must be rejected as invalid_response.
+        assert_eq!(
+            parse_snapshot_page(&base(10, 1, 11, true))
+                .unwrap_err()
+                .code,
+            "invalid_response"
+        );
+        assert_eq!(
+            parse_snapshot_page(&base(-1, 0, 0, false))
+                .unwrap_err()
+                .code,
+            "invalid_response"
+        );
+        assert_eq!(
+            parse_snapshot_page(&base(10, -1, 0, false))
+                .unwrap_err()
+                .code,
+            "invalid_response"
+        );
+        assert_eq!(
+            parse_snapshot_page(&base(10, 0, -1, false))
+                .unwrap_err()
+                .code,
+            "invalid_response"
+        );
     }
 }

@@ -196,7 +196,7 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOp
     let area = f.area();
     f.render_widget(Block::new().bg(BG).fg(TEXT), area);
     if crate::tui::LiveState::is_too_small(area.width, area.height) {
-        let lines = vec![
+        let mut lines = vec![
             Line::from(tag("POSTQUAY", MINT)),
             compact_status(state),
             Line::from(
@@ -217,6 +217,11 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOp
             ),
             Line::from("  Q Detach".fg(MUTED)),
         ];
+        if state.update_running
+            && let Some(notice) = state.action_notice.as_deref()
+        {
+            lines.push(Line::from(format!("  {notice}")).fg(GOLD));
+        }
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
         if !options.color {
             reset_cells(f);

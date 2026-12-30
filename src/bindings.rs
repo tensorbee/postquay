@@ -1007,9 +1007,11 @@ pub fn apply_purged(
 /// Record an observed archive or restore on one bound channel (F-040).
 ///
 /// The server is the authority: `observed_state` becomes `archived` after an
-/// archive and `stopped` after a restore. Both keep the binding but stop the
-/// channel so no queued work replays against the old generation; the caller
-/// holds older queued rows separately. A local channel never reaches here.
+/// archive and `stopped` after a restore. Both keep the binding, stop the
+/// channel, and—when `generation > 0`—atomically move older-generation queued
+/// and uncertain outbox rows to `held_drafts` as `stale_generation` in the
+/// same transaction so no queued work can replay or expire against the old
+/// generation (LC52B-001). A local channel never reaches here.
 /// An administrator may do this in a channel they have left. That they left it
 /// stays on record, because it protects their local history.
 pub fn set_observed_lifecycle(
@@ -1050,6 +1052,13 @@ pub fn set_observed_lifecycle(
         .map_err(|_| journal_error())?;
     if updated != 1 {
         return Err(unknown_channel());
+    }
+    if generation > 0 {
+        crate::messages::hold_older_generation_in_transaction(
+            &transaction,
+            channel_id,
+            generation,
+        )?;
     }
     transaction.commit().map_err(|_| journal_error())?;
     Ok(())
@@ -3257,5 +3266,115 @@ mod tests {
             .unwrap();
         assert_eq!(desired, "stopped");
         assert_eq!(drain, 0);
+    }
+
+    #[test]
+    fn cycle52_set_observed_lifecycle_holds_older_generation_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path().join("journal.sqlite")).unwrap();
+        let profile_id = "00000000-0000-4000-8000-0000000000p1";
+        let channel_id = "00000000-0000-4000-8000-0000000000c1";
+        let remote_id = "00000000-0000-4000-8000-0000000000r1";
+        let agent_id = "00000000-0000-4000-8000-0000000000a1";
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO profiles (profile_id, name, origin, desired_state, observed_state, created_at, updated_at)
+                 VALUES (?1, 'p', 'https://example.test', 'signed_in', 'connected', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![profile_id],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO channels (channel_id, profile_id, remote_channel_id, name, generation, desired_state, observed_state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'ops', 1, 'running', 'running', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![channel_id, profile_id, remote_id],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'lead', '2026-01-01T00:00:00Z')",
+                params![agent_id],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO memberships (channel_id, agent_id, display_name, origin, joined_at)
+                 VALUES (?1, ?2, 'lead', 'remote_self', '2026-01-01T00:00:00Z')",
+                params![channel_id, agent_id],
+            )
+            .unwrap();
+        let op_id = "00000000-0000-4000-8000-0000000000f1";
+        let msg_id = "00000000-0000-4000-8000-0000000000m1";
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, created_at, updated_at, allow_queue,
+                  queued_at, expires_at, payload, may_have_arrived)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'd', '[\"f1\"]', 'queued',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1,
+                         '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', '{\"body\":\"keep\"}', 0)",
+                params![channel_id, agent_id, op_id, msg_id],
+            )
+            .unwrap();
+
+        // Atomicity: if inserting into held_drafts fails, the channels update rolls back.
+        journal
+            .connection()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_c52_held BEFORE INSERT ON held_drafts
+                 BEGIN SELECT RAISE(ABORT, 'inject'); END;",
+            )
+            .unwrap();
+        let err = set_observed_lifecycle(journal.connection_mut(), channel_id, "archived", 2)
+            .expect_err("injected held_drafts failure must roll back lifecycle update");
+        assert_eq!(err.code, "journal_error");
+        let (desired, observed, generation): (String, String, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, observed_state, generation FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (desired.as_str(), observed.as_str(), generation),
+            ("running", "running", 1)
+        );
+        journal
+            .connection()
+            .execute_batch("DROP TRIGGER temp.fail_c52_held;")
+            .unwrap();
+
+        // Happy path: archive at generation 2 updates channels AND moves generation-1
+        // outbox row to held_drafts as stale_generation in one transaction.
+        set_observed_lifecycle(journal.connection_mut(), channel_id, "archived", 2).unwrap();
+        let outbox_count: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE channel_id = ?1",
+                params![channel_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outbox_count, 0);
+        let (reason, payload): (String, String) = journal
+            .connection()
+            .query_row(
+                "SELECT reason, payload FROM held_drafts WHERE operation_id = ?1",
+                params![op_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(reason, "stale_generation");
+        let parsed: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["body"], "keep");
+        assert_eq!(parsed["staged_files"], serde_json::json!(["f1"]));
     }
 }

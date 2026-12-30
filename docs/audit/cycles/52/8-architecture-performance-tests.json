@@ -1,0 +1,77 @@
+{
+  "summary": "Round 52 read-only architecture, performance, concurrency, resource, and build/packaging audit of commit a289ad6 found zero new proven defects. Both Cycle 51 architecture fixes (ARCH51-001 indexed work/claim/effect queries and ARCH51-002 O(1) work_assignments.reconcile_required column in server schema 29) and all earlier pending-review architecture/performance/build findings in scope (CONC-01 through CONC-04, PERF-01 through PERF-04, TEST-01, BUILD-01, OPS-12, TESTB35-001, ARCH40-001/002, ARCH48-004) were verified directly against the snapshot code. Server single-writer isolation, WAL reader pooling, bounded queues and backpressure, per-profile transfer thread separation, local SQLite query plans and planner hints, idle worker sleeping, and pinned release CI/deploy manifests are sound.",
+  "findings": [],
+  "strengths": [
+    "Strict single-writer SQLite architecture on both server (src/server/db.rs WRITER_QUEUE_CAPACITY=64, WAL Readers pool IDLE_READERS=8 with query_only=ON) and local daemon (src/service.rs single journal-owning thread with dedicated FilePool FILE_THREADS=4 / FILE_QUEUE=16 and per-profile transfer threads), preventing SQLite lock contention and head-of-line blocking.",
+    "Two-phase WAL-reader preparation (prepare_preview, prepare_trim_request, prepare_policy_run) validated by WriterEpochGuard (atomic write_epoch plus PRAGMA data_version CAS) keeps heavy retention scans off the server writer thread while preserving exact serializability.",
+    "Comprehensive server and local SQLite indexing with EXPLAIN QUERY PLAN regression tests, including server schema 29 (work_assignments.reconcile_required for O(1) reconciliation state), schema 28 (channel_agent_names_by_agent and work_assignments_by_holder), schema 24-27 auth/web/purge/coordination indexes, and local schema 20-21 (event_sequence triggers, messages_by_recipient/sender, outbox_by_operation, +channel_id planner hints).",
+    "Bounded resource budgets and backpressure across every layer: server HTTP body/timeout caps (128 KiB / 10 s default, 1 MiB / 120 s chunk, 600 s completion, 2 MiB / 5 s unread-body drain), per-account WebSocket/SSE stream cap (100), bounded Argon2id concurrency semaphore, bounded purge/trim batches (500 rows / 20 threads / 50 blobs), and local daemon caps (MAX_CALLS=128, MAX_SLOW_CLIENTS=32, MAX_PENDING_REMOTE=64, MAX_BACKGROUND_REMOTE=48, MAX_PROFILE_BACKGROUND=16, MAX_PENDING_ATTACHMENTS=16, MAX_PROFILE_UPLOADS=4, MAX_PENDING_WAITS=8, MAX_SESSIONS=256).",
+    "Clean idle and shutdown discipline: WakeSupervisor parks when idle, LegacyRuntime sleeps 3600 s with no attached shares, server background workers run in a Tokio JoinSet shut down before closing readers and checkpointing the writer WAL, and daemon shutdown settles in-flight remote operations and replies to waiting IPC clients.",
+    "Hardened build, dependency, and release pipeline: release.yml gates on preview.yml (needs: check), pins Rust 1.98.1 with SHA-256 checksums, digest-pins GitHub Actions and build containers, sets SOURCE_DATE_EPOCH, runs cargo deny check with explicit advisory rationale in deny.toml, and verifies web/dist reproducibility in scripts/verify.py."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/claims.rs",
+      "depth": "partial",
+      "note": "Verified ARCH51-001 fixed: lines 601-656 split promote_abandoned_effects_sql(whole_thread) so whole-thread probes use messages INDEXED BY messages_by_thread and single-message probes hit claim_effects_by_message directly; SUPERSEDE_CLAIMS_FOR_WORK_SQL (lines 636-646) and UNRECONCILED_EFFECT_FOR_WORK_SQL (lines 758-776) drive from messages m INDEXED BY messages_by_thread CROSS JOIN claims/claim_effects; verified EXPLAIN QUERY PLAN test cycle51_work_claim_and_effect_queries_use_messages_by_thread (lines 3611-3739)."
+    },
+    {
+      "module": "src/server/schema/029_work_reconcile_required.sql, src/server/migrate.rs, src/server/transitions.rs, src/server/coordination.rs, src/server/account_leave.rs",
+      "depth": "partial",
+      "note": "Verified ARCH51-002 fixed: schema 029 adds work_assignments.reconcile_required (CHECK 0/1) backfilled from latest work_transferred event; migrate.rs sets SCHEMA_VERSION=29 and validates column at line 844; transitions.rs updates reconcile_required in commit_transfer (lines 1425-1452) and commit_leave (lines 2595-2620), preserves it in unassigned_work and account_leave.rs (lines 248-259), and reads it in O(1) via PK in RECONCILE_REQUIRED_SQL (lines 4114-4129) and coordination.rs coordination_view_with (lines 1939-1970); unit test cycle51_reconcile_required_column_backfill_and_o1_lookup (lines 7150-7268)."
+    },
+    {
+      "module": "src/server/db.rs, src/server/mod.rs, src/server/http.rs, src/server/stream.rs, src/server/limiter.rs",
+      "depth": "partial",
+      "note": "Verified PERF-03 and CONC-04 fixed: Readers pool (db.rs:479-535, IDLE_READERS=8, WAL query_only=ON), Writer queue (WRITER_QUEUE_CAPACITY=64) with atomic write_epoch and PRAGMA wal_checkpoint(TRUNCATE) on shutdown (db.rs:1500-1560), AuthRuntime::read via spawn_blocking and JoinSet background worker shutdown ahead of readers.close()/writer.shutdown() (mod.rs:582-840), per-route body/timeout limits and bounded drain_unread_body (http.rs:34-43, 419-504), and StreamHub per-org broadcast (HINT_CAPACITY=64), MAX_STREAMS_PER_ACCOUNT=100, and on-demand reader borrowing (stream.rs:106-560)."
+    },
+    {
+      "module": "src/server/retention.rs, src/server/purge.rs, src/server/routes/retention.rs, src/server/routes/lifecycle.rs, src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Verified ARCH40-001, ARCH40-002, and CONC-04 worker/IO isolation: RECLAIMABLE_BLOBS_SQL, HAS_RECLAIMABLE_BLOBS_SQL, and purge.rs RESTORED_RECLAIMABLE_BLOBS_SQL (lines 2536-2550) index via uploads_retired_pending; prepare_preview, prepare_trim_request, and prepare_policy_run run on WAL readers via spawn_blocking/runtime.read with WriterEpochGuard CAS; purge and trim workers run all SQLite reads and filesystem scans/deletes via spawn_blocking and advance DB state in bounded batches (DELETE_BATCH=500, TRIM_BATCH_THREADS=20, TRIM_BATCH_BLOBS=50); upload directory/headroom/hash work runs on spawn_blocking and download_attachment streams with periodic rechecks and DownloadGuard."
+    },
+    {
+      "module": "src/server/web/mod.rs, src/server/web/api.rs, src/server/web/sessions.rs, src/server/web/passwords.rs, src/server/auth/tokens.rs",
+      "depth": "partial",
+      "note": "Verified PERF-03/WT-06 web SSE reader reuse and StaticAsset OnceLock ETag caching (web/mod.rs:41-63, web/api.rs:1441-1510), bounded Argon2id concurrency semaphore in passwords.rs, indexed challenge/session/link pruning in sessions.rs, and reader-first pre-checks avoiding writer queue pressure on invalid tokens."
+    },
+    {
+      "module": "src/server/messages.rs, src/server/sync.rs, src/server/roster.rs, src/server/sessions.rs, src/server/agents.rs, src/server/membership.rs, src/server/lifecycle.rs, src/server/uploads.rs, src/server/approvals.rs, src/server/duties.rs, src/server/events.rs, src/server/tenancy.rs, src/server/people.rs",
+      "depth": "partial",
+      "note": "Reviewed single-writer queries, pagination/size caps, and schema 003-029 index usage across all remaining server domain modules; confirmed no unindexed full-table scans or unbounded allocations on hot paths."
+    },
+    {
+      "module": "src/ipc/unix.rs, src/client/http.rs, src/client/ws.rs",
+      "depth": "partial",
+      "note": "Verified CONC-01/ARCH2-001 fixed (unix.rs:42-70 whole-message timeout deadline) and PERF-02 fixed (http.rs:64-125 kept_agent reuse within 10 s idle window, separate streaming/completion agents); verified ws.rs 1 ms POLL_TIMEOUT, 10 s connect/handshake/write timeouts, 256 KiB cap, and exponential backoff."
+    },
+    {
+      "module": "src/service.rs, src/workers.rs, src/file_io.rs, src/legacy/adapter.rs, src/wake.rs, src/session.rs",
+      "depth": "partial",
+      "note": "Verified CONC-01/ARCH2-001 (Attendants READING/ANSWERING pools MAX_SLOW_CLIENTS=32, MAX_CALLS=128 in service.rs:1572-1820), CONC-02/LC-004 (async FilePool PendingChecksums in service.rs:1244-1276 and file_io.rs:517-670), CONC-03/SYNC-007/ARCH2-002 (dedicated downloads/uploads/histories transfer threads per WorkerHandle in workers.rs:1129-1402), and PERF-04 (LegacyRuntime sleeps IDLE=3600s when idle at adapter.rs:716-722, WakeSupervisor parks at wake.rs:1244-1251, daemon_loop uses prepare_cached queries and single running_targets call per tick at service.rs:884-1235)."
+    },
+    {
+      "module": "src/journal.rs, src/schema.sql, src/schema_008.sql, src/schema_009.sql, src/schema_010.sql, src/schema_012.sql, src/schema_016.sql, src/schema_020.sql, src/schema_021.sql, src/messages.rs, src/snapshot.rs, src/bindings.rs, src/sync.rs, src/retention.rs, src/spool.rs, src/claims.rs, src/attachments.rs, src/backup.rs",
+      "depth": "partial",
+      "note": "Verified PERF-01/PQ-075/PQ-076 fixed (schema_020.sql event_sequence triggers, events_by_message, messages_by_recipient/sender, outbox_by_operation; messages.rs inbox/addressed_head/addressed_item_above/WAITING_OF_CHANNEL +o.channel_id; snapshot.rs pre-aggregated spool/bindings/outbox summaries and bounded wire budget); verified backup.rs BUSY_LIMIT=30s and LEASE_RENEW_SECONDS=60 (OPS-08)."
+    },
+    {
+      "module": "Cargo.toml, Cargo.lock, deny.toml, .gitattributes, .github/workflows/preview.yml, .github/workflows/release.yml, scripts/verify.py, web/package.json, web/vite.config.ts, deploy/pilot-check.sh, tests/test_deploy.py, docs/audit/bench.py, docs/system.md, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md",
+      "depth": "full",
+      "note": "Verified BUILD-01/OPS-10 (release.yml needs: check on preview.yml, pinned Rust 1.98.1 with checksums, digest-pinned actions/images, SOURCE_DATE_EPOCH, schema 29/21 parity across pilot-check.sh, RELEASE_CANDIDATE.md, RELEASE_DECISION.md, and docs/system.md), OPS-12 (unified tungstenite 0.29, async-secret-service without libdbus-sys, deny.toml advisory ignores), TEST-01 (scripts/verify.py runs web tests and web/dist drift check; docs/audit/bench.py verified ARCH48-004 single read-only SQLite connection and try/finally cleanup), and TESTB35-001 (.gitattributes *.sh text eol=lf asserted by test_deploy.py:113-116)."
+    }
+  ],
+  "checks_run": [
+    "Static code review of server concurrency, SQLite writer/reader isolation, bounded queues, HTTP/WebSocket/SSE limits, and shutdown ordering across src/server/*",
+    "Static SQL query plan and index coverage inspection against server schemas 003-029 and local journal schemas 1-21",
+    "Static review of local daemon event loop, IPC attendants, FilePool, per-profile transfer workers, WakeSupervisor, and LegacyRuntime resource bounds and idle behavior",
+    "Static review of Cargo.toml, deny.toml, .github/workflows/preview.yml, .github/workflows/release.yml, scripts/verify.py, web/package.json, web/vite.config.ts, deploy/pilot-check.sh, tests/test_deploy.py, docs/audit/bench.py, and release documentation parity",
+    "Direct code verification of Cycle 51 fixes (ARCH51-001, ARCH51-002) and prior pending-review architecture/performance/build findings in review-context/findings.md"
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no builds, cargo test, cargo deny, SQLite EXPLAIN QUERY PLAN execution, or live docs/audit/bench.py benchmark runs were executed.",
+    "Native macOS and Windows runtime paths (F-065) were not dynamically executed.",
+    "Test-suite effectiveness and test-only items (including PQ-074) are covered by specialist passes 8b and 8c rather than executed here."
+  ],
+  "release_blockers": []
+}

@@ -2527,20 +2527,6 @@ pub fn hold_retired_in_transaction(
 }
 
 /// Move every queued or uncertain row of one channel whose stored generation is
-/// older than `generation` to `held_drafts` as `stale_generation` (F-040). Held
-/// drafts, their staged manifest, upload progress and spool copies survive.
-pub fn hold_older_generation(
-    connection: &mut Connection,
-    channel_id: &str,
-    generation: i64,
-) -> Result<usize, ErrorBody> {
-    let transaction = connection.transaction().map_err(|_| journal_error())?;
-    let held = hold_older_generation_in_transaction(&transaction, channel_id, generation)?;
-    transaction.commit().map_err(|_| journal_error())?;
-    Ok(held)
-}
-
-/// Move every queued or uncertain row of one channel whose stored generation is
 /// older than `generation` to `held_drafts` as `stale_generation` inside a
 /// caller-owned transaction (F-040). Newer rows keep their payload, staged
 /// manifest, upload progress and spool copies untouched.

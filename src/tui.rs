@@ -6891,6 +6891,16 @@ impl LiveState {
 
     pub fn handle_key(&mut self, code: KeyCode) -> KeyAction {
         self.change_told = false;
+        // Match `draw_live`'s early return below 64x20: none of the overlays,
+        // forms, or views are visible, so only `Q` (detach) and `R` (refresh)
+        // stay active while hidden modals and views ignore input (WT52-001).
+        if self.too_small {
+            return match code {
+                KeyCode::Char('q' | 'Q') => self.quit(),
+                KeyCode::Char('r' | 'R') => KeyAction::Refresh,
+                _ => KeyAction::Continue,
+            };
+        }
         // Match `draw_live`'s visual z-order: `draw_help` paints `Clear` over
         // `draw_form` and `draw_coord_form`, so an open Help overlay must
         // always own `?` and `Esc` before any modal behind it (WT51-001).
@@ -13297,6 +13307,88 @@ mod tests {
         assert!(
             state.coord_form.is_some(),
             "Esc must not silently cancel coord_form behind Help"
+        );
+    }
+
+    #[test]
+    fn cycle52_too_small_gates_hidden_modals_and_views_while_preserving_q_and_r() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+
+        // 1. Help open while too_small: Q detaches, R refreshes, ?/Esc do not toggle Help.
+        state.show_help = true;
+        state.too_small = true;
+        assert_eq!(state.handle_key(KeyCode::Char('q')), KeyAction::Quit);
+        assert_eq!(state.handle_key(KeyCode::Char('R')), KeyAction::Refresh);
+        assert_eq!(state.handle_key(KeyCode::Char('?')), KeyAction::Continue);
+        assert!(state.show_help);
+        state.show_help = false;
+
+        // 2. Roster open while too_small: Q detaches, I does not toggle Roster.
+        state.show_roster = true;
+        assert_eq!(state.handle_key(KeyCode::Char('Q')), KeyAction::Quit);
+        assert_eq!(state.handle_key(KeyCode::Char('i')), KeyAction::Continue);
+        assert!(state.show_roster);
+        state.show_roster = false;
+
+        // 3. Create form open while too_small: Q detaches, typing does not corrupt input.
+        state.too_small = false;
+        state.handle_key(KeyCode::Char('n'));
+        assert!(state.form.is_some());
+        state.too_small = true;
+        assert_eq!(state.handle_key(KeyCode::Char('q')), KeyAction::Quit);
+        assert_eq!(state.handle_key(KeyCode::Char('x')), KeyAction::Continue);
+        assert_eq!(state.form.as_ref().unwrap().first, "");
+        state.form = None;
+
+        // 4. Join coord_form open while too_small: Q detaches, Enter does NOT submit JoinPreview.
+        state.too_small = false;
+        state.open_view(LiveView::Join);
+        assert!(state.coord_form.is_some());
+        if let Some(form) = state.coord_form.as_mut() {
+            form.fields[0].value = "invite-code".to_owned();
+        }
+        state.too_small = true;
+        assert_eq!(state.handle_key(KeyCode::Char('q')), KeyAction::Quit);
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert_eq!(
+            state.coord_form.as_ref().unwrap().fields[0].value,
+            "invite-code"
+        );
+        state.coord_form = None;
+
+        // 5. LiveView::Join without form while too_small: Q still detaches.
+        assert_eq!(state.view, LiveView::Join);
+        assert_eq!(state.handle_key(KeyCode::Char('q')), KeyAction::Quit);
+
+        // 6. LiveView::Updates while too_small: U must NOT fire OperatorAction::UpdateCheck.
+        state.view = LiveView::Updates;
+        assert_eq!(state.handle_key(KeyCode::Char('u')), KeyAction::Continue);
+        assert_eq!(state.handle_key(KeyCode::Char('Q')), KeyAction::Quit);
+
+        // 7. LiveView::Channels while too_small: N/B/J/I/? must NOT open hidden modals/views.
+        state.view = LiveView::Channels;
+        for ch in ['n', 'b', 'j', 'i', '?'] {
+            assert_eq!(state.handle_key(KeyCode::Char(ch)), KeyAction::Continue);
+        }
+        assert!(state.form.is_none());
+        assert!(state.coord_form.is_none());
+        assert!(!state.show_roster);
+        assert!(!state.show_help);
+        assert_eq!(state.view, LiveView::Channels);
+
+        // 8. When update_running blocks Q while too_small, draw_live shows action_notice.
+        state.update_running = true;
+        assert_eq!(state.handle_key(KeyCode::Char('q')), KeyAction::Continue);
+        let notice = state
+            .action_notice
+            .clone()
+            .expect("quit sets notice during update");
+        let rendered = text(&render(&state, 60, 18, true));
+        let collapsed: String = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            collapsed.contains(&notice),
+            "too_small screen must surface action_notice when update_running blocks Q: {rendered}"
         );
     }
 }

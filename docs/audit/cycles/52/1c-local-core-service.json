@@ -1,0 +1,92 @@
+{
+  "summary": "Completed a full read-only audit of src/service.rs lines 4419..13934 (PendingHydration through history_policy_command) and traced cross-module execution paths into daemon_loop, resolve_deferred, src/bindings.rs, src/messages.rs, src/profiles.rs, src/retention.rs, src/spool.rs, src/sync.rs, and src/workers.rs at commit a289ad6. Verified Cycle 51 fixes SC51-001, LC51D-002, and SC51-002 plus earlier Cycle 1 fixed-pending-review items in this area directly against code. Found 1 confirmed P3 defect (LC52C-001): an incomplete interaction between LC51-001, LC51D-001, and sync_repair/channel_start where stale-epoch timeouts in give_up() (and transient SQLite errors in DeferredKind::Sync's apply_worker_status_guarded arm) omit LC51-001's running-channel re-arm check, and sync_repair/channel_start omit continue_with() when submit_sync() returns None due to an in-flight older-epoch Sync, stranding a repaired or reattached channel in snapshot state or stalling Tombstone/Retirements catch-up while the WebSocket stream stays connected.",
+  "findings": [
+    {
+      "id": "LC52C-001",
+      "title": "Stale-epoch give_up() and sync_repair/channel_start omit running-channel re-arm, stranding snapshot repair or Tombstone/Retirements catch-up",
+      "category": "Messaging integrity, reliability, and sync recovery",
+      "location": "src/service.rs:1396-1431 (give_up), src/service.rs:9485-9517 (dispatch_async::sync_repair), src/service.rs:9203-9235 (dispatch_async::channel_start), src/service.rs:21104-21118 (resolve_deferred::Sync)",
+      "evidence": "1) In dispatch_async::sync_repair (src/service.rs:9494-9509), sync::repair() rewinds sync_cursors to state='snapshot' and sync_runtime.bump_epoch(id) advances the channel epoch, then submit_sync() is called; if an older-epoch Sync is still in sync_runtime.inflight, submit_sync() (src/service.rs:23585-23587) returns None and sync_repair does not call sync_runtime.continue_with(channel_id). The same omission exists in channel_start (src/service.rs:9222-9227) after detach->reattach->start bumps the epoch while an older Sync is still in flight. 2) When that older-epoch Sync later times out at WORKER_RESULT_TIMEOUT (daemon_loop, src/service.rs:1035-1039), give_up() (src/service.rs:1399-1409) calls sync_runtime.finish(channel_id) and guards retry_fetch() on *epoch == sync_runtime.epoch(channel_id), which is false, without mirroring resolve_deferred's stale-epoch running-channel re-arm (src/service.rs:21121-21128). The same gap exists in DeferredKind::Sync's apply_worker_status_guarded error arm (src/service.rs:21112-21115). 3) Likewise, in give_up() for DeferredKind::Tombstone (src/service.rs:1410-1419) and DeferredKind::Retirements (src/service.rs:1420-1430), LC51D-001 gated rescheduling on *epoch == sync_runtime.epoch(channel_id) without mirroring LC51-001's running-channel re-arm check in resolve_deferred (src/service.rs:20975-20987, 21048-21060). 4) While the WebSocket stream stays connected with no new hint or ready frame, poll_sync() skips the channel (src/service.rs:23540-23544), and background_sync() runs only at daemon startup.",
+      "reproduction": "Path A (Sync): Start a running remote channel C with an active WebSocket stream (stream_connected == true) and an in-flight epoch-0 DeferredKind::Sync (e.g., stalled HTTP fetch). Run `postquay sync repair --channel C` (or `channel detach` -> `channel reattach` -> `channel start`), bumping epoch(C) to 1+ while submit_sync() returns None because C is in sync_runtime.inflight. Let the epoch-0 Sync time out at WORKER_RESULT_TIMEOUT (triggering give_up()). Observe C is removed from inflight, absent from sync_runtime.more/hint_heads/ready_due, and poll_sync() skips C while the stream remains connected, leaving C stuck in state='snapshot'. Path B (Tombstone/Retirements): With an epoch-0 DeferredKind::Tombstone or DeferredKind::Retirements in flight for running channel C (already removed from purge_due/retirement_due on submission), trigger sync_repair or note_membership_revoked(has_other=true) to bump epoch(C) to 1, then let the epoch-0 job time out into give_up(). Observe inflight is cleared, purge_checked/retirement_applied remain false, and purge_due/retirement_due remain empty, stalling retirement application or tombstone completion until an unrelated reconnect or queue send.",
+      "root_cause": "Cycle 51's LC51-001 added still-running-channel re-arm checks for stale-epoch Tombstone and Retirements completions only inside resolve_deferred() (src/service.rs:20975-20987, 21048-21060), while LC51D-001 gated give_up() (src/service.rs:1399-1430) and Sync's apply_worker_status_guarded error arm (src/service.rs:21112-21115) strictly on exact epoch equality without handling the case where an in-flight older-epoch job times out on a channel that is still running at the newer epoch. In parallel, sync_repair and channel_start rely on submit_sync() succeeding synchronously instead of marking continue_with(channel_id) when submit_sync() returns None.",
+      "impact": "An operator-initiated `sync repair` (or detach/reattach/start) issued during a hung fetch can silently stall in state='snapshot' for the lifetime of the WebSocket connection instead of rebuilding history. Similarly, a timed-out stale-epoch Tombstone or Retirements check after an epoch bump on a still-running channel leaves purge_due or retirement_due unarmed, stalling retirement-feed application and discarded high-retention-revision pages while the stream remains healthy.",
+      "recommendation": "1) In give_up() (src/service.rs:1399-1430), add `else` branches mirroring resolve_deferred() (LC51-001): for DeferredKind::Sync, if sync::target(journal.connection(), channel_id).ok().flatten().is_some(), call sync_runtime.continue_with(channel_id); for DeferredKind::Tombstone, if sync::target(...).is_some() && !purge_held && !purge_checked && !purge_inflight, insert into sync_runtime.purge_due; for DeferredKind::Retirements, if sync::target(...).is_some() && !purge_held && !retirement_applied && !retirement_inflight, insert into sync_runtime.retirement_due. 2) Add the same running-channel `else` branch in resolve_deferred::Sync's apply_worker_status_guarded error arm (src/service.rs:21112-21115). 3) In sync_repair (src/service.rs:9501-9509) and channel_start (src/service.rs:9222-9227), when sync::target(...) is Some and submit_sync(...) returns None, call sync_runtime.continue_with(channel_id) so follow_up_sync schedules the fetch as soon as the in-flight slot clears.",
+      "tradeoffs": "Adds at most one O(1) primary-key lookup via sync::target() on rare stale-epoch timeout/error paths; preserves LC41B-001 and LC51D-001 isolation for detached, stopped, or purged channels because sync::target() requires desired_state = 'running' and non-detached/non-purged status (channels stopped by detach/purge return None).",
+      "verification": "Add unit tests in src/service.rs::tests covering: (a) sync_repair invoked while an epoch-0 Sync is inflight followed by give_up() on the epoch-0 Sync re-arms sync_runtime.more (continue_with) for a running channel and does NOT re-arm a detached/stopped/purged channel; (b) give_up() on a stale-epoch Tombstone and stale-epoch Retirements re-arms purge_due/retirement_due when the channel is still running (e.g., after sync_repair or note_membership_revoked with another own agent) and leaves detached/stopped/purged channels unarmed; (c) stale-epoch Sync hitting an apply_worker_status_guarded SQLite error re-arms continue_with only when the channel is still running.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "PendingUpload implements a comprehensive crash-safe and S4-R3-compliant state machine with explicit MarkAccepted, MarkUncertain, and MarkHeld retry phases protected under sync_runtime.being_sent, plus clean pre-submission rechecks in UploadPhase::SendChunk and shutdown persistence via stop_on_shutdown.",
+    "Off-thread FilePool execution for PendingAttach, PendingChecksums, PendingIngest, PendingImport, and worker-thread PendingCutover keeps the single-threaded daemon event loop responsive without holding SQLite transactions across disk or network I/O.",
+    "Synchronous unlink of deterministic attachment cache paths (settle_hydration Ok(false), start_hydration corrupt fallback, finish_local_trim, bindings::detach) eliminates races between async FilePool removal and subsequent re-hydration at the same path.",
+    "Monotonic auth-loss state barriers (pending_logout, pending_stream_auth, revocation_epoch, auth_loss_rank) are consistently enforced across login_preflight, login_complete, profile_logout_command, PendingUpload, PendingAttach, drain_pending_logout, drain_pending_stream_auth, and context_with_session.",
+    "Legacy import and cutover paths enforce strong channel-isolation invariants (active_imports locking across channel_start, legacy_attach, legacy_detach, history_apply, and run_local_policy_due_at) and validate rollback targets off-thread before stopping running channels."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:4419..13934",
+      "depth": "full",
+      "note": "Read every line from struct PendingHydration through fn history_policy_command. Verified fixed-pending-review items: SC51-001 (PendingUpload::commit_uncertain_with_revocation checks self.sign_in_lost at 5843-5851), LC-003/SYNC-001 (PendingUpload stops cleanly on auth/keychain loss without busy-looping at 5162-5175, 5762-5765), LC-004/SYNC-008/CONC-02 (PendingChecksums off-thread hashing at 6347-6396, 6469-6590, 6710-6978, 10164-10179, 10305-10339), LC-005/SYNC-005 (keep_for_a_late_result and settle_unanswered at 7237-7368), LC-006/SYNC-010 (start_hydration bounds/prep checks before mark_hydrating at 6908-6935 and settle_hydration detached/evicted check at 4796-4828), LC-010 (resume_uploads slot accounting at 6196-6295). Found LC52C-001 in sync_repair (9485-9517) and channel_start (9203-9235) interacting with give_up()."
+    },
+    {
+      "module": "src/service.rs:400..4418,13961..25600",
+      "depth": "partial",
+      "note": "Followed callers and callees out of assigned range: startup recovery, daemon_loop, give_up, PendingAttach, remote command handlers, resolve_deferred, apply_tombstone, apply_retirements_page, apply_events_page, apply_snapshot_page, drain_worker_events, poll_sync, follow_up_sync, background_* schedulers, and profile helpers. Verified fixed-pending-review items: LC51D-002 (apply_tombstone bump_epoch at 22897; channel_purged guards at 22802, 22977, 23139), SC51-002 (apply_snapshot_page snapshot_non_advancing guard at 23155-23157), LC-008 (DeferredKind::Roster local_channel_id at 3818, 17440), LC-012 (daemon_loop shutdown drain/reply/stop at 622-630, 1310-1390), SYNC-009 (DownloadProgress local channel_id filter at 23494-23508), SYNC-014 (30s retry on parse errors at 20998-21006, 21077-21084). Found incomplete LC51-001/LC51D-001 interaction in give_up (1396-1431) and resolve_deferred::Sync (21112-21115) reported as LC52C-001."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read SyncRuntime state/methods (1-950), apply_retirements (1350-1600), ingest_events_notifying, ingest_snapshot, snapshot_non_advancing, rehydrate_thread, and target/plan helpers (1600-3400). Verified LC51D-002 (observed_state='purged' / channel_purged guards at 1387-1402, 2056-2058, 2389-2407), SC51-002 (snapshot_non_advancing at 2010-2031), and SYNC-013 (rehydrate_thread preserves server_retirement placeholders at 3014-3030)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read worker loop, WorkerRegistry, run_job, reconcile, settle_mutation, mutation_with_recovery, with_session_retry, publish_message_reported, reconcile_publish, upload/download handlers, and queue_pass (1400-2549, 3200-5620). Verified SC51-001 (ReportedFailure preserves auth-loss status across reconcile_publish, settle_mutation, mutation_with_recovery, with_session_retry, and run_job)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read remote attachment staging, upload_progress helpers, mark_accepted, mark_state, mark_refused, mark_unanswered, mark_unanswered_by_operation, doubt_operation, barrier_for, hold_draft, hold_profile_drafts_with_reason, channel_pending_operation_ids, and discard (650-3200). Verified outbox/held_drafts/sync_quarantine reconciliation invariants and non-consented uncertain receipt-only handling."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read channel creation/resolution, set_resolved_state, detach, discard_pending_rows, export_pending, and reattach (1-800). Verified LC-002 (cache files deleted only when options.remove_cache is true at 514-567) and LC-009/SYNC-011 (export_pending and discard_pending_rows cover sync_quarantine at 590-690)."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read ProfileRow, is_connected, is_revoked, upsert_signed_in, and upsert_signed_in_replacing (1-250) to trace login_preflight and login_complete relogin barriers."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Read retention eligibility engine and local_preview_inner (1-800) to verify history_preview_command and history_apply_command invariants."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "partial",
+      "note": "Read unreferenced_staged, release, reclaim, and sweep (250-450). Verified SYNC-011 (unreferenced_staged checks held_drafts staged_files and sync_quarantine at 264-298) and SC44-002 transactional SAVEPOINT release."
+    },
+    {
+      "module": "docs/retention.md and docs/removal.md",
+      "depth": "full",
+      "note": "Read both contract documents in full to verify documented retention, local trim, detach, purge, and retirement semantics."
+    }
+  ],
+  "checks_run": [
+    "Static line-by-line code review of /tmp/pq-audit/neon/src/service.rs lines 4419..13934 (commit a289ad6)",
+    "End-to-end control-flow and state-machine tracing across daemon_loop, resolve_deferred, SyncRuntime, PendingUpload, PendingHydration, PendingWait, PendingAttach, PendingChecksums, PendingIngest, PendingImport, PendingCutover, bindings, messages, profiles, retention, spool, and workers",
+    "Direct code verification of Cycle 51 and Cycle 1 fixed-pending-review findings listed in /tmp/pq-audit/neon/review-context/findings.md"
+  ],
+  "limitations": [
+    "Read-only static audit only: no cargo build, cargo test, clippy, runtime execution, fault injection, or performance benchmarks were run.",
+    "Lines of src/service.rs outside 4419..13934 and sibling modules were read selectively along traced execution paths rather than exhaustively; unit test bodies in src/service.rs (25600..48639) were not read in full."
+  ],
+  "release_blockers": []
+}

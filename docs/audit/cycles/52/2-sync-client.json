@@ -1,0 +1,176 @@
+{
+  "summary": "Round 52 independent read-only audit of the Postquay remote sync and client subsystem (commit a289ad6, server schema 29, local journal schema 21). Full production-code inspection of src/sync.rs, src/workers.rs, src/client/, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, src/sync_quarantine.rs, and src/service.rs verified Cycle 51 fixes SC51-001 and LC51D-002 as complete and SC51-002 as complete for non-advancing snapshot cursors, while uncovering four proven defects: one P2 deadlock/stall in Cycle 51's LC51D-001/LC51-001 epoch-fencing paths (SC52-001), two P3 adversarial/malformed-response gaps in retirement feed cursor validation and snapshot head/channel validation (SC52-002, SC52-003), and one P4 silent-truncation defect in multi-page thread retrieval (SC52-004). No P0/P1 release blockers were found.",
+  "findings": [
+    {
+      "id": "SC52-001",
+      "title": "Incomplete epoch-mismatch re-arming in give_up and resolve_deferred deadlocks purge/retirement gates on running channels and stalls drain_pending/stopped recovery",
+      "category": "1-functional-correctness-and-reliability",
+      "location": "src/service.rs:1530-1568 (give_up), src/service.rs:20991-21004 (DeferredKind::Tombstone), src/service.rs:21065-21078 (DeferredKind::Retirements), src/service.rs:21121-21150 (DeferredKind::Sync)",
+      "evidence": "In give_up (src/service.rs:1530-1568, added for LC51D-001), DeferredKind::Sync (1532-1543), DeferredKind::Tombstone (1545-1556), and DeferredKind::Retirements (1557-1567) release their inflight slots and only reschedule if `*epoch == sync_runtime.epoch(channel_id)`. Unlike resolve_deferred (LC51-001), give_up has no branch to re-arm an active channel whose epoch was bumped by sync_repair (src/service.rs:9515-9517) or multi-agent note_membership_revoked with has_other == true (src/service.rs:23937); the same omission exists in DeferredKind::Sync's apply_worker_status_guarded error arm (src/service.rs:21132-21135). Separately, in resolve_deferred, the epoch-mismatch re-arm guards for DeferredKind::Tombstone (20992), DeferredKind::Retirements (21066), and DeferredKind::Sync (21141) all call sync::target(journal.connection(), &channel_id) (src/sync.rs:3253-3255, requiring desired_state = 'running'), whereas background_purge_checks submits via sync::purge_target (src/service.rs:23959, src/sync.rs:3301-3309, allowing stopped non-detached/non-purged channels) and background_retirement_checks / follow_up_sync submit via sync::follow_up_target (src/service.rs:24056, 23650, src/sync.rs:3262-3277, allowing auto-stopped channels with drain_pending = 1). Meanwhile background_queue_reconcile (src/service.rs:24163-24267) removes profile_id from reconcile_due and parks channel_id in reconcile_waiting until both purge_checked(channel_id) and retirement_applied(channel_id) become true, and poll_sync (src/service.rs:23500-23520) only polls sync::running_targets.",
+      "reproduction": "(A) Running-channel deadlock: 1. Start a running remote channel C with queued outbox rows (so background_queue_reconcile removes profile_id from reconcile_due, parks C in reconcile_waiting, and background_purge_checks clears purge_due and launches DeferredKind::Tombstone at epoch 0). 2. While Tombstone is in flight, run sync_repair on C (or receive membership_revoked for one of two local agents in C so note_membership_revoked bumps epoch to 1 without re-arming purge_due). 3. Let the Tombstone job hit WORKER_RESULT_TIMEOUT so daemon_loop calls give_up. 4. give_up clears purge_inflight and skips re-arming because 0 != 1. purge_checked(C) stays false, purge_due no longer contains C, background_retirement_checks skips C at line 24052, and background_queue_reconcile waits on reconcile_waiting indefinitely. The identical deadlock occurs if Retirements times out in give_up after an epoch bump. (B) Stopped/drain_pending stall: 1. Channel C with two local agents auto-stops on archive/generation bump with desired_state = 'stopped' and drain_pending = 1 (or is stopped with pending outbox rows awaiting purge probe). 2. While Sync, Retirements, or Tombstone is in flight via follow_up_target/purge_target, sync_repair or partial note_membership_revoked bumps epoch. 3. When the job returns to resolve_deferred, sync::target returns None because desired_state != 'running', so continue_with / retirement_due / purge_due is never re-armed and poll_sync never polls stopped channels.",
+      "root_cause": "Cycle 51 fixes LC51D-001 and LC51-001 used channel epoch inequality to suppress retries on detached/purged channels, but (1) give_up and DeferredKind::Sync's status-error branch did not mirror LC51-001's active-target re-arm check when a live channel's epoch advances during an in-flight timeout/error, and (2) resolve_deferred's epoch-mismatch re-arm branches checked sync::target (running-only) instead of the broader target predicates (sync::purge_target for Tombstone, sync::follow_up_target for Retirements and Sync) that originally scheduled those jobs.",
+      "impact": "On a live running channel, a single timed-out Tombstone or Retirements probe coinciding with sync_repair or partial multi-agent revocation permanently deadlocks outbox reconciliation and retirement feed application until reconnect, re-login, or daemon restart (causing queued rows to stall or expire). On an auto-stopped drain_pending = 1 channel or a stopped channel with pending rows, any epoch bump during an in-flight Sync, Retirements, or Tombstone reply permanently stalls multi-page drain completion or purge detection until daemon restart.",
+      "recommendation": "In both give_up (src/service.rs:1530-1568) and resolve_deferred (src/service.rs:20991-21004, 21065-21078, 21121-21150), unify stale-epoch re-arming with the exact scheduling predicate for each job kind: use sync::purge_target for Tombstone (re-arming purge_due when !purge_held && !purge_checked && !purge_inflight), sync::follow_up_target for Retirements (re-arming retirement_due when !purge_held && !retirement_applied && !retirement_inflight), and sync::follow_up_target for Sync (calling continue_with / retry_fetch). Extract a small shared helper so give_up, status-error, and epoch-discard paths cannot diverge.",
+      "tradeoffs": "Adds at most one local SQLite target lookup when a background sync/probe job times out or lands on a stale epoch, which is rare and strictly preserves the LC51D-001/LC51D-002 invariant that detached or purged channels are never re-armed.",
+      "verification": "Add daemon unit tests in src/service.rs covering: (1) running channel with Tombstone or Retirements hitting give_up after sync_repair / multi-agent note_membership_revoked still re-arms purge_due / retirement_due and unblocks reconcile_waiting; (2) detached and purged channels hitting give_up still do not re-arm; (3) auto-stopped drain_pending = 1 channel with Sync, Retirements, or Tombstone landing on a stale epoch re-arms continue_with / retirement_due / purge_due via follow_up_target / purge_target.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC52-002",
+      "title": "apply_retirements_page checks exact cursor equality instead of composite cursor order, enabling a zero-backoff infinite fetch loop",
+      "category": "2-messaging-integrity-and-durability",
+      "location": "src/service.rs:22761-22799 (apply_retirements_page), src/sync.rs:932-957 (SyncRuntime::retirement_cursor_for, note_retirement_page)",
+      "evidence": "The server retirement feed (src/server/retention.rs:146-158, 4077-4120) orders records by (retention_revision, message_id): a request with after_message_id = None queries `retention_revision > after_revision` (past the end of after_revision), while after_message_id = Some(m) queries `(retention_revision, message_id) > (after_revision, m)`, returning next_after_message_id = None at a group boundary when transitioning to a higher revision. Thus the protocol's cursor total order is `(revision, message_id.is_none(), message_id)`. However, apply_retirements_page (src/service.rs:22761-22770) only checks `feed.next_after_revision < after_revision` and exact equality `feed.has_more && feed.next_after_revision == after_revision && feed.next_after_message_id.as_deref() == after_message_id`. Any backward cursor transition within the same revision passes, executes sync::apply_retirements, overwrites sync_runtime.retirement_cursor backwards via note_retirement_page (22775), and immediately schedules Duration::ZERO retry via schedule_retirement_retry(channel_id, Duration::ZERO) (22797) instead of returning Err(invalid_remote_response()) for the 30s backoff in resolve_deferred (21094-21102).",
+      "reproduction": "1. Channel C fetches retirements from (after_revision = 5, after_message_id = None). 2. A faulty server or intermediary responds 200 with has_more = true, next_after_revision = 5, next_after_message_id = Some('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') (regressing inside revision 5). 3. apply_retirements_page accepts it (5 < 5 is false, Some(...) == None is false), updates retirement_cursor to (5, Some('aaaa...')), and schedules Duration::ZERO retry. 4. On the follow-up request (5, Some('aaaa...')), the server returns has_more = true, next_after_revision = 5, next_after_message_id = None (or a smaller UUID), which again passes the equality check and schedules Duration::ZERO retry indefinitely. (The same oscillation occurs between two UUIDs 'bbbb...' and 'aaaa...' at revision 5.)",
+      "root_cause": "apply_retirements_page checks equality on next_after_message_id instead of strict forward progression in the protocol's composite cursor order (where None at revision R is strictly after Some(id) at revision R).",
+      "impact": "A faulty server or malicious intermediary can drive an unbounded zero-backoff HTTP and SQLite write-transaction loop on the retirement feed, saturating worker and journal capacity and permanently keeping the channel gated behind the retirement barrier (exact counterpart to SC51-002).",
+      "recommendation": "In apply_retirements_page (src/service.rs:22761-22770), reject any page with `feed.has_more` whenever `(feed.next_after_revision, feed.next_after_message_id.is_none(), feed.next_after_message_id.as_deref()) <= (after_revision, after_message_id.is_none(), after_message_id)` (and also reject `feed.next_after_revision < after_revision` on final pages).",
+      "tradeoffs": "None; every compliant server page with has_more = true strictly advances in `(revision, message_id.is_none(), message_id)` order, including the compliant group-boundary step `(R, Some(id)) -> (R, None)`.",
+      "verification": "Add unit tests for apply_retirements_page verifying that has_more = true rejects (5, None) -> (5, Some(id)), (5, Some('bbbb...')) -> (5, Some('aaaa...')), and equal cursors with 30s retry backoff, while accepting compliant forward steps (5, Some('aaaa...')) -> (5, Some('bbbb...')), (5, Some('bbbb...')) -> (5, None), and (5, None) -> (6, Some('aaaa...')).",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC52-003",
+      "title": "Snapshot ingest allows next_after_seq > snapshot_head and unverified channel_id, triggering false SERVER_REGRESSION quarantine on the next page",
+      "category": "2-messaging-integrity-and-durability",
+      "location": "src/sync.rs:1236-1274 (parse_snapshot_page), src/sync.rs:1996-2019 (snapshot_non_advancing), src/sync.rs:2449-2457 (ingest_snapshot), src/service.rs:21191-21202 (DeferredKind::Sync), src/service.rs:23139-23177 (apply_snapshot_page)",
+      "evidence": "parse_snapshot_page (src/sync.rs:1236-1274) does not validate non-negativity of snapshot_head/next_after_seq or enforce `next_after_seq <= snapshot_head` when `has_more` is true. snapshot_non_advancing (src/sync.rs:1996-2019) only checks `page.next_after_seq > current_last_seq`, returning Ok(false) when `next_after_seq > snapshot_head`. ingest_snapshot (src/sync.rs:2449-2457) then persists `sync_cursors.last_seq = page.next_after_seq.max(current.last_seq)` (> snapshot_head) and `snapshot_head = Some(page.snapshot_head)`. On the immediate follow-up page for the same pinned snapshot_head, snapshot_regression (src/sync.rs:2388-2397) compares `server_head (snapshot_head) < local_cursor (last_seq)` -> true, returning SnapshotResult::Regression(SERVER_REGRESSION), which causes apply_snapshot_page -> apply_regression -> quarantine_regression (src/sync_quarantine.rs:51-116) to quarantine all queued/uncertain/held outbox rows and delete local events. Additionally, DeferredKind::Sync (src/service.rs:21191-21202) discards `_remote_channel_id` and apply_snapshot_page never checks `parsed.channel_id == remote_channel_id`, unlike apply_retirements_page (src/service.rs:22761).",
+      "reproduction": "1. Channel C is in snapshot state with last_seq = 0 and pending outbox rows. 2. A faulty server returns 200 SnapshotPage with snapshot_head = 10, next_after_seq = 11, has_more = true, generation = 1. 3. snapshot_non_advancing returns Ok(false) (11 > 0); ingest_snapshot writes last_seq = 11, snapshot_head = 10 and schedules continue_with. 4. Page 2 arrives with the pinned snapshot_head = 10 (even from a compliant handler). 5. snapshot_regression sees 10 < 11 and triggers apply_regression -> quarantine_regression, quarantining all pending outbox rows and wiping local events above 10.",
+      "root_cause": "Missing upper-bound invariant check (`next_after_seq <= snapshot_head` when `has_more` is true, and non-negative sequence bounds) plus missing `parsed.channel_id == remote_channel_id` check in snapshot page validation.",
+      "impact": "A single malformed snapshot page with next_after_seq > snapshot_head falsely triggers destructive SERVER_REGRESSION quarantine (moving all queued/uncertain/held writes out of the queue into sync_quarantine, deleting local events, and resetting retention cursors). A misrouted snapshot response for a different channel UUID can also be applied to the wrong local channel.",
+      "recommendation": "Reject snapshot pages as invalid_remote_response when `parsed.snapshot_head < 0`, `parsed.next_after_seq < 0`, `(parsed.has_more && parsed.next_after_seq > parsed.snapshot_head)`, or `parsed.channel_id != remote_channel_id` (passing remote_channel_id from DeferredKind::Sync into apply_snapshot_page, mirroring apply_retirements_page).",
+      "tradeoffs": "None; a compliant server (src/server/sync.rs:437-460) always returns `channel_id == requested_channel_id` and `next_after_seq <= head` on every page with `has_more = true`.",
+      "verification": "Add unit tests in src/sync.rs and src/service.rs verifying that a snapshot page with has_more = true and next_after_seq > snapshot_head or mismatched channel_id is rejected with invalid_response + retry_fetch backoff without advancing last_seq or triggering quarantine_regression.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC52-004",
+      "title": "read_thread returns Ok(()) on has_more = true with non-advancing or missing next_after_seq, silently truncating thread retrieval",
+      "category": "2-messaging-integrity-and-durability",
+      "location": "src/workers.rs:5301-5330 (read_thread), src/workers.rs:2605-2642 (WorkerRequest::HistoryRetrieve)",
+      "evidence": "read_thread's contract comment (src/workers.rs:5301-5302) states 'part of a thread never passes for all of it'. However, line 5323 checks `if body.get(\"has_more\").and_then(Value::as_bool) != Some(true) || next <= after { return Ok(()); }`. If a server response carries `has_more: true` while omitting `next_after_seq` (defaulting `next` to `after` at line 5319) or returning `next_after_seq <= after`, read_thread exits with Ok(()) instead of Err(WorkerFailure::InvalidResponse), and DeferredKind::HistoryRetrieve (src/service.rs:20270-20348) commits the partial events list via rehydrate_thread and reports success to the caller.",
+      "reproduction": "1. Run history retrieve on a multi-page evicted thread. 2. Page 1 returns 200 with events[0..k], has_more: true, and either missing next_after_seq or next_after_seq <= after_seq. 3. read_thread returns Ok(()). 4. DeferredKind::HistoryRetrieve calls sync::rehydrate_thread with only page 1's events and returns a successful envelope without indicating truncation.",
+      "root_cause": "The termination guard combines the normal end-of-stream check (`has_more != Some(true)`) with the malformed non-advancing cursor guard (`next <= after`) in one `return Ok(())` branch.",
+      "impact": "A faulty server or truncated/corrupted response on a multi-page thread retrieval silently produces an incomplete local thread marked as successfully retrieved, violating the documented completeness invariant.",
+      "recommendation": "Split line 5323: return `Ok(())` when `body.get(\"has_more\").and_then(Value::as_bool) == Some(false)` (or non-true after validating `events` is an array), and return `Err(WorkerFailure::InvalidResponse)` when `has_more == Some(true)` and `next <= after` (or `next_after_seq` is missing/non-integer).",
+      "tradeoffs": "None; a compliant server (src/server/sync.rs:286-300) always returns an integer `next_after_seq > after_seq` whenever `has_more == true`.",
+      "verification": "Add a unit test in src/workers.rs calling read_thread with a mock fetch returning has_more: true and next_after_seq <= after (or omitted), asserting Err(WorkerFailure::InvalidResponse).",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Cycle 51 SC51-001 fix is thorough and clean: ReportedFailure and uncertain_status preserve GrantRevoked/ReauthRequired/MissingSecret/Locked across publish_message_reported, reconcile_publish, settle_mutation, mutation_with_recovery, with_session_retry, and PendingUpload::commit_uncertain_with_revocation, ensuring S4-R3 revocation holding triggers immediately without losing S4-R1 uncertain_outcome reporting.",
+    "Cycle 51 LC51D-002 fix is cleanly enforced at both daemon and journal layers: apply_tombstone confirmed purge bumps the channel epoch and clears sync/retirement/purge runtime state, while apply_retirements_page, apply_events_page, apply_snapshot_page, apply_retirements, ingest_events_notifying, and ingest_snapshot all refuse to mutate purged channels.",
+    "Credential, TLS, redirect, and secret-hygiene boundaries in src/client/http.rs, src/client/ws.rs, and src/client/credential.rs are strict: HTTPS is required (loopback HTTP only), redirects are disabled, response bodies are hard-capped before parsing, secrets use Zeroizing without plaintext fallbacks, and refresh rotation is serialized per SignIn with ended-worker fencing.",
+    "Worker isolation and auth-loss fencing are well-structured: separate worker queues prevent slow uploads, downloads, and history retrievals from head-of-line blocking live sync; WorkerReply sign_in generation tags prevent stale workers from clobbering newer sign-ins; and pending_logout / pending_auth_loss / pending_revoked_holds / pending_uncertain barriers survive transient SQLite/keychain failures.",
+    "Wake supervisor (src/wake.rs) and attachment validation (src/attachments.rs) enforce strict path canonicalization, NFC/case-folded duplicate rejection, fixed launcher arguments without shell interpolation, and separate short transactions so wake failures never roll back message commits."
+  ],
+  "coverage": [
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-489 (full). Verified profile validation, origin validation, invitation parsing, and error mapping."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read lines 1-274 (full). Verified OS keyring wrapper, fail-closed status checks, and zeroized secret handling."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read lines 1-2189 (full). Verified TLS enforcement, disabled redirects, bounded streaming/body reads, chunked uploads/downloads, Retry-After parsing, and approval_url origin binding."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read lines 1-800 (all production code; lines 801-860 unit tests). Verified hint socket framing, 1008 auth-loss classification, backoff jitter, and retry_after_delay."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read lines 1-800 (all production code). Verified ProfileRuntime state transitions, revocation classification, and SQLite profile/channel pause atomicity."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read lines 1-1600 (all production code). Verified TUI/operator snapshots, coordination cache invalidation, and leave_local summaries."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read lines 1-1050 (all production code plus tests). Verified portable-name, relative-path, NFC/case-folding, manifest/evidence digests, and verification state transitions."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read lines 1-2200 (all production code). Verified wake state machine, fixed launcher supervision, cancellation on stop/logout/revocation/purge, and session-started gating."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read lines 1-605 (full). Verified quarantine_regression, quarantine_purged, rewind clamping to server_head, and discard cleanup."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read lines 1-3800 (all production code) and Cycle 51 tests (lines 7150-7297). Verified SC51-002 fixed in snapshot_non_advancing (1996-2019), LC51D-002 fixed in apply_retirements (1388-1400), ingest_events_notifying (2048-2050), and ingest_snapshot (2383-2385, 2399-2402). Identified SC52-003 in parse_snapshot_page/snapshot_non_advancing/ingest_snapshot and target predicate mismatch underlying SC52-001."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read lines 1-5800 (all production code) and Cycle 51 tests (lines 11480-11638). Verified SC51-001 fixed in uncertain_status/ReportedFailure (948-994), settle_mutation/mutation_with_recovery (3651-3698), with_session_retry (3705-3740), publish_message_reported/reconcile_publish (4405-4560), and run_job (2094-2665). Verified multi-thread token refresh loop termination in call_with_token/open_stream/download_attachment and queue_pass status merging. Identified SC52-004 in read_thread (5301-5330)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "full",
+      "note": "Read lines 1-25236 (all production code) and Cycle 51 tests (lines 48200-48639). Verified SC51-001 in PendingUpload (5445-5451, 5822-5843) and resolve_deferred; verified LC51D-002 in apply_tombstone (22854-22860), apply_retirements_page (22752-22755), apply_events_page (22916-22922), and apply_snapshot_page (23139-23145); verified SC51-002 in apply_snapshot_page (23155-23157). Reopened LC51D-001 (give_up 1530-1568, DeferredKind::Sync error arm 21132-21135) and LC51-001 (resolve_deferred 20991-21004, 21065-21078, 21140-21150) as SC52-001; identified SC52-002 in apply_retirements_page (22761-22799) and SC52-003 in apply_snapshot_page/DeferredKind::Sync (21191-21202, 23139-23177)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1200-1400 to verify outbox/held_drafts/sync_quarantine uncertainty and waiting_upload transitions used by PendingUpload and reconciliation."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 and 1601-4300 to verify exact server retirement feed cursor ordering (RETIREMENTS_FEED_SQL, RETIREMENTS_FEED_AFTER_MESSAGE_SQL, retirements_feed) for SC52-002."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 to verify server events_page and snapshot_page contracts (next_after_seq, snapshot_head, visible_from_seq, thread retrieval 410) for SC52-003 and SC52-004."
+    },
+    {
+      "module": "review-context/findings.md, evidence.md, changes.diff",
+      "depth": "partial",
+      "note": "Read findings.md (including all Cycle 43-51 entries), evidence.md (full), and changes.diff (lines 1-800) to cross-check every fixed-pending-review item in pass 2-sync-client."
+    }
+  ],
+  "checks_run": [
+    "Static read-only end-to-end code path tracing across src/sync.rs, src/workers.rs, src/client/*, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, src/sync_quarantine.rs, src/service.rs, and cross-checked server contracts in src/server/retention.rs and src/server/sync.rs.",
+    "Direct source and regression-test verification of Cycle 51 fixed-pending-review items SC51-001, SC51-002, LC51D-002, LC51-001, and LC51D-001."
+  ],
+  "limitations": [
+    "Strictly read-only audit sandbox with no shell/build/test/network access: did not run cargo test, clippy, integration tests, live daemon/server flows, performance benchmarks, or OS keychain probes.",
+    "Did not audit web UI, TUI rendering, server HTTP/auth routes outside retention/sync contracts, CLI argument parsing, or build/packaging scripts (assigned to other specialist passes).",
+    "Unit test bodies outside Cycle 51 regression tests in src/service.rs, src/workers.rs, and src/sync.rs were not read in full."
+  ],
+  "release_blockers": []
+}
