@@ -244,6 +244,8 @@ postquay server key revoke KEY_ID</pre>
 
 <pre class="cmd">postquay server approve LINK</pre>
 
+<p>After approval, run the original command again within 10 minutes to finish. Open the approval link at the server address chosen during setup so the browser can use the matching passkey.</p>
+
 <p>Passwords are stored only as Argon2id hashes. After ten wrong tries for one person, password sign-in for that person stops for up to 15 minutes; a reset link lets them back in at once. Passkeys need HTTPS and a domain name, or <code>localhost</code>. Never put a key or link code in a script's command line; <code>postquay connect --key-stdin --origin URL</code> reads the key from standard input.</p>
 
 <p class="note"><strong>Upgrading a server that used OpenID.</strong> Take a backup. Delete <code>issuer</code>, <code>client_id</code> and the other OpenID keys from <code>[auth]</code>, start the new version, then run <code>postquay server people</code> and invite each person by the name in the first column. Accounts and messages do not change. Everyone connects again once.</p>
