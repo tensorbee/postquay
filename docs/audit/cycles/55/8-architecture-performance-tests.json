@@ -1,0 +1,78 @@
+{
+  "summary": "Round 55 read-only architecture, performance, resource-lifecycle, scalability, and build/packaging audit of /tmp/pq-audit/neon. Verified Cycle 54 fix ARCH54-001 (migration 030 partial/composite indexes on notice_receipts and work_assignments, bounded priority-tiered coordination_view_with queries with explicit SQL LIMITs and EXPLAIN QUERY PLAN test coverage, plus schema-30 documentation/script parity) and all earlier fixed-pending-review findings in this area (CONC-01, PERF-02, PERF-03, CONC-04, PERF-04, TEST-01, BUILD-01, ARCH37-005, ARCH38-002, ARCH38-003/ARCH39-002, ARCH40-001, ARCH40-002). Conducted a fresh end-to-end static audit across the server HTTP/web/auth/DB/stream/coordination/retention/purge/upload stack, the local daemon/IPC/worker/file-pool/sync/journal/wake/legacy stack, and CI/packaging/benchmark tooling. No new proven actionable defects (ARCH55-*) were found.",
+  "findings": [],
+  "strengths": [
+    "Clear single-writer concurrency architecture on both server (dedicated SQLite Writer thread with bounded WriterClient queue plus pooled WAL Readers on spawn_blocking) and local client (single daemon thread owning the SQLite journal, per-profile workers with dedicated upload/download/history transfer threads, bounded FilePool, and isolated WakeSupervisor/LegacyRuntime threads).",
+    "Cycle 54 ARCH54-001 fix cleanly replaces unbounded full-channel notice_receipts and work_assignments sorts in coordination_view_with with five targeted schema-30 partial/composite indexes and explicit SQL LIMIT tiers derived from MAX_VIEW_BYTES while preserving exact priority order and pinned-event reservation.",
+    "Heavy server maintenance operations (retention preview/trim/policy evaluation, upload sweep disk cleanup, purge inventory/deletion/file scans, attachment verification/hashing) are offloaded to WAL readers or spawn_blocking with bounded batch sizes, keyset pagination, and WriterEpochGuard/ChannelStamp validation so the single writer is not stalled.",
+    "Strict backpressure, fairness, and resource bounds across the stack: HTTP per-route body limits (128 KiB default, 1 MiB + 4 KiB chunks) and timeouts (10 s / 120 s / 600 s), bounded StreamHub (MAX_STREAMS_PER_ACCOUNT = 100), bounded IPC Attendants (MAX_SLOW_CLIENTS = 32, MAX_CALLS = 128), daemon Room fairness quotas (MAX_PENDING_REMOTE = 64, MAX_BACKGROUND_REMOTE = 48, MAX_PROFILE_BACKGROUND = 16), and clean idle behavior (WakeSupervisor thread::park, LegacyRuntime 3600 s idle wait, 100 ms daemon idle poll).",
+    "Supply-chain and build hygiene: release.yml is gated on preview.yml check, pins GitHub Actions by commit SHA, container images by digest, Rust 1.98.1 with rustup-init checksum, sets SOURCE_DATE_EPOCH, and scripts/verify.py verifies web tests and embedded web/dist reproducibility."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/schema/030_coordination_view_indexes.sql, src/server/migrate.rs, src/server/coordination.rs (ARCH54-001 verification)",
+      "depth": "full",
+      "note": "Verified ARCH54-001 fixed: 030_coordination_view_indexes.sql:1-26 creates all 5 indexes (notice_receipts_unacknowledged, notice_receipts_acknowledged, work_assignments_by_holder_updated, work_assignments_unassigned_updated, work_assignments_held_updated); migrate.rs:13,55,815-827 sets SCHEMA_VERSION=30 and validates all 5 indexes; coordination.rs:72-120,1898-2185,4489-4566 uses bounded SQL LIMIT queries with cycle54_coordination_view_uses_bounded_indexed_queries_and_preserves_order EXPLAIN QUERY PLAN assertions. Schema-30 parity confirmed in deploy/pilot-check.sh:31,52, docs/system.md:47, docs/release/RELEASE_CANDIDATE.md:9, docs/release/RELEASE_DECISION.md:12, and docs/guide/operator-reference.html:957."
+    },
+    {
+      "module": "src/server/mod.rs, src/server/db.rs, src/server/http.rs, src/server/limiter.rs, src/server/stream.rs, src/server/auth/extractor.rs, src/server/auth/tokens.rs",
+      "depth": "full",
+      "note": "Verified CONC-04 (mod.rs:682-842: spawn_blocking reads, JoinSet drain, stream watch stop, readers.close(), writer shutdown last with >=2 s WRITER_STOP) and PERF-03 (db.rs:480-544 pooled Readers IDLE_READERS=8; stream.rs:444-565 MAX_STREAMS_PER_ACCOUNT=100). Verified route table, per-route body limits/timeouts, drain_unread_body bounds, Writer loop/epoch bumps, and ARRIVED window rotation."
+    },
+    {
+      "module": "src/server/web/mod.rs, src/server/web/api.rs, src/server/web/sessions.rs, src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Verified PERF-03 on /web/api/live SSE (web/api.rs:1330-1731 reuses pooled readers via runtime.read and caps live connections via StreamHub), OnceLock static asset ETags, bounded session/challenge/link pruning using schema-25 indexes, and Argon2id password verification off writer."
+    },
+    {
+      "module": "src/server/routes/*.rs (admin, org, channels, invitations, sessions, messages, claims, coordination, transitions, lifecycle, retention, uploads)",
+      "depth": "full",
+      "note": "Audited all route modules; confirmed zero blocking SQLite calls on Tokio async worker threads (all reads use spawn_blocking + pooled Readers; all writes use bounded WriterClient), precomputed retention/lifecycle paths wired cleanly, and DownloadState recheck/guard registered before File::open."
+    },
+    {
+      "module": "src/server/retention.rs, src/server/purge.rs, src/server/lifecycle.rs, src/server/uploads.rs",
+      "depth": "partial",
+      "note": "Verified ARCH38-003/ARCH39-002 (uploads.rs:1345-1530 sweep_plan uses INDEXED BY uploads_in_flight and uploads_retired_pending; apply_sweep runs disk cleanup off writer with pooled readers), ARCH40-001 (021_message_retirements_job_index.sql, migrate.rs:766), and ARCH40-002 (retention.rs:163-195,650-1180,1748-1830,4910-5005 by_receipt + WAL-reader prepare_preview/prepare_trim_request/prepare_policy_run + WriterEpochGuard/ChannelStamp). Audited keyset-paginated purge inventory/deletion batches, trim batches, worker/scheduler loops, and UploadLocks RAII cleanup. Unit tests at module tails skimmed."
+    },
+    {
+      "module": "src/server/claims.rs, src/server/transitions.rs, src/server/messages.rs, src/server/sync.rs, src/server/roster.rs, src/server/sessions.rs, src/server/membership.rs, src/server/tenancy.rs, src/server/people.rs, src/server/approvals.rs, src/server/account_leave.rs, src/server/agents.rs, src/server/duties.rs, src/server/work.rs, src/server/schema/003..030",
+      "depth": "partial",
+      "note": "Audited production query paths and schema indexes across all server domain modules (003-030 migrations). Verified partial index usage on agent_sessions_active, work_assignments_by_holder*, notice_receipts_*, channel_agent_names_by_agent, devices_by_account scoping in tenancy::revoke_account, and approvals pruning. Module unit tests skimmed."
+    },
+    {
+      "module": "src/service.rs, src/workers.rs, src/ipc/unix.rs, src/file_io.rs, src/client/http.rs, src/client/ws.rs, src/session.rs",
+      "depth": "partial",
+      "note": "Verified CONC-01 (ipc/unix.rs:41-68 whole-request 2 s timeout), PERF-02 (client/http.rs:62-119 kept_agent 10 s reuse), PERF-04 (service.rs:1240-1280 IDLE_POLL=100ms/WORKER_POLL=10ms and single running_targets call per tick), Attendants/Seat IPC bounds, Room background fairness, PendingUpload/PendingAttach/PendingHydration/PendingWait cadences, Sessions MAX_SESSIONS=256 pruning, and WorkerRegistry transfer-thread isolation. Noted ARCH-01 (src/service.rs size) remains an accepted/deferred maintainability refactor. Did not read all command handlers or test sections in service.rs/workers.rs."
+    },
+    {
+      "module": "src/journal.rs, src/schema.sql, src/schema_020.sql, src/schema_021.sql, src/messages.rs, src/bindings.rs, src/snapshot.rs, src/sync.rs, src/spool.rs, src/retention.rs",
+      "depth": "partial",
+      "note": "Verified ARCH37-005 (bindings.rs:413-418,582-586,608; messages.rs:2902,2945,3212-3228; snapshot.rs:619-624; retention.rs:744-750 use +channel_id = ?1 with outbox_due index) and ARCH38-002 (snapshot.rs:349-351,476-574 batched all_spool_bytes, all_channel_bindings, all_outbox_summary). Audited schema 20/21 indexes/triggers, SyncRuntime maps/reset_channel, CoordinationCache, and HistoryPreviewStore. Module test tails not read."
+    },
+    {
+      "module": "src/wake.rs, src/legacy/mod.rs, src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Verified PERF-04 idle behavior in wake.rs:1001-1300 (WakeSupervisor uses thread::park() when idle; stop_closed runs at 1 s cadence only over busy bindings) and legacy/adapter.rs:84-87,451-720 (LegacyRuntime sleeps IDLE=3600 s when no adapters or deferred starts exist). Legacy import/cutover submodules not read in full."
+    },
+    {
+      "module": "Cargo.toml, deny.toml, web/package.json, .github/workflows/preview.yml, .github/workflows/release.yml, scripts/verify.py, docs/audit/bench.py, deploy/pilot-check.sh, docs/release/*, docs/guide/operator-reference.html",
+      "depth": "full",
+      "note": "Verified BUILD-01 (release.yml gated on preview.yml check, SHA-pinned actions, digest-pinned containers, pinned Rust 1.98.1 + rustup-init checksum, SOURCE_DATE_EPOCH) and TEST-01 (verify.py:13-72 runs npm test and web_changed_the_build; bench.py covers latency/throughput/RSS/wakeups). Verified deny.toml advisory ignores are documented and justified."
+    },
+    {
+      "module": "tests/*, web/src/*, src/tui/*",
+      "depth": "not_read",
+      "note": "Assigned to other specialist passes (8b-tests-server, 8c-tests-client, web/TUI passes); only module-level query-plan and architecture unit tests inside src/ were inspected."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code inspection of /tmp/pq-audit/neon across server core, DB migrations 003-030, HTTP/web/auth routes, retention/purge/upload pipelines, local daemon/IPC/worker/file-pool/sync/journal/wake/legacy modules, CI workflows, dependency configs, and docs/audit/bench.py.",
+    "Static verification of review-context/findings.md fixed-pending-review items in area (ARCH54-001, CONC-01, PERF-02, PERF-03, CONC-04, PERF-04, TEST-01, BUILD-01, ARCH37-005, ARCH38-002, ARCH38-003/ARCH39-002, ARCH40-001, ARCH40-002) against actual source code and migration files."
+  ],
+  "limitations": [
+    "Sandbox is strictly read-only with no shell or network access: could not run cargo build, cargo test, cargo clippy, cargo deny, scripts/verify.py, npm test, live SQLite EXPLAIN QUERY PLAN checks (e.g., verifying SQLite multi-index OR cost selection on claim_effects in coordination_view_with), or docs/audit/bench.py measurements.",
+    "Runtime CPU, RSS, idle wakeup, and p50/p95/p99 latency measurements could not be captured; performance assessment relies on static inspection of code paths, indexes, bounds, and reported evidence in review-context/evidence.md.",
+    "Dedicated test suites under tests/ and frontend/TUI code under web/src/ and src/tui/ were not audited in this pass (covered by passes 8b, 8c, and UI passes)."
+  ],
+  "release_blockers": []
+}

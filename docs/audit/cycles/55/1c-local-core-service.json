@@ -1,0 +1,79 @@
+{
+  "summary": "Completed a full read-only audit of src/service.rs lines 4515..14038 (PendingHydration through history_policy_command) and traced all outgoing execution paths into daemon_loop, resolve_deferred, sync.rs, messages.rs, bindings.rs, spool.rs, attachments.rs, session.rs, ipc/mod.rs, contract.rs, and legacy/cutover.rs. Verified all Cycle 54 fixes touching this area (SC54-001, LC54D-001, SC54-002) and prior fixed-pending-review items in this slice with no regressions in those fixes. Confirmed one P2 reliability and resource-lifecycle defect (LC55C-001): PendingChecksums::new discards previously computed sync_runtime.checksums while missing_checksums subtracts them and resets the 75 s deadline on every re-defer, creating a self-sustaining infinite checksum ping-pong livelock on resolve commands referencing two or more local evidence attachments if a missing evidence file appears while an earlier one is hashing.",
+  "findings": [
+    {
+      "id": "LC55C-001",
+      "title": "PendingChecksums drops previously computed checksums and resets its deadline on re-defer, causing an infinite FilePool hashing livelock on resolve",
+      "category": "Resource lifecycle and concurrency / Functional correctness",
+      "location": "src/service.rs:6485-6539 (PendingChecksums::new, missing_checksums), src/service.rs:10279-10293 (dispatch_async \"resolve\"), src/service.rs:1278-1325 (daemon_loop)",
+      "evidence": "In dispatch_async (\"resolve\", src/service.rs:10279-10293), evidence_to_check filters out absent local spool files via !is_gone(path) (src/service.rs:6583), then missing_checksums(sync_runtime, paths) (src/service.rs:6531-6539) subtracts paths already present in sync_runtime.checksums and passes only the remaining `missing` subset to PendingChecksums::new(value, missing). However, PendingChecksums::new (src/service.rs:6485-6496) unconditionally initializes `done: HashMap::new()` (discarding all prior entries in sync_runtime.checksums) and resets `deadline: Instant::now() + WORKER_RESULT_TIMEOUT` (a fresh 75 s budget). Immediately after handle_request returns DispatchResult::DeferredChecksums, daemon_loop clears sync_runtime.checksums (src/service.rs:1314) and pushes the new PendingChecksums back onto pending_checksums (src/service.rs:1322). PendingChecksums::poll (src/service.rs:6498-6515) also never checks connection.is_gone(). In the synchronous test helper dispatch_with (src/service.rs:12855-12872), the same mismatch causes unbounded recursion.",
+      "reproduction": "1. Start a local channel with two committed messages M1 and M2 each holding a local attachment (spool files A and B) and launch a default session (8-hour TTL, up to 24 hours via session::DEFAULT_TTL_SECONDS / MAX_TTL_SECONDS in src/session.rs:19-21). 2. Temporarily move/remove spool file B (so is_gone(B) is true) while A remains on disk. 3. Send `resolve` referencing evidence [M1/1, M2/1]. Pass 1: evidence_to_check returns [A], missing_checksums returns [A], and PendingChecksums starts hashing A on FilePool. 4. While A is hashing (e.g., a large file or backup restore in progress), restore spool file B on disk. 5. When A finishes hashing, daemon_loop sets sync_runtime.checksums = {A} and re-dispatches `resolve`. Pass 2: evidence_to_check returns [A, B]; missing_checksums filters out A and returns [B]; PendingChecksums::new(value, [B]) discards {A} into done = {} and resets deadline to now + 75 s; daemon_loop clears sync_runtime.checksums. 6. When B finishes hashing, daemon_loop sets sync_runtime.checksums = {B} and re-dispatches `resolve`. Pass 3: evidence_to_check returns [A, B]; missing_checksums filters out B and returns [A]; PendingChecksums::new(value, [A]) discards {B} and resets deadline to now + 75 s. 7. Passes 2 and 3 alternate indefinitely ([A] -> [B] -> [A] -> [B] ...) without ever completing or hitting the 75 s deadline until the session expires (up to 8-24 hours later) or the daemon stops.",
+      "root_cause": "Contract mismatch between missing_checksums and PendingChecksums::new + daemon_loop: missing_checksums assumes previously hashed paths in sync_runtime.checksums will be retained across a re-defer, whereas PendingChecksums::new initializes done to an empty HashMap and allocates a brand-new 75 s deadline while daemon_loop unconditionally clears sync_runtime.checksums.",
+      "impact": "Functional failure and sustained resource exhaustion: a legitimate `resolve` whose evidence files are all valid and present on disk never completes and times out on the client, while the daemon continues ping-ponging FilePool SHA-256 disk reads of A and B back-to-back for up to 8-24 hours (even after the client disconnects), keeping daemon_loop pinned at 10 ms WORKER_POLL instead of 100 ms IDLE_POLL, saturating FilePool worker threads for other attachment operations, and leaking a pending_checksums slot (1/16), a MAX_CALLS Seat (1/128), and a client socket FD until session expiry.",
+      "recommendation": "Preserve accumulated checksums and the original request deadline across re-defers: seed PendingChecksums::done with the already-computed sync_runtime.checksums entries needed by the current request (e.g., PendingChecksums::new(value, missing, sync_runtime.checksums.clone()) or passing the existing entries and original deadline via daemon_loop / SyncRuntime) so Pass 2 finishes with {A, B} and completes on Pass 3. Additionally, check connection.is_gone() in PendingChecksums::poll (as PendingWait and PendingImport/PendingCutover already do) and cap re-deferrals (or preserve the original deadline) so a changing filesystem can never extend a checksum request beyond WORKER_RESULT_TIMEOUT.",
+      "tradeoffs": "Cloning a small HashMap of up to 16 PathBuf checksum entries on the rare re-defer path adds negligible memory/CPU overhead while guaranteeing termination in bounded passes and keeping previously computed hashes intact. Checking connection.is_gone() avoids wasted disk I/O after the caller has already timed out.",
+      "verification": "Add a service unit test using an injected FileOps hook (as in files_are_checked_away_from_the_thread_that_answers) that blocks hashing of local evidence file A until local evidence file B is written/restored on disk, then unblocks A and asserts that the `resolve` command completes successfully in two FilePool rounds with both A and B verified rather than looping or timing out; add a second test verifying that a repeatedly oscillating file still fails with files_unread() at the original WORKER_RESULT_TIMEOUT deadline and stops promptly if the client connection closes.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Cycle 54 S4-R3 fixes (SC54-001, LC54D-001, SC54-002) are cleanly integrated across sync.rs, messages.rs, and service.rs: agent demotions and archived ingest atomically hold waiting outbox rows and dependent replies, bump channel epoch, and enforce per-agent remote_self ownership in barrier_for and resubmit_commit.",
+    "PendingUpload has a thorough, disciplined state machine covering transient SQLite errors (MarkUncertain, MarkAccepted, MarkHeld), revocation-epoch barriers across re-login, pre-submission SendChunk barrier/discard rechecks, and graceful shutdown settlement via stop_on_shutdown.",
+    "PendingImport and PendingCutover keep slow share scans and bundle writes off the service thread, enforce single-channel mutual exclusion via active_imports across channel_start, legacy_detach, history_apply, and run_local_policy_due_at, and bound concurrent share scans via SHARE_SCANS.",
+    "channel_detach and queue_discard consistently guard in-flight operations using sync_runtime.being_sent (covering Publish, QueueReconcile, MarkUncertain, MarkAccepted, MarkHeld, pending_revoked_holds, pending_uncertain, and pending_accepted) across outbox, held_drafts, and sync_quarantine."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs (lines 4515..14038 — assigned area: PendingHydration through history_policy_command)",
+      "depth": "full",
+      "note": "Read line-by-line in full. Verified PendingHydration, PendingWait, UnsettledHydrations, settle_hydration, PendingUpload, release_settled_uploads, resume_uploads, PendingChecksums, check_resolution_evidence, start_hydration, needs_a_remote_slot, keep_for_a_late_result, settle_unanswered, operations_being_sent, refresh_being_sent, queue_pending_auth_loss, drain_pending_logout, drain_pending_stream_auth, drain_pending_revoked_holds, dispatch_async, legacy_* handlers, PendingIngest, PendingImport, PendingCutover, channel_* handlers, login_preflight/login_complete, send/reply/resolve/attachment/inbox/wait/thread/receipt, history_preview/history_apply/finish_local_trim. Found LC55C-001 in PendingChecksums/missing_checksums/resolve. Verified prior fixed-pending-review items in this range: LC-003 (lines 5255-5268, 5637-5642, 5917-5919), LC-004/SYNC-008/CONC-02 (lines 6485-6600, 10279-10293, 10424-10440 — offloaded to FilePool, with new livelock bug LC55C-001), LC-005/SYNC-005 (lines 7261-7424), LC-006/SYNC-010 (lines 4850-4893, 7007-7030), LC-010 (lines 6318-6337), LC28C-03 (lines 6556-6600, 6730-6735), LC29C-01 (lines 10790-10803), LC38C-01 (lines 4950, 5240-5242, 5975-5997), LC39C-01/LC40C-001/LC40-002/LC40C-004/LC40D-001/LC40D-003/SC40-001/SC40-002 (lines 5255-5260, 5999-6051, 6167-6192, 6204-6217, 7327-7424, 7836-7914, 9833-9865, 9927-9929), LC40B-001 (lines 9489, 9546), SC54-002 upload site (line 5290)."
+    },
+    {
+      "module": "src/service.rs (lines 1..4514 and 14039..25300 — connected daemon_loop, PendingAttach, remote commands, resolve_deferred, sync/queue schedulers)",
+      "depth": "partial",
+      "note": "Traced all outgoing call sites from the assigned range: run_daemon, daemon_loop (including shutdown drain LC-012 at lines 1322-1402 and PendingChecksums re-dispatch at lines 1269-1325), give_up, PendingAttach, history_policy_command, history_retrieve_command, run_local_policy_due_at, profile_logout_command, queue_resubmit_command (SC54-002 at line 15446), apply_worker_status_guarded, resolve_deferred (LC-008 Roster at lines 18292-18345; LC38D-01/LC39D-01/SC39-001 Publish/QueueReconcile/Logout at lines 18425-19310; SC54-002 Resubmit at line 19355; SYNC-014 Tombstone/Retirements at lines 21020-21118), apply_events_page/apply_snapshot_page (SC54-001 epoch bumps at lines 23071-23073, 23225-23227, 23244-23246), drain_worker_events (SYNC-009 at lines 7064, 23426-23441), prepare_queue_entries (SC54-002 at line 23853), profile_barrier_reason, preserve_failed_queue_outcomes, hold_after_revocation, hold_publish_after_revocation. Unit tests at lines 25301..50045 were not read."
+    },
+    {
+      "module": "src/sync.rs (lines 800..2750 — SyncRuntime, page parsers, apply_retirements, ingest_events_notifying, ingest_snapshot)",
+      "depth": "partial",
+      "note": "Verified SC54-001 (hold_demoted_agent_in_transaction and mark_channel_membership_revoked_in_transaction calls plus demoted flag in ingest_events_notifying at lines 2245-2327 and ingest_snapshot at lines 2505-2525) and LC54D-001 (post-update final_observed == 'archived' -> hold_waiting_channel_in_transaction in ingest_events_notifying at lines 2365-2381 and ingest_snapshot at lines 2601-2633)."
+    },
+    {
+      "module": "src/messages.rs (lines 900..3650 — upload_progress, outbox state/expiry, barrier_for, hold_* helpers, discard, resubmit)",
+      "depth": "partial",
+      "note": "Verified SC54-001 helpers (hold_demoted_agent_in_transaction, mark_channel_membership_revoked_in_transaction at lines 2356-2383), SC54-002 (barrier_for sender_agent_id remote_self check at lines 2307-2318 and resubmit_commit remote_self recheck at lines 3511-3522), expire_queued_excluding, mark_accepted, mark_state, mark_unanswered_by_operation, hold_profile_drafts_with_reason, channel_pending_operation_ids."
+    },
+    {
+      "module": "src/bindings.rs (lines 1..1800 — channel resolution, detach, reattach, apply_purged, set_observed_lifecycle, validate_session_context)",
+      "depth": "partial",
+      "note": "Verified resolve_channel/resolve_local_channel/resolve_legacy_channel/resolve_lifecycle_channel, LC-002/LC-009 detach cache/spool/export handling, set_observed_lifecycle archive holding, and validate_session_context."
+    },
+    {
+      "module": "src/spool.rs (lines 1..420)",
+      "depth": "partial",
+      "note": "Verified reserve, stage_rows, release (SAVEPOINT atomicity and FilePool unlinks even when rows were deleted concurrently), unreferenced_staged, and sweep."
+    },
+    {
+      "module": "src/attachments.rs (lines 1..250)",
+      "depth": "partial",
+      "note": "Verified load_attachment, mark_hydrating, mark_verified, mark_corrupt, reconcile_hydrations, reset_hydration."
+    },
+    {
+      "module": "src/session.rs (lines 1..120), src/ipc/mod.rs (lines 1..100), src/contract.rs (lines 1..100), src/legacy/cutover.rs (lines 1..300)",
+      "depth": "skimmed",
+      "note": "Checked session TTL constants (DEFAULT_TTL_SECONDS = 8h, MAX_TTL_SECONDS = 24h), IPC timeouts (DEFERRED_READ_TIMEOUT = 80s), wait contract bounds, and cutover state helpers referenced by src/service.rs."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection and end-to-end control-flow/state-machine tracing only (read-only audit; no builds, tests, git, or shell commands executed)."
+  ],
+  "limitations": [
+    "Read-only sandbox without build, test execution, or runtime fault injection; LC55C-001 was verified by exact line-by-line control-flow tracing across dispatch_async, PendingChecksums, missing_checksums, evidence_to_check, and daemon_loop, not by executing a live binary test.",
+    "Only src/service.rs lines 4515..14038 and its direct callees/callers were audited in depth; unit test modules and other subsystems (server, web, TUI, CLI, installer/updater) belong to other specialist passes."
+  ],
+  "release_blockers": []
+}

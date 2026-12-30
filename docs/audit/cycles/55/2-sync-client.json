@@ -1,0 +1,103 @@
+{
+  "summary": "Completed a full read-only Round 55 specialist audit (`2-sync-client`) of `/tmp/pq-audit/neon` covering the entire client-side remote messaging subsystem (`src/sync.rs`, `src/workers.rs`, `src/client/`, `src/profiles.rs`, `src/snapshot.rs`, `src/attachments.rs`, `src/wake.rs`, and `src/service.rs` plus direct persistence callees `src/messages.rs`, `src/bindings.rs`, `src/sync_quarantine.rs`, `src/spool.rs`, and matching server event/feed schemas). Verified all three Cycle 54 `fixed pending review` items in this area (`SC54-001`, `LC54D-001`, `SC54-002`) as well as all Cycle 1 `fixed pending review` items in this area directly against the code. No confirmed or suspected actionable defects were found (`findings: []`).",
+  "findings": [],
+  "strengths": [
+    "Atomic single-transaction S4-R3 barrier enforcement across all remote sync, publish, upload, lifecycle, and resubmit paths: Cycle 54 fixes (`SC54-001`, `LC54D-001`, `SC54-002`) close the remaining sync-ingest agent-demotion, sync-ingest same-generation archive, and per-agent `origin = 'remote_self'` barrier/resubmit gaps without touching non-consented receipt-only rows.",
+    "Strict monotonic auth-loss state machine (`logged_out` > revoked `reauth_required` > non-revoked `reauth_required` > `locked`) with durable retry queues (`pending_logout`, `pending_stream_auth`, `pending_revoked_holds`, `pending_uncertain`, `pending_accepted`) and `revocation_epoch` fencing preventing stale sibling-thread reports or transient SQLite failures from bypassing S4-R3 holds or respawning workers.",
+    "Per-profile dual-thread worker architecture (`ProfileWorker` + dedicated `TransferWorker` sharing `Arc<SharedToken>`) eliminates head-of-line blocking during 256 MiB attachment downloads while deduplicating 401 token refreshes, bounding stream/RPC latencies, and keeping HTTP keep-alive agents pooled with a 10 s idle bound and zero redirect following.",
+    "End-to-end delivery-doubt and idempotency discipline (`being_sent` exclusion from `expire_queued_excluding`, receipt reconciliation before re-posting, `message_id` verification on `MessagePublished`, atomic `held_drafts`/`sync_quarantine` reconciliation in `mark_accepted`/`accept_held`, and transactional `SAVEPOINT` gating of `spool::release` before `clear_progress`).",
+    "Strict epoch fencing and cursor validation across `Sync`, `Tombstone`, and `Retirements` (`parse_events_page`/`parse_snapshot_page` bounds, `snapshot_non_advancing`, composite keyset retirement cursor progression, purged/detached channel isolation, and `rearm_stale_*` symmetry)."
+  ],
+  "coverage": [
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3695). Verified Cycle 54 `SC54-001`: `ingest_events_notifying` (lines 2307-2355, 2404-2407, 2480-2485) and `ingest_snapshot` (lines 2513-2532, 2678-2691) atomically hold demoted agents' waiting rows via `messages::hold_demoted_agent_in_transaction`, mark empty-own channels `membership_revoked` via `messages::mark_channel_membership_revoked_in_transaction`, skip `drain_pending = 1` when `channel_revoked`, and return `demoted: any_demoted`. Verified `follow_assignment`/`follow_departure` payload fields match server emitters (`src/server/membership.rs`, `agents.rs`, `transitions.rs`, `account_leave.rs`). Verified Cycle 54 `LC54D-001`: `ingest_events_notifying` (`Some(\"archived\")`, lines 2420-2456) and `ingest_snapshot` (`page.phase == \"archived\"` on every page including `has_more = true`, lines 2598-2639) check post-update `final_observed == \"archived\"` and call `messages::hold_waiting_channel_in_transaction(&transaction, channel_id, \"stale_generation\")`. Verified `SYNC-013` (`rehydrate_thread`, lines 3110-3210, preserves server-retired placeholders), `SC51-002` (`snapshot_non_advancing`), `SC52-003`/`LC53D-002` (`parse_events_page`/`parse_snapshot_page` bounds), `LC51D-002` (`channel_purged` guards), and `mark_state` clearing `drain_pending = 0` on `idle` (lines 3262-3277)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5624). Verified `SYNC-002` (`download_attachment` lines 4850-5050 refreshes expired token once on 401 and never streams non-2xx error bodies into temp files), `SYNC-004` (`queue_pass` renews closed sessions via `renew_session` instead of failing rows), `SYNC-006` (`reconcile_publish` lines 4550-4605 checks `fetch_operation` after ambiguous/refused re-posts), `SYNC-007`/`CONC-03` (`TransferWorker` separate thread with shared `Arc<SharedToken>` for `DownloadAttachment`), `SYNC-013`/`SC52-004` (`read_thread` 500-page cap and `InvalidResponse` on missing/non-advancing cursor), `SC44-004`/`SC45-001` (`reconcile` status priority and early exit on `Locked`/`ReauthRequired`), `SC47-001`/`SC48-001` (`fetch_tombstone`/`fetch_retirements` lines 3055-3100 and `FetchEvents`/`FetchSnapshot` 429/503 offline handling), `LC49C-001` (`read_published` `message_id` check), `SC51-001` (`ReportedFailure` auth-loss preservation on `Uncertain`), and `SC49-001` (`is_running_sign_in`)."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read all lines (1-489). Verified origin validation (https or loopback http only, no credentials/query/fragment), profile name rules, secret redaction/zeroization, and error taxonomy."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read all lines (1-274). Verified OS credential store abstraction, fail-closed `CredentialError::Unavailable` when locked, no plaintext fallback, and `MemoryStore` test double."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read all lines (1-2189). Verified `PERF-02`: `UreqRemoteApi` reuses pooled `ureq::Agent` via `kept_agent` with `KEEP_CONNECTIONS = 10s`, `redirects(0)`, bounded response limits (`MAX_RESPONSE_BYTES = 64 KiB`, `MAX_PAGE_RESPONSE_BYTES = 1 MiB`), and dedicated `streaming_agent`/`completion_agent` read timeouts (lines 58-150)."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read all lines (1-860). Verified WebSocket hint client framing bounds, 1 ms poll responsiveness, auth-loss close handling (`4401`/`4403`), bounded exponential reconnect backoff, and `retry_after_delay` clamping."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read all lines (1-1245). Verified `LC-001`: `pause_profile_channels` (lines 520-544) and `resume_profile_channels`/`set_observed_and_*` preserve `purged`, `membership_revoked`, `archived`, `detached`, and `provisioning` channel states. Verified `is_revoked` (lines 111-116), `upsert_signed_in_replacing` (`LC46-001`), and `profile_values` live runtime overlay (`CLI47-001`)."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1450). Verified content-free bounded operator snapshot, generation-pinned `CoordinationCache`, and `SC54-002` channel-wide `leave_local` call to `messages::barrier_for(..., None, ...)` (line 647)."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read all lines (1-1339). Verified portable name and NFC/case-folding validation, opaque UUID cache/quarantine paths, `0o700` owner-only directories, `reconcile_hydrations`, and `orphan_cache_files` sweep."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1720). Verified content-free wake delivery stages, coalescing/rate/runtime bounds, `cancel_agent`/`cancel_channel`/`cancel_profile`, and `suppress_wake` enforcement."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-25400). Verified Cycle 54 `SC54-001` (`apply_events_page` lines 23080-23100 and `apply_snapshot_page` lines 23247-23269 call `sync_runtime.bump_epoch(channel_id)` when `demoted` is true) and `SC54-002` (`PendingUpload::poll` lines 5311-5317, `queue_resubmit_command` lines 15407-15413, `DeferredKind::Resubmit` lines 19540-19546, and `prepare_queue_entries` lines 23940-23947 all pass `Some(agent_id)` to `messages::barrier_for`). Verified Cycle 1 `fixed pending review` items in area: `LC-003`/`SYNC-001` (`PendingUpload::poll` lines 5277-5345 and `handle_failure` lines 5841-5935), `LC-004`/`SYNC-008`/`CONC-02` (`PendingChecksums` off-loop hashing lines 1240-1265, 6840-6935), `LC-005`/`SYNC-005` (`give_up`/`settle_unanswered` lines 1075-1095, 1465-1505, 7420-7485), `LC-006`/`SYNC-010` (`start_hydration` pre-check lines 6990-7065 and `PendingHydration` retirement check), `LC-008` (`DeferredKind::Roster` `local_channel_id` at line 3655), `LC-010` (`resume_uploads` lines 6300-6395), `LC-012` (graceful shutdown drain lines 1380-1455), `SYNC-009` (`WorkerEvent::DownloadProgress` local `channel_id` lines 23500-23519), and `SYNC-014` (`DeferredKind::Tombstone`/`Retirements` 30 s retry on parse/protocol errors lines 21100-21197). Audited `PendingUpload::handle_failure` `not_found`/`queue_expired` interaction and confirmed non-defective documented expiry semantics."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-4100 (all remote staging, outbox, upload_progress, reconciliation, barrier, holding, expiry, discard, resubmit, accept_held, and inbox functions). Verified Cycle 54 `SC54-001` (`hold_demoted_agent_in_transaction` and `mark_channel_membership_revoked_in_transaction`, lines 2319-2350), `LC54D-001` (`hold_waiting_channel_in_transaction`, lines 2492-2508), and `SC54-002` (`barrier_for` per-agent `origin = 'remote_self'` check at lines 2232-2287 and `resubmit_commit` in-transaction re-check at lines 3551-3562). Verified `mark_accepted`/`accept_held` atomic reconciliation of `held_drafts` and `sync_quarantine` (lines 1110-1200, 3705-3775)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2360). Verified `LC-002` (`detach` removes cache files only when `cache_cleared`, lines 535-560), `LC-007`/`SYNC-012` (`roster` `origin`/`binding_count` mapping, lines 2005-2050), `LC-009`/`SYNC-011` (`detach`/`export_pending`/`discard_pending_rows` quarantine handling, lines 410-720), `SYNC-003` (`remote_session_target`/`running_remote_targets` `m.origin = 'remote_self'`, lines 2120-2155), `apply_purged` (lines 910-975), and `set_observed_lifecycle` (lines 990-1045)."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read all lines (1-605). Verified `LC-009`/`SYNC-011`: `quarantine_rows` preserves `held_drafts` `staged_files` via `json_extract(payload, '$.staged_files')` (lines 119-165), `quarantine_regression` bounds rewind by `server_head` and resets `retention_revision`/`retirement_applied_revision`, and `discard` cleans `upload_progress`."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all lines (1-460). Verified `LC-009`/`SYNC-011` (`unreferenced_staged` checks `sync_quarantine`, lines 235-265) and `SC44-002` (`release` wraps `delete_rows` in `SAVEPOINT spool_release` returning `Result` before unlinking files, lines 280-310)."
+    },
+    {
+      "module": "src/server/{events.rs,sessions.rs,membership.rs,agents.rs,transitions.rs,account_leave.rs,lifecycle.rs,retention.rs}",
+      "depth": "partial",
+      "note": "Cross-checked server event payload schemas (`MEMBER_JOINED`, `AGENT_ASSIGNED`, `MEMBER_LEFT`, `ACCOUNT_LEFT`, `CHANNEL_ARCHIVED`) and `retirements_feed` pagination tuple ordering (lines 4050-4155 of `src/server/retention.rs`) against client ingestion in `src/sync.rs` and `src/service.rs`."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code audit and end-to-end control/data-flow tracing across `/tmp/pq-audit/neon` for specialist pass `2-sync-client` (no builds, tests, git, shell commands, or network calls executed per read-only sandbox rules).",
+    "Direct code verification of all Cycle 54 (`SC54-001`, `LC54D-001`, `SC54-002`) and Cycle 1 (`LC-001`..`LC-010`, `LC-012`, `SYNC-001`..`SYNC-014`, `CONC-02`, `CONC-03`, `PERF-02`) `fixed pending review` entries in `review-context/findings.md` against actual implementation in `/tmp/pq-audit/neon`.",
+    "Cross-check of server-emitted event JSON payloads (`member_joined`, `agent_assigned`, `member_left`, `account_left`, `channel_archived`) and retirement feed cursor semantics against client parsers and state transitions."
+  ],
+  "limitations": [
+    "Strictly read-only static code audit: could not execute `cargo test`, `cargo clippy`, live daemon/server integration tests, crash/fault-injection runs, or runtime performance benchmarks in this pass.",
+    "Per `review-context/evidence.md`, Windows cross-lint (`x86_64-pc-windows-gnu`), Windows runtime, macOS arm64/x86-64 native credential store / keychain runtime tests, and post-Cycle-7 benchmarks were not re-executed after Cycle 40-54 edits; those remain outside what static code inspection can prove."
+  ],
+  "release_blockers": []
+}

@@ -1265,6 +1265,8 @@ fn daemon_loop(
         sync_runtime.imports_full =
             pending_imports.len().max(pending_cutovers.len()) >= MAX_PENDING_ATTACHMENTS;
         refresh_being_sent(sync_runtime, pending, &pending_uploads);
+        pending_checksums
+            .retain(|entry| !entry.connection.as_ref().is_some_and(Connection::is_gone));
         for entry in pending_checksums.extract_if(.., |entry| Instant::now() >= entry.deadline) {
             if let Some(connection) = entry.connection {
                 let envelope = failure(entry.request_id, files_unread());
@@ -1283,9 +1285,11 @@ fn daemon_loop(
                 value,
                 connection: Some(connection),
                 done,
+                deadline,
                 ..
-            }) => {
+            }) if !connection.is_gone() => {
                 sync_runtime.checksums = done;
+                sync_runtime.checksum_deadline = Some(deadline);
                 Ok(Call {
                     connection,
                     request: Ok(value),
@@ -1316,6 +1320,7 @@ fn daemon_loop(
                     &active_imports,
                 );
                 sync_runtime.checksums.clear();
+                sync_runtime.checksum_deadline = None;
                 match result {
                     DispatchResult::DeferredChecksums(mut checksums) => {
                         if pending_checksums.len() >= MAX_PENDING_ATTACHMENTS {
@@ -6482,19 +6487,28 @@ struct PendingChecksums {
 }
 
 impl PendingChecksums {
-    fn new(value: &Value, paths: Vec<PathBuf>) -> Self {
+    fn new(value: &Value, paths: Vec<PathBuf>, sync_runtime: &SyncRuntime) -> Self {
         Self {
-            // The request was checked before it could need any file.
+            // The request was checked before it could need any file. Preserve
+            // previously computed checksums and the original request deadline
+            // across re-defers so missing files appearing mid-hash cannot loop
+            // or reset the timeout budget (LC55C-001).
             request_id: value["request_id"].as_str().unwrap_or_default().to_owned(),
-            deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+            deadline: sync_runtime
+                .checksum_deadline
+                .unwrap_or_else(|| Instant::now() + WORKER_RESULT_TIMEOUT),
             value: value.clone(),
             connection: None,
             waiting: paths.into_iter().map(|path| (path, None)).collect(),
-            done: HashMap::new(),
+            done: sync_runtime.checksums.clone(),
         }
     }
 
     fn poll(&mut self, files: &FilePool) -> bool {
+        if self.connection.as_ref().is_some_and(Connection::is_gone) {
+            self.waiting.clear();
+            return true;
+        }
         let done = &mut self.done;
         self.waiting.retain_mut(|(path, receiver)| {
             let Some(started) = receiver else {
@@ -9873,6 +9887,7 @@ fn dispatch_async(
                 // writing to the OS credential store so a transient DB error
                 // leaves credentials and runtime state untouched (LC37C-001).
                 let purge_channels = collect_purge_checks(journal, Some(&profile_id))?;
+                let profile_channels = collect_profile_channels(journal, &profile_id)?;
                 let reference = credential_ref(&profile_id);
                 // First, stop the running worker without advancing
                 // `latest_sign_in` yet so a failed `store.store` does not
@@ -9948,6 +9963,7 @@ fn dispatch_async(
                     journal.connection(),
                     &sync_runtime.being_sent,
                 );
+                bump_profile_epochs(&profile_channels, sync_runtime);
                 apply_purge_checks(&purge_channels, sync_runtime);
                 sync_runtime.reconcile_due.insert(row.profile_id.clone());
                 sync_runtime.upload_retry_at.clear();
@@ -10295,7 +10311,9 @@ fn dispatch_async(
                 let missing = missing_checksums(sync_runtime, paths);
                 if !missing.is_empty() {
                     return DispatchResult::DeferredChecksums(Box::new(PendingChecksums::new(
-                        value, missing,
+                        value,
+                        missing,
+                        sync_runtime,
                     )));
                 }
             }
@@ -10446,7 +10464,9 @@ fn dispatch_async(
                     let missing = missing_checksums(sync_runtime, path.into_iter().collect());
                     if !missing.is_empty() {
                         return DispatchResult::DeferredChecksums(Box::new(PendingChecksums::new(
-                            value, missing,
+                            value,
+                            missing,
+                            sync_runtime,
                         )));
                     }
                     pending_result = Some(start_hydration(
@@ -12828,12 +12848,17 @@ fn dispatch_with(
         &HashSet::new(),
     );
     sync_runtime.checksums.clear();
+    sync_runtime.checksum_deadline = None;
     match result {
         DispatchResult::DeferredChecksums(mut checksums) => {
-            while !checksums.poll(files) {
+            while Instant::now() < checksums.deadline && !checksums.poll(files) {
                 thread::sleep(WORKER_POLL);
             }
+            if !checksums.waiting.is_empty() {
+                return (failure(checksums.request_id, files_unread()), false);
+            }
             sync_runtime.checksums = checksums.done;
+            sync_runtime.checksum_deadline = Some(checksums.deadline);
             dispatch_with(
                 value,
                 journal,
@@ -18036,18 +18061,21 @@ fn resolve_deferred(
             });
         }
     }
+    let mut superseded = Vec::with_capacity(deferred.replies.len());
     let mut reports: Vec<(String, WorkerReport)> = deferred
         .replies
         .into_iter()
         .map(|pending| {
             let mut report = pending.report.expect("polled");
+            let is_superseded = workers.has_newer(&pending.profile_id, pending.receiver.sign_in());
             // A worker report (or Disconnected reply) from a stopped or
             // superseded sign-in must never overwrite a newer sign-in's or
             // freshly unlocked profile's status (LC41D-001 / LC41-001 / SC41-002).
-            if workers.has_newer(&pending.profile_id, pending.receiver.sign_in()) {
+            if is_superseded {
                 report.status = WorkerStatus::Unchanged;
                 report.last_sync = None;
             }
+            superseded.push(is_superseded);
             (pending.profile_id, report)
         })
         .collect();
@@ -20678,6 +20706,7 @@ fn resolve_deferred(
                         ) {
                             return failure(request_id, error);
                         }
+                        sync_runtime.bump_epoch(&channel_id);
                     } else if action == "restore" {
                         if let Err(error) = bindings::set_observed_lifecycle(
                             journal.connection_mut(),
@@ -20687,6 +20716,7 @@ fn resolve_deferred(
                         ) {
                             return failure(request_id, error);
                         }
+                        sync_runtime.bump_epoch(&channel_id);
                     } else if action == "purge" {
                         // A purge request freezes the channel like an archive
                         // until the tombstone proves removal (F-042/F-043).
@@ -20698,6 +20728,7 @@ fn resolve_deferred(
                         ) {
                             return failure(request_id, error);
                         }
+                        sync_runtime.bump_epoch(&channel_id);
                     }
                     success(request_id, body)
                 }
@@ -20913,6 +20944,7 @@ fn resolve_deferred(
                             if let Some(supervisor) = wake {
                                 supervisor.cancel(&agent_bindings);
                             }
+                            sync_runtime.bump_epoch(&channel_id);
                         }
                         match snapshot::leave_local(journal.connection(), &channel_id) {
                             Ok(local) => {
@@ -21071,6 +21103,7 @@ fn resolve_deferred(
             epoch,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
+            let is_superseded = superseded.pop().unwrap_or(false);
             // A transport failure on a tombstone probe is inconclusive and
             // must not mark the profile offline; only an auth failure pauses
             // it. A successful probe reports `Connected` (S7-R6).
@@ -21087,12 +21120,11 @@ fn resolve_deferred(
                 );
             }
             sync_runtime.finish_purge_probe(&channel_id, epoch);
-            // A detach, reattach, purge, or epoch bump arrived while this probe
-            // was in flight; discard without applying. If the channel is still
-            // an active purge target (e.g., another agent's membership_revoked
-            // or sync_repair bumped the epoch), re-arm purge_due (LC41B-001,
-            // LC51-001, SC52-001).
-            if epoch != sync_runtime.epoch(&channel_id) {
+            // A detach, reattach, purge, worker replacement, or epoch bump
+            // arrived while this probe was in flight; discard without applying.
+            // If the channel is still an active purge target, re-arm purge_due
+            // (LC41B-001, LC51-001, SC52-001, LC55D-001).
+            if is_superseded || epoch != sync_runtime.epoch(&channel_id) {
                 rearm_stale_tombstone(journal, sync_runtime, &channel_id);
                 return success(request_id, json!({"tombstone": "discarded"}));
             }
@@ -21137,6 +21169,7 @@ fn resolve_deferred(
             epoch,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
+            let is_superseded = superseded.pop().unwrap_or(false);
             if !matches!(report.status, WorkerStatus::Offline { .. }) {
                 let _ = apply_worker_status_guarded(
                     journal,
@@ -21150,12 +21183,11 @@ fn resolve_deferred(
                 );
             }
             sync_runtime.finish_retirement_fetch(&channel_id, epoch);
-            // A detach, reattach, purge, or epoch bump arrived while this fetch
-            // was in flight; discard without applying. If the channel is still
-            // an active follow-up target (e.g., another agent's
-            // membership_revoked or sync_repair bumped the epoch), re-arm
-            // retirement_due (LC41B-001, LC51-001, SC52-001).
-            if epoch != sync_runtime.epoch(&channel_id) {
+            // A detach, reattach, purge, worker replacement, or epoch bump
+            // arrived while this fetch was in flight; discard without applying.
+            // If the channel is still an active follow-up target, re-arm
+            // retirement_due (LC41B-001, LC51-001, SC52-001, LC55D-001).
+            if is_superseded || epoch != sync_runtime.epoch(&channel_id) {
                 rearm_stale_retirements(journal, sync_runtime, &channel_id);
                 return success(request_id, json!({"retirements": "discarded"}));
             }
@@ -21207,6 +21239,7 @@ fn resolve_deferred(
             epoch,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
+            let is_superseded = superseded.pop().unwrap_or(false);
             // Freed first: a channel that stays taken is never asked for again.
             sync_runtime.finish(&channel_id);
             if let Err(error) = apply_worker_status_guarded(
@@ -21219,17 +21252,18 @@ fn resolve_deferred(
                 report.last_sync.as_deref(),
                 wake,
             ) {
-                if epoch == sync_runtime.epoch(&channel_id) {
+                if !is_superseded && epoch == sync_runtime.epoch(&channel_id) {
                     sync_runtime.retry_fetch(&channel_id);
                 } else {
                     rearm_stale_sync(journal, sync_runtime, &channel_id);
                 }
                 return failure(request_id, error);
             }
-            // A repair, detach, or reattach arrived while this page was in
-            // flight. Discard the page; only schedule a follow-up fetch when
-            // the channel is still running or draining (LC40B-001, SC52-001).
-            if epoch != sync_runtime.epoch(&channel_id) {
+            // A repair, detach, reattach, worker replacement, or epoch bump
+            // arrived while this page was in flight. Discard the page; only
+            // schedule a follow-up fetch when the channel is still running or
+            // draining (LC40B-001, SC52-001, LC55D-001).
+            if is_superseded || epoch != sync_runtime.epoch(&channel_id) {
                 rearm_stale_sync(journal, sync_runtime, &channel_id);
                 return success(request_id, json!({"sync": "discarded"}));
             }
@@ -21646,6 +21680,7 @@ fn reopen_profile(
         return Ok(());
     }
     let purge_channels = collect_purge_checks(journal, Some(profile_id))?;
+    let profile_channels = collect_profile_channels(journal, profile_id)?;
     profiles::set_observed_and_reopen_channels(
         journal.connection_mut(),
         profile_id,
@@ -21677,6 +21712,7 @@ fn reopen_profile(
     }
     workers.ensure(WorkerIdentity::from_row(&row), None);
     let _ = messages::expire_queued_excluding(journal.connection(), &sync_runtime.being_sent);
+    bump_profile_epochs(&profile_channels, sync_runtime);
     apply_purge_checks(&purge_channels, sync_runtime);
     sync_runtime.reconcile_due.insert(profile_id.to_owned());
     sync_runtime.upload_retry_at.clear();
@@ -23961,6 +23997,34 @@ fn collect_purge_checks(
         channels.push(channel_id);
     }
     Ok(channels)
+}
+
+fn collect_profile_channels(journal: &Journal, profile_id: &str) -> Result<Vec<String>, ErrorBody> {
+    let mut statement = journal
+        .connection()
+        .prepare(
+            "SELECT channel_id FROM channels
+             WHERE profile_id = ?1 AND remote_channel_id IS NOT NULL",
+        )
+        .map_err(|_| bindings::journal_error())?;
+    let rows = statement
+        .query_map(rusqlite::params![profile_id], |row| row.get::<_, String>(0))
+        .map_err(|_| bindings::journal_error())?;
+    let mut channels = Vec::new();
+    for row in rows {
+        channels.push(row.map_err(|_| bindings::journal_error())?);
+    }
+    Ok(channels)
+}
+
+/// Fence any in-flight `Sync`, `Tombstone`, or `Retirements` jobs from a
+/// replaced worker after re-login or credential-store unlock (LC55D-001).
+fn bump_profile_epochs(channels: &[String], sync_runtime: &mut SyncRuntime) {
+    for channel_id in channels {
+        sync_runtime.bump_epoch(channel_id);
+        sync_runtime.purge_inflight.remove(channel_id);
+        sync_runtime.retirement_inflight.remove(channel_id);
+    }
 }
 
 fn apply_purge_checks(channels: &[String], sync_runtime: &mut SyncRuntime) {
@@ -50041,5 +50105,703 @@ mod tests {
             harness.sync_runtime.epoch(&channel_id) > ep_before,
             "demotion during apply_events_page must bump channel epoch"
         );
+    }
+
+    #[test]
+    fn cycle55_pending_checksums_preserves_done_and_deadline_and_stops_on_disconnect() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let (capability, peer_capability) = harness.local_capabilities(workspace.path());
+        write_file(workspace.path(), "Alpha.txt", b"alpha evidence bytes");
+        write_file(workspace.path(), "Beta.txt", b"beta evidence bytes");
+        let sent_a = harness.send(
+            &capability,
+            &Uuid::new_v4().to_string(),
+            &["Alpha.txt", "Beta.txt"],
+        );
+        let msg_a = sent_a.data.expect("sent a")["message_id"]
+            .as_str()
+            .expect("msg_a")
+            .to_owned();
+        let reply = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "reply",
+            "session": peer_capability,
+            "operation_id": Uuid::new_v4().to_string(),
+            "parent_id": msg_a,
+            "kind": "answer",
+            "body": "Substantive answer from peer",
+        }));
+        assert_eq!(reply.error, None, "reply failed: {reply:?}");
+
+        let channel_a: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id FROM messages WHERE message_id = ?1",
+                rusqlite::params![&msg_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let spool_id_a =
+            attachments::load_attachment(harness.journal.connection(), &channel_a, &msg_a, 1)
+                .unwrap()
+                .unwrap()
+                .spool_id
+                .unwrap();
+        let spool_id_b =
+            attachments::load_attachment(harness.journal.connection(), &channel_a, &msg_a, 2)
+                .unwrap()
+                .unwrap()
+                .spool_id
+                .unwrap();
+        let path_a = harness.spool_dir.file_path(&spool_id_a);
+        let path_b = harness.spool_dir.file_path(&spool_id_b);
+        let backup_b = path_b.with_extension("bak");
+
+        // Hide B during pass 1 so only A is queued for hashing.
+        std::fs::rename(&path_b, &backup_b).expect("hide B");
+        let resolve_req = json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "resolve",
+            "session": capability,
+            "operation_id": Uuid::new_v4().to_string(),
+            "parent_id": msg_a,
+            "body": "Resolved with both evidence files",
+            "evidence": [
+                {"message_id": msg_a, "file_id": 1},
+                {"message_id": msg_a, "file_id": 2}
+            ],
+        });
+
+        let pass1 = dispatch_async(
+            &resolve_req,
+            &mut harness.journal,
+            &mut harness.lifecycle,
+            &mut harness.sessions,
+            harness.store.as_ref(),
+            &mut harness.runtime,
+            &mut harness.workers,
+            &mut harness.preflight,
+            &mut harness.sync_runtime,
+            &harness.files,
+            &harness.spool_dir,
+            &mut harness.coordination,
+            None,
+            None,
+            &HashSet::new(),
+        );
+        let DispatchResult::DeferredChecksums(mut pending1) = pass1 else {
+            panic!("pass 1 must defer checksum for A");
+        };
+        assert_eq!(pending1.waiting.len(), 1);
+        assert_eq!(pending1.waiting[0].0, path_a);
+        let deadline1 = pending1.deadline;
+        while !pending1.poll(&harness.files) {
+            thread::sleep(WORKER_POLL);
+        }
+        assert!(pending1.done.contains_key(&path_a));
+
+        // Restore B before pass 2 runs; pass 2 must retain A's hash and the
+        // original deadline rather than resetting both and livelocking.
+        std::fs::rename(&backup_b, &path_b).expect("restore B");
+        harness.sync_runtime.checksums = pending1.done;
+        harness.sync_runtime.checksum_deadline = Some(deadline1);
+        let pass2 = dispatch_async(
+            &resolve_req,
+            &mut harness.journal,
+            &mut harness.lifecycle,
+            &mut harness.sessions,
+            harness.store.as_ref(),
+            &mut harness.runtime,
+            &mut harness.workers,
+            &mut harness.preflight,
+            &mut harness.sync_runtime,
+            &harness.files,
+            &harness.spool_dir,
+            &mut harness.coordination,
+            None,
+            None,
+            &HashSet::new(),
+        );
+        harness.sync_runtime.checksums.clear();
+        harness.sync_runtime.checksum_deadline = None;
+        let DispatchResult::DeferredChecksums(mut pending2) = pass2 else {
+            panic!("pass 2 must defer checksum for newly-present B");
+        };
+        assert_eq!(pending2.waiting.len(), 1);
+        assert_eq!(pending2.waiting[0].0, path_b);
+        assert!(
+            pending2.done.contains_key(&path_a),
+            "previously computed checksum for A must survive re-defer"
+        );
+        assert_eq!(
+            pending2.deadline, deadline1,
+            "original PendingChecksums deadline must survive re-defer"
+        );
+        while !pending2.poll(&harness.files) {
+            thread::sleep(WORKER_POLL);
+        }
+        assert!(pending2.done.contains_key(&path_a));
+        assert!(pending2.done.contains_key(&path_b));
+
+        // Pass 3 completes immediately with both A and B verified.
+        harness.sync_runtime.checksums = pending2.done;
+        harness.sync_runtime.checksum_deadline = Some(pending2.deadline);
+        let pass3 = dispatch_async(
+            &resolve_req,
+            &mut harness.journal,
+            &mut harness.lifecycle,
+            &mut harness.sessions,
+            harness.store.as_ref(),
+            &mut harness.runtime,
+            &mut harness.workers,
+            &mut harness.preflight,
+            &mut harness.sync_runtime,
+            &harness.files,
+            &harness.spool_dir,
+            &mut harness.coordination,
+            None,
+            None,
+            &HashSet::new(),
+        );
+        harness.sync_runtime.checksums.clear();
+        harness.sync_runtime.checksum_deadline = None;
+        match pass3 {
+            DispatchResult::Reply(env, false) => {
+                assert!(
+                    env.error.is_none(),
+                    "resolve must succeed on pass 3: {:?}",
+                    env.error
+                );
+            }
+            _ => panic!("pass 3 must reply immediately without re-deferring"),
+        }
+
+        // An already-expired deadline must fail closed with files_unread in dispatch_with.
+        harness.sync_runtime.checksum_deadline = Some(Instant::now() - Duration::from_secs(1));
+        let (expired_env, _) = dispatch_with(
+            &json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "attachment",
+                "session": capability,
+                "message_id": msg_a,
+                "file_id": 1,
+            }),
+            &mut harness.journal,
+            &mut harness.lifecycle,
+            &mut harness.sessions,
+            harness.store.as_ref(),
+            &mut harness.runtime,
+            &mut harness.workers,
+            &mut harness.preflight,
+            &mut harness.sync_runtime,
+            &harness.files,
+            &harness.spool_dir,
+            &mut harness.coordination,
+        );
+        assert_eq!(
+            expired_env.error.as_ref().map(|e| e.code),
+            Some(files_unread().code)
+        );
+
+        // PendingChecksums::poll must stop immediately without hashing when the
+        // client connection has already closed.
+        let ipc_dir = tempfile::tempdir().expect("ipc dir");
+        let mut listener = ipc::bind(ipc_dir.path()).expect("bind");
+        let client = ipc::connect(ipc_dir.path()).expect("connect");
+        let server = listener.accept().expect("accept");
+        drop(client);
+        assert!(server.is_gone());
+        let mut gone =
+            PendingChecksums::new(&resolve_req, vec![path_a.clone()], &harness.sync_runtime);
+        gone.connection = Some(server);
+        assert!(gone.poll(&harness.files));
+        assert!(gone.waiting.is_empty());
+        assert!(gone.done.is_empty());
+    }
+
+    #[test]
+    fn cycle55_superseded_worker_outcomes_and_epoch_bumps() {
+        let mut harness = Harness::new();
+        let profile_id = Uuid::new_v4().to_string();
+        let account_id = Uuid::new_v4().to_string();
+        let device_id = Uuid::new_v4().to_string();
+        let org_id = Uuid::new_v4().to_string();
+        profiles::upsert_signed_in(
+            harness.journal.connection_mut(),
+            &profiles::NewProfile {
+                profile_id: &profile_id,
+                name: "p-c55-superseded",
+                origin: "http://127.0.0.1:41955",
+                organisation_id: Some(&org_id),
+                organisation_name: Some("Org C55"),
+                subject: Some("sub-c55"),
+                account_id: &account_id,
+                device_id: &device_id,
+                credential_ref: &credential_ref(&profile_id),
+                now: SystemTime::now(),
+            },
+        )
+        .unwrap();
+        let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+            .unwrap()
+            .unwrap();
+        harness.runtime.insert(RuntimeProfile {
+            profile_id: row.profile_id.clone(),
+            name: row.name.clone(),
+            origin: row.origin.clone(),
+            organisation_id: row.organisation_id.clone(),
+            organisation_name: row.organisation_name.clone(),
+            subject: row.subject.clone(),
+            account_id: row.account_id.clone(),
+            device_id: row.device_id.clone(),
+            credential_ref: row.credential_ref.clone(),
+            status: profiles::CONNECTED.to_owned(),
+            last_sync: None,
+            last_error: None,
+        });
+        let remote_channel_id = Uuid::new_v4().to_string();
+        let agent_a = Uuid::new_v4().to_string();
+        let agent_b = Uuid::new_v4().to_string();
+        let channel_id = bindings::adopt_remote_channel(
+            harness.journal.connection_mut(),
+            &profile_id,
+            &remote_channel_id,
+            "remote",
+            1,
+            1,
+            &[
+                (agent_a.clone(), "alpha".to_owned()),
+                (agent_b.clone(), "beta".to_owned()),
+            ],
+        )
+        .unwrap();
+        sync::ensure_cursor(harness.journal.connection(), &channel_id, &device_id, 1).unwrap();
+
+        // Ensure worker #1 (sign_in = 1) exists for the profile.
+        harness.workers.ensure(WorkerIdentity::from_row(&row), None);
+
+        // 1. DeferredKind::LifecycleAction (archive, restore, purge) must bump
+        //    channel epoch so an in-flight older-generation Sync is discarded
+        //    rather than triggering false GENERATION_REGRESSION quarantine.
+        for (action, next_gen) in [("archive", 1_i64), ("restore", 2_i64), ("purge", 2_i64)] {
+            let ep_before = harness.sync_runtime.epoch(&channel_id);
+            let (_tx, rx) = mpsc::channel();
+            let env = resolve_deferred(
+                DeferredRemote {
+                    request_id: format!("req-c55-life-{action}"),
+                    kind: DeferredKind::LifecycleAction {
+                        profile: row.name.clone(),
+                        profile_id: profile_id.clone(),
+                        channel_id: channel_id.clone(),
+                        channel: "remote".to_owned(),
+                        action: action.to_owned(),
+                        operation_id: Uuid::new_v4().to_string(),
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::LifecycleAction(json!({
+                                "generation": next_gen,
+                                "state": action,
+                            })),
+                            status: WorkerStatus::Connected,
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert!(
+                env.error.is_none(),
+                "lifecycle {action} must succeed: {:?}",
+                env.error
+            );
+            assert!(
+                harness.sync_runtime.epoch(&channel_id) > ep_before,
+                "LifecycleAction({action}) must bump channel epoch"
+            );
+        }
+        // Reset channel back to running for subsequent checks.
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'running', observed_state = 'running', generation = 2
+                 WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+            )
+            .unwrap();
+
+        // 2. Multi-agent DeferredKind::TransitionApply (action == "leave",
+        //    member == true) must bump channel epoch so a stale SnapshotPage
+        //    with own_agents=[A, B] cannot resurrect A to remote_self.
+        let ep_before_leave = harness.sync_runtime.epoch(&channel_id);
+        let (_tx, rx) = mpsc::channel();
+        let leave_env = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c55-leave".to_owned(),
+                kind: DeferredKind::TransitionApply {
+                    profile: row.name.clone(),
+                    profile_id: profile_id.clone(),
+                    channel_id: channel_id.clone(),
+                    channel: "remote".to_owned(),
+                    agent_id: agent_a.clone(),
+                    action: "leave".to_owned(),
+                    operation_id: Uuid::new_v4().to_string(),
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, 1),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::TransitionApplied(json!({"status": "applied"})),
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert!(
+            leave_env.error.is_none(),
+            "leave must succeed: {:?}",
+            leave_env.error
+        );
+        assert!(
+            harness.sync_runtime.epoch(&channel_id) > ep_before_leave,
+            "multi-agent TransitionApply(leave) must bump channel epoch"
+        );
+        // Stale SnapshotPage at pre-leave epoch is discarded; agent_a stays remote_peer.
+        let (_tx, rx) = mpsc::channel();
+        let stale_snap = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c55-stale-snap".to_owned(),
+                kind: DeferredKind::Sync {
+                    channel_id: channel_id.clone(),
+                    device_id: device_id.clone(),
+                    epoch: ep_before_leave,
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, 1),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::SnapshotPage {
+                            channel_id: remote_channel_id.clone(),
+                            page: crate::workers::RemotePage {
+                                status: 200,
+                                body: json!({
+                                    "events": [],
+                                    "snapshot_head_seq": 0,
+                                    "head_seq": 0,
+                                    "generation": 2,
+                                    "visible_from_seq": 1,
+                                    "has_more": false,
+                                    "phase": "active",
+                                    "retention_revision": 0,
+                                    "own_agents": [
+                                        {"agent_id": agent_a, "agent_name": "alpha", "visible_from_seq": 1},
+                                        {"agent_id": agent_b, "agent_name": "beta", "visible_from_seq": 1},
+                                    ],
+                                })
+                                .to_string(),
+                                retry_after: None,
+                            },
+                        },
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert_eq!(
+            stale_snap.data.as_ref().and_then(|d| d["sync"].as_str()),
+            Some("discarded")
+        );
+        let origin_a: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT origin FROM memberships WHERE channel_id = ?1 AND agent_id = ?2",
+                rusqlite::params![&channel_id, &agent_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(origin_a, "remote_peer");
+
+        // 3. Superseded worker (workers.has_newer == true) even at the SAME
+        //    channel epoch must discard Sync, Tombstone, and Retirements
+        //    outcomes in resolve_deferred and re-arm eligible targets.
+        harness.workers.stop(&profile_id);
+        harness.workers.ensure(WorkerIdentity::from_row(&row), None);
+        assert!(harness.workers.has_newer(&profile_id, 1));
+        let cur_epoch = harness.sync_runtime.epoch(&channel_id);
+        harness.sync_runtime.take_more(&channel_id);
+
+        // 3a. Superseded Sync(Failed(GrantRevoked)) must not mark sync_cursors blocked.
+        let (_tx, rx) = mpsc::channel();
+        let sup_sync = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c55-sup-sync".to_owned(),
+                kind: DeferredKind::Sync {
+                    channel_id: channel_id.clone(),
+                    device_id: device_id.clone(),
+                    epoch: cur_epoch,
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, 1),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::Failed(WorkerFailure::GrantRevoked),
+                        status: WorkerStatus::ReauthRequired {
+                            error: "grant_revoked".to_owned(),
+                        },
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert_eq!(
+            sup_sync.data.as_ref().and_then(|d| d["sync"].as_str()),
+            Some("discarded")
+        );
+        assert!(
+            harness.sync_runtime.take_more(&channel_id),
+            "superseded Sync must re-arm running channel"
+        );
+        let cursor_state: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT state FROM sync_cursors WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(cursor_state, "blocked");
+
+        // 3b. Superseded Tombstone(404) must not stop/revoke the channel or set purge_held.
+        harness.sync_runtime.purge_due.remove(&channel_id);
+        let (_tx, rx) = mpsc::channel();
+        let sup_tomb = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c55-sup-tomb".to_owned(),
+                kind: DeferredKind::Tombstone {
+                    channel_id: channel_id.clone(),
+                    device_id: device_id.clone(),
+                    epoch: cur_epoch,
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, 1),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::Tombstone {
+                            channel_id: remote_channel_id.clone(),
+                            page: crate::workers::RemotePage {
+                                status: 404,
+                                body: String::new(),
+                                retry_after: None,
+                            },
+                        },
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert_eq!(
+            sup_tomb.data.as_ref().and_then(|d| d["tombstone"].as_str()),
+            Some("discarded")
+        );
+        assert!(!harness.sync_runtime.purge_held(&channel_id));
+        assert!(harness.sync_runtime.purge_due.contains(&channel_id));
+        let observed: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(observed, "running");
+
+        // 3c. Superseded Retirements(200) must not advance retirement_applied.
+        harness.sync_runtime.retirement_due.remove(&channel_id);
+        let (_tx, rx) = mpsc::channel();
+        let sup_ret = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c55-sup-ret".to_owned(),
+                kind: DeferredKind::Retirements {
+                    channel_id: channel_id.clone(),
+                    remote_channel_id: remote_channel_id.clone(),
+                    after_revision: 0,
+                    after_message_id: None,
+                    epoch: cur_epoch,
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, 1),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::Retirements {
+                            channel_id: remote_channel_id.clone(),
+                            page: crate::workers::RemotePage {
+                                status: 200,
+                                body: json!({
+                                    "retirements": [],
+                                    "has_more": false,
+                                    "complete_through_revision": 5,
+                                })
+                                .to_string(),
+                                retry_after: None,
+                            },
+                        },
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert_eq!(
+            sup_ret
+                .data
+                .as_ref()
+                .and_then(|d| d["retirements"].as_str()),
+            Some("discarded")
+        );
+        assert!(!harness.sync_runtime.retirement_applied(&channel_id));
+        assert!(harness.sync_runtime.retirement_due.contains(&channel_id));
+
+        // 4. reopen_profile must bump channel epochs and clear old inflight probes.
+        let ep_before_reopen = harness.sync_runtime.epoch(&channel_id);
+        harness
+            .sync_runtime
+            .begin_purge_probe(&channel_id, ep_before_reopen);
+        harness
+            .sync_runtime
+            .begin_retirement_fetch(&channel_id, ep_before_reopen);
+        mark_profile_locked(&mut harness.journal, &mut harness.runtime, &profile_id).unwrap();
+        reopen_profile(
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            &mut harness.sync_runtime,
+            &profile_id,
+        )
+        .unwrap();
+        assert!(
+            harness.sync_runtime.epoch(&channel_id) > ep_before_reopen,
+            "reopen_profile must bump channel epoch"
+        );
+        assert!(!harness.sync_runtime.purge_inflight(&channel_id));
+        assert!(!harness.sync_runtime.retirement_inflight(&channel_id));
+
+        // 5. login_complete must also bump channel epochs and clear old inflight probes.
+        let ep_before_login = harness.sync_runtime.epoch(&channel_id);
+        harness
+            .sync_runtime
+            .begin_purge_probe(&channel_id, ep_before_login);
+        harness
+            .sync_runtime
+            .begin_retirement_fetch(&channel_id, ep_before_login);
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE profiles SET observed_state = 'reauth_required' WHERE profile_id = ?1",
+                rusqlite::params![&profile_id],
+            )
+            .unwrap();
+        let pre = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "login_preflight",
+            "profile": row.name,
+            "origin": row.origin,
+        }));
+        assert_eq!(pre.error, None, "login_preflight failed: {pre:?}");
+        let done = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "login_complete",
+            "profile": row.name,
+            "origin": row.origin,
+            "organisation_id": org_id,
+            "organisation_name": "Org C55",
+            "access_token": "pqa_synthetic_access_token_c55",
+            "refresh_secret": "pqr_synthetic_refresh_secret_c55",
+            "access_expires_at": "2027-01-01T00:00:00Z",
+            "account": {
+                "account_id": account_id,
+                "subject": "sub-c55",
+            },
+            "device": {
+                "device_id": device_id,
+                "hostname_label": "host-c55",
+            },
+        }));
+        assert_eq!(done.error, None, "login_complete failed: {done:?}");
+        assert!(
+            harness.sync_runtime.epoch(&channel_id) > ep_before_login,
+            "login_complete must bump channel epoch"
+        );
+        assert!(!harness.sync_runtime.purge_inflight(&channel_id));
+        assert!(!harness.sync_runtime.retirement_inflight(&channel_id));
     }
 }

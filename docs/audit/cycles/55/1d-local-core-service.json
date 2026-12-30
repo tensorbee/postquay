@@ -1,0 +1,85 @@
+{
+  "summary": "Completed a full read-only audit of src/service.rs lines 14039..25399 (fn history_policy_command up to #[cfg(test)] mod tests) and traced execution paths into src/service.rs (1..14038), src/sync.rs, src/messages.rs, src/bindings.rs, src/workers.rs, src/wake.rs, and src/server/sync.rs. Verified Cycle 54 fixes SC54-001, LC54D-001, and SC54-002 (plus earlier fixed-pending-review items LC-005/SYNC-005, LC-008, SYNC-009, SYNC-014) directly in code. Identified 1 confirmed P2 defect (LC55D-001): resolve_deferred strips only report.status and report.last_sync when workers.has_newer is true while still applying stale-worker Sync, Tombstone, and Retirements outcomes (and login_complete, reopen_profile, DeferredKind::LifecycleAction, and DeferredKind::TransitionApply leave with member==true do not bump channel epochs), allowing an old worker thread's slow in-flight reply to trigger false GENERATION_REGRESSION draft quarantine, resurrect a departed agent to remote_self, apply a stale 404 membership_revoked demotion, or wedge sync_cursors in blocked auth-error state after re-login/unlock.",
+  "findings": [
+    {
+      "id": "LC55D-001",
+      "title": "Superseded-worker Sync, Tombstone, and Retirements outcomes are still applied in resolve_deferred (and LifecycleAction / multi-agent TransitionApply leave omit channel epoch bumps)",
+      "category": "Messaging integrity, concurrency and state-machine fencing",
+      "location": "src/service.rs:18039-18054 (resolve_deferred), src/service.rs:20636-20671 (DeferredKind::LifecycleAction), src/service.rs:20755-20804 (DeferredKind::TransitionApply), src/service.rs:20888-20944 (DeferredKind::Tombstone), src/service.rs:20945-21011 (DeferredKind::Retirements), src/service.rs:21208-21330 (DeferredKind::Sync), src/service.rs:9940-9990 (login_complete), src/service.rs:21655-21728 (reopen_profile)",
+      "evidence": "In resolve_deferred (src/service.rs:18039-18054), when workers.has_newer(&pending.profile_id, pending.receiver.sign_in()) is true, only report.status (set to WorkerStatus::Unchanged) and report.last_sync (set to None) are cleared; pending.receiver.sign_in() is discarded and report.outcome is preserved unchanged. Because Drop for WorkerHandle (src/workers.rs:1138-1143) lets an old worker thread finish its in-flight HTTP call concurrently with the replacement worker started by login_complete (src/service.rs:9940-9990) or reopen_profile (src/service.rs:21655-21728)—neither of which bumps sync_runtime.epochs—and because DeferredKind::LifecycleAction (src/service.rs:20636-20671) and DeferredKind::TransitionApply (action == \"leave\" when member == true, src/service.rs:20776-20802) also do not call sync_runtime.bump_epoch(&channel_id), the stale worker's DeferredKind::Sync, DeferredKind::Tombstone, and DeferredKind::Retirements replies pass their `epoch != sync_runtime.epoch(&channel_id)` checks (src/service.rs:20911, 20969, 21232) and mutate journal and runtime state with pre-replacement / pre-mutation server responses.",
+      "reproduction": "Scenario A (false GENERATION_REGRESSION quarantine): 1. Channel C runs at generation=1, epoch=0; Worker #1 (sign_in=1) starts a slow FetchEvents/FetchSnapshot (generation=1). 2. Profile unlocks via reopen_profile or re-logs in via login_complete (workers.stop + workers.ensure spawns Worker #2 with sign_in=2; sync_runtime.epochs[C] remains 0). 3. Operator runs channel archive, restore, or purge on C via Worker #2; DeferredKind::LifecycleAction updates channels.generation to 2 via bindings::set_observed_lifecycle without bumping sync_runtime.epochs[C]. 4. Worker #1's pre-lifecycle Sync (generation=1, epoch=0) arrives at resolve_deferred; workers.has_newer clears only report.status/last_sync, epoch 0 == 0 passes, and sync::regression() (src/sync.rs:1914) sees server_generation(1) < local_generation(2), calling apply_regression -> quarantine_regression, which wipes local events above server_head and moves all queued/uncertain/held drafts into un-resubmittable sync_quarantine.\nScenario B (departed agent resurrected to remote_self): 1. Multi-agent channel C has remote_self agents A and B; Worker #1 starts a slow FetchSnapshot returning own_agents=[A, B] at epoch=0. 2. reopen_profile or login_complete spawns Worker #2 (sign_in=2). 3. Agent A leaves via DeferredKind::TransitionApply (action=\"leave\", member==true); messages::hold_agent_drafts demotes A to remote_peer and holds A's drafts, without bumping sync_runtime.epochs[C]. 4. Worker #1's SnapshotPage arrives at epoch=0; ingest_snapshot -> follow_owners (src/sync.rs:1726-1736) sets agent A back to origin='remote_self', bypassing SC54-002's per-agent barrier_for/resubmit_commit guards.\nScenario C (stale 404 Tombstone or auth-error Sync clobbering fresh sign-in): 1. Worker #1 has an in-flight FetchTombstone returning HTTP 404 (pre-reinvite) or FetchEvents returning Failed(GrantRevoked | ReauthRequired) at epoch=0. 2. User re-logs in (login_complete, sign_in=2). 3. Worker #1's reply arrives; workers.has_newer strips only report.status, epoch 0 == 0 passes, and apply_tombstone(404) (src/service.rs:22942-22995) stops C, demotes all remote_self agents, holds all drafts as membership_revoked, and sets purge_held—or DeferredKind::Sync marks sync_cursors blocked with grant_revoked/reauth_required without scheduling retry_fetch.",
+      "root_cause": "Stale-worker fencing in resolve_deferred (LC41D-001) neutralized only profile status telemetry (report.status/last_sync) while leaving background channel-state outcomes (Sync, Tombstone, Retirements) gated solely on sync_runtime.epochs, which is not bumped on worker replacement (login_complete/reopen_profile), LifecycleAction generation advances, or multi-agent TransitionApply departures.",
+      "impact": "On a re-login or credential-store unlock while an old worker thread is finishing a slow HTTP request, stale server responses can (1) falsely trigger GENERATION_REGRESSION, destroying events above server_head and permanently quarantining valid held/queued drafts into un-resubmittable sync_quarantine, (2) resurrect a departed agent back to remote_self (undermining SC54-002), (3) falsely apply membership_revoked demotion and stop a healthy channel on a freshly re-logged-in profile, or (4) leave sync_cursors stuck blocked with stale grant_revoked/reauth_required errors while the hint stream is connected.",
+      "recommendation": "1. Retain a `superseded: bool = workers.has_newer(&pending.profile_id, pending.receiver.sign_in())` flag per reply in resolve_deferred, and in DeferredKind::Sync, DeferredKind::Tombstone, and DeferredKind::Retirements treat `superseded || epoch != sync_runtime.epoch(&channel_id)` as stale (discard outcome and call rearm_stale_sync / rearm_stale_tombstone / rearm_stale_retirements). 2. For defense-in-depth and timeout symmetry in give_up (which does not hold WorkerRegistry), call sync_runtime.bump_epoch(&channel_id) in DeferredKind::LifecycleAction (on archive, restore, and purge), in DeferredKind::TransitionApply (when is_leave && member), and for the profile's channels in login_complete and reopen_profile (clearing any old-epoch purge_inflight/retirement_inflight entries or letting finish_*_probe ignore old epochs).",
+      "tradeoffs": "Discarding superseded-worker Sync/Tombstone/Retirements responses causes one extra refetch on the new worker when a slow read overlaps re-login, unlock, lifecycle change, or agent leave. That is bounded, idempotent, and strictly safer than applying pre-mutation or pre-sign-in state.",
+      "verification": "Add unit tests in src/service.rs::tests exercising resolve_deferred and give_up for: (a) a superseded-sign-in Sync (EventsPage generation=1) arriving after LifecycleAction advances generation to 2 asserting no quarantine_regression and epoch bump; (b) a superseded-sign-in SnapshotPage (own_agents=[A, B]) arriving after TransitionApply leave (member==true) asserting agent A stays remote_peer and epoch bumped; (c) a superseded-sign-in Tombstone(404) and Sync(Failed(GrantRevoked)) arriving after workers.stop/login_complete asserting neither demotes/stops the channel nor marks sync_cursors blocked and both re-arm eligible targets on the new worker.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Cycle 54 fixes SC54-001, LC54D-001, and SC54-002 are cleanly integrated across src/messages.rs, src/sync.rs, and src/service.rs: per-agent ownership (memberships.origin = 'remote_self') is enforced in barrier_for, resubmit_commit, prepare_queue_entries, queue_resubmit_command, DeferredKind::Resubmit, and PendingUpload::poll, and sync ingest atomically holds waiting rows on archive and agent demotion.",
+    "Auth-loss monotonicity (apply_worker_status, apply_worker_status_guarded, queue_pending_auth_loss, settle_pending_auth_loss, drain_pending_logout, drain_pending_stream_auth) and transient SQLite recovery queues (pending_accepted, pending_uncertain, pending_revoked_holds, pending_logout, pending_stream_auth) maintain strong S4-R1 and S4-R3 invariants across faults and shutdown.",
+    "Retirement feed pagination in apply_retirements_page strictly enforces composite (revision, message_id.is_none(), message_id) forward progression, detached/purged guards, and post-commit cache cleanup.",
+    "Background scheduler bounds (Room, MAX_PENDING_REMOTE, MAX_BACKGROUND_REMOTE, MAX_PROFILE_BACKGROUND, MAX_FETCHES_PER_TICK, per-profile upload caps) prevent slow or offline servers from starving local commands or other profiles."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:14039-25399",
+      "depth": "full",
+      "note": "Read in full and traced end-to-end: history_policy/status/retrieve/trim/cancel, run_local_policy_due_at, lifecycle actions, job_status, channel_list, profile_logout, queue_resubmit, device/agent/roster/web_link commands, claims/leases/effects, operator and agent coordination/transitions, apply_worker_status(_guarded), apply_reconcile, resolve_deferred, StoreCheck/reopen_profile, profile_access/worker_profile/profile_sendable, deliver_staged/submit_*, background schedulers (lease/effect/heartbeat/sync/purge/retirements/queue_reconcile), apply_regression/retirements/tombstone/events/snapshot, drain_worker_events, prepare_queue_entries, preserve_failed_queue_outcomes, hold_*_after_revocation, apply_queue_outcomes, context_with_session, wait_command, start_attachment. Verified Cycle 54 fixes SC54-001 (lines 23052-23054, 23192-23194, 23210-23212; sibling gap in TransitionApply line 20776-20802 reported in LC55D-001) and SC54-002 (lines 15346-15353, 19546-19553, 23916-23922), plus earlier fixed-pending-review items LC-008 (lines 18322-18345), SYNC-009 (lines 23493-23510), SYNC-014 (lines 20920-20933, 20985-21000), and LC-005/SYNC-005 (lines 21506-21542)."
+    },
+    {
+      "module": "src/service.rs:1-14038, 49500-50045",
+      "depth": "partial",
+      "note": "Traced callers and runtime infrastructure interacting with 14039..25399: run_daemon, daemon_loop, give_up, rearm_stale_*, PendingAttach, PendingHydration, PendingUpload, PendingWait, keep_for_a_late_result, settle_unanswered, refresh_being_sent, queue_pending_auth_loss, drain_pending_logout, drain_pending_stream_auth, drain_pending_revoked_holds, dispatch_async (channel_start/stop/detach/reattach, login_preflight/complete, send/reply/resolve/attachment/receipt), and Cycle 53-54 tests. Verified SC54-002 at PendingUpload::poll (lines 5426-5433) and LC-005/SYNC-005 at lines 7337-7452."
+    },
+    {
+      "module": "src/sync.rs:1-4000",
+      "depth": "partial",
+      "note": "Read SyncRuntime, parse_events_page, parse_snapshot_page, parse_retirement_feed, apply_retirements, follow_owners/follow_departure/follow_assignment, regression/snapshot_regression, ingest_events_notifying, ingest_snapshot, rehydrate_thread, follow_up_target, purge_target, snapshot_targets_in_progress, plan, repair. Verified Cycle 54 fixes SC54-001 (lines 2291-2332, 2374-2389, 2491-2512, 2655-2664) and LC54D-001 (lines 2424-2437, 2597-2633)."
+    },
+    {
+      "module": "src/messages.rs:1601-4800",
+      "depth": "partial",
+      "note": "Read waits_behind, operation_target, queue_entry, replay_fields, expire_queued_excluding, mark_unanswered_by_operation, doubt_operation, barrier_for, hold_draft, revoke_agent_in_transaction, hold_demoted_agent_in_transaction, mark_channel_membership_revoked_in_transaction, hold_draft_archived, hold_channel_drafts, hold_waiting_channel_in_transaction, hold_retired_in_transaction, hold_older_generation_in_transaction, move_to_held, hold_profile_drafts_with_reason, channel_pending_operation_ids, discard, resubmit_source, resubmit_commit, accept_held. Verified Cycle 54 fixes SC54-001 (lines 2352-2381) and SC54-002 (lines 2261-2311, 3448-3460)."
+    },
+    {
+      "module": "src/bindings.rs:600-2500",
+      "depth": "partial",
+      "note": "Read export_pending, reattach, apply_purged, set_observed_lifecycle, bind_resolved, validate_session_context, adopt_remote_channel, remote_ids, channel_list, roster, binding_count, remote_session_target, running_remote_targets."
+    },
+    {
+      "module": "src/workers.rs:500-900, 1100-2599",
+      "depth": "partial",
+      "note": "Read WorkerHandle::queue, Drop for WorkerHandle, WorkerRegistry (ensure, submit, stop, stop_current, has_newer, is_running_sign_in), run_worker, and run_job to verify per-profile threading and FIFO vs cross-worker concurrency."
+    },
+    {
+      "module": "src/wake.rs:1-1200",
+      "depth": "partial",
+      "note": "Read wake cancellation helpers (cancel_binding, cancel_channel, cancel_profile, cancel_agent) and WakeSupervisor::stop_closed to verify wake cleanup on archive/stop/demotion."
+    },
+    {
+      "module": "src/server/sync.rs:1-500",
+      "depth": "partial",
+      "note": "Read own_agents, events_page, and snapshot_page to verify that snapshot_page queries live channel_memberships for own_agents."
+    },
+    {
+      "module": "review-context/{findings,baseline,coverage,evidence}.md and changes.diff",
+      "depth": "partial",
+      "note": "Read prior audit history (Cycles 1 and 42-54), verification evidence, baseline measurements, and top of changes.diff to verify Cycle 54 and earlier fixed-pending-review claims."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code audit and end-to-end execution-path tracing across src/service.rs (14039..25399 and supporting code in 1..14038), src/sync.rs, src/messages.rs, src/bindings.rs, src/workers.rs, src/wake.rs, and src/server/sync.rs.",
+    "Direct code verification of Cycle 54 fixed-pending-review claims SC54-001, LC54D-001, and SC54-002 plus Cycle 1 fixed-pending-review items LC-005/SYNC-005, LC-008, SYNC-009, and SYNC-014."
+  ],
+  "limitations": [
+    "Strictly read-only audit per instructions: no cargo build, cargo test, clippy, fmt, live daemon, or runtime fault-injection checks were executed.",
+    "Only src/service.rs lines 14039..25399 and directly called/related paths were audited in depth; server security, web/TUI, CLI, installer/updater, and unrelated modules belong to other specialist passes."
+  ],
+  "release_blockers": []
+}

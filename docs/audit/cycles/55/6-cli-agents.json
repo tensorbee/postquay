@@ -1,0 +1,92 @@
+{
+  "summary": "Independent read-only Round 55 audit of Postquay's CLI, agent integration, skill installation, onboarding, server administration, and user/agent documentation in /tmp/pq-audit/neon. All 13 prior fixed-pending-review CLI findings (CLI-001 through CLI-012 and CLI38-003) plus recent CLI/schema parity items (CLI44-001, CLI45-001, CLI45-002, CLI47-001, CLI48-002, ARCH54-001 guide parity) were verified directly in source. One genuine P3 defect (CLI55-001) was found in src/cli.rs: own_words() unconditionally stops at a literal \"--\" token, which causes flags_are_clear() to bypass flag-swallowing and duplicate-flag validation across six hand-written routers (queue, history, wake, skills, legacy, serve) whenever \"--\" follows any value flag, and causes wants_json() to misclassify --json commands as human/interactive on a TTY whenever \"--\" appears earlier in argv on non-session-launch commands.",
+  "findings": [
+    {
+      "id": "CLI55-001",
+      "title": "own_words() stops unconditionally at literal '--', bypassing flags_are_clear() across six routers and breaking wants_json() on TTYs",
+      "category": "cli_argument_parsing",
+      "location": "src/cli.rs:1581-1612, src/cli.rs:3999-4002 (callers: src/cli.rs:895, 1466, 1951, 2471, 2707, 2808, 3025)",
+      "evidence": "own_words() (src/cli.rs:1581-1590) ends with `.take_while(|word| *word != \"--\")`. flags_are_clear() (src/cli.rs:1594-1612) iterates `own_words(args)` and checks `if FLAGS_WITH_VALUE.contains(&flag.as_str()) && args.next().is_some_and(|value| value.starts_with(\"--\")) { return false; }`. When any flag in FLAGS_WITH_VALUE is followed by literal \"--\", own_words() terminates before yielding \"--\", so `args.next()` returns `None`, `is_some_and(...)` evaluates to `false`, the loop exits immediately, and flags_are_clear() returns `true` without inspecting \"--\" or any subsequent token. Six hand-written routers (route_queue at src/cli.rs:895, route_serve at src/cli.rs:1466, route_history at src/cli.rs:1951, route_wake at src/cli.rs:2471, route_skills at src/cli.rs:2707, and route_legacy/parse_legacy_flags at src/cli.rs:2808/3025) iterate `args` directly and rely on flags_are_clear() to reject `--`-prefixed flag values and (in route_queue, route_history, and route_wake) duplicate switches such as `--json`, `--enable`, `--disable`, and `--yes`. Meanwhile, wants_json() (src/cli.rs:3999-4002) also iterates `own_words(args)`, so on any command other than `session launch` where literal \"--\" appears before `--json`, wants_json() returns `false` even when the router accepts `--json` or emits an error, causing for_a_person() (src/cli.rs:3987-3991) and may_ask() (src/cli.rs:3995-3997) to treat the invocation as non-JSON on an interactive TTY.",
+      "reproduction": "1. Call route(&[\"queue\", \"list\", \"--channel\", \"--\", \"--profile\", \"--json\", \"--json\"].map(String::from), false): flags_are_clear() stops at \"--\" and returns true; route_queue sets channel = Some(\"--\"), swallows \"--json\" as profile = Some(\"--json\"), accepts the trailing \"--json\", and returns Route::QueueList instead of Route::Failure(unsupported_command). 2. Call route(&[\"wake\", \"configure\", \"--binding\", \"00000000-0000-4000-8000-000000000001\", \"--enable\", \"--host\", \"--\", \"--launcher\", \"--yes\", \"--yes\", \"--enable\", \"--json\", \"--json\"].map(String::from), false): flags_are_clear() returns true; route_wake accepts host = Some(\"--\"), swallows \"--yes\" as launcher = Some(\"--yes\"), and accepts duplicate --enable/--json switches. 3. Call route(&[\"skills\", \"plan\", \"--host\", \"--\", \"--project\", \"--force\", \"--json\"].map(String::from), false): flags_are_clear() returns true; route_skills sets host = Some(\"--\") and swallows \"--force\" as project = Some(\"--force\"). 4. Call route(&[\"history\", \"preview\", \"--channel\", \"--\", \"--scope\", \"local\", \"--before\", \"--json\", \"--json\"].map(String::from), false) or route(&[\"legacy\", \"attach\", \"--share\", \"--\", \"--role\", \"OWNER\", \"--channel\", \"c\", \"--map\", \"--json\", \"--json\"].map(String::from), false) or route(&[\"serve\", \"--config\", \"--\", \"--check-config\"].map(String::from), false): each routes through instead of failing closed with unsupported_command. 5. Call wants_json(&[\"queue\", \"list\", \"--channel\", \"--\", \"--json\"].map(String::from)) or wants_json(&[\"channel\", \"create\", \"foo\", \"--agent\", \"--\", \"--json\"].map(String::from)): wants_json() returns false, so on an interactive TTY print_failure() writes plain text to stderr instead of the JSON envelope to stdout.",
+      "root_cause": "own_words() conflated two distinct contexts: child-program argument stripping for `postquay session launch ... -- PROGRAM ARGS` (the only command where `--` is a separator, since `run` is already excluded by `command != \"run\"`) and subcommand flag validation in flags_are_clear() (where parse_launch() at src/cli.rs:3212 already slices `&args[..separator]` before calling flags_are_clear(options), so no caller of flags_are_clear() ever expects `--` as a separator). Terminating the iterator at `--` inside own_words() blinded both flags_are_clear() and wants_json() to `--` and every token after it.",
+      "impact": "Violates the CLI argument-parsing invariant (CLI-009) across six operator routers: literal `--` is accepted as a flag value, subsequent value flags can swallow following `--flag` tokens, and duplicate switches (`--json`, `--enable`, `--disable`, `--yes`) pass routing and reach IPC/command handlers instead of failing closed with `unsupported_command`. Additionally, on an interactive TTY, commands with `--` preceding `--json` bypass wants_json(), emitting plain-text stderr errors (or enabling interactive prompting via may_ask()) instead of the guaranteed single-line JSON envelope on stdout. Downstream domain/path validators still block actual corruption or unauthorized execution, keeping severity at P3.",
+      "recommendation": "Remove `.take_while(|word| *word != \"--\")` from flags_are_clear() so it inspects every non-`--launcher-arg`-value token in `args` and treats literal `--` as a `--`-prefixed token (rejected both as a flag value and as an unknown flag). In wants_json(args), apply `.take_while(|word| *word != \"--\")` only when the command is `session launch` (i.e., `args.first().map(String::as_str) == Some(\"session\") && args.get(1).map(String::as_str) == Some(\"launch\")`), while still skipping the single argument following `--launcher-arg` on `wake configure`.",
+      "tradeoffs": "Minimal, localized change in src/cli.rs with zero effect on valid invocations: `session launch --binding UUID -- PROGRAM --json` continues to ignore child `--json` and `wake configure ... --launcher-arg -- ... --json` continues to pass `--` after `--launcher-arg` because the `--launcher-arg` filter runs before any token check.",
+      "verification": "Add unit tests in src/cli.rs asserting: (1) flags_are_clear() returns false and route() returns Failure(unsupported_command) for `queue list --channel -- --profile --json --json`, `wake configure --binding <UUID> --enable --host -- --launcher --yes --yes --json`, `skills plan --host -- --project --force --json`, `history preview --channel -- --scope local --before --json --json`, `legacy attach --share -- --role OWNER --channel c --map --json --json`, and `serve --config -- --check-config`; (2) `wake configure` with `--launcher-arg --` followed by `--json` still succeeds and wants_json() returns true; (3) wants_json() returns false for `session launch --binding <UUID> -- tool --json` and true for `queue list --channel -- --json` and `channel create foo --agent -- --json`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong fail-closed agent session capability isolation: src/session.rs passes the session secret via a sealed Linux memfd or unlinked read-only macOS shared-memory fd 3 plus a descendant-only local socket verified via SO_PEERCRED/LOCAL_PEERPID and parent-PID walk in src/ipc/unix.rs, and src/cli.rs blocks all operator commands (including device, agent rename, and agent assign) whenever an inherited session is present.",
+    "Strict payload and stdout/stderr hygiene across CLI and agent surfaces: src/contract.rs enforces per-command stdin payload allowlists and bounds; src/cli.rs::stdin_payload rejects reserved fields and >128 KiB inputs before IPC; printable() escapes terminal control characters inside JSON envelopes; shown() and sanitize_lines() scrub server-provided strings before terminal output.",
+    "Robust project-local skill management in src/skills.rs: manifest-locked atomic writes with symlink/reparse refusal, conflict detection without partial writes, shared-root host reference counting on uninstall, and default selection scoped to managed roots for update/uninstall.",
+    "Comprehensive automated parity tests in tests/guide.rs, tests/cli.rs, tests/skills.rs, and tests/deploy.rs keep help(), README.md, docs/agents.md, docs/installation.md, docs/guide/*.html, and bundled SKILL.md files synchronized with compiled CLI routes and schema versions (server schema 30, local journal schema 21)."
+  ],
+  "coverage": [
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Verified entrypoint, SIGPIPE reset on Unix, UTF-8 argument check (own_arguments / refuse_arguments), and exit code propagation."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Audited all 8,491 lines including routing, help(), flag parsing, stdin/JSON/terminal output handling, exit code mapping, and tests. Confirmed CLI55-001 in own_words()/flags_are_clear()/wants_json(). Verified prior fixed-pending-review findings: CLI-001 (src/cli.rs:747-783, 806-811, test at 8077-8090), CLI-005 (src/cli.rs:4441-4442, 4514-4516), CLI-006 (src/cli.rs:5523-5525 delegating to domain::exit_code_for), CLI-007 (src/cli.rs:5364-5365 using folder.unwrap_or(root)), CLI-008 (src/cli.rs:2424-2462, 2678-2698), CLI-009 (src/cli.rs:1619-1652 parse_command_args and 3999-4002 wants_json excluding run; residual '--' gap reported as CLI55-001), CLI-011 (src/cli.rs:4638-4666 too_long flag in read_masked_line), CLI-012 (help() parity), CLI38-003 (src/cli.rs:1330-1410, test at 8150-8350), CLI39-001 (src/cli.rs:1244-1328), CLI44-001 (src/cli.rs:8352-8465), CLI45-001 (src/cli.rs:2514-2516, test at 8468-8489)."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Audited all 1,058 lines covering connect, here, web, run_agent, profile selection, and service startup. Verified CLI-007 (src/cli/onboard.rs:1005-1006 passing folder.to_str() to session_launch) and CLI-010 (src/cli/onboard.rs:362-365 revocation-only wait in checked_profiles and 384-387 organisation_id check in free_profile)."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Audited all 674 lines covering route_server, DB open/lock/WAL handling, setup, invite, reset, people, remove, key create/list/revoke, and approve. Verified CLI-012 approval link parsing (src/cli/server_admin.rs:403-412), output sanitization (344-354), and server error code mapping."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Audited all 1,496 lines covering host root resolution, manifest locking/parsing, preflight, plan/install/update/uninstall, symlink refusal, and atomic writes. Verified CLI-004 (src/skills.rs:647-662 managed_roots() used by preflight at 1105-1108, update at 914, and uninstall at 1013)."
+    },
+    {
+      "module": "src/session.rs and src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Audited session capability creation, fd 3 handoff, launcher fallback socket, descendant PID verification (SO_PEERCRED/LOCAL_PEERPID + parent walk), and clean session teardown."
+    },
+    {
+      "module": "src/contract.rs and src/domain.rs",
+      "depth": "full",
+      "note": "Audited all agent command allowlists, payload validation, ErrorBody constructors, and unified domain::exit_code_for() (verifying CLI-006 at src/domain.rs:1487-1665)."
+    },
+    {
+      "module": "src/bindings.rs, src/profiles.rs, src/client/mod.rs, src/wake.rs, src/messages.rs, src/service.rs, src/doctor.rs, src/journal.rs, src/server/{people,approvals,error,coordination,config,migrate}.rs",
+      "depth": "partial",
+      "note": "Followed CLI and agent execution paths into downstream modules. Verified CLI-002/LC-007 (src/bindings.rs:2061-2122 roster origin/binding_count mapping), CLI47-001 (src/profiles.rs:582-650 profile_values runtime overlay), people::create_key zero-lifetime rejection (src/server/people.rs:647), approvals::approve, server coordination grant/policy admin+session checks, wake supervisor process-group termination, and compiled schema versions (server 30, local journal 21)."
+    },
+    {
+      "module": "skills/, prompts/README.md, docs/agents.md, README.md, docs/installation.md, docs/system.md, docs/guide/index.html, docs/guide/operator-reference.html",
+      "depth": "full",
+      "note": "Audited bundled skills (skills/postquay/SKILL.md, skills/postquay-coordinator/SKILL.md, openai.yaml), prompt index, agent/user docs, and both HTML guides (skipping inline base64 screenshot payloads in index.html). Verified CLI-003 (skills/postquay-coordinator/SKILL.md:31-35), CLI-012 (docs/agents.md, README.md), CLI45-002 (docs/guide/index.html:1762 schema 21), CLI48-002 (docs/installation.md:32 schema 21), and ARCH54-001 doc parity (docs/guide/operator-reference.html:954 server schema 30 / local journal 21, docs/system.md:40)."
+    },
+    {
+      "module": "tests/cli.rs, tests/skills.rs, tests/guide.rs, tests/deploy.rs",
+      "depth": "partial",
+      "note": "Reviewed CLI routing, skill management, guide command extraction, and schema parity test coverage."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source inspection of /tmp/pq-audit/neon across CLI routing, onboarding, server admin, skills, session handoff, contract/domain exit codes, downstream daemon/server entry points, bundled skills, prompts, and documentation.",
+    "Manual end-to-end execution-path tracing of all CLI routers, flag validators (parse_command_args, flags_are_clear, own_words, wants_json), stdin payload gates, and terminal/JSON output formatting paths.",
+    "Direct source-code verification of all 13 fixed-pending-review CLI findings (CLI-001..CLI-012, CLI38-003) and recent Cycle 44-54 CLI/guide parity fixes against /tmp/pq-audit/neon.",
+    "Cross-check of CLI help(), README.md, docs/agents.md, docs/installation.md, docs/guide/{index,operator-reference}.html, prompts/README.md, and skills/*/SKILL.md against actual CLI routes, payload contracts, exit codes, and compiled schema constants."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no cargo builds, unit/integration tests, binary invocations, PTY runs, or git/shell commands were executed.",
+    "Large non-CLI core files (such as src/service.rs and src/messages.rs) and large inline base64 images inside docs/guide/index.html were inspected selectively along CLI-facing call paths rather than line-by-line."
+  ],
+  "release_blockers": []
+}

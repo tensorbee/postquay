@@ -452,6 +452,9 @@ pub struct SyncRuntime {
     pub imports_full: bool,
     /// Checksums the file pool made for the command being answered now.
     pub checksums: HashMap<std::path::PathBuf, Result<(u64, String), crate::file_io::FileFailure>>,
+    /// The original deadline of a `PendingChecksums` request being re-dispatched
+    /// so a follow-up checksum pass cannot reset the timeout budget (LC55C-001).
+    pub checksum_deadline: Option<std::time::Instant>,
     /// Channels that must be probed for a purge tombstone before any queue
     /// replay (F-042, S7-R8). Filled at start, reconnect and re-login.
     pub purge_due: std::collections::HashSet<String>,
@@ -536,6 +539,7 @@ impl Default for SyncRuntime {
             attachments_full: false,
             imports_full: false,
             checksums: HashMap::new(),
+            checksum_deadline: None,
             purge_due: std::collections::HashSet::new(),
             purge_checked: std::collections::HashSet::new(),
             purge_held: std::collections::HashSet::new(),

@@ -1,0 +1,151 @@
+{
+  "summary": "Completed an independent read-only adversarial audit of the Postquay server messaging, coordination, sync, session, upload, storage/writer/reader, schema/migration, lifecycle/retention/purge, and live-event surfaces (Audit Round 55, Specialist Pass 3-server-messaging). Verified Cycle 54 fix ARCH54-001 (schema 30 coordination view partial/composite indexes, priority-tiered bounded queries in coordination_view_with, EXPLAIN QUERY PLAN assertions, migrate::validate_objects, and deploy/pilot-check.sh parity) as well as prior fixed-pending-review items in scope (WT-06, PERF-03, OPS-11, CONC-04, ARCH38-003, ARCH40-001, ARCH40-002, 3SM38-01, 3SM38-02, 3SM48-001, 4SS47-001). Found zero confirmed defects and zero release blockers.",
+  "findings": [],
+  "strengths": [
+    "Single-writer SQLite WAL architecture (src/server/db.rs) enforces BEGIN IMMEDIATE serialization, bounded queue backpressure (sync_channel(64)), PRAGMA foreign_keys = ON, STRICT tables, and immutable append-only event triggers, while pooled read connections (Readers, IDLE_READERS = 8) verify is_autocommit() on Drop and run via spawn_blocking.",
+    "Cycle 54 fix ARCH54-001 eliminates unbounded notice_receipts and work_assignments scans in coordination_view_with (src/server/coordination.rs:64-116, 1966-2148) using five partial/composite indexes in schema 30 (src/server/schema/030_coordination_view_indexes.sql:1-26) with mathematically sound MAX_VIEW_BYTES LIMIT bounds and EXPLAIN QUERY PLAN tests preventing temp B-tree regressions.",
+    "Prepared WAL-reader offload for lifecycle previews, history previews/trims, and standing retention policies (ARCH40-001/ARCH40-002) validates freshness with both monotonic write_epoch and PRAGMA data_version plus earliest_expiry/ChannelStamp before committing inside short writer transactions, keeping file I/O and backup-lease checks off the writer thread.",
+    "Live event fanout (src/server/stream.rs and src/server/web/api.rs::live) enforces per-org broadcast isolation, per-account connection caps (MAX_STREAMS_PER_ACCOUNT = 100 via RAII OpenStream), bounded slow-consumer send timeouts (SEND_TIMEOUT = 10s), lag close/reload semantics, periodic full re-authorisation (REAUTH_INTERVAL = 30s), and immediate shutdown wakeup.",
+    "Exclusive work claims, coordinator leases, effect checkpoints, atomic transfer/departure bundles, and uploads enforce strong invariants: monotonic fencing counters, partial unique active-lease indexes, abandoned-effect promotion to uncertain blocking takeover until resolved, account-scoped SHA-256 idempotency receipts, and ID-derived attachment paths with download guards acquired before DB/open."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "full",
+      "note": "Audited all production paths (lines 1-2650) and Cycle 54 query-plan tests (lines 4200-4566). Verified ARCH54-001 fixed: HAS_UNACKNOWLEDGED_SQL, RECEIPTS_UNACKNOWLEDGED_SQL, RECEIPTS_ACKNOWLEDGED_SQL, ASSIGNMENTS_OWNED_SQL, ASSIGNMENTS_UNASSIGNED_SQL, and ASSIGNMENTS_HELD_SQL (lines 64-116, 1966-2148) use priority-tiered LIMIT bounds derived from MAX_VIEW_BYTES (MIN_RECEIPT_BYTES=100, MIN_ASSIGNMENT_BYTES=80, Tier-3 + owned_shown) and EXPLAIN QUERY PLAN assertions (lines 4496-4565) verify all 6 plans use schema-30 indexes without temp B-trees. Verified 3SM48-001 fixed via write_receipt_if_absent on acknowledge (lines 1563-1620), and lease revocation SQL for ARCH45-002/ARCH46-001/ARCH48-002."
+    },
+    {
+      "module": "src/server/schema/030_coordination_view_indexes.sql",
+      "depth": "full",
+      "note": "Audited lines 1-26. Verified ARCH54-001 fixed: creates all 5 partial/composite indexes (notice_receipts_unacknowledged, notice_receipts_acknowledged, work_assignments_by_holder_updated, work_assignments_unassigned_updated, work_assignments_held_updated) matching the exact WHERE and ORDER BY clauses in src/server/coordination.rs."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "full",
+      "note": "Audited all production migration registration and schema validation (lines 1-1200). Verified ARCH54-001 fixed: SCHEMA_VERSION = 30 (line 14), migration 30 registered (line 53), all 5 schema-30 indexes validated in validate_objects (lines 841-853), and schema parity confirmed in deploy/pilot-check.sh:31,52."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-3000): WAL setup, Readers pool (IDLE_READERS=8, Drop autocommit check), Writer single-thread dispatch loop, write_epoch + PRAGMA data_version tracking, WriterClient methods, StreamHub publish_hint / publish_members_changed post-commit notifications, and bounded PRAGMA wal_checkpoint(TRUNCATE) shutdown."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "full",
+      "note": "Audited lines 1-1046: AppState, AuthRuntime::read, DownloadTracker/DownloadGuard, startup DataDirLock/migrate/WAL/bootstrap/reconcile_pending_deletions/background JoinSet, and verified OPS-11 fixed in ordered shutdown (lines 319-331, 843-876: set_shutting_down, stream().stop(), background.shutdown(), bounded goodbye wait for any_open(), readers.close(), writer.shutdown)."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-800): per-org StreamHub broadcast (HINT_CAPACITY=64), OpenStream RAII cap (MAX_STREAMS_PER_ACCOUNT=100), READY_CHUNK=100, REAUTH_INTERVAL=30s, SEND_TIMEOUT=10s, MAX_INCOMING=4KiB, VISIBLE_CHANNELS_SQL, immediate refresh on members_changed, per-hint recheck, expiry (4001), lapse (1008), lag (1013), unavailable (1011), and restart (1012) close paths."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Audited lines 1-1731: web channel/messages/attachment read handlers and live() SSE loop. Verified WT-06 fixed (lines 1517-1565, 1622-1637: dedicated task with bounded mpsc::channel(4) and deliver() racing SEND_TIMEOUT against stopping watch) and PERF-03 fixed (lines 1607-1620: still_visible uses pooled runtime.read)."
+    },
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Audited lines 1-485: web router wiring, session cookie authentication, CSRF checks, and live_routes integration without request-timeout interference."
+    },
+    {
+      "module": "src/server/messages.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-1000): atomic publish_with_hints (message, event, work_assignments, message_attachments, uploads.published_at, publish_receipts), LOAD_THREAD_SQL, input/evidence validation, receipt lookup, request digest, and post-commit hint publication."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-750): events_page, snapshot_page, own_agents, retired_message placeholders, visible_from_seq enforcement, and MAX_PAGE_SERIALIZED_BYTES (512 KiB) pagination bounds."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-1050): create_session, heartbeat, end_session, close_session, attribution_as, patch_device_label, newest_open, status_at, and display label sanitization."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-650): agent rename and assign, replay queries (REPLAY_RENAME_SQL, REPLAY_ASSIGN_SQL on events_agent_ops), and active membership/name uniqueness checks."
+    },
+    {
+      "module": "src/server/roster.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-220): roster_part bounded to MAX_SESSIONS=1000, org/channel membership read checks, device/grant/org-membership liveness evaluation, and collision suffixing."
+    },
+    {
+      "module": "src/server/claims.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-1650): claim, renew, release, record_effect, resolve_effect, supersede_claims_for_work, revoke_claims_for_agent, end_claims_of_closed_sessions, unreconciled_effect_for_work, promote_abandoned_effects_sql, and mutation_receipt; verified claim_effects CHECK invariant holds because active channel_memberships always guarantee an active channel_agents row."
+    },
+    {
+      "module": "src/server/duties.rs",
+      "depth": "full",
+      "note": "Audited lines 1-578: named duty creation, transfer/vacate helpers, and revision/idempotency handling."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-4300): preview, leave_preview, apply, commit_transfer, commit_leave, override_proposal, mark_expired, close_open_proposals, read_state, and whole_result."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Audited lines 1-480: atomic account-level departure revoking all agents/sessions/claims/leases, optional admin transfer, notice receipts, bounded receipt payload, and post-commit hint."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-1900). Verified CONC-04 fixed (lines 1244-1340: UploadLocks serialization across chunk/complete/cancel) and ARCH38-003 fixed (lines 1352-1460: sweep_plan in writer, off-writer remove_expired_stage_files and reclaim_disk_blobs respecting active backup leases)."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-1050). Verified 3SM38-01 fixed (download guard acquired before DB/file open, lines 625-710) and 3SM38-02 fixed (chunk offset/size bounds verified before disk write, lines 125-170); verified Content-Disposition: attachment, X-Content-Type-Options: nosniff, and rename rollback on writer failure."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "full",
+      "note": "Audited production code (lines 1-1950): channel creation, invitations, join preview, redeem, team-open join, list_channels, channel_detail, require_active_member, require_human_member, resolve_channel/resolve_channel_any (purging gate), channel_membership, can_take_work, and caller_channel_agents."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-1250). Verified ARCH40-001 fixed (prepare_preview on WAL reader + preview_with_prepared validation in writer), archive (closes proposals/leases/sessions/claims, advances generation), restore (reopens, revokes pending invites, clears coordinator via restore_vacancy), and status/purged_status."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-5600). Verified ARCH40-002 fixed (prepare_preview, prepare_trim, prepare_policy_run on WAL readers + WriterEpochGuard validation in writer), trim worker (respects backup leases, bounded file-delete batches, pooled reader listing for PERF-03), retirements_feed pagination cursor, and policy_scheduler."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-3800): two-operator approval, FK-safe batched channel deletion, off-writer drain/file-delete/rescan steps, DrainCache avoiding writer churn during backup/stream waits, LEASES_UNKNOWN fail-closed behavior, pooled reader job listing (PERF-03), and settle_jobs backoff."
+    },
+    {
+      "module": "src/server/events.rs & src/server/work.rs",
+      "depth": "full",
+      "note": "Audited src/server/events.rs (lines 1-531) and src/server/work.rs (lines 1-196): head_seq monotonic append_in_transaction, RFC3339 UTC formatting, and work assignment helpers."
+    },
+    {
+      "module": "src/server/routes/{messages,sessions,claims,coordination,transitions,channels,lifecycle,retention,invitations,admin}.rs & src/server/http.rs & src/server/invitations.rs & src/server/tenancy.rs",
+      "depth": "full",
+      "note": "Audited route handlers, AuthClass::Tenant wiring, per-route body limits and timeouts in http.rs (lines 1-1000), constant-time invitation secret hashing, and tenancy.rs (lines 1-800) verifying 4SS47-001 (revocation of org membership/devices ends open agent_sessions, coordinator_leases, and claims using schema-25/26 indexes)."
+    },
+    {
+      "module": "src/server/schema/{005_attribution,008_claims,009_coordination,010_transitions,025_auth_and_web_indexes}.sql",
+      "depth": "full",
+      "note": "Audited table definitions, CHECK constraints, foreign keys, and partial/composite indexes supporting sessions, claims, coordination, transitions, and revocation."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code inspection and end-to-end execution path tracing across all server messaging, coordination, sync, session, upload, storage, schema, lifecycle, retention, purge, and live-event modules in /tmp/pq-audit/neon.",
+    "Direct verification of Cycle 54 finding ARCH54-001 and prior fixed-pending-review findings (WT-06, PERF-03, OPS-11, CONC-04, ARCH38-003, ARCH40-001, ARCH40-002, 3SM38-01, 3SM38-02, 3SM48-001, 4SS47-001) against source files and migration SQL."
+  ],
+  "limitations": [
+    "Read-only audit policy prohibited running cargo build, cargo test, sqlite3 EXPLAIN QUERY PLAN, or shell commands; runtime query plans and concurrency timings were verified statically against the SQLite schema, index definitions, and existing unit tests in the snapshot."
+  ],
+  "release_blockers": []
+}

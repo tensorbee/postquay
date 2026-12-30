@@ -1576,21 +1576,19 @@ const FLAGS_WITH_VALUE: &[&str] = &[
 /// The word after it goes to the launcher, whatever it is.
 const LAUNCHER_ARG: &str = "--launcher-arg";
 
-/// The words that are for Postquay: without what is passed on to a program,
-/// be it all that follows `--` or the word after `--launcher-arg`.
+/// The words that are for Postquay: without the word after `--launcher-arg`.
 fn own_words(args: &[String]) -> impl Iterator<Item = &String> {
     let mut passed_on = false;
-    args.iter()
-        .filter(move |word| {
-            let own = !std::mem::take(&mut passed_on);
-            passed_on = own && *word == LAUNCHER_ARG;
-            own
-        })
-        .take_while(|word| *word != "--")
+    args.iter().filter(move |word| {
+        let own = !std::mem::take(&mut passed_on);
+        passed_on = own && *word == LAUNCHER_ARG;
+        own
+    })
 }
 
-/// False when a flag is given twice or is followed by another flag instead of
-/// its value. Only `--launcher-arg` may repeat and take anything: it is passed on.
+/// False when a flag is given twice, is literal `--`, or is followed by another
+/// flag instead of its value. Only `--launcher-arg` may repeat and take
+/// anything: it is passed on.
 fn flags_are_clear(args: &[String]) -> bool {
     let mut seen = HashSet::new();
     let mut args = own_words(args);
@@ -1598,7 +1596,7 @@ fn flags_are_clear(args: &[String]) -> bool {
         if !flag.starts_with("--") || flag == LAUNCHER_ARG {
             continue;
         }
-        if !seen.insert(flag) {
+        if flag == "--" || !seen.insert(flag) {
             return false;
         }
         if FLAGS_WITH_VALUE.contains(&flag.as_str())
@@ -3995,10 +3993,20 @@ fn may_ask() -> bool {
     io::stdin().is_terminal() && !wants_json(&own_arguments().unwrap_or_default())
 }
 
-/// What follows `run` belongs to the program it names.
+/// What follows `run` or `session launch ... --` belongs to the program it names.
 fn wants_json(args: &[String]) -> bool {
-    args.first().is_some_and(|command| command != "run")
-        && own_words(args).any(|argument| argument == "--json")
+    if args.first().is_none_or(|command| command == "run") {
+        return false;
+    }
+    let is_session_launch = args.first().map(String::as_str) == Some("session")
+        && args.get(1).map(String::as_str) == Some("launch");
+    if is_session_launch {
+        own_words(args)
+            .take_while(|word| *word != "--")
+            .any(|argument| argument == "--json")
+    } else {
+        own_words(args).any(|argument| argument == "--json")
+    }
 }
 
 fn print_failure(envelope: &serde_json::Value) {
@@ -6696,7 +6704,18 @@ mod tests {
         assert!(flags_are_clear(&words(
             "configure --launcher-arg --json --launcher-arg --json --json"
         )));
-        assert!(flags_are_clear(&words("--ttl 5 -- tool --ttl --ttl")));
+        // `parse_launch` slices before `--`, so child flags after `--` stay
+        // valid while raw `flags_are_clear` rejects literal `--` (CLI55-001).
+        assert!(!flags_are_clear(&words("--ttl 5 -- tool --ttl --ttl")));
+        assert!(!matches!(
+            route(
+                &words(
+                    "session launch --binding 11111111-0000-4000-8000-000000000001 --ttl 5 -- tool --ttl --ttl"
+                ),
+                false
+            ),
+            Route::Failure(_)
+        ));
     }
 
     /// What a command cannot do is refused rather than left out.
@@ -8487,5 +8506,50 @@ mod tests {
             ),
             _ => panic!("expected invalid_request"),
         }
+    }
+
+    #[test]
+    fn cycle55_cli_flags_and_wants_json_handle_double_dash() {
+        let words = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
+        let binding = "00000000-0000-4000-8000-000000000001";
+
+        // Six hand-written routers must fail closed with unsupported_command
+        // whenever literal `--` follows a value flag or stands alone.
+        for line in [
+            "queue list --channel -- --profile --json --json",
+            "queue list -- --json",
+            &format!(
+                "wake configure --binding {binding} --enable --host -- --launcher --yes --yes --enable --json --json"
+            ),
+            "skills plan --host -- --project --force --json",
+            "history preview --channel -- --scope local --before --json --json",
+            "legacy attach --share -- --role OWNER --channel c --map --json --json",
+            "serve --config -- --check-config",
+        ] {
+            let argv = words(line);
+            assert!(!flags_are_clear(&argv[1..]), "flags_are_clear: {line}");
+            match route(&argv, false) {
+                Route::Failure(err) => assert_eq!(err.code, "unsupported_command", "{line}"),
+                _ => panic!("expected unsupported_command for `{line}`"),
+            }
+        }
+
+        // `--launcher-arg --` followed by `--json` on `wake configure` still works.
+        let wake_ok = words(&format!(
+            "wake configure --binding {binding} --enable --host codex --launcher /opt/postquay --launcher-arg -- --yes --json"
+        ));
+        assert!(flags_are_clear(&wake_ok[1..]));
+        assert!(wants_json(&wake_ok));
+        assert!(matches!(
+            route(&wake_ok, false),
+            Route::Wake(WakeCommand::Configure { .. })
+        ));
+
+        // `wants_json` stops at `--` only for `session launch`, not other commands.
+        assert!(!wants_json(&words(&format!(
+            "session launch --binding {binding} -- tool --json"
+        ))));
+        assert!(wants_json(&words("queue list --channel -- --json")));
+        assert!(wants_json(&words("channel create foo --agent -- --json")));
     }
 }

@@ -1,0 +1,100 @@
+{
+  "summary": "Completed an independent read-only Cycle 55 Pass 1b (local-core-files) audit of `/tmp/pq-audit/neon` covering `src/retention.rs`, `src/journal.rs`, `src/bindings.rs`, `src/spool.rs`, `src/file_io.rs`, `src/domain.rs`, `src/contract.rs`, and `src/ipc/{mod,unix,windows}.rs`, together with cross-module execution paths in `src/schema*.sql` (v1–v21), `src/sync_quarantine.rs`, `src/attachments.rs`, `src/messages.rs`, `src/sync.rs`, `src/service.rs`, and `src/legacy/adapter.rs`. All Cycle 54 and prior `fixed pending review` findings in this area were verified directly in code and hold up without regressions. Zero actionable defects were identified in this pass.",
+  "findings": [],
+  "strengths": [
+    "Schema migration and validation discipline in `src/journal.rs` and `src/schema.sql`..`src/schema_021.sql`: every table, column, index, and trigger across schemas 1–21 is explicitly verified, unknown future versions and nonempty unversioned databases fail closed, journal files are enforced 0600 on Unix, and `diagnose()` opens read-only with `query_only=true` and a 5 s `busy_timeout`.",
+    "Transactional durability and file-safety boundaries in `src/bindings.rs`, `src/spool.rs`, `src/file_io.rs`, and `src/retention.rs`: `bindings::detach` guards pending/quarantined work before `--remove-cache`, hardens `export_pending` with `O_NOFOLLOW | O_NONBLOCK` + owner/regular-file checks + 0600 mode + `sync_all`/`sync_dir`, and unlinks deterministic attachment cache paths synchronously after commit; `spool::release` wraps row deletion in a `SAVEPOINT` before unlinking files; `RealFs::copy` uses `O_NOFOLLOW | O_NONBLOCK` + `(dev, ino)` identity checks and double-reads/hashes/fsyncs/re-stats before committing.",
+    "Strict local IPC isolation and DoS resistance in `src/ipc/unix.rs` and `src/ipc/mod.rs`: owner-only 0700 state directories, `O_NOFOLLOW` advisory lock, kernel peer-UID checks (`SO_PEERCRED`/`getpeereid`), descendant-PID verification for session launchers, self-pipe `Waker` with `poll` (avoiding shutdown deadlocks if sockets vanish), non-resetting 2 s `IO_TIMEOUT` on accepted server connections, and `/tmp` fallback to the user's private runtime directory.",
+    "Consistent local retention and lifecycle barrier enforcement: `src/retention.rs` evaluates exact nanosecond UTC cutoffs, protects `status='blocked'`, active claims, unsettled effects, queued/uncertain/held/quarantined reply parents, spool-backed attachments, handover/resolution evidence, and unpublished legacy rows (`messages_on_share` excludes non-`published` `legacy_publish` rows), while `bindings::set_observed_lifecycle`, `messages::barrier_for`, `messages::resubmit_commit`, and `sync` ingest paths enforce channel-level and per-agent S4-R3 barriers atomically."
+  ],
+  "coverage": [
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all 3,717 lines. Audited `evaluate`, `parse_utc_nanos`, `local_preview_inner`, `HistoryPreviewStore`, `apply_local_rows`, `trim_thread`, `local_policy_set`/`status`/`due`/`record_run`/`pause`, and `abandon_interrupted_trims`. Verified `ARCH37-005`/`ARCH38-002` (`+channel_id = ?1` planner hints at lines 778–785), `LC42B-003` (`sync_quarantine` reply parent protection at line 790), `LC36B-001` (`status_blocked`), `LC36B-002` (nanosecond cutoffs), and `LC38B-001` (fail-closed SQLite errors)."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1–899) and unit tests through line 2400, plus all 21 local migrations `src/schema.sql` through `src/schema_021.sql`. Verified `Journal::open`, `diagnose`, and `validate` enforce every table, column, index, and trigger from schema v1 to v21 (`SCHEMA_VERSION = 21`), 0600 permissions, and read-only `query_only` diagnostics."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all 3,433 lines. Verified `LC-002` (`src/bindings.rs:559-564` gates `channel_cache_files` deletion on `if cache_cleared`), `LC-007` (`src/bindings.rs:2120-2177` maps `origin` col 9 and `binding_count` col 10 accurately in `roster`), `LC-009` (`src/bindings.rs:479-490, 520-526, 625-770` guards `pending.quarantined > 0`, exports `sync_quarantine`, and clears it in `discard_pending_rows`), `LC35D-04`/`LC36D-03` (`src/bindings.rs:1022-1084` preserves `purged`, `detached`, and `membership_revoked` `last_error` in `set_observed_lifecycle`), `LC37B-001` (`src/bindings.rs:553-565` synchronous `remove_file` on deterministic cache paths), `ARCH37-005`/`ARCH38-002`/`LC39B-001` (`src/bindings.rs:394-400, 610, 650` `+channel_id = ?1` hints), `LC46B-001` (`export_pending` `O_NOFOLLOW | O_NONBLOCK`, owner/mode checks, `sync_all`/`sync_dir`), and `LC52B-001`/`LC53-002` (`set_observed_lifecycle` atomic `hold_waiting_channel_in_transaction` on `archived` and `hold_older_generation_in_transaction` on `stopped`)."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all 1,184 lines. Audited `Spool`, `reserve`, `stage_rows`, `delete_rows`, `unreferenced_staged`, `release`, `reclaim`, and `sweep`. Verified `LC-009` (`src/spool.rs:240-258` `unreferenced_staged` protects `sync_quarantine` spool IDs and invalid-JSON `held_drafts`), `SC44-002` (`release` atomic `SAVEPOINT spool_release` before unlinking files), and `ARCH37-004` (`HashSet` lookup in `sweep`)."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all 1,736 lines. Audited `RealFs` (`inspect`, `open_source_regular`, `copy`, `read_chunk`, `append_cache`, `finalize_cache`, `hash_file`, `quarantine`) and `FilePool` (`ImportPlace` RAII counter, `copy_for_import`, `append_cache_blocking`, `finalize_cache_blocking`, `Drop`). Verified `LC28C-03`/`LC31B-01` (`src/file_io.rs:277-284, 326-345` maps transient I/O errors to `FileFailure::Io`, reserving `FileFailure::Changed` for `NotFound`/`UnexpectedEof`) and `LC38B-002` (`open_source_regular` `O_NOFOLLOW | O_NONBLOCK` + `(dev, ino)` identity check)."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1,998 lines. Audited `Envelope`, `ErrorBody`, `SERVER_ERRORS`, `exit_code_for`, and `remote_pending` command classification (read-only allowlist vs conservative `may_have_happened: true` default)."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines. Audited `COMMANDS`, `limits`, `features`, `capability_block`, `*_FIELDS` allowlists, and `reject_payload_fields` against daemon dispatch in `src/service.rs`."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read all 203 lines. Audited IPC protocol constants (`REQUEST_LIMIT`, `RESPONSE_LIMIT`, `IO_TIMEOUT`, `ANSWER_TIMEOUT`, `DEFERRED_READ_TIMEOUT`), `Error` mapping, and `is_timeout`."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1,067 lines. Verified `CONC-01` (`src/ipc/unix.rs:42-69` enforces non-resetting `IO_TIMEOUT` total deadline in `read_message(..., whole=true)` for accepted server connections), `LC-011` (`src/ipc/unix.rs:433-495` falls back from `/tmp/pq-<uid>-<hash>` to `private_runtime_dir()` in matching order on service and client while preserving `Error::Unavailable`), `PQ-090` (`Listener::waker` self-pipe + `poll` + macOS blocking restore), peer-UID verification (`SO_PEERCRED`/`getpeereid`), descendant-PID check, and `run_path` length safety."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read all 966 lines. Reviewed named-pipe transport, owner-only SID ACLs, and reparse-point checks statically (Windows is documented unsupported in this release)."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read all 605 lines. Verified `LC-009` (`src/sync_quarantine.rs:116-143` preserves `held_drafts` `staged_files` across quarantine) and `ARCH37-005`/`ARCH38-002` (`src/sync_quarantine.rs:138, 152, 159` `+channel_id = ?1` planner hints)."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read all 1,339 lines. Audited `clear_channel_cache_rows`, `channel_cache_files`, `orphan_cache_files`, `cache_temp_files`, portable name/path validation, and hydration state transitions."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1–3800 covering outbox, queue, expiry, barriers, holding, and resubmit paths. Verified `SC54-001` (`src/messages.rs:2362-2389` `hold_demoted_agent_in_transaction` and `mark_channel_membership_revoked_in_transaction`), `LC54D-001` (`src/messages.rs:2513-2529` `hold_waiting_channel_in_transaction`), `SC54-002` (`src/messages.rs:2261-2332, 3530-3545` per-agent `memberships.origin = 'remote_self'` check in `barrier_for` and `resubmit_commit`), `LC36D-03` (`src/messages.rs:2643-2664` `mark_membership_revoked` preserves `purged`/`detached`), and `ARCH37-005`/`ARCH38-002`/`LC45-001` (`src/messages.rs:2676, 2714, 3251` `+channel_id = ?1` hints)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1–3200 covering `SyncRuntime`, page parsers, `apply_retirements`, `ingest_events_notifying`, `ingest_snapshot`, and `insert_message`. Verified `SC54-001` (`src/sync.rs:2262-2346, 2500-2528` atomic demotion holding + `drain_pending = 0` when `own` becomes empty + `demoted: bool`), `LC54D-001` (`src/sync.rs:2365-2394, 2602-2643` queries `final_observed` and calls `hold_waiting_channel_in_transaction` when `archived`, including mid-snapshot pages), and `LC40B-001` (`src/sync.rs:2195-2218` preserves `state == 'snapshot'` on empty/duplicate event pages)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Traced all call chains into assigned modules (`AcceptLoop`, `PendingAttach`, `PendingHydration`/`settle_hydration`/`start_hydration`, `PendingWait`, `PendingUpload`, `PendingIngest`, `PendingImport`, `history_*` and `run_local_policy_due_at`, `channel_detach`/`reattach`, `queue_resubmit_command`, `apply_events_page`, `apply_snapshot_page`, `apply_retirements_page`, `apply_tombstone`, `apply_reconcile`, `resolve_deferred`). Verified `SC54-001` (`src/service.rs:23060-23062, 23232-23234, 23246-23248` epoch bump on `demoted`), `SC54-002` (`src/service.rs:15350-15360, 19663-19677` per-agent `barrier_for`), `LC35C-01`/`LC36C-01` (`src/service.rs:4638-4644, 7077-7088, 13965-13968` synchronous `remove_file` on deterministic cache paths), and `LC28C-03`/`LC31B-01` (`src/service.rs:6535-6545, 6950-6985` transient file read errors return retryable `files_unread()`)."
+    },
+    {
+      "module": "src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Read lines 801–3200 to verify `messages_on_share`, `has_pending_publication`, `share_in_use`, and `apply_ingest` interactions with `retention::local_preview_inner`, `run_local_policy_due_at`, and `spool::reserve`/`stage_rows`."
+    }
+  ],
+  "checks_run": [
+    "Static adversarial code inspection and end-to-end call-path tracing across all assigned local-core-files modules and cross-module callers/callees in `/tmp/pq-audit/neon` (read-only; no builds, tests, or shell commands executed per audit brief)."
+  ],
+  "limitations": [
+    "Read-only static audit only: no compiler, unit tests, integration tests, SQLite `EXPLAIN QUERY PLAN` runs, or runtime/platform experiments were executed.",
+    "Windows (`src/ipc/windows.rs`) is documented as unsupported in this release and was reviewed statically for safety and contract consistency only."
+  ],
+  "release_blockers": []
+}
