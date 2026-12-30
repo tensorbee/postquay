@@ -130,6 +130,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         actions: &["transition"],
         remote_only: true,
     },
+    CommandSpec {
+        name: "memory",
+        actions: &["memory_read", "memory_write"],
+        remote_only: false,
+    },
 ];
 
 /// A channel is remote when the binding resolves a profile and a server
@@ -183,6 +188,8 @@ pub fn limits() -> Value {
         "attachment_bytes": ATTACHMENT_BYTES,
         "message_bytes": MESSAGE_BYTES,
         "wait_max_seconds": WAIT_MAX_SECONDS,
+        "memory_record_bytes": crate::task_memory::MAX_BYTES,
+        "memory_page_size": crate::task_memory::PAGE_SIZE,
     })
 }
 
@@ -377,6 +384,7 @@ mod tests {
                 "receipt",
                 "wait",
                 "attachment",
+                "memory",
             ]
         );
         let features = features(&context, &grant);

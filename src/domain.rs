@@ -45,6 +45,7 @@ pub const AGENT_OPERATIONS: &[&str] = &[
     "resolve",
     "receipt",
     "wait",
+    "memory",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

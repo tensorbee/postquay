@@ -2901,6 +2901,10 @@ pub fn context(session: &str) -> Result<Value, ServiceError> {
     request_with("context", json!({"session": session}), false)
 }
 
+pub fn task_memory(command: &str, session: &str, input: Value) -> Result<Value, ServiceError> {
+    request_with(command, json!({"session": session, "input": input}), false)
+}
+
 pub fn send(fields: Value) -> Result<Value, ServiceError> {
     request_with("send", fields, false)
 }
@@ -8129,7 +8133,10 @@ fn dispatch_async(
 
     let agent_command = matches!(
         command,
-        "context"
+        "memory_create"
+            | "memory_append"
+            | "memory_resume"
+            | "context"
             | "send"
             | "reply"
             | "resolve"
@@ -10098,6 +10105,58 @@ fn dispatch_async(
                 }))
             })();
             (command_result(request_id, result), false)
+        }
+        "memory_create" | "memory_append" | "memory_resume" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "session", "input"],
+                )?;
+                let action = if command == "memory_resume" {
+                    "memory_read"
+                } else {
+                    "memory_write"
+                };
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, action)?;
+                let input = value.get("input").cloned().ok_or_else(invalid_payload)?;
+                let data = match command {
+                    "memory_create" => crate::task_memory::create(
+                        journal.connection_mut(),
+                        &grant,
+                        serde_json::from_value(input).map_err(|_| invalid_payload())?,
+                    ),
+                    "memory_append" => crate::task_memory::append(
+                        journal.connection_mut(),
+                        &grant,
+                        serde_json::from_value(input).map_err(|_| invalid_payload())?,
+                    ),
+                    _ => {
+                        #[derive(serde::Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Resume {
+                            task_id: String,
+                            before: Option<i64>,
+                        }
+                        let resume: Resume =
+                            serde_json::from_value(input).map_err(|_| invalid_payload())?;
+                        if resume.before.is_some_and(|sequence| sequence <= 0) {
+                            return Err(invalid_payload());
+                        }
+                        crate::task_memory::resume(
+                            journal.connection(),
+                            &grant,
+                            &resume.task_id,
+                            resume.before,
+                        )
+                    }
+                }?;
+                Ok((
+                    context_with_session(&context, &grant, journal, profiles),
+                    data,
+                ))
+            })();
+            context_command(request_id, result)
         }
         "context" => {
             let result = (|| {

@@ -337,6 +337,8 @@ enum Route {
         cursor: Option<String>,
     },
     AgentReceipt(String),
+    AgentMemoryWrite(&'static str),
+    AgentMemoryResume(String, Option<i64>),
     AgentAttachment(String, i64),
     AgentClaim(String, bool),
     AgentRenew(String, bool),
@@ -519,6 +521,25 @@ pub fn run(args: Vec<String>) -> ExitCode {
             agent_thread(session.as_deref(), &thread_id, cursor.as_deref())
         }
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
+        Route::AgentMemoryWrite(command) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            match stdin_payload() {
+                Ok(input) => service_result(service::task_memory(command, session, input)),
+                Err(error) => failure(error),
+            }
+        }
+        Route::AgentMemoryResume(task_id, before) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            service_result(service::task_memory(
+                "memory_resume",
+                session,
+                serde_json::json!({"task_id": task_id, "before": before}),
+            ))
+        }
         Route::AgentAttachment(message_id, file_id) => {
             agent_attachment(session.as_deref(), &message_id, file_id)
         }
@@ -3442,6 +3463,30 @@ fn route_agent(args: &[String]) -> Route {
         return Route::Failure(ErrorBody::json_required());
     }
     match operation {
+        "memory" if exact(args, &["memory", "create", "--stdin", "--json"]) => {
+            Route::AgentMemoryWrite("memory_create")
+        }
+        "memory" if exact(args, &["memory", "append", "--stdin", "--json"]) => {
+            Route::AgentMemoryWrite("memory_append")
+        }
+        "memory" if args.get(1).is_some_and(|verb| verb == "resume") => {
+            match parse_command_args(&args[2..], &["task", "before"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let Some(task) = values.remove("task") else {
+                        return Route::Failure(ErrorBody::invalid_payload());
+                    };
+                    let before = match values.get("before") {
+                        Some(value) => match value.parse::<i64>() {
+                            Ok(sequence) if sequence > 0 => Some(sequence),
+                            _ => return Route::Failure(ErrorBody::invalid_payload()),
+                        },
+                        None => None,
+                    };
+                    Route::AgentMemoryResume(task, before)
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
         "context" if exact(args, &["context", "--json"]) => Route::AgentContext,
         "inbox" => match parse_inbox_args(args) {
             Ok((open, limit, cursor)) => Route::AgentInbox {
@@ -6450,6 +6495,9 @@ All commands:
                                 only on this computer: one this agent takes part in,
                                 or one without a recipient.
   postquay agent receipt OPERATION_ID --json
+  postquay agent memory create --stdin --json
+  postquay agent memory append --stdin --json
+  postquay agent memory resume --task ID [--before SEQUENCE] --json
                                 Read a caller-scoped operation receipt; a
                                 transfer receipt is readable by the target and
                                 the outgoing holder.

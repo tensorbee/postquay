@@ -73,3 +73,4 @@ Generated from done stories and completion records.
 | F-067 | Passkeys and approval of deletions | S12 | L | not measured | 2026-12-27 |
 | F-068 | One-command setup for people and folders | S12 | M | not measured | 2026-12-27 |
 | F-069 | Server web app | S12 | L | not measured | 2026-12-27 |
+| F-070 | Durable local task journal | S13 | M | not measured | 2026-12-30 |

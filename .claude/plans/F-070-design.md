@@ -6,7 +6,7 @@ Resolve project and session from the binding and persist task events, brief stat
 
 ## Design
 
-Follow [Local task memory](../../docs/hld/18-task-memory-and-reviews.md#local-task-memory). Inspect journal.rs, service.rs, contract.rs and CLI routing on the integration base before implementation.
+Follow [Local task memory](../../docs/hld/18-task-memory-and-reviews.md#local-task-memory). Route explicit create, append and pageable resume through the approved session in CLI, contract and service. Use the immutable bound channel ID as the local project scope. Store the task and its first event together in schema 23. Scope operation IDs by project and check the accepted payload and agent before returning the original receipt. Resume reads 16 events at a time with an exclusive sequence cursor. F-071 adds worktree reconciliation and brief conflicts.
 
 ## Tests
 
@@ -14,7 +14,7 @@ Upgrade a disposable previous-schema home with existing data intact. Kill the da
 
 ## Risks
 
-Choose the next migration on the integration base. Verify effective durability, restore boundaries, write limits and out-of-scope refusal before enabling capture.
+Use the existing WAL writer and commit settings for process-crash recovery. Verify rollback uses a pre-upgrade snapshot for older readers. Keep capture and sharing outside this story.
 
 ## Documentation
 

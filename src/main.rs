@@ -54,6 +54,7 @@ mod spool;
 mod supervisor;
 mod sync;
 mod sync_quarantine;
+mod task_memory;
 mod terminal;
 mod threads;
 mod tui;

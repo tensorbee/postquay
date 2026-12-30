@@ -40,6 +40,8 @@ pub const ACTIONS: &[&str] = &[
     "coordination_grant",
     "coordination_policy",
     "wait",
+    "memory_read",
+    "memory_write",
 ];
 
 const REVOKED_GRACE_SECONDS: u64 = 60;
