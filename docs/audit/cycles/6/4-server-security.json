@@ -1,0 +1,486 @@
+{
+ "summary": "Six findings: two P2, three P3 and one P4 that is suspected. The earlier fixes in this area that were checked are present; PQ-032 is incomplete for standing cleanup policies (4SS6-002). Both P2 findings are about deletion that goes on without a valid permission: a failed job resumes after its policy was revoked, and a restored server runs a policy that may have been revoked. No way to read or change another organisation's data was found in the code read. Everything comes from reading the code; nothing was run.",
+ "findings": [
+  {
+   "id": "4SS6-001",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "A failed cleanup job goes on deleting after its policy was revoked, and cannot be cancelled",
+   "category": "data deletion",
+   "location": "src/server/retention.rs: retire_batch (source == \"policy\"), trim_step (\"failed\"), pending_trim_jobs, worker, trim_cancel, policy_change (revoke)",
+   "evidence": "worker() lists failed jobs on every wake (include_failed = true), and src/server/mod.rs wakes it at every start. trim_step moves a failed job back to its checkpoint phase after checking only that no other job is active and that the channel generation is unchanged. For a policy job retire_batch then checks the channel phase and operator_qualifies(grantor); it never reads retention_policies. policy_change with action revoke updates only the policy row and leaves trim_jobs alone. trim_cancel refuses phase 'failed' with JobNotCancellable, so an operator trim that failed has the same problem: nobody can stop it.",
+   "reproduction": "From the code, not run. 1) A policy job over several batches of about 50 threads fails in 'retiring', for example a step error (step_failed) on a full disk, or operator_revoked because the grantor was turned off for a while. The policy is paused. 2) An administrator reads the failed state, does not want the rest deleted and revokes the policy with the exact phrase. history cancel JOB answers job_not_cancellable. 3) The server restarts, or a trim or policy starts on any channel. 4) The worker resumes the job and deletes the remaining pending threads, provided the grantor is an administrator. The same happens after a new grant with a longer minimum age: the old job still uses its old cutoff.",
+   "root_cause": "'failed' is treated as final by cancel and by the policy code, but as resumable by the worker. The authority of a policy job is taken from the grantor only, not from the policy.",
+   "impact": "Conversations are deleted for everyone, permanently, after an administrator withdrew the permission. The code itself says that revoking a standing policy stops deletions, and the documents call the grant revocable.",
+   "recommendation": "In retire_batch, for source 'policy', also require that the channel's policy is enabled, not revoked, and still the grant that started the job; otherwise skip the pending items as is done for generation_changed. Let trim_cancel accept 'failed' (except restore_superseded), with announce_early_end as now. Let revoke cancel the unfinished job of that policy in the same transaction.",
+   "tradeoffs": "A revoke during a run stops it halfway, which is what a person expects; what is already deleted is still announced.",
+   "verification": "Tests: a policy job failed in 'retiring' with a pending item, then revoke, then trim_step until it ends: the message is still there. Cancel of a failed operator job answers cancelled, and pending_trim_jobs(true) no longer lists it. An archived and restored channel is already covered by the generation check."
+  },
+  {
+   "id": "4SS6-002",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "A restored server starts deleting under a cleanup policy that may have been revoked since the backup",
+   "category": "data deletion, restore",
+   "location": "src/backup.rs: restore_into; src/server/retention.rs: policy_scheduler, policy_tick, policy_run",
+   "evidence": "restore_into ends browser sessions, links, approvals, invites, channel invitations and tickets because 'any of them may have been used since the backup'. It does not touch retention_policies (the name does not occur in src/backup.rs), and unfinished trim_jobs only get a new revision. serve starts policy_scheduler just before set_ready, and its first policy_tick runs without waiting, so in practice before an administrator can sign in and act. A policy that was active in the backup and is due creates a trim job, and the worker deletes.",
+   "reproduction": "From the code, not run. 1) A weekly policy is active when the nightly backup is made. 2) The administrator revokes it or raises its minimum age. 3) The server is lost and that backup is restored at a time when the restored policy is due and its grant (30 days by default, up to a year) has not ended. 4) At the first start the server deletes the matching conversations. The deletion log does not help: it records what was deleted, not that a policy was revoked. The same applies to a trim that was under way in the backup and was cancelled afterwards.",
+   "root_cause": "PQ-032 ended the one-time permissions on restore but not the standing one.",
+   "impact": "Permanent deletion without a valid permission. The documented limit 'Anything removed after it was made must be removed again' cannot be followed here, because the deletion begins before anybody can act.",
+   "recommendation": "During restore, set pause_reason on every enabled, unrevoked policy, for example 'restored', and say so in the restore report. A pause already needs an administrator's update or new grant to end. Consider also ending unfinished operator and policy trim jobs, after announcing what they had deleted.",
+   "tradeoffs": "After a restore an administrator has to approve each cleanup policy again. The present comment says that a trim under way continues, so changing that part is a decision for the owner.",
+   "verification": "Extend restore_applies_revocations_ends_sessions_and_expires_uploads with an enabled, due policy: after the restore it is paused and policy_run answers Skipped."
+  },
+  {
+   "id": "4SS6-003",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "Many made-up names can push a person's wrong-password count out of memory",
+   "category": "authentication",
+   "location": "src/server/limiter.rs: Limiter::failed_at (MAX_KEYS = 4096); src/server/web/passwords.rs: Gate::check",
+   "evidence": "Gate.people is one map for real people and for unknown names ('name:<typed>'). When it holds 4,096 entries inside the 15-minute window, failed_at removes the entry whose window started first, also when that entry is at its limit. An unknown name with a password over MAX_BYTES is counted but skips the slow hash, so filling the map is cheap. The limit per address is 10 wrong tries a minute and is counted per IPv6 /64.",
+   "reproduction": "From the code, not run. Somebody with a few hundred source networks (one IPv6 /48 holds 65,536 of them) makes ten guesses at one person, sends 4,096 sign-ins with different invented names, which removes the person's entry because it is the oldest, and starts again. With about 410 networks a round takes about a minute.",
+   "root_cause": "The bound on memory removes entries that still block somebody, and names that anyone can invent share the space with real people.",
+   "impact": "The documented rule that ten wrong passwords stop sign-in 'wherever the guesses come from' does not hold against a distributed guesser. Argon2 and the 12-character minimum still make guessing slow, hence P3.",
+   "recommendation": "Keep unknown names in a limiter of their own. The map of real people is then bounded by the number of people. Never remove an entry that is at its limit while one that is not exists.",
+   "tradeoffs": "An unknown name could then be forgotten earlier than a known one, which could reveal that it does not exist to somebody who fills that map; the present code has the same effect for both.",
+   "verification": "Unit test: ten wrong tries at a saved person, then 4,096 checks with different unknown names and an over-long password; the person is still blocked."
+  },
+  {
+   "id": "4SS6-004",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "A server cleanup policy defaults to 30 days, while the documents, the schema and the code comment say 90",
+   "category": "data deletion, documentation",
+   "location": "src/server/retention.rs: POLICY_DEFAULT_MIN_AGE_SECONDS; docs/retention.md (F-048); src/server/schema/015_retention_policy.sql",
+   "evidence": "The constant is 2_592_000 (30 days) under the comment 'A standing server policy defaults to a ninety-day minimum age'. docs/retention.md says 'Defaults are 90 days, 100 threads, 512 MiB', and schema 015 says 'a ninety-day minimum age'. The local policy uses 7_776_000 (90 days). tests/retention_policy.rs asserts 2_592_000, so the test fixes the wrong value.",
+   "reproduction": "POST the policy with action grant and no min_age_seconds, or run history policy --scope server --enable without --older-than. The policy stored has 30 days.",
+   "root_cause": "The value equals the 30-day expiry default next to it, probably a copy.",
+   "impact": "Conversations between 30 and 90 days old are deleted when the administrator relied on the documented default. The confirmation phrase contains the number of days and the approval page shows it, which makes an unnoticed mistake less likely.",
+   "recommendation": "Set the constant to 7_776_000 and correct the test. If 30 days is intended, correct the comment, the schema text and docs/retention.md instead.",
+   "tradeoffs": "None for existing policies: they store their own value.",
+   "verification": "tests/retention_policy.rs expects 7_776_000 for a channel without a policy."
+  },
+  {
+   "id": "4SS6-005",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "File names and checksums of deleted attachments stay in the database after a trim",
+   "category": "privacy, data deletion",
+   "location": "src/server/retention.rs: trim_files_done; src/server/schema/007_uploads.sql (uploads.name, uploads.sha256)",
+   "evidence": "A trim deletes the message, its message_attachments rows, the file and the blobs row. The uploads row only gets state='expired' and blob_id=NULL; its name, sha256, size, sender and message_id stay. A search of src/server finds no other statement that removes or clears uploads rows, except the purge of a whole channel. sweep_plan and the restore path (purge.rs) also only set the state.",
+   "reproduction": "From the code, not run. Publish a message with a file named after a customer, resolve the thread, trim it. SELECT name, sha256 FROM uploads still returns it, and every later backup contains it.",
+   "root_cause": "The row is kept so that a late use of the upload is refused; the fields that hold content were not cleared.",
+   "impact": "People are told that the messages and files are deleted for everyone, but a name, which can itself be confidential, and a checksum that proves which file it was remain on the server and in new backups. Only somebody with the database, or the sender by upload ID, can read them.",
+   "recommendation": "When an upload is expired because its message was retired, replace name with a fixed word and sha256 with 64 zeros in the same statement, both in trim_files_done and in the restore path. Clear rows left by earlier trims once, by joining message_retirements.",
+   "tradeoffs": "A repeated reservation of a retired upload would no longer match its manifest; it should be refused as expired before that comparison, which needs a look at reserve().",
+   "verification": "In a trim test with an attachment, assert that no uploads row of a retired message contains the original name or checksum."
+  },
+  {
+   "id": "4SS6-006",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "Using an old channel invitation again after leaving the channel gives an internal error",
+   "category": "error handling",
+   "location": "src/server/membership.rs: redeem (InvitationState::Consumed), replay_membership, channel_agent_name",
+   "evidence": "replay_membership reads the membership state into _state and ignores it, then requires channel_agent_name, which returns only names with retired_at IS NULL. account_leave retires the name. The missing name becomes AuthError::Internal (500) instead of InviteConsumed. leaving_and_joining_again_gives_access_from_the_new_start changes only the membership state, so it does not reach this.",
+   "reproduction": "From the code, not run. Redeem an invitation, leave the channel, join again under another name, then redeem the first invitation again.",
+   "root_cause": "The replay does not check that the membership it wants to repeat is still active.",
+   "impact": "A confusing answer and a server error in the log. No access is given.",
+   "recommendation": "Return None from replay_membership when the state is not 'active', so the answer is invite_consumed.",
+   "tradeoffs": "None.",
+   "verification": "Test: redeem, account_leave, redeem again gives InviteConsumed."
+  }
+ ],
+ "strengths": [
+  "Rights are read again inside the transaction that changes something, and another organisation gets the same 404 as something that does not exist.",
+  "Deletions need a typed phrase and a separate approval that covers the exact values shown.",
+  "A page of the web app acts only for the person it was loaded for, and the tests of this cover several tabs.",
+  "Message text is shown as plain text, attachments are always saved as files, and links back into the app are checked.",
+  "What a stopped cleanup already deleted is still announced to every computer."
+ ],
+ "coverage": [
+  {
+   "module": "PQ-012",
+   "depth": "full",
+   "note": "Fix present. the feed never reports a revision above the published one."
+  },
+  {
+   "module": "PQ-013",
+   "depth": "full",
+   "note": "Fix present. retirement records stay until the tombstone is written in the same transaction; the test a_purge_always_leaves_proof_of_what_was_deleted checks this after every step and would fail with the old order."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "full",
+   "note": "Fix present. recheck_stream looks up the browser session, and the download passes its hash; the test revokes the session and expects a refusal."
+  },
+  {
+   "module": "PQ-025",
+   "depth": "full",
+   "note": "Fix present. guesses are counted before the work and per person; tests read. See 4SS6-003 for the remaining way around the limit."
+  },
+  {
+   "module": "PQ-026",
+   "depth": "full",
+   "note": "Fix present. an unreadable folder is an error, not zero; code read, tests not read."
+  },
+  {
+   "module": "PQ-027",
+   "depth": "full",
+   "note": "Fix present. the session or invite is looked up again in the registering transaction; code read, tests not read."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "full",
+   "note": "Fix present. administrator rights are read inside the transaction in membership, lifecycle, purge, retention and agents."
+  },
+  {
+   "module": "PQ-029",
+   "depth": "full",
+   "note": "Fix present. a resumed trim takes the next revision; a_trim_that_resumes_after_another_uses_a_new_revision covers resume, cancel and failure."
+  },
+  {
+   "module": "PQ-030",
+   "depth": "full",
+   "note": "Fix present. organisation and thread are compared before anything is deleted; test of the merge read."
+  },
+  {
+   "module": "PQ-031",
+   "depth": "full",
+   "note": "Fix present. the end date comes from the approved summary; code read."
+  },
+  {
+   "module": "PQ-032",
+   "depth": "full",
+   "note": "Fix present. invitations, invites, tickets and approvals end on restore; test read. Incomplete for standing policies: 4SS6-002."
+  },
+  {
+   "module": "PQ-033",
+   "depth": "full",
+   "note": "Fix present. a page sends only the token it was loaded with; session.test.ts read and able to fail."
+  },
+  {
+   "module": "PQ-034",
+   "depth": "full",
+   "note": "Fix present. only active memberships count; test read."
+  },
+  {
+   "module": "PQ-035",
+   "depth": "full",
+   "note": "Fix present. reservations hold name and place; test read."
+  },
+  {
+   "module": "PQ-036",
+   "depth": "full",
+   "note": "Fix present. not_found and forbidden clear the data and the messages, and the list takes the page away; code and unit test read."
+  },
+  {
+   "module": "PQ-037",
+   "depth": "full",
+   "note": "Fix present. all candidates are checked and a blocked one does not block the others; tests read."
+  },
+  {
+   "module": "PQ-038",
+   "depth": "full",
+   "note": "Fix present. the permit moves into the blocking work; test read."
+  },
+  {
+   "module": "PQ-039",
+   "depth": "full",
+   "note": "Fix present. separate limit for starts, IPv6 counted per /64; tests read."
+  },
+  {
+   "module": "PQ-040",
+   "depth": "full",
+   "note": "Fix present. outsiders get the uniform 404 before the kind of job is known; code read."
+  },
+  {
+   "module": "PQ-044",
+   "depth": "full",
+   "note": "Fix present. rename and assign store a receipt even when nothing changed; test read and able to fail."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "full",
+   "note": "Fix present. archive and restore close open proposals; only this part of the fix was read."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "full",
+   "note": "Fix present. an internal fault closes the socket with 1011, not 1008; test read."
+  },
+  {
+   "module": "4SS2-001",
+   "depth": "full",
+   "note": "Fix present. same place as PQ-025; counting and refund read."
+  },
+  {
+   "module": "4SS2-002",
+   "depth": "full",
+   "note": "Fix present. cancel and failure announce what was deleted; covered by the test of PQ-029."
+  },
+  {
+   "module": "4SS2-003",
+   "depth": "full",
+   "note": "Fix present. settled refresh and logout are answered from a reader; code read."
+  },
+  {
+   "module": "4SS2-004",
+   "depth": "full",
+   "note": "Fix present. web API answers carry no-store; asserted in tests/web.rs."
+  },
+  {
+   "module": "4SS3-001",
+   "depth": "full",
+   "note": "Fix present. approvals are removed with the channel and on sign-in reset; code read."
+  },
+  {
+   "module": "4SS3-002",
+   "depth": "full",
+   "note": "Fix present. with 4SS2-003."
+  },
+  {
+   "module": "4SS3-003",
+   "depth": "full",
+   "note": "Fix present. the administrator membership is preferred in both operator checks; code read."
+  },
+  {
+   "module": "WT-02",
+   "depth": "full",
+   "note": "Fix present. links use the saved public address; code read."
+  },
+  {
+   "module": "WT-12",
+   "depth": "full",
+   "note": "Fix present. attachment disposition and nosniff are set, and the name is encoded; code read."
+  },
+  {
+   "module": "WT2-01",
+   "depth": "full",
+   "note": "Fix present. only a 204 to a request that changes the sign-in adopts a new token; tests read."
+  },
+  {
+   "module": "WT2-06",
+   "depth": "full",
+   "note": "Fix present. the __Host- cookie is read first; test read."
+  },
+  {
+   "module": "WT5-01",
+   "depth": "full",
+   "note": "Fix present. the page is keyed by person and organisation; test read."
+  },
+  {
+   "module": "WT5-03",
+   "depth": "full",
+   "note": "Fix present. pages of different revisions are read again; test read."
+  },
+  {
+   "module": "WT5-09",
+   "depth": "full",
+   "note": "Fix present. isJob separates started deletions from finished actions; test read."
+  },
+  {
+   "module": "SC5-002",
+   "depth": "full",
+   "note": "Fix present. revisions go on from the time after a restore; asserted in the restore test."
+  },
+  {
+   "module": "OPS3-02",
+   "depth": "full",
+   "note": "Fix present. claims, effects and role leases end on restore; asserted in the restore test."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "partial",
+   "note": "Fix present in membership.rs. The two tests in transitions.rs and messages.rs were read; the code in transitions.rs was not."
+  },
+  {
+   "module": "src/server/people.rs",
+   "depth": "full",
+   "note": "Non-test code read in full; tests only where named above."
+  },
+  {
+   "module": "src/server/tenancy.rs",
+   "depth": "full",
+   "note": "Non-test code read in full; tests only where named above."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "full",
+   "note": "Non-test code read in full; tests only where named above."
+  },
+  {
+   "module": "src/server/invitations.rs",
+   "depth": "full",
+   "note": "Non-test code read in full; tests only where named above."
+  },
+  {
+   "module": "src/server/approvals.rs",
+   "depth": "full",
+   "note": "Non-test code read in full; tests only where named above."
+  },
+  {
+   "module": "src/server/limiter.rs",
+   "depth": "full",
+   "note": "Non-test code read in full; tests only where named above."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "full",
+   "note": "Non-test code read in full; tests only where named above."
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "full",
+   "note": "Non-test code read in full; tests only where named above."
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "full",
+   "note": "Non-test code read in full; tests only where named above."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "full",
+   "note": "Non-test code read in full; tests only where named above."
+  },
+  {
+   "module": "src/server/config.rs",
+   "depth": "full",
+   "note": "Non-test code read."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "partial",
+   "note": "Codes, status and part of the descriptions read; not the response bodies at the end."
+  },
+  {
+   "module": "src/server/auth/",
+   "depth": "full",
+   "note": "mod, config, extractor and tokens read, without tests."
+  },
+  {
+   "module": "src/server/web/",
+   "depth": "full",
+   "note": "mod, passkeys, sessions, passwords and api read; tests only for passwords."
+  },
+  {
+   "module": "src/server/routes/",
+   "depth": "partial",
+   "note": "admin, org, retention, lifecycle, invitations and sessions read (the last part of some parsers was cut). channels: the handlers. uploads: download only. messages, claims, coordination and transitions not read."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "Non-test code and one test read."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "full",
+   "note": "Non-test code read."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "partial",
+   "note": "Events and snapshot pages read."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "partial",
+   "note": "Authorisation, hub and rechecks read; not the whole socket loop."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "partial",
+   "note": "Download, recheck and the sweep selection read; reservation, chunks and publish only by search."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "Start of the workers read."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "not_read",
+   "note": ""
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "restore_into from the deletion choice onward and the restore test read; not backup creation."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "not_read",
+   "note": "The shared eligibility rules were not reviewed."
+  },
+  {
+   "module": "src/server/schema/",
+   "depth": "partial",
+   "note": "007, 013, 014 (first part) and 015 read; 006 and 009 in part."
+  },
+  {
+   "module": "web/src",
+   "depth": "partial",
+   "note": "lib, main.tsx and the pages approve, channels, people, settings and welcome read. computers.tsx, components and vite.config.ts not read."
+  },
+  {
+   "module": "deploy/",
+   "depth": "partial",
+   "note": "Caddyfile, server.toml, service unit and firewall read; the scripts not."
+  },
+  {
+   "module": "deny.toml",
+   "depth": "full",
+   "note": "Read. Whether the ignored advisories apply was not checked against a database."
+  },
+  {
+   "module": "Cargo.toml, web/package.json",
+   "depth": "not_read",
+   "note": "Dependency versions were not reviewed."
+  },
+  {
+   "module": "docs",
+   "depth": "partial",
+   "note": "hld/17, retention.md and most of removal.md read. system.md and release/ only searched."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "not_read",
+   "note": "The current code was read instead."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the files named under coverage with cat, sed, grep, head, tail and wc",
+  "Compared the defaults of the server and local cleanup policies in code, schema, documents and one test",
+  "Searched src/server for every statement that changes or removes uploads rows",
+  "Searched src/backup.rs for retention_policies and trim_jobs",
+  "Parsed this report as JSON and checked it against the required fields and allowed values of schema.json"
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, server, browser, cargo audit, cargo deny or npm audit. All reproductions are steps derived from the code.",
+  "Whether a regression test fails with the old fault was judged by reading. For several fixes only the code was read, as the coverage entries say.",
+  "The number of requests and networks in 4SS6-003 is calculated, not measured.",
+  "Files marked not_read or partial may hold problems that this pass did not see, above all src/retention.rs and the upload write path."
+ ],
+ "release_blockers": []
+}

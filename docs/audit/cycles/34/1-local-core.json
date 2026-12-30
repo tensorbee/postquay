@@ -1,0 +1,90 @@
+{
+  "summary": "Read src/messages.rs (non-test code) and src/service.rs lines 1-4180 in full, and followed send, queue, resubmit, hold, upload, wait, shutdown and IPC accept paths out of them. The send and queue state machine is sound: no path was found that loses, duplicates or misroutes a message. The earlier fixes checked in this part hold. Two small defects remain (both P4): a held message that has no stored text any more stops the clean-up of file copies, and an inbox page has no byte limit, so a hostile channel member can make the default inbox fail. No release blocker in this part. Nothing was built or run; all conclusions come from reading the code.",
+  "findings": [
+    {
+      "id": "LC34-01",
+      "title": "A held message without stored text stops the clean-up of all attachment copies",
+      "category": "reliability / resource lifecycle",
+      "location": "src/messages.rs:2230-2305 move_to_held (payload unwrap_or_default); src/spool.rs:261-296 unreferenced_staged (json_each(h.payload, '$.staged_files')); src/spool.rs:325-331 reclaim; src/spool.rs:344-395 sweep",
+      "evidence": "expire_queued sets payload = NULL and state = 'failed', result = 'queue_expired' for a queued row with may_have_arrived = 0, also when that row is on its way (it does not look at being_sent). When that attempt then gets no answer, doubt_operation, mark_unanswered or mark_state(.., 'uncertain', ..) turns the row into 'uncertain'. None of them can bring the payload back. move_to_held skips only rows that are still 'failed'; for this 'uncertain' row it writes entry.payload.clone().unwrap_or_default(), an empty string, and merge_manifest_into_payload returns text that is not JSON unchanged. So held_drafts.payload = ''. unreferenced_staged calls json_each(h.payload, '$.staged_files') for every held draft without a json_valid check. SQLite raises 'malformed JSON' for an empty string. sync_quarantine::quarantine_rows guards the same column with CASE WHEN json_valid(payload), so the case is known there. reclaim answers the error with an empty list, and sweep returns at the '?' before it removes orphan files; run_daemon ignores that error.",
+      "reproduction": "1. A consented remote send (allow_queue: true) is queued and has not been attempted since the service started, so may_have_arrived = 0. 2. A queue pass sends it shortly before its 24 hours end, and the server does not answer. 3. While that pass runs, the time ends and expire_queued runs, for example through `postquay queue list`: the row is failed/queue_expired and its payload is gone. 4. The pass ends without an answer: the row is 'uncertain' with payload NULL. 5. Before a receipt settles it, run `postquay channel detach --keep-held` for the channel, or let an administrator end the sign-in (hold_profile_drafts): held_drafts holds the row with payload ''. 6. In any channel, discard a queued or held message that has a file. The command says discarded, but spool::reclaim finds nothing because its query fails, and the copy stays in the spool, also after a restart. Not executed; the behaviour of json_each on an empty string is from knowledge of SQLite.",
+      "root_cause": "move_to_held can store a payload that is not JSON, and the reference query takes it for granted that every held payload is JSON.",
+      "impact": "Until the empty draft itself is discarded, copies of attachments of discarded messages stay on the disk after the person was told that the message is gone, and they count against the attachment quota of the profile. It affects all channels. No message is lost. The window is narrow: the first unanswered attempt has to be under way when the message expires.",
+      "recommendation": "In unreferenced_staged use json_each(CASE WHEN json_valid(h.payload) THEN h.payload ELSE '{}' END, '$.staged_files'), as sync_quarantine.rs already does for the same column. Optionally let sweep go on to the orphan files after an error in the staged part.",
+      "tradeoffs": "None of note. The upload_progress clause and the clauses for the outbox and the quarantine still protect files that are referenced.",
+      "verification": "A test in src/spool.rs: one held draft with payload '' and one unreferenced staged file; unreferenced_staged must return that file. It fails before the change. A second one in src/messages.rs: queue, expire_queued, doubt_operation, hold_channel_drafts, then reclaim.",
+      "severity": "P4",
+      "confidence": "medium",
+      "status": "suspected",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC34-02",
+      "title": "An inbox page has no byte limit, so long file names can make the default inbox fail as a whole",
+      "category": "resource limits / hostile input",
+      "location": "src/messages.rs inbox (the loop that fills `messages`, before line 3524); src/service.rs:9134-9169 (default limit 100); src/service.rs limit_response; compare messages::thread with THREAD_BYTES",
+      "evidence": "thread() ends a page at THREAD_BYTES (three quarters of RESPONSE_LIMIT) and gives a cursor. inbox() bounds only the number of rows: up to 100 messages, each with up to 16 attachments. limit_response then replaces an answer above 1,048,576 bytes with response_too_large. attachments::portable_name, which the server uses too, allows 255 bytes per name and does not refuse the double quote, which takes two bytes in JSON. One attachment entry with such a name is about 640 bytes, so 100 messages x 16 files x 640 bytes is about 1,028,000 bytes for the files alone. The IDs, attribution and thread fields add several hundred bytes per message (roughly 90,000 in all), which exceeds the limit. The server also bounds a subject by 512 characters, not bytes, so a subject can add up to 3 KB per message.",
+      "reproduction": "A member of a shared channel sends one agent 100 questions, each with 16 one-byte files whose names are about 255 double quotes and differ in one character. After sync the agent runs `postquay agent inbox --json`. Without --limit the service reads 100 rows, the answer exceeds RESPONSE_LIMIT, and the agent gets response_too_large and no message and no cursor. Calculated from the code, not executed.",
+      "root_cause": "The byte bound that a thread page has was not given to an inbox page.",
+      "impact": "One member can block the default inbox read of another agent until those threads are resolved or the agent thinks of --limit. The error text (`The result exceeds the local response limit.`) does not name that way out. No data is lost, and an inbox with a smaller --limit works. It needs a member who does it on purpose; ordinary names stay far below the limit.",
+      "recommendation": "Count the bytes of each value in inbox() as thread() does, and stop at the same limit once at least one message is in the page. Treat it like stopped_at_limit, so that next_cursor continues after the last message included.",
+      "tradeoffs": "A page may hold fewer than 100 messages although more exist. The contract already has next_cursor for that.",
+      "verification": "A test in src/messages.rs with 100 addressed messages of 16 attachments with 255-byte names of quotes: every page stays below RESPONSE_LIMIT and following next_cursor returns each message exactly once.",
+      "severity": "P4",
+      "confidence": "medium",
+      "status": "suspected",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Local sends commit message, event, outbox, attachment and old-share rows in one transaction, and a repeated operation returns the first receipt, also after the thread was resolved.",
+    "An unanswered send becomes uncertain and is settled by its receipt. Doubt is kept across restart, hold, resubmit, quarantine and discard, and the person is told that a discarded message may have arrived.",
+    "Results that arrive late are checked against the current row before they are applied (queue_entry, hold_refused, resubmit_commit), so a discarded or quarantined message is not brought back.",
+    "Order within a conversation is kept by a place that a message keeps when it moves between the queue and the held drafts.",
+    "The service thread does no network or bulk file work, slow clients are served on other threads, and open calls, deferred jobs, uploads and waits all have limits with room kept for commands and for other profiles.",
+    "Shutdown answers waiting callers, records unanswered sends and gives the last answers a bounded time."
+  ],
+  "coverage": [
+    {"module": "src/messages.rs", "depth": "full", "note": "Lines 1-4550, all non-test code. Of the tests from 4551 on, only those named below."},
+    {"module": "src/service.rs 1-4180", "depth": "full", "note": "Read in full: errors, state folder, start, run_daemon, daemon_loop, shutdown, attendants, accept loop, client wrappers, lifecycle changes, request and response checks, deferred kinds, PendingAttach."},
+    {"module": "src/service.rs 4181-22320", "depth": "partial", "note": "Only to follow calls: about 4185-4400, 4442-4552, 5380-5420, 5640-5800, 5906-5950, 6608-6760, 7025-7046, 8698-9056, 9134-9169, 13900-13990, 16905-17330, 18973-19000, 19375-19700, 21180-21275, 21560-21850, 22040-22320. The rest was not read; other passes have it."},
+    {"module": "src/spool.rs", "depth": "partial", "note": "reserve, unreferenced_staged, release, reclaim, sweep and the payload helpers."},
+    {"module": "src/sync_quarantine.rs", "depth": "partial", "note": "Lines 1-215."},
+    {"module": "src/bindings.rs", "depth": "partial", "note": "validate_session_context, the detach transaction and the end of export_pending."},
+    {"module": "src/workers.rs", "depth": "partial", "note": "publish_message, attempt_publish, the start of reconcile_publish and held_reason."},
+    {"module": "src/ipc/unix.rs", "depth": "partial", "note": "Listener accept, bind and close only."},
+    {"module": "src/ipc/mod.rs, src/contract.rs", "depth": "skimmed", "note": "Constants and limits only."},
+    {"module": "src/journal.rs, src/domain.rs, src/retention.rs, src/file_io.rs, src/ipc/windows.rs", "depth": "not_read", "note": "Given to other passes of this area."},
+    {"module": "LC-003", "depth": "partial", "note": "Holds as far as read: a lost sign-in ends the upload without failing the message, resume_uploads skips a profile that is not sendable, and waiting uploads rest. The test asserts that the row stays queued with progress and file. The whole of PendingUpload::poll was not read."},
+    {"module": "LC-004", "depth": "partial", "note": "resolve hands missing checksums to the file threads and is dispatched again with the results; a deadline answers the caller. The hashing code itself was not read."},
+    {"module": "LC-005", "depth": "full", "note": "Holds: record_unanswered and settle_unanswered mark the send uncertain and make the profile due. The test can fail: it asserts the state and the due flag."},
+    {"module": "LC-006", "depth": "partial", "note": "The capacity flags are set before each request is handled, and start_attachment checks its flag before any copy. start_hydration was not read."},
+    {"module": "LC-010", "depth": "full", "note": "Holds: resume_uploads compares running uploads with the whole limit and with a limit for each profile."},
+    {"module": "LC-012", "depth": "full", "note": "Holds: the end of daemon_loop records unanswered sends, answers every waiting kind and calls not begun; run_daemon then drains answers and stops the workers."},
+    {"module": "LC2-04", "depth": "full", "note": "Holds: keep_for_a_late_result records the send as uncertain when the caller is told. The test covers this and that an accepted row stays accepted."},
+    {"module": "PQ-005", "depth": "full", "note": "Holds: complete_progress updates one manifest index. The start of its test was read."},
+    {"module": "PQ-007", "depth": "full", "note": "Holds: validate_local_reply lets a repeat through to publish, which returns the receipt or refuses changed content."},
+    {"module": "LC31-01", "depth": "full", "note": "Holds: invalid_parent sets the answer and what follows it aside with the text. Two tests check the text, the rows and the order."},
+    {"module": "LC31D-02", "depth": "full", "note": "Holds: a failed hold makes the profile due again. The test makes the insert fail with a trigger."},
+    {"module": "LC32-01", "depth": "partial", "note": "Superseded by SC33-001; the guess is gone from held_reason."},
+    {"module": "SC33-001", "depth": "partial", "note": "The client side holds: only the reason not_answerable fails the answer, without it the text is kept. The server side was not read."},
+    {"module": "LC32-02", "depth": "full", "note": "Holds: age_seconds cuts the time to whole seconds, and a text that is too short gives no age. The test covers both forms."},
+    {"module": "LC32D-01", "depth": "skimmed", "note": "Only the test was read. It makes the write fail and checks that the next reconnect is seen."},
+    {"module": "LC33-01", "depth": "full", "note": "Holds: a failure of the listener ends the loop with its reason, and daemon_loop returns the error through both ways out. As its record says, the test proves the reason and not the exit."},
+    {"module": "LC33D-02", "depth": "full", "note": "Holds: when the state cannot be read, the pass is asked for again and the conversation waits. The test makes the state unreadable and checks both."},
+    {"module": "CONC-01", "depth": "partial", "note": "Requests are read on threads of their own, and beyond 32 on the accepting thread, never on the service thread. The limit for a whole request in the IPC code was not read."}
+  ],
+  "checks_run": [
+    "Reading and text search only (sed, grep, awk) in the exported checkout.",
+    "Checked that this report parses as JSON and has the fields that the schema requires."
+  ],
+  "limitations": [
+    "Nothing was built, and no test or program was run, as the brief requires. Both findings are therefore traced or calculated, not reproduced.",
+    "That json_each fails on an empty string was not tried against the bundled SQLite.",
+    "Not all earlier findings about this area were verified: only those listed in coverage. Regression tests were read, not executed.",
+    "review-context/changes.diff was only searched, not read. Windows code was not read."
+  ],
+  "release_blockers": []
+}

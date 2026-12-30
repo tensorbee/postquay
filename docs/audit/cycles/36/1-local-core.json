@@ -1,0 +1,137 @@
+{
+  "summary": "Independent read-only audit of src/messages.rs (non-test lines 1-4585) and src/service.rs (lines 1-4215), plus targeted call-site and regression-test verification for prior fixes in this scope. Core local messaging, outbox/held_drafts rowid ordering, inbox/thread pagination, IPC accept/answer concurrency, and daemon startup/shutdown handling are sound; cycle 35 fixes LC35-01 and LC35D-03 are verified complete with effective regression tests. One confirmed P3 regression (LC36-01) was found in the LC35-02 fix: propagating mark_purge_checks(journal, sync_runtime)? after in-memory/database state transitions in set_profile_connected, login_complete, and reopen_profile reopens LC32D-01 on reconnect and can leave login_complete split-brained with a CLI-revoked grant.",
+  "findings": [
+    {
+      "id": "LC36-01",
+      "title": "LC35-02 regression (reopens LC32D-01): mark_purge_checks? runs after state transitions in set_profile_connected, login_complete, and reopen_profile",
+      "category": "Reliability and recovery",
+      "location": "src/service.rs:19374-19416 (set_profile_connected), src/service.rs:8647-8708 (login_complete), src/service.rs:19243-19283 (reopen_profile)",
+      "evidence": "In set_profile_connected (src/service.rs:19390-19414), profiles::set_observed(..., CONNECTED) and entry.status = profiles::CONNECTED.to_owned() execute before mark_purge_checks(journal, sync_runtime)? at line 19410, which precedes sync_runtime.reconcile_due.insert(profile_id.to_owned()) (line 19411) and sync_runtime.upload_retry_at.clear() (line 19412). In login_complete (src/service.rs:8647-8708), store.store, profiles::upsert_signed_in, profiles.insert(CONNECTED), profiles::resume_profile_channels, and workers.ensure all execute before mark_purge_checks(journal, sync_runtime)? at line 8699, which precedes reconcile_due.insert, upload_retry_at.clear, sign_ins increment, and preflight.remove; meanwhile src/cli/onboard.rs:342-350 treats any non-ok login_complete response as 'Nothing was saved' and calls client::http::logout on the fresh refresh secret. In reopen_profile (src/service.rs:19260-19281), profiles::set_observed(..., OFFLINE), entry.status = OFFLINE, and workers.ensure execute before mark_purge_checks(journal, sync_runtime)? at line 19277, and its caller StoreCheck::run (line 19212) discards the Result and stops retrying once entry.status != LOCKED. The LC32D-01 regression test a_reconnect_that_cannot_be_written_is_seen_again (src/service.rs:34129-34173) only injected a failure on UPDATE channels (before entry.status = CONNECTED), so it did not catch the new failure point introduced by LC35-02.",
+      "reproduction": "1. Start with a signed-in profile in status OFFLINE that has at least one queued outbox row (or a waiting upload in upload_retry_at) and running/pending channels.\n2. Deliver a WorkerStatus::Connected report to set_profile_connected while a transient SQLite read error causes messages::channels_with_pending or sync::running_targets inside mark_purge_checks (line 19410) to fail after profiles::reopen_profile_channels and profiles::set_observed succeed.\n3. set_profile_connected mutates entry.status to CONNECTED (line 19398), then returns Err at line 19410 without inserting profile_id into sync_runtime.reconcile_due or clearing upload_retry_at.\n4. Clear the transient DB error and deliver a second WorkerStatus::Connected report: set_profile_connected computes reconnected = false (entry.status is already CONNECTED), so mark_purge_checks, reconcile_due.insert, and upload_retry_at.clear never run until the next outage or restart.\n5. Similarly, if mark_purge_checks fails at line 8699 during login_complete, the daemon has already persisted the profile/keyring secret and started the worker, yet returns an error envelope causing src/cli/onboard.rs:347 to revoke the newly issued server grant while leaving the local profile CONNECTED.",
+      "root_cause": "LC35-02 changed mark_purge_checks from infallible to Result<(), ErrorBody> and added `?` at its existing call positions in set_profile_connected, login_complete, and reopen_profile without moving it ahead of in-memory/database state commits and worker startup, breaking the LC32D-01 invariant ('what can fail is done first').",
+      "impact": "A transient SQLite read error during reconnect leaves the profile marked CONNECTED while permanently skipping queue reconciliation, upload cooldown clearing, and purge/retirement gate marking until the next outage or daemon restart (reopening LC32D-01). During login_complete, the same failure causes the CLI to revoke the newly issued grant on the server while leaving the profile locally committed as CONNECTED with a running worker and skipped sign_ins/reconcile_due/preflight cleanup. During reopen_profile, a worker starts before purge/retirement gates finish marking and StoreCheck stops retrying.",
+      "recommendation": "Move fallible channel/pending reads ahead of irreversible state transitions in all three functions: (1) In set_profile_connected, run mark_purge_checks (or collect the channel IDs from sync::running_targets and messages::channels_with_pending) inside `if reconnected` right after reopen_profile_channels and before profiles::set_observed and `entry.status = profiles::CONNECTED`, then apply the sync_runtime markings only once the commit succeeds. (2) In reopen_profile, perform mark_purge_checks before setting profiles::set_observed(OFFLINE), mutating entry.status = OFFLINE, and calling workers.ensure so a failure keeps the profile LOCKED for StoreCheck to retry. (3) In login_complete, collect the channel IDs to mark (including the target profile_id's running channels alongside existing running_targets and channels_with_pending) before store.store / upsert_signed_in (and run resume_profile_channels before mutating ProfileRuntime or starting the worker), so an error leaves nothing saved, matching src/cli/onboard.rs.",
+      "tradeoffs": "Slightly restructures the helper into a fallible read/collect step followed by infallible in-memory SyncRuntime marking; zero runtime overhead and no protocol or schema change.",
+      "verification": "Extend a_reconnect_that_cannot_be_written_is_seen_again (or add a dedicated unit test in src/service.rs) where `set_profile_connected` fails specifically during `mark_purge_checks` (e.g. a temporary read failure on outbox/held_drafts after channels/profiles succeed) and verify `entry.status` stays non-CONNECTED so the next `set_profile_connected` call marks purge checks and inserts `profile_id` into `reconcile_due`. Add unit tests for `reopen_profile` and `login_complete` verifying that a `mark_purge_checks` failure leaves `entry.status == LOCKED` in `reopen_profile` and leaves no persisted profile/keyring/worker in `login_complete`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "src/messages.rs enforces strict shared rowid ordering across outbox and held_drafts via NEXT_PLACE, schema_020 negative-rowid migration for legacy held_drafts, and COALESCE(?8, NEXT_PLACE) in accept_held (LC35-01), preventing rowid collisions and conversation reordering.",
+    "src/messages.rs::resubmit_commit (LC35D-03) atomically re-checks refuse_before_older, held_drafts.reason (thread_retired, invalid_parent, stale_generation), and outbox expiry inside its SQLite transaction, closing the TOCTOU window across async FetchOperation.",
+    "src/messages.rs::inbox and thread enforce PAGE_BYTES bounding, ONLY_HERE post-restore ordering with cursor_expired detection, and CROSS JOIN index guidance so busy channels remain bounded and fast.",
+    "src/service.rs AcceptLoop (with PQ-090 self-pipe Waker and Drop guard), Attendants bounded reader/answerer pools, Seat FD cap (MAX_CALLS = 128), and Room background-slot reservations isolate local IPC from slow clients and hung remote servers.",
+    "src/service.rs::daemon_loop shutdown drains pending work cleanly: unanswered publishes and uploads are marked uncertain, pending and unbegun clients receive explicit error envelopes with operation IDs, and workers/supervisors are stopped cleanly."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs",
+      "depth": "full",
+      "note": "Read all non-test code in full (lines 1-4585). Also read cycle 35 regression tests at lines 7450-7544. Did not read earlier unit tests (lines 4586-7449)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read assigned lines 1-4215 in full. Followed specific call sites outside 1-4215: lines 4725-4780, 4840-4940, 5425-5460, 5580-5640, 5695-5830, 5855-5920, 6700-6800, 7055-7100, 8580-8720, 8770-9200, 13970-14040, 16240-16285, 17000-17165, 17260-17360, 19075-19155, 19190-19430, 19595-19750, 21340-21425, 21830-21945, 22230-22335, and tests at lines 34125-34185 and 36830-36865. Did not read the rest of src/service.rs (assigned to other specialist passes)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Followed Context and validate_session_context (lines 1125-1335) to verify PendingAttach::poll revalidation."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "partial",
+      "note": "Followed service::login_complete caller (lines 320-365) to verify impact of login_complete failing after persisting profile/keyring."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Followed sync::running_targets (lines 2752-2777) to verify its query predicates for mark_purge_checks ordering."
+    },
+    {
+      "module": "src/schema_020.sql",
+      "depth": "partial",
+      "note": "Checked held_drafts migration (lines 140-174) to verify rowid disjointness with outbox."
+    },
+    {
+      "module": "LC35-01",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:3282-3342 (accept_held uses COALESCE(?8, NEXT_PLACE) for outbox.rowid). Regression test accept_held_after_concurrent_discard_does_not_collide_with_other_held_drafts (lines 7453-7488) reproduces the concurrent discard + rowid=1 collision and would fail without the fix."
+    },
+    {
+      "module": "LC35-02",
+      "depth": "full",
+      "note": "Verified partially fixed, with regression reported as LC36-01: run_daemon propagates at_start(...) on all six crash-recovery writes and mark_purge_checks (src/service.rs:403, 478, 481, 487, 491, 549, 559, 565, 576), and mark_purge_checks_reports_unreadable_tables (lines 36840-36848) verifies error return. However, propagating mark_purge_checks? after state mutation in set_profile_connected (line 19410) reopens LC32D-01, and similarly leaves partial state in login_complete (line 8699) and reopen_profile (line 19277)."
+    },
+    {
+      "module": "LC35D-03",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:3130-3280 (resubmit_commit re-checks refuse_before_older, held_drafts.reason for thread_retired/invalid_parent/stale_generation, and outbox expiry inside its transaction). Regression test resubmit_commit_refuses_newly_retired_held_draft_and_expired_outbox_row (lines 7493-7543) exercises both cases and would fail without the fix."
+    },
+    {
+      "module": "LC-004",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:1215-1244, 5858-5910, 9000-9009, 9150-9158: resolution evidence and attachment checksums run off-thread on FilePool via PendingChecksums with WORKER_RESULT_TIMEOUT."
+    },
+    {
+      "module": "LC-005",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:1066-1085 and 6701-6765: timed-out DeferredKind::Publish calls record_unanswered (messages::mark_unanswered) and extends wait via keep_for_a_late_result, then give_up calls settle_unanswered and sets reconcile_due."
+    },
+    {
+      "module": "LC-006",
+      "depth": "partial",
+      "note": "Verified in assigned scope (src/service.rs:1199-1204, 1258-1335, 5858-5890, 22284): daemon_loop exposes remote_full/downloads_full/attachments_full/imports_full before dispatch; PendingChecksums::new defers FilePool submission until after daemon_loop capacity check; start_attachment checks full before files.inspect."
+    },
+    {
+      "module": "LC-012",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:606-615 and 1344-1410: daemon stop marks pending publishes/uploads uncertain, replies to all waiting and unbegun callers with operation IDs, stops AcceptLoop, drains ANSWERING, drops supervisors, and calls workers.stop_all()."
+    },
+    {
+      "module": "CONC-01",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:1460-1807: AcceptLoop runs on its own thread with bounded READING/ANSWERING Attendants pools and Seat FD cap, isolating daemon_loop from slow IPC clients."
+    },
+    {
+      "module": "PERF-04",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:1175-1197 and src/messages.rs:977: running_targets is queried once per daemon_loop tick via prepare_cached and shared across start_streams and poll_sync; pending_upload_operations uses prepare_cached; idle poll uses IDLE_POLL."
+    },
+    {
+      "module": "PQ-089",
+      "depth": "partial",
+      "note": "Verified the refused-send portion in src/service.rs:17079-17107: failed hold_refused or mark_refused writes re-queue profile_id in sync_runtime.reconcile_due."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "partial",
+      "note": "Verified AcceptLoop side in src/service.rs:1670-1807: AcceptLoop stores ipc::Waker, wakes listener directly on stop_inner without connecting to the socket path, and implements Drop."
+    },
+    {
+      "module": "LC32D-01",
+      "depth": "full",
+      "note": "Reopened by LC35-02 (reported as LC36-01): set_profile_connected (src/service.rs:19398-19412) now calls fallible mark_purge_checks? after mutating entry.status = CONNECTED and before reconcile_due.insert / upload_retry_at.clear."
+    },
+    {
+      "module": "ARCH-01",
+      "depth": "partial",
+      "note": "Deferral reviewed and remains reasonable: splitting src/service.rs is a large structural refactor with regression risk and no user-facing defect."
+    }
+  ],
+  "checks_run": [
+    "Static read-only inspection of src/messages.rs (lines 1-4585 and cycle 35 tests lines 7450-7544), src/service.rs (lines 1-4215 plus targeted call sites), src/bindings.rs (lines 1125-1335), src/cli/onboard.rs (lines 320-365), src/sync.rs (lines 2752-2777), src/schema_020.sql (lines 140-174), and review-context/findings.md, evidence.md, coverage.md.",
+    "Cross-file call-site tracing via read-only grep within the snapshot.",
+    "Schema and JSON syntax validation of this report via python3."
+  ],
+  "limitations": [
+    "Read-only snapshot audit per brief rules: did not build Postquay, run cargo test/clippy, run live daemons, or measure runtime performance.",
+    "Scope restricted by pass assignment to src/messages.rs (non-test code) and src/service.rs (lines 1-4215), reading other files/lines only to follow direct calls and verify prior fixes in this scope."
+  ],
+  "release_blockers": []
+}

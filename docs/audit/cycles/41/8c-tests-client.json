@@ -1,0 +1,119 @@
+{
+  "summary": "Round 41 read-only audit of all 46 client Rust integration suites, 9 shared tests/support modules, 6 Python test suites in tests/, 7 scripts in scripts/, both GitHub Actions workflows, and .gitattributes. All Cycle 40 fixes (TESTB40-001, TESTB40-002, TESTB40-003) and prior pending-review fixes in this area (TESTB33-001, TESTB35-001, TESTB37-003, TESTB37-004, TESTB37-005, TEST-01, BUILD-01, OPS-10) are verified complete in code (with Windows and macOS CI runs still external pending execution). Two new P4 test-harness cleanup defects were found: an unguarded chmod(0o555) tree in tests/legacy_inventory.rs that leaks undeletable read-only temp files on assertion panic, and unguarded postquay serve spawns prior to readiness validation in tests/support/server.rs and tests/release_reproduction.rs that can leak a live server child if readiness checks fail or time out. No P0-P3 defects or release blockers were found.",
+  "findings": [
+    {
+      "id": "TESTB41-001",
+      "title": "tests/legacy_inventory.rs leaves an undeletable read-only temp tree on assertion panic",
+      "category": "testing",
+      "location": "tests/legacy_inventory.rs:609-625 (reads_a_read_only_share_without_changing_modes_or_mtimes)",
+      "evidence": "Line 614 calls set_modes(&share, 0o444, 0o555) (defined at tests/legacy_inventory.rs:408-430), recursively setting every subdirectory (OWNER/, INFRA/, message directories) and share itself to mode 0o555. Lines 616-621 then execute run(&share, &[]), assert_eq!(output.status.code(), Some(0), ...), envelope(&output), assert_eq!(before, after, ...), and assert_eq!(value[\"data\"][\"messages\"][\"count\"], 7). Write permissions are restored only imperatively at line 624 via set_modes(&share, 0o644, 0o755) with no RAII Drop guard.",
+      "reproduction": "Run tests/legacy_inventory.rs::reads_a_read_only_share_without_changing_modes_or_mtimes as a non-root user and trigger any panic between lines 614 and 624 (for example, changing the expected message count on line 621). Unwinding skips line 624, TempDir::drop attempts fs::remove_dir_all on the 0o555 directories, unlinking fails with EACCES, and the read-only directory tree remains leaked under /tmp.",
+      "root_cause": "Permission restoration is performed at the end of the test body rather than in a Drop guard declared after temp: TempDir.",
+      "impact": "Any assertion failure in this test under a non-root account leaks a read-only directory tree in the system temp directory that requires manual chmod -R u+w to delete (same defect class as Cycle 40 TESTA40-003).",
+      "recommendation": "Introduce a small local Drop guard holding a clone of share (declared after temp so Rust drops it before TempDir::drop) whose Drop impl restores 0o644/0o755 permissions unconditionally.",
+      "tradeoffs": "Adds ~10 lines of local test boilerplate with zero runtime overhead or behavioral change on passing runs.",
+      "verification": "Introduce the Drop guard after temp, temporarily force an assertion failure after line 614, run cargo test --test legacy_inventory reads_a_read_only_share_without_changing_modes_or_mtimes, and confirm no read-only temp directory remains; then remove the forced failure and re-run.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB41-002",
+      "title": "Unguarded postquay serve spawns before readiness checks in tests/support/server.rs and tests/release_reproduction.rs leak live server processes on startup failure",
+      "category": "testing",
+      "location": "tests/support/server.rs:79-89, 189-199, 212-255 (spawn_server, TestServer::start, TestServer::restart); tests/release_reproduction.rs:89-125 (start_server)",
+      "evidence": "In tests/support/server.rs:212-255, spawn_server spawns postquay serve as a bare Child (line 213), reads the JSON readiness line from stdout after the server is already bound and serving (line 223), and runs six fallible checks (serde_json::from_str, ready == true, schema_version == 21, deletions_applied.is_some(), deletions_unverified == false, listen.parse()) on lines 231-251 before returning (child, address, readiness) to TestServer::start (lines 79-89) or TestServer::restart (lines 189-199); child.stderr is also piped during spawn_server and only drained afterward via read_log(&mut child) at lines 82 and 196. Similarly, in tests/release_reproduction.rs:89-125, start_server spawns postquay serve as a bare Child (line 90), blocks up to 60s in rx.recv_timeout(Duration::from_secs(60)).expect(\"server did not report bound port\") (lines 115-117), and only wraps child in ChildGuard at lines 119-123 after recv_timeout succeeds.",
+      "reproduction": "Trigger a readiness assertion failure in spawn_server (e.g. a schema_version mismatch or deletions_unverified: true on restore) or a listen= timeout in release_reproduction::start_server. Because the spawned Child is not yet owned by TestServer or ChildGuard when the panic occurs, stack unwinding drops the bare Child without killing or reaping it, leaving a live postquay serve process holding its loopback port and SQLite files.",
+      "root_cause": "Both helpers defer wrapping the spawned Child in an RAII kill-and-reap guard until after readiness parsing and assertions succeed, and spawn_server defers spawning its stderr drainer until after readiness.",
+      "impact": "When a server readiness assertion fails in any suite using TestServer::start/restart or in release_reproduction::start_server, a live postquay serve child leaks beyond the failed test, holding its listening socket and database handles.",
+      "recommendation": "Wrap child in an RAII kill-and-reap guard immediately after Command::spawn() in both spawn_server (starting read_log right after spawn and returning or unwrapping the guarded child only on success) and release_reproduction::start_server (constructing ChildGuard before awaiting rx.recv_timeout).",
+      "tradeoffs": "Adds minor local guard plumbing in two test helpers with negligible overhead and no change to test semantics.",
+      "verification": "Wrap both spawned children immediately after spawn(), temporarily induce a readiness assertion failure in spawn_server and a timeout in start_server, verify no postquay serve child survives test unwinding, revert the injected failure, and run the affected integration suites.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All Cycle 40 client test findings (TESTB40-001 graceful wake stop in tests/wake.rs, TESTB40-002 concurrent PTY/pipe draining and slave-FD drop in tests/support/terminal.rs, TESTB40-003 ChildGuard/WaitsGuard in tests/release.rs and tests/service.rs) were cleanly fixed with explicit regression comments.",
+    "Zero free_port() TOCTOU helpers remain in client test suites; all remote suites bind ephemeral loopback ports (127.0.0.1:0) via TestServer::pin_origin/pin_origin_as and DroppingProxy::from_listener.",
+    "All live-daemon SQLite reads/writes in client suites use busy_timeout (5s via support::server::open_db or local open_db) and clean RAII ServiceGuard/TempHome/scratch::dir teardown.",
+    "CI and release workflows (.github/workflows/preview.yml and release.yml) pin actions by full commit SHA, pin Rust to 1.98.1, pin manylinux images by digest, verify cargo-deny and rustup-init by SHA-256, enforce POSTQUAY_REQUIRE_SECRET_SERVICE on Linux, check web/dist drift, and preserve rotation.json* on gh-pages publish.",
+    "tests/test_portable.py statically enforces explicit encoding= on text file I/O across all repo Python files, and .gitattributes pins *.sh to LF with a dedicated regression test in tests/test_deploy.py."
+  ],
+  "coverage": [
+    {
+      "module": "tests/wake.rs",
+      "depth": "full",
+      "note": "Verified TESTB40-001 fixed at lines 348-370: impl Drop for Harness invokes postquay service stop and polls try_wait() up to 5s before falling back to kill()+wait() and calling agent::cleanup(&self.home), allowing WakeSupervisor to terminate in-flight launcher process groups on panic. Also verified TESTB37-003 (127.0.0.1:0 + pin_origin)."
+    },
+    {
+      "module": "tests/support/terminal.rs",
+      "depth": "full",
+      "note": "Verified TESTB40-002 fixed at lines 41-120: clears &mut Command stdio to Stdio::null() after spawn() to drop parent slave FD; spawns concurrent drain threads for stdout, piped stderr, and poll()-bounded PTY master; kills/reaps child and joins master_reader on 20s timeout."
+    },
+    {
+      "module": "tests/release.rs & tests/service.rs",
+      "depth": "full",
+      "note": "Verified TESTB40-003 fixed at tests/release.rs:987-1035 (ChildGuard declared after lock in uninstall_purge_requires_confirmation) and tests/service.rs:2161-2222 (WaitsGuard kills and reaps all 8 agent-wait children on drop in pending_waits_are_bounded_and_report_service_busy)."
+    },
+    {
+      "module": "tests/test_portable.py & tests/*.py & scripts/*.py",
+      "depth": "full",
+      "note": "Read all 6 tests/test_*.py files (test_portable.py, test_deploy.py, test_release.py, test_installer.py, test_pipe_install.py, test_preview.py) and all 7 scripts/*.py files (verify.py, release.py, host_pilot.py, sync_agent_skills.py, sprint_workflow.py, test_host_pilot.py, test_sprint_workflow.py, test_sync_agent_skills.py). Verified TESTB33-001 in code at tests/test_portable.py:11-44 (AST check across scripts/*.py, tests/*.py, *.py); verified TEST-01 at scripts/verify.py:11-34."
+    },
+    {
+      "module": ".gitattributes & tests/test_deploy.py",
+      "depth": "full",
+      "note": "Verified TESTB35-001 in code: .gitattributes:5 pins *.sh text eol=lf; tests/test_deploy.py:67,79,92-94 guards bash/shellcheck checks with @unittest.skipIf(os.name != 'posix', ...) and asserts the .gitattributes rule."
+    },
+    {
+      "module": ".github/workflows/preview.yml & .github/workflows/release.yml",
+      "depth": "full",
+      "note": "Verified TEST-01 (preview.yml:87-94 npm test + web/dist drift check), BUILD-01 (preview.yml:16,25,96-104 and release.yml:22-50 SHA/digest/version pinning and cargo-deny/npm audit), and OPS-10 (release.yml:180-198 preserving rotation.json* and triggering GitHub Pages build, covered by tests/test_release.py:39-55,67-113)."
+    },
+    {
+      "module": "tests/self_update.rs",
+      "depth": "full",
+      "note": "Verified TESTB37-004 fixed at lines 956-1007: a_start_that_finishes_an_update_runs_the_new_program holds service.lock deterministically until pending.json phase == 'verified' with updater wrapped in ChildGuard declared after lock."
+    },
+    {
+      "module": "tests/tui_coordination.rs",
+      "depth": "full",
+      "note": "Verified TESTB37-005 fixed at lines 902-921 (asserts my_stand_down.acknowledged == false before and after sending demo keys AKg) and TESTB37-003 (127.0.0.1:0 + pin_origin)."
+    },
+    {
+      "module": "tests/legacy_inventory.rs",
+      "depth": "full",
+      "note": "Identified TESTB41-001 at lines 609-625 (reads_a_read_only_share_without_changing_modes_or_mtimes sets 0o555 on non-empty directories without a Drop guard)."
+    },
+    {
+      "module": "tests/support/server.rs & tests/release_reproduction.rs",
+      "depth": "full",
+      "note": "Verified TESTB37-003 (TestServer::pin_origin/pin_origin_as and 127.0.0.1:0) and open_db 5s busy_timeout; identified TESTB41-002 (unguarded postquay serve Child prior to readiness assertions in spawn_server at server.rs:212-255 and start_server at release_reproduction.rs:89-125)."
+    },
+    {
+      "module": "tests/support/{mod,agent,host,leak,proxy,scratch,skip}.rs",
+      "depth": "full",
+      "note": "Verified DroppingProxy::from_listener (TESTB37-003), scratch::dir thread-local cleanup, secret-service skip gating via POSTQUAY_REQUIRE_SECRET_SERVICE, and leak scanning helpers."
+    },
+    {
+      "module": "Remaining 38 client integration suites (agent_contract, agent_wait, attachments, attribution, auth, claims, cli, cli_retention, coordination, credential_store, deploy, detach, doctor, guide, installer, journal_schema, leave, legacy_adapter, legacy_cutover, legacy_import, lifecycle, lifecycle_admin, local_trim, native_macos, onboard, profiles, queue, restore_regression, retention_eligibility, retirement_convergence, session, skills, sync, threads, transitions, trim_job, tui, tui_lifecycle, tui_retention)",
+      "depth": "full",
+      "note": "Read all remaining client integration test files in full; verified TESTB37-003 across all remote client suites, verified busy_timeout usage on live SQLite opens, verified ServiceGuard/Pty/DaemonGuard drop cleanup, and verified assertions and secret-redaction checks."
+    }
+  ],
+  "checks_run": [
+    "Read-only code audit only; no builds, tests, git commands, or network calls were executed."
+  ],
+  "limitations": [
+    "Read-only static audit: no test binaries, Python suites, shell scripts, or CI workflows were executed.",
+    "Windows and macOS CI execution (including TESTB33-001, TESTB35-001, tests/native_macos.rs, and .github/workflows/release.yml) remains unverified until run on hosted GitHub Actions runners.",
+    "Server-only, web, backup, purge_job, retention_policy, operational_drills, and exit_* suites were excluded per brief assignment."
+  ],
+  "release_blockers": []
+}

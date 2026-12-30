@@ -13,6 +13,8 @@
 
 pub const QUESTION: &str = "question";
 pub const CLARIFICATION: &str = "clarification";
+/// Goes with `invalid_parent` when the message is there but takes no such reply.
+pub const NOT_ANSWERABLE: &str = "not_answerable";
 pub const ACK: &str = "ack";
 pub const ANSWER: &str = "answer";
 pub const RESOLUTION: &str = "resolution";
@@ -92,7 +94,7 @@ pub fn requester(thread: &[ThreadMessage]) -> Option<(&str, &str)> {
     Some((root.sender_agent_id.as_str(), root.account_id.as_str()))
 }
 
-fn root_of(thread: &[ThreadMessage]) -> Option<&ThreadMessage> {
+pub fn root_of(thread: &[ThreadMessage]) -> Option<&ThreadMessage> {
     thread.iter().find(|message| message.parent_id.is_none())
 }
 
@@ -200,7 +202,7 @@ fn state_after(
 /// Validate one reply against the kind/parent/actor table and return the state
 /// the thread reaches if it commits. `work_holder` is the current durable holder
 /// of the thread root's work row when one exists (F-036): it may acknowledge and
-/// answer in place of the original recipient, never resolve. `status_marker` is
+/// answer or ask back in place of the original recipient, never resolve. `status_marker` is
 /// the bounded marker for a `status` reply and empty for every other kind.
 pub fn validate_reply(
     kind: &str,
@@ -239,7 +241,13 @@ pub fn validate_reply(
     if state == ThreadState::Resolved {
         return Err(ReplyRuleError::ThreadResolved);
     }
-    let participant = caller_agent == requester_agent
+    let open_question = root.kind == QUESTION
+        && work_holder.is_none()
+        && root.recipient_agent_id.is_none()
+        && parent.recipient_agent_id.is_none();
+    let participant = open_question
+        || caller_agent == requester_agent
+        || work_holder == Some(caller_agent)
         || root.recipient_agent_id.as_deref() == Some(caller_agent)
         || thread.iter().any(|message| {
             message.sender_agent_id == caller_agent
@@ -376,23 +384,39 @@ pub fn validate_reply(
 /// The recipient the server or local journal stores for a reply. A reply is
 /// addressed to its parent's sender, except a clarification the caller sends on
 /// its own message: that addresses the other participant so it can be answered.
-/// A broadcast question keeps `None`, which lets any active non-requester answer.
+/// Work that changed hands addresses its current holder, also when the requester
+/// asks about what an earlier one wrote. A broadcast question, and work that went
+/// back to the queue, keep `None`, which lets any active non-requester answer.
+/// `returned` says that nobody holds the work, and `author_left` that whoever
+/// wrote the parent can no longer be asked.
 pub fn reply_recipient(
     kind: &str,
     thread: &[ThreadMessage],
     parent: &ThreadMessage,
     caller_agent: &str,
+    work_holder: Option<&str>,
+    returned: bool,
+    author_left: bool,
 ) -> Option<String> {
-    if kind == CLARIFICATION && parent.sender_agent_id == caller_agent {
-        let root = root_of(thread)?;
-        if root.sender_agent_id == caller_agent {
-            root.recipient_agent_id.clone()
-        } else {
-            Some(root.sender_agent_id.clone())
+    let Some(root) = root_of(thread) else {
+        return Some(parent.sender_agent_id.clone());
+    };
+    let requester = root.sender_agent_id.as_str();
+    let own = parent.sender_agent_id == caller_agent;
+    if caller_agent == requester {
+        let asks_on = kind == CLARIFICATION && (work_holder.is_some() || author_left);
+        if own || asks_on {
+            return work_holder
+                .map(str::to_owned)
+                .or_else(|| root.recipient_agent_id.clone().filter(|_| !returned));
         }
-    } else {
-        Some(parent.sender_agent_id.clone())
+    } else if own
+        // What an earlier holder asked the requester is answered to the requester.
+        || (matches!(kind, ACK | ANSWER) && parent.recipient_agent_id.as_deref() == Some(requester))
+    {
+        return Some(requester.to_owned());
     }
+    Some(parent.sender_agent_id.clone())
 }
 
 #[cfg(test)]
@@ -804,18 +828,80 @@ mod tests {
     }
 
     #[test]
+    fn who_holds_the_work_now_asks_back_and_is_asked() {
+        let thread = vec![root()];
+        let asks = |agent, holder| {
+            validate_reply(
+                CLARIFICATION,
+                "root",
+                agent,
+                "account-c",
+                &thread,
+                holder,
+                "",
+            )
+            .is_ok()
+        };
+        assert!(asks("c", Some("c")));
+        assert!(!asks("c", Some("d")));
+        assert!(!asks("c", None));
+        let mut thread = thread.clone();
+        thread.push(message(
+            "answer1",
+            Some("root"),
+            "root",
+            "b",
+            Some("a"),
+            ANSWER,
+            "account-b",
+        ));
+        // On the question itself and on what the first recipient answered.
+        for parent in &thread {
+            let to = |holder, returned, left| {
+                reply_recipient(CLARIFICATION, &thread, parent, "a", holder, returned, left)
+            };
+            assert_eq!(to(Some("c"), false, false).as_deref(), Some("c"));
+            assert_eq!(to(None, false, false).as_deref(), Some("b"));
+            assert_eq!(to(None, true, true), None);
+        }
+        // Nobody holds the work, but whoever wrote is still there and waits.
+        let to = |parent| reply_recipient(CLARIFICATION, &thread, parent, "a", None, true, false);
+        assert_eq!(to(&thread[1]).as_deref(), Some("b"));
+        assert_eq!(to(&thread[0]), None);
+        // An answer to what this or an earlier holder asked the requester.
+        let mut asked = thread.clone();
+        asked[1].kind = CLARIFICATION.to_owned();
+        for (kind, holder) in [(ANSWER, "b"), (ACK, "b"), (ANSWER, "c"), (STATUS, "b")] {
+            let to = reply_recipient(kind, &asked, &asked[1], holder, Some(holder), false, false);
+            assert_eq!(to.as_deref(), Some("a"), "{kind} of {holder}");
+        }
+        // The side that answers still asks whoever wrote the message.
+        let back =
+            |parent| reply_recipient(CLARIFICATION, &thread, parent, "c", Some("c"), false, false);
+        assert_eq!(back(&thread[0]).as_deref(), Some("a"));
+    }
+
+    #[test]
     fn a_requester_clarification_on_its_own_question_addresses_the_answerer() {
         let thread = vec![root()];
         let parent = &thread[0];
         assert_eq!(
-            reply_recipient(CLARIFICATION, &thread, parent, "a"),
+            reply_recipient(CLARIFICATION, &thread, parent, "a", None, false, false),
             Some("b".to_owned())
         );
         // A broadcast root keeps the clarification open to any non-requester.
         let mut broadcast = vec![root()];
         broadcast[0].recipient_agent_id = None;
         assert_eq!(
-            reply_recipient(CLARIFICATION, &broadcast, &broadcast[0], "a"),
+            reply_recipient(
+                CLARIFICATION,
+                &broadcast,
+                &broadcast[0],
+                "a",
+                None,
+                false,
+                false
+            ),
             None
         );
         // A non-requester clarifying its own answer addresses the requester.
@@ -830,12 +916,20 @@ mod tests {
             "account-b",
         ));
         assert_eq!(
-            reply_recipient(CLARIFICATION, &answered, &answered[1], "b"),
+            reply_recipient(
+                CLARIFICATION,
+                &answered,
+                &answered[1],
+                "b",
+                None,
+                false,
+                false
+            ),
             Some("a".to_owned())
         );
         // Every other reply addresses its parent's sender.
         assert_eq!(
-            reply_recipient(ANSWER, &thread, parent, "b"),
+            reply_recipient(ANSWER, &thread, parent, "b", None, false, false),
             Some("a".to_owned())
         );
     }
@@ -861,6 +955,83 @@ mod tests {
                 "blocked"
             ),
             Ok(ThreadState::Blocked)
+        );
+        // A non-participant still cannot reply to a standalone status thread.
+        assert_eq!(
+            validate_reply(
+                STATUS,
+                "s1",
+                "b",
+                "account-b",
+                &status_thread,
+                None,
+                "blocked"
+            ),
+            Err(ReplyRuleError::NotRequester)
+        );
+    }
+
+    #[test]
+    fn non_requester_can_clarify_or_update_status_on_open_broadcast_question() {
+        let broadcast = vec![message("q1", None, "q1", "a", None, QUESTION, "account-a")];
+        assert_eq!(
+            validate_reply(CLARIFICATION, "q1", "b", "account-b", &broadcast, None, ""),
+            Ok(ThreadState::WaitingForClarification)
+        );
+        assert_eq!(
+            validate_reply(STATUS, "q1", "b", "account-b", &broadcast, None, "progress"),
+            Ok(ThreadState::Open)
+        );
+        // Once assigned to a work holder, an unrelated member is still refused.
+        assert_eq!(
+            validate_reply(
+                CLARIFICATION,
+                "q1",
+                "c",
+                "account-c",
+                &broadcast,
+                Some("b"),
+                ""
+            ),
+            Err(ReplyRuleError::NotRequester)
+        );
+        // A direct question or addressed clarification still restricts to participants.
+        let direct = vec![message(
+            "q2",
+            None,
+            "q2",
+            "a",
+            Some("b"),
+            QUESTION,
+            "account-a",
+        )];
+        assert_eq!(
+            validate_reply(CLARIFICATION, "q2", "c", "account-c", &direct, None, ""),
+            Err(ReplyRuleError::NotRequester)
+        );
+        let addressed_followup = vec![
+            message("q3", None, "q3", "a", None, QUESTION, "account-a"),
+            message(
+                "c1",
+                Some("q3"),
+                "q3",
+                "a",
+                Some("b"),
+                CLARIFICATION,
+                "account-a",
+            ),
+        ];
+        assert_eq!(
+            validate_reply(
+                CLARIFICATION,
+                "c1",
+                "c",
+                "account-c",
+                &addressed_followup,
+                None,
+                ""
+            ),
+            Err(ReplyRuleError::NotRequester)
         );
     }
 }

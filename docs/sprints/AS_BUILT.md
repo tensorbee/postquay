@@ -67,3 +67,7 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S11 · [F-061 One-command installation from a stable URL](as-built/S11/F-061.md) · 2026-12-26
 - S11 · [F-062 Verified client self-update and rollback](as-built/S11/F-062.md) · 2026-12-26
 - S11 · [F-060 Release candidate and operator guide](as-built/S11/F-060.md) · 2026-12-26
+- S12 · [F-066 Invite links and keys replace OpenID](as-built/S12/F-066.md) · 2026-12-27
+- S12 · [F-067 Passkeys and approval of deletions](as-built/S12/F-067.md) · 2026-12-27
+- S12 · [F-068 One-command setup for people and folders](as-built/S12/F-068.md) · 2026-12-27
+- S12 · [F-069 Server web app](as-built/S12/F-069.md) · 2026-12-27

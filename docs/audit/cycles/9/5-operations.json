@@ -1,0 +1,607 @@
+{
+ "summary": "Most earlier fixes of this area hold in the code. Three do not hold fully: uninstalling after a failed update still blocks a new install (C8-OPS-002), the restore guide wrongly says that no device must be connected again (C6-OPS-007), and updates still fail on a computer where only stop or pause was used (PQ-081). Three new points: a likely problem with the owner of the Caddy log in provision.sh, a message on the legacy share that is marked failed after a stop, and a repeated rollback that can go forward. Everything was judged by reading; nothing was run.",
+ "findings": [
+  {
+   "id": "C9-OPS-001",
+   "title": "Uninstall after a failed update leaves the failed release behind, and the installer then refuses that folder (C8-OPS-002 incomplete)",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "reliability/recovery",
+   "location": "src/self_update.rs: finish_replacement error branch (about 2346-2385), uninstall (711-850), remove_empty_directories (940); packaging/install.sh: is_unfinished (436), check_install_state (443-451), fallback_uninstall (981)",
+   "evidence": "When the health check fails, finish_replacement puts `current` back and calls end_pending, but releases/<new version>/postquay stays. It is not in owned_files, because record_release runs only after success. uninstall removes only owned files, the updater's notes and empty folders, then install.json. The unowned binary keeps releases/<new version> and the install root alive. In install.sh, is_unfinished is false (no .unfinished-install mark, folder not empty), so check_install_state stops with install_conflict: 'the install directory is not managed by Postquay; it is never overwritten'. fallback_uninstall also removes only what the record names. The regression test a_failed_update_with_new_keys_can_be_repeated_and_uninstalled (tests/self_update.rs:1110) checks only that uninstall exits 0, not that the root is gone; only the test of a successful update checks that.",
+   "reproduction": "1. Install release A in a managed root. 2. Run `postquay self update` to a release B whose doctor check fails; A is active again. 3. Run `postquay self uninstall --yes`; it reports success. 4. releases/B/postquay is still there. 5. Run the installer again: it exits 6 with install_conflict. Guard checked: running the installer, or a successful update to the same version B, before uninstalling records the folder as owned; nothing does so after uninstalling.",
+   "root_cause": "A release folder becomes owned only when the update succeeds, and neither the failure branch nor uninstall handles a folder that was placed but never owned.",
+   "impact": "A person whose update failed and who then removes and reinstalls the program is refused, with a message that says the folder is not Postquay's. They must delete the folder by hand. A binary also remains after 'uninstall'.",
+   "recommendation": "Remove releases/<to_version> in the failure branch once `current` points back, when that version is neither the current nor the previous release and is not in owned_files. In uninstall and fallback_uninstall, also remove unowned release folders that hold only a regular file named postquay or our .postquay.tmp-* files.",
+   "tradeoffs": "Uninstall would delete files that the record does not name; limiting it to these exact names inside releases/ keeps that safe.",
+   "verification": "Extend the existing test: after the uninstall assert that the root does not exist, then run the installer into the same root and expect success. Add the same for fallback_uninstall.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C9-OPS-002",
+   "title": "The recovery guide says no device has to be connected again after a restore, but every active device has to be (C6-OPS-007 fix wrong)",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "operations/recovery",
+   "location": "deploy/README.md:181-185; src/server/auth/tokens.rs: refresh (339), refresh_row; src/workers.rs: refresh (2849-2905), remote_failure (2992); deploy/server.toml.template:20",
+   "evidence": "deploy/README.md now says: 'reads the channel again from the restored server. No device has to be connected again.' Refresh secrets are single use: each renewal stores a new row in refresh_credentials and the device keeps only the new secret (store.store in workers.rs). Access tokens live 900 seconds by default, so a running service renews about every 15 minutes. A restored database holds only the secrets that existed at the backup. A device that renewed since then presents a secret the server has never seen: refresh_row finds nothing, the answer is invalid_token, and the worker reports ReauthRequired. Its access token is unknown too. The step that puts unsent work aside and reads the channel again needs a valid token, so it cannot run first. tests/restore_regression.rs does not renew any credential between the backup and the restore, so it does not show this.",
+   "reproduction": "1. Connect a computer and leave its service running. 2. Make a backup. 3. Wait for one token renewal (at most about 15 minutes). 4. Stop the old server, restore the set, start the restored server. 5. The profile goes to reauth_required, and stays there until the person connects again with a link. Guard checked: is_repeat in tokens.rs only covers an old secret that the server knows as used, not one it has never seen.",
+   "root_cause": "The text replaced an outdated paragraph about cursors and overlooked that credentials issued after the backup are lost with the rest of the data gap.",
+   "impact": "In a real recovery with a daily backup, practically all active computers stop working until they are connected again, while the runbook tells the operator that nothing is needed. Agents stay cut off, and the operator has not planned for new links. No queued message is lost by this.",
+   "recommendation": "Correct the text here and in the operator reference (docs/guide/operator-reference.html:265): every computer that was used after the backup must be connected again; give the command that makes the link and say that unsent work is kept. Name it as a step of the recovery drill.",
+   "tradeoffs": "Documentation only. Accepting unknown secrets instead would be unsafe.",
+   "verification": "Extend tests/restore_regression.rs or tests/backup.rs: renew a device's secret after the backup, restore, and assert that the renewal is refused with invalid_token and that a new link brings the device back.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C9-OPS-003",
+   "title": "provision.sh validates the Caddyfile as root, which can leave an access log that Caddy itself cannot open",
+   "severity": "P2",
+   "confidence": "medium",
+   "status": "suspected",
+   "category": "operations/deployment",
+   "location": "deploy/provision.sh:194 (caddy validate), 140 (log folder), 232-236 (enable and reload); deploy/Caddyfile.template:66",
+   "evidence": "The script runs `caddy validate` as root on a file that names `output file /var/log/caddy/postquay-access.log`. The folder is created for the caddy user, but nothing sets the owner of the log file. As far as I know, validate provisions the configuration including its log writers, and recent Caddy versions open the log at that point with mode 0600; older ones open it at the first write. The file would then belong to root, and the caddy service user could not open it. tests/deploy.rs and tests/test_deploy.py check only text and a validate run as the same user. This rests on my knowledge of Caddy; it was not run.",
+   "reproduction": "On a new host with a current Caddy package, run deploy/provision.sh as root, then `ls -l /var/log/caddy/postquay-access.log` and `systemctl status caddy`. Expected if the suspicion holds: owner root, and the reload or start fails with 'permission denied'; `set -e` then ends the script before it prints the next steps.",
+   "root_cause": "The check runs as another user than the service, and it has a side effect.",
+   "impact": "First-time deployment would stop with Caddy not serving the site, at a step that the script presents as already checked.",
+   "recommendation": "Run the check as the service user where it exists (runuser -u caddy, with the temporary file readable by it), or create the log file with owner caddy and mode 0600 before validating.",
+   "tradeoffs": "The temporary Caddyfile must be readable by the caddy user; it holds no secret.",
+   "verification": "On a disposable host with the packaged Caddy, run the script and check the owner of the log and that caddy is active. A static test can assert that validate does not run as root.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C9-OPS-004",
+   "title": "Every self-update fails on a computer where only stop, pause or resume was used before the first start (PQ-081 incomplete)",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "reliability/recovery",
+   "location": "src/doctor.rs:369-377 (holds_state); src/service.rs:2868 (offline_manual_stop), 2891 (set_paused); src/self_update.rs:3280 (doctor_check_bounds)",
+   "evidence": "holds_state treats a folder as fresh only when its sole entry is `updates`. With no service running, `service stop`, `pause` and `resume` create the state folder, take service.lock and write lifecycle.json, but create no journal. doctor then reports the missing journal as an error (exit 3), and doctor_check_bounds turns this into update_health_failed, so the update is undone. tests/doctor.rs:309 even asserts exit 3 for a folder with service.lock and no journal, so this normal state is taken for damage.",
+   "reproduction": "1. Install, do not start the service. 2. `postquay service pause` (or stop). 3. `postquay doctor --json` exits 3. 4. `postquay self update` rolls back with update_health_failed, each time. Starting the service once creates the journal and ends the problem; nothing tells the person so.",
+   "root_cause": "The test for a fresh computer lists one allowed name instead of the files that may exist without a journal.",
+   "impact": "Updates cannot be installed on such a computer, and the message blames the new release.",
+   "recommendation": "Treat a folder without a journal as fresh when it holds only updates, service.lock and lifecycle.json. To keep detecting a lost journal, use another sign, such as a spool folder or journal side files.",
+   "tradeoffs": "A journal that was deleted while only the lock and settings remain would then be reported as a fresh install.",
+   "verification": "Extend the test at tests/doctor.rs:309 by running the real `service pause` in an empty home and expecting doctor to exit 0; keep a case with other state files that still exits 3.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C9-OPS-005",
+   "title": "A message published to the old share just before a stop or crash is later marked failed, and the move to the new program is blocked",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "reliability/recovery",
+   "location": "src/legacy/adapter.rs: process_publishes (1108-1137), publish_one (1167-1190); src/service.rs:544-562 (shutdown), 9377-9398 (PublishFailed); src/legacy/import.rs: known_legacy_digests, build_plan",
+   "evidence": "The adapter renames the finished folder into the share and then sends Event::Published; only the service loop writes 'published' to the journal. After daemon_loop returns, legacy_runtime is dropped: its thread may still publish, but nobody reads its events any more. A crash between the rename and the journal write has the same effect, and so has a failed sync of the parent folder after the rename, which is retried. At the next start the row is still 'pending', publish_one meets its own folder and answers Collision, which is permanent: the row becomes 'failed' with id_collision. Nothing compares the folder with the message, and nothing ever sets a failed row back. import-delta and parity accept our own message only when its row is 'published', so import-delta then refuses with legacy_conflict content_changed.",
+   "reproduction": "1. Attach a share and start the channel. 2. Send a message and end the service after the folder appears in the share but before the row is 'published' (kill it, or stop it within the poll interval). 3. Start again: `legacy status` shows one failed message and id_collision, although the other side has it. 4. `legacy cutover plan`, `freeze`, `import-delta`: the last is refused, every time. Read in the code, not run.",
+   "root_cause": "Publishing is not idempotent: a folder left by the same message is treated like one written by somebody else.",
+   "impact": "A delivered message is reported as failed, and that channel can no longer complete a cutover. The window is short, and only channels attached to a legacy share are affected.",
+   "recommendation": "On a collision, compare the manifest in the existing folder with the one just built, and report Published when they are equal. Also stop the adapter thread and apply its last events before the service ends.",
+   "tradeoffs": "Reading the existing folder costs a little work, only on a collision.",
+   "verification": "Unit test: publish a job, put its row back to 'pending', start again and expect 'published'; with a different body expect 'failed'. Then run import-delta and expect success.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C9-OPS-006",
+   "title": "Repeating an interrupted `self rollback --yes` can go forward to the newer release again",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "category": "reliability/recovery",
+   "location": "src/self_update.rs: rollback_preview (2493-2509), rollback (2543-2562), recover_pending_locked (1827-1852), finish_rollback (1944); src/cli.rs:4350",
+   "evidence": "If a rollback is cut off after the release was switched, the next `self rollback` first calls recover_pending_locked, which finishes the old rollback and records it. The command then reads previous_version, which is now the newer release, and goes on to activate that. The result of the recovery is ignored (`let _recovered`). With --yes there is no question; the preview only prints the direction.",
+   "reproduction": "1. Update from A to B with the service stopped. 2. Run `self rollback --yes` and end it after `current` points to A, for example during the health check. 3. Run `self rollback --yes` again. Recovery completes the move to A, then the command moves to B. Guard checked: if a service wrote to the journal meanwhile, the fingerprint differs and the command is refused with rollback_would_lose_writes, so this needs a stopped service.",
+   "root_cause": "The command does not distinguish 'recovery just did what was asked' from 'nothing was pending'.",
+   "impact": "The person asked twice for the older release and ends on the one they wanted to leave. The report names the versions, and a third call goes back. The window is small.",
+   "recommendation": "Let recovery say that it finished a rollback; `self rollback` then reports that result and stops.",
+   "tradeoffs": "None of note.",
+   "verification": "Test: leave a pending rollback at the health check phase, call rollback, and assert that the active release is the older one and that it was not switched twice.",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Updates verify signature, expiry, sequence and checksum before anything is replaced, and keep a journal of each phase.",
+  "The service lock is held and the journal compared again before a rollback replaces it.",
+  "A restore builds a separate tree, checks every digest and is renamed into place only at the end.",
+  "Backups exclude each other with a system lock, and the lease lapses by itself.",
+  "Workflows pin actions, images and the toolchain; publication uses a separate job and can be repeated.",
+  "Legacy code never overwrites a message and checks sizes before copying."
+ ],
+ "coverage": [
+  {
+   "module": "OPS-01",
+   "depth": "partial",
+   "note": "Doctor reads the install root and warns about an unfinished update. Judged by reading, not run."
+  },
+  {
+   "module": "OPS-02",
+   "depth": "partial",
+   "note": "doctor_check_bounds reads data.* and requires a list of checks that is not empty. Judged by reading, not run."
+  },
+  {
+   "module": "OPS-03",
+   "depth": "partial",
+   "note": "Signature and expiry are verified before 'current' is reported. Judged by reading, not run."
+  },
+  {
+   "module": "OPS-04",
+   "depth": "partial",
+   "note": "login_executable follows the current link. Judged by reading, not run."
+  },
+  {
+   "module": "OPS-05",
+   "depth": "partial",
+   "note": "peer_role_of is gone; status messages go to the other role; test a_status_from_either_role_goes_to_the_other exists. Judged by reading, not run."
+  },
+  {
+   "module": "OPS-06",
+   "depth": "partial",
+   "note": "The installer keeps path_edit and uses the replay floor of state.json. Judged by reading, not run."
+  },
+  {
+   "module": "OPS-07",
+   "depth": "partial",
+   "note": "Record and state are read again after recovery. Judged by reading, not run."
+  },
+  {
+   "module": "OPS-08",
+   "depth": "partial",
+   "note": "Busy limit of 30 s in the copy, and a lease that is renewed at most once a minute. Judged by reading, not run."
+  },
+  {
+   "module": "OPS-09",
+   "depth": "partial",
+   "note": "Expected schema 18 in the checks. Judged by reading, not run."
+  },
+  {
+   "module": "OPS-10",
+   "depth": "partial",
+   "note": "Actions, images and toolchain are pinned; cargo-deny runs; release needs check. Judged by reading, not run."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "partial",
+   "note": "events_work_transferred is in the checked list (src/server/migrate.rs:711). Judged by reading, not run."
+  },
+  {
+   "module": "OPS-12",
+   "depth": "partial",
+   "note": "Cargo.lock has one tungstenite (0.29.0). libdbus-sys and zbus remain in the lock; the claim about the Linux build needs cargo tree, which was not run. Judged by reading, not run."
+  },
+  {
+   "module": "BUILD-01",
+   "depth": "partial",
+   "note": "Pinned toolchain and check job seen. Judged by reading, not run."
+  },
+  {
+   "module": "OPS2-01",
+   "depth": "partial",
+   "note": "continue_as_current seen. Judged by reading, not run."
+  },
+  {
+   "module": "OPS2-02",
+   "depth": "partial",
+   "note": "follow_installer and was_previous seen. Judged by reading, not run."
+  },
+  {
+   "module": "OPS2-03",
+   "depth": "partial",
+   "note": "Same place as OPS-01. Judged by reading, not run."
+  },
+  {
+   "module": "OPS2-04",
+   "depth": "partial",
+   "note": "Same place as OPS-07. Judged by reading, not run."
+  },
+  {
+   "module": "OPS2-05",
+   "depth": "partial",
+   "note": "LEASE_RENEW_SECONDS limits the writes. Judged by reading, not run."
+  },
+  {
+   "module": "OPS2-06",
+   "depth": "partial",
+   "note": "The checksum of the snapshot is compared before the journal is replaced. Judged by reading, not run."
+  },
+  {
+   "module": "OPS2-07",
+   "depth": "partial",
+   "note": "The service lock is awaited and held during uninstall. The rejected part is right: a paused service reports itself as running. Judged by reading, not run."
+  },
+  {
+   "module": "OPS2-08",
+   "depth": "partial",
+   "note": "build_export sends a message only after its parent and thread; test exists. Judged by reading, not run."
+  },
+  {
+   "module": "OPS2-09",
+   "depth": "partial",
+   "note": "Pinning seen in the workflows. Judged by reading, not run."
+  },
+  {
+   "module": "PQ-078",
+   "depth": "partial",
+   "note": "The replay floor is kept by installer and updater. Judged by reading, not run."
+  },
+  {
+   "module": "PQ-079",
+   "depth": "partial",
+   "note": "Deferral looks reasonable: the reason is written in deny.toml. No advisory database was consulted. Judged by reading, not run."
+  },
+  {
+   "module": "OPS3-01",
+   "depth": "partial",
+   "note": "The rotation is applied only after the health check; applied ones are passed over. Judged by reading, not run."
+  },
+  {
+   "module": "OPS3-02",
+   "depth": "partial",
+   "note": "Seen in restore_into. Judged by reading, not run."
+  },
+  {
+   "module": "OPS3-03",
+   "depth": "partial",
+   "note": "Seen in the installer fallback. Judged by reading, not run."
+  },
+  {
+   "module": "OPS3-04",
+   "depth": "partial",
+   "note": "Seen in the installer fallback. Judged by reading, not run."
+  },
+  {
+   "module": "OPS3-05",
+   "depth": "partial",
+   "note": "Schema 18 in script and guide. Judged by reading, not run."
+  },
+  {
+   "module": "PQ-081",
+   "depth": "partial",
+   "note": "Incomplete: holds only when the folder has nothing but updates. See C9-OPS-004. Judged by reading, not run."
+  },
+  {
+   "module": "OPS4-01",
+   "depth": "partial",
+   "note": "Seen in the installer. Judged by reading, not run."
+  },
+  {
+   "module": "OPS4-02",
+   "depth": "partial",
+   "note": "build_export uses the same evidence as parity. Judged by reading, not run."
+  },
+  {
+   "module": "OPS4-03",
+   "depth": "partial",
+   "note": "Lock held during uninstall. Judged by reading, not run."
+  },
+  {
+   "module": "OPS4-04",
+   "depth": "partial",
+   "note": "Seen in the installer. Judged by reading, not run."
+  },
+  {
+   "module": "OPS4-05",
+   "depth": "partial",
+   "note": "rotation.json is kept; tested by running the workflow line. Judged by reading, not run."
+  },
+  {
+   "module": "SC5-002",
+   "depth": "partial",
+   "note": "Seen in restore_into. Judged by reading, not run."
+  },
+  {
+   "module": "4SS6-002",
+   "depth": "partial",
+   "note": "Seen in restore_into. Judged by reading, not run."
+  },
+  {
+   "module": "C5-OPS-001",
+   "depth": "partial",
+   "note": "The fingerprint is compared again under the service lock. Judged by reading, not run."
+  },
+  {
+   "module": "C5-OPS-002",
+   "depth": "partial",
+   "note": "prior_service_state seen. Judged by reading, not run."
+  },
+  {
+   "module": "C5-OPS-003",
+   "depth": "partial",
+   "note": "prior_service_state seen. Judged by reading, not run."
+  },
+  {
+   "module": "C5-OPS-004",
+   "depth": "partial",
+   "note": "prior_service_state seen. Judged by reading, not run."
+  },
+  {
+   "module": "C5-OPS-005",
+   "depth": "partial",
+   "note": "Same as OPS-02. Judged by reading, not run."
+  },
+  {
+   "module": "C5-OPS-006",
+   "depth": "partial",
+   "note": "Lock held during uninstall. Judged by reading, not run."
+  },
+  {
+   "module": "C5-OPS-007",
+   "depth": "partial",
+   "note": "Lease::acquire takes backup.lock with try_lock and keeps it for the whole backup. Judged by reading, not run."
+  },
+  {
+   "module": "C5-OPS-008",
+   "depth": "partial",
+   "note": "provision.sh installs the candidate only after the checks. Judged by reading, not run."
+  },
+  {
+   "module": "C5-OPS-009",
+   "depth": "partial",
+   "note": "Rotation kept, Pages build requested, rerun handled; test runs the script text. Judged by reading, not run."
+  },
+  {
+   "module": "C5-OPS-010",
+   "depth": "partial",
+   "note": "pilot-check.sh ties the answer to the running invocation. Judged by reading, not run."
+  },
+  {
+   "module": "C6-OPS-001",
+   "depth": "partial",
+   "note": "end_pending and cannot_resume seen. Judged by reading, not run."
+  },
+  {
+   "module": "C6-OPS-002",
+   "depth": "partial",
+   "note": "hold_snapshot seen. Judged by reading, not run."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "partial",
+   "note": "safe.directory is set; only a GitHub run can prove it. Judged by reading, not run."
+  },
+  {
+   "module": "C6-OPS-004",
+   "depth": "partial",
+   "note": "end_pending seen. Judged by reading, not run."
+  },
+  {
+   "module": "C6-OPS-005",
+   "depth": "partial",
+   "note": "remove_path_blocks follows links. Judged by reading, not run."
+  },
+  {
+   "module": "C6-OPS-006",
+   "depth": "partial",
+   "note": "TimeoutStopSec=45. Judged by reading, not run."
+  },
+  {
+   "module": "C6-OPS-007",
+   "depth": "partial",
+   "note": "Wrong in one point: the text says no device has to be connected again. See C9-OPS-002. Judged by reading, not run."
+  },
+  {
+   "module": "C6-OPS-008",
+   "depth": "partial",
+   "note": "Connect and stall limits seen. Judged by reading, not run."
+  },
+  {
+   "module": "C6-OPS-009",
+   "depth": "partial",
+   "note": "copy_error and write_error seen. Judged by reading, not run."
+  },
+  {
+   "module": "C7-OPS-001",
+   "depth": "partial",
+   "note": "finish_rollback and record_release seen; a remaining case is C9-OPS-006. Judged by reading, not run."
+  },
+  {
+   "module": "C7-OPS-002",
+   "depth": "partial",
+   "note": "Newline check in add_path_block. Judged by reading, not run."
+  },
+  {
+   "module": "C7-OPS-003",
+   "depth": "partial",
+   "note": "A failed verify_replaced_update ends the update. Judged by reading, not run."
+  },
+  {
+   "module": "C7-OPS-004",
+   "depth": "partial",
+   "note": "The service is started again on both paths. Judged by reading, not run."
+  },
+  {
+   "module": "C7-OPS-005",
+   "depth": "partial",
+   "note": "Links are followed. Judged by reading, not run."
+  },
+  {
+   "module": "C7-OPS-006",
+   "depth": "partial",
+   "note": "README, script and guide say how to keep the firewall. Judged by reading, not run."
+  },
+  {
+   "module": "C7-OPS-007",
+   "depth": "partial",
+   "note": "The default log of Caddy is filtered too. Judged by reading, not run."
+  },
+  {
+   "module": "C8-OPS-001",
+   "depth": "partial",
+   "note": "install_root_for_exe walks the links; tested through the command on the path. Judged by reading, not run."
+  },
+  {
+   "module": "C8-OPS-002",
+   "depth": "partial",
+   "note": "Incomplete: the failed release stays after uninstall and blocks a new install. See C9-OPS-001. Judged by reading, not run."
+  },
+  {
+   "module": "C8-OPS-003",
+   "depth": "partial",
+   "note": ".unfinished-install mark, tested. Judged by reading, not run."
+  },
+  {
+   "module": "C8-OPS-004",
+   "depth": "partial",
+   "note": "record_release seen; see also C9-OPS-006. Judged by reading, not run."
+  },
+  {
+   "module": "C8-OPS-005",
+   "depth": "partial",
+   "note": "stop_service_and_hold clears its own manual stop. Judged by reading, not run."
+  },
+  {
+   "module": "PQ-069",
+   "depth": "partial",
+   "note": "The documented commands are present. Judged by reading, not run."
+  },
+  {
+   "module": "PQ-070",
+   "depth": "partial",
+   "note": "may_migrate takes the snapshot. Judged by reading, not run."
+  },
+  {
+   "module": "PQ-071",
+   "depth": "partial",
+   "note": "Same as OPS2-01. Judged by reading, not run."
+  },
+  {
+   "module": "PQ-072",
+   "depth": "partial",
+   "note": "Restart after a failure seen. Judged by reading, not run."
+  },
+  {
+   "module": "PQ-073, PQ-077, PQ-082",
+   "depth": "not_read",
+   "note": "Own checks listed beside this area; not verified here."
+  },
+  {
+   "module": "src/self_update.rs",
+   "depth": "full",
+   "note": "Non-test code; its unit tests were not read in full."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/supervisor.rs, src/server/shutdown.rs",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/legacy/",
+   "depth": "partial",
+   "note": "Non-test code of writer, share, protocol, inventory, adapter, cutover and import. Unit tests not read. The import, cutover and ingest code in service.rs was not read in full."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Start, stop, pause, shutdown, legacy events and login item only."
+  },
+  {
+   "module": "src/ipc/unix.rs, src/lifecycle.rs",
+   "depth": "partial",
+   "note": "State folder, lock and lifecycle file."
+  },
+  {
+   "module": "src/server/auth/tokens.rs, src/workers.rs",
+   "depth": "partial",
+   "note": "Only the renewal of credentials, for the restore."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": ".github/workflows/",
+   "depth": "full",
+   "note": "Not run."
+  },
+  {
+   "module": "Cargo.toml, build.rs, deny.toml",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "Cargo.lock, web/package-lock.json",
+   "depth": "partial",
+   "note": "By script: all Cargo sources are registries with checksums; all npm entries come from registry.npmjs.org with integrity, except 6 packages bundled inside @tailwindcss/oxide-wasm32-wasi. No advisories consulted."
+  },
+  {
+   "module": "scripts/release.py, scripts/verify.py, scripts/sprint_workflow.py",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "scripts/host_pilot.py, scripts/sync_agent_skills.py",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "docs/publishing.md, docs/release/",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "docs/guide/operator-reference.html, docs/digitalocean.md, docs/legacy-protocol.md",
+   "depth": "partial",
+   "note": "Restore, deployment and publication parts."
+  },
+  {
+   "module": "tests/self_update.rs, tests/installer.rs, tests/doctor.rs, tests/deploy.rs, tests/test_release.py, tests/backup.rs, tests/restore_regression.rs",
+   "depth": "partial",
+   "note": "Only the tests that belong to the fixes and findings."
+  },
+  {
+   "module": "review-context/changes.diff, review-context/baseline.md",
+   "depth": "skimmed",
+   "note": "One part of the diff (deploy/README.md); baseline.md not read."
+  }
+ ],
+ "checks_run": [
+  "Read and searched source, scripts, workflows, tests and documents with sed, grep, cat, awk and wc.",
+  "Read Cargo.lock and web/package-lock.json with a short script for sources, checksums and install scripts.",
+  "Parsed this report as JSON and compared its fields with the schema."
+ ],
+ "limitations": [
+  "No build, test, product run, network, git, docker or CI was used, as the brief requires. No finding was reproduced by running it.",
+  "C9-OPS-003 rests on my knowledge of Caddy and is only suspected.",
+  "Whether regression tests can fail was judged by reading, and not for every earlier finding.",
+  "No advisory database was consulted.",
+  "Some outputs were too long and were cut; the tool saved copies in a home directory, which were not opened.",
+  "Besides this report, one temporary script that wrote it was created in the rev/ folder and removed again."
+ ],
+ "release_blockers": []
+}

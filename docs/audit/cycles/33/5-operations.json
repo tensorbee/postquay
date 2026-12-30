@@ -1,0 +1,243 @@
+{
+ "summary": "The pending fixes in this area hold by reading. One small gap remains in the handling of failed reads for old shares. Nothing found blocks the release from the code read here; what only a live host, GitHub or macOS can show was not checked.",
+ "findings": [
+  {
+   "id": "C33-OPS-001",
+   "title": "A failed read of the role of an agent still counts as 'no role', so a message of an old share is left out without a later round",
+   "category": "reliability",
+   "location": "src/legacy/adapter.rs: role_for_agent (1912), recipient_role_for (1935), pending_publish_jobs (~2249-2263), published_manifest_digest (~2047-2060); src/legacy/cutover.rs: queue_messages_since",
+   "evidence": "role_for_agent ends its query with `.optional().ok()??`, so a database error becomes None, the same answer as an agent without a role. pending_publish_jobs then runs `if sender_role != Some(att.role.as_str()) { continue; }`, and `let Ok(recipient_role) = recipient_role_for(..) else { continue; }` also drops the errors that recipient_role_for does pass on. The function returns Ok without the message. service.rs hand_over calls legacy.missed(channel_id), which asks for a later round, only for Err. In queue_messages_since the same error arrives from enqueue_publication as legacy_role_map_conflict, the one code that is ignored there, and the rollback commits. published_manifest_digest returns Ok(None), so existing_matches says false and preflight_ingest answers Conflict.",
+   "reproduction": "By reading, not run. 1) A running channel is attached to an old share. 2) A local message is committed with its legacy_publish row 'pending'. 3) hand_over calls pending_publish_jobs; the main query works, the read of memberships in role_for_agent fails once (I/O error or no free file). 4) The result is Ok(empty list), missed() is not called, and nothing hands the message over until the next hand-over of the whole channel, such as a start or resume. The same single failure during queue_messages_since in a rollback leaves the message without a legacy_publish row for good.",
+   "root_cause": "LC29C-04, LC30C-01 and LC31C-02 made failed reads visible to the callers, but this helper returns Option and cannot tell a failed read from a missing role.",
+   "impact": "Rare. After one failed read a committed message stays pending until the next start or resume. After a rollback of a cutover it is not queued for the share at all, although the exported bundle holds it. A copy of an own published message can be reported as a conflict, and a send can be refused with the wrong reason legacy_role_map_conflict. No message is lost from the journal.",
+   "recommendation": "Return Result<Option<&'static str>, ErrorBody> from role_for_agent with journal_error for a failed read, and pass it on with `?` in all callers. In pending_publish_jobs and published_manifest_digest skip only legacy_role_map_conflict and an invalid parent, and return every other error.",
+   "tradeoffs": "A few more signatures change. A lasting read error then makes the channel try again on each round, as the other reads there already do.",
+   "verification": "Extend a_message_of_an_old_share_survives_a_failed_read: let only the read of memberships fail once, and expect pending_publish_jobs to return Err, the channel to be noted as missed, and the message to be handed over on the next round. Add the same failure to queue_messages_since and expect the rollback to fail as a whole.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Updates keep a restart journal, a snapshot and a replay floor, and refuse a rollback that would lose writes.",
+  "Stopping an old share is one step that returns to running when it cannot be written down.",
+  "Cutover compares digests, not only ids, and checks the share again right before activation.",
+  "Rollback bundles are written beside the target place, verified and then moved in."
+ ],
+ "coverage": [
+  {
+   "module": "C31-OPS-001",
+   "depth": "full",
+   "note": "Cause gone. After own publishes, resume and new messages tell_problems_again clears what was told, so a lasting problem is told at the next scan. The test covers it."
+  },
+  {
+   "module": "C32-OPS-001",
+   "depth": "full",
+   "note": "Cause gone. The service reports refused messages to the adapter, which repeats them with its own problems. The test expects 1, 0, 1 and can fail."
+  },
+  {
+   "module": "LC32C-01",
+   "depth": "full",
+   "note": "Cause gone. Stop reads first, writes in one transaction and starts the adapter again if that fails. The start side is right by reading and has no test of its own."
+  },
+  {
+   "module": "LC31C-04",
+   "depth": "full",
+   "note": "Detach is one transaction through stop_legacy_share."
+  },
+  {
+   "module": "LC29C-04, LC30C-01, LC31C-02",
+   "depth": "partial",
+   "note": "The described paths are repaired. One helper still swallows a failed read: C33-OPS-001."
+  },
+  {
+   "module": "C31-OPS-002",
+   "depth": "full",
+   "note": "Preview environment and publishing depend on a push event. Read only; not run on GitHub."
+  },
+  {
+   "module": "C30-OPS-001",
+   "depth": "full",
+   "note": "Only messages of the own role are queued and handed out."
+  },
+  {
+   "module": "C30-OPS-002",
+   "depth": "full",
+   "note": "An unreadable folder of the other side is reported and the scan is not counted."
+  },
+  {
+   "module": "C29-OPS-001",
+   "depth": "partial",
+   "note": "managed_program seen in the supervisor; the callers were not followed fully."
+  },
+  {
+   "module": "C27-OPS-002",
+   "depth": "full",
+   "note": "The update index is written before publishing, and unfinished copies are removed after an hour."
+  },
+  {
+   "module": "C26-OPS-001, C25-OPS-002",
+   "depth": "full",
+   "note": "Unfinished files are cleaned by both uninstallers and by the installer."
+  },
+  {
+   "module": "C26-OPS-002",
+   "depth": "full",
+   "note": "Publishing refuses when the published release_seq is not lower."
+  },
+  {
+   "module": "C25-OPS-001",
+   "depth": "full",
+   "note": "Private files are created private."
+  },
+  {
+   "module": "C23-OPS-001, C23-OPS-002, C22-OPS-001",
+   "depth": "full",
+   "note": "PATH block removed by bytes, chosen folder prepared, fingerprint checked before resume."
+  },
+  {
+   "module": "C17 to C21, OPS ids",
+   "depth": "full",
+   "note": "C17-OPS-001, C18-OPS-001, C19-OPS-001/002, C20-OPS-002, C21-OPS-001/002/003: described behaviour present in the code."
+  },
+  {
+   "module": "C16 OPS ids",
+   "depth": "not_read",
+   "note": "Not checked in this pass."
+  },
+  {
+   "module": "C5 to C15, OPS ids",
+   "depth": "partial",
+   "note": "The ids whose code is in the files listed below were compared with the code and are present: C5-OPS-001..010, C6-OPS-001..004 and 006..009, C7-OPS-001/002/003/006/007, C8-OPS-001..003, C9-OPS-002/003, C10-OPS-001..003, C11-OPS-001/003/004, C12-OPS-001/003, C13-OPS-002/004, C14-OPS-001/002, C15-OPS-001. Other numbers of these cycles were not checked."
+  },
+  {
+   "module": "OPS-01..10, OPS2-01..07, OPS3-01..04, OPS4-04/05",
+   "depth": "full",
+   "note": "Present by reading. The schema defaults of pilot-check (18) and release.py (20) equal the current schemas."
+  },
+  {
+   "module": "3SM30-01",
+   "depth": "full",
+   "note": "Unreadable leases are an error; malformed ones are ignored as the deployment guide says."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "All program code from line 540; the types and errors before it and the tests were not read."
+  },
+  {
+   "module": "src/self_update.rs",
+   "depth": "partial",
+   "note": "All program code; tests not read."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "partial",
+   "note": "Lines 230-920."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "partial",
+   "note": "Lines 1-895, macOS and Linux."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "partial",
+   "note": "Lines 60-1395."
+  },
+  {
+   "module": "src/lifecycle.rs",
+   "depth": "full",
+   "note": "No problem found."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "partial",
+   "note": "Lines 60-420. The Windows file was not read; Windows is not supported."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "partial",
+   "note": "Lines 1-420."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Program code to line 2660 and one test."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "Lines 60 to about 2280. The end of verify_staging, install_staging and the tests were not read."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "Program code from line 60; tests not read."
+  },
+  {
+   "module": "src/legacy/inventory.rs, protocol.rs",
+   "depth": "partial",
+   "note": "Inventory lines 1-420, protocol lines 1-330."
+  },
+  {
+   "module": "src/legacy/writer.rs, share.rs",
+   "depth": "partial",
+   "note": "Program code; tests not read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only channel start, stop, detach, freeze, old share events, ingest and rollback export."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": "Read, not run."
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "All templates, scripts and guides read; not run on a host."
+  },
+  {
+   "module": "scripts/",
+   "depth": "partial",
+   "note": "release.py, host_pilot.py and verify.py read; sprint_workflow.py, sync_agent_skills.py and the script tests not read."
+  },
+  {
+   "module": ".github/workflows/",
+   "depth": "full",
+   "note": "Both workflows read; not run."
+  },
+  {
+   "module": "build.rs, Cargo.toml, deny.toml",
+   "depth": "full",
+   "note": "No problem found."
+  },
+  {
+   "module": "Cargo.lock, web/package-lock.json",
+   "depth": "skimmed",
+   "note": "All Rust packages come from crates.io; all npm entries come from registry.npmjs.org and have an integrity value. No advisory lookup."
+  },
+  {
+   "module": "docs/publishing.md, docs/release/",
+   "depth": "full",
+   "note": "The release record says that its schema numbers are those of its date and names the current ones."
+  }
+ ],
+ "checks_run": [
+  "Read-only shell search and reading of the exported snapshot",
+  "Counted sources and integrity values in both lock files with grep",
+  "Checked that this report parses as JSON and has the fields of the schema"
+ ],
+ "limitations": [
+  "No build, test, linter, scanner, network or advisory lookup was run, as the brief requires. The finding is confirmed by reading only.",
+  "Release and preview workflows, the installer, the deployment scripts and the macOS and Linux service managers were not run.",
+  "Most tests of the area were not read, so for most older ids only the code was checked, not whether the test can fail.",
+  "Three long outputs were cut by the tool. Their saved copies lie in a home directory and were not opened; most of the material was read again in parts, but the rows of cycles 24-26 outside operations were not."
+ ],
+ "release_blockers": []
+}

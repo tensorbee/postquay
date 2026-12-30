@@ -1,0 +1,204 @@
+{
+ "summary": "The CLI and agent integration area is sound. The earlier fixes that I checked are in place, except that the escaping of printed JSON (CLI8-002) does not cover every command. Two optional improvements are reported; nothing blocks a release.",
+ "findings": [
+  {
+   "id": "CLI14-001",
+   "title": "Printed JSON and text of `skills` and `postquay server` still reach the terminal unescaped (CLI8-002 incomplete)",
+   "category": "agent integration / CLI output",
+   "location": "src/cli.rs, the `println!(\"{envelope}\")` that ends the skills command (compare print_failure and printable, about lines 3929-3946); src/skills.rs unified_diff (about 1268) and its `diff` field (about 667); src/cli/server_admin.rs `print` (about 361-371)",
+   "evidence": "CLI8-002 introduced `printable`, because the JSON writer leaves DEL, C1 controls (U+0080-U+009F) and bidi controls as they are. It is applied to service answers, refusals and `connect`. The success envelope of the skills commands is printed with a plain println!, and the plan's `diff` field holds lines of the SKILL.md already in the project (read with from_utf8_lossy, no filtering). server_admin's `print` does the same for both its JSON and its human text, without `shown`; people::clean_name refuses char::is_control but not bidi controls, although sessions::label_is_invalid refuses both.",
+   "reproduction": "By reading, not run. (1) A cloned project holds .claude/skills/postquay/SKILL.md that differs from the bundled one and contains U+009B or U+202E. `postquay skills plan --host claude-code --project . --json` in a terminal prints the diff with those characters raw. (2) An administrator makes a script key in the web app with a label containing U+202E; the operator runs `postquay server key list` and the rest of that row is shown in reversed order.",
+   "root_cause": "Escaping is done at some print sites instead of in one function that every envelope goes through.",
+   "impact": "A repository that somebody else wrote can influence the display of the command meant for inspecting it before an install. Terminals that act on C1 controls may move the cursor or erase text; bidi controls reorder text. For the server commands the author must already be an administrator and only bidi controls get through. No data changes and no command is run.",
+   "recommendation": "Print every envelope through one helper that applies `printable`, including skills, legacy inventory, backup, update, doctor and server_admin; pass names and labels in the human text of server_admin through `shown`. Optionally let clean_name refuse the same bidi overrides as label_is_invalid.",
+   "tradeoffs": "The JSON means the same after escaping. Refusing bidi marks in names could reject some legitimate right-to-left names, so escaping at output is the safer choice.",
+   "verification": "A test that runs `skills plan --json` on a temporary project whose SKILL.md contains U+009B and U+202E, and asserts that neither occurs in stdout and that the parsed diff still has them; a similar one for `server key list`.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI14-002",
+   "title": "Refused wake host recommends `all`, which wake also refuses, and docs/agents.md names another code; `channel reattach` is documented without `--yes`",
+   "category": "CLI contracts / documentation",
+   "location": "src/wake.rs configure (about 431-434); src/domain.rs ErrorBody::unsupported_host (about 1190); docs/agents.md lines 74 and 96",
+   "evidence": "wake::configure answers a host outside HOSTS (five names, no `all`) with ErrorBody::unsupported_host, whose text was written for `skills`: \"Unknown host. Use codex, antigravity, opencode, claude-code, omp or all.\" docs/agents.md line 96 says that an unsupported host is `invalid_request`; the code is `unsupported_host` (both exit 2). Line 74 gives `channel reattach --profile NAME --channel NAME [--root PATH] [--agent NAME] --json` without `[--yes]`, while channel_reattach refuses a --json or non-terminal run without --yes; the help text is right.",
+   "reproduction": "By reading, not run. `postquay wake configure --binding UUID --enable --host cursor --launcher /bin/true --yes --json` answers `unsupported_host` and suggests `all`; the same command with `--host all` gets the same answer. The reattach line as documented answers `confirmation_required`.",
+   "root_cause": "The wake command reuses an error body of the skills command, and the contract document was not updated with the commands.",
+   "impact": "A person follows the advice and is refused again; a script written from the document tests for a code that is never sent, or stops at a missing confirmation. Nothing is changed or lost.",
+   "recommendation": "Give the wake refusal its own description without `all` (keep the code), write `unsupported_host` in docs/agents.md line 96 and add `[--yes]` to the reattach line.",
+   "tradeoffs": "None of note; the code and exit status stay as they are.",
+   "verification": "Extend a wake configure test: `--host all` answers `unsupported_host`, exit 2, with a description that does not offer `all`. Read the two document lines again.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One table decides exit codes for the CLI and the service.",
+  "Operator commands are refused inside an agent session at the router.",
+  "Wake launches use a fixed program without a shell, take turns per folder and are asked to end before they are killed.",
+  "Commands in the guide and the skills are checked against the help by a test."
+ ],
+ "coverage": [
+  {
+   "module": "CLI13-001",
+   "depth": "full",
+   "note": "wake::supervise holds a launch while a running entry has the same binding or the same cwd; the document says a tool started by hand is not seen. two_bindings_of_one_folder_take_turns would fail without the cwd condition. Nested folders are separate by design of the comparison."
+  },
+  {
+   "module": "CLI13-002",
+   "depth": "full",
+   "note": "legacy attach, import and rollback-export make the folder absolute; adapter.rs and import.rs refuse a relative one. a_relative_share_is_refused covers the service side, not the command side."
+  },
+  {
+   "module": "CLI13-003",
+   "depth": "full",
+   "note": "channel_reattach uses the current folder and prints it; tests/detach.rs runs it without --root and checks data.root."
+  },
+  {
+   "module": "CLI12-001",
+   "depth": "full",
+   "note": "stop_closed looks at the channel state; test present."
+  },
+  {
+   "module": "CLI12-002 / CLI11-003",
+   "depth": "full",
+   "note": "SIGTERM to the group, then kill after two seconds, also on shutdown; the test covers cancel and stop."
+  },
+  {
+   "module": "CLI11-001 / CLI11-002",
+   "depth": "full",
+   "note": "waits, running check and coalescing in place; tests/wake.rs an_agent_at_work_is_neither_doubled_nor_forgotten read."
+  },
+  {
+   "module": "CLI11-004",
+   "depth": "full",
+   "note": "Help text corrected."
+  },
+  {
+   "module": "LC13-01",
+   "depth": "full",
+   "note": "had_its_launch guard in wake.rs; service side of `replayed` not traced."
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "full",
+   "note": "Command makes the export folder absolute, service refuses a relative one."
+  },
+  {
+   "module": "LC12B-002 / LC13B-02",
+   "depth": "full",
+   "note": "bindings::reattach falls back to the only own agent. In tests/detach.rs the row set to NULL is overwritten with another name before the command runs, so only the renamed case is exercised; both take the same branch."
+  },
+  {
+   "module": "LC13-03",
+   "depth": "partial",
+   "note": "standard_id is used by discard, resubmit and one receipt path; test bodies not read."
+  },
+  {
+   "module": "SC13-001",
+   "depth": "not_read",
+   "note": "Service side of joining again not traced."
+  },
+  {
+   "module": "WT13-03",
+   "depth": "full",
+   "note": "self update pins the version that was confirmed."
+  },
+  {
+   "module": "CLI-001, CLI-004 to CLI-012",
+   "depth": "full",
+   "note": "Each seen in the code as described in the findings record; those marked there as without a test still have none that I looked for."
+  },
+  {
+   "module": "CLI-002 / LC-007",
+   "depth": "full",
+   "note": "bindings::roster columns and tuple agree; the test checks origin and binding_count."
+  },
+  {
+   "module": "CLI-003",
+   "depth": "full",
+   "note": "skills_name_only_commands_that_exist checks path and flags against the help."
+  },
+  {
+   "module": "CLI6-006 / CLI8-002",
+   "depth": "full",
+   "note": "Fixed for service answers and refusals, incomplete elsewhere: CLI14-001."
+  },
+  {
+   "module": "CLI7-001",
+   "depth": "full",
+   "note": "The service passes on a web link only when is_web_page accepts it, so `web --print` is covered too."
+  },
+  {
+   "module": "CLI2-005, CLI2-007, CLI3-003, CLI3-004, CLI4-001, CLI5-001, CLI5-002, CLI5-005, CLI6-001, CLI6-002, CLI6-004, CLI6-005, CLI6-008, CLI7-005, CLI9-001, CLI9-002, CLI10-002 to CLI10-004, ARCH11-002",
+   "depth": "full",
+   "note": "Fixes seen in the current code; not every regression test was read."
+  },
+  {
+   "module": "src/cli.rs",
+   "depth": "full",
+   "note": "Read including its tests."
+  },
+  {
+   "module": "src/cli/onboard.rs, src/cli/server_admin.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/skills.rs, src/main.rs, src/session.rs, src/wake.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "skills/, prompts/README.md, README.md",
+   "depth": "full",
+   "note": "Read, with both openai.yaml files."
+  },
+  {
+   "module": "docs/agents.md",
+   "depth": "full",
+   "note": "Read and compared with the parsers; not every sentence about server behaviour was checked."
+  },
+  {
+   "module": "docs/guide/index.html, docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Text extracted from the HTML was read, except the last lines of the operator reference; images and layout not looked at."
+  },
+  {
+   "module": "src/domain.rs, src/contract.rs, src/names.rs",
+   "depth": "partial",
+   "note": "Error table, contract and names read; part of domain.rs not."
+  },
+  {
+   "module": "src/service.rs, src/bindings.rs, src/client/, src/server/people.rs, src/legacy/",
+   "depth": "partial",
+   "note": "Only the paths that the commands above lead to."
+  },
+  {
+   "module": "tests/wake.rs, tests/detach.rs, tests/guide.rs",
+   "depth": "partial",
+   "note": "The tests named here."
+  },
+  {
+   "module": "src/ipc/, src/self_update.rs, src/doctor.rs, other tests, review-context/changes.diff",
+   "depth": "not_read",
+   "note": "Outside the traced paths, apart from searches."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the sources, tests and documents listed under coverage.",
+  "Parsed this report as JSON after writing it."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires: no tests, no product, no network. Every reproduction is from reading the code.",
+  "changes.diff was not opened; the current code was read instead.",
+  "How a given terminal treats C1 and bidi controls was not tried."
+ ],
+ "release_blockers": []
+}

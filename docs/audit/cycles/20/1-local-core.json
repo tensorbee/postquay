@@ -1,0 +1,198 @@
+{
+  "summary": "Pass 1-local-core of cycle 20, first half: src/messages.rs and src/service.rs (non-test code) and the earlier findings that concern them. The delivery paths (stage, publish, uncertain outcomes, queue passes, resubmit, holds, uploads, stop) are sound in the code as read, and the earlier fixes checked here are in place. One defect needs a change: a thread can be fetched back into a detached channel, also after its local copy was removed with --remove-cache. Everything was judged by reading; nothing was built or run.",
+  "findings": [
+    {
+      "id": "LC20-01",
+      "title": "history retrieve stores messages in a detached channel again, also after --remove-cache",
+      "category": "functional correctness / data removal",
+      "location": "src/service.rs history_channel_refusal (about line 13035), history_retrieve_command (12841) and the HistoryRetrieve arm of resolve_deferred (17631); src/sync.rs rehydrate_thread (2459)",
+      "evidence": "history_channel_refusal, used both when the command starts and when its answer arrives, checks only channel_purged and history_membership_revoked. rehydrate_thread checks nothing about the channel, inserts every event of the thread through insert_message, and that writes events, messages and message_attachments rows. A detached channel is still found by resolve_channel, and detach leaves the server membership and the profile sign-in alone. The other paths that bring content in do check: apply_events_page and apply_snapshot_page return early for channel_detached, the ingest has a Detached result, download progress is ignored, and a finished file download answers channel_detached (PendingHydration::gone). The detach command checks being_sent for sends but not a running retrieval, which the worker may spend up to 40 seconds on (RETRIEVE_TIME). The comment at history_channel_refusal explains the same race for a purge.",
+      "reproduction": "By code trace, not executed. (A) 1. Join a shared channel that has a thread. 2. postquay channel detach --profile P --channel C --remove-cache --yes; the reply says cache_cleared: true and the messages are gone. 3. postquay history retrieve --profile P --channel C --thread T while signed in. known is false, so after_seq is 0, the server still answers because the membership remains, and rehydrate_thread inserts the thread. (B) Without a later command: start history retrieve for a long thread, run the detach with --remove-cache while the worker still reads pages; the answer is applied after the removal.",
+      "root_cause": "The refusal for local history commands was written for purge and revoked membership (F-045) and does not include the detached state of F-039.",
+      "impact": "Message text returns to a computer after the person was told that the local copy was removed, while the channel still carries cache_cleared_at. In case B nobody asked for it after the removal. A second detach --remove-cache is refused with channel_detached, so the full removal needs a reattach first; history apply can remove only eligible threads. Bounded to one thread for each retrieval, and the reader is still a member on the server.",
+      "recommendation": "Refuse a detached channel with channel_detached in history_retrieve_command and again in the HistoryRetrieve arm before rehydrate_thread. Do it for retrieval only, or add a separate check: local preview, apply and policy may stay available on a detached channel whose cache was kept.",
+      "tradeoffs": "Somebody who kept the cache of a detached channel can no longer bring back a trimmed thread before reattaching. docs/agents.md, docs/removal.md and docs/retention.md should name the new refusal.",
+      "verification": "A test that detaches with remove_cache and then calls history_retrieve expects channel_detached and no rows in messages. A second one resolves a prepared HistoryRetrieved report after the detach and expects the same. Both must fail on the current code.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "A send in doubt is never turned into failed by a later refusal: mark_refused leaves uncertain rows alone, and a timed-out or panicked publish becomes uncertain and is reconciled by its receipt.",
+    "Resubmit reads the barriers again after the server was asked, keeps the operation ID, and commits only if the row is still there.",
+    "Sync answers are applied only when their epoch is current, and retirement pages gate replay and ingest until a complete page was applied.",
+    "Remote work is bounded for each profile and in all, and refusals for lack of places come before any row is changed."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs",
+      "depth": "full",
+      "note": "All non-test code (lines 1 to 4151) read. Tests only searched by name."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "full",
+      "note": "Non-test code (lines 1 to 21658) read. The long, uniform operator command functions (coordination, transitions, duties, lifecycle) were read more quickly than the delivery paths. The tests after line 21659 were searched by name, and few were read."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Only rehydrate_thread and insert_message, to follow a call."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Only channel resolution, detach, export, reattach, validate_session_context and set_observed_lifecycle, to follow calls. Belongs to the other half."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Only the local preview, the due policies and the removal of rows, to follow the local trim."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Only submit, stop, the start of run_worker and the HistoryRetrieve job."
+    },
+    {
+      "module": "src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Only is_attached, messages_on_share and has_pending_publication."
+    },
+    {
+      "module": "Smaller files of the area",
+      "depth": "not_read",
+      "note": "profiles, ipc, journal, claims, spool and the others are for the other reviewer. LC-001, LC-002, LC-007, LC-009, LC-011 and LC19B-01 were not verified as a whole here."
+    },
+    {
+      "module": "LC-003",
+      "depth": "full",
+      "note": "An upload that loses its sign-in ends and keeps its progress; it goes on only when the profile can send. A named regression test exists."
+    },
+    {
+      "module": "LC-004",
+      "depth": "full",
+      "note": "Checksums run on the file threads and the request runs again with their results. A named regression test exists."
+    },
+    {
+      "module": "LC-005",
+      "depth": "full",
+      "note": "A send without an answer is marked uncertain and its profile is reconciled. A named regression test exists."
+    },
+    {
+      "module": "LC-006",
+      "depth": "full",
+      "note": "Limits are checked before rows change. The ledger says that it has no test of its own."
+    },
+    {
+      "module": "LC-008",
+      "depth": "full",
+      "note": "The roster result counts bindings by local_channel_id. No test of its own, as the ledger says."
+    },
+    {
+      "module": "LC-010",
+      "depth": "full",
+      "note": "The limit counts running uploads and the places of each profile. No test of its own, as the ledger says."
+    },
+    {
+      "module": "LC-012",
+      "depth": "full",
+      "note": "Stopping settles pending work, answers waiting callers and stops the workers."
+    },
+    {
+      "module": "PQ-005",
+      "depth": "full",
+      "note": "complete_progress is limited to one manifest index."
+    },
+    {
+      "module": "PQ-006",
+      "depth": "full",
+      "note": "An upload no longer needs the session of the command that began it."
+    },
+    {
+      "module": "PQ-007",
+      "depth": "full",
+      "note": "A repeated local reply or resolution returns its receipt. For a shared channel seen as archived, validate_session_context refuses the session before the lookup in stage_remote, so the order of checks there has no effect of its own."
+    },
+    {
+      "module": "PQ-008",
+      "depth": "full",
+      "note": "The service accepts lease_id and fencing for replies on shared channels."
+    },
+    {
+      "module": "PQ-063",
+      "depth": "full",
+      "note": "resubmit_commit refuses when it did not take exactly one row."
+    },
+    {
+      "module": "LC3-04",
+      "depth": "full",
+      "note": "Detach refuses while a send is on its way. It does not look at a running retrieval, see LC20-01."
+    },
+    {
+      "module": "LC17-01",
+      "depth": "full",
+      "note": "A repeated send is refused as being_sent, and mark_refused keeps a send in doubt. Named regression tests exist."
+    },
+    {
+      "module": "LC18-01",
+      "depth": "full",
+      "note": "Typed IDs go through standard_id or optional_uuid in every command read. The named test covers the helpers and the evidence list."
+    },
+    {
+      "module": "LC18B-02",
+      "depth": "partial",
+      "note": "The conflict answer keeps the first request and names channel list --all. The worker side was not followed."
+    },
+    {
+      "module": "LC19-01",
+      "depth": "full",
+      "note": "resolve_legacy_channel prefers the local channel and falls back only when there is none. The two named tests exist."
+    },
+    {
+      "module": "LC19-02",
+      "depth": "full",
+      "note": "Both ticket fields, the session launch and the session revoke use standard_id. The ticket fields have no test, as the ledger says."
+    },
+    {
+      "module": "SC18-001",
+      "depth": "partial",
+      "note": "The removed field and the --open filter were read in messages.rs; the terminal view was not."
+    },
+    {
+      "module": "SC18-003",
+      "depth": "full",
+      "note": "An upload that may have been sent ends as uncertain. A named regression test exists."
+    },
+    {
+      "module": "SC17-001",
+      "depth": "partial",
+      "note": "The service side of session_closed was read, the worker side was not."
+    },
+    {
+      "module": "ARCH17-001",
+      "depth": "full",
+      "note": "The limits of 16 for one profile and 48 in all are applied by the background schedulers."
+    },
+    {
+      "module": "ARCH19-001",
+      "depth": "full",
+      "note": "Lapsed leases end here and renewals take places like other work. Both named tests exist."
+    }
+  ],
+  "checks_run": [
+    "Read the brief, the schema and the ledger files in review-context",
+    "Read the source files with sed and awk as listed in coverage",
+    "Searched the sources and tests with grep for guards, callers and the regression tests named in the ledger",
+    "Parsed this report with python3 -I -m json.tool"
+  ],
+  "limitations": [
+    "Nothing was built, run or tested, as the brief requires. LC20-01 is confirmed by tracing the code, not by an execution.",
+    "Regression tests were mostly checked by their existence and name. Whether each one can fail was not established by running or mutating code.",
+    "No measurements were made."
+  ],
+  "release_blockers": []
+}

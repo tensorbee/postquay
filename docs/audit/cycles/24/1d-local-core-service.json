@@ -1,0 +1,148 @@
+{
+ "summary": "Lines 13036-21837 of src/service.rs were read in full, and the calls that mattered were followed into claims, sync, workers and the server's claims. The three fixes of LC23D hold for the cases they name. Two gaps remain: the local hold of an external action is never lifted when the server already knows the action as completed or settled (P3), and a change that times out does not name its operation (P4). Nothing was run.",
+ "findings": [
+  {
+   "id": "LC24D-01",
+   "title": "An action the server already knows as completed or settled blocks its message on this computer for good",
+   "category": "Functional correctness / recovery (domains 1, 2, 5); incomplete fix of LC23D-01 and LC23D-02",
+   "location": "src/service.rs:17381-17430 (resolve_deferred, DeferredKind::EffectResolve); src/service.rs:13909 (claim_command, uncertain_blocks); src/claims.rs resolve_effect, uncertain_blocks, mark_interrupted_uncertain",
+   "evidence": "claim_command refuses with effect_uncertain from the local row alone (13909) and does not ask the server. A local row leaves 'uncertain without resolution' only when EffectResolve gets EffectResolved, or not_found (17406-17429). Server resolve_effect (src/server/claims.rs, 'if phase != PHASE_UNCERTAIN || resolution.is_some()') answers invalid_effect_state both when the effect is 'completed' there and when somebody else resolved it. That code falls into the general arm, which only passes the error on and leaves the local row. A search for all writers of claim_effect_intents found no other path that brings the server's state here: background_effect_reports sends 'uncertain', only under an active lease, and is refused by allowed_transition for a completed effect; the uncertain_effects list of the coordination view is not applied to the journal.",
+   "reproduction": "By reading, not run. A, one computer: an agent records intent and started, then effect_record phase=completed. The server commits, but the answer is lost, or the service stops before resolve_deferred runs, so the local phase stays 'started'. The service restarts (mark_interrupted_uncertain at 429), or the lease ends before a repeat: the local row becomes 'uncertain'. effect_record is now refused once the lease has ended (lease_expired), effect_resolve reaches the server and returns invalid_effect_state every time, and claim for that message is refused here with effect_uncertain for ever. B, two computers, possible from the command line since the fix of LC23D-02: computer 1 holds an uncertain effect, a channel administrator settles it from computer 2, and computer 1 keeps refusing the claim and gets invalid_effect_state for every resolve.",
+   "root_cause": "The local hold is a projection of the server row, but only two of the server's possible answers update it. invalid_effect_state does not say which state the effect is in, so the service cannot use it.",
+   "impact": "No agent on this computer can claim that message again, although the server would grant it. The thread is also protected from local cleanup for ever (src/retention.rs:686, effects_uncertain). The only way out found is removing the cache of the channel. No message is lost and other computers are not affected.",
+   "recommendation": "Let the server name the state in the refusal (phase and resolution, as details of invalid_effect_state), and let the EffectResolve arm store it: a completed effect sets the local phase to completed, a settled one stores its resolution. Return the server's settled result or a clear error, but end the local hold in both cases.",
+   "tradeoffs": "A small addition to one server error and its parser. An older server gives no details, so the present behaviour stays there. Treating every invalid_effect_state as settled would be simpler but wrong, because an effect under a live lease gets the same code.",
+   "verification": "Extend an_action_the_server_does_not_know_can_be_settled: with a local 'uncertain' row, answer EffectResolve with invalid_effect_state plus details phase=completed, and then plus resolution=not_started; uncertain_blocks must become false. With phase=started it must stay true. Add a server test that the refusal carries these details.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC24D-02",
+   "title": "A change that runs into the 75 s limit does not name the operation ID that the service made for it",
+   "category": "Contract / recovery (domains 1, 5); same class as LC23D-03",
+   "location": "src/service.rs:18656-18676 (remote_timeout), called at 980 and 6564 (keep_for_a_late_result)",
+   "evidence": "LC23D-03 added the operation ID to the answer for WorkerOutcome::Failed(Uncertain). The other way to get no answer is the deadline. remote_timeout builds service_unavailable with may_have_happened only, although CoordinatorTransition, TransitionApply, AccountLeave, HistoryTrim, HistoryCancel, HistoryPolicy, LifecycleAction and PurgeApprove carry an operation_id in the DeferredKind. For the commands read in this range (transition, transition_apply, grant, policy, trim, cancel, archive, restore, purge and purge approval) the service makes this ID itself with Uuid::new_v4, so the caller cannot know it. docs/agents.md promises for these: 'an unsettled outcome exits 7 uncertain_outcome carrying operation_id, which agent receipt OPERATION_ID then settles'; docs/removal.md promises the same for the channel lifecycle.",
+   "reproduction": "By reading, not run. The server or a proxy accepts connections but does not answer. One earlier job of the same profile, for example a fetch, holds the worker for up to 30 s (HTTP_TIMEOUT). Then `postquay agent transition` or a history trim is sent: 30 s for the change and 30 s for the receipt lookup in settle_mutation. Together that is more than WORKER_RESULT_TIMEOUT (75 s), so keep_for_a_late_result answers first. The later result, which may have the ID, has no connection left.",
+   "root_cause": "The timeout answer is made from the kind alone and ignores the operation ID that the kind holds.",
+   "impact": "The caller is told to check before repeating but does not get the one value that would let it check with the receipt command. The change is not lost and no state is wrong.",
+   "recommendation": "In remote_timeout, attach operation_id for every kind that carries one. If the documented contract is to hold in full, also use uncertain_outcome for the kinds that have a receipt, as Publish does.",
+   "tradeoffs": "Adding the ID changes nothing for existing callers. Changing the code would move the exit status from 4 to 7 for these cases, which matches the documentation but is visible to scripts.",
+   "verification": "Extend a_change_that_timed_out_says_that_it_may_have_happened: for each of the listed kinds remote_timeout(kind).operation_id equals the ID in the kind.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Every journal write for a deferred command happens on the service thread, in one exhaustive match over the kinds.",
+  "changes_the_server has no default arm, so a new kind must be classified.",
+  "Queued messages are not replayed before the tombstone and retirement checks are done, and an operation that is on its way is not started a second time.",
+  "Pages planned before a repair, a detach or a newer retention revision are discarded instead of applied."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs lines 13036-21837",
+   "depth": "full",
+   "note": "Read completely, in pieces."
+  },
+  {
+   "module": "src/service.rs other lines",
+   "depth": "partial",
+   "note": "Read 940-1070, 1130-1165 and 6480-6650, and these test ranges: 23140-23260, 23860-24060, 30940-31060, 31122-31167, 32750-32830. The rest was only searched."
+  },
+  {
+   "module": "src/claims.rs",
+   "depth": "partial",
+   "note": "Product code up to its tests."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "SyncRuntime, lines 270-890; the rest was only searched."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Lease, effect, coordination and lifecycle requests, mutation_with_recovery and the start of settle_mutation, the job queue; the rest was not read."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "partial",
+   "note": "Lines 500-625 and 1280-1620, and the test at 2796."
+  },
+  {
+   "module": "src/retention.rs, src/attachments.rs",
+   "depth": "skimmed",
+   "note": "Only the statements that use claim_effect_intents."
+  },
+  {
+   "module": "src/journal.rs, src/messages.rs, src/bindings.rs, src/domain.rs, src/contract.rs, src/ipc/, src/spool.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Not part of this pass; searched for single names and constants only."
+  },
+  {
+   "module": "LC23D-01",
+   "depth": "full",
+   "note": "The refusal of a record ends the lease here (end_refused_lease), and effect_resolve reaches the server in the phases intent and started. The tests assert the hold and the way to the server, and can fail. One case is left: LC24D-01."
+  },
+  {
+   "module": "LC23D-02",
+   "depth": "full",
+   "note": "An unknown effect is sent on with the agent that asks, and the server requires an administrator or the recorder. The test covers 'elsewhere'. The computer that recorded the effect does not learn of the decision: LC24D-01."
+  },
+  {
+   "module": "LC23D-03",
+   "depth": "full",
+   "note": "HistoryPolicy names its operation after an uncertain outcome, and the test compares the whole error. The timeout answer does not: LC24D-02."
+  },
+  {
+   "module": "LC23-01",
+   "depth": "full",
+   "note": "background_queue_reconcile skips an operation in being_sent and plans a later pass, being_sent is refilled just before it, and deliver_staged and the resubmit check it too. The test asserts the skip and the later pass."
+  },
+  {
+   "module": "LC21C-01",
+   "depth": "partial",
+   "note": "Duty and override name the operation after an uncertain outcome; rename, assignment and device label use change_failure_body. The worker side of duty and override was not read again."
+  },
+  {
+   "module": "LC21C-02",
+   "depth": "full",
+   "note": "A released lease and the same resolution again go to the server; both tests assert this."
+  },
+  {
+   "module": "LC21-01",
+   "depth": "partial",
+   "note": "The Publish arm uses mark_refused and plans a receipt check when it reports doubt. mark_refused itself, in messages.rs, was not read."
+  },
+  {
+   "module": "LC22C-01",
+   "depth": "partial",
+   "note": "An expired row is only asked about and never replayed (prepare_queue_entries). The part in messages.rs was not read."
+  },
+  {
+   "module": "LC6-02",
+   "depth": "full",
+   "note": "not_found settles a local uncertain effect. invalid_effect_state does not: LC24D-01."
+  },
+  {
+   "module": "LC5-02",
+   "depth": "full",
+   "note": "forget_effect removes a new intent when the job could not be submitted."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search only. No build, test or program was run."
+ ],
+ "limitations": [
+  "Both findings were traced in the code and not reproduced by running it.",
+  "changes.diff was not opened; the fixes were judged in the current code.",
+  "Performance was not measured."
+ ],
+ "release_blockers": []
+}

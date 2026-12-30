@@ -1,0 +1,433 @@
+{
+ "summary": "The area is sound: no critical, major or material defect was found in identity, authorisation, browser sessions or deletion. Of the earlier fixes checked, one is incomplete: 4SS10-002 does not cover the secrets of script keys that are exchanged again and again (4SS11-001). The other four findings are minor: a script key ended by reuse detection is shown as live, a replaced browser session outlives signing out, and two places where the documents do not match the server. Everything was established by reading; nothing was run.",
+ "findings": [
+  {
+   "id": "4SS11-001",
+   "title": "Expired refresh secrets from script keys are still kept for ever (4SS10-002 is incomplete)",
+   "category": "data retention / resource growth",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "location": "src/server/auth/tokens.rs remove_expired (about 784-808) and issue_credentials; src/server/people.rs exchange_key (about 747-818); src/server/schema/018_transfer_index.sql (refresh_used_by_expiry)",
+   "evidence": "remove_expired deletes refresh credentials only WHERE consumed_at IS NOT NULL AND expires_at < limit. exchange_key calls issue_for_account, which inserts a new refresh_credentials row on every exchange of the key. A secret that is never used to refresh keeps consumed_at NULL, so it never matches. The comment says 'The last secret of each computer stays', but one script device collects one such row per exchange, not one in total. No other DELETE of refresh_credentials was found in the server code that was read.",
+   "reproduction": "1. Make a script key. 2. Exchange it at POST /v1/auth/exchange (or run `postquay connect --key-stdin` on a fresh runner) once per job, and let each job end before it has to refresh. 3. Let the secrets expire (at the refresh lifetime, or earlier at the end of the key) and wait more than a day. 4. Exchange again, which calls remove_expired. The access tokens go; every old refresh_credentials row stays. Traced in the code, not executed.",
+   "root_cause": "The rule equates 'not consumed' with 'the last secret of this computer'. That holds for a computer that connects once and rotates, but not for a key that is exchanged repeatedly.",
+   "impact": "Slow, unbounded growth of the table and of backups for automated use: one row per job, for example about 105,000 a year at one exchange every five minutes. The rows hold hashes only, and expired secrets are refused, so access is not affected.",
+   "recommendation": "Also remove expired, unconsumed rows that are not the newest of their device and organisation, or simply those with key_id IS NOT NULL: the script key row itself still says why access ended. Keep the limit per call and give the new condition an index that serves it.",
+   "tradeoffs": "A script that presents a very old secret would get invalid_token instead of token_expired. The key can be exchanged again in either case.",
+   "verification": "Extend what_ran_out_long_ago_is_removed: exchange one key 80 times on successive days with a 3-day refresh lifetime and assert that the number of refresh_credentials rows stays bounded. It must fail on the present code.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "4SS11-002",
+   "title": "A script key ended by reuse detection is still listed as working, and 'Turn off' does nothing",
+   "category": "authorization state / correctness",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "location": "src/server/auth/tokens.rs refresh, revoke_grant, revoke_device_credentials; src/server/people.rs list_keys, revoke_key; src/server/tenancy.rs revoke_device_transaction (early return for 'revoked'); src/server/web/api.rs list_keys; src/cli/server_admin.rs KeyList",
+   "evidence": "On reuse of a refresh secret, refresh calls revoke_grant and revoke_device_credentials. These change device_org_grants, refresh_credentials, access_tokens, web_sessions and web_links, but not script_keys. exchange_key then refuses the key, because it also reads g.revoked_at. list_keys reads only k.revoked_at, so the web page and `postquay server key list` still show the key as live. revoke_key goes through revoke_device_transaction, which returns Ok(()) as soon as the grant is 'revoked', before it updates script_keys.",
+   "reproduction": "1. Exchange a script key and refresh its secret twice. 2. Present the first, consumed secret again in a way that counts as reuse. The device grant is revoked. 3. Exchange the key: device_revoked. 4. Open Computers in the web app: the key is listed with its expiry date. 5. Turn it off: the server answers success, and the key is still listed after a reload. Traced in the code, not executed.",
+   "root_cause": "Reuse detection revokes the grant without the script key, and the shared revocation treats a revoked grant as proof that everything else was ended.",
+   "impact": "The state shown is wrong at the moment a possibly stolen credential has been detected: an administrator sees a live key that cannot be turned off, while the script fails. Access itself stays closed.",
+   "recommendation": "Set script_keys.revoked_at in the reuse path, in the same transaction. For keys already in this state, let revoke_key set revoked_at itself before it calls the device revocation, or let list_keys use COALESCE(k.revoked_at, d.revoked_at, g.revoked_at) as exchange_key does.",
+   "tradeoffs": "Using COALESCE in the list needs no data change and repairs old rows too. Revoking the key row is clearer in the database.",
+   "verification": "A test that exchanges a key, triggers reuse, and asserts that list_keys reports the key as revoked; and one that calls revoke_key after that and asserts the same.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "4SS11-003",
+   "title": "A browser session that is replaced stays valid after the person signs out",
+   "category": "session management",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "location": "src/server/web/api.rs confirm_password (about 606-621) and sign_out; src/server/web/sessions.rs sign_in_with_password, open_for_password, new_session, sign_out",
+   "evidence": "confirm_password opens a new session with sign_in_with_password and replaces the cookies. It does not pass on the session that made the request, and new_session only deletes expired rows. sign_out revokes only the row with the hash of the current cookie. The earlier session therefore stays valid until its own expiry, up to 7 days. Changing the password, and ending the browser entry on the Computers page, do end all of them.",
+   "reproduction": "1. Sign in with a password and keep a copy of session cookie A. 2. After ten minutes start something that asks for the password again and confirm it; the browser now holds cookie B. 3. Sign out. 4. A request with cookie A is still accepted by sessions::lookup, because its row has no revoked_at. Traced in the code, not executed.",
+   "root_cause": "Confirming a sign-in is implemented as an additional sign-in, not as a renewal of the existing session.",
+   "impact": "Limited. The cookie is HttpOnly, Secure and SameSite=Strict, so the attacker must already have copied it. Signing out then does not end that copy as the person would expect, and the person has no sign that another session is left.",
+   "recommendation": "Give the confirmation the current session hash and set revoked_at on that row in the transaction that creates the new session. Do the same where a signed-in browser opens another session for the same person.",
+   "tradeoffs": "Another tab that still sends the old CSRF value must pick up the new one. The cookies are shared by the tabs and are replaced today as well, so this case already exists.",
+   "verification": "A test that signs in, confirms the password, signs out, and asserts that lookup refuses both the first and the second session.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "4SS11-004",
+   "title": "The key design says an administrator cannot see a private channel, but one can invite themselves into it",
+   "category": "documentation of a trust boundary",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "location": "docs/hld/17-keys-and-web-app.md ('Being an administrator does not reveal the messages in a private channel') and its Limits; docs/hld/16-development-backlog.md line 505; src/server/membership.rs create_invitation (629-) and require_channel_admin (1650-1663)",
+   "evidence": "create_invitation asks for require_channel_admin, which returns Ok for any organisation administrator, member of the channel or not. The intended account only has to be an active member of the organisation; it may be the caller. The caller can then redeem the invitation. If the channel's history policy is 'full', the new member reads from the first message. The test a_channel_member_who_is_not_admin_is_forbidden_but_an_org_admin_may_manage shows that an outside organisation administrator may invite, so this is deliberate, but neither the sentence above nor the Limits section says it.",
+   "reproduction": "1. As an organisation administrator who is not in private channel C and knows its ID, POST /v1/channels/{C}/invitations with your own account_id. 2. Redeem the returned link. 3. Read the channel. The channel receives an invitation_created and a member_joined event. Traced in the code, not executed.",
+   "root_cause": "The document describes the direct read check only, not the management right that leads to membership.",
+   "impact": "People may put things in a private channel believing that administrators have no way in. The step is visible to the channel and needs the channel ID, which this review did not see the server give to an outsider.",
+   "recommendation": "State the limit: an administrator who knows a private channel can invite themselves, and its members see it. If that is not wanted, refuse an invitation whose intended account is the caller when the caller is not in a private channel.",
+   "tradeoffs": "Refusing it removes a way to recover a channel whose own administrators have left. Documenting it costs nothing and matches how resetting somebody's sign-in is already described.",
+   "verification": "Read the corrected text; or, if the behaviour changes, a test in which an outside organisation administrator is refused an invitation for themselves to a private channel.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "4SS11-005",
+   "title": "The system documents still describe the removed route GET /v1/auth/config and omit two current ones",
+   "category": "documentation",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "location": "docs/system.md lines 44 and 109; docs/implementation-notes.md line 426; src/server/http.rs route table (about 165-200)",
+   "evidence": "system.md names GET /v1/auth/config as one of the PreAuth routes and lists it again among the exposed auth routes; implementation-notes.md does the same. The route table has /v1/auth/exchange, /v1/auth/invite, /v1/auth/web-link, /v1/auth/refresh and /v1/auth/logout. A search of src found no /v1/auth/config.",
+   "reproduction": "Search for 'auth/config' in docs and src: the documents name it, the server has no such route.",
+   "root_cause": "The text was not updated when the OpenID sign-in was replaced.",
+   "impact": "Someone who writes a client or checks the unauthenticated surface against the documents looks for a route that is gone and misses /v1/auth/invite and /v1/auth/web-link.",
+   "recommendation": "Correct the three places to the routes that exist.",
+   "tradeoffs": "None.",
+   "verification": "Compare the documented list with the ROUTES table.",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Secrets are stored as SHA-256 hashes, and token, grant, device and membership state is read again on every request, on live connections and during long downloads.",
+  "Administrator rights are read again inside the write transaction, so a change that waited its turn does not use a right that was lost.",
+  "Deletion approvals are bound to a digest of exactly what was shown, belong to a person and are spent in the transaction of the action.",
+  "Purge and trim delete in bounded steps, resume from a checkpoint, treat an unreadable folder as a failure, and keep a proof of deletion at every moment.",
+  "The browser side combines strict cookies, a CSRF value, an Origin check and a content security policy with a nonce; message text is never treated as HTML.",
+  "Work done before sign-in is bounded: separate limiters, a cap on password checks at once, and refusal of made-up secrets before the single writer.",
+  "The regression tests for the earlier findings that were read test the cause and could fail."
+ ],
+ "coverage": [
+  {
+   "module": "4SS10-001",
+   "depth": "full",
+   "note": "change_person and add_person call require_recent for giving administrator rights and for turning somebody on; the People page asks for a recent sign-in. Fixed."
+  },
+  {
+   "module": "4SS10-002",
+   "depth": "full",
+   "note": "Incomplete: access tokens and used secrets are removed, unused secrets of script keys are not. See 4SS11-001."
+  },
+  {
+   "module": "4SS10-003",
+   "depth": "full",
+   "note": "join_with_password ends browsers and computer links when a password existed. Regression test present. Fixed."
+  },
+  {
+   "module": "4SS9-001",
+   "depth": "full",
+   "note": "The socket takes at most 4 KiB per message and frame, and any data message ends it. The test covers a text message and an unfinished message. Fixed."
+  },
+  {
+   "module": "4SS9-002",
+   "depth": "full",
+   "note": "require_recent guards person links, computer links, script keys, new people, passkey registration (start and finish) and a first password. Fixed."
+  },
+  {
+   "module": "4SS9-003",
+   "depth": "full",
+   "note": "require_human_member in the purge preview, purge::approve and purge::request; the test asks for both a preview and a purge. Fixed."
+  },
+  {
+   "module": "4SS9-004",
+   "depth": "full",
+   "note": "The header of tokens.rs describes the repeat window as the code behaves. Fixed."
+  },
+  {
+   "module": "4SS8-001",
+   "depth": "full",
+   "note": "remove_passkey and revoking the browser entry both call end_computer_links; the test covers both. Fixed."
+  },
+  {
+   "module": "4SS8-002",
+   "depth": "full",
+   "note": "retire_batch skips what is pending once the policy has expired; the test has that case. Fixed."
+  },
+  {
+   "module": "4SS8-003",
+   "depth": "full",
+   "note": "The EXISTS condition on device_org_grants is in the lifecycle impact and in retention::devices. Fixed."
+  },
+  {
+   "module": "4SS7-001",
+   "depth": "full",
+   "note": "record_policy_job_outcome uses COALESCE, so the end of a job does not clear a pause; asserted in the test. Fixed."
+  },
+  {
+   "module": "4SS7-002",
+   "depth": "full",
+   "note": "retire_batch compares the cutoff of the job with the current minimum age; the test has that case. Fixed."
+  },
+  {
+   "module": "4SS7-003",
+   "depth": "partial",
+   "note": "uploads.rs overwrites name and checksum of expired uploads of retired messages. Statement and test name seen; the surrounding sweep was not read in full."
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "full",
+   "note": "change_password calls end_computer_links. Fixed."
+  },
+  {
+   "module": "4SS6-001",
+   "depth": "full",
+   "note": "Pending items of an ended policy are skipped, and a failed job can be cancelled unless a restore replaced it. Tests cover both. Fixed."
+  },
+  {
+   "module": "4SS6-002",
+   "depth": "full",
+   "note": "backup.rs sets pause_reason='restored', and policy_run skips a paused policy. Fixed."
+  },
+  {
+   "module": "4SS6-003",
+   "depth": "full",
+   "note": "Unknown names have their own limiter, and blocked entries are kept. Fixed."
+  },
+  {
+   "module": "4SS6-004",
+   "depth": "full",
+   "note": "POLICY_DEFAULT_MIN_AGE_SECONDS is 7,776,000, which is 90 days. Fixed."
+  },
+  {
+   "module": "4SS6-005",
+   "depth": "full",
+   "note": "Both trim paths and the restore path overwrite name and checksum; schema 18 clears the old ones. Fixed."
+  },
+  {
+   "module": "4SS6-006",
+   "depth": "full",
+   "note": "replay_membership returns None for a membership that is no longer active, not an internal error. Fixed."
+  },
+  {
+   "module": "4SS3-001",
+   "depth": "full",
+   "note": "approvals is in DELETE_TABLES and is also emptied while revoking. Fixed."
+  },
+  {
+   "module": "4SS3-002",
+   "depth": "full",
+   "note": "settled_refresh and settled_logout answer finished secrets from a reader. Fixed."
+  },
+  {
+   "module": "4SS3-003",
+   "depth": "full",
+   "note": "operator_qualifies and is_active_human_admin order administrator rows first. Fixed."
+  },
+  {
+   "module": "4SS2-001",
+   "depth": "full",
+   "note": "Short and display names are looked up together. Fixed."
+  },
+  {
+   "module": "4SS2-002",
+   "depth": "full",
+   "note": "announce_early_end runs on cancel and on failure and announces once under the next revision. Fixed."
+  },
+  {
+   "module": "4SS2-003",
+   "depth": "full",
+   "note": "A reader refuses unknown secrets before the writer. Leaving out a limit per address is reasonable for 256-bit secrets."
+  },
+  {
+   "module": "4SS2-004",
+   "depth": "full",
+   "note": "Common headers and no-store are set by the server. Fixed."
+  },
+  {
+   "module": "PQ-012",
+   "depth": "full",
+   "note": "retirements_feed caps complete_through_revision at the published revision. Fixed."
+  },
+  {
+   "module": "PQ-013",
+   "depth": "full",
+   "note": "Retirement records are deleted in the transaction that writes the tombstone. Fixed."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "full",
+   "note": "recheck_stream looks the browser session up again during a download. Fixed."
+  },
+  {
+   "module": "PQ-025",
+   "depth": "full",
+   "note": "Seen correct in the current code."
+  },
+  {
+   "module": "PQ-026",
+   "depth": "full",
+   "note": "unless_absent accepts only NotFound; any other error fails the purge step, and failure reports carry null. Fixed."
+  },
+  {
+   "module": "PQ-027",
+   "depth": "full",
+   "note": "Finishing a registration looks the session up again inside the transaction. Fixed."
+  },
+  {
+   "module": "PQ-029",
+   "depth": "full",
+   "note": "A resumed job takes the current revision, and publishing compares it before it writes. Fixed."
+  },
+  {
+   "module": "PQ-031",
+   "depth": "full",
+   "note": "The end date comes from the approved summary, and the digest covers the policy that is changed. Fixed."
+  },
+  {
+   "module": "PQ-034",
+   "depth": "full",
+   "note": "channel_membership counts active rows first. Fixed."
+  },
+  {
+   "module": "PQ-035",
+   "depth": "full",
+   "note": "join_channel checks pending reservations and counts them as places. Fixed."
+  },
+  {
+   "module": "PQ-037",
+   "depth": "full",
+   "note": "Seen correct in passwords.rs."
+  },
+  {
+   "module": "PQ-038",
+   "depth": "full",
+   "note": "The permit is held by the blocking work itself. Fixed."
+  },
+  {
+   "module": "PQ-039",
+   "depth": "full",
+   "note": "Opening sign-ins has a limiter of its own, and IPv6 addresses are grouped by /64. Fixed."
+  },
+  {
+   "module": "PQ-040",
+   "depth": "full",
+   "note": "trim_cancel passes through purge::job_status, so an outsider gets not_found. Fixed."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "partial",
+   "note": "can_take_work asks for active channel, agent and organisation membership. The use of it in transitions.rs was not traced; the named tests exist."
+  },
+  {
+   "module": "src/server/web/{mod,sessions,passwords,passkeys,api}.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/server/{people,approvals,invitations,limiter,lifecycle}.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/server/auth/{mod,config,extractor}.rs",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "src/server/auth/tokens.rs",
+   "depth": "partial",
+   "note": "All production code; of the tests, those for the fixes."
+  },
+  {
+   "module": "src/server/{tenancy,membership}.rs",
+   "depth": "partial",
+   "note": "All production code; few of the tests."
+  },
+  {
+   "module": "src/server/{purge,retention}.rs",
+   "depth": "partial",
+   "note": "All production code; of the tests, those for the fixes."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "partial",
+   "note": "Lines 1-1150: route table, middleware, auth handlers."
+  },
+  {
+   "module": "src/server/{stream,config,account_leave}.rs",
+   "depth": "full",
+   "note": "Production code; not the tests."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "partial",
+   "note": "Codes, status mapping and part of the descriptions."
+  },
+  {
+   "module": "src/server/routes/{admin,lifecycle,retention,invitations,channels,uploads}.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/server/routes/{messages,org,sessions,claims,coordination,transitions}.rs",
+   "depth": "not_read",
+   "note": "Left to the messaging pass."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "skimmed",
+   "note": "Only recheck_stream and the statements that clear names."
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "skimmed",
+   "note": "Header and access checks."
+  },
+  {
+   "module": "src/server/{mod,context}.rs",
+   "depth": "partial",
+   "note": "Runtime, readers and context."
+  },
+  {
+   "module": "src/cli/server_admin.rs",
+   "depth": "partial",
+   "note": "People, link and key commands."
+  },
+  {
+   "module": "web/src: main.tsx, lib/{session,api,passkeys,live,router,approvals}.ts, components/{recent-sign-in,link,password}.tsx, pages/{welcome,approve,people,settings,computers,channels}.tsx",
+   "depth": "full",
+   "note": "Sign-in, sessions, approvals and message text. Message text, subjects and file names are rendered as React text."
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "001, 002, 003, 016, 017 and 018."
+  },
+  {
+   "module": "docs/hld/17-keys-and-web-app.md",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "docs/system.md",
+   "depth": "partial",
+   "note": "The parts on authentication and routes."
+  },
+  {
+   "module": "deploy/Caddyfile.template",
+   "depth": "partial",
+   "note": "First 80 lines."
+  },
+  {
+   "module": "deploy/README.md, deny.toml and dependency versions",
+   "depth": "not_read",
+   "note": "Dependency advisories were not checked."
+  }
+ ],
+ "checks_run": [
+  "Static reading of the modules listed under coverage, following calls into neighbouring modules.",
+  "Text searches for route names, deletion statements, uses of HTML injection in the web code, and the named regression tests.",
+  "Comparison of review-context/findings.md with the current code for the ids listed under coverage."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, server, browser, network or git, as the brief requires. The reproductions are traced in the code, not executed.",
+  "Results in review-context/evidence.md are the implementer's and were not repeated.",
+  "Several route files, most of uploads.rs, transitions.rs and most test code were not read; see coverage.",
+  "Dependency advisories and the deployment guide were not checked."
+ ],
+ "release_blockers": []
+}

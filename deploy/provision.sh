@@ -17,23 +17,22 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
 	cat <<'EOF'
-Usage: deploy/provision.sh --domain DOMAIN --acme-email EMAIL --issuer URL
-       --client-id ID --org-id UUID --org-name NAME --bootstrap-subject SUBJECT
-       --admin-cidr CIDR --binary PATH --yes
+Usage: deploy/provision.sh --domain DOMAIN --acme-email EMAIL
+       --admin-cidr CIDR --binary PATH [--replace-config] --yes
 
 Required:
   --domain             Operator-owned DNS name served by Caddy, for example
                        comms.example.invalid (a placeholder, never a real host).
   --acme-email         ACME account email for certificate issuance.
-  --issuer             HTTPS OIDC issuer URL.
-  --client-id          Public PKCE client id registered with the issuer.
-  --org-id             Organisation UUID pinned in the server configuration.
-  --org-name           Organisation display name (1-128 characters).
-  --bootstrap-subject  Bootstrap administrator subject (1-256 characters).
   --admin-cidr         SSH source CIDR for the firewall, for example
                        203.0.113.0/24 (a documentation placeholder).
   --binary             Path to the operator-provided postquay binary.
   --yes                Required acknowledgement; no interactive prompts.
+
+Optional:
+  --replace-config     Write /etc/postquay/server.toml again from the template.
+                       Without it, an existing one stays as it is, with a legal
+                       hold and any other setting changed there.
 
 The script refuses unknown options, missing values and non-root execution. It
 is idempotent for the user, directories, binary, unit and rendered files, and
@@ -54,13 +53,9 @@ need_arg() {
 
 DOMAIN=""
 ACME_EMAIL=""
-ISSUER=""
-CLIENT_ID=""
-ORG_ID=""
-ORG_NAME=""
-BOOTSTRAP_SUBJECT=""
 ADMIN_CIDR=""
 BINARY=""
+REPLACE_CONFIG=0
 YES=0
 
 while [ "$#" -gt 0 ]; do
@@ -75,31 +70,6 @@ while [ "$#" -gt 0 ]; do
 			ACME_EMAIL="$2"
 			shift 2
 			;;
-		--issuer)
-			need_arg "$1" "${2:-}"
-			ISSUER="$2"
-			shift 2
-			;;
-		--client-id)
-			need_arg "$1" "${2:-}"
-			CLIENT_ID="$2"
-			shift 2
-			;;
-		--org-id)
-			need_arg "$1" "${2:-}"
-			ORG_ID="$2"
-			shift 2
-			;;
-		--org-name)
-			need_arg "$1" "${2:-}"
-			ORG_NAME="$2"
-			shift 2
-			;;
-		--bootstrap-subject)
-			need_arg "$1" "${2:-}"
-			BOOTSTRAP_SUBJECT="$2"
-			shift 2
-			;;
 		--admin-cidr)
 			need_arg "$1" "${2:-}"
 			ADMIN_CIDR="$2"
@@ -109,6 +79,10 @@ while [ "$#" -gt 0 ]; do
 			need_arg "$1" "${2:-}"
 			BINARY="$2"
 			shift 2
+			;;
+		--replace-config)
+			REPLACE_CONFIG=1
+			shift
 			;;
 		--yes)
 			YES=1
@@ -128,11 +102,6 @@ done
 [ "$YES" -eq 1 ] || die "refusing without --yes"
 [ -n "$DOMAIN" ] || die "--domain is required"
 [ -n "$ACME_EMAIL" ] || die "--acme-email is required"
-[ -n "$ISSUER" ] || die "--issuer is required"
-[ -n "$CLIENT_ID" ] || die "--client-id is required"
-[ -n "$ORG_ID" ] || die "--org-id is required"
-[ -n "$ORG_NAME" ] || die "--org-name is required"
-[ -n "$BOOTSTRAP_SUBJECT" ] || die "--bootstrap-subject is required"
 [ -n "$ADMIN_CIDR" ] || die "--admin-cidr is required"
 [ -n "$BINARY" ] || die "--binary is required"
 
@@ -150,27 +119,6 @@ case "$ACME_EMAIL" in
 	*@*.*) ;;
 	*) die "--acme-email must contain a domain part" ;;
 esac
-case "$ISSUER" in
-	https://?*) ;;
-	*) die "--issuer must be an https URL" ;;
-esac
-case "$ISSUER" in
-	*[[:space:]]*|*[\"\\]*|*[[:cntrl:]]*) die "--issuer contains characters that are not allowed" ;;
-esac
-case "$CLIENT_ID" in
-	*[!A-Za-z0-9._-]*|'') die "--client-id must use letters, digits, dot, underscore or hyphen" ;;
-esac
-if ! [[ "$ORG_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
-	die "--org-id must be a UUID"
-fi
-case "$ORG_NAME" in
-	*[\"\\]*|*[[:cntrl:]]*) die "--org-name contains characters that are not allowed" ;;
-esac
-[ "${#ORG_NAME}" -ge 1 ] && [ "${#ORG_NAME}" -le 128 ] || die "--org-name must be 1-128 characters"
-case "$BOOTSTRAP_SUBJECT" in
-	*[\"\\]*|*[[:cntrl:]]*) die "--bootstrap-subject contains characters that are not allowed" ;;
-esac
-[ "${#BOOTSTRAP_SUBJECT}" -ge 1 ] && [ "${#BOOTSTRAP_SUBJECT}" -le 256 ] || die "--bootstrap-subject must be 1-256 characters"
 if ! [[ "$ADMIN_CIDR" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]]; then
 	die "--admin-cidr must be an IPv4 CIDR such as 203.0.113.0/24"
 fi
@@ -187,6 +135,21 @@ command -v caddy >/dev/null 2>&1 || die "caddy is required; install it from the 
 command -v useradd >/dev/null 2>&1 || die "useradd is required"
 command -v groupadd >/dev/null 2>&1 || die "groupadd is required"
 
+# The address in a server configuration, or nothing.
+configured_origin() {
+	sed -n "s/^[[:space:]]*public_origin[[:space:]]*=[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$1"
+}
+
+# A configuration in use may hold what must not be lost, such as a legal hold.
+config=/etc/postquay/server.toml
+keep_config=0
+if [ -e "$config" ] && [ "$REPLACE_CONFIG" -eq 0 ]; then
+	keep_config=1
+	if [ "$(configured_origin "$config")" != "https://$DOMAIN" ]; then
+		die "$config names another address than https://$DOMAIN; give that one as --domain, correct public_origin there, or use --replace-config to lose every setting in it"
+	fi
+fi
+
 # The unprivileged service user and its owner-only state directory.
 if ! grep -q '^postquay:' /etc/group; then
 	groupadd --system postquay
@@ -195,6 +158,8 @@ if ! id -u postquay >/dev/null 2>&1; then
 	useradd --system --gid postquay --home-dir /var/lib/postquay --no-create-home --shell /usr/sbin/nologin postquay
 fi
 install -d -m 0700 -o postquay -g postquay /var/lib/postquay
+# The service account cannot create folders in /var/lib itself.
+install -d -m 0700 -o postquay -g postquay /var/lib/postquay-backups
 install -d -m 0755 -o root -g root /etc/postquay
 if id -u caddy >/dev/null 2>&1; then
 	install -d -m 0750 -o caddy -g caddy /var/log/caddy
@@ -203,44 +168,46 @@ else
 fi
 install -d -m 0755 -o root -g root /etc/caddy
 
-# Install the operator-provided binary. Never fetch one.
-if [ "$BINARY" != "/usr/local/bin/postquay" ]; then
-	install -m 0755 -o root -g root "$BINARY" /usr/local/bin/postquay
+# Refuse early: nothing in use may change before every check has passed.
+for file in server.toml.template Caddyfile.template firewall.nft postquay.service; do
+	[ -f "$SCRIPT_DIR/$file" ] || die "$file is missing next to provision.sh"
+done
+unit_path=/etc/systemd/system/postquay.service
+if [ -f "$unit_path" ] && ! grep -q '^Description=Postquay self-hosted server$' "$unit_path"; then
+	die "refusing to overwrite an unrelated unit at $unit_path"
+fi
+
+# The operator-provided binary, next to the one in use. Never fetch one.
+installed=/usr/local/bin/postquay
+candidate="$installed"
+if [ "$BINARY" != "$installed" ]; then
+	candidate="$installed.new"
+	trap 'rm -f "$candidate"' EXIT
+	install -m 0755 -o root -g root "$BINARY" "$candidate"
 fi
 
 # Render the server configuration from the template. Placeholder substitution
 # is literal bash replacement, not sed, so no value is reinterpreted.
-if [ ! -f "$SCRIPT_DIR/server.toml.template" ]; then
-	die "server.toml.template is missing next to provision.sh"
-fi
 server_content="$(<"$SCRIPT_DIR/server.toml.template")"
-server_content="${server_content//__POSTQUAY_ISSUER__/$ISSUER}"
-server_content="${server_content//__POSTQUAY_CLIENT_ID__/$CLIENT_ID}"
 server_content="${server_content//__POSTQUAY_PUBLIC_ORIGIN__/https://$DOMAIN}"
 
 tmp_config="$(mktemp /etc/postquay/server.toml.XXXXXX)"
 cleanup() {
 	rm -f "$tmp_config"
+	[ "$candidate" = "$installed" ] || rm -f "$candidate"
 }
 trap cleanup EXIT
-printf '%s\n' "$server_content" >"$tmp_config"
-cat >>"$tmp_config" <<EOF
-
-[[organisations]]
-id = "$ORG_ID"
-name = "$ORG_NAME"
-bootstrap_admin_issuer = "$ISSUER"
-bootstrap_admin_subject = "$BOOTSTRAP_SUBJECT"
-EOF
+if [ "$keep_config" -eq 1 ]; then
+	cat "$config" >"$tmp_config"
+else
+	printf '%s\n' "$server_content" >"$tmp_config"
+fi
 # The diagnostic runs as the service user, so the rendered file must already
 # be readable with its final ownership and mode.
 chown root:postquay "$tmp_config"
 chmod 0640 "$tmp_config"
 
 # Render the Caddyfile from the template.
-if [ ! -f "$SCRIPT_DIR/Caddyfile.template" ]; then
-	die "Caddyfile.template is missing next to provision.sh"
-fi
 caddy_content="$(<"$SCRIPT_DIR/Caddyfile.template")"
 caddy_content="${caddy_content//'{$POSTQUAY_DOMAIN}'/$DOMAIN}"
 caddy_content="${caddy_content//'{$POSTQUAY_ACME_EMAIL}'/$ACME_EMAIL}"
@@ -253,60 +220,80 @@ printf '%s\n' "$caddy_content" >"$tmp_caddy"
 
 # Validate both rendered files before replacing anything. `caddy validate` is
 # static and does not obtain a certificate.
-caddy validate --config "$tmp_caddy" --adapter caddyfile
+# It opens the access log, so it runs as the account that writes it later. As
+# root it would leave a log that Caddy itself cannot open.
+if id -u caddy >/dev/null 2>&1; then
+	chmod 0644 "$tmp_caddy"
+	if [ -f /var/log/caddy/postquay-access.log ]; then
+		chown caddy:caddy /var/log/caddy/postquay-access.log
+	fi
+	runuser -u caddy -- env HOME=/var/lib/caddy caddy validate --config "$tmp_caddy" --adapter caddyfile
+else
+	caddy validate --config "$tmp_caddy" --adapter caddyfile
+fi
 
 # The diagnostic is strictly read-only: no bind, no lock, no migration. Run it
 # as the service user so the data-directory permissions are checked as they
 # will be at runtime.
-if ! runuser -u postquay -- /usr/local/bin/postquay serve --config "$tmp_config" --check-config; then
+if ! runuser -u postquay -- "$candidate" serve --config "$tmp_config" --check-config; then
 	die "serve --check-config failed; the service and Caddy were not enabled"
 fi
 
+# Keep the version that a new one replaces. The same one again replaces none:
+# the script may have to run twice.
+keep_previous() {
+	if [ -f "$2" ] && ! cmp -s "$1" "$2"; then
+		cp -p "$2" "$2.previous"
+	fi
+}
+
 # Install the validated files, keeping the previous versions.
-if [ -f /etc/postquay/server.toml ]; then
-	cp -p /etc/postquay/server.toml /etc/postquay/server.toml.previous
+if [ "$candidate" != "$installed" ]; then
+	keep_previous "$candidate" "$installed"
+	mv -f "$candidate" "$installed"
 fi
-install -m 0640 -o root -g postquay "$tmp_config" /etc/postquay/server.toml
-if [ -f /etc/caddy/Caddyfile ]; then
-	cp -p /etc/caddy/Caddyfile /etc/caddy/Caddyfile.previous
-fi
+keep_previous "$tmp_config" "$config"
+install -m 0640 -o root -g postquay "$tmp_config" "$config"
+keep_previous "$tmp_caddy" /etc/caddy/Caddyfile
 install -m 0644 -o root -g root "$tmp_caddy" /etc/caddy/Caddyfile
 
 # Render the firewall policy but do not apply it: the operator reviews it and
 # applies it together with the DigitalOcean Cloud Firewall.
-if [ ! -f "$SCRIPT_DIR/firewall.nft" ]; then
-	die "firewall.nft is missing next to provision.sh"
-fi
 firewall_content="$(<"$SCRIPT_DIR/firewall.nft")"
 firewall_content="${firewall_content//__POSTQUAY_ADMIN_CIDR__/$ADMIN_CIDR}"
 printf '%s\n' "$firewall_content" >/etc/postquay/firewall.nft
 chmod 0644 /etc/postquay/firewall.nft
 
-# Install the unit without overwriting an unrelated one.
-unit_path=/etc/systemd/system/postquay.service
-if [ -f "$unit_path" ] && ! grep -q '^Description=Postquay self-hosted server$' "$unit_path"; then
-	die "refusing to overwrite an unrelated unit at $unit_path"
-fi
-if [ ! -f "$SCRIPT_DIR/postquay.service" ]; then
-	die "postquay.service is missing next to provision.sh"
-fi
 install -m 0644 -o root -g root "$SCRIPT_DIR/postquay.service" "$unit_path"
 systemctl daemon-reload
 
 # Only after every check passes.
 systemctl enable --now postquay.service
 systemctl enable --now caddy
+# Running this again must also use the new program and settings.
+systemctl restart postquay.service
+systemctl reload-or-restart caddy
 
+if [ "$keep_config" -eq 1 ]; then
+	printf '\n%s\n' "Kept the settings in $config."
+fi
 cat <<EOF
 
 Provisioning complete. Next operator steps:
   1. Point DNS for $DOMAIN at this host (A/AAAA) and wait for propagation.
   2. Review /etc/postquay/firewall.nft, then apply it with:
        nft -f /etc/postquay/firewall.nft
+     That lasts until the next reboot. Once SSH works from a second session,
+     keep it:
+       echo 'include "/etc/postquay/firewall.nft"' >> /etc/nftables.conf
+       systemctl enable nftables
      Apply the DigitalOcean Cloud Firewall in the console and keep SSH limited
      to $ADMIN_CIDR. Keep console recovery available.
   3. From an authorised workstation run:
        deploy/pilot-check.sh --domain $DOMAIN --host root@<this-host>
-  4. Record the live pilot results in the runbook. The automated test suite
-     never contacts this host, a real identity provider or a real domain.
+  4. Create your organisation and the first administrator. This prints a link
+     that connects your computer and sets your password:
+       runuser -u postquay -- postquay server setup
+  5. Record the live pilot results in the runbook. The automated test suite
+     never contacts this host or a real domain.
 EOF

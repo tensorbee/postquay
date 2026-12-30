@@ -1,0 +1,489 @@
+{
+ "summary": "No finding that still needs a change. The three fixes that waited for review (4SS25-001, 4SS28-001, 4SS29-001) are in the code, and their tests would fail without them. The fresh reading of sign-in, authorisation, approvals, deletion, retention, uploads and the browser code found no new confirmed defect. This is from reading only; nothing was run.",
+ "findings": [],
+ "strengths": [
+  "Rights are read again inside the write transaction, not only when a request arrives.",
+  "Deletion stops for a legal hold, a lost right, an ended policy or a changed generation, and what was already deleted is still announced.",
+  "A page of the web app acts only for the sign-in it was loaded with.",
+  "Open downloads and live connections check access again while they run."
+ ],
+ "coverage": [
+  {
+   "module": "4SS29-001",
+   "depth": "full",
+   "note": "create_link reads the access-token row (unrevoked, unexpired) inside the writing transaction. a_link_from_the_command_line_opens_a_view_only_session_once asserts InvalidToken both after expiry and after tokens::logout; it fails without the check, because logout leaves the grant active."
+  },
+  {
+   "module": "4SS28-001",
+   "depth": "full",
+   "note": "agents::assign leaves out platform 'web' when choosing the target device. assign_transfers_access_and_ends_sessions first marks the target's devices as web and expects NoEligibleDevice."
+  },
+  {
+   "module": "4SS25-001",
+   "depth": "full",
+   "note": "lifecycle::computers excludes 'web' and is used by the archive preview, the status and retention::devices. The test in tests/server_retention.rs adds a browser with a grant and expects exactly 2 devices, so it fails without the condition."
+  },
+  {
+   "module": "4SS28-002",
+   "depth": "full",
+   "note": "limiter::address takes the last entry of the last X-Forwarded-For line, only for a loopback peer, after to_canonical."
+  },
+  {
+   "module": "4SS14-001",
+   "depth": "full",
+   "note": "limiter::address takes the last entry of the last X-Forwarded-For line, only for a loopback peer, after to_canonical."
+  },
+  {
+   "module": "4SS27-001",
+   "depth": "full",
+   "note": "validate_origin permits only letters, digits, dot, dash, underscore in a domain; the join script validates the origin and the code."
+  },
+  {
+   "module": "4SS26-001",
+   "depth": "full",
+   "note": "parse_exchange refuses platform web (trimmed, any case); resolve_device never mixes a browser and a computer."
+  },
+  {
+   "module": "4SS24-001",
+   "depth": "full",
+   "note": "Purge step returns Held under a legal hold up to deleting. Sweep: stage files, blob rows and unrecorded files are all skipped while a purge job is not completed or the phase is purging."
+  },
+  {
+   "module": "4SS23-001",
+   "depth": "full",
+   "note": "Purge step returns Held under a legal hold up to deleting. Sweep: stage files, blob rows and unrecorded files are all skipped while a purge job is not completed or the phase is purging."
+  },
+  {
+   "module": "4SS23-002",
+   "depth": "full",
+   "note": "MAX_LIFECYCLE_SECONDS limits both periods in config.rs."
+  },
+  {
+   "module": "4SS22-001",
+   "depth": "full",
+   "note": "goes_on / still_recent and require_active_member are read inside the write transactions of rename, person change and removal, computer and key removal, links and keys."
+  },
+  {
+   "module": "4SS21-001",
+   "depth": "full",
+   "note": "goes_on / still_recent and require_active_member are read inside the write transactions of rename, person change and removal, computer and key removal, links and keys."
+  },
+  {
+   "module": "4SS20-002",
+   "depth": "full",
+   "note": "goes_on / still_recent and require_active_member are read inside the write transactions of rename, person change and removal, computer and key removal, links and keys."
+  },
+  {
+   "module": "4SS15-001",
+   "depth": "full",
+   "note": "goes_on / still_recent and require_active_member are read inside the write transactions of rename, person change and removal, computer and key removal, links and keys."
+  },
+  {
+   "module": "4SS20-001",
+   "depth": "full",
+   "note": "operator_revoked skips all pending items; record_policy_job_outcome changes only a grant not newer than the job; the test covers policy and operator jobs."
+  },
+  {
+   "module": "4SS19-001",
+   "depth": "full",
+   "note": "operator_revoked skips all pending items; record_policy_job_outcome changes only a grant not newer than the job; the test covers policy and operator jobs."
+  },
+  {
+   "module": "4SS18-001",
+   "depth": "full",
+   "note": "forget_device_credentials on reconnect; add_member reads back the stored kind and date."
+  },
+  {
+   "module": "4SS18-002",
+   "depth": "full",
+   "note": "forget_device_credentials on reconnect; add_member reads back the stored kind and date."
+  },
+  {
+   "module": "4SS17-001",
+   "depth": "full",
+   "note": "Password gate, name_key and meant_names behave as described; attempts are counted before the slow work."
+  },
+  {
+   "module": "4SS17-002",
+   "depth": "full",
+   "note": "Password gate, name_key and meant_names behave as described; attempts are counted before the slow work."
+  },
+  {
+   "module": "4SS16-002",
+   "depth": "full",
+   "note": "Password gate, name_key and meant_names behave as described; attempts are counted before the slow work."
+  },
+  {
+   "module": "4SS15-002",
+   "depth": "full",
+   "note": "Password gate, name_key and meant_names behave as described; attempts are counted before the slow work."
+  },
+  {
+   "module": "4SS6-003",
+   "depth": "full",
+   "note": "Password gate, name_key and meant_names behave as described; attempts are counted before the slow work."
+  },
+  {
+   "module": "4SS2-001",
+   "depth": "full",
+   "note": "Password gate, name_key and meant_names behave as described; attempts are counted before the slow work."
+  },
+  {
+   "module": "4SS16-001",
+   "depth": "full",
+   "note": "Documented under Limits in docs/hld/17-keys-and-web-app.md; I agree with documenting it."
+  },
+  {
+   "module": "4SS13-001",
+   "depth": "full",
+   "note": "A reader answers unknown, ended or used secrets first (settled_refresh, settled_logout, open_invite, exchange pre-check)."
+  },
+  {
+   "module": "4SS3-002",
+   "depth": "full",
+   "note": "A reader answers unknown, ended or used secrets first (settled_refresh, settled_logout, open_invite, exchange pre-check)."
+  },
+  {
+   "module": "4SS2-003",
+   "depth": "full",
+   "note": "A reader answers unknown, ended or used secrets first (settled_refresh, settled_logout, open_invite, exchange pre-check)."
+  },
+  {
+   "module": "4SS12-001",
+   "depth": "full",
+   "note": "sweep_plan reclaims in an archive only blobs without an upload of a live message; the test covers purging, archived and open."
+  },
+  {
+   "module": "4SS11-001",
+   "depth": "full",
+   "note": "remove_expired, the revoked state in list_keys and sessions::replace are present."
+  },
+  {
+   "module": "4SS11-002",
+   "depth": "full",
+   "note": "remove_expired, the revoked state in list_keys and sessions::replace are present."
+  },
+  {
+   "module": "4SS11-003",
+   "depth": "full",
+   "note": "remove_expired, the revoked state in list_keys and sessions::replace are present."
+  },
+  {
+   "module": "4SS10-002",
+   "depth": "full",
+   "note": "remove_expired, the revoked state in list_keys and sessions::replace are present."
+  },
+  {
+   "module": "4SS10-001",
+   "depth": "full",
+   "note": "require_recent guards links, keys, passkeys and gaining rights; end_computer_links is called on password, passkey and sign-out changes, and by join_with_password."
+  },
+  {
+   "module": "4SS9-002",
+   "depth": "full",
+   "note": "require_recent guards links, keys, passkeys and gaining rights; end_computer_links is called on password, passkey and sign-out changes, and by join_with_password."
+  },
+  {
+   "module": "4SS10-003",
+   "depth": "full",
+   "note": "require_recent guards links, keys, passkeys and gaining rights; end_computer_links is called on password, passkey and sign-out changes, and by join_with_password."
+  },
+  {
+   "module": "4SS8-001",
+   "depth": "full",
+   "note": "require_recent guards links, keys, passkeys and gaining rights; end_computer_links is called on password, passkey and sign-out changes, and by join_with_password."
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "full",
+   "note": "require_recent guards links, keys, passkeys and gaining rights; end_computer_links is called on password, passkey and sign-out changes, and by join_with_password."
+  },
+  {
+   "module": "4SS9-001",
+   "depth": "full",
+   "note": "Incoming messages are limited to 4 KiB, any data frame ends the socket, 100 streams per account."
+  },
+  {
+   "module": "4SS9-003",
+   "depth": "full",
+   "note": "require_human_member is in the purge paths."
+  },
+  {
+   "module": "4SS8-002",
+   "depth": "full",
+   "note": "retire_batch skips pending items when the policy was revoked, replaced, expired or got a longer age; a job never clears pause_reason; a failed job can be cancelled."
+  },
+  {
+   "module": "4SS7-001",
+   "depth": "full",
+   "note": "retire_batch skips pending items when the policy was revoked, replaced, expired or got a longer age; a job never clears pause_reason; a failed job can be cancelled."
+  },
+  {
+   "module": "4SS7-002",
+   "depth": "full",
+   "note": "retire_batch skips pending items when the policy was revoked, replaced, expired or got a longer age; a job never clears pause_reason; a failed job can be cancelled."
+  },
+  {
+   "module": "4SS6-001",
+   "depth": "full",
+   "note": "retire_batch skips pending items when the policy was revoked, replaced, expired or got a longer age; a job never clears pause_reason; a failed job can be cancelled."
+  },
+  {
+   "module": "4SS8-003",
+   "depth": "full",
+   "note": "The one query requires a device_org_grants row of the channel's organisation."
+  },
+  {
+   "module": "4SS7-003",
+   "depth": "full",
+   "note": "trim_files_done and sweep_plan replace name and checksum of uploads of deleted messages."
+  },
+  {
+   "module": "4SS6-005",
+   "depth": "full",
+   "note": "trim_files_done and sweep_plan replace name and checksum of uploads of deleted messages."
+  },
+  {
+   "module": "4SS6-002",
+   "depth": "partial",
+   "note": "Code of backup.rs not read; its test a_restored_policy_waits_for_an_administrator was read and checks pause_reason after a restore."
+  },
+  {
+   "module": "4SS6-004",
+   "depth": "full",
+   "note": "POLICY_DEFAULT_MIN_AGE_SECONDS is 7776000 (90 days)."
+  },
+  {
+   "module": "4SS6-006",
+   "depth": "full",
+   "note": "membership.rs: rejoining and the reservation of a name and place for an invitation are present."
+  },
+  {
+   "module": "4SS-009",
+   "depth": "full",
+   "note": "membership.rs: rejoining and the reservation of a name and place for an invitation are present."
+  },
+  {
+   "module": "4SS-010",
+   "depth": "full",
+   "note": "membership.rs: rejoining and the reservation of a name and place for an invitation are present."
+  },
+  {
+   "module": "4SS3-001",
+   "depth": "full",
+   "note": "approvals are in DELETE_TABLES of the purge."
+  },
+  {
+   "module": "4SS3-003",
+   "depth": "full",
+   "note": "operator_qualifies prefers the admin membership."
+  },
+  {
+   "module": "4SS2-002",
+   "depth": "full",
+   "note": "announce_early_end on failure and cancellation; a resumed job takes the current revision, and announce_retirements refuses a revision already used."
+  },
+  {
+   "module": "4SS-004",
+   "depth": "full",
+   "note": "announce_early_end on failure and cancellation; a resumed job takes the current revision, and announce_retirements refuses a revision already used."
+  },
+  {
+   "module": "4SS2-004",
+   "depth": "full",
+   "note": "The web answers set no-store and the security headers in the server itself."
+  },
+  {
+   "module": "4SS-001",
+   "depth": "full",
+   "note": "remaining_channel_files returns None when a folder cannot be read; the scan then fails and is not reported as zero."
+  },
+  {
+   "module": "4SS-002",
+   "depth": "full",
+   "note": "Registration is checked again in the finishing transaction."
+  },
+  {
+   "module": "4SS-003",
+   "depth": "full",
+   "note": "agents::rename and assign re-read membership and the administrator role in the transaction."
+  },
+  {
+   "module": "4SS-006",
+   "depth": "full",
+   "note": "The end date comes from the approved summary; the approval digest names the policy that an update changes."
+  },
+  {
+   "module": "4SS-008",
+   "depth": "full",
+   "note": "session.ts holds the CSRF token of the page's own sign-in; stale requests and answers are refused."
+  },
+  {
+   "module": "4SS-005",
+   "depth": "not_read",
+   "note": "Fix is in src/backup.rs, which this pass did not read."
+  },
+  {
+   "module": "4SS-007",
+   "depth": "not_read",
+   "note": "Fix is in src/backup.rs, which this pass did not read."
+  },
+  {
+   "module": "4SS7-005",
+   "depth": "not_read",
+   "note": "Documentation corrections or a duplicate of another pass; not checked again."
+  },
+  {
+   "module": "4SS9-004",
+   "depth": "not_read",
+   "note": "Documentation corrections or a duplicate of another pass; not checked again."
+  },
+  {
+   "module": "4SS11-004",
+   "depth": "not_read",
+   "note": "Documentation corrections or a duplicate of another pass; not checked again."
+  },
+  {
+   "module": "4SS11-005",
+   "depth": "not_read",
+   "note": "Documentation corrections or a duplicate of another pass; not checked again."
+  },
+  {
+   "module": "4SS12-002",
+   "depth": "not_read",
+   "note": "Documentation corrections or a duplicate of another pass; not checked again."
+  },
+  {
+   "module": "src/server/auth/{mod,extractor,config}.rs, limiter.rs, invitations.rs",
+   "depth": "full",
+   "note": "With tests."
+  },
+  {
+   "module": "src/server/auth/tokens.rs, people.rs, tenancy.rs, membership.rs, approvals.rs, http.rs, lifecycle.rs, purge.rs, retention.rs",
+   "depth": "full",
+   "note": "All non-test code; of the tests only some."
+  },
+  {
+   "module": "src/server/config.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "partial",
+   "note": "Codes, statuses and most descriptions; the rendering at the end not read."
+  },
+  {
+   "module": "src/server/web/{mod,passwords,api}.rs",
+   "depth": "full",
+   "note": "With tests."
+  },
+  {
+   "module": "src/server/web/sessions.rs",
+   "depth": "full",
+   "note": "Non-test code and the test of 4SS29-001."
+  },
+  {
+   "module": "src/server/web/passkeys.rs",
+   "depth": "partial",
+   "note": "Lines 1-300."
+  },
+  {
+   "module": "src/server/routes/{admin,invitations,lifecycle,sessions,channels,uploads,retention,messages,org}.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/server/routes/{claims,transitions}.rs",
+   "depth": "partial",
+   "note": "Beginning only."
+  },
+  {
+   "module": "src/server/routes/coordination.rs",
+   "depth": "not_read",
+   "note": ""
+  },
+  {
+   "module": "src/server/{agents,uploads,sync,stream,account_leave,messages,mod}.rs",
+   "depth": "full",
+   "note": "Non-test code, followed from the area."
+  },
+  {
+   "module": "src/server/{coordination,claims,events}.rs",
+   "depth": "partial",
+   "note": "Receipts and event append only."
+  },
+  {
+   "module": "src/server/{transitions,db,check,shutdown,duties,work,roster}.rs",
+   "depth": "not_read",
+   "note": "Outside the two domains of this pass."
+  },
+  {
+   "module": "web/src: main.tsx, lib/*.ts, pages/{welcome,settings,people,computers,approve,channels}.tsx, components/{link,password,recent-sign-in,copy}.tsx",
+   "depth": "full",
+   "note": "Non-test code. Message text is rendered only as React text; no innerHTML in web/src."
+  },
+  {
+   "module": "web tests and remaining components",
+   "depth": "not_read",
+   "note": ""
+  },
+  {
+   "module": "deny.toml, deploy/Caddyfile.template, server.toml.template, postquay.service",
+   "depth": "full",
+   "note": "Read; versions were not compared with an advisory database."
+  },
+  {
+   "module": "docs/hld/17-keys-and-web-app.md",
+   "depth": "partial",
+   "note": "The Limits section."
+  },
+  {
+   "module": "review-context/findings.md",
+   "depth": "partial",
+   "note": "The rows of this area and cycles 25-29."
+  },
+  {
+   "module": "review-context/changes.diff, baseline.md",
+   "depth": "not_read",
+   "note": ""
+  },
+  {
+   "module": "4SS-011",
+   "depth": "full",
+   "note": "useData drops the data on not_found or forbidden, useMessages clears its messages, and a channel missing from the list is taken off the page."
+  },
+  {
+   "module": "4SS-012",
+   "depth": "full",
+   "note": "passwords.rs looks up all accounts that a name can mean and counts wrong attempts by typed name."
+  },
+  {
+   "module": "4SS-013",
+   "depth": "full",
+   "note": "The gate lets two password checks run at a time and holds its place until the check itself ends."
+  },
+  {
+   "module": "4SS-014",
+   "depth": "full",
+   "note": "sign_in_starts is a separate limiter for opening passkey sign-ins."
+  },
+  {
+   "module": "4SS-015",
+   "depth": "full",
+   "note": "trim_cancel asks purge::job_status first, so an outsider gets the same 404 for a purge job as for none."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source, schemas, tests, documents and deployment files",
+  "Located the named regression tests of 23 earlier findings by search; read among others those of 4SS25-001, 4SS28-001, 4SS29-001, 4SS19-001, 4SS20-001, 4SS6-001 and 4SS12-001",
+  "Parsed this report as JSON and compared its fields with the schema"
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, server, browser, cargo deny or npm audit. That tests pass is not confirmed here.",
+  "Most other regression tests were found by name but not all were read line by line.",
+  "src/backup.rs was not read except for one test, so 4SS-005 and 4SS-007 were not verified again.",
+  "A request that a computer sent before its own sign-out can still be done after it when it waited for the writer, for example a member change over /v1/admin/members: tokens::logout keeps the grant. I do not count this as a defect: the request was authorised when sent, the wait is short, and the change is in the activity list."
+ ],
+ "release_blockers": []
+}

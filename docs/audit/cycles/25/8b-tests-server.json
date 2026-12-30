@@ -1,0 +1,83 @@
+{
+  "summary": "The earlier fixes in this area hold. Two small test defects remain, both of a kind already accepted in cycle 22: the account-leave test asks a different server for the other organisation's channel, so its isolation check cannot fail, and two tests for secrets in the log never send the secrets they look for. The product code behind the first one was read and is correct. No product defect was found in this part.",
+  "findings": [
+    {
+      "id": "TESTA25-01",
+      "title": "The account-leave test for another organisation asks a server that never had the channel",
+      "category": "test that cannot fail",
+      "location": "tests/server_account_leave.rs:905-915 (a_non_member_and_another_organisation_get_the_uniform_not_found)",
+      "evidence": "channel_id comes from world(), which runs its own server with one organisation (line 457, start()). For the second half the test starts a second, separate server with start_two_orgs() (line 905), signs subject-e in there and asks that server to leave channel_id. That database has no channel at all, so the answer is 404 for an unknown ID, whatever the organisation check does. start_two_orgs() is used nowhere else in the file, and src/server/account_leave.rs has no unit tests of its own.",
+      "reproduction": "By reading: in src/server/account_leave.rs, account_leave() looks up org_id for the channel and returns NotFound unless it equals the caller's organisation. Replace that comparison with a mere existence check and also drop the organisation from resolve_open_channel: the test still gets 404 from the second server, because the row does not exist there. Not run.",
+      "root_cause": "The two-organisation setup was put on a new server instead of being the server on which the channel is created.",
+      "impact": "The promise that another organisation gets the uniform 404 on account leave is not held by a test. The code is correct today: it checks the organisation before the receipt lookup and again in resolve_open_channel. A later mistake there would pass unnoticed.",
+      "recommendation": "Create the channel on a server from start_two_orgs() and let subject-e of ORG_TWO ask that same server for it. Use an account that is a member of both organisations and of the channel, signed in to ORG_TWO, since an account without a membership gets 404 from the later membership check too. As a control, show that the same account can leave when signed in to ORG.",
+      "tradeoffs": "One server start fewer; a few more lines to add the account to both organisations, as tests/server_membership.rs already does.",
+      "verification": "With the organisation comparison and the organisation filter of resolve_open_channel removed in a trial copy, the changed test must fail; with them it must pass.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA25-02",
+      "title": "Two tests for secrets in the log and database never send the secret they look for",
+      "category": "test that cannot fail",
+      "location": "tests/server_membership.rs:902 (invitation_secrets_never_appear_in_logs_or_the_database); tests/server_tenancy.rs:700 (tokens_and_secrets_never_appear_in_logs_or_the_server_database)",
+      "evidence": "The invitation test creates an invitation, lists the invitations (state is still pending), stops the server and searches the log, the database and the events for the secret. It never calls preview or redeem, the only two requests that carry the secret; the helpers for both are in the same file. The tenancy test searches for the refresh secret, but only exchanges an invite and revokes a device; it never sends the refresh secret. tests/auth.rs:334 onwards has the same limit for the refresh secret. tests/server.rs serve_logs_do_not_include_request_content sends secrets only to /livez, so it covers the shared request log but no handler of these routes.",
+      "reproduction": "By reading: a log line with the received secret in the redeem or refresh handler, or a stored copy of the redeem request, would leave these tests green, because those handlers are not reached. Not run.",
+      "root_cause": "The tests cover the moment a secret is issued, not the moment it is presented.",
+      "impact": "The names promise more than is checked. No leak was found in the code read: preview and redeem in src/server/membership.rs only hash the secret and compare it.",
+      "recommendation": "In the invitation test call preview and redeem with the secret, once with a wrong account and once with the right one, before the server is stopped. In the tenancy test refresh once and look for both the old and the new secrets. Assert that the log is not empty, as tests/web.rs:823 does.",
+      "tradeoffs": "None of weight; the helpers exist.",
+      "verification": "With a trial log line that prints the received secret in the redeem and refresh handlers, both tests must fail.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "The tests drive the real program over HTTP and WebSocket and then read the database, rather than trusting the answer alone.",
+    "The exit demonstrations check that purged and trimmed content stays gone on the server, on both devices and after a restore of an older backup.",
+    "The backup drill uses a published attachment, a revoked device, a disabled member and an interrupted upload, so the checks after the restore have something to find.",
+    "Tests that need a credential store run in a disposable one, and CI fails when it is missing."
+  ],
+  "coverage": [
+    {"module": "TESTA22-01", "depth": "full", "note": "Holds. The races in server_claims, server_coordination, server_leave and server_purge start together behind a barrier and accept either winner."},
+    {"module": "TESTA22-02", "depth": "full", "note": "Holds. server_sync compares the count before repeats are removed, for events and snapshot."},
+    {"module": "TESTA22-03", "depth": "full", "note": "Holds. server_stream fails on any text before the close."},
+    {"module": "TESTA22-04", "depth": "full", "note": "Holds. web.rs stops the server, requires a non-empty log and searches it and the files. TESTA25-02 is the same kind of gap in two other tests."},
+    {"module": "TESTA22-05", "depth": "full", "note": "Holds. server_uploads uses a real file and a real upload on one server with two organisations, with a positive control. TESTA25-01 is the same kind of gap in another file."},
+    {"module": "TESTB22-001", "depth": "full", "note": "Holds. support/leak.rs reads the write-ahead log too; used by profiles.rs and exit_s09.rs."},
+    {"module": "TESTB22-002", "depth": "full", "note": "Holds. support/skip.rs fails when POSTQUAY_REQUIRE_SECRET_SERVICE is set, and .github/workflows/preview.yml sets it on Linux. exit_s07, exit_s08, sync, server_messages and operational_drills use it; exit_s09 fails outright without the tools."},
+    {"module": "TESTA23-01", "depth": "full", "note": "Holds. The profiles seeded in sync, detach, local_trim, legacy_adapter, legacy_import, legacy_cutover, tui and tui_retention are signed out. The one in doctor.rs is signed_in with reauth_required; only its insert was looked at."},
+    {"module": "TESTA24-01", "depth": "full", "note": "Holds. A sample counts only if the transfer is still unpublished after all three measurements, and at least one is required. The test then requires the transfer to publish."},
+    {"module": "TESTA24-02", "depth": "full", "note": "Holds. temp_dir() occurs only in support/scratch.rs; the exit tests and sync.rs take their folders from it, the rest use tempfile."},
+    {"module": "4SS23-001", "depth": "full", "note": "Test present and able to fail: it sets the hold after the request and waits for waiting_on legal_hold."},
+    {"module": "WT23-01, WT23-03, WT24-01, WT24-02", "depth": "partial", "note": "Only their tests in pages.test.tsx were checked; they are able to fail."},
+    {"module": "C23-OPS-002", "depth": "skimmed", "note": "Only confirmed that its regression test exists, in src/self_update.rs; that file belongs to another part."},
+    {"module": "tests/support", "depth": "full", "note": "agent, host, leak, mod, proxy, scratch, server, skip, terminal read in full."},
+    {"module": "tests/server.rs, tests/web.rs", "depth": "full", "note": "Read in full."},
+    {"module": "web/src/**/*.test.*", "depth": "full", "note": "utils, clipboard, approvals, session, threads and pages tests read in full."},
+    {"module": "tests/server_account_leave.rs, server_claims.rs, server_coordination.rs, server_deletions.rs, server_stream.rs, server_sync.rs, server_tenancy.rs, server_retention.rs, server_membership.rs, server_trim.rs, server_messages.rs", "depth": "full", "note": "All tests and helpers read, in part through a filter that leaves out closing brackets and repeated boilerplate lines."},
+    {"module": "tests/server_purge.rs, server_uploads.rs, server_transfers.rs, server_leave.rs, server_transitions.rs, server_lifecycle.rs", "depth": "partial", "note": "Tests read; not read: helper bodies in server_purge, helpers before the first test in server_transfers, some helper lines at the top of the others, and a short stretch in the middle of archiving_needs_an_approval_for_exactly_that_action in server_lifecycle."},
+    {"module": "tests/exit_s07.rs, exit_s08.rs, exit_s09.rs, exit_s10.rs, exit_s11.rs", "depth": "full", "note": "Read from start to end through the same kind of filter."},
+    {"module": "tests/sync.rs, tests/operational_drills.rs, tests/backup.rs", "depth": "full", "note": "Read from start to end through the same kind of filter. The refusal of a non-empty restore target is held by a unit test in src/backup.rs, not by the test in tests/backup.rs whose name mentions it."},
+    {"module": "src/server/account_leave.rs", "depth": "partial", "note": "Read up to the clearing of the coordinator role, to follow TESTA25-01."},
+    {"module": "src/server/coordination.rs, src/server/membership.rs, src/backup.rs, src/supervisor.rs", "depth": "skimmed", "note": "Only the places a test led to."},
+    {"module": "review-context/evidence.md", "depth": "full", "note": "Read in full."},
+    {"module": "review-context/findings.md", "depth": "partial", "note": "Cycles 23 and 24 and every line about the test findings."},
+    {"module": "review-context/changes.diff", "depth": "not_read", "note": "Not read as a whole, as the brief asks."}
+  ],
+  "checks_run": [
+    "Read and searched the checkout with cat, sed, grep, head, tail, wc and ls only.",
+    "Checked that this report parses as JSON and has the required fields."
+  ],
+  "limitations": [
+    "No test, build or program was run, so nothing here is shown by a failing or passing run. Both findings come from reading the code.",
+    "Whether the timed tests are stable on a slow machine was judged by reading only."
+  ],
+  "release_blockers": []
+}

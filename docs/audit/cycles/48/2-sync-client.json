@@ -1,0 +1,149 @@
+{
+  "summary": "Round 48 read-only sync-client audit of /tmp/pq-audit/neon (commit 883e9bf). Verified all four Cycle 47 fixed-pending-review items in scope (LC47D-001, LC47D-002, SC47-001, CLI47-001) directly against production code and confirmed one remaining P2 defect (SC48-001): WorkerRequest::FetchEvents and WorkerRequest::FetchSnapshot wrap HTTP 429 and 503 RemotePage responses (including reverse-proxy non-JSON 503 pages) in WorkerStatus::Connected with last_sync = Some(now_text()), and DeferredKind::Sync unconditionally transitions stream state to StreamState::Polling even on failed sync fetches. This is a direct parallel gap to SC47-001 that falsely promotes OFFLINE profiles to CONNECTED, triggers reconnect reconciliation/upload storms and OFFLINE<->CONNECTED flapping during 429/503 outages, and misreports sync status.",
+  "findings": [
+    {
+      "id": "SC48-001",
+      "title": "FetchEvents and FetchSnapshot report WorkerStatus::Connected on HTTP 429/503 and DeferredKind::Sync marks StreamState::Polling on failed fetches",
+      "category": "state_integrity",
+      "location": "src/workers.rs:2858-2889, src/workers.rs:2940-2991, src/service.rs:20928-21024, src/service.rs:22841-22854, src/service.rs:22989-23003",
+      "evidence": "1. src/client/http.rs:163-180 (refusal) converts HTTP 503 (including non-JSON proxy HTML pages via from_a_proxy(503) -> Value::Null) and HTTP 429 into Ok(HttpResponse { status: 429 | 503, retry_after, body }). 2. src/workers.rs:2950-2958 (fetch_events) and src/workers.rs:2981-2990 (fetch_snapshot) return Ok(RemotePage { status, body, retry_after }) for 200 | 400 | 404 | 409 | 410 | 429 | 503 so Retry-After can be honoured downstream (unlike fetch_tombstone/fetch_retirements at src/workers.rs:2998-3044 fixed in SC47-001). 3. src/workers.rs:2858-2889 (run_job arms for WorkerRequest::FetchEvents and WorkerRequest::FetchSnapshot) unconditionally wrap every Ok(page) in WorkerReport { outcome: EventsPage/SnapshotPage, status: WorkerStatus::Connected, last_sync: Some(now_text()) } without checking page.status. 4. src/service.rs:20928-20944 (resolve_deferred for DeferredKind::Sync) invokes apply_worker_status_guarded(..., &report.status, report.last_sync.as_deref(), wake) before inspecting page.status. When the profile was OFFLINE, set_profile_connected (src/service.rs:21459-21506) sees reconnected == true, persists observed_state = 'connected' and last_error = NULL, updates last_sync, calls reopen_profile_channels, runs apply_purge_checks, inserts reconcile_due, and clears upload_retry_at. Even when already CONNECTED, last_sync is erroneously advanced and last_error cleared instead of marking the profile OFFLINE. 5. In apply_events_page (src/service.rs:22841-22854) and apply_snapshot_page (src/service.rs:22989-23003), a proxy 503 with body 'null' falls back to .unwrap_or(\"invalid_response\") when marking sync_cursors blocked. 6. In src/service.rs:21022, sync_runtime.note_polling(&profile_id) executes unconditionally in the Ok(()) branch even when failed == true (covering HTTP 408/429/5xx, WorkerOutcome::Failed(Unavailable|ReauthRequired|Remote|_), and WorkerOutcome::Panicked, all of which return Ok(()) from lines 20961-21000), transitioning StreamState::Reconnecting to StreamState::Polling in src/sync.rs:1138-1151 despite the fetch failing.",
+      "reproduction": "1. Start a remote profile with a running remote channel and place the profile in OFFLINE (for example after an initial transport outage or via set_profile_offline), with WebSocket state Reconnecting and queued outbox/upload rows waiting for reconnect. 2. Configure the remote server or reverse proxy to answer GET /v1/channels/{id}/events (or /snapshot) with HTTP 503 (JSON or HTML proxy body, with or without Retry-After) or HTTP 429. 3. Trigger a background poll_sync fetch (WorkerRequest::FetchEvents or FetchSnapshot). 4. Observe run_job returning WorkerReport { outcome: EventsPage/SnapshotPage { page.status: 503 }, status: WorkerStatus::Connected, last_sync: Some(...) }. 5. Observe resolve_deferred calling set_profile_connected: SQLite and ProfileRuntime flip from OFFLINE to CONNECTED ('online'), last_sync advances, reconcile_due is inserted, upload_retry_at is cleared, background_purge_checks/background_queue_reconcile fire against the 503 server (then flip the profile back to OFFLINE on Unavailable), sync_runtime switches stream state from reconnecting to polling, and a non-JSON proxy 503 marks sync_cursors.last_error = 'invalid_response'.",
+      "root_cause": "Cycle 47 (SC47-001) fixed 429/5xx WorkerStatus handling in fetch_tombstone and fetch_retirements, but fetch_events and fetch_snapshot intentionally return Ok(RemotePage) for 429 and 503 so apply_events_page/apply_snapshot_page can honour Retry-After, and run_job unconditionally stamps every Ok(page) with WorkerStatus::Connected and last_sync: Some(now_text()). Separately, DeferredKind::Sync calls sync_runtime.note_polling(&profile_id) on every Ok(()) outcome instead of gating it on !failed, and apply_events_page/apply_snapshot_page lack a 429/503 fallback error code when a proxy returns a non-JSON body.",
+      "impact": "During any HTTP 429 rate-limit or 503 service/proxy outage, offline profiles are falsely promoted to CONNECTED ('online'), causing profile list, channel list, TUI snapshot, and profile_sendable to misreport connectivity; triggering reconnect storms (apply_purge_checks, reconcile_due, clearing upload_retry_at) and continuous OFFLINE<->CONNECTED flapping as subsequent purge/retirement/reconcile calls hit the same 503/429 server; advancing last_sync despite failed fetches; falsely showing sync status stream state as 'polling' while reconnecting and failing; and recording misleading 'invalid_response' cursor errors on HTML proxy 503s.",
+      "recommendation": "1. In src/workers.rs:2858-2889 (WorkerRequest::FetchEvents and WorkerRequest::FetchSnapshot), inspect page.status when constructing WorkerReport: when matches!(page.status, 429 | 503), emit status: WorkerStatus::Offline { error: \"remote_unavailable\".to_owned() } and last_sync: None while preserving WorkerOutcome::EventsPage/SnapshotPage { channel_id, page } so Retry-After is still honoured. 2. In src/service.rs:21022 (DeferredKind::Sync), gate sync_runtime.note_polling(&profile_id) behind if !failed so failed fetches never claim polling fallback succeeded. 3. In src/service.rs:22841-22854 (apply_events_page) and src/service.rs:22989-23003 (apply_snapshot_page), fall back to \"remote_unavailable\" when matches!(status, 429 | 503) and error.code is absent (such as proxy HTML 503 bodies parsed as Value::Null).",
+      "tradeoffs": "Keeping Ok(RemotePage) for 429 and 503 while setting WorkerStatus::Offline preserves Retry-After scheduling in apply_events_page/apply_snapshot_page without breaking existing 429/503 backoff semantics. Marking a CONNECTED profile OFFLINE on a 429/503 events or snapshot poll matches WorkerFailure::Unavailable on all other remote routes (including 500/502/504 and SC47-001 tombstone/retirements) and ensures background queue reconciliation waits until a real 200 (or valid non-503/429 server response) confirms reachability.",
+      "verification": "Add unit tests in src/workers.rs verifying run_job for FetchEvents and FetchSnapshot on HTTP 429, JSON 503, and proxy non-JSON 503 (Value::Null) with Retry-After emits WorkerOutcome::EventsPage/SnapshotPage preserving retry_after together with WorkerStatus::Offline { error: \"remote_unavailable\" } and last_sync: None. Add daemon integration tests in src/service.rs verifying DeferredKind::Sync with 429/503 (and Failed(Unavailable)) does not promote an OFFLINE profile to CONNECTED, does not schedule reconcile_due or clear upload_retry_at, honours Retry-After, records remote_unavailable on proxy 503, and does not transition StreamState::Reconnecting to StreamState::Polling when failed == true.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Cycle 47 auth-loss and logout barriers (LC47D-001, LC47D-002, CLI47-001) are cleanly implemented end-to-end: workers::logout zeroes TokenCache and SharedToken on success, DeferredKind::Logout unconditionally stops the worker and queues PendingLogout with draft-holding/keychain-deletion retry flags, stop_auth_lost_worker stops the worker and pauses/clears stream tracking on all HTTP/StreamAuth/StoreCheck ReauthRequired and Locked paths, start_streams respects profile_auth_stopped, and profiles::profile_values overlays ProfileRuntime LOGGED_OUT/REAUTH_REQUIRED/LOCKED before !all filtering.",
+    "Strict thread and durability discipline is maintained across sync client boundaries: workers own all HTTP/WebSocket traffic and never touch SQLite; the service thread owns all short SQLite transactions and never performs network or heavy file I/O; FilePool handles bounded attachment copy/chunk/cache-append/finalize/hash work off the service thread.",
+    "S4-R3 revocation and logout barriers are monotonically ranked (logged_out > revoked > reauth_required > locked) and protected across transient SQLite failures via pending_logout, pending_stream_auth, pending_accepted, pending_uncertain, pending_revoked_holds, and revocation_epoch without losing delivery doubt (may_have_arrived) or permitting pre-revocation drafts to auto-replay after re-login.",
+    "Attachment download and upload pipelines enforce bounded memory (CACHE_CHUNK_BYTES / CLIENT_CHUNK_BYTES), bounded retry attempts against Range-ignoring 200 OK mid-body drops, atomic temp-file fsync+rename into owner-only cache/quarantine directories, and SAVEPOINT-protected spool release before clearing upload_progress.",
+    "F-042/F-047 tombstone and retirement-feed gates properly precede queue replay and page ingestion, with server regression quarantine, epoch invalidation on detach/reattach, and SC47-001 403/429/5xx handling verified on fetch_tombstone and fetch_retirements."
+  ],
+  "coverage": [
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5600) and Cycle 40-45 tests (lines 10050-10844). Verified LC47D-002 (logout clears SharedToken and TokenCache at lines 5378-5406) and SC47-001 (fetch_tombstone lines 2998-3015 and fetch_retirements lines 3021-3044 map 200|404 -> Ok, 429|500..=599 -> Err(Unavailable), _ -> Err(remote_failure)). Confirmed parallel gap SC48-001 in run_job (lines 2858-2889) and fetch_events/fetch_snapshot (lines 2940-2991). Also verified prior fixes SYNC-002 (lines 4832-4865), SYNC-004 (lines 5242-5270), SYNC-006 (lines 4447-4470), SYNC-007/CONC-03 (lines 1245-1280, 1400-1495), SYNC-013 (lines 5098-5125)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-25100) and Cycle 47 tests (lines 45000-45802). Verified LC47D-002 (DeferredKind::Logout lines 18260-18440, drain_pending_logout lines 7470-7563, profile_logout_command lines 15058-15095) and LC47D-001 (stop_auth_lost_worker lines 17545-17568, apply_worker_status_guarded lines 17576-17655, StoreCheck::run lines 21226-21242, start_streams lines 23174-23197). Confirmed SC48-001 daemon impact in DeferredKind::Sync (lines 20928-21024), set_profile_connected (lines 21459-21506), apply_events_page (lines 22841-22854), and apply_snapshot_page (lines 22989-23003). Also verified prior fixes LC-003/SYNC-001, LC-004/SYNC-008/CONC-02, LC-005/SYNC-005, LC-006/SYNC-010, LC-008, LC-010, LC-012, SYNC-009, SYNC-014."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3900). Verified LC47D-002 (PendingLogout fields logout_reason, credential_ref, drafts_held, secret_deleted at lines 341-351), SyncRuntime::note_polling (lines 1138-1151) for SC48-001, retry_fetch/schedule_retry Retry-After preservation (lines 977-1002), SYNC-013 (rehydrate_thread lines 2875-3030), and drain_pending/ingest/snapshot/retirement state machines."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1245). Verified CLI47-001 (profile_values runtime overlay for LOGGED_OUT/REAUTH_REQUIRED/LOCKED before !all filtering at lines 596-635, with unit test cycle47_profile_values_overlays_runtime_logout_and_auth_loss at lines 1185-1245) and prior fix LC-001 (lines 509-550) plus upsert_signed_in_replacing (lines 176-265)."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-400): origin/profile/invitation validation, client error taxonomy, and web-page URL checks."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-274): CredentialStore trait, Zeroizing secret handling, OS keyring backend, and MemoryStore."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1900): refusal/from_a_proxy handling (lines 163-180, feeding SC48-001 on 429/503 proxy pages), download chunking and Range semantics (SYNC-002 lines 956-970), bounded response reads, and pooled client reuse (PERF-02 lines 65-125)."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-800): WebSocket stream framing, backoff, Retry-After delay clamping, poll_interval jitter, PING_INTERVAL/DEAD_AFTER, and 1008/token-expired error classification."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1500): CoordinationCache, snapshot query/aggregation, ProfileRuntime connection overlay, threads/roster/queue summaries, and enforce_wire_budget."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1339): portable names, NFC/case-folding duplicate rejection, manifest/outbox/evidence digests, cache/quarantine opaque paths, hydration state transitions, and orphan cache sweep."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1760): delivery/wake stage persistence, cancellation classes (including profile_logged_out, grant_revoked, membership_revoked), launcher supervision, and channel summary."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-605): purge and regression quarantine transactions, discard, and SYNC-011 verification (lines 129-146)."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-800): quota reservation, staging, SAVEPOINT-protected release (SC44-002), manifest merge/extract, and orphan file reclamation (SYNC-011 lines 255-295)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-2300): channel resolution, lifecycle state updates, detach/reattach/export_pending, apply_purged, adopt_remote_channel, channel_list, remote_session_target, and running_remote_targets (verified SYNC-003)."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-840): RealFs inspect/copy/read_chunk/append_cache/finalize_cache/hash_file/quarantine, O_NOFOLLOW|O_NONBLOCK source open, and FilePool bounded queue + Drop shutdown."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3200 covering remote send/reply/resolve staging, upload_progress queries/updates, mark_accepted/mark_state/mark_refused/mark_unanswered/doubt_operation, expire_queued_excluding, barrier_for, hold_draft/hold_draft_archived/hold_profile_drafts_with_reason, queue_values, discard, and resubmit_source."
+    },
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-81) to verify module graph."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "skimmed",
+      "note": "Read lines 1-250 to map server auth/sync module layout."
+    },
+    {
+      "module": "review-context/findings.md",
+      "depth": "full",
+      "note": "Read full file (lines 1-1705) to inventory prior findings and verify every Cycle 47 fixed-pending-review item in scope (LC47D-001, LC47D-002, SC47-001, CLI47-001)."
+    },
+    {
+      "module": "review-context/evidence.md",
+      "depth": "full",
+      "note": "Read full file (lines 1-27)."
+    },
+    {
+      "module": "review-context/changes.diff",
+      "depth": "skimmed",
+      "note": "Read lines 1-800 to inspect recent diff context."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code-path trace of WorkerRequest -> run_job -> WorkerReport -> resolve_deferred -> apply_worker_status_guarded -> set_profile_connected / set_profile_offline / mark_profile_reauth / mark_profile_locked across all remote operations",
+    "Static verification of Cycle 47 fixed-pending-review findings in scope (LC47D-001, LC47D-002, SC47-001, CLI47-001) against /tmp/pq-audit/neon commit 883e9bf",
+    "Static trace of HTTP 429/503 (JSON and non-JSON proxy) handling across src/client/http.rs, src/workers.rs (fetch_events, fetch_snapshot, fetch_tombstone, fetch_retirements, queue_pass, download_attachment), src/sync.rs, and src/service.rs",
+    "Static trace of logout, revocation, locked-store, reconnect, upload resume, hydration, and background scheduler state machines under transient SQLite and credential-store faults",
+    "Static trace of WebSocket hint stream lifecycle, stream pause/reopen, polling fallback transitions, and channel detach/reattach/purge/retirement epoch gating"
+  ],
+  "limitations": [
+    "Strictly read-only static code audit: no cargo build, cargo test, git commands, network calls, or runtime fault-injection tests were executed.",
+    "Non-sync modules outside this pass's primary scope (server internals beyond module layout, CLI argument routing, TUI/web frontends, self-update/doctor, and legacy adapter internals) were not audited in full."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,303 @@
+{
+ "checks_run": [
+  "Static code and architecture audit only (read-only sandbox; no shell commands, builds, tests, or benchmarks were executed).",
+  "Could not run: `cargo test`, `cargo clippy`, `cargo fmt --check`, `cargo build`, `python3 scripts/verify.py`, `npm --prefix web test`, `npm --prefix web run build`, live daemon/server latency or throughput benchmarks, SQLite EXPLAIN QUERY PLAN execution, or live TUI/browser tests.",
+  "Verified `docs/audit/bench.py`, `scripts/bench.py`, and `docs/bench.py` do not exist in this commit."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "Cargo.toml, build.rs, scripts/verify.py, scripts/release.py, web/package.json, web/vite.config.ts, web/index.html",
+   "note": "Read completely; verified dependencies, build script, local verification script, release packaging script, and Vite bundle config."
+  },
+  {
+   "depth": "full",
+   "module": ".github/workflows/preview.yml, .github/workflows/release.yml",
+   "note": "Read completely; audited CI test matrices, macOS native job, web build/diff check, and tag release pipeline."
+  },
+  {
+   "depth": "partial",
+   "module": "packaging/install.sh",
+   "note": "Read lines 1-800 of 1263; verified POSIX verification, trust-store merge, PATH handling, and staging logic. Lines 801-1263 (argument parsing and uninstall tail) not read."
+  },
+  {
+   "depth": "partial",
+   "module": "docs/system.md, docs/implementation-notes.md, docs/hld/17-keys-and-web-app.md, docs/native-macos.md, docs/sprints/CURRENT_SPRINT.md, docs/release/RELEASE_DECISION.md, docs/release/RELEASE_CANDIDATE.md",
+   "note": "Read HLD 17, native-macos, CURRENT_SPRINT, and release docs in full; read first 46 KiB of system.md and implementation-notes.md."
+  },
+  {
+   "depth": "full",
+   "module": "src/main.rs, src/tests.rs, src/ipc/mod.rs, src/ipc/unix.rs, src/schema.sql, src/schema_020.sql",
+   "note": "Read completely; traced IPC framing, resetting timeout logic, Unix peer credential checks, and local schema 20 expression index."
+  },
+  {
+   "depth": "partial",
+   "module": "src/service.rs",
+   "note": "Read lines 1-5600, 7200-8800, 10400-11199, 12000-15199, 16800-20000 of 29296 (production code ends at line 19539; tests occupy lines 19540-29296). Covered daemon_loop, AcceptLoop, PendingAttach/Hydration/Wait/Upload, hash_spool_file, start_hydration, check_resolution_evidence, dispatch_async, resolve_deferred, drain_worker_events, start_streams, poll_sync, follow_up_sync, background_* helpers, and start of unit tests. Did not read all remaining command handlers (lines 5601-7199, 8801-10399, 11200-11999, 15200-16799) or lines 20001-29296 of unit tests."
+  },
+  {
+   "depth": "partial",
+   "module": "src/workers.rs",
+   "note": "Read lines 1-4000 of 7255; covered WorkerRegistry, single-thread run_worker loop, WebSocket/HTTP multiplexing, download_attachment, upload chunks, and history retrieval. Did not read lines 4001-7255 (remaining worker handlers and unit tests)."
+  },
+  {
+   "depth": "full",
+   "module": "src/client/http.rs, src/client/ws.rs",
+   "note": "Read completely; verified per-request ureq::Agent construction, response caps, streaming download retry/range logic, and WebSocket framing/keepalive/backoff."
+  },
+  {
+   "depth": "partial",
+   "module": "src/messages.rs, src/snapshot.rs, src/sync.rs, src/journal.rs, src/file_io.rs, src/retention.rs, src/wake.rs, src/legacy/mod.rs, src/legacy/adapter.rs",
+   "note": "Read core production paths of messages.rs (1-4000/5745), snapshot.rs (1-1600/2028), sync.rs (1-1600/4709), journal.rs (1-800/3782), file_io.rs (1-800/1486), retention.rs (1-800/3018), wake.rs (1-800/2176), legacy/mod.rs (full), and legacy/adapter.rs (1-800/3049). Unit test tails and secondary legacy cutover helpers not read."
+  },
+  {
+   "depth": "partial",
+   "module": "src/cli.rs, src/tui.rs",
+   "note": "Read lines 1-800 of cli.rs (7450) and lines 1-1600 of tui.rs (9078) to inspect architecture, view models, and dispatch coupling; remaining command/rendering/test lines not read."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/mod.rs, src/server/limiter.rs, src/server/auth/mod.rs, src/server/auth/extractor.rs, src/server/stream.rs, src/server/web/mod.rs, src/server/web/api.rs, src/server/web/passwords.rs, src/server/schema/001_init.sql, 006_messages.sql, 016_keys.sql, 017_passwords.sql, 018_transfer_index.sql",
+   "note": "Read completely; traced server lifecycle, detached background tasks, auth token lookup, WS SocketReader vs SSE live(), rate limiting, and schema indexes."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/db.rs, src/server/http.rs, src/server/sync.rs, src/server/messages.rs, src/server/uploads.rs, src/server/purge.rs, src/server/retention.rs, src/server/migrate.rs, src/server/auth/tokens.rs, src/server/web/sessions.rs, src/server/routes/channels.rs, src/server/routes/uploads.rs",
+   "note": "Read primary production paths of each file (writer thread, open_reader, ROUTES table, events/snapshot queries, upload chunking, purge/trim workers, policy_scheduler, token/session SQL). Did not read every route module or unit test tails."
+  },
+  {
+   "depth": "partial",
+   "module": "web/src/main.tsx, web/src/lib/api.ts, web/src/lib/session.ts, web/src/lib/live.ts, web/src/lib/threads.ts, web/src/pages/channels.tsx, web/src/lib/*.test.ts",
+   "note": "Read app entry, API client, cross-tab session guard, SSE hook, thread grouping, Channels page, and all 3 Vitest test files in full. Secondary pages (people.tsx, computers.tsx, settings.tsx, approve.tsx, welcome.tsx) and UI primitives not read."
+  },
+  {
+   "depth": "partial",
+   "module": "tests/service.rs, tests/sync.rs, tests/journal_schema.rs, tests/server_messages.rs, tests/server_purge.rs, tests/server_retention.rs, tests/auth.rs, tests/backup.rs, tests/web.rs, tests/wake.rs, tests/cli.rs, tests/tui.rs, tests/native_macos.rs, tests/release.rs, tests/installer.rs, tests/exit_s11.rs, tests/support/server.rs",
+   "note": "Read substantial portions (first 350-800 lines or full file) of 17 integration test targets to assess isolation, assertion quality, platform gating, and coverage gaps. Other integration targets (e.g., server_trim.rs, server_lifecycle.rs, server_leave.rs, self_update.rs, detach.rs, guide.rs, Python reference tests) not read."
+  },
+  {
+   "depth": "not_read",
+   "module": "src/bindings.rs, src/session.rs, src/spool.rs, src/attachments.rs, src/claims.rs, src/profiles.rs, src/self_update.rs, src/installer.rs, src/backup.rs, src/server/routes/{auth,admin,coordination,lifecycle,retention,sessions}.rs, web/dist/*",
+   "note": "Not read directly; touched only via call sites in service.rs, workers.rs, server/http.rs, and tests."
+  }
+ ],
+ "findings": [
+  {
+   "category": "concurrency-resource-lifecycle",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "In `src/service.rs:342`, `AcceptLoop` sends accepted connections over an unbounded `mpsc::channel::<Connection>()`. In `src/service.rs:1066-1077`, `daemon_loop` handles one connection at a time synchronously on the single service thread via `handle_connection` (`src/service.rs:5363`), calling `connection.recv(REQUEST_LIMIT)` (256 KiB) and `connection.send(...)` (up to 1 MiB) inline. In `src/ipc/unix.rs:32-50`, `read_message` initializes `let mut waiting_since = Instant::now()` and resets `waiting_since = Instant::now()` on every `Ok(count)` chunk read (`IO_TIMEOUT = 2s`).",
+   "id": "CONC-01",
+   "impact": "Any stalled local client (e.g., a suspended agent process or non-reading TUI) blocks all other local agents, TUI snapshot refreshes, background sync, upload progress, and `service stop` for 2 s per connection. A slow/malicious same-user client trickling 1 byte every 1.9 s can hold the single daemon loop thread continuously for up to `256 KiB * 1.9 s` (~5.7 days), causing complete local service DoS and unbounded socket queueing in `AcceptLoop`.",
+   "location": "src/service.rs:342, src/service.rs:1066-1077, src/service.rs:1166-1231, src/service.rs:5363, src/ipc/unix.rs:32-50",
+   "recommendation": "Enforce a fixed total per-request deadline (`deadline = Instant::now() + IO_TIMEOUT`, never reset on partial reads/writes) in `src/ipc/unix.rs`, bound the accepted-connection channel (`mpsc::sync_channel`), and move framed socket reading/writing off the single journal/service thread (e.g., onto a small bounded I/O thread pool or non-blocking poll).",
+   "regression_risk": "medium",
+   "reproduction": "1. Start `postquay service start`. 2. Connect to `service.sock` as the same OS user and send 1 byte every 1.5 s without closing the write half. 3. From another terminal, run `postquay service status` or `postquay agent inbox --json`: every command blocks and times out because `daemon_loop` is stuck inside `handle_connection -> connection.recv`.",
+   "root_cause": "Single-threaded synchronous IPC I/O coupled with an inter-chunk idle timeout instead of a total message deadline and an unbounded accept channel.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Synchronous IPC I/O on the single daemon thread with resetting per-chunk timeout allows any local client to freeze the daemon",
+   "tradeoffs": "Moving IPC I/O off the service thread adds minor framing/channel coordination, while fixing the deadline to a total cap is a tiny change that could fail only legitimately ultra-slow local writes (>2 s for <=256 KiB over Unix domain sockets, which is unrealistic locally).",
+   "verification": "Add an integration test in `tests/service.rs` where a raw Unix client sends 1 byte every 500 ms for 3 s while concurrent `service status` calls execute; assert the slow client is timed out at `IO_TIMEOUT` and concurrent requests complete within <100 ms."
+  },
+  {
+   "category": "concurrency-performance",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "`src/service.rs:4837-4850` (`hash_spool_file`) submits `files.hash_file(path)` to `FilePool` (sleeping 2 ms in a loop for up to 5 s if the pool queue is full) and then blocks synchronously on `receiver.recv()` directly on the service thread. It is called inline from `dispatch_async` by `check_resolution_evidence` (`src/service.rs:4889`, iterating over up to 16 attachments) and `start_hydration` (`src/service.rs:5028` for local attachments, `src/service.rs:5103` for verified remote cache files, plus synchronous `files.quarantine(...).recv()` at `src/service.rs:5116-5118`).",
+   "id": "CONC-02",
+   "impact": "Violates the core architectural invariant documented in `docs/system.md` that 256 MiB file work never blocks the service thread. A single `agent resolve` citing up to 16 \u00d7 256 MiB attachments (up to 4 GiB) or `agent attachment` on a large cached file stalls the entire daemon\u2014blocking `status`, `inbox`, `send`, `tui`, `wait`, worker event draining, and `service stop`\u2014for seconds to tens of seconds.",
+   "location": "src/service.rs:4837-4850, src/service.rs:4889, src/service.rs:5028, src/service.rs:5103-5118",
+   "recommendation": "Turn resolution evidence hashing and pre-hydration cache hash/quarantine checks into non-blocking deferred state-machine phases polled via `try_recv()` from `daemon_loop`, matching `PendingAttach` and `PendingHydration`.",
+   "regression_risk": "medium",
+   "reproduction": "1. Stage a thread with several 100\u2013256 MiB local attachments. 2. Run `postquay agent resolve` citing those attachments (or `postquay agent attachment` on a verified 256 MiB file). 3. Concurrently run `postquay service status`: `status` stalls until `FilePool` finishes hashing every file and `hash_spool_file`'s `receiver.recv()` returns.",
+   "root_cause": "`FilePool` offloads the disk read/SHA-256 to a worker thread, but `hash_spool_file` and `start_hydration` immediately wait synchronously on the oneshot `Receiver` on the service thread instead of returning a deferred job to `daemon_loop`.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "`hash_spool_file` and `files.quarantine` synchronously block the single daemon thread on `FilePool` I/O during `resolve` and `attachment`",
+   "tradeoffs": "Adds two small deferred state structs (or additional `AttachPhase`/`HydrationPhase` states) to `daemon_loop`, slightly increasing state-machine code while restoring non-blocking service guarantees.",
+   "verification": "Add a unit test in `src/service.rs` using a slow mock `FileOps` implementation that delays `hash_file` by 500 ms and assert that a concurrent `status` IPC call completes immediately while `resolve` / `attachment` is in flight."
+  },
+  {
+   "category": "concurrency-scalability",
+   "confidence": "high",
+   "effort": "large",
+   "evidence": "`WorkerRegistry::ensure` (`src/workers.rs:978-1007`) spawns one `std::thread` per signed-in profile fed by an unbounded `mpsc::channel::<WorkerJob>()`. Inside `run_worker` (`src/workers.rs:1060-1190`), blocking `run_job` executes synchronously on the same thread that polls the profile's blocking WebSocket hint stream and sends 20 s pings / checks 45 s `DEAD_AFTER`. `DownloadAttachment` (`src/workers.rs:3655-3740`) streams up to 256 MiB synchronously (up to 3 retries, blocking on `files.append_cache_blocking(...).recv()` every 64 KiB); `CompleteUpload` (`src/client/http.rs:1639-1655`) has no overall deadline (server allows up to 600 s); `HistoryRetrieve` runs up to 32 sequential HTTP requests.",
+   "id": "CONC-03",
+   "impact": "Any large attachment download, slow 256 MiB upload completion, or multi-page history retrieval head-of-line blocks the profile's WebSocket beyond its 45 s `DEAD_AFTER` window (triggering disconnect/reconnect churn and falling back to 30\u2013120 s polling) and stalls all interactive RPCs (`send`, `reply`, `resolve`, `heartbeat`, `sync`, `logout`) across every channel on that profile, which time out at `WORKER_RESULT_TIMEOUT` (75 s) with `service_unavailable`.",
+   "location": "src/workers.rs:978-1007, src/workers.rs:1060-1190, src/workers.rs:3655-3740, src/client/http.rs:1639-1655",
+   "recommendation": "Separate the WebSocket hint stream and bulk transfer operations (uploads/completions/downloads) onto dedicated bounded threads per profile, sharing the cached access token behind a `Mutex`/token coordinator so control-plane RPCs and WebSocket heartbeats are never blocked by bulk transfers.",
+   "regression_risk": "medium",
+   "reproduction": "1. Start a remote channel on profile `ops` with a connected `/v1/events` WebSocket. 2. Trigger `agent attachment` for a 256 MiB file over a 2 MB/s link (~128 s transfer). 3. While downloading, send a message on another channel under `ops` and observe WebSocket liveness: the `send` queues behind the download and times out after 75 s, and the WebSocket drops after 45 s without pings.",
+   "root_cause": "Co-locating long-running synchronous HTTP transfers, control-plane RPCs, and WebSocket keepalive polling on a single blocking worker thread per profile.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Single blocking worker thread per profile head-of-line blocks WebSocket keepalives and all profile RPCs during large transfers",
+   "tradeoffs": "Requires careful synchronization of refresh-token rotation across threads of the same profile (single-flight refresh lock so concurrent 401s do not trigger refresh-token reuse revocation).",
+   "verification": "Add a unit test in `src/workers.rs` where a mock `RemoteApi::download_attachment` blocks on a barrier for 500 ms and assert that a concurrent `PublishMessage` and WebSocket ping frame on the same profile still complete without waiting for the download."
+  },
+  {
+   "category": "performance-database",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "`src/schema_020.sql:10-12` creates `events_by_message ON events (channel_id, json_extract(payload, '$.message_id'), sequence) WHERE kind = 'message_published'` and documents that SQLite uses it only when queries write `= +m.message_id`. Only `messages::thread` (`src/messages.rs:2652`) and `messages::load_thread` (`src/messages.rs:3348`) use `= +m.message_id` (and the `EXPLAIN QUERY PLAN` test at `src/messages.rs:3551` checks only `THREAD_MESSAGES`). Five hot queries still write `= m.message_id` without unary `+`: `messages::addressed_head` (`src/messages.rs:2481-2486`), `messages::addressed_item_above` (`src/messages.rs:2496-2506`), `messages::inbox` (`src/messages.rs:2560-2571`), `snapshot::latest_attribution` (`src/snapshot.rs:688-696`), and `snapshot::threads` (`src/snapshot.rs:845-857`). Furthermore, `snapshot::latest_attribution` runs in an N+1 loop per `remote_peer` membership per channel and filters `messages` by `(channel_id, sender_agent_id)` with no matching index in `src/schema.sql`.",
+   "id": "PERF-01",
+   "impact": "`addressed_head` is called every 250 ms per active `PendingWait` (up to 32 calls/sec with 8 waits), `inbox` on every agent inbox read, and `snapshot::threads` + `latest_attribution` on every TUI refresh. Bypassing `events_by_message` causes O(N) scans over all channel `events` rows on each query, degrading latency linearly with channel history size.",
+   "location": "src/schema_020.sql:10-12, src/messages.rs:2481-2506, src/messages.rs:2560-2571, src/snapshot.rs:688-696, src/snapshot.rs:845-857",
+   "recommendation": "Change `= m.message_id` to `= +m.message_id` in all five queries, add a covering index on `messages(channel_id, sender_agent_id, created_at)` (or compute latest peer attribution in one grouped query per channel in `snapshot`), and extend the `EXPLAIN QUERY PLAN` unit test in `src/messages.rs` to assert `USING INDEX events_by_message` for all seven queries.",
+   "regression_risk": "low",
+   "reproduction": "Populate a local channel with 50,000 events and run `EXPLAIN QUERY PLAN` on the SQL in `addressed_head`, `addressed_item_above`, `inbox`, `snapshot::threads`, and `snapshot::latest_attribution`: SQLite scans `events` via `events_pkey` (`channel_id = ?`) instead of seeking `events_by_message`.",
+   "root_cause": "Incomplete rollout of the schema 20 expression-index unary `+` workaround and an `EXPLAIN QUERY PLAN` test that guarded only `THREAD_MESSAGES`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Local journal expression index `events_by_message` (schema 20) is bypassed in five hot inbox, wait, and snapshot queries",
+   "tradeoffs": "Adding unary `+` has zero runtime downside and keeps schema 20 unchanged; adding a `messages(channel_id, sender_agent_id)` index requires schema 21 (small write overhead, significant read speedup on multi-peer TUI snapshots).",
+   "verification": "Extend `messages::tests::a_thread_is_read_without_scanning_the_channel` and add a `snapshot` query-plan test verifying `EXPLAIN QUERY PLAN` uses `events_by_message` (and no table/channel-wide event scan) for all five queries."
+  },
+  {
+   "category": "performance-network",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "`src/client/http.rs:51-76` defines `agent()` and `streaming_agent()`, each calling `ureq::AgentBuilder::new()...build()`. Every `UreqRemoteApi` method (`src/client/http.rs:103, 173, 1600-1665` and `bearer_get`/`bearer_post`/`bearer_patch_bytes`/`bearer_download`) calls `agent()` or `streaming_agent()` per request and immediately drops it when the call returns. `UreqRemoteApi` is a unit struct holding no persistent agents.",
+   "id": "PERF-02",
+   "impact": "Every remote HTTP call rebuilds a fresh `rustls::ClientConfig` and opens a brand-new TCP + TLS connection with zero keep-alive pooling. Uploading a 256 MiB attachment in 1 MiB chunks incurs 258+ separate TCP+TLS handshakes and `rustls` configs; multi-page sync catch-up and 32-page `HistoryRetrieve` similarly pay full handshake latency on every page.",
+   "location": "src/client/http.rs:51-76, src/client/http.rs:103, src/client/http.rs:173, src/client/http.rs:1600-1665",
+   "recommendation": "Store two long-lived `ureq::Agent` instances (`default` and `streaming`, both `Clone`/`Send`/`Sync`) on `UreqRemoteApi` (or `LazyLock<ureq::Agent>`) so `rustls` config and HTTP/1.1 keep-alive connections are reused across calls to the same origin.",
+   "regression_risk": "low",
+   "reproduction": "Upload a 10 MiB file (10 chunks) to `postquay serve` over HTTPS/loopback and inspect TCP connections accepted by the server: each `PATCH /v1/uploads/{id}` arrives on a new client ephemeral port with a fresh TLS handshake instead of reusing one keep-alive connection.",
+   "root_cause": "Using stateless helper functions that construct a throwaway `ureq::Agent` inside each HTTP helper instead of reusing an agent instance.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "`UreqRemoteApi` constructs a new `ureq::Agent` on every HTTP call, disabling TCP keep-alive and TLS session reuse",
+   "tradeoffs": "Reusing pooled connections requires ensuring idle connection timeouts align with server keep-alive settings (already handled cleanly by `ureq`'s retry/pool management for idempotent reads and `operation_id`-scoped writes).",
+   "verification": "Add a unit test in `src/client/http.rs` with a loopback HTTP/1.1 keep-alive listener asserting that two consecutive `UreqRemoteApi` calls reuse the same accepted TCP connection."
+  },
+  {
+   "category": "performance-scalability",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "1. Every `/v1/*` request opens a fresh SQLite reader in `DbAccessTokenReader::lookup` (`src/server/auth/mod.rs:33-42` -> `db::open_reader` at `src/server/db.rs:395-410`, running 4 PRAGMAs and parsing the 18-migration schema with no prepared-statement cache), and then each route handler opens a second fresh SQLite connection (3 in `upload_chunk`, 4 in `GET /web/api/state`). 2. In `src/server/web/api.rs:1374-1415` (`/web/api/live` SSE), unlike `/v1/events` (`src/server/stream.rs`, which holds one persistent `SocketReader` and filters hints by `visible: HashSet<String>`), `live()` caches neither a DB connection nor visible channels: every hint published anywhere in the org\u2014even in private channels the browser user cannot see\u2014spawns a `spawn_blocking` task that opens a brand-new SQLite connection via `still_visible()`, and idle SSE tabs wake every 1 s. 3. On the web frontend (`web/src/pages/channels.tsx:74-86, 116-127, 207-213`), every SSE `channel` event triggers both `follow()` AND `detail.reload()` (`GET /web/api/channels/{id}`), any non-message event (`reading.after - started > reading.found.length`) forces `follow()` to re-fetch the entire loaded message window from `from.current`, and every tab polls `GET /web/api/channels` every 10 s.",
+   "id": "PERF-03",
+   "impact": "Under multi-user / multi-tab load, opening 2\u20134 SQLite connections per HTTP request plus B \u00d7 M fresh SQLite connection opens per second from org-wide SSE hint fan-out exhausts Tokio's blocking pool and degrades P95/P99 latency. In active channels where users paged back in history, non-message events (leases, member joins, coordination updates) trigger repeated full-window multi-page reloads in every open browser tab.",
+   "location": "src/server/db.rs:395-410, src/server/auth/mod.rs:33-42, src/server/web/api.rs:1374-1415, web/src/pages/channels.tsx:74-86, web/src/pages/channels.tsx:116-127, web/src/pages/channels.tsx:207-213",
+   "recommendation": "Introduce a bounded read-only SQLite connection pool (e.g., `r2d2` or a small channel-based pool of `Connection`s with `prepare_cached`) for server read routes; give `/web/api/live` a `visible: HashSet<String>` pre-filter (refreshed on `members_changed` or lag, mirroring `src/server/stream.rs`) and longer keep-alive interval; expose `retention_revision` in `/web/api/channels/{id}/messages` so `channels.tsx` only re-reads the loaded window when `retention_revision` actually advances, and skip `detail.reload()` on ordinary message hints.",
+   "regression_risk": "medium",
+   "reproduction": "1. Open 20 browser tabs to `/web/api/live` for users in org A (not members of private channel P). 2. Publish 10 messages/sec to private channel P. 3. Observe 200 fresh `db::open_reader` SQLite opens/sec on the server despite zero SSE events being delivered. 4. In a channel tab where the user clicked \"Show earlier messages\" twice, trigger a non-message event (e.g., claim/lease/member change) and observe `follow()` re-fetching all 600 messages from `from.current`.",
+   "root_cause": "Ad-hoc per-call `db::open_reader` without pooling, omission of the `stream.rs` visible-channel pre-filter in the newer `/web/api/live` handler, and inferring message retirement from sequence gaps (`after - started > found.length`) in the web client.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Server opens 2\u20134 fresh SQLite connections per HTTP request and `/web/api/live` opens a fresh DB connection per org-wide hint with full-window web re-fetches",
+   "tradeoffs": "A small fixed reader pool bounds open SQLite FDs and eliminates repeated schema parsing while preserving WAL concurrent reads; caching `visible` in `/web/api/live` requires refreshing on `members_changed` and session-expiry ticks (already proven in `src/server/stream.rs`).",
+   "verification": "Add a unit test in `src/server/web/api.rs` mirroring `stream::tests::a_foreign_hint_is_dropped_before_any_database_work` asserting private-channel hints do not trigger DB opens for non-members; add a Vitest test for `channels.tsx` verifying non-retirement events do not re-fetch from `from.current`."
+  },
+  {
+   "category": "concurrency-resource-lifecycle",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "1. `src/server/purge.rs:2659` (`worker`) and `src/server/retention.rs:2876, 2890` (`worker`) call `pending_jobs` / `pending_trim_jobs` (which invoke `db::open_reader` + SQLite queries) directly on Tokio async worker threads without `spawn_blocking`. Likewise, `record_failure` (`purge.rs:2560` -> `job_channel`), `record_trim_failure` (`retention.rs:2727` -> `trim_job_channel`), and `ScanFiles` (`purge.rs:2631-2632` -> `wal_bytes`, `sweep_checkpoint`) perform synchronous SQLite/filesystem I/O on async Tokio threads. 2. `src/server/mod.rs:589-725` spawns four detached `tokio::spawn` infinite loops (`purge::worker`, `retention::worker`, `retention::policy_scheduler`, hourly upload `sweep`) without cancellation tokens or `JoinHandle` tracking; `writer.shutdown()` runs while those tasks may still be mid-step or deleting files. 3. Neither `/v1/events` (`src/server/stream.rs`, each holding an open SQLite FD) nor `/web/api/live` (`src/server/web/api.rs`) nor `axum::serve` (`src/server/mod.rs:735`) bounds concurrent open streams/connections per account or server-wide.",
+   "id": "CONC-04",
+   "impact": "Blocking SQLite (with 5 s `busy_timeout`) or disk I/O directly inside Tokio async worker threads stalls concurrent HTTP, WebSocket, and SSE tasks on the runtime. Detached background tasks can race with graceful shutdown and writer teardown. Unbounded long-lived WS/SSE connections allow file-descriptor exhaustion (each WS stream holds both a TCP socket and a dedicated `SocketReader` SQLite FD).",
+   "location": "src/server/purge.rs:2504-2515, src/server/purge.rs:2560-2571, src/server/purge.rs:2631-2632, src/server/purge.rs:2659, src/server/retention.rs:2619-2645, src/server/retention.rs:2727, src/server/retention.rs:2876-2890, src/server/mod.rs:589-736",
+   "recommendation": "Move every SQLite and filesystem call in `purge.rs` and `retention.rs` into `tokio::task::spawn_blocking`; wire a shared shutdown signal (`watch` channel or `CancellationToken`) into all four background loops and await their `JoinHandle`s before `writer.shutdown()`; add bounded concurrent stream caps (per account and server-wide) via `tokio::sync::Semaphore`.",
+   "regression_risk": "low",
+   "reproduction": "1. Run a server with `tokio` worker threads under heavy write load (so `open_reader` / SQLite lock contends) while triggering purge/trim notifications: async worker threads block inside `pending_jobs` / `pending_trim_jobs`. 2. Open hundreds of concurrent `/v1/events` WebSockets using one valid token: no per-account or global stream cap refuses connections until the process hits `RLIMIT_NOFILE`.",
+   "root_cause": "Mixing synchronous SQLite/filesystem helper calls directly into `async fn` workers, fire-and-forget `tokio::spawn` without structured lifecycle management, and applying rate limiting only to request rate rather than concurrent long-lived stream count.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Server purge/trim workers run blocking SQLite and filesystem I/O on Tokio async threads; background tasks and streams lack shutdown tracking and connection caps",
+   "tradeoffs": "Structured shutdown may add up to one blocking step duration to SIGTERM drain time (bounded by a shutdown timeout); capping concurrent streams per account requires choosing a generous default (e.g., 32\u201364 per account, configurable) so multi-tab users are unaffected.",
+   "verification": "Add integration tests in `tests/server_lifecycle.rs` and `tests/web.rs` verifying graceful SIGTERM waits for background workers cleanly without writer-closed errors, and verifying excess concurrent WS/SSE streams return 429/503 with clean FD release on disconnect."
+  },
+  {
+   "category": "performance-resource-efficiency",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "On every iteration of `daemon_loop` (`src/service.rs:795-797, 1039-1052`), which wakes every `IDLE_POLL = 100 ms` when idle and `WORKER_POLL = 10 ms` when any deferred task is active, the service unconditionally runs: (1) `resume_uploads` -> `messages::pending_upload_operations` (`src/service.rs:4770`), (2) `release_expired_uploads` -> `messages::expired_upload_operations` (`src/service.rs:4750`), (3) `start_streams` -> `sync::running_targets` (`src/service.rs:18460`), and (4) `poll_sync` -> `sync::running_targets` a second time in the same tick (`src/service.rs:18485`)\u2014even when all WebSockets are connected and nothing is due. In addition, `LegacyRuntime::run` (`src/legacy/adapter.rs:342-358`) wakes every 50 ms (`TICK`) even when `adapters` is empty.",
+   "id": "PERF-04",
+   "impact": "A completely idle daemon causes ~30 timer wakeups/sec (10 Hz in `daemon_loop` + 20 Hz in `LegacyRuntime`) and ~40 SQLite queries/sec (rising to ~400 queries/sec whenever any single remote job is in flight), causing avoidable laptop battery drain and background CPU/SQLite overhead.",
+   "location": "src/service.rs:795-797, src/service.rs:1039-1052, src/service.rs:4750-4787, src/service.rs:18459-18503, src/legacy/adapter.rs:342-358",
+   "recommendation": "Share one cached `running_targets` view (invalidated on channel/profile mutations) between `start_streams` and `poll_sync`; gate `resume_uploads` and `release_expired_uploads` behind a dirty flag / next-expiry timer; compute the exact next timer deadline for `connection_rx.recv_timeout(...)` (or signal the loop on worker/file-pool completion); and block on `commands.recv()` in `LegacyRuntime` when `adapters.is_empty()`.",
+   "regression_risk": "medium",
+   "reproduction": "Start `postquay service start` with one running remote channel (or even zero channels) and sample daemon CPU wakeups and SQLite read counts over 10 seconds with no user or network activity: `daemon_loop` runs 100 ticks (~400 SQLite queries) and `postquay-legacy` wakes 200 times.",
+   "root_cause": "Fixed-interval poll loops (`100 ms` / `10 ms` / `50 ms`) executing unconditional SQLite scans instead of event-driven wakeups and deadline-scheduled timers.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Local `daemon_loop` runs four SQLite queries every 100 ms when idle (10 ms when busy), and `LegacyRuntime` wakes every 50 ms with no adapters",
+   "tradeoffs": "Deadline-driven wakeup requires waking `daemon_loop` when a worker or `FilePool` finishes a job (e.g., via a unified daemon event channel instead of separate `connection_rx` + `try_recv` polling), which also lowers RPC completion latency from up to 10 ms to sub-millisecond.",
+   "verification": "Add instrumentation or a test counting `daemon_loop` SQLite queries over 1 s of idle runtime and assert zero repeated `running_targets` / `upload_progress` scans when no state changes occur."
+  },
+  {
+   "category": "architecture-maintainability",
+   "confidence": "high",
+   "effort": "large",
+   "evidence": "Production code is heavily concentrated in monolithic single files: `src/service.rs` is 29,296 lines (19,539 production lines + 9,757 lines of tests), `src/tui.rs` is 9,078 lines, `src/cli.rs` is 7,450 lines, `src/workers.rs` is 7,255 lines, `src/server/retention.rs` is 6,135 lines, `src/messages.rs` is 5,745 lines, `src/sync.rs` is 4,709 lines, and `src/server/purge.rs` is 4,436 lines. Every remote command duplicates raw `serde_json::Value` field validation and enum dispatch across 6+ layers (`cli.rs`, `service.rs` client helpers + `client_read_timeout` + `dispatch_async` + `DeferredKind` + `resolve_deferred`, `workers.rs` `WorkerRequest`/`WorkerOutcome`/`run_job`, `client/http.rs` `RemoteApi`, `server/http.rs` `ROUTES`/`Handler`, `server/db.rs` `WriteRequest`/`WriterClient`), and thread-state derivation is duplicated across `src/threads.rs` and `web/src/lib/threads.ts`.",
+   "id": "ARCH-01",
+   "impact": "Slow incremental compilation of the single binary crate (`src/main.rs`), high cognitive load for contributors and reviewers, and elevated contract-drift defect risk\u2014directly manifested in this codebase by missed query updates (`PERF-01`) and hand-maintained parallel dispatch tables (`service.rs`, `server/http.rs`).",
+   "location": "src/service.rs:1-29296, src/tui.rs:1-9078, src/cli.rs:1-7450, src/workers.rs:1-7255, src/server/http.rs:422-455",
+   "recommendation": "Decompose `src/service.rs` into a module directory (`src/service/{mod.rs, client.rs, loop.rs, uploads.rs, sync_loop.rs, commands/}`) and similarly split `tui.rs`, `cli.rs`, and `workers.rs`; replace raw string-keyed `serde_json::Value` IPC envelopes with strongly typed `#[derive(Serialize, Deserialize)]` request/response enums shared by CLI and daemon.",
+   "regression_risk": "medium",
+   "reproduction": "Inspect line counts and cross-file plumbing required to add a single IPC+remote verb across `src/cli.rs`, `src/service.rs`, `src/workers.rs`, `src/client/http.rs`, `src/server/http.rs`, and `src/server/db.rs`.",
+   "root_cause": "Incremental feature additions across 12 sprints appended directly onto top-level modules without periodic module extraction or typed IPC schema generation.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Extreme monolithic file concentration (`src/service.rs` at 29,296 lines) and six-layer duplicated untyped JSON dispatch boilerplate",
+   "tradeoffs": "Refactoring large modules is mechanical and safe when done incrementally (pure file splits first without behavior change), though it touches git blame history and should be scheduled outside urgent bug-fix PRs.",
+   "verification": "After splitting modules, run `python3 scripts/verify.py` and verify zero public CLI/IPC/HTTP behavior changes and measurable reduction in incremental compile time when editing a single command module."
+  },
+  {
+   "category": "testing-coverage",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "1. `scripts/verify.py:1-32` runs `cargo fmt`, `cargo clippy`, `cargo test`, and sprint workflow checks, but does NOT run `npm --prefix web test`, `npm --prefix web run build`, or check `web/dist` freshness\u2014even though `src/server/web/mod.rs` embeds `web/dist/*` directly into the Rust binary via `include_bytes!`. 2. The web frontend has only 3 unit test files (`web/src/lib/threads.test.ts`, `session.test.ts`, `approvals.test.ts`) covering pure helpers\u2014zero component tests for `App.tsx`, `channels.tsx`, `live.ts`, `people.tsx`, `computers.tsx`, `settings.tsx`, `approve.tsx`, or `welcome.tsx`, and zero real-browser/a11y tests. 3. No automated performance/load/scalability benchmark exists (`docs/audit/bench.py`, `scripts/bench.py`, and `benches/` are absent). 4. `docs/release/RELEASE_CANDIDATE.md:173` documents an unresolved parallel-run failure in `tests/journal_schema.rs` alongside `tests/release.rs` (and `tests/journal_schema.rs:150` still names the test `...keeps_version_nineteen...` while asserting version 20); `tests/sync.rs:285` silently prints `SKIPPED` if `dbus-run-session`/`gnome-keyring-daemon` are unavailable.",
+   "id": "TEST-01",
+   "impact": "Local developers can ship stale embedded `web/dist` bundles or broken frontend logic while `scripts/verify.py` reports green; frontend SSE/message-reloading bugs (`PERF-03`) and UI/a11y regressions go undetected by Vitest; performance regressions on large channels or concurrent clients have no automated baseline or regression gate.",
+   "location": "scripts/verify.py:1-32, web/src/lib/threads.test.ts, web/src/lib/session.test.ts, web/src/lib/approvals.test.ts, docs/release/RELEASE_CANDIDATE.md:173, tests/journal_schema.rs:150, tests/sync.rs:285",
+   "recommendation": "Add web Vitest and `web/dist` freshness checks to `scripts/verify.py`; add component/hook tests for `channels.tsx` and `live.ts` plus automated accessibility checks (e.g., axe-core in Vitest/Playwright); add a reproducible synthetic performance benchmark script covering 10k+ messages, concurrent IPC/HTTP load, and upload/download throughput; investigate and root-cause the parallel `journal_schema` flake.",
+   "regression_risk": "low",
+   "reproduction": "Modify a file in `web/src/` without rebuilding `web/dist/` and run `python3 scripts/verify.py`: it exits 0 even though the compiled Rust binary embeds stale web assets and `.github/workflows/preview.yml`'s `web` job will later fail.",
+   "root_cause": "Web app (S12) was added to `.github/workflows/preview.yml` without updating the local `scripts/verify.py` gate or adding UI/component and performance test suites.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "`scripts/verify.py` skips web tests and `web/dist` drift checks; web UI lacks component/a11y tests and no performance benchmark exists",
+   "tradeoffs": "Adding `npm test` / `npm run build` to `scripts/verify.py` adds a Node.js prerequisite for local full verification (can be gated or clearly reported if `npm` is absent, failing closed when `web/` has changes).",
+   "verification": "Run `python3 scripts/verify.py` after intentionally introducing a Vitest failure or uncommitted `web/dist` drift and confirm it fails locally; run the new benchmark script on a 10k-message synthetic journal and record p50/p95/p99 latencies."
+  },
+  {
+   "category": "build-packaging-operations",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "1. `.github/workflows/release.yml:36-41` installs floating `stable` Rust (no `rust-toolchain.toml` pins the compiler version) and runs `cargo +stable build --release --locked --target ...` directly without `SOURCE_DATE_EPOCH` or `--remap-path-prefix`, undermining binary reproducibility across build hosts despite `scripts/release.py`'s reproducible tar/gzip packaging. 2. `.github/workflows/release.yml` has no test job and no `web/dist` freshness check before `build -> sign -> try -> publish`; pushing a `v*` tag triggers `release.yml` independently of `preview.yml`, so an untested tag or stale embedded `web/dist` can be signed and pushed to `gh-pages`. 3. `docs/release/RELEASE_DECISION.md` and `docs/release/RELEASE_CANDIDATE.md` still state local schema 19, server schema 015, and OIDC/S11 release criteria, whereas the current checkout is at local schema 20 (`src/schema_020.sql`), server schema 18 (`src/server/schema/016_keys.sql`..`018_transfer_index.sql`), and S12 link/key/password/web-app auth.",
+   "id": "BUILD-01",
+   "impact": "A tagged release can be published without running unit/integration/web tests or verifying that embedded `web/dist` matches `web/src`; binaries are not bit-for-bit reproducible across toolchains/paths; release sign-off documentation no longer accurately reflects the schemas, auth model, or attack surface actually being shipped.",
+   "location": ".github/workflows/release.yml:36-100, docs/release/RELEASE_DECISION.md:1-47, docs/release/RELEASE_CANDIDATE.md:1-191",
+   "recommendation": "Pin the Rust toolchain in `rust-toolchain.toml`; add a `verify` prerequisite job (or reusable workflow call) to `release.yml` that runs `cargo test`, `web` build+diff check, and `clippy` before `sign`/`publish`; pass `SOURCE_DATE_EPOCH` and `--remap-path-prefix` during release builds; update `RELEASE_DECISION.md` and `RELEASE_CANDIDATE.md` for S12 schemas (20/18) and web/password/passkey auth before cutting a release.",
+   "regression_risk": "low",
+   "reproduction": "Inspect `.github/workflows/release.yml` job graph (`build -> sign -> try -> publish`): neither `preview.yml` nor any `cargo test` / `npm run build && git diff --exit-code -- web/dist` step gates `publish` on `push: tags: ['v[0-9]*']`. Compare schema versions in `docs/release/RELEASE_CANDIDATE.md` (19/015) against `src/journal.rs` (20) and `src/server/migrate.rs` (18).",
+   "root_cause": "The tag-triggered release workflow was authored without a pre-release verification gate or toolchain pin, and S12 migrations/features landed without updating the S11 release-readiness documents.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Tag release workflow skips test and `web/dist` gates, uses unpinned `stable` Rust without `SOURCE_DATE_EPOCH`, and release docs lag behind S12 schemas",
+   "tradeoffs": "Adding test and web checks to `release.yml` increases tag-to-publish wall time by ~10\u201315 minutes in exchange for preventing unverified or stale-asset releases.",
+   "verification": "Run a `workflow_dispatch` rehearsal of `.github/workflows/release.yml` verifying the `verify` gate runs before `sign`, `rust-toolchain.toml` is respected across all 4 targets, and two independent builds produce matching archive SHA-256 digests."
+  }
+ ],
+ "limitations": [
+  "Read-only sandbox with no shell execution or network access: no code was compiled, no tests (`cargo test`, `npm test`, `unittest`) were executed, and no runtime latency/CPU/RSS/EXPLAIN QUERY PLAN measurements could be collected. All findings are derived from static source inspection.",
+  "`docs/audit/bench.py` was referenced in the review brief but does not exist in this commit (nor `scripts/bench.py` or `benches/`), so no benchmark script could be audited.",
+  "Because of file sizes (e.g., `src/service.rs` at 29,296 lines, `src/tui.rs` at 9,078 lines, `src/cli.rs` at 7,450 lines), unit test tails and several secondary command/page modules were not read in full; coverage notes record exact boundaries."
+ ],
+ "release_blockers": [
+  "CONC-01 (P1): Fix the resetting per-chunk IPC read timeout and synchronous daemon-thread blocking in `src/ipc/unix.rs` / `src/service.rs` so a single hung or slow local client cannot freeze the entire local service.",
+  "CONC-02 (P1): Remove synchronous `receiver.recv()` blocking on `FilePool` in `hash_spool_file` and `start_hydration` (`src/service.rs`) so large attachment verification cannot stall all concurrent IPC traffic.",
+  "CONC-03 (P1): Eliminate head-of-line blocking on the single per-profile worker thread (`src/workers.rs`) so 256 MiB downloads/upload completions do not drop WebSocket connections and time out concurrent sends/replies.",
+  "BUILD-01 (P2, operational gate): Gate `.github/workflows/release.yml` on test and `web/dist` verification, pin the Rust toolchain, complete the documented operator key ceremony for `packaging/install.sh` (S11-O3), and refresh `docs/release/RELEASE_DECISION.md` and `docs/release/RELEASE_CANDIDATE.md` for S12 schemas (local 20 / server 18) before publishing a public release."
+ ],
+ "strengths": [
+  "Clean single-writer database architecture on both local daemon (`Journal` owned solely by the service thread) and remote server (`db::spawn_writer` single-writer thread with bounded `mpsc::sync_channel` and explicit `WriteQueueFull` backpressure returning 503).",
+  "Disciplined bounded-resource primitives in key places: `FilePool` bounds worker threads and queue depth (`FILE_QUEUE`), `StreamHub` uses bounded broadcast channels with lag recovery, `server::sync` enforces both row and 512 KiB serialized-byte page budgets, and `src/server/stream.rs` uses a dedicated `SocketReader` with a `visible: HashSet<String>` pre-filter and bounded `send_within` write timeouts.",
+  "Thoughtful security- and integrity-oriented engineering across layers: zeroize-backed secret wrappers with redacted `Debug`, content-free audit/tombstone/purge records, strict `BEGIN IMMEDIATE` transactional boundaries, explicit `operation_id` idempotency, and cross-tab CSRF/identity-change protection in `web/src/lib/session.ts`.",
+  "Strong Rust integration test suite covering real spawned `postquay` service and server binaries (schema upgrades from checked-in schema-1 fixture, live PTY TUI emulator in `tests/tui.rs`, backup/restore drills, purge/trim/retention races, reproducible tar/gzip + `ssh-keygen -Y` release verification, and native macOS tests on Intel + Apple Silicon in CI).",
+  "Well-structured CI matrix in `.github/workflows/preview.yml` testing Linux (with disposable `dbus-run-session` + `gnome-keyring-daemon`), macOS (`macos-15-intel` and `macos-15`), `web` (`npm ci`, `npm test`, `npm run build`, and `git diff --exit-code -- dist`), Python reference tests, and sprint workflow checks."
+ ],
+ "summary": "Specialist pass 8-architecture-performance-tests audited Postquay's end-to-end architecture, concurrency/resource lifecycle, performance/scalability, Rust & React code quality, test coverage, and build/release pipeline via static code inspection (read-only sandbox; no commands or benchmarks could be executed, and `docs/audit/bench.py` is absent from this commit). Postquay has strong foundational durability invariants (single-writer SQLite on both daemon and server, bounded write queues, byte-budgeted sync pages, real-binary integration tests), but suffers from three P1 concurrency/availability bottlenecks in the local daemon and profile workers\u2014(1) synchronous blocking IPC I/O with a resetting per-chunk timeout on the single service thread (`CONC-01`), (2) synchronous `FilePool` `recv()` blocking on the service thread during `resolve` and `attachment` (`CONC-02`), and (3) single-thread per-profile worker head-of-line blocking of WebSocket keepalives and RPCs during large transfers (`CONC-03`)\u2014alongside P2 issues in SQLite indexing (`PERF-01`: 5 hot local queries bypass the schema-20 `events_by_message` expression index), HTTP pooling (`PERF-02`: fresh `ureq::Agent` per request), server DB/SSE amplification (`PERF-03`: 2\u20134 fresh SQLite opens/request and unfiltered org-wide SSE DB opens + full-window web re-fetches), idle daemon polling (`PERF-04`: ~30 wakeups/sec and 40\u2013400 SQLite queries/sec), blocking I/O on Tokio worker threads and untracked server shutdown tasks (`CONC-04`), extreme monolithic file concentration (`ARCH-01`: `src/service.rs` at 29,296 lines), testing gaps (`TEST-01`: `scripts/verify.py` skips web tests/build, no frontend component tests or benchmarks), and release pipeline/doc drift (`BUILD-01`)."
+}

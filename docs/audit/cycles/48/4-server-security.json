@@ -1,0 +1,85 @@
+{
+  "summary": "Completed Round 48 read-only server security audit of commit 883e9bf covering server identity, authentication, web sessions/passkeys/passwords, tenancy, channel membership, invitations, approvals, rate limiting, HTTP/error/config/fs hardening, lifecycle/purge/retention deletion and backup/restore reconciliation, and browser sign-in/rendering code in web/src/. Verified all Cycle 47 fixed-pending-review findings in this area (4SS47-001, ARCH47-001, ARCH47-002, ARCH47-003, WT47-001): server-side revocation, session/lease/claim termination, schema-25 index coverage, and script-key label validation are sound and complete. Found one P4 follow-up defect (4SS48-001): WT47-001 left five remaining web/src/ render sites of accounts.username and organisations.name unstripped of Unicode bidirectional formatting characters (Cf). Zero release blockers.",
+  "findings": [
+    {
+      "id": "4SS48-001",
+      "title": "WT47-001 incomplete: five remaining web UI render sites omit stripBidi on accounts.username and organisations.name",
+      "category": "security",
+      "location": "web/src/pages/channels.tsx:324,392,396; web/src/main.tsx:171; web/src/pages/computers.tsx:315,344,347; web/src/pages/welcome.tsx:216,380",
+      "evidence": "people::clean_name (src/server/people.rs:180-186) intentionally rejects only char::is_control (Unicode Cc) and preserves Unicode bidirectional formatting characters (category Cf, e.g. U+202E RLO, U+2066-U+2069 isolates) in accounts.username and organisations.name. WT47-001 introduced stripBidi in web/src/lib/utils.ts:39-41 and applied it in layout.tsx, people.tsx, settings.tsx, channels.tsx:534, and computers.tsx:157-212, but missed five remaining render sites for those exact same fields: (1) web/src/pages/channels.tsx:324 builds `${agent.name} (${agent.person})` from GET /web/api/channels/{id} (src/server/web/api.rs:1291-1305, COALESCE(u.username, u.subject)) and renders agents.join(', ') at lines 392 and 396 without stripBidi; (2) web/src/main.tsx:171 renders `You are now {me.name} at {me.organisation}.` raw in the cross-tab sign-in banner; (3) web/src/pages/computers.tsx:315,344,347 render raw `target?.name`, `me.name`, and workload `person.name` inside the Create Script Key dialog and disabled-account error; (4) web/src/pages/welcome.tsx:216 renders raw `${invite.name}, join ${invite.organisation}` into the join heading and document.title; (5) web/src/pages/welcome.tsx:380 renders raw `{entry.name}` in the multi-organisation sign-in chooser.",
+      "reproduction": "1. Create or rename an organisation or person/workload account with a Unicode RLO character (U+202E) in its display name (accepted by people::clean_name). 2. Open a channel where that account owns an active agent in the web app: the channel header agent list at web/src/pages/channels.tsx:392,396 visually reverses surrounding parentheses and adjacent agent entries (unlike message attribution on line 534). 3. Trigger the cross-tab sign-in banner (main.tsx:171), the Create Script Key dialog with workloads (computers.tsx:315,344,347), the /join/{code} invite page (welcome.tsx:216), or the multi-org password sign-in chooser (welcome.tsx:380): the unstripped bidi control reorders adjacent UI text.",
+      "root_cause": "WT47-001 applied stripBidi piecemeal to individual JSX expressions across five files rather than covering every web render site for accounts.username (person.name, me.name, agent.person, invite.name) and organisations.name (me.organisation, invite.organisation, entry.name).",
+      "impact": "Low-severity UI spoofing / visual reordering of adjacent agent names, parentheses, identity banners, key-creation target selectors, and invite/sign-in headings when an organisation or account display name contains Unicode bidi formatting characters. Impact is limited to P4 because display/organisation names are set by administrators (not unauthenticated callers) and React text interpolation prevents HTML/script injection.",
+      "recommendation": "Wrap agent.person in web/src/pages/channels.tsx:324, me.name and me.organisation in web/src/main.tsx:171, target?.name, me.name, and person.name in web/src/pages/computers.tsx:315,344,347, and invite.name, invite.organisation, and entry.name in web/src/pages/welcome.tsx:216,380 with stripBidi(...), and rebuild web/dist.",
+      "tradeoffs": "Negligible runtime cost; preserves existing database storage for legitimate non-control Unicode names while ensuring consistent bidi-safe rendering across every browser view.",
+      "verification": "Add Vitest assertions in web/src/pages/pages.test.tsx covering U+202E in channel agents[].person, cross-tab banner me.{name,organisation}, script-key workload selector/error, join page invite.{name,organisation}, and multi-org sign-in chooser entry.name, confirming no bidi control characters appear in rendered DOM text.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Consistent single-writer BEGIN IMMEDIATE enforcement across identity, tenancy, membership, approval, lifecycle, purge, and retention mutations, with fresh re-checks of organisation membership, device grant, and web session state inside the write transaction.",
+    "4SS47-001 cleanly closes session/lease/claim cleanup across all device revocation paths: refresh-token reuse, device logout, invite reconnect (forget_device_credentials), and idempotent already-revoked device revocation now all end open agent_sessions, coordinator_leases, and active claims (promoting unfinished claim_effects to uncertain) atomically.",
+    "Browser auth hardening is thorough: Argon2id password hashing with bounded concurrency semaphore, HttpOnly/SameSite=Lax/Path=/web/api cookies (__Host- on HTTPS), HMAC-free opaque SHA-256-hashed session and CSRF tokens with constant-time comparison, per-IP/account rate limiting, WebAuthn origin/RP-ID/challenge/sign-count validation, strict CSP with per-response nonces, and Cache-Control: no-store on all API/auth routes.",
+    "Destructive operations (archive, purge, purge_approve, trim, standing retention policy grant/update) enforce fail-closed human-only admin checks, immutable-ID confirmation phrases, fresh browser passkey/password approvals bound to exact request digests and approved summaries, legal_hold stops across both purge and trim workers, and backup/restore deletion reconciliation before readiness.",
+    "Schema 25 indexes eliminate unindexed org-wide and table-wide scans on device_org_grants, script_keys, agent_sessions, web_sessions, passkey_challenges, and web_links on the single server writer."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/auth/{mod,config,extractor,tokens}.rs & src/server/schema/025_auth_and_web_indexes.sql & src/server/migrate.rs",
+      "depth": "full",
+      "note": "Verified 4SS47-001 (tokens::revoke_device_credentials at tokens.rs:839-872 calls tenancy::end_device_sessions; tokens::has_credentials at tokens.rs:257-276 checks open agent_sessions via agent_sessions_open_by_device; Cycle 47 regression tests at tokens.rs:1619-1948) and ARCH47-001/ARCH47-002/ARCH47-003 schema-25 indexes (025_auth_and_web_indexes.sql:1-37, migrate.rs:766-775). Audited bearer extraction, token rotation/reuse detection, repeat-refresh window, and constant-time checks."
+    },
+    {
+      "module": "src/server/tenancy.rs",
+      "depth": "full",
+      "note": "Verified 4SS47-001 (end_device_sessions pub(crate) at tenancy.rs:593-616 ending agent_sessions, coordinator_leases, and claims/claim_effects; revoke_device_transaction Some(\"revoked\") arm at tenancy.rs:679-687 calling end_device_sessions) and ARCH47-001 (REVOKE_ACCOUNT_GRANTS_SQL at tenancy.rs:767-771 driving via devices_by_account + +org_id = ?4, tested at tenancy.rs:1901-1922). Audited org admin checks, last-admin invariant, member disable/remove, and audit logging."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "full",
+      "note": "Verified WT47-001 (create_key calls sessions::validate_hostname_label(&label)? at people.rs:724-728), ARCH47-001 (HAS_JOINED_COMPUTER_SQL at people.rs:886-890 using devices d CROSS JOIN device_org_grants g), and ARCH47-002 (LIST_ACTIVE_KEYS_SQL and bounded list_active_keys at people.rs:973-1010 using script_keys_active_by_org). Audited invite lifetimes/SECOND_USE window, returning-member restore/new flow, script-key expiry, and one-use link revocation."
+    },
+    {
+      "module": "src/server/web/{mod,passkeys,passwords,sessions,api}.rs",
+      "depth": "full",
+      "note": "Verified ARCH47-001 (LIST_PEOPLE_SQL at api.rs:784-799), ARCH47-002 (KEY_OWNER_SQL PK probe in remove_key at api.rs:1084,1137-1160; list_keys calling people::list_active_keys), ARCH47-003 (REVOKE_PASSKEY_SESSIONS_SQL, LIMIT 100 expiry prunes, and split create_link deletes at sessions.rs:148-163,401-425,965-973,1076-1088), PQ-074 (deterministic channel sync in passwords.rs:610-639), and WT-02/WT-06/WT-10/WT-11. Audited CSRF/Origin/Sec-Fetch-Site guards, cookie flags, CSP nonces, WebAuthn verification, Argon2id concurrency cap, and approval sign-in freshness."
+    },
+    {
+      "module": "src/server/{http,error,config,limiter,fs,context,check,shutdown,mod,db}.rs",
+      "depth": "full",
+      "note": "Audited request parsing (including 4SS46-001 validate_hostname_label in http::parse_exchange), secret-free error envelopes, strict config/TLS/loopback/data_dir mode-0700 checks, rate limiters, single-writer loop and write_epoch/data_version guard, reader pooling (WT-06), startup pending-deletion reconciliation, and graceful shutdown."
+    },
+    {
+      "module": "src/server/{membership,invitations,approvals,lifecycle,account_leave}.rs",
+      "depth": "full",
+      "note": "Audited uniform 404 org isolation, channel role/admin enforcement, visible_from_seq rules, invitation secret hashing and redemption, browser approval creation/consumption/digest binding, archive/restore lifecycle guards, and account departure."
+    },
+    {
+      "module": "src/server/{purge,retention}.rs & src/backup.rs",
+      "depth": "full",
+      "note": "Audited multi-phase channel purge (two-admin second_approver, restore_deadline/retention_seconds, legal_hold stops, chunked inventory/delete/verify, backup lease draining, residual reporting), manual trim and standing retention policies (operator_qualifies re-checks per batch, approvals::require digest/expires_at binding, prepare/writer_epoch reuse, retirement feed bounds), and backup/restore checksum/integrity/revocation/session-invalidation/deletion-log reconciliation."
+    },
+    {
+      "module": "src/server/routes/{mod,admin,org,channels,invitations,sessions,messages,claims,coordination,transitions,lifecycle,retention,uploads}.rs & src/server/{uploads,stream,sessions,agents,coordination,claims,messages,events,transitions}.rs",
+      "depth": "partial",
+      "note": "Read all route handlers in full (verifying WT-12 Content-Disposition/nosniff/bidi-stripping on upload downloads, auth middleware layering, stream rechecks, and body-identity rejection) and audited security-critical execution paths in uploads, stream, sessions, agents, coordination, claims, messages, events, and transitions (unit test tails skipped)."
+    },
+    {
+      "module": "web/src/ (main.tsx, index.html, lib/*, components/*, pages/*) & deploy/* & deny.toml & web/package.json",
+      "depth": "full",
+      "note": "Audited browser sign-in, fragment-code handling, open-redirect protection (/^\\/[a-z0-9]/), approval UI, message/attachment rendering, and WT47-001 stripBidi coverage; identified five unstripped username/organisation render sites (4SS48-001). Reviewed deployment hardening (Caddyfile log URI/header redaction, HSTS, nosniff, systemd sandboxing, nftables default-drop) and dependency audit configuration (deny.toml, web/package.json)."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code audit of /tmp/pq-audit/neon at commit 883e9bf (no builds, tests, git commands, network access, or file edits executed)."
+  ],
+  "limitations": [
+    "Strictly read-only static inspection only: no cargo test, cargo deny, npm test, Playwright/browser rendering, or live HTTP/SQLite execution was run.",
+    "Non-security subsystems outside the assigned brief (local daemon/sync core, TUI, CLI/agent wrappers, updater/installer) were not audited except where server security paths cross into backup.rs and server messaging/coordination modules."
+  ],
+  "release_blockers": []
+}

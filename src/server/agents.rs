@@ -18,12 +18,12 @@ use crate::server::context::AuthContext;
 use crate::server::coordination;
 use crate::server::error::AuthError;
 use crate::server::events::{append_in_transaction, rfc3339_utc};
+use crate::server::is_uuid;
 use crate::server::membership::{self, append_error, constraint_contains, require_active_member};
 use crate::server::sessions::{self, AGENT_ASSIGNED, AGENT_RENAMED, validate_operation_id};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenameAgentInput {
@@ -51,6 +51,17 @@ pub struct AssignResult {
     pub replayed: bool,
 }
 
+/// The key of a receipt in the shared table, which only holds UUIDs. These two
+/// requests have always accepted other operation IDs as well.
+fn receipt_id(operation_id: &str) -> String {
+    if is_uuid(operation_id) {
+        return operation_id.to_owned();
+    }
+    let digest = Sha256::digest(operation_id.as_bytes());
+    let bytes = <[u8; 16]>::try_from(&digest[..16]).expect("a digest has 32 bytes");
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
 /// Rename an agent in place. A retired name stays reserved; an active name is
 /// `agent_name_conflict`. The database primary key makes concurrent renames to
 /// the same name have exactly one winner.
@@ -62,7 +73,7 @@ pub fn rename(
     input: &RenameAgentInput,
     now: SystemTime,
 ) -> Result<RenameResult, AuthError> {
-    if Uuid::parse_str(channel_id).is_err() || Uuid::parse_str(agent_id).is_err() {
+    if !is_uuid(channel_id) || !is_uuid(agent_id) {
         return Err(AuthError::NotFound);
     }
     if !sessions::valid_agent_name(&input.name) {
@@ -84,7 +95,7 @@ pub fn rename(
     // Rename is an organisation-administrator action (plan F-064). A channel
     // admin who is only an organisation member cannot rewrite another
     // account's agent name.
-    if !context.org.role.is_admin() {
+    if !crate::server::membership::is_org_admin(&transaction, context)? {
         return Err(AuthError::Forbidden);
     }
 
@@ -97,16 +108,31 @@ pub fn rename(
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    if agent.is_none() {
+    let Some((_, agent_state)) = agent else {
         return Err(AuthError::NotFound);
-    }
+    };
 
-    if let Some((stored_digest, stored_name)) = replay_event(
+    if let Some(stored) = coordination::stored_receipt(
         &transaction,
         &channel.channel_id,
-        AGENT_RENAMED,
-        &input.operation_id,
+        &context.account_id,
+        &receipt_id(&input.operation_id),
+        &digest,
+        &[AGENT_RENAMED],
     )? {
+        let stored: serde_json::Value =
+            serde_json::from_str(&stored).map_err(|_| AuthError::Internal)?;
+        let agent = stored["agent"].as_str().ok_or(AuthError::Internal)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(RenameResult {
+            agent_id: agent_id.to_owned(),
+            agent: agent.to_owned(),
+            replayed: true,
+        });
+    }
+    if let Some((stored_digest, stored_name)) =
+        replay_rename(&transaction, &channel.channel_id, &input.operation_id)?
+    {
         if stored_digest != digest {
             return Err(AuthError::OperationConflict);
         }
@@ -118,8 +144,25 @@ pub fn rename(
         });
     }
 
+    // The name of an agent that left stays reserved for its history.
+    if agent_state != "active" {
+        return Err(AuthError::MembershipRevoked);
+    }
     let current = sessions::current_agent_name(&transaction, &channel.channel_id, agent_id)?;
     if current == input.name {
+        // Remember the answer although nothing changed. A late retry must get it
+        // again, not undo what somebody else has changed since.
+        coordination::write_receipt(
+            &transaction,
+            &channel.channel_id,
+            &context.account_id,
+            None,
+            &receipt_id(&input.operation_id),
+            &digest,
+            AGENT_RENAMED,
+            &serde_json::json!({ "agent_id": agent_id, "agent": current }),
+            &now_text,
+        )?;
         transaction.commit().map_err(|_| AuthError::Internal)?;
         return Ok(RenameResult {
             agent_id: agent_id.to_owned(),
@@ -197,6 +240,17 @@ pub fn rename(
         &now_text,
     )
     .map_err(append_error)?;
+    coordination::write_receipt(
+        &transaction,
+        &channel.channel_id,
+        &context.account_id,
+        None,
+        &receipt_id(&input.operation_id),
+        &digest,
+        AGENT_RENAMED,
+        &serde_json::json!({ "agent_id": agent_id, "agent": input.name }),
+        &now_text,
+    )?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
 
     Ok(RenameResult {
@@ -222,10 +276,7 @@ pub fn assign(
     input: &AssignAgentInput,
     now: SystemTime,
 ) -> Result<AssignResult, AuthError> {
-    if Uuid::parse_str(channel_id).is_err()
-        || Uuid::parse_str(agent_id).is_err()
-        || Uuid::parse_str(&input.account_id).is_err()
-    {
+    if !is_uuid(channel_id) || !is_uuid(agent_id) || !is_uuid(&input.account_id) {
         return Err(AuthError::NotFound);
     }
     validate_operation_id(&input.operation_id)?;
@@ -244,22 +295,43 @@ pub fn assign(
     // Assign is an organisation-administrator action (plan F-064); a channel
     // admin who is only an organisation member cannot take over another
     // account's agent.
-    if !context.org.role.is_admin() {
+    if !crate::server::membership::is_org_admin(&transaction, context)? {
         return Err(AuthError::Forbidden);
     }
 
-    let agent: Option<String> = transaction
+    let agent: Option<(String, String)> = transaction
         .query_row(
-            "SELECT account_id FROM channel_agents WHERE agent_id = ?1 AND channel_id = ?2",
+            "SELECT a.account_id, COALESCE((SELECT n.name FROM channel_agent_names n
+                 WHERE n.channel_id = a.channel_id AND n.agent_id = a.agent_id
+                   AND n.retired_at IS NULL), '')
+             FROM channel_agents a WHERE a.agent_id = ?1 AND a.channel_id = ?2",
             params![agent_id, channel.channel_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    let Some(previous_account_id) = agent else {
+    let Some((previous_account_id, agent_name)) = agent else {
         return Err(AuthError::NotFound);
     };
 
+    if let Some(stored) = coordination::stored_receipt(
+        &transaction,
+        &channel.channel_id,
+        &context.account_id,
+        &receipt_id(&input.operation_id),
+        &digest,
+        &[AGENT_ASSIGNED],
+    )? {
+        let stored: serde_json::Value =
+            serde_json::from_str(&stored).map_err(|_| AuthError::Internal)?;
+        let account_id = stored["account_id"].as_str().ok_or(AuthError::Internal)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(AssignResult {
+            agent_id: agent_id.to_owned(),
+            account_id: account_id.to_owned(),
+            replayed: true,
+        });
+    }
     if let Some((stored_digest, stored_account)) =
         replay_assign(&transaction, &channel.channel_id, &input.operation_id)?
     {
@@ -314,6 +386,19 @@ pub fn assign(
     }
 
     if previous_account_id == input.account_id {
+        // Remember the answer although nothing changed. A late retry must get it
+        // again, not undo what somebody else has changed since.
+        coordination::write_receipt(
+            &transaction,
+            &channel.channel_id,
+            &context.account_id,
+            None,
+            &receipt_id(&input.operation_id),
+            &digest,
+            AGENT_ASSIGNED,
+            &serde_json::json!({ "agent_id": agent_id, "account_id": input.account_id }),
+            &now_text,
+        )?;
         transaction.commit().map_err(|_| AuthError::Internal)?;
         return Ok(AssignResult {
             agent_id: agent_id.to_owned(),
@@ -326,6 +411,7 @@ pub fn assign(
         .query_row(
             "SELECT d.device_id FROM devices d
              WHERE d.account_id = ?1 AND d.revoked_at IS NULL
+               AND COALESCE(d.platform, '') <> 'web'
                AND EXISTS (SELECT 1 FROM device_org_grants g
                            WHERE g.device_id = d.device_id
                              AND g.org_id = ?2 AND g.account_id = ?1
@@ -384,12 +470,21 @@ pub fn assign(
         )
         .map_err(|_| AuthError::Internal)?;
     coordination::end_leases_for_agent(&transaction, &channel.channel_id, agent_id)?;
+    crate::server::claims::end_claims_of_closed_sessions(
+        &transaction,
+        "s.channel_id = ?1 AND s.agent_id = ?2 AND c.channel_id = ?1 AND c.holder_agent_id = ?2",
+        &[&channel.channel_id, agent_id],
+        &now_text,
+    )?;
 
     let attribution = sessions::attribution_for(&transaction, context, &channel.channel_id)?;
     let payload = serde_json::json!({
         "agent_id": agent_id,
         "previous_account_id": previous_account_id,
         "account_id": input.account_id,
+        // The computers of its new person may never have heard of this agent.
+        "agent": agent_name,
+        "visible_from_seq": visible_from_seq,
         "operation_id": input.operation_id,
         "digest": digest,
     })
@@ -403,6 +498,17 @@ pub fn assign(
         &now_text,
     )
     .map_err(append_error)?;
+    coordination::write_receipt(
+        &transaction,
+        &channel.channel_id,
+        &context.account_id,
+        None,
+        &receipt_id(&input.operation_id),
+        &digest,
+        AGENT_ASSIGNED,
+        &serde_json::json!({ "agent_id": agent_id, "account_id": input.account_id }),
+        &now_text,
+    )?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
 
     Ok(AssignResult {
@@ -422,22 +528,34 @@ fn digest(parts: &[&str]) -> String {
     format!("{:x}", Sha256::digest(digest))
 }
 
+const REPLAY_RENAME_SQL: &str =
+    "SELECT json_extract(payload, '$.digest'), json_extract(payload, '$.agent')
+             FROM events
+             WHERE channel_id = ?1 AND kind = 'agent_renamed'
+               AND kind IN ('agent_renamed', 'agent_assigned')
+               AND json_extract(payload, '$.operation_id') = ?2
+             ORDER BY seq DESC LIMIT 1";
+
+const REPLAY_ASSIGN_SQL: &str =
+    "SELECT json_extract(payload, '$.digest'), json_extract(payload, '$.account_id')
+             FROM events
+             WHERE channel_id = ?1 AND kind = 'agent_assigned'
+               AND kind IN ('agent_renamed', 'agent_assigned')
+               AND json_extract(payload, '$.operation_id') = ?2
+             ORDER BY seq DESC LIMIT 1";
+
 /// Find a prior rename event for an operation ID. Returns the stored digest and
-/// the committed new name.
-fn replay_event(
+/// the committed new name. Uses a literal `kind = 'agent_renamed'` predicate so
+/// SQLite matches the schema-24 `events_agent_ops` partial index (3SM44-002).
+fn replay_rename(
     connection: &Connection,
     channel_id: &str,
-    kind: &str,
     operation_id: &str,
 ) -> Result<Option<(String, String)>, AuthError> {
     connection
         .query_row(
-            "SELECT json_extract(payload, '$.digest'), json_extract(payload, '$.agent')
-             FROM events
-             WHERE channel_id = ?1 AND kind = ?2
-               AND json_extract(payload, '$.operation_id') = ?3
-             ORDER BY seq DESC LIMIT 1",
-            params![channel_id, kind, operation_id],
+            REPLAY_RENAME_SQL,
+            params![channel_id, operation_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -451,12 +569,8 @@ fn replay_assign(
 ) -> Result<Option<(String, String)>, AuthError> {
     connection
         .query_row(
-            "SELECT json_extract(payload, '$.digest'), json_extract(payload, '$.account_id')
-             FROM events
-             WHERE channel_id = ?1 AND kind = ?2
-               AND json_extract(payload, '$.operation_id') = ?3
-             ORDER BY seq DESC LIMIT 1",
-            params![channel_id, AGENT_ASSIGNED, operation_id],
+            REPLAY_ASSIGN_SQL,
+            params![channel_id, operation_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -473,6 +587,7 @@ mod tests {
     };
     use crate::server::sessions::MAX_OPERATION_ID;
     use crate::server::test_support::{FixedClock, migrated_connection};
+    use uuid::Uuid;
 
     const ISSUER: &str = "https://id.example.test";
     const T0: u64 = 1_000_000;
@@ -659,6 +774,7 @@ mod tests {
             connection,
             &admin,
             &CreateChannelInput {
+                join_existing: false,
                 name: "infra".to_owned(),
                 display_name: None,
                 visibility: ChannelVisibility::Private,
@@ -865,6 +981,24 @@ mod tests {
     fn assign_transfers_access_and_ends_sessions() {
         let mut connection = migrated_connection();
         let fixture = fixture(&mut connection);
+        // A browser runs no agent.
+        connection
+            .execute(
+                "UPDATE devices SET platform = 'web' WHERE account_id = ?1",
+                [&fixture.second_account],
+            )
+            .expect("browser");
+        let input = AssignAgentInput {
+            account_id: fixture.second_account.clone(),
+            operation_id: Uuid::new_v4().to_string(),
+        };
+        let (channel, agent) = (&fixture.channel_id, &fixture.member_agent);
+        let now = FixedClock::at(T0).now();
+        let refused = assign(&mut connection, &fixture.admin, channel, agent, &input, now);
+        assert_eq!(refused.unwrap_err(), AuthError::NoEligibleDevice);
+        connection
+            .execute("UPDATE devices SET platform = NULL", [])
+            .expect("computer");
         // Open a session for the member's agent.
         let session = crate::server::sessions::create_session(
             &mut connection,
@@ -1149,6 +1283,7 @@ mod tests {
             &mut connection,
             &fixture.admin,
             &CreateChannelInput {
+                join_existing: false,
                 name: "ops".to_owned(),
                 display_name: None,
                 visibility: ChannelVisibility::Private,
@@ -1541,5 +1676,244 @@ mod tests {
         );
         assert_eq!(digest(&["a", "b"]), digest(&["a", "b"]));
         assert_ne!(digest(&["a", "b"]), digest(&["b", "a"]));
+    }
+
+    /// A request that was let in while its sender was an administrator must not
+    /// act once they no longer are one, or once their computer is disconnected.
+    #[test]
+    fn a_change_waiting_its_turn_is_refused_after_losing_the_right_to_make_it() {
+        for (change, expected) in [
+            (
+                "UPDATE org_memberships SET role = 'member'",
+                AuthError::Forbidden,
+            ),
+            (
+                "UPDATE org_memberships SET state = 'removed'",
+                AuthError::AccountDisabled,
+            ),
+            (
+                "UPDATE devices SET revoked_at = '2026-01-02T00:00:00Z'",
+                AuthError::DeviceRevoked,
+            ),
+        ] {
+            let mut connection = migrated_connection();
+            let fixture = fixture(&mut connection);
+            connection
+                .execute(
+                    &format!("{change} WHERE account_id = ?1"),
+                    params![fixture.admin.account_id],
+                )
+                .expect("change");
+            let now = FixedClock::at(T0).now();
+            let operation = || Uuid::new_v4().to_string();
+            let (channel, agent) = (&fixture.channel_id, &fixture.member_agent);
+            let input = rename_input("ops", &operation());
+            let renamed = rename(&mut connection, &fixture.admin, channel, agent, &input, now);
+            assert_eq!(renamed.err(), Some(expected.clone()), "{change}");
+            let input = AssignAgentInput {
+                account_id: fixture.second_account.clone(),
+                operation_id: operation(),
+            };
+            let assigned = assign(&mut connection, &fixture.admin, channel, agent, &input, now);
+            assert_eq!(assigned.err(), Some(expected.clone()), "{change}");
+            // The channel role is the member's own, so only the organisation
+            // role is in question here.
+            connection
+                .execute(
+                    "UPDATE channel_memberships SET role = 'member' WHERE account_id = ?1",
+                    params![fixture.admin.account_id],
+                )
+                .expect("channel role");
+            let invited = membership::create_invitation(
+                &mut connection,
+                &fixture.admin,
+                channel,
+                &membership::CreateInvitationInput {
+                    intended_account_id: fixture.second_account.clone(),
+                    agent_name: "late".to_owned(),
+                },
+                "https://comms.example.test",
+                now,
+            );
+            assert_eq!(invited.err(), Some(expected), "{change}");
+            let owner: String = connection
+                .query_row(
+                    "SELECT account_id FROM channel_agents WHERE agent_id = ?1",
+                    params![agent],
+                    |row| row.get(0),
+                )
+                .expect("owner");
+            assert_eq!(owner, fixture.member_account);
+        }
+    }
+
+    #[test]
+    fn a_late_retry_of_a_change_that_changed_nothing_still_changes_nothing() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let now = FixedClock::at(T0).now();
+        let (channel, agent) = (&fixture.channel_id, &fixture.member_agent);
+        let to = |account: &str| AssignAgentInput {
+            account_id: account.to_owned(),
+            operation_id: Uuid::new_v4().to_string(),
+        };
+        let keep = AssignAgentInput {
+            operation_id: "op-keep".to_owned(),
+            ..to(&fixture.member_account)
+        };
+        let give = to(&fixture.second_account);
+        for input in [&keep, &give, &keep] {
+            assign(&mut connection, &fixture.admin, channel, agent, input, now).expect("assign");
+        }
+        let owner = |connection: &Connection| -> String {
+            connection
+                .query_row(
+                    "SELECT account_id FROM channel_agents WHERE agent_id = ?1",
+                    params![agent],
+                    |row| row.get(0),
+                )
+                .expect("owner")
+        };
+        assert_eq!(owner(&connection), fixture.second_account);
+        let changed = AssignAgentInput {
+            account_id: fixture.second_account.clone(),
+            operation_id: keep.operation_id.clone(),
+        };
+        let conflict = assign(
+            &mut connection,
+            &fixture.admin,
+            channel,
+            agent,
+            &changed,
+            now,
+        );
+        assert_eq!(conflict.err(), Some(AuthError::OperationConflict));
+
+        let same = rename_input("sam", "op-same");
+        let other = rename_input("sam-two", &Uuid::new_v4().to_string());
+        for input in [&same, &other, &same] {
+            rename(&mut connection, &fixture.admin, channel, agent, input, now).expect("rename");
+        }
+        let name = sessions::current_agent_name(&connection, channel, agent).expect("name");
+        assert_eq!(name, "sam-two");
+    }
+
+    #[test]
+    fn any_accepted_operation_id_can_be_remembered() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        // As long as a UUID in bytes, but not in characters.
+        for operation in ["\u{e9}".repeat(18), "x".repeat(36), "short".to_owned()] {
+            for _ in 0..2 {
+                let renamed = rename(
+                    &mut connection,
+                    &fixture.admin,
+                    &fixture.channel_id,
+                    &fixture.member_agent,
+                    &rename_input("sam", &operation),
+                    FixedClock::at(T0 + 10).now(),
+                )
+                .expect("a rename that changes nothing");
+                assert_eq!(renamed.agent, "sam", "{operation}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_agent_that_left_keeps_its_name() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        connection
+            .execute(
+                "UPDATE channel_agents SET state = 'retired' WHERE agent_id = ?1",
+                params![fixture.member_agent],
+            )
+            .expect("leave");
+        for name in ["sam", "ops"] {
+            let refused = rename(
+                &mut connection,
+                &fixture.admin,
+                &fixture.channel_id,
+                &fixture.member_agent,
+                &rename_input(name, &Uuid::new_v4().to_string()),
+                FixedClock::at(T0 + 10).now(),
+            );
+            assert_eq!(refused.err(), Some(AuthError::MembershipRevoked), "{name}");
+        }
+    }
+
+    #[test]
+    fn committed_rename_and_assign_write_mutation_receipts() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let rename_op = Uuid::new_v4().to_string();
+        let renamed = rename(
+            &mut connection,
+            &fixture.admin,
+            &fixture.channel_id,
+            &fixture.member_agent,
+            &rename_input("renamed-sam", &rename_op),
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("committed rename");
+        assert!(!renamed.replayed);
+        let rename_receipt =
+            crate::server::claims::mutation_receipt(&connection, &fixture.admin, &rename_op, None)
+                .expect("committed rename must write a mutation_receipts row");
+        assert_eq!(rename_receipt.kind.as_str(), AGENT_RENAMED);
+        assert_eq!(rename_receipt.result["agent"].as_str(), Some("renamed-sam"));
+
+        let assign_op = Uuid::new_v4().to_string();
+        let assigned = assign(
+            &mut connection,
+            &fixture.admin,
+            &fixture.channel_id,
+            &fixture.member_agent,
+            &AssignAgentInput {
+                account_id: fixture.second_account.clone(),
+                operation_id: assign_op.clone(),
+            },
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("committed assign");
+        assert!(!assigned.replayed);
+        let assign_receipt =
+            crate::server::claims::mutation_receipt(&connection, &fixture.admin, &assign_op, None)
+                .expect("committed assign must write a mutation_receipts row");
+        assert_eq!(assign_receipt.kind.as_str(), AGENT_ASSIGNED);
+        assert_eq!(
+            assign_receipt.result["account_id"].as_str(),
+            Some(fixture.second_account.as_str())
+        );
+    }
+
+    #[test]
+    fn cycle44_replay_event_and_assign_use_events_agent_ops_index() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        for (label, sql) in [
+            ("replay_rename", REPLAY_RENAME_SQL),
+            ("replay_assign", REPLAY_ASSIGN_SQL),
+        ] {
+            let mut stmt = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map(params![&fixture.channel_id, "op-1"], |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let joined = plan.join(" | ");
+            assert!(
+                joined.contains("events_agent_ops"),
+                "{label} must use schema 24 partial index events_agent_ops: {joined}"
+            );
+            assert!(
+                !joined.contains("SCAN events"),
+                "{label} must not full-scan events: {joined}"
+            );
+        }
     }
 }

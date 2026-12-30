@@ -28,6 +28,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -58,6 +60,10 @@ pub const CHECKSUMS_FILE: &str = "checksums.sha256";
 /// The suffix the external encryption tool writes next to every stored file.
 pub const CIPHERTEXT_SUFFIX: &str = ".age";
 
+/// How often a running backup writes its lease again.
+const LEASE_RENEW_SECONDS: i64 = 60;
+/// How long the live database may stay locked before the backup gives up.
+const BUSY_LIMIT: Duration = Duration::from_secs(30);
 /// Where a restore takes its deletion records from (F-042). A set's own
 /// `deletions.jsonl` is complete only up to the moment of the backup, so a
 /// restore of a pre-purge set must merge the separately replicated log; the
@@ -74,7 +80,7 @@ pub enum DeletionSource<'a> {
 pub const ENCRYPTION_NONE: &str = "none";
 pub const MAX_RECIPIENT: usize = 512;
 pub const MAX_IDENTITY: usize = 1024;
-/// A leftover restore sibling older than this is removed by the next attempt.
+/// An abandoned restore sibling older than this is removed by the next attempt.
 pub const RESTORE_LEFTOVER_SECONDS: u64 = 60 * 60;
 const HASH_BUFFER: usize = 64 * 1024;
 const BACKUP_PAGES_PER_STEP: i32 = 128;
@@ -124,7 +130,9 @@ pub enum Revocation {
 pub struct AuditEntry {
     pub audit_id: String,
     pub org_id: String,
-    pub actor_account_id: String,
+    /// Absent when the operator acted on the server itself.
+    #[serde(default)]
+    pub actor_account_id: Option<String>,
     pub action: String,
     #[serde(default)]
     pub target_account_id: Option<String>,
@@ -365,6 +373,15 @@ impl BackupError {
         )
     }
 
+    /// The tool was there and gave the set no plain text back.
+    pub fn decryption_failed() -> Self {
+        Self::new(
+            "decryption_failed",
+            false,
+            "The backup set could not be decrypted; the target was left untouched. Check the file given with --decrypt-with: it must be the identity for the recipient the set was encrypted to, and it must need no passphrase.",
+        )
+    }
+
     pub fn decryption_required() -> Self {
         Self::new(
             "decryption_required",
@@ -525,6 +542,7 @@ impl Decryptor for AgeTool {
             &plaintext,
             &ciphertext,
         ])
+        .map_err(|_| BackupError::decryption_failed())
     }
 }
 
@@ -536,6 +554,9 @@ fn path_argument(path: &Path) -> Result<String, BackupError> {
         .ok_or_else(BackupError::encryptor_unavailable)
 }
 
+/// Next to the leases; it stays when no backup runs.
+const BACKUP_LOCK: &str = "backup.lock";
+
 /// One held maintenance lease: `maintenance/lease-<backup_id>.json`, 0600, with
 /// an owner process, a creation time and an expiry of at most six hours
 /// (S5-R6). It is renewed while the backup runs and removed on success or a
@@ -545,6 +566,9 @@ pub struct Lease {
     path: PathBuf,
     backup_id: String,
     created_at: i64,
+    renewed_at: std::cell::Cell<i64>,
+    /// Held as long as the backup runs, and freed by the system if it dies.
+    _lock: std::fs::File,
 }
 
 impl Lease {
@@ -555,6 +579,19 @@ impl Lease {
     ) -> Result<Self, BackupError> {
         let directory = data_dir.join(uploads::MAINTENANCE_DIR);
         server_fs::prepare_state_dir(&directory).map_err(|_| BackupError::write_failed())?;
+        // The lease files tell the clean-up jobs that a backup runs. Only a lock
+        // keeps two that start at the same moment apart.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(directory.join(BACKUP_LOCK))
+            .map_err(|_| BackupError::write_failed())?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(BackupError::in_progress()),
+            Err(std::fs::TryLockError::Error(_)) => return Err(BackupError::write_failed()),
+        }
         let now = epoch_seconds(clock.now());
         remove_expired_leases(&directory, now)?;
         if first_active_lease(&directory, now, Some(backup_id))?.is_some() {
@@ -564,32 +601,30 @@ impl Lease {
         let path = directory.join(format!("{}{backup_id}.json", uploads::LEASE_PREFIX));
         write_lease_file(&path, backup_id, now, now + LEASE_SECONDS)?;
 
-        // Two backups can pass the check above at the same instant. The
-        // lexicographically smaller backup ID wins; the other removes its own
-        // lease and reports `backup_in_progress`.
-        if let Some((other, _)) = first_active_lease(&directory, now, Some(backup_id))?
-            && other.as_str() < backup_id
-        {
-            let _ = std::fs::remove_file(&path);
-            return Err(BackupError::in_progress());
-        }
-
         Ok(Self {
             path,
             backup_id: backup_id.to_owned(),
             created_at: now,
+            renewed_at: std::cell::Cell::new(now),
+            _lock: lock,
         })
     }
 
     /// Rewrite the expiry as `now + 6 h` so a long copy never lets it lapse.
+    /// Writing waits for the disk, so calls within a minute do nothing.
     pub fn renew(&self, clock: &dyn Clock) -> Result<(), BackupError> {
         let now = epoch_seconds(clock.now());
+        if (0..LEASE_RENEW_SECONDS).contains(&(now - self.renewed_at.get())) {
+            return Ok(());
+        }
         write_lease_file(
             &self.path,
             &self.backup_id,
             self.created_at,
             now + LEASE_SECONDS,
-        )
+        )?;
+        self.renewed_at.set(now);
+        Ok(())
     }
 
     /// Remove the lease. Removal is best effort: a lease that cannot be removed
@@ -896,6 +931,7 @@ fn create_set(
     // The online backup runs on a separate read-only connection. The source
     // connection is never used to write, and a live-file copy is forbidden.
     let source = db::open_reader(live_database).map_err(|_| BackupError::source_unavailable())?;
+    crate::self_update::hold_snapshot(&source).map_err(|_| BackupError::source_unavailable())?;
     let backup_database = set_dir.join(SET_DATABASE_FILE);
     let mut destination =
         Connection::open(&backup_database).map_err(|_| BackupError::write_failed())?;
@@ -905,18 +941,21 @@ fn create_set(
     {
         let backup = rusqlite::backup::Backup::new(&source, &mut destination)
             .map_err(|_| BackupError::source_unavailable())?;
+        let mut busy_since = None;
         loop {
+            lease.renew(clock)?;
             match backup.step(BACKUP_PAGES_PER_STEP) {
                 Ok(rusqlite::backup::StepResult::Done) => break,
-                Ok(rusqlite::backup::StepResult::More) => {
-                    lease.renew(clock)?;
-                }
+                Ok(rusqlite::backup::StepResult::More) => busy_since = None,
                 Ok(rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked) => {
-                    lease.renew(clock)?;
+                    let since = *busy_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= BUSY_LIMIT {
+                        return Err(BackupError::source_unavailable());
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Ok(_) => return Err(BackupError::source_corrupt()),
-                Err(_) => return Err(BackupError::source_corrupt()),
+                Err(error) => return Err(copy_error(&error)),
             }
         }
     }
@@ -951,8 +990,7 @@ fn create_set(
         if let Some(parent) = destination_path.parent() {
             server_fs::prepare_state_dir(parent).map_err(|_| BackupError::write_failed())?;
         }
-        let (size, digest) = copy_file(&source_path, &destination_path)
-            .map_err(|_| BackupError::source_corrupt())?;
+        let (size, digest) = copy_file(&source_path, &destination_path)?;
         if size != blob.size_bytes.max(0) as u64 || digest != blob.sha256 {
             return Err(BackupError::source_corrupt());
         }
@@ -987,6 +1025,11 @@ fn create_set(
                 let ciphertext = set_dir.join(format!("{relative}{CIPHERTEXT_SUFFIX}"));
                 encryptor.encrypt(&plaintext, &ciphertext, recipient)?;
                 secure_file(&ciphertext).map_err(|_| BackupError::write_failed())?;
+                // The tool does not flush what it wrote, and the only other copy
+                // goes next.
+                File::open(&ciphertext)
+                    .and_then(|file| file.sync_all())
+                    .map_err(|_| BackupError::write_failed())?;
                 let digest = sha256_file(&ciphertext).map_err(|_| BackupError::write_failed())?;
                 std::fs::remove_file(&plaintext).map_err(|_| BackupError::write_failed())?;
                 if let Some(parent) = ciphertext.parent() {
@@ -1002,6 +1045,19 @@ fn create_set(
 
     let checksums = checksums_text(&stored);
     write_atomic(&set_dir.join(CHECKSUMS_FILE), checksums.as_bytes())?;
+
+    // The blob files are flushed, but their directory entries and the channel
+    // directories need to survive a crash before the manifest says complete.
+    let channels: BTreeSet<_> = snapshot
+        .blobs
+        .iter()
+        .map(|blob| blob.channel_id.as_str())
+        .collect();
+    for channel in channels {
+        sync_dir(&files_dir.join(channel)).map_err(|_| BackupError::write_failed())?;
+        lease.renew(clock)?;
+    }
+    sync_dir(&files_dir).map_err(|_| BackupError::write_failed())?;
 
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
@@ -1061,15 +1117,29 @@ pub fn restore(
     prepare_restore_target(&target)?;
     let parent = target.parent().ok_or_else(BackupError::target_not_empty)?;
     std::fs::create_dir_all(parent).map_err(|_| BackupError::restore_failed())?;
-    remove_leftover_restores(parent, &target)?;
-
     let name = target
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(BackupError::target_not_empty)?;
-    let temporary = parent.join(format!(".{name}.restore-{}", uuid::Uuid::new_v4()));
-    server_fs::prepare_state_dir(&temporary).map_err(|_| BackupError::restore_failed())?;
+    // Keep the lock file beside the target across attempts. Every restore of
+    // this target uses the same inode while cleaning up and publishing.
+    let _restore_lock =
+        server_fs::DataDirLock::acquire_file(&parent.join(format!(".{name}.restore.lock")))
+            .map_err(|error| match error {
+                server_fs::FsError::Locked(_) => {
+                    BackupError::failed("A restore is already running for this data directory.")
+                }
+                _ => BackupError::restore_failed(),
+            })?;
+    prepare_restore_target(&target)?;
+    remove_leftover_restores(parent, &target)?;
 
+    let temporary = parent.join(format!(".{name}.restore-{}", uuid::Uuid::new_v4()));
+    server_fs::prepare_state_dir(&temporary).map_err(|_| {
+        BackupError::failed(
+            "The restore needs to create a folder beside data_dir and may not. Run it as root, then give data_dir to the service account with chown -R.",
+        )
+    })?;
     let outcome = restore_into(
         &temporary,
         set_dir,
@@ -1091,7 +1161,13 @@ pub fn restore(
     // The target is only replaced after every verification and SQL update
     // passed. An existing empty target directory is removed first.
     if target.exists() {
-        std::fs::remove_dir(&target).map_err(|_| BackupError::target_not_empty())?;
+        std::fs::remove_dir(&target).map_err(|_| {
+            // It holds every message in the clear.
+            let _ = std::fs::remove_dir_all(&temporary);
+            BackupError::failed(
+                "The folder data_dir could not be replaced, so nothing was restored. It may be a mount point, or something was put into it meanwhile. Name an empty folder that is not a mount point.",
+            )
+        })?;
     }
     std::fs::rename(&temporary, &target).map_err(|_| {
         let _ = std::fs::remove_dir_all(&temporary);
@@ -1178,7 +1254,7 @@ fn restore_into(
     let deletions_independent = match deletions_source {
         Some(DeletionSource::Independent(path)) => {
             let independent = read_independent_deletions(path)?;
-            merge_deletions(&mut deletions, independent);
+            merge_deletions(&mut deletions, independent)?;
             true
         }
         Some(DeletionSource::AcceptedUnverified) => {
@@ -1275,6 +1351,104 @@ fn restore_into(
             }
         }
     }
+    // Browsers, links and approvals may have ended or been spent after the
+    // backup was taken, so none of them comes back. People sign in again.
+    if table_exists(&transaction, "web_sessions") {
+        transaction
+            .execute_batch(
+                "DELETE FROM web_sessions;
+                 DELETE FROM web_links;
+                 DELETE FROM passkey_challenges;
+                 DELETE FROM approvals;",
+            )
+            .map_err(|_| BackupError::restore_failed())?;
+        transaction
+            .execute(
+                "UPDATE invites SET revoked_at = ?1 WHERE revoked_at IS NULL",
+                params![now_text],
+            )
+            .map_err(|_| BackupError::restore_failed())?;
+    }
+    // The same goes for channel invitations and the tickets that archive, purge,
+    // trim or hand over: any of them may have been used since the backup. A
+    // second approval counts only with its ticket, so the record of it can stay.
+    if table_exists(&transaction, "invitations") {
+        transaction
+            .execute(
+                "UPDATE invitations SET state = 'revoked' WHERE state = 'pending'",
+                [],
+            )
+            .map_err(|_| BackupError::restore_failed())?;
+    }
+    for (table, change) in [
+        (
+            "lifecycle_tickets",
+            "consumed_at = ?1 WHERE consumed_at IS NULL",
+        ),
+        (
+            "retention_previews",
+            "consumed_at = ?1 WHERE consumed_at IS NULL",
+        ),
+        (
+            "transition_previews",
+            "consumed_at = ?1 WHERE consumed_at IS NULL",
+        ),
+    ] {
+        if table_exists(&transaction, table) {
+            transaction
+                .execute(&format!("UPDATE {table} SET {change}"), params![now_text])
+                .map_err(|_| BackupError::restore_failed())?;
+        }
+    }
+    // The server that this copy replaces may have announced deletions the copy
+    // does not know. A computer that saw them would skip new ones under the same
+    // numbers, so numbering goes on from the time: a channel never announces one
+    // deletion each second. A trim under way continues from there.
+    if table_exists(&transaction, "channel_retention") {
+        let now_seconds = clock
+            .now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64);
+        transaction
+            .execute(
+                "UPDATE channel_retention SET revision = MAX(revision + 1, ?1), updated_at = ?2",
+                params![now_seconds, now_text],
+            )
+            .map_err(|_| BackupError::restore_failed())?;
+        // Since the backup a policy may have been ended and a trim cancelled.
+        // Nothing is deleted before an administrator says so again.
+        if table_exists(&transaction, "retention_policies") {
+            transaction
+                .execute(
+                    "UPDATE retention_policies
+                     SET pause_reason = 'restored', last_outcome = 'paused', updated_at = ?1
+                     WHERE enabled = 1 AND revoked_at IS NULL",
+                    params![now_text],
+                )
+                .map_err(|_| BackupError::restore_failed())?;
+        }
+        if table_exists(&transaction, "trim_items") {
+            transaction
+                .execute(
+                    "UPDATE trim_items SET state = 'skipped', reason = 'restored'
+                     WHERE state = 'pending'",
+                    [],
+                )
+                .map_err(|_| BackupError::restore_failed())?;
+        }
+        if table_exists(&transaction, "trim_jobs") {
+            transaction
+                .execute(
+                    "UPDATE trim_jobs SET retention_revision =
+                         (SELECT r.revision FROM channel_retention r
+                          WHERE r.channel_id = trim_jobs.channel_id)
+                     WHERE phase NOT IN ('completed', 'failed', 'cancelled')
+                       AND channel_id IN (SELECT channel_id FROM channel_retention)",
+                    [],
+                )
+                .map_err(|_| BackupError::restore_failed())?;
+        }
+    }
     if table_exists(&transaction, "agent_sessions") {
         transaction
             .execute(
@@ -1282,6 +1456,25 @@ fn restore_into(
                 params![now_text],
             )
             .map_err(|_| BackupError::restore_failed())?;
+        // What those sessions held ends with them. An action that was under way
+        // is kept as uncertain, as when a session ends on a running server.
+        if table_exists(&transaction, "claim_effects") {
+            crate::server::claims::end_claims_of_closed_sessions(
+                &transaction,
+                "1 = 1",
+                &[],
+                &now_text,
+            )
+            .map_err(|_| BackupError::restore_failed())?;
+        }
+        if table_exists(&transaction, "coordinator_leases") {
+            transaction
+                .execute(
+                    "UPDATE coordinator_leases SET state = 'ended' WHERE state = 'active'",
+                    [],
+                )
+                .map_err(|_| BackupError::restore_failed())?;
+        }
     }
     if table_exists(&transaction, "uploads") {
         transaction
@@ -1418,10 +1611,18 @@ fn referenced_blobs(connection: &Connection) -> rusqlite::Result<Vec<BlobEntry>>
         );
     }
     if table_exists(connection, "uploads") {
-        references.push(
-            "EXISTS (SELECT 1 FROM uploads u
-                     WHERE u.channel_id = b.channel_id AND u.blob_id = b.blob_id)",
-        );
+        if column_exists(connection, "uploads", "retired_at") {
+            references.push(
+                "EXISTS (SELECT 1 FROM uploads u
+                         WHERE u.channel_id = b.channel_id AND u.blob_id = b.blob_id
+                           AND u.retired_at IS NULL)",
+            );
+        } else {
+            references.push(
+                "EXISTS (SELECT 1 FROM uploads u
+                         WHERE u.channel_id = b.channel_id AND u.blob_id = b.blob_id)",
+            );
+        }
     }
     if references.is_empty() {
         return Ok(Vec::new());
@@ -1448,6 +1649,18 @@ fn table_exists(connection: &Connection, table: &str) -> bool {
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
             params![table],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|found| found.is_some())
+        .unwrap_or(false)
+}
+
+fn column_exists(connection: &Connection, table: &str, column: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
             |_| Ok(()),
         )
         .optional()
@@ -1705,18 +1918,46 @@ fn read_audit(path: &Path) -> Result<Vec<AuditEntry>, BackupError> {
 /// Merge an independent deletion log over the set's log. A record for the same
 /// kind and IDs replaces the set's copy; records only in the independent log
 /// are appended. The independent log is the fresher proof after a purge or
-/// retirement that landed after the backup snapshot was taken.
-fn merge_deletions(records: &mut Vec<DeletionRecord>, independent: Vec<DeletionRecord>) {
+/// retirement that landed after the backup snapshot was taken. Two records that
+/// disagree about the organisation or thread are refused.
+fn merge_deletions(
+    records: &mut Vec<DeletionRecord>,
+    independent: Vec<DeletionRecord>,
+) -> Result<(), BackupError> {
+    let owned = |record: &DeletionRecord| {
+        let (kind, channel, message) = deletion_identity(record);
+        (kind, channel.to_owned(), message.map(str::to_owned))
+    };
+    let mut places: HashMap<_, _> = records
+        .iter()
+        .enumerate()
+        .map(|(place, record)| (owned(record), place))
+        .collect();
     for record in independent {
-        let key = deletion_identity(&record);
-        if let Some(existing) = records
-            .iter_mut()
-            .find(|existing| deletion_identity(existing) == key)
-        {
-            *existing = record;
-        } else {
-            records.push(record);
+        match places.entry(owned(&record)) {
+            Entry::Occupied(place) => {
+                let existing = &mut records[*place.get()];
+                if deletion_owner(existing) != deletion_owner(&record) {
+                    return Err(BackupError::deletions_invalid());
+                }
+                *existing = record;
+            }
+            Entry::Vacant(place) => {
+                place.insert(records.len());
+                records.push(record);
+            }
         }
+    }
+    Ok(())
+}
+
+/// What a deletion record says its channel or message belongs to.
+fn deletion_owner(record: &DeletionRecord) -> (&str, Option<&str>) {
+    match record {
+        DeletionRecord::ChannelPurge { org_id, .. } => (org_id, None),
+        DeletionRecord::MessageRetired {
+            org_id, thread_id, ..
+        } => (org_id, Some(thread_id)),
     }
 }
 
@@ -1865,7 +2106,13 @@ pub fn run_deletions(config_path: &Path, out: &Path) -> Result<DeletionsReport, 
     if !table_exists(&connection, "channel_tombstones") {
         return Err(BackupError::deletions_unavailable());
     }
-    let deletions = read_tombstones(&connection)?;
+    // One snapshot for both kinds of record: a purge finishing between two
+    // reads would otherwise leave the channel out of both.
+    let snapshot = connection
+        .unchecked_transaction()
+        .map_err(|_| BackupError::source_unavailable())?;
+    let deletions = read_tombstones(&snapshot)?;
+    drop(snapshot);
     let text = versioned_log(&deletions)?;
     if let Some(parent) = out.parent()
         && !parent.as_os_str().is_empty()
@@ -2109,8 +2356,7 @@ fn prepare_restore_target(target: &Path) -> Result<(), BackupError> {
     Ok(())
 }
 
-/// Remove a sibling restore directory left by a crashed attempt. Only an old
-/// leftover is removed, so a concurrent restore is never disturbed.
+/// Remove old staging directories while the target's restore lock is held.
 fn remove_leftover_restores(parent: &Path, target: &Path) -> Result<(), BackupError> {
     let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
         return Ok(());
@@ -2127,9 +2373,12 @@ fn remove_leftover_restores(parent: &Path, target: &Path) -> Result<(), BackupEr
         if !candidate.starts_with(&prefix) {
             continue;
         }
-        let Ok(metadata) = entry.metadata() else {
+        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
             continue;
         };
+        if !metadata.is_dir() {
+            continue;
+        }
         let age = metadata
             .modified()
             .ok()
@@ -2226,22 +2475,48 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Copy one file owner-only and return its size and SHA-256.
-fn copy_file(from: &Path, to: &Path) -> std::io::Result<(u64, String)> {
-    let mut source = File::open(from)?;
-    let mut destination = open_owner_only(to)?;
+/// Tell damaged data from a destination that cannot take the copy.
+fn copy_error(error: &rusqlite::Error) -> BackupError {
+    use rusqlite::ErrorCode;
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DiskFull) => BackupError::insufficient_storage(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => BackupError::source_corrupt(),
+        _ => BackupError::write_failed(),
+    }
+}
+
+fn write_error(error: &std::io::Error) -> BackupError {
+    match error.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
+            BackupError::insufficient_storage()
+        }
+        _ => BackupError::write_failed(),
+    }
+}
+
+/// Copy one stored file. Not being able to read it means that it is damaged.
+fn copy_file(from: &Path, to: &Path) -> Result<(u64, String), BackupError> {
+    let mut source = File::open(from).map_err(|_| BackupError::source_corrupt())?;
+    let mut destination = open_owner_only(to).map_err(|error| write_error(&error))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; HASH_BUFFER];
     let mut size = 0u64;
     loop {
-        let read = source.read(&mut buffer)?;
+        let read = source
+            .read(&mut buffer)
+            .map_err(|_| BackupError::source_corrupt())?;
         if read == 0 {
             break;
         }
-        destination.write_all(&buffer[..read])?;
+        destination
+            .write_all(&buffer[..read])
+            .map_err(|error| write_error(&error))?;
         hasher.update(&buffer[..read]);
         size += read as u64;
     }
-    destination.sync_all()?;
+    destination
+        .sync_all()
+        .map_err(|error| write_error(&error))?;
     Ok((size, hex(&hasher.finalize())))
 }
 
@@ -2335,12 +2610,18 @@ fn restrict_umask() {
 fn restrict_umask() {}
 
 #[cfg(unix)]
-fn sync_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
+    // The parent of a bare name is empty.
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
     File::open(path)?.sync_all()
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -2569,6 +2850,27 @@ mod tests {
             )
             .unwrap();
         connection
+            .execute_batch(&format!(
+                "INSERT INTO claims
+                 (channel_id, lease_id, message_id, holder_agent_id, session_id, device_id,
+                  fencing, granted_at, expires_at, state)
+                 VALUES ('{channel_id}', '{lease}', '{message_id}', '{agent_id}', '{session_id}',
+                         '{device_id}', 1, '{created}', '2099-01-01T00:00:00Z', 'active');
+                 INSERT INTO claim_effects
+                 (channel_id, effect_id, message_id, lease_id, fencing, holder_agent_id,
+                  effect_ref, phase, created_at, updated_at)
+                 VALUES ('{channel_id}', '{effect}', '{message_id}', '{lease}', 1, '{agent_id}',
+                         'job-7', 'started', '{created}', '{created}');
+                 INSERT INTO coordinator_leases
+                 (channel_id, lease_id, holder_agent_id, session_id, device_id, fencing,
+                  granted_at, expires_at, state)
+                 VALUES ('{channel_id}', '{lease}', '{agent_id}', '{session_id}', '{device_id}',
+                         1, '{created}', '2099-01-01T00:00:00Z', 'active');",
+                lease = uuid::Uuid::new_v4(),
+                effect = uuid::Uuid::new_v4(),
+            ))
+            .unwrap();
+        connection
             .execute(
                 "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2661,7 +2963,7 @@ mod tests {
     fn config_text(data_dir: &Path) -> String {
         format!(
             "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"https://id.example.test\"\nclient_id = \"postquay-client\"\n",
+             [auth]\naccess_token_ttl_seconds = 900\n",
             data_dir.display()
         )
     }
@@ -2891,6 +3193,16 @@ mod tests {
             );
         }
 
+        // A renewal right after another one leaves the file alone.
+        clock.set(NOW + 59);
+        lease.renew(&clock).unwrap();
+        let body: LeaseBody =
+            serde_json::from_str(&std::fs::read_to_string(lease.path()).unwrap()).unwrap();
+        assert_eq!(
+            parse_rfc3339_seconds(&body.expires_at).unwrap(),
+            NOW + LEASE_SECONDS
+        );
+
         // Renewal moves the expiry forward.
         clock.set(NOW + 3_600);
         lease.renew(&clock).unwrap();
@@ -2961,6 +3273,94 @@ mod tests {
                 .execute(
                     "UPDATE channels SET head_seq = 1 WHERE channel_id = ?1",
                     params![fixture.channel_id],
+                )
+                .unwrap();
+        }
+        // An unused link and a signed-in browser from before the backup.
+        {
+            let connection =
+                Connection::open(fixture.data_dir.join(server_fs::DATABASE_FILE)).unwrap();
+            let account_id: String = connection
+                .query_row("SELECT account_id FROM devices LIMIT 1", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let (now, later) = ("2026-01-01T00:00:00.000Z", "2027-01-01T00:00:00.000Z");
+            connection
+                .execute(
+                    "INSERT INTO invites (invite_id, org_id, account_id, purpose, code_hash,
+                                          created_at, expires_at)
+                     VALUES (?1, ?2, ?3, 'person', zeroblob(32), ?4, ?5)",
+                    params![
+                        uuid::Uuid::new_v4().to_string(),
+                        fixture.org_id,
+                        account_id,
+                        now,
+                        later
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO web_sessions (session_hash, csrf_hash, org_id, account_id,
+                                               device_id, strong, created_at, last_seen_at,
+                                               expires_at)
+                     VALUES (zeroblob(32), zeroblob(32), ?1, ?2, ?3, 1, ?4, ?4, ?5)",
+                    params![fixture.org_id, account_id, fixture.device_id, now, later],
+                )
+                .unwrap();
+            // A trim that was under way.
+            connection
+                .execute(
+                    "INSERT INTO trim_jobs
+                     (job_id, channel_id, org_id, source, actor_account_id, generation,
+                      retention_revision, cutoff, high_water_seq, eligible_digest, phase,
+                      checkpoint_json, counts_json, report_json, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'restore', NULL, 1, 0, '', 0, ?4, 'retiring',
+                             '{}', '{}', '{}', ?5, ?5)",
+                    params![
+                        uuid::Uuid::new_v4().to_string(),
+                        fixture.channel_id,
+                        fixture.org_id,
+                        "0".repeat(64),
+                        now
+                    ],
+                )
+                .unwrap();
+            // An unused channel invitation, and a purge with its second approval.
+            let ticket = uuid::Uuid::new_v4().to_string();
+            connection
+                .execute(
+                    "INSERT INTO invitations
+                     (invite_id, org_id, channel_id, intended_account_id, reserved_agent_name,
+                      secret_hash, created_by, created_at, expires_at, state)
+                     VALUES (?1, ?2, ?3, ?4, 'late', ?5, ?4, ?6, ?7, 'pending')",
+                    params![
+                        ticket,
+                        fixture.org_id,
+                        fixture.channel_id,
+                        account_id,
+                        "a".repeat(64),
+                        now,
+                        later
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO lifecycle_tickets
+                     (ticket_id, channel_id, actor_account_id, action, generation,
+                      preview_revision, created_at, expires_at)
+                     VALUES (?1, ?2, ?3, 'purge', 1, 0, ?4, ?5)",
+                    params![ticket, fixture.channel_id, account_id, now, later],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO purge_approvals
+                     (channel_id, ticket_id, approver_account_id, approved_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![fixture.channel_id, ticket, account_id, now],
                 )
                 .unwrap();
         }
@@ -3035,6 +3435,39 @@ mod tests {
         assert_eq!(
             connection
                 .query_row(
+                    "SELECT (SELECT group_concat(state) FROM claims) || ' '
+                         || (SELECT group_concat(phase) FROM claim_effects) || ' '
+                         || (SELECT group_concat(state) FROM coordinator_leases)",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            "revoked uncertain ended",
+            "nothing stays held by a session that is gone"
+        );
+        for open in [
+            "SELECT count(*) FROM web_sessions",
+            "SELECT count(*) FROM invites WHERE revoked_at IS NULL",
+            "SELECT count(*) FROM invitations WHERE state = 'pending'",
+            "SELECT count(*) FROM lifecycle_tickets WHERE consumed_at IS NULL",
+            "SELECT count(*) - 1 FROM purge_approvals",
+            // No number that the replaced server announced comes again, and the
+            // trim goes on from the new one.
+            "SELECT count(*) FROM channel_retention WHERE revision < 1767225600",
+            "SELECT count(*) - 1 FROM trim_jobs j JOIN channel_retention r
+             ON r.channel_id = j.channel_id AND r.revision = j.retention_revision",
+        ] {
+            assert_eq!(
+                connection
+                    .query_row(open, [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                0,
+                "{open}"
+            );
+        }
+        assert_eq!(
+            connection
+                .query_row(
                     "SELECT state FROM uploads WHERE upload_id = ?1",
                     params![fixture.upload_id],
                     |row| row.get::<_, String>(0),
@@ -3092,6 +3525,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A copy left beside the target would hold every message in the clear.
+    #[test]
+    fn a_restore_that_cannot_take_its_place_leaves_no_copy() {
+        /// Puts something into the target while the restore runs.
+        struct Busy(std::path::PathBuf);
+        impl Clock for Busy {
+            fn now(&self) -> SystemTime {
+                let _ = std::fs::write(self.0.join("late.txt"), b"late");
+                FixedClock::at(NOW as u64).now()
+            }
+        }
+        let fixture = fixture();
+        let (_, set, _) = create_set(&fixture);
+        let restored_dir = fixture.root.path().join("restored-data");
+        std::fs::create_dir(&restored_dir).unwrap();
+        let config = restored_config(fixture.root.path(), &restored_dir);
+        let error = restore(
+            &config,
+            &set,
+            None,
+            Some(DeletionSource::AcceptedUnverified),
+            &NoopTool,
+            &Busy(restored_dir.clone()),
+        )
+        .unwrap_err();
+        assert!(error.description.contains("mount point"), "{error:?}");
+        assert!(restored_dir.join("late.txt").exists());
+        let left = std::fs::read_dir(fixture.root.path())
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().contains(".restore-")
+            })
+            .count();
+        assert_eq!(left, 0);
     }
 
     #[test]
@@ -3336,6 +3806,85 @@ mod tests {
             .unwrap(),
             fixture.blob_bytes
         );
+    }
+
+    #[test]
+    fn a_missing_blob_directory_prevents_a_complete_manifest() {
+        struct MissingBlobDirectory(String);
+
+        impl Encryptor for MissingBlobDirectory {
+            fn encrypt(
+                &self,
+                plaintext: &Path,
+                ciphertext: &Path,
+                recipient: &str,
+            ) -> Result<(), BackupError> {
+                FakeTool.encrypt(plaintext, ciphertext, recipient)?;
+                if plaintext
+                    .file_name()
+                    .is_some_and(|name| name == DELETIONS_FILE)
+                {
+                    let set = plaintext.parent().expect("backup set");
+                    std::fs::remove_dir_all(set.join(SET_FILES_DIR).join(&self.0))
+                        .expect("simulate a missing directory during the final sync");
+                }
+                Ok(())
+            }
+        }
+
+        let fixture = fixture();
+        let output = fixture.root.path().join("backups");
+        let result = create(
+            &fixture.config,
+            &output,
+            Some("age1synthetic"),
+            &MissingBlobDirectory(fixture.channel_id),
+            &TestClock::at(NOW),
+        );
+        assert!(
+            result.is_err(),
+            "a set missing its blob directory is incomplete"
+        );
+        assert_eq!(
+            std::fs::read_dir(output).expect("output directory").count(),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_cleanup_leaves_an_old_staging_directory_while_another_restore_is_running() {
+        let fixture = fixture();
+        let (_, set, _) = create_set(&fixture);
+        let parent = fixture.root.path();
+        let target = parent.join("restored-data");
+        let config = restored_config(parent, &target);
+        let staging = parent.join(".restored-data.restore-synthetic");
+        server_fs::prepare_state_dir(&staging).expect("staging directory");
+        let lock =
+            server_fs::DataDirLock::acquire_file(&parent.join(".restored-data.restore.lock"))
+                .expect("active restore");
+        let old = SystemTime::now() - Duration::from_secs(RESTORE_LEFTOVER_SECONDS + 60);
+        File::open(&staging)
+            .expect("directory")
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .expect("old staging directory");
+
+        let attempt = || {
+            restore(
+                &config,
+                &set,
+                None,
+                Some(DeletionSource::AcceptedUnverified),
+                &NoopTool,
+                &TestClock::at(NOW),
+            )
+        };
+        assert!(attempt().is_err());
+        assert!(staging.is_dir());
+        drop(lock);
+        attempt().expect("restore after lock released");
+        assert!(!staging.exists());
     }
 
     #[test]
@@ -3796,7 +4345,8 @@ mod tests {
                 retirement_for(&fixture, &message_b, 1),
                 tombstone_for(&fixture),
             ],
-        );
+        )
+        .expect("records agree");
         assert_eq!(records.len(), 3, "one purge and two distinct retirements");
         let replacement = records
             .iter()
@@ -3876,5 +4426,242 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, "invalid_backup_arguments");
         assert_eq!(error.to_error_body().exit_code(), 2);
+    }
+
+    #[test]
+    fn deletion_records_that_disagree_about_the_owner_are_refused() {
+        let fixture = fixture();
+        let message = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let mut purge = tombstone_for(&fixture);
+        let mut retired = retirement_for(&fixture, &message, 1);
+        let mut moved = retirement_for(&fixture, &message, 1);
+        match (&mut purge, &mut retired, &mut moved) {
+            (
+                DeletionRecord::ChannelPurge { org_id: first, .. },
+                DeletionRecord::MessageRetired { org_id: second, .. },
+                DeletionRecord::MessageRetired { thread_id, .. },
+            ) => {
+                *first = other.clone();
+                *second = other.clone();
+                *thread_id = other;
+            }
+            _ => unreachable!(),
+        }
+        for independent in [purge, retired, moved] {
+            let mut records = vec![
+                tombstone_for(&fixture),
+                retirement_for(&fixture, &message, 1),
+            ];
+            let error = merge_deletions(&mut records, vec![independent]).expect_err("refused");
+            assert_eq!(error.code, BackupError::deletions_invalid().code);
+        }
+    }
+
+    /// Since the backup somebody may have ended a policy. It does not start
+    /// deleting again just because an old copy still has it.
+    #[test]
+    fn a_restored_policy_waits_for_an_administrator() {
+        let fixture = fixture();
+        let database = fixture.data_dir.join(server_fs::DATABASE_FILE);
+        Connection::open(&database)
+            .unwrap()
+            .execute(
+                "INSERT INTO retention_policies
+                 (channel_id, org_id, enabled, min_age_seconds, max_batch_threads,
+                  max_batch_bytes, interval_seconds, granted_by_account_id, granted_at,
+                  expires_at, next_due_at, updated_at)
+                 VALUES (?1, ?2, 1, 86400, 10, 1000, 86400,
+                         (SELECT account_id FROM devices LIMIT 1), ?3, '2099-01-01T00:00:00.000Z',
+                         ?3, ?3)",
+                params![
+                    fixture.channel_id,
+                    fixture.org_id,
+                    "2026-01-01T00:00:00.000Z"
+                ],
+            )
+            .unwrap();
+        // Also one that waited for something else: that could be dealt with
+        // before the restore is noticed.
+        Connection::open(&database)
+            .unwrap()
+            .execute(
+                "UPDATE retention_policies SET pause_reason = 'volume_spike'",
+                [],
+            )
+            .unwrap();
+        let (_, set, _) = create_set(&fixture);
+        let restored_dir = fixture.root.path().join("restored-data");
+        let config = restored_config(fixture.root.path(), &restored_dir);
+        restore(
+            &config,
+            &set,
+            None,
+            Some(DeletionSource::AcceptedUnverified),
+            &NoopTool,
+            &FixedClock::at(NOW as u64),
+        )
+        .expect("restore");
+        let reason: Option<String> = Connection::open(restored_dir.join(server_fs::DATABASE_FILE))
+            .unwrap()
+            .query_row("SELECT pause_reason FROM retention_policies", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(reason.as_deref(), Some("restored"));
+    }
+
+    #[test]
+    fn a_full_backup_disk_is_not_reported_as_damaged_data() {
+        let failure = |code| {
+            copy_error(&rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+            .code
+        };
+        assert_eq!(failure(rusqlite::ffi::SQLITE_FULL), "insufficient_storage");
+        assert_eq!(
+            failure(rusqlite::ffi::SQLITE_CORRUPT),
+            "backup_source_corrupt"
+        );
+        assert_ne!(
+            failure(rusqlite::ffi::SQLITE_IOERR_WRITE),
+            "backup_source_corrupt"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        std::fs::write(&source, "synthetic").unwrap();
+        let nowhere = directory.path().join("missing").join("copy");
+        let error = copy_file(&source, &nowhere).unwrap_err();
+        assert_ne!(error.code, "backup_source_corrupt");
+        let error = copy_file(&nowhere, &directory.path().join("copy")).unwrap_err();
+        assert_eq!(error.code, "backup_source_corrupt");
+    }
+
+    /// A copy in steps starts again after every write, unless it holds on to
+    /// one state of the database.
+    #[test]
+    fn a_backup_ends_while_others_keep_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("busy.sqlite3");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL; CREATE TABLE t (x);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50)
+                 INSERT INTO t SELECT zeroblob(8192) FROM n;",
+            )
+            .unwrap();
+        let source = Connection::open(&path).unwrap();
+        crate::self_update::hold_snapshot(&source).unwrap();
+        let mut copy = Connection::open_in_memory().unwrap();
+        let backup = rusqlite::backup::Backup::new(&source, &mut copy).unwrap();
+        for _ in 0..100 {
+            writer.execute("INSERT INTO t VALUES (1)", []).unwrap();
+            if backup.step(5).unwrap() == rusqlite::backup::StepResult::Done {
+                return;
+            }
+        }
+        panic!("the backup never came to an end");
+    }
+
+    #[test]
+    fn cycle40_backup_excludes_retired_uploads() {
+        // C40-OPS-001: `referenced_blobs` must exclude uploads whose
+        // `retired_at IS NOT NULL`, so backup creation neither copies retired
+        // bytes nor fails with `backup_source_corrupt` once the file is gone.
+        let connection = crate::server::test_support::migrated_connection();
+        let channel_id = crate::server::test_support::fixture_channel(&connection);
+        let org_id: String = connection
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let now = "2026-01-01T00:00:00Z";
+        let account_id = uuid::Uuid::new_v4().to_string();
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let live_blob = uuid::Uuid::new_v4().to_string();
+        let retired_blob = uuid::Uuid::new_v4().to_string();
+        let digest = "a".repeat(64);
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', 'sub-b', 'bob', ?2, ?2)",
+                params![&account_id, now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO org_memberships (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES (?1, ?2, 'admin', 'human', 'active', ?3, ?3)",
+                params![&org_id, &account_id, now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4)",
+                params![&agent_id, &channel_id, &account_id, now],
+            )
+            .unwrap();
+        for blob in [&live_blob, &retired_blob] {
+            connection
+                .execute(
+                    "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
+                     VALUES (?1, ?2, 12, ?3, ?4)",
+                    params![blob, &channel_id, &digest, now],
+                )
+                .unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO uploads
+                 (upload_id, channel_id, sender_agent_id, generation, operation_id,
+                  message_id, manifest_index, name, size_bytes, sha256, state,
+                  durable_offset, blob_id, created_at, expires_at, completed_at, retired_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'live.bin', 12, ?6, 'complete',
+                         12, ?7, ?8, ?8, ?8, NULL)",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    &channel_id,
+                    &agent_id,
+                    uuid::Uuid::new_v4().to_string(),
+                    uuid::Uuid::new_v4().to_string(),
+                    &digest,
+                    &live_blob,
+                    now
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO uploads
+                 (upload_id, channel_id, sender_agent_id, generation, operation_id,
+                  message_id, manifest_index, name, size_bytes, sha256, state,
+                  durable_offset, blob_id, created_at, expires_at, completed_at, retired_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'deleted', 12, ?6, 'complete',
+                         12, ?7, ?8, ?8, ?8, ?8)",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    &channel_id,
+                    &agent_id,
+                    uuid::Uuid::new_v4().to_string(),
+                    uuid::Uuid::new_v4().to_string(),
+                    "0".repeat(64),
+                    &retired_blob,
+                    now
+                ],
+            )
+            .unwrap();
+        let blobs = referenced_blobs(&connection).expect("referenced blobs");
+        assert_eq!(
+            blobs.len(),
+            1,
+            "retired upload blob must be excluded: {blobs:?}"
+        );
+        assert_eq!(blobs[0].blob_id, live_blob);
     }
 }

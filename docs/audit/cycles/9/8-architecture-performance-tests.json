@@ -1,0 +1,341 @@
+{
+ "summary": "The division of work is sound: one owner of the local journal, workers per profile, one server writer with pooled readers, and explicit bounds on the queues that were read. The earlier fixes checked in this area are present. Two small findings remain, both from reading the code: an unreadable upload progress is taken for 'no files' in the queue pass, and the server's receipt lookup has no index that serves it. Neither was reproduced or measured.",
+ "findings": [
+  {
+   "id": "ARCH9-001",
+   "title": "A failed read of the upload progress lets a queue pass publish a message without its files",
+   "category": "reliability / messaging integrity (domains 2, 7, 9)",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/service.rs: prepare_queue_entries (progress read about line 20018) and queue_request (about line 19957); src/messages.rs: replay_fields (line 1408)",
+   "evidence": "prepare_queue_entries keeps a queued row with files away from the receipt/replay path only through `upload_progress_rows(..).unwrap_or_default()` followed by `!progress.is_empty() && ...`. An Err therefore reads as 'this message has no files'. queue_request then reads the same rows, again with unwrap_or_default, and keeps only those whose state is 'complete'. replay_fields does not catch the difference: it compares the stored digest with the manifest in outbox.staged_files, not with the attachments put into the PublishRequest, so it still returns the fields. queue_pass publishes entry.replay as it is. In the same function a failed barrier_for uses `Err(_) => continue`, and resume_uploads and release_settled_uploads skip the row when this same read fails.",
+   "reproduction": "By reading, not run: (1) queue a message with files and consent, with its upload unfinished; (2) let the one SELECT on upload_progress in prepare_queue_entries fail (for example an I/O error or no memory) while the following barrier_for and channel reads work; (3) the receipt lookup finds nothing, and the message is published with no files, or only those already complete. Without consent the lookup yields NotCommitted, and the message is given up while its upload is still running.",
+   "root_cause": "An unknown answer is treated as an empty one in the guard that separates the upload state machine from the queue pass, and nothing compares the number of attachments with the manifest before a replay.",
+   "impact": "Rare, since it needs a transient local read error at that statement, but silent: recipients get the message without its files, the send is recorded as accepted, and the spooled copies are then released. It is the same class of fault as PQ-051 on the server.",
+   "recommendation": "Skip the row when the read fails (`let Ok(progress) = ... else { continue }`). Pass the rows on to queue_request instead of reading them again, and set replay to None, or skip the row, when the attachments do not match the staged manifest.",
+   "tradeoffs": "The row waits for the next pass. No format or protocol change.",
+   "verification": "A unit test on prepare_queue_entries with a queued row with files whose upload_progress table cannot be read (for example renamed for the call): nothing may be prepared. A second test: a row whose manifest names two files and has one complete upload never yields a replay request."
+  },
+  {
+   "id": "ARCH9-002",
+   "title": "The server looks up a receipt by operation ID without an index that serves it",
+   "category": "performance / scalability (domains 8, 10)",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/messages.rs: receipt (line 793); src/server/schema/006_messages.sql and 014_retention_jobs.sql: message_receipts",
+   "evidence": "receipt filters on `r.operation_id = ?1`, the organisation and the account, and narrows with `(?4 IS NULL OR r.channel_id = ?4)` and `(?5 IS NULL OR r.sender_agent_id = ?5)`. message_receipts has only PRIMARY KEY (channel_id, sender_agent_id, operation_id) and UNIQUE (channel_id, message_id); no schema adds another index. operation_id is the last key column, and the OR form does not let SQLite use the first two as equalities. channel_agents has no index on account_id, and both organisation indexes on channels are partial with conditions the query does not state. The lookup must therefore read either all receipts of the server, or channels times agents. No EXPLAIN QUERY PLAN test covers it, unlike LOAD_THREAD_SQL.",
+   "reproduction": "By reading the statement and schemas; no plan or timing was run. Fill a server with many receipts, then call the receipt route for an unknown operation ID with channel and agent given. queue_pass makes this lookup before every queued or uncertain row it handles, so a computer that returns with a backlog repeats it for each message.",
+   "root_cause": "Optional scope parameters were added to a statement whose primary key begins with exactly those columns, in a form the planner cannot use.",
+   "impact": "Each lookup gets slower as the history of all organisations on the server grows, and it occupies a pooled reader meanwhile. The writer is not blocked. The cost was not measured. The comparable local check was indexed in PQ-076.",
+   "recommendation": "Add an index on message_receipts(operation_id). Alternatively use a separate statement with plain equalities when channel and agent are both given, as the client does, which the primary key serves; the unscoped form would still need the index.",
+   "tradeoffs": "An index costs a schema step and one more write per publish. The separate statement needs no migration but leaves unscoped lookups slow.",
+   "verification": "An EXPLAIN QUERY PLAN test, as for LOAD_THREAD_SQL, that asserts a search on message_receipts by operation_id (or by the full primary key) and no scan. Time the route with a large receipt table before and after."
+  }
+ ],
+ "strengths": [
+  "Journal and server database each have a single writer, so file and network work never holds a transaction.",
+  "Queues, slow clients, open calls, streams and readers have explicit limits, and a full one refuses or waits visibly.",
+  "Retries back off and end; an uncertain send is settled by its receipt before it is repeated.",
+  "The regression tests read for cycles 7 and 8 assert behaviour and most force the fault itself.",
+  "Workflows pin actions, images and the toolchain, and check the committed web app against its source."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: accept loop, attendants, daemon loop, upload state machine, resume/release of uploads, purge and retirement probes, sync scheduling, queue preparation, and the tests for cycles 7 and 8 plus slow clients. Not read: most command dispatch bodies, most resolve_deferred arms, hydration, import, cutover, most tests."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Read: worker loops, job queues, stream handling, downloads, queue_pass, publishing, and selected tests. Session and lifecycle request bodies not read in full."
+  },
+  {
+   "module": "src/ipc/mod.rs, src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Including most unix tests. windows.rs not read; Windows is not supported."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "Non-test part."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "SyncRuntime, running targets and the backoff test. Ingest not read."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Outbox, upload progress, replay and reconciliation functions only."
+  },
+  {
+   "module": "src/client/mod.rs, src/client/http.rs, src/client/ws.rs",
+   "depth": "partial",
+   "note": "mod.rs non-test part; http.rs lines 1-140; ws.rs up to frame parsing."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "Supervisor loop, spawning, killing and gates."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "skimmed",
+   "note": "Public functions and part of the macOS side."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "skimmed",
+   "note": "Background snapshot and action workers, intervals. Rendering and forms not read."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "skimmed",
+   "note": "Only searched for timeouts and journal mode."
+  },
+  {
+   "module": "src/server/mod.rs, db.rs, stream.rs, messages.rs, routes/messages.rs, sync.rs, limiter.rs, shutdown.rs",
+   "depth": "partial",
+   "note": "Main paths read: writer queue, reader pool, hints, publishing, receipts, event pages, limiter, shutdown. db.rs in parts; the snapshot page of sync.rs not read."
+  },
+  {
+   "module": "src/server/uploads.rs, retention.rs, purge.rs",
+   "depth": "partial",
+   "note": "Upload sweep, trim and purge worker loops, retirement feed. Job steps not read."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "Live feed and its tests only."
+  },
+  {
+   "module": "src/server/schema/*.sql, src/schema*.sql",
+   "depth": "partial",
+   "note": "All index definitions; 005, 006 and part of 014 in full."
+  },
+  {
+   "module": "web/src",
+   "depth": "partial",
+   "note": "lib/live.ts, lib/threads.ts, most of lib/api.ts and most of pages/channels.tsx. Other pages not read."
+  },
+  {
+   "module": "docs/audit/bench.py",
+   "depth": "full",
+   "note": "Finds the exact message sent and counts late ones apart."
+  },
+  {
+   "module": ".github/workflows, scripts/verify.py, build.rs, Cargo.toml",
+   "depth": "full",
+   "note": "Read in full; nothing to report."
+  },
+  {
+   "module": "tests/",
+   "depth": "skimmed",
+   "note": "File list and sizes only; the tests judged here are the modules inside src/."
+  },
+  {
+   "module": "src/ui.rs, src/cli.rs, src/spool.rs, src/legacy, src/server/http.rs",
+   "depth": "not_read",
+   "note": "Not read, apart from searches."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "not_read",
+   "note": "3 MB; the current code was read instead."
+  },
+  {
+   "module": "ARCH8-001",
+   "depth": "partial",
+   "note": "is_overdue drops background reads after 75 s and never a person's request. The test covers that decision, not its use in the worker loop."
+  },
+  {
+   "module": "ARCH8-002",
+   "depth": "partial",
+   "note": "Same change as LC8-02."
+  },
+  {
+   "module": "LC8-02",
+   "depth": "partial",
+   "note": "A journal that cannot be written ends the upload as Waiting; the row and copy stay. The test forces this with triggers on three tables and could fail."
+  },
+  {
+   "module": "LC8-03",
+   "depth": "partial",
+   "note": "NotFound and short reads are Changed, other errors Io, which is tried again. The test covers both."
+  },
+  {
+   "module": "SC8-002",
+   "depth": "partial",
+   "note": "Attempts are reset only by progress. The test would fail on a reset without progress."
+  },
+  {
+   "module": "SC8-003",
+   "depth": "partial",
+   "note": "The Locked mapping is present in the stream sign-in path. The test itself was not read."
+  },
+  {
+   "module": "ARCH7-001",
+   "depth": "partial",
+   "note": "give_up clears the in-flight mark of background jobs without room. The test calls it directly."
+  },
+  {
+   "module": "ARCH7-002",
+   "depth": "partial",
+   "note": "A paused upload rests 500 ms; the test checks it rests and submits nothing."
+  },
+  {
+   "module": "ARCH7-003",
+   "depth": "partial",
+   "note": "Calls not begun are answered that nothing was changed. No test, as recorded."
+  },
+  {
+   "module": "LC7-01",
+   "depth": "partial",
+   "note": "The upload waits for the journal; covered by the LC8-02 test."
+  },
+  {
+   "module": "ARCH6-001",
+   "depth": "partial",
+   "note": "Fix present in the queue pass and sync scheduling."
+  },
+  {
+   "module": "ARCH6-002",
+   "depth": "partial",
+   "note": "is_passing separates passing failures; the test covers 500 and 503 answers."
+  },
+  {
+   "module": "ARCH6-003",
+   "depth": "partial",
+   "note": "A pass with an unanswered send returns QUEUE_BACKOFF; the test asserts it."
+  },
+  {
+   "module": "ARCH6-004",
+   "depth": "partial",
+   "note": "A client that is gone gives Disconnected and accept goes on; tested in ipc/unix.rs."
+  },
+  {
+   "module": "ARCH5-001",
+   "depth": "partial",
+   "note": "Slow clients are served from a bounded set with a waiting list, and calls take a seat; both tested."
+  },
+  {
+   "module": "ARCH5-002",
+   "depth": "partial",
+   "note": "queue_pass stops at its time limit; tested with a zero limit."
+  },
+  {
+   "module": "ARCH5-003",
+   "depth": "partial",
+   "note": "Histories run on their own worker thread with time and size bounds."
+  },
+  {
+   "module": "ARCH5-005",
+   "depth": "partial",
+   "note": "bench.py waits for the exact message."
+  },
+  {
+   "module": "ARCH3-002",
+   "depth": "partial",
+   "note": "An unreachable server ends the pass for the remaining rows."
+  },
+  {
+   "module": "ARCH3-004",
+   "depth": "partial",
+   "note": "Streams borrow a reader only for each check."
+  },
+  {
+   "module": "ARCH3-005",
+   "depth": "partial",
+   "note": "The bound on pending attachments is checked before work starts."
+  },
+  {
+   "module": "ARCH2-001",
+   "depth": "partial",
+   "note": "Fix present on the paths read."
+  },
+  {
+   "module": "ARCH2-002",
+   "depth": "partial",
+   "note": "Fix present on the paths read."
+  },
+  {
+   "module": "ARCH2-003",
+   "depth": "partial",
+   "note": "Fix present on the paths read."
+  },
+  {
+   "module": "ARCH2-008",
+   "depth": "partial",
+   "note": "Present in bench.py; failed sends fail the run."
+  },
+  {
+   "module": "ARCH2-009",
+   "depth": "partial",
+   "note": "Fix present on the paths read."
+  },
+  {
+   "module": "CONC-01",
+   "depth": "partial",
+   "note": "Fix present in the service loop."
+  },
+  {
+   "module": "CONC-03",
+   "depth": "partial",
+   "note": "Fix present, with SYNC-007."
+  },
+  {
+   "module": "CONC-04",
+   "depth": "partial",
+   "note": "Background tasks, hints and readers are stopped at shutdown."
+  },
+  {
+   "module": "PERF-02",
+   "depth": "partial",
+   "note": "The HTTP agent is kept for a short time."
+  },
+  {
+   "module": "PERF-03",
+   "depth": "partial",
+   "note": "The reader pool is in use, with a bounded idle set."
+  },
+  {
+   "module": "PERF-04",
+   "depth": "partial",
+   "note": "Idle polling is 100 ms and statements are cached."
+  },
+  {
+   "module": "PQ-076",
+   "depth": "partial",
+   "note": "The outbox index exists, with a query plan test in src/messages.rs. The server side has no counterpart: ARCH9-002."
+  },
+  {
+   "module": "TEST-01",
+   "depth": "partial",
+   "note": "verify.py runs the web tests and compares the built app, and says so when it skips."
+  },
+  {
+   "module": "ARCH-01",
+   "depth": "partial",
+   "note": "Deferred: service.rs is still one very large file. The reason given is acceptable."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the checkout with sed, awk, grep, cat and wc.",
+  "Parsed this report and checked it against the required fields and allowed values."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, benchmarks, query plans, browser or terminal sessions. No performance figure here is a measurement.",
+  "Large parts of src/service.rs, the integration tests, the TUI, the CLI and the legacy import were not read; see coverage.",
+  "Whether the regression tests can fail was judged by reading them.",
+  "The workflows can only be proven on GitHub."
+ ],
+ "release_blockers": []
+}

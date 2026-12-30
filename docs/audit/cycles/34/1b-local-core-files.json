@@ -1,0 +1,73 @@
+{
+ "summary": "Second half of the local core: retention, journal, bindings, spool, file pool, domain, contract and IPC. The production code of all ten files was read in full and followed into its callers. One defect is left: signing in erases the record that this person left a channel when the channel rests as `stopped`, and that record is what keeps local history from being trimmed (LC-001 is incomplete). It was traced in code, not run. No release blocker.",
+ "findings": [
+  {
+   "id": "LC34B-01",
+   "title": "Signing in again forgets that this person left a stopped channel, so its only copy of the history may be trimmed (LC-001 is incomplete)",
+   "category": "messaging integrity and durability",
+   "location": "src/profiles.rs:443-482 pause_profile_channels, resume_profile_channels, and reopen_profile_channels below them; the state they do not expect is made by src/bindings.rs set_resolved_state and set_observed_lifecycle",
+   "evidence": "The end of a membership is recorded in two columns. bindings::reattach, bindings::remote_ids, bindings::left_remote_channel and service.rs:13309 history_membership_revoked all test `observed_state = 'membership_revoked' OR last_error = 'membership_revoked'`. bindings.rs leaves channels where only last_error holds the mark: set_observed_lifecycle writes observed_state 'stopped' or 'archived' and keeps last_error, with the comment that the mark 'stays on record, because it protects their local history'; set_resolved_state turns 'membership_revoked' into 'running' on a start and into 'stopped' on the next stop and does not touch last_error. The profile functions look only at observed_state (`NOT IN ('purged','membership_revoked','archived','detached','provisioning')`) and then write last_error: pause sets it to the pause reason, resume and reopen set it to NULL. The sign-in command calls resume_profile_channels every time (service.rs:8639), also without a pause before it. Nothing restores the mark for a channel that rests: mark_purge_checks (service.rs:21293) asks only about running channels and those with pending rows. The regression test signing_in_again_never_revives_a_channel_that_is_gone sets and compares observed_state only, so it cannot see this.",
+   "reproduction": "1. Have a remote channel with resolved old conversations and no unsent work, optionally with a local retention policy. 2. Leave it: observed_state and last_error are 'membership_revoked', and `history preview --scope local` is refused. 3. Either, as an organisation administrator, archive and restore the channel (the server lets an organisation administrator do so without a membership), or run `channel start` and then `channel stop` before the service has asked the server, for example offline. Now observed_state is 'stopped' and last_error is still 'membership_revoked'; the preview is still refused. 4. Sign the profile in again, or let its sign-in expire and connect again. last_error is NULL. 5. The local preview and apply are now allowed, and a policy that was not yet due at step 2 runs by itself when it is. The text and the cached files are removed, and `history retrieve` cannot bring them back because the server refuses somebody who is not a member. Traced in code; not executed, as the brief forbids running the product.",
+   "root_cause": "The revocation mark is stored in two columns, and the three profile-wide updates use last_error as free space for the state of the sign-in without excluding rows whose last_error is that durable mark.",
+   "impact": "Loss of the only readable copy of a conversation, after a check that exists to prevent it. In the scheduled case no person takes part. Besides, reattach no longer refuses, and remote_ids lists the channel as known, so a later join on another computer is not noticed. No access on the server is gained. It needs an unusual order of steps, and a start of the channel records the revocation again.",
+   "recommendation": "In pause_profile_channels, resume_profile_channels and reopen_profile_channels keep a durable mark, as detach does: `last_error = CASE WHEN last_error IN ('membership_revoked','channel_purged') THEN last_error ELSE <new value> END`. observed_state may still follow the sign-in. clear_membership_revoked stays the only place that lifts the mark.",
+   "tradeoffs": "A channel that rests for the sign-in would show the revocation as its last error instead of the reason of the pause, which is the more useful one. A separate column would be cleaner but needs a migration.",
+   "verification": "Extend signing_in_again_never_revives_a_channel_that_is_gone with observed_state 'stopped' and 'running' and last_error 'membership_revoked', run pause and resume, and also reopen, and compare last_error. Add a service test: leave, archive, restore, sign in, then history_preview with local scope must still answer membership_revoked and a due local policy must pause with channel_unavailable.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "A local trim handles each thread as a whole inside a savepoint, commits in groups, reports what it did when it stops, and hands files out for deletion only after the commit.",
+  "Retention is conservative: a message without a published event, a queued or held answer, a spool file or cited evidence keeps the whole thread, and an attached share frees only what it holds.",
+  "Every migration commits with its version number in one transaction, and the schema is validated before and after.",
+  "The file pool has a bounded queue, never holds a journal connection, never drops a deletion and tells a file that is gone from one that could not be read.",
+  "Unix IPC checks the peer in both directions, bounds a whole request in time and size, and survives a client that vanished and a lack of file descriptors.",
+  "Detach settles pending work, removes bindings and marks the channel in one immediate transaction, and removes files only afterwards."
+ ],
+ "coverage": [
+  {"module": "src/retention.rs", "depth": "full", "note": "All non-test code read. Of the tests, two were read in full and the names of the rest."},
+  {"module": "src/journal.rs", "depth": "full", "note": "All non-test code read, with schema files 011, 014 and 020 and part of 013. Of the tests only the names and the first helpers."},
+  {"module": "src/bindings.rs", "depth": "full", "note": "Code and tests read."},
+  {"module": "src/spool.rs", "depth": "full", "note": "All non-test code read; the first tests and the names of the others."},
+  {"module": "src/file_io.rs", "depth": "full", "note": "All non-test code read, and most of the tests."},
+  {"module": "src/domain.rs", "depth": "full", "note": "Code and tests read."},
+  {"module": "src/contract.rs", "depth": "full", "note": "Code and tests read."},
+  {"module": "src/ipc/mod.rs", "depth": "full", "note": "Code and tests read."},
+  {"module": "src/ipc/unix.rs", "depth": "full", "note": "Code and tests read."},
+  {"module": "src/ipc/windows.rs", "depth": "full", "note": "All non-test code read; its tests were not. Windows is not supported in this release."},
+  {"module": "src/service.rs", "depth": "partial", "note": "Only to follow calls: start and stop, the accept loop, sending with attachments, detach, history preview, apply and policy, channel creation and reconciliation, checksums, sign-in and pause."},
+  {"module": "src/attachments.rs, src/profiles.rs, src/messages.rs, src/sync.rs, src/workers.rs, src/server/membership.rs", "depth": "partial", "note": "Only the functions that the reviewed files call or that call them."},
+  {"module": "docs/retention.md", "depth": "partial", "note": "Read in part for the rules of a local trim. docs/removal.md was not read in full."},
+  {"module": "review-context/changes.diff", "depth": "not_read", "note": "The current code was reviewed instead."},
+  {"module": "LC-001", "depth": "full", "note": "Incomplete: observed_state is protected, the same mark in last_error is not. See LC34B-01."},
+  {"module": "LC-002", "depth": "full", "note": "Fixed: the cache folder is emptied only when cache_cleared is true. It still has no test of its own."},
+  {"module": "LC-004", "depth": "partial", "note": "Checksums for a command run on the file threads; files_are_checked_away_from_the_thread_that_answers fails if the command answers at once. The start of a hydration was not followed."},
+  {"module": "LC-007", "depth": "full", "note": "Fixed: origin and binding_count are read from the right columns, and the test compares both."},
+  {"module": "LC-009", "depth": "full", "note": "Fixed: quarantined sends are counted, exported and discarded; the test covers all three."},
+  {"module": "LC-011", "depth": "full", "note": "Fixed: both sides try the same two folders in the same order. The test can fail where a private folder exists; elsewhere it only checks the refusal."},
+  {"module": "SYNC-011", "depth": "partial", "note": "unreferenced_staged takes sync_quarantine into account, and detach exports and discards it. The named test was found but not read."},
+  {"module": "PQ-014", "depth": "partial", "note": "Only threads whose every message is on the share are freed. The test was not read."},
+  {"module": "PQ-016", "depth": "full", "note": "Fixed: reads wait in slices of 100 ms within the whole budget; the test scripts a reader that gives up."},
+  {"module": "LC11B-02", "depth": "full", "note": "Fixed: every pending copy is removed at the start, when no copy can own one."},
+  {"module": "LC16B-001", "depth": "full", "note": "Fixed in adopt_remote_channel; the test adopts two agents of one name."},
+  {"module": "LC17B-02", "depth": "full", "note": "Fixed: the policy and its record share one transaction; the test refuses the record and finds the policy unchanged."},
+  {"module": "LC18B-02", "depth": "full", "note": "Fixed: operation_conflict keeps the row; a replay sends the stored request, and one that conflicts frees the name for adoption from the list."},
+  {"module": "LC28C-03", "depth": "partial", "note": "hash_file reports only a missing file as changed, and checksum passes any other error on. The named test was not read."},
+  {"module": "LC31C-01", "depth": "partial", "note": "Same path as LC28C-03: is_gone is true only when the system says that the file does not exist. The named test was not read."},
+  {"module": "LC33-01", "depth": "partial", "note": "The accept loop records its error, and why_it_ended always has a reason. How the service loop uses it was not followed."}
+ ],
+ "checks_run": [
+  "Read and searched the checkout with cat, sed, grep, ls and wc.",
+  "Checked that this report parses and follows the required fields."
+ ],
+ "limitations": [
+  "Nothing was built, run or measured, as the brief demands. LC34B-01 rests on the code alone.",
+  "Findings that belong to src/messages.rs and the rest of src/service.rs were left to the other pass.",
+  "Windows code was read but could not be checked on Windows."
+ ],
+ "release_blockers": []
+}

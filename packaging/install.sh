@@ -12,7 +12,7 @@ set -eu
 umask 077
 
 PROGRAM=postquay
-DEFAULT_BASE_URL=https://get.postquay.dev
+DEFAULT_BASE_URL=https://tensorbee.github.io/postquay
 CHANNEL=stable
 NAMESPACE=postquay-release
 PATH_START='# >>> postquay installer >>>'
@@ -29,6 +29,7 @@ YES=0
 DRY_RUN=0
 UNINSTALL=0
 PURGE_DATA=0
+UPDATE_LOCKED=0
 ALLOW_DOWNGRADE=0
 REPLACE_TRUST=0
 TMP_DIR=
@@ -57,11 +58,12 @@ fi
 
 usage() {
   cat <<'EOF'
-Usage: sh packaging/install.sh [OPTIONS]
+Usage: sh install.sh [OPTIONS]
+       curl -fsSL URL/install.sh | sh -s -- [OPTIONS]
 
 Install the Postquay client from a signed release mirror.
 
-  --base-url URL    https:// or file:// mirror (default https://get.postquay.dev)
+  --base-url URL    https:// or file:// mirror (default https://tensorbee.github.io/postquay)
   --version V       install a pinned release instead of stable
   --dir PATH        install root (default $HOME/.local/share/postquay)
   --prefix PATH     alias for --dir
@@ -92,8 +94,32 @@ fail() {
   exit "$status"
 }
 
+# With `curl ... | sh` standard input is this script, so questions are asked on
+# the controlling terminal instead.
+can_ask() {
+  [ -t 1 ] || return 1
+  [ -t 0 ] && return 0
+  (: < /dev/tty) 2>/dev/null
+}
+
+ask() {
+  printf '%s [y/N] ' "$1" >&2
+  answer=
+  if [ -t 0 ]; then
+    read -r answer || answer=
+  else
+    read -r answer < /dev/tty || answer=
+  fi
+  case $answer in
+    y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# A helper process that ends late can interrupt a print on macOS. Try once more,
+# and never stop an install over a progress line.
 info() {
-  printf '%s\n' "$*"
+  printf '%s\n' "$*" 2>/dev/null || printf '%s\n' "$*" 2>/dev/null || :
 }
 
 cleanup() {
@@ -103,6 +129,7 @@ cleanup() {
   if [ -n "${STAGING_DIR:-}" ] && [ -d "$STAGING_DIR" ]; then
     rm -rf "$STAGING_DIR"
   fi
+  if [ -n "${temp_binary:-}" ]; then rm -f "$temp_binary"; fi
 }
 
 trap cleanup 0
@@ -131,6 +158,11 @@ trust_objects() {
 {/g' | sed '/^$/d' || true
 }
 
+# The type and the data of a public key, without the comment after them.
+key_words() {
+  awk 'NR == 1 { print $1 " " $2 }'
+}
+
 store_key_public() {
   file=$1
   id=$2
@@ -139,7 +171,7 @@ store_key_public() {
       if (match($0, /"public_key":"[^"]*"/)) {
         print substr($0, RSTART + 14, RLENGTH - 15)
       }
-    }'
+    }' | key_words
 }
 
 store_has_key() {
@@ -391,11 +423,73 @@ verify_archive() {
   fi
 }
 
+# Return 0 and set current_release_version when $1 names a single managed
+# release directory under $INSTALL_ROOT/releases (no .. or extra slashes).
+parse_managed_current_target() {
+  current_release_version=
+  case $1 in
+    "$INSTALL_ROOT"/releases/*)
+      current_release_version=${1#"$INSTALL_ROOT"/releases/} ;;
+    releases/*)
+      current_release_version=${1#releases/} ;;
+    *)
+      return 1 ;;
+  esac
+  case $current_release_version in
+    ''|.|..|*/*)
+      current_release_version=
+      return 1 ;;
+  esac
+  return 0
+}
+
+# Return 0 when $1 names a managed bin symlink target under $INSTALL_ROOT
+# (no .. or extra path segments).
+is_managed_bin_target() {
+  case $1 in
+    "$INSTALL_ROOT/current/$PROGRAM")
+      return 0 ;;
+    "$INSTALL_ROOT"/releases/*/"$PROGRAM")
+      bin_release=${1#"$INSTALL_ROOT"/releases/}
+      bin_release=${bin_release%/"$PROGRAM"}
+      case $bin_release in
+        ''|.|..|*/*) return 1 ;;
+        *) return 0 ;;
+      esac ;;
+    *)
+      return 1 ;;
+  esac
+}
+
+# Refuse before anything is written, not after half of the work.
+check_bin_link() {
+  bin_link=$BIN_DIR/$PROGRAM
+  if [ -e "$bin_link" ] || [ -L "$bin_link" ]; then
+    if [ -L "$bin_link" ]; then
+      target=$(readlink "$bin_link" 2>/dev/null || true)
+      if ! is_managed_bin_target "$target"; then
+        fail install_conflict 6 "an unmanaged file already exists at the bin path"
+      fi
+    else
+      fail install_conflict 6 "an unmanaged file already exists at the bin path"
+    fi
+  fi
+}
+
+# A first install that was cut off: it leaves this mark, or an empty folder.
+is_unfinished() {
+  if [ -e "$INSTALL_ROOT/install.json" ] || [ -L "$INSTALL_ROOT/install.json" ]; then
+    return 1
+  fi
+  [ -f "$INSTALL_ROOT/.unfinished-install" ] || [ -z "$(ls -A "$INSTALL_ROOT")" ]
+}
+
 check_install_state() {
   if [ -e "$INSTALL_ROOT" ] || [ -L "$INSTALL_ROOT" ]; then
     if [ ! -d "$INSTALL_ROOT" ] || [ -L "$INSTALL_ROOT" ]; then
       fail install_conflict 6 "the install directory is not a directory"
     fi
+    if is_unfinished; then return 0; fi
     record=$INSTALL_ROOT/install.json
     if [ ! -f "$record" ] || [ -L "$record" ]; then
       fail install_conflict 6 "the install directory is not managed by Postquay; it is never overwritten"
@@ -459,22 +553,22 @@ install_is_complete() {
 # anything is extracted. A revoked key, a conflicting public key or an unknown
 # supplied key without --replace-trust refuses with release_unverified (S11-R13).
 validate_trust() {
-  existing=$INSTALL_ROOT/trust/keys.json
-  [ -f "$existing" ] || return 0
-  if ! grep -q '"format_version":1' "$existing" 2>/dev/null \
-    || ! grep -q '"keys":\[' "$existing" 2>/dev/null \
-    || ! grep -q '"revoked":' "$existing" 2>/dev/null \
-    || [ -z "$(json_number "$existing" rotation_seq)" ]; then
+  pinned_store=$INSTALL_ROOT/trust/keys.json
+  [ -f "$pinned_store" ] || return 0
+  if ! grep -q '"format_version":1' "$pinned_store" 2>/dev/null \
+    || ! grep -q '"keys":\[' "$pinned_store" 2>/dev/null \
+    || ! grep -q '"revoked":' "$pinned_store" 2>/dev/null \
+    || [ -z "$(json_number "$pinned_store" rotation_seq)" ]; then
     fail release_unverified 8 "the existing pinned trust store is invalid"
   fi
-  revoked=$(store_revoked_ids "$existing")
+  revoked=$(store_revoked_ids "$pinned_store")
   if [ -n "$TRUST_KEY" ]; then
-    candidate_public=$(head -n 1 "$TRUST_KEY")
+    candidate_public=$(key_words < "$TRUST_KEY")
     if printf '%s\n' "$revoked" | grep -Fxq "$key_id"; then
       fail release_unverified 8 "the release signing key is revoked in the pinned trust store"
     fi
-    if store_has_key "$existing" "$key_id"; then
-      stored_public=$(store_key_public "$existing" "$key_id")
+    if store_has_key "$pinned_store" "$key_id"; then
+      stored_public=$(store_key_public "$pinned_store" "$key_id")
       if [ "$stored_public" != "$candidate_public" ]; then
         fail release_unverified 8 "the supplied key conflicts with the pinned trust store"
       fi
@@ -488,14 +582,14 @@ validate_trust() {
         ''|'#'*) continue ;;
       esac
       id=$(printf '%s\n' "$line" | awk '{print $1}')
-      key=$(printf '%s\n' "$line" | awk '{$1=""; sub(/^ /,""); print}')
+      key=$(printf '%s\n' "${line#* }" | key_words)
       [ -n "$id" ] || continue
       [ -n "$key" ] || continue
       if printf '%s\n' "$revoked" | grep -Fxq "$id"; then
         fail release_unverified 8 "an embedded release key is revoked in the pinned trust store"
       fi
-      if store_has_key "$existing" "$id"; then
-        stored_public=$(store_key_public "$existing" "$id")
+      if store_has_key "$pinned_store" "$id"; then
+        stored_public=$(store_key_public "$pinned_store" "$id")
         if [ "$stored_public" != "$key" ]; then
           fail release_unverified 8 "an embedded key conflicts with the pinned trust store"
         fi
@@ -513,6 +607,25 @@ check_release_order() {
   installed_seq=$(json_number "$record" release_seq)
   installed_version=$(json_field "$record" release_version)
   [ -n "$installed_seq" ] || return 0
+  # A rollback lowers the installed number but not the highest one seen.
+  if [ -f "$INSTALL_ROOT/updates/state.json" ]; then
+    seen_seq=$(json_number "$INSTALL_ROOT/updates/state.json" last_release_seq)
+    if [ -n "$seen_seq" ] && [ "$release_seq" -lt "$seen_seq" ] && [ "$ALLOW_DOWNGRADE" -ne 1 ]; then
+      fail downgrade_refused 2 "the requested release_seq is lower than one already used here; pass --allow-downgrade"
+    fi
+    # The number of a release that was rolled back belongs to that release.
+    if [ -n "$seen_seq" ] && [ "$release_seq" -eq "$seen_seq" ]; then
+      seen_version=
+      if [ "$(json_number "$INSTALL_ROOT/updates/state.json" current_release_seq)" = "$seen_seq" ]; then
+        seen_version=$(json_field "$INSTALL_ROOT/updates/state.json" current_version)
+      elif [ "$(json_number "$INSTALL_ROOT/updates/state.json" previous_release_seq)" = "$seen_seq" ]; then
+        seen_version=$(json_field "$INSTALL_ROOT/updates/state.json" previous_version)
+      fi
+      if [ -n "$seen_version" ] && [ "$manifest_version" != "$seen_version" ]; then
+        fail release_replay 6 "the requested release_seq replays a release that was used here"
+      fi
+    fi
+  fi
   if [ "$release_seq" -lt "$installed_seq" ] && [ "$ALLOW_DOWNGRADE" -ne 1 ]; then
     fail downgrade_refused 2 "the requested release_seq is lower than the installed release; pass --allow-downgrade"
   fi
@@ -564,7 +677,7 @@ write_trust_store() {
     done < "$TMP_DIR/existing_keys"
   fi
   if [ -n "$TRUST_KEY" ]; then
-    public=$(head -n 1 "$TRUST_KEY")
+    public=$(key_words < "$TRUST_KEY")
     if [ "$replace" -eq 1 ] || ! store_has_key "$existing" "$key_id" 2>/dev/null; then
       append_key "$key_id" "$public"
     fi
@@ -575,7 +688,7 @@ write_trust_store() {
         ''|'#'*) continue ;;
       esac
       id=$(printf '%s\n' "$line" | awk '{print $1}')
-      key=$(printf '%s\n' "$line" | awk '{$1=""; sub(/^ /,""); print}')
+      key=$(printf '%s\n' "${line#* }" | key_words)
       [ -n "$id" ] || continue
       [ -n "$key" ] || continue
       if [ "$replace" -eq 0 ] && store_has_key "$existing" "$id" 2>/dev/null; then
@@ -609,6 +722,8 @@ add_path_block() {
     return 0
   fi
   {
+    # The last line of the file may have no end yet.
+    if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then echo; fi
     printf '%s\n' "$PATH_START"
     printf '%s\n' "$line"
     printf '%s\n' "$PATH_END"
@@ -704,6 +819,14 @@ extract_and_install() {
   if [ ! -f "$candidate" ]; then
     fail release_unverified 8 "the archive does not contain the expected executable"
   fi
+  # A later try finds this mark and writes over what this one left.
+  if [ ! -f "$INSTALL_ROOT/install.json" ]; then
+    { mkdir -p "$INSTALL_ROOT" && : > "$INSTALL_ROOT/.unfinished-install"; } ||
+      fail write_failed 4 "could not create the install directories"
+    for dir in "${INSTALL_ROOT:?}"/releases/*; do
+      if [ -d "$dir" ]; then rm -rf "${dir:?}"; fi
+    done
+  fi
   mkdir -p "$INSTALL_ROOT/releases" "$INSTALL_ROOT/trust" || fail write_failed 4 "could not create the install directories"
   release_dir=$INSTALL_ROOT/releases/$manifest_version
   mkdir -p "$release_dir" || fail write_failed 4 "could not create the release directory"
@@ -719,10 +842,9 @@ swap_current() {
   if [ -e "$current" ] || [ -L "$current" ]; then
     if [ -L "$current" ]; then
       old_target=$(readlink "$current" 2>/dev/null || true)
-      case $old_target in
-        "$INSTALL_ROOT"/releases/*|releases/*) ;;
-        *) fail install_conflict 6 "the current link is not managed by Postquay" ;;
-      esac
+      if ! parse_managed_current_target "$old_target"; then
+        fail install_conflict 6 "the current link is not managed by Postquay"
+      fi
     else
       fail install_conflict 6 "the current path is not a managed link"
     fi
@@ -746,18 +868,7 @@ swap_current() {
 
 link_bin() {
   mkdir -p "$BIN_DIR" || fail write_failed 4 "could not create the bin directory"
-  bin_link=$BIN_DIR/$PROGRAM
-  if [ -e "$bin_link" ] || [ -L "$bin_link" ]; then
-    if [ -L "$bin_link" ]; then
-      target=$(readlink "$bin_link" 2>/dev/null || true)
-      case $target in
-        "$INSTALL_ROOT"/current/$PROGRAM|"$INSTALL_ROOT"/releases/*/$PROGRAM) ;;
-        *) fail install_conflict 6 "an unmanaged file already exists at the bin path" ;;
-      esac
-    else
-      fail install_conflict 6 "an unmanaged file already exists at the bin path"
-    fi
-  fi
+  check_bin_link
   tmp_bin=$BIN_DIR/.postquay.tmp.$$
   ln -s "$INSTALL_ROOT/current/$PROGRAM" "$tmp_bin" || fail write_failed 4 "could not create the bin link"
   mv -f "$tmp_bin" "$bin_link" || { rm -f "$tmp_bin"; fail write_failed 4 "could not install the bin link"; }
@@ -766,7 +877,8 @@ link_bin() {
 preserve_path_edit() {
   [ "$PATH_EDITED" -eq 1 ] && return 0
   [ -f "$INSTALL_ROOT/install.json" ] || return 0
-  file=$(sed -n 's/.*"path_edit":{"file":"\([^"]*\)".*/\1/p' "$INSTALL_ROOT/install.json" | head -n 1)
+  # The updater writes the same object with its keys in another order.
+  file=$(sed -n 's/.*"path_edit":{[^}]*"file":"\([^"]*\)".*/\1/p' "$INSTALL_ROOT/install.json" | head -n 1)
   [ -n "$file" ] || return 0
   if [ -f "$file" ] && grep -Fq "$PATH_START" "$file" 2>/dev/null; then
     PATH_EDITED=1
@@ -840,7 +952,25 @@ write_install_record() {
   mv -f "$tmp" "$record" || fail write_failed 4 "could not write the install record"
 }
 
+# The same art as src/banner.txt.
+banner() {
+  [ -t 1 ] || return 0
+  [ -z "${NO_COLOR:-}" ] || return 0
+  case ${TERM:-dumb} in dumb) return 0 ;; esac
+  cat <<'EOF'
+
+       ▄██▄
+    ▄██▀▀▀▀██▄
+    ██  ▄▄  ██   Postquay
+    ██  ▀▀  ██   Coding agents, delivered to each other's inbox.
+    ▀█  ▄▄▄██▀
+        ██▀
+EOF
+  printf '\n'
+}
+
 finish() {
+  banner
   installed_bin=$INSTALL_ROOT/current/$PROGRAM
   info "Postquay $manifest_version installed."
   info "Run: $BIN_DIR/$PROGRAM --version"
@@ -861,10 +991,127 @@ finish() {
   fi
 }
 
-fallback_uninstall() {
+# True when path $1 equals $2 or is nested inside $2.
+path_contains_or_equals() {
+  case ${1%/}/ in
+    "${2%/}"/*) return 0 ;;
+  esac
+  return 1
+}
+
+# Canonicalize an existing directory, or walk up to the nearest existing
+# ancestor when the leaf does not exist yet.
+canonical_path() {
+  p=${1%/}
+  [ -n "$p" ] || { printf '/\n'; return 0; }
+  suffix=
+  probe=$p
+  while [ ! -d "$probe" ]; do
+    parent=$(dirname "$probe")
+    [ "$parent" != "$probe" ] || break
+    base=$(basename "$probe")
+    if [ -n "$suffix" ]; then
+      suffix=$base/$suffix
+    else
+      suffix=$base
+    fi
+    probe=$parent
+  done
+  if [ -d "$probe" ]; then
+    real_probe=$(cd "$probe" 2>/dev/null && pwd -P) || real_probe=$probe
+    if [ -n "$suffix" ]; then
+      printf '%s/%s\n' "${real_probe%/}" "$suffix"
+    else
+      printf '%s\n' "$real_probe"
+    fi
+    return 0
+  fi
+  printf '%s\n' "$p"
+}
+
+# Erasing local data cannot be undone. Ask for --yes before anything is removed.
+require_purge_consent() {
+  [ "$PURGE_DATA" -eq 1 ] || return 0
+  if [ "$YES" -eq 0 ]; then
+    fail confirmation_required 2 "erasing local data requires --yes"
+  fi
+  state=$(state_dir)
+  [ -n "$state" ] || return 0
+  state=${state%/}
+  [ -n "$state" ] || state=/
+  real_root=$(canonical_path "$INSTALL_ROOT")
+  real_state=$(canonical_path "$state")
+  for r in "$INSTALL_ROOT" "$real_root"; do
+    for s in "$state" "$real_state"; do
+      if path_contains_or_equals "$r" "$s"; then
+        fail uninstall_conflict 6 "the install directory is inside the state directory"
+      fi
+      if path_contains_or_equals "$s" "$r"; then
+        fail uninstall_conflict 6 "the state directory is inside the install directory"
+      fi
+    done
+  done
+}
+
+# True while a daemon still holds the lock of the state directory.
+state_in_use() {
+  is_locked "$1/service.lock"
+}
+
+# True while another program holds this lock file. It is never created here.
+is_locked() {
+  lock=$1
+  [ -f "$lock" ] || return 1
+  if command -v flock >/dev/null 2>&1; then
+    flock -n "$lock" true 2>/dev/null && return 1
+    return 0
+  fi
+  if command -v lockf >/dev/null 2>&1; then
+    lockf -k -s -t 0 "$lock" true 2>/dev/null && return 1
+    return 0
+  fi
+  return 1
+}
+
+# Refuse to change an install while `postquay self update` or `self rollback`
+# does (C58-OPS-001).
+refuse_during_update() {
+  if is_locked "$INSTALL_ROOT/updates/update.lock"; then
+    fail update_in_progress 6 "an update of this install is running; try again when it has finished"
+  fi
+}
+
+# The same, and keep an updater from starting until this script ends. Without
+# flock the script can only look whether one is running now.
+take_update_lock() {
+  [ "$UPDATE_LOCKED" -eq 0 ] || return 0
+  update_lock=$INSTALL_ROOT/updates/update.lock
+  if [ -L "$INSTALL_ROOT/updates" ] || [ -L "$update_lock" ]; then
+    fail uninstall_conflict 6 "the update lock is a symbolic link"
+  fi
+  refuse_during_update
+  command -v flock >/dev/null 2>&1 || return 0
+  mkdir "$INSTALL_ROOT/updates" 2>/dev/null || true
+  # A failed redirection of exec would end the script without a message.
+  if ! (: >> "$update_lock") 2>/dev/null; then
+    fail uninstall_conflict 6 "the update lock could not be opened"
+  fi
+  exec 9>> "$update_lock"
+  flock -n 9 || fail update_in_progress 6 "an update of this install is running; try again when it has finished"
+  UPDATE_LOCKED=1
+}
+
+# Validate every owned file, the current link, and the bin link before executing
+# the installed binary, stopping the service, removing login units, or unlinking
+# anything (C49-OPS-002, C50-OPS-001). Populates owned_paths (`|rel|...|`) and
+# current_release_version (when current is a managed symlink).
+check_fallback_uninstall() {
   record=$INSTALL_ROOT/install.json
+  owned_paths="|"
+  current_release_version=
   [ -f "$record" ] || return 0
   entries=$(grep -o '{"path":"[^"]*","sha256":"[^"]*"}' "$record" 2>/dev/null || true)
+  [ -n "$entries" ] || fail uninstall_conflict 6 "the install record has no owned files"
   old_ifs=$IFS
   IFS='
 '
@@ -881,28 +1128,25 @@ fallback_uninstall() {
       *..*) fail uninstall_conflict 6 "the install record contains an unsafe path" ;;
     esac
     file=$INSTALL_ROOT/$rel
-    if [ -f "$file" ]; then
+    if [ -L "$file" ]; then
+      fail uninstall_conflict 6 "an owned file is a symbolic link"
+    elif [ -f "$file" ]; then
       actual=$(sha256_file "$file") || fail uninstall_conflict 6 "could not hash an owned file"
       if [ "$actual" != "$expected" ]; then
         fail uninstall_conflict 6 "an owned file does not match the install record"
       fi
+    elif [ -e "$file" ]; then
+      fail uninstall_conflict 6 "an owned path is not a regular file"
     fi
-  done
-  for entry in $entries; do
-    rel=$(printf '%s\n' "$entry" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
-    [ -n "$rel" ] || continue
-    file=$INSTALL_ROOT/$rel
-    [ -f "$file" ] || continue
-    rm -f "$file" || fail uninstall_conflict 6 "could not remove an owned file"
+    owned_paths="${owned_paths}${rel}|"
   done
   IFS=$old_ifs
   current=$INSTALL_ROOT/current
   if [ -L "$current" ]; then
     target=$(readlink "$current" 2>/dev/null || true)
-    case $target in
-      "$INSTALL_ROOT"/releases/*|releases/*) rm -f "$current" ;;
-      *) fail uninstall_conflict 6 "the current link is not managed by Postquay" ;;
-    esac
+    if ! parse_managed_current_target "$target"; then
+      fail uninstall_conflict 6 "the current link is not managed by Postquay"
+    fi
   elif [ -e "$current" ]; then
     fail uninstall_conflict 6 "the current path is not a managed link"
   fi
@@ -911,10 +1155,54 @@ fallback_uninstall() {
     bin_link=$bin_dir/$PROGRAM
     if [ -L "$bin_link" ]; then
       target=$(readlink "$bin_link" 2>/dev/null || true)
-      case $target in
-        "$INSTALL_ROOT"/current/$PROGRAM|"$INSTALL_ROOT"/releases/*/$PROGRAM) rm -f "$bin_link" ;;
-        *) fail uninstall_conflict 6 "the bin link is not managed by Postquay" ;;
-      esac
+      if ! is_managed_bin_target "$target"; then
+        fail uninstall_conflict 6 "the bin link is not managed by Postquay"
+      fi
+    elif [ -e "$bin_link" ]; then
+      fail uninstall_conflict 6 "an unmanaged file exists at the bin path"
+    fi
+  fi
+}
+
+fallback_uninstall() {
+  record=$INSTALL_ROOT/install.json
+  [ -f "$record" ] || return 0
+  check_fallback_uninstall
+  entries=$(grep -o '{"path":"[^"]*","sha256":"[^"]*"}' "$record" 2>/dev/null || true)
+  old_ifs=$IFS
+  IFS='
+'
+  for entry in $entries; do
+    rel=$(printf '%s\n' "$entry" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
+    [ -n "$rel" ] || continue
+    file=$INSTALL_ROOT/$rel
+    if [ -L "$file" ] || [ ! -f "$file" ]; then
+      continue
+    fi
+    rm -f "$file" || fail uninstall_conflict 6 "could not remove an owned file"
+  done
+  IFS=$old_ifs
+  current=$INSTALL_ROOT/current
+  if [ -L "$current" ]; then
+    target=$(readlink "$current" 2>/dev/null || true)
+    if parse_managed_current_target "$target"; then
+      rm -f "$current"
+    else
+      fail uninstall_conflict 6 "the current link is not managed by Postquay"
+    fi
+  elif [ -e "$current" ]; then
+    fail uninstall_conflict 6 "the current path is not a managed link"
+  fi
+  bin_dir=$(json_field "$record" bin_dir)
+  if [ -n "$bin_dir" ]; then
+    bin_link=$bin_dir/$PROGRAM
+    if [ -L "$bin_link" ]; then
+      target=$(readlink "$bin_link" 2>/dev/null || true)
+      if is_managed_bin_target "$target"; then
+        rm -f "$bin_link"
+      else
+        fail uninstall_conflict 6 "the bin link is not managed by Postquay"
+      fi
     elif [ -e "$bin_link" ]; then
       fail uninstall_conflict 6 "an unmanaged file exists at the bin path"
     fi
@@ -922,21 +1210,46 @@ fallback_uninstall() {
   if [ -d "$INSTALL_ROOT/releases" ]; then
     for dir in "$INSTALL_ROOT"/releases/*; do
       [ -d "$dir" ] || continue
+      [ -L "$dir" ] && continue
+      # An update that failed leaves a program that the record does not know,
+      # or a part of one.
+      for file in "${dir:?}/.${PROGRAM:?}.tmp"[-.]*; do
+        if [ -L "$file" ] || [ -f "$file" ]; then rm -f "${file:?}"; fi
+      done
+      if [ "$(ls -A "$dir")" = "$PROGRAM" ] && [ ! -L "$dir/$PROGRAM" ]; then
+        rm -f "${dir:?}/${PROGRAM:?}"
+      fi
       rmdir "$dir" 2>/dev/null || true
     done
     rmdir "$INSTALL_ROOT/releases" 2>/dev/null || true
   fi
+  # The updater's own notes, as `postquay uninstall` does it.
+  for name in .unfinished-install updates/update.lock updates/state.json updates/pending.json; do
+    rm -f "${INSTALL_ROOT:?}/${name:?}"
+  done
+  # What a write that was cut off left.
+  for name in .current.tmp .install.json.tmp trust/.keys.tmp trust/.keys.json.tmp \
+    updates/.state.json.tmp updates/.pending.json.tmp; do
+    for file in "${INSTALL_ROOT:?}/${name:?}"[-.]*; do
+      if [ -L "$file" ] || [ -f "$file" ]; then rm -f "${file:?}"; fi
+    done
+  done
+  for dir in "${INSTALL_ROOT:?}"/updates/staging-*; do
+    if [ -d "$dir" ]; then rm -rf "${dir:?}"; fi
+  done
   for dir in trust updates; do
     rmdir "$INSTALL_ROOT/$dir" 2>/dev/null || true
   done
   rm -f "$record" || fail uninstall_conflict 6 "could not remove the install record"
   rmdir "$INSTALL_ROOT" 2>/dev/null || true
   if [ "$PURGE_DATA" -eq 1 ]; then
-    if [ "$YES" -eq 0 ]; then
-      fail confirmation_required 2 "erasing local data requires --yes"
-    fi
     state=$(state_dir)
     if [ -n "$state" ] && [ -d "$state" ]; then
+      # With the programs gone no other one can start. One that did before keeps
+      # its data.
+      if state_in_use "$state"; then
+        fail service_still_running 1 "the local service was started again; its data was kept in $state"
+      fi
       rm -rf "$state" || fail uninstall_conflict 6 "could not erase the state directory"
     fi
   fi
@@ -948,17 +1261,32 @@ stop_owned_service() {
   state=$(state_dir)
   [ -n "$state" ] || return 0
   stop_bin=
-  if [ -f "$INSTALL_ROOT/current/$PROGRAM" ] && [ -x "$INSTALL_ROOT/current/$PROGRAM" ]; then
-    stop_bin=$INSTALL_ROOT/current/$PROGRAM
-  else
-    for candidate in "$INSTALL_ROOT"/releases/*/$PROGRAM; do
-      if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-        stop_bin=$candidate
-        break
-      fi
+  if [ -n "${current_release_version:-}" ]; then
+    rel_bin="releases/$current_release_version/$PROGRAM"
+    cand="$INSTALL_ROOT/$rel_bin"
+    case ${owned_paths:-} in
+      *"|$rel_bin|"*)
+        if [ ! -L "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ]; then
+          stop_bin=$cand
+        fi ;;
+    esac
+  fi
+  if [ -z "$stop_bin" ]; then
+    for candidate in "$INSTALL_ROOT"/releases/*/"$PROGRAM"; do
+      rel_bin=${candidate#"$INSTALL_ROOT"/}
+      case ${owned_paths:-} in
+        *"|$rel_bin|"*)
+          if [ ! -L "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ]; then
+            stop_bin=$candidate
+            break
+          fi ;;
+      esac
     done
   fi
   if [ -z "$stop_bin" ]; then
+    if [ "$PURGE_DATA" -eq 1 ] && state_in_use "$state"; then
+      fail service_still_running 1 "the local service is running and no installed binary remains to stop it"
+    fi
     info "service: no installed binary remains; a running daemon cannot be stopped"
     return 0
   fi
@@ -966,29 +1294,54 @@ stop_owned_service() {
   case $status_output in
     *'"state":"running"'*)
       POSTQUAY_HOME=$state "$stop_bin" service stop >/dev/null 2>&1 || true
-      info "service: stopped a running daemon owned by this install" ;;
+      stopped="stopped a running daemon owned by this install" ;;
     *)
-      info "service: not running" ;;
+      stopped="not running" ;;
   esac
+  # It still writes its journal while it ends.
+  waited=0
+  while state_in_use "$state"; do
+    if [ "$waited" -ge 30 ]; then
+      fail service_still_running 1 "the local service did not stop in time; nothing was removed"
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  info "service: $stopped"
 }
 
-# Remove only an owned login unit or plist that points at this install.
+# The install path as the login unit and the plist spell it (src/supervisor.rs).
+systemd_escape() {
+  printf '%s\n' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g' -e 's/\$/$$/g'
+}
+
+xml_escape() {
+  printf '%s\n' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' \
+    -e 's/"/\&quot;/g' -e "s/'/\\&apos;/g"
+}
+
+# Remove only an owned login unit or plist that starts this install.
 remove_owned_login_unit() {
   removed=0
+  real_root=$(cd "$INSTALL_ROOT" 2>/dev/null && pwd -P || printf '%s\n' "$INSTALL_ROOT")
   if [ "$OS_KIND" = linux ]; then
     config=${XDG_CONFIG_HOME:-${HOME:-}/.config}
     unit=$config/systemd/user/postquay.service
     wants=$config/systemd/user/default.target.wants/postquay.service
     if [ -f "$unit" ] \
       && head -n 1 "$unit" 2>/dev/null | grep -Fq "# Managed by Postquay" \
-      && grep -Fq "$INSTALL_ROOT" "$unit" 2>/dev/null; then
+      && grep -Fq -e "ExecStart=\"$(systemd_escape "$INSTALL_ROOT")/" \
+        -e "ExecStart=\"$(systemd_escape "$real_root")/" "$unit" 2>/dev/null; then
       rm -f "$wants" "$unit" && removed=1
     fi
   elif [ "$OS_KIND" = macos ]; then
     plist=${HOME:-}/Library/LaunchAgents/dev.postquay.service.plist
     if [ -f "$plist" ] \
       && grep -Fq "Managed by Postquay" "$plist" 2>/dev/null \
-      && grep -Fq "$INSTALL_ROOT" "$plist" 2>/dev/null; then
+      && grep -Fq -e "<string>$(xml_escape "$INSTALL_ROOT")/current/" \
+        -e "<string>$(xml_escape "$INSTALL_ROOT")/releases/" \
+        -e "<string>$(xml_escape "$real_root")/current/" \
+        -e "<string>$(xml_escape "$real_root")/releases/" "$plist" 2>/dev/null; then
       rm -f "$plist" && removed=1
     fi
   fi
@@ -1018,8 +1371,29 @@ do_uninstall() {
   if [ -n "$recorded_bin" ]; then
     BIN_DIR=$recorded_bin
   fi
-  candidate=$INSTALL_ROOT/current/$PROGRAM
-  if [ -x "$candidate" ] && [ -f "$candidate" ]; then
+  # Validate owned files, current link, and bin link before executing any
+  # binary or modifying state (C49-OPS-002, C50-OPS-001).
+  check_fallback_uninstall
+  candidate=
+  if [ -n "$current_release_version" ]; then
+    rel_bin="releases/$current_release_version/$PROGRAM"
+    cand="$INSTALL_ROOT/$rel_bin"
+    if [ -L "$cand" ] || [ -e "$cand" ]; then
+      if [ -L "$cand" ] || [ ! -f "$cand" ]; then
+        fail uninstall_conflict 6 "the current executable is not a regular file"
+      fi
+      case $owned_paths in
+        *"|$rel_bin|"*) ;;
+        *) fail uninstall_conflict 6 "the current executable is not recorded in the install record" ;;
+      esac
+      if [ -x "$cand" ]; then
+        candidate=$cand
+      fi
+    fi
+  fi
+  if [ -n "$candidate" ]; then
+    # The program takes the lock itself, but one from before it did does not.
+    refuse_during_update
     set -- uninstall
     if [ "$YES" -eq 1 ]; then set -- "$@" --yes; fi
     if [ "$PURGE_DATA" -eq 1 ]; then set -- "$@" --purge-data; fi
@@ -1030,6 +1404,9 @@ do_uninstall() {
       exit "$status"
     fi
     if [ -f "$record" ]; then
+      require_purge_consent
+      take_update_lock
+      check_fallback_uninstall
       stop_owned_service
       remove_owned_login_unit
       fallback_uninstall
@@ -1038,6 +1415,9 @@ do_uninstall() {
     info "Postquay uninstalled; local data was kept unless --purge-data was used."
     exit 0
   fi
+  require_purge_consent
+  take_update_lock
+  check_fallback_uninstall
   stop_owned_service
   remove_owned_login_unit
   fallback_uninstall
@@ -1107,6 +1487,9 @@ parse_args() {
   fi
   [ -n "$BASE_URL" ] || fail invalid_request 2 "--base-url needs a value"
   case $BASE_URL in
+    *\\*|*[\"[:space:][:cntrl:]\"]*) fail invalid_request 2 "the base URL contains an unsupported character" ;;
+  esac
+  case $BASE_URL in
     https://*) ;;
     file://*) ;;
     http://*) fail invalid_request 2 "plain http:// base URLs are refused; use https:// or file://" ;;
@@ -1129,6 +1512,7 @@ main() {
   fi
   check_runtime
   check_install_state
+  check_bin_link
   if [ -n "$TRUST_KEY" ]; then
     TRUST_KEY=$(abspath "$TRUST_KEY")
     [ -f "$TRUST_KEY" ] || fail invalid_request 2 "the trust key file is missing"
@@ -1179,27 +1563,29 @@ main() {
     exit 0
   fi
   if [ "$YES" -eq 0 ]; then
-    if [ -t 0 ] && [ -t 1 ]; then
+    if can_ask; then
       if [ "$DO_PATH" = ask ]; then
-        printf 'Add %s to PATH? [y/N] ' "$BIN_DIR" >&2
-        read path_answer || path_answer=
-        case $path_answer in
-          y|Y|yes|YES) DO_PATH=yes ;;
-          *) DO_PATH=no ;;
-        esac
-        if [ "$DO_PATH" = yes ]; then path_preview=yes; else path_preview=no; fi
+        if ask "Add $BIN_DIR to PATH?"; then DO_PATH=yes; else DO_PATH=no; fi
+        path_preview=$DO_PATH
       fi
-      printf 'Install Postquay %s to %s? [y/N] ' "$manifest_version" "$INSTALL_ROOT" >&2
-      read install_answer || install_answer=
-      case $install_answer in
-        y|Y|yes|YES) ;;
-        *) fail confirmation_required 2 "installation was not confirmed" ;;
-      esac
+      ask "Install Postquay $manifest_version to $INSTALL_ROOT?" ||
+        fail confirmation_required 2 "installation was not confirmed"
     else
       fail confirmation_required 2 "a noninteractive install requires --yes"
     fi
   else
     if [ "$DO_PATH" = ask ]; then DO_PATH=no; fi
+  fi
+  if [ "$existing" = yes ]; then
+    take_update_lock
+    # An update may have finished since the release and its key were compared.
+    if [ -f "$INSTALL_ROOT/install.json" ]; then
+      existing_version=$(json_field "$INSTALL_ROOT/install.json" release_version)
+      check_release_order
+      validate_trust
+    else
+      fail uninstall_conflict 6 "the install was removed meanwhile; run the installer again"
+    fi
   fi
   if [ "$existing" = yes ] && [ "$existing_version" = "$manifest_version" ] && install_is_complete; then
     apply_path
@@ -1222,6 +1608,7 @@ main() {
   apply_path
   preserve_path_edit
   write_install_record
+  rm -f "${INSTALL_ROOT:?}/.unfinished-install"
   finish
   exit 0
 }

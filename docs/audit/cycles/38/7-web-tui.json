@@ -1,0 +1,246 @@
+{
+  "summary": "Independent read-only audit pass 7-web-tui for Round 38 on snapshot b439a02. Verified all earlier web and TUI fixes in scope—including Cycle 37 (WT37-01, C37-OPS-001 guide update, ARCH37-002 snapshot pre-aggregation, TESTB37-005, TESTB37-006), Cycles 35–36 (WT35-01, WT35-02, WT35-03 rejection, WT35-04, WT36-01, WT36-02, TESTA36-01, PQ-092), and Cycle 1 (WT-01 through WT-13)—all are accurately implemented with no regressions found. Fresh end-to-end inspection of the web app, browser session layer, TUI state machine, renderer, and HTML guides surfaced 3 minor substantiated defects (2 P3, 1 P4) and 0 release blockers.",
+  "findings": [
+    {
+      "id": "WT38-01",
+      "title": "People page hides Administrator role for workload accounts",
+      "category": "ui-ux-and-security-visibility",
+      "location": "web/src/pages/people.tsx:29-37 (detail) and 140-154 (Change menu)",
+      "evidence": "In web/src/pages/people.tsx:29-37, detail(person) computes the primary role label as `person.workload ? 'Workload' : person.role === 'admin' ? 'Administrator' : 'Member'`. Meanwhile, src/server/web/api.rs:795-820 returns both `role` and `workload`, src/server/tenancy.rs:357-417 (`patch_member_if`) and 828-850 (`require_admin_transaction`) allow workloads to hold and exercise full `admin` privileges (also confirmed by tenancy::tests::a_workload_admin_never_satisfies_the_last_admin_guard), and web/src/pages/people.tsx:140-154 exposes 'Make an administrator' / 'Make a member' in the Change menu for workloads.",
+      "reproduction": "1. Sign in as an administrator and open /people in the web app with an active workload account (kind='workload', role='member').\n2. Open the workload's Change menu and select 'Make an administrator'.\n3. Observe PATCH /web/api/people/{id} succeeds with role='admin' and /people reloads.\n4. The workload's row subtitle still displays only 'Workload' (plus connection status), identical to a non-admin workload; its Administrator privilege is only inferable by opening its Change menu to see 'Make a member'.",
+      "root_cause": "detail(person) uses a mutually exclusive ternary that short-circuits on `person.workload` before checking `person.role === 'admin'`, conflating account kind (`workload`) with organisation role (`admin` vs `member`).",
+      "impact": "Administrators receive zero visible confirmation when promoting or demoting a workload on /people, and operators auditing /people for unauthorised admin grants (explicitly recommended in docs/hld/17-keys-and-web-app.md under Limits after a compromised admin computer) can overlook a workload holding full `/v1/admin/members` administrator privileges.",
+      "recommendation": "Display both kind and admin role in `detail(person)`, e.g. `person.workload ? (person.role === 'admin' ? 'Workload administrator' : 'Workload') : person.role === 'admin' ? 'Administrator' : 'Member'` (or push `'administrator'` into `parts` when `person.workload && person.role === 'admin'`).",
+      "tradeoffs": "Adds one word to the subtitle of an admin workload row; no API or schema changes and negligible layout impact.",
+      "verification": "Add a Vitest test in web/src/pages/pages.test.tsx rendering a workload with `role: 'admin'` and asserting its row displays administrator status, and one with `role: 'member'` asserting it does not.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT38-02",
+      "title": "Pressing R in the local-only TUI Detach view fires a remote CoordinationRead RPC",
+      "category": "tui-correctness",
+      "location": "src/tui.rs:4899-4933 (LiveState::handle_view_key) and 3637-3647 (LiveState::awaits)",
+      "evidence": "In src/ui.rs:598 and 1327, the Detach view (L) promises 'Local only · no server call · removes the folders set up here'. However, in src/tui.rs:4899-4933, the `KeyCode::Char('r') | KeyCode::Char('R')` arm only special-cases `Updates`, `Wake`, `Lifecycle`, and `History` (`Join` filters chars earlier at line 4784). `LiveView::Detach` falls through to lines 4928-4932, setting `self.coord_loading = true` and returning `KeyAction::Submit(OperatorAction::CoordinationRead { channel, profile })`, which calls `service::coordination_view` (a remote server HTTP request). Because `LiveState::awaits()` at lines 3637-3647 only accepts `CoordinationRead` for `Coordinator | Handover | Transfer | Departure`, the response is silently discarded when it arrives and `coord_loading` remains `true` until Esc.",
+      "reproduction": "1. Open `postquay tui` with a remote profile channel selected.\n2. Press `L` to open the Detach view.\n3. Press `R` (e.g., expecting a local refresh per `?` help 'R re-read').\n4. `handle_view_key` submits `OperatorAction::CoordinationRead` to `ActionWorker`, issuing a remote RPC to the server.\n5. If the server is unreachable or slow—the primary scenario for local detach—`ActionWorker` stays busy until timeout, causing a subsequent `Enter` -> `DETACH` confirmation to be refused with 'Another action is still running · try again when it has ended.'",
+      "root_cause": "The `R` handler in `LiveState::handle_view_key` uses a wildcard fallback to `CoordinationRead` instead of explicitly matching only the four coordination views, omitting `LiveView::Detach`.",
+      "impact": "Violates the Detach view's 'Local only · no server call' guarantee, generates an unawaited remote server request, leaves `coord_loading` stranded at `true`, and can block the single-slot `ActionWorker` from executing `DETACH` while offline or against a slow server.",
+      "recommendation": "Handle `LiveView::Detach` explicitly in the `R` arm (either returning `KeyAction::Refresh` to refresh local snapshot counts—and optionally updating `self.detach` from the snapshot—or `KeyAction::Continue`), and explicitly match `LiveView::Coordinator | LiveView::Handover | LiveView::Transfer | LiveView::Departure` for `CoordinationRead` instead of falling through.",
+      "tradeoffs": "None; eliminates unintended network traffic and makes `R` handling exhaustive across `LiveView` variants.",
+      "verification": "Add a unit test in `src/tui.rs` opening `LiveView::Detach`, sending `KeyCode::Char('r')` and `KeyCode::Char('R')`, and asserting it does not return `KeyAction::Submit(OperatorAction::CoordinationRead { .. })` and leaves `coord_loading == false`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT38-03",
+      "title": "TUI Lifecycle and History follow-up reads use selected_remote() instead of pinned view target, stranding loading state if the channel disappears",
+      "category": "tui-state-management",
+      "location": "src/tui.rs:4903-4909 (handle_view_key R), 5259-5267 (preview_lifecycle), 5275-5306 (preview_history), 3996-3998 (apply_action LifecycleAction), and 3618-3672 (awaits)",
+      "evidence": "`open_view` pins `self.lifecycle_target` (line 4593) and `self.history_target` (line 4618) to `(channel_id, channel, profile)`, and `awaits()` (lines 3618-3633, 3668-3672) requires `LifecycleStatus`, `LifecyclePreview`, and `HistoryPreview` responses to match those pinned targets. However, `handle_view_key` for `R` in `Lifecycle` (line 4904), `preview_lifecycle` (line 5259), `preview_history` (line 5275), and `apply_action` for `LifecycleAction` (line 3996) all read `(channel, profile)` from `self.selected_remote()` instead of `lifecycle_target`/`history_target`. Meanwhile `LiveState::apply` calls `resolve_selection()` on every 2-second snapshot (line 3229), which reassigns `selected_channel` to another channel if the opened channel disappears from the snapshot.",
+      "reproduction": "1. Have two remote channels A and B in `postquay tui`. Select channel A and open `Z` (History) or `Y` (Lifecycle); `history_target`/`lifecycle_target` is pinned to A.\n2. Detach or remove channel A from another terminal so the next 2-second snapshot omits A; `resolve_selection()` moves `selected_channel` to B.\n3. In the still-open History or Lifecycle view, press `R` (or `S`/`L`/`F`/`T` in History, or `A`/`O`/`P` in Lifecycle).\n4. The TUI sets `history_loading = true` / `lifecycle_loading = true` and submits a preview/status request for channel B (even minting a server preview ticket on B), while `preview_history` still queues `HistoryPolicyStatus` for channel A.\n5. When the response for channel B returns, `awaits()` checks `history_target`/`lifecycle_target` (still A), returns `false`, and drops the outcome without clearing `history_loading` or `lifecycle_loading` (or `history_apply_after_preview`), leaving the view permanently displaying 'Reading retention preview…' / 'Reading lifecycle…' until Esc.",
+      "root_cause": "Inconsistent target sourcing: view opening and response matching (`awaits`) use the pinned `lifecycle_target`/`history_target` tuple, while re-read and preview submission methods read the mutable `selected_remote()` cursor.",
+      "impact": "When the viewed channel disappears during a background snapshot refresh, pressing refresh or preview keys queries an unintended sibling channel, discards the response, and leaves the view stuck in a loading indicator (and `history_apply_after_preview` armed) until closed with Esc.",
+      "recommendation": "Use the pinned `self.lifecycle_target` / `self.history_target` (validated via `pinned_channel_error` if needed, or showing a clear notice if the pinned channel is no longer present) in `handle_view_key(R)`, `preview_lifecycle`, `preview_history`, and `apply_action(LifecycleAction)` so submissions and `awaits()` always agree on the channel target.",
+      "tradeoffs": "Slightly more explicit handling when the pinned channel disappears from a snapshot; avoids cross-channel preview requests and stuck loading states.",
+      "verification": "Add a unit test in `src/tui.rs` that opens `Lifecycle` and `History` on channel A, applies a snapshot containing only channel B, sends `R` / `S` / `A`, and verifies it never submits a request for channel B and never strands `lifecycle_loading` or `history_loading`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict browser session and CSRF isolation: HttpOnly SameSite=Strict cookies with __Host- prefix on HTTPS, per-tab CSRF token pinning in web/src/lib/session.ts, Origin header enforcement in src/server/web/mod.rs, strict nonce-based CSP with no inline scripts, and Content-Disposition: attachment plus X-Content-Type-Options: nosniff and bidi stripping on attachment downloads.",
+    "Careful password and passkey security: Argon2id hashing gated by a 2-permit semaphore that survives client disconnects, anti-enumeration per-name and per-account rate limiting, WebAuthn origin/RP-ID/UV/sign-count checks, and re-verification of session and role inside SQLite IMMEDIATE write transactions.",
+    "Strong TUI safety discipline: immutable channel-ID pinning across refreshes, explicit typed confirmation phrases containing channel ID prefixes, non-blocking Worker/ActionWorker threads, mutation gating on stale/overflow/uncertain/undersized states, full terminal-control/bidi sanitization, and clean TerminalGuard/signal restore ordering.",
+    "Thorough regression test coverage across web Vitest + axe-core checks, Rust server web integration tests, and TUI state/render/PTY tests."
+  ],
+  "coverage": [
+    {
+      "module": "web/src/main.tsx, web/src/app.css, web/index.html, web/vite.config.ts, web/package.json",
+      "depth": "full",
+      "note": "Read in full; verified CSP nonce propagation, multi-tab identity switching, sign-out cleanup, CSS contrast/wrapping rules, and build config."
+    },
+    {
+      "module": "web/src/lib/*",
+      "depth": "full",
+      "note": "Read api.ts, session.ts, live.ts, router.ts, threads.ts, approvals.ts, passkeys.ts, clipboard.ts, utils.ts, and session.test.ts / threads.test.ts in full."
+    },
+    {
+      "module": "web/src/components/* and web/src/components/ui/*",
+      "depth": "full",
+      "note": "Read layout.tsx, recent-sign-in.tsx, confirm.tsx, password.tsx, copy.tsx, link.tsx, button.tsx, dialog.tsx, field.tsx, and menu.tsx in full."
+    },
+    {
+      "module": "web/src/pages/*",
+      "depth": "full",
+      "note": "Read people.tsx, computers.tsx, settings.tsx, welcome.tsx, channels.tsx, approve.tsx in full, plus pages.test.tsx (lines 750-1216); found WT38-01 in people.tsx."
+    },
+    {
+      "module": "src/server/web/*",
+      "depth": "full",
+      "note": "Read mod.rs, api.rs, passkeys.rs, passwords.rs in full, and sessions.rs lines 1-1600 (all production code plus core tests). Verified cookie flags, CSRF, Origin checks, Argon2id gate, passkey checks, SSE live stream, and DB reader pooling."
+    },
+    {
+      "module": "src/server/routes/uploads.rs, src/server/mod.rs, src/server/tenancy.rs, src/server/people.rs",
+      "depth": "partial",
+      "note": "Targeted reads following web execution paths: download_attachment/disposition headers, AuthRuntime::public_origin, tenancy::patch_member_if and require_admin_transaction, people::may_make_link and create_invite."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read all 3,413 lines covering both live operator views and demo mode, layout breakpoints, scrolling math, ASCII plain mode, popups, and key bars."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "full",
+      "note": "Read all 7,395 lines of production code plus targeted unit tests (lines 8515-8620); found WT38-02 and WT38-03."
+    },
+    {
+      "module": "src/terminal.rs, src/model.rs, src/snapshot.rs",
+      "depth": "partial",
+      "note": "Read terminal.rs in full (682 lines), model.rs lines 1-300, and snapshot.rs pre-aggregation sections for ARCH37-002."
+    },
+    {
+      "module": "docs/guide/index.html, docs/guide/operator-reference.html, docs/hld/17-keys-and-web-app.md, docs/release/*",
+      "depth": "full",
+      "note": "Read operator-reference.html in full, all prose of index.html (stripping base64/SVG payloads), 17-keys-and-web-app.md Limits, and RELEASE_CANDIDATE.md / RELEASE_DECISION.md."
+    },
+    {
+      "module": "WT37-01",
+      "depth": "full",
+      "note": "Verified fixed: web/src/pages/people.tsx:66-76 and web/src/pages/computers.tsx:300-317 place the target `account_disabled` try/catch inside the `recently(...)` callback so passkey re-auth `account_disabled` errors are not misattributed to active targets; regression test in web/src/pages/pages.test.tsx:1158-1216 exercises both People and Computers passkey re-auth paths."
+    },
+    {
+      "module": "WT35-01",
+      "depth": "full",
+      "note": "Verified fixed: web/src/pages/people.tsx:133-139 gates join/reset link items on `person.state === 'active'` and translates target `account_disabled` inside `recently(...)`; web/src/pages/pages.test.tsx:1072-1114 covers disabled accounts both with and without sign-in/computer (TESTA36-01) and concurrent disable."
+    },
+    {
+      "module": "WT36-01",
+      "depth": "full",
+      "note": "Verified fixed: web/src/pages/computers.tsx:187-195 resets `account` on dialog open, clamps `selectedAccount` at lines 173-176, and translates concurrent workload `account_disabled` inside `recently(...)`; web/src/pages/pages.test.tsx:1123-1142 tests both."
+    },
+    {
+      "module": "WT36-02",
+      "depth": "full",
+      "note": "Verified fixed: web/src/components/layout.tsx:60-68 resets `main.current.scrollTop`, `documentElement`/`body` scrollTop, and `window.scrollTo?.(0, 0)` on `path` change; tested in web/src/pages/pages.test.tsx:1144-1156."
+    },
+    {
+      "module": "WT35-02",
+      "depth": "full",
+      "note": "Verified fixed: src/ui.rs renders `(+N omitted)` for Transfer targets (1067-1079), omitted counts for Departure eligible list (1262-1269), and `+N more of M items` overflow lines for Transfer (1101-1109) and Departure (1222-1231) previews."
+    },
+    {
+      "module": "WT35-03",
+      "depth": "full",
+      "note": "Verified rejection is sound: src/ui.rs:2950-2958 passes `inner_width` to `Paragraph::line_count`, which wraps at `inner_width` and adds `Block::vertical_space()` matching `area.height` subtraction."
+    },
+    {
+      "module": "WT35-04",
+      "depth": "full",
+      "note": "Verified fixed: web/src/pages/settings.tsx:281 renders `<NotPrivate />` inside `PasswordSection` dialog; tested in web/src/pages/pages.test.tsx:1116-1121."
+    },
+    {
+      "module": "C37-OPS-001",
+      "depth": "partial",
+      "note": "Verified guide portion in scope: docs/guide/operator-reference.html:958 updated to server schema 19 and local journal 20."
+    },
+    {
+      "module": "ARCH37-002",
+      "depth": "partial",
+      "note": "Verified fixed in src/snapshot.rs:395-396, 525-545, 808-833: `snapshot()` pre-aggregates `all_spool_bytes` and `all_channel_bindings` once per snapshot into HashMaps."
+    },
+    {
+      "module": "TESTB37-005",
+      "depth": "partial",
+      "note": "Verified fixed in tests/tui_coordination.rs:923-940: asserts `my_stand_down.acknowledged == Some(false)` before and after sending demo keys `AKg`."
+    },
+    {
+      "module": "TESTB37-006",
+      "depth": "partial",
+      "note": "Verified fixed in tests/native_macos.rs:1058-1068 (and PQ-092): waits specifically for `\\x1b[11;35H│` after sending Esc before resizing PTY."
+    },
+    {
+      "module": "WT-01",
+      "depth": "full",
+      "note": "Verified fixed: `OperatorAction::is_mutation()` includes `HistoryApply` and `WakeDisable`; `block_for()` gates `UpdateApply`/`RollbackApply` on `update_block()` and all mutations on `mutation_block()`; tested by `src/tui.rs::every_change_waits_for_a_settled_view`."
+    },
+    {
+      "module": "WT-02",
+      "depth": "full",
+      "note": "Verified fixed: `GET /web/api/state` uses `runtime.public_origin().await` (checking config then DB via `people::public_origin`); tested by `tests/web.rs::the_web_app_knows_an_address_that_was_set_later`."
+    },
+    {
+      "module": "WT-03",
+      "depth": "full",
+      "note": "Verified fixed: `channel_action` and `open_bind_form` preserve `channel.profile`, and `execute` passes `(profile.as_deref(), profile.is_none())`; tested by `src/tui.rs::channel_actions_name_the_profile_of_the_selected_channel`."
+    },
+    {
+      "module": "WT-04",
+      "depth": "full",
+      "note": "Verified fixed: `open_view(LiveView::Departure)` submits `CoordinationRead`, `view_departure` renders 'No successor' at 0 and `targets[index]` at `index + 1`, and `selected_successor` indexes `self.selection.checked_sub(1)?`."
+    },
+    {
+      "module": "WT-05",
+      "depth": "full",
+      "note": "Verified fixed: `web/src/pages/channels.tsx` fetches missing thread starts via `?thread_id=...` (`threadsWithoutStart` + `inBatches`) and only refetches affected channels; tested by `tests/web.rs::one_conversation_can_be_read_on_its_own` and `web/src/lib/threads.test.ts`."
+    },
+    {
+      "module": "WT-06",
+      "depth": "full",
+      "note": "Verified fixed: `src/server/web/api.rs::live` caps per-account streams via `state.stream().open(...)`, filters hidden channels, and uses `runtime.read(...)` (`db::Readers` pool)."
+    },
+    {
+      "module": "WT-07",
+      "depth": "full",
+      "note": "Verified fixed: `src/tui.rs:6522-6531` intercepts all keys while `show_roster` is true; tested by `src/tui.rs::the_open_roster_takes_every_key`."
+    },
+    {
+      "module": "WT-08",
+      "depth": "full",
+      "note": "Verified fixed: `src/ui.rs:2686-2750` uses full inner height (`area.height.saturating_sub(2)`) and keeps both lines of the selected channel visible (`(selected_row + 2).saturating_sub(visible).min(selected_row)`)."
+    },
+    {
+      "module": "WT-09",
+      "depth": "full",
+      "note": "Verified fixed: `draw_coord_form` delegates to `draw_popup` which sizes popup height using wrapped `Paragraph::line_count(inside.width)`; tested by `src/tui.rs::a_confirmation_shows_its_phrase_error_and_keys`."
+    },
+    {
+      "module": "WT-10",
+      "depth": "full",
+      "note": "Verified fixed: `web/src/pages/welcome.tsx:96-99` returns to step -1 preserving answers on `invite_not_found`, and `useAction().clear()` clears form errors when opening/closing People and Computers dialogs."
+    },
+    {
+      "module": "WT-11",
+      "depth": "full",
+      "note": "Verified fixed: `web/src/lib/live.ts:10` starts in `'Connecting'`, `web/src/pages/channels.tsx:336` always renders an `<h1>`, and `web/src/components/ui/dialog.tsx:52` passes `'aria-describedby': undefined` when no description is given."
+    },
+    {
+      "module": "WT-12",
+      "depth": "full",
+      "note": "Verified fixed: `src/server/routes/uploads.rs:617-621` sets `X-Content-Type-Options: nosniff` and sanitized `Content-Disposition: attachment` via `disposition(&record.name)` (stripping bidi controls)."
+    },
+    {
+      "module": "WT-13",
+      "depth": "full",
+      "note": "Verified fixed: `src/ui.rs:607-609` accurately describes `F` and `T` in History footer, and `src/tui.rs:6536-6539` handles `KeyCode::Enter` in Channels view to switch to `Pane::Detail`."
+    }
+  ],
+  "checks_run": [
+    "Static source audit of web/src/, src/server/web/, src/tui.rs, src/ui.rs, src/terminal.rs, docs/guide/, and cross-module server/snapshot paths",
+    "Verification of earlier fixes and regression tests in web/src/pages/pages.test.tsx, web/src/lib/*.test.ts, src/tui.rs, tests/web.rs, tests/tui_coordination.rs, and tests/native_macos.rs",
+    "JSON schema validation of this report with python3"
+  ],
+  "limitations": [
+    "Per strict read-only audit rules, did not build or run Rust/Vitest tests, did not launch Postquay, did not inspect browser rendering or axe-core live in Chrome, and did not test interactive PTY sessions; all findings are verified statically from source code in the exported snapshot."
+  ],
+  "release_blockers": []
+}

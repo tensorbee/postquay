@@ -10,6 +10,7 @@ use crate::server::AppState;
 use crate::server::context::{AuthContext, MembershipState, OrgKind, OrgRole};
 use crate::server::error::AuthError;
 use crate::server::http::writer_error_response;
+use crate::server::people;
 use crate::server::tenancy::{
     self, AddMemberInput, AddMemberTarget, MAX_MEMBER_PAGE, MemberRecord,
 };
@@ -32,10 +33,9 @@ pub async fn list_members(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         tenancy::list_members(&connection, &context, limit)
     })
     .await;
@@ -154,7 +154,7 @@ pub async fn revoke_device(
     }
 }
 
-fn member_json(member: &MemberRecord) -> Value {
+pub(crate) fn member_json(member: &MemberRecord) -> Value {
     json!({
         "account_id": member.account_id,
         "role": member.role.as_str(),
@@ -182,7 +182,7 @@ fn parse_limit(query: &HashMap<String, String>) -> Result<usize, AuthError> {
 
 fn parse_add_member(value: &Value) -> Result<AddMemberInput, AuthError> {
     let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
-    let allowed = ["role", "kind", "account_id", "issuer", "subject"];
+    let allowed = ["role", "kind", "account_id", "name", "returning"];
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err(AuthError::InvalidPayload);
     }
@@ -198,33 +198,35 @@ fn parse_add_member(value: &Value) -> Result<AddMemberInput, AuthError> {
         .and_then(OrgKind::parse)
         .ok_or(AuthError::InvalidPayload)?;
 
-    let account_id = object.get("account_id").and_then(Value::as_str);
-    let issuer = object.get("issuer").and_then(Value::as_str);
-    let subject = object.get("subject").and_then(Value::as_str);
+    let optional_str = |key: &str| match object.get(key) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(AuthError::InvalidPayload),
+    };
+    let account_id = optional_str("account_id")?;
+    let name = optional_str("name")?;
 
-    let target = match (account_id, issuer, subject) {
-        (Some(account_id), None, None) => {
-            if uuid::Uuid::parse_str(account_id).is_err() {
+    let target = match (account_id, name) {
+        (Some(account_id), None) => {
+            if object.contains_key("returning") || uuid::Uuid::parse_str(account_id).is_err() {
                 return Err(AuthError::InvalidPayload);
             }
             AddMemberTarget::AccountId(account_id.to_owned())
         }
-        (None, Some(issuer), Some(subject)) => {
-            if !valid_identity_text(issuer, 512) || !valid_identity_text(subject, 256) {
-                return Err(AuthError::InvalidPayload);
-            }
-            AddMemberTarget::Identity {
-                issuer: issuer.to_owned(),
-                subject: subject.to_owned(),
-            }
-        }
+        (None, Some(name)) => AddMemberTarget::Name {
+            name: people::clean_name(name, people::MAX_PERSON_NAME)?,
+            returning: people::Returning::parse(match object.get("returning") {
+                None => None,
+                Some(value) => Some(value.as_str().ok_or(AuthError::InvalidPayload)?),
+            })?,
+        },
         _ => return Err(AuthError::InvalidPayload),
     };
 
     Ok(AddMemberInput { role, kind, target })
 }
 
-fn parse_patch_member(
+pub(crate) fn parse_patch_member(
     value: &Value,
 ) -> Result<(Option<OrgRole>, Option<MembershipState>), AuthError> {
     let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
@@ -261,10 +263,6 @@ fn parse_patch_member(
     Ok((role, state))
 }
 
-fn valid_identity_text(value: &str, maximum: usize) -> bool {
-    !value.trim().is_empty() && value.len() <= maximum && !value.chars().any(char::is_control)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,22 +283,23 @@ mod tests {
         let input = parse_add_member(&json!({
             "role": "admin",
             "kind": "workload",
-            "issuer": "https://id.example.test",
-            "subject": "subject-2",
+            "name": "Maya Ortiz",
         }))
-        .expect("identity");
+        .expect("name");
         assert_eq!(
             input.target,
-            AddMemberTarget::Identity {
-                issuer: "https://id.example.test".to_owned(),
-                subject: "subject-2".to_owned(),
+            AddMemberTarget::Name {
+                name: "Maya Ortiz".to_owned(),
+                returning: people::Returning::Ask,
             }
         );
 
         for body in [
             json!({"role": "member", "kind": "human"}),
-            json!({"role": "member", "kind": "human", "account_id": "00000000-0000-4000-8000-000000000001", "issuer": "https://id.example.test", "subject": "s"}),
-            json!({"role": "member", "kind": "human", "issuer": "https://id.example.test"}),
+            json!({"role": "member", "kind": "human", "account_id": "00000000-0000-4000-8000-000000000001", "name": "Maya"}),
+            json!({"role": "member", "kind": "human", "issuer": "https://id.example.test", "subject": "s"}),
+            json!({"role": "member", "kind": "human", "name": " "}),
+            json!({"role": "member", "kind": "human", "name": "Maya", "returning": "maybe"}),
             json!({"role": "owner", "kind": "human", "account_id": "00000000-0000-4000-8000-000000000001"}),
             json!({"role": "member", "kind": "robot", "account_id": "00000000-0000-4000-8000-000000000001"}),
             json!({"role": "member", "kind": "human", "account_id": "not-a-uuid"}),
@@ -355,5 +354,22 @@ mod tests {
         query.clear();
         query.insert("page".to_owned(), "1".to_owned());
         assert_eq!(parse_limit(&query).unwrap_err(), AuthError::InvalidRequest);
+    }
+
+    #[test]
+    fn parse_add_member_rejects_non_string_targets_and_returning_with_account_id() {
+        let id = uuid::Uuid::new_v4().to_string();
+        for body in [
+            json!({"role": "member", "kind": "human", "account_id": 123, "name": "Maya"}),
+            json!({"role": "member", "kind": "human", "account_id": id, "name": 123}),
+            json!({"role": "member", "kind": "human", "account_id": id, "returning": "invalid"}),
+            json!({"role": "member", "kind": "human", "account_id": id, "returning": "new"}),
+        ] {
+            assert_eq!(
+                parse_add_member(&body).unwrap_err(),
+                AuthError::InvalidPayload,
+                "{body}"
+            );
+        }
     }
 }

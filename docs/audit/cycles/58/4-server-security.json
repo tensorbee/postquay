@@ -1,0 +1,71 @@
+{
+  "summary": "Independent Round 58 read-only security audit (4-server-security) of Postquay commit c039cc3 across server identity, authentication, authorisation, tenant isolation, rate limiting, browser sign-in/rendering, data deletion (lifecycle, purge, retention, approvals), and backup/restore reconciliation. No new confirmed security, authorisation, tenant-isolation, or data-deletion defects were found. All prior server-security fixes in scope, including fixed-pending-review items PQ-074, WT-02, WT-06, and WT-12, were verified directly against the code in /tmp/pq-audit/neon.",
+  "findings": [],
+  "strengths": [
+    "Consistent single-writer BEGIN IMMEDIATE transaction discipline: authorisation, role/human-member checks, active-session/grant re-checks, and confirmation/approval consumption are re-evaluated inside the mutating transaction rather than trusting pre-queued extractor state.",
+    "Fail-closed cryptography and credential hygiene: all secrets (invite codes, script keys, access/refresh tokens, web session cookies, CSRF tokens, passkey challenges) are stored only as SHA-256 hashes, passwords use Argon2id (19 MiB, t=2, p=1) behind a bounded OwnedSemaphorePermit off the writer thread, and constant-time comparison is used for CSRF and setup codes.",
+    "Strong web security boundaries: all open and authenticated web routes enforce exact Origin matching, body limits, timeouts, and Cache-Control: no-store; session mutations require HttpOnly SameSite=Strict cookies, constant-time CSRF verification, strong (password/passkey) sessions, and recent sign-in for sensitive actions; CSP blocks inline/external scripts and framing while React renders message text without dangerouslySetInnerHTML.",
+    "Robust data-deletion and anti-resurrection guarantees: SQLite BEFORE DELETE triggers narrowly scope deletes to purging channels or active retiring/reclaiming trim jobs, backup restores invalidate browser sessions/links/challenges/approvals/invites/previews/leases/uploads and reconcile channel_tombstones and message_retirements before readiness, and WriterEpochGuard + PRAGMA data_version + earliest_open_expiry prevent stale WAL-reader eligibility plans from committing.",
+    "Uniform cross-tenant 404 scoping across routes, repositories, mutation receipts, and job status/cancel endpoints prevents cross-organisation resource existence leaks."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/auth/{mod,config,extractor,tokens}.rs",
+      "depth": "full",
+      "note": "Audited bearer token lookup, refresh rotation/reuse revocation, logout, script-key expiry binding, and extractor scoping. Verified 4SS47-001 (tokens.rs:249-251, 864 end_device_sessions on reuse/logout/reconnect/already-revoked grant; tenancy.rs:631-635 has_credentials checks open agent_sessions) and 4SS18-001."
+    },
+    {
+      "module": "src/server/{people,tenancy,membership,invitations,approvals}.rs",
+      "depth": "full",
+      "note": "Audited local account/invite/script-key lifecycle, org membership/admin mutations, last-admin guard, channel creation/joining/invitations, and step-up approvals. Verified PQ-034 (membership.rs:1022-1055), PQ-035 (membership.rs:1058-1066), 4SS36-001/002 (tenancy.rs:413-415, 571-581), 4SS18-002, and 4SS20-002."
+    },
+    {
+      "module": "src/server/{limiter,http,error,config,fs,context,mod,db,stream}.rs",
+      "depth": "full",
+      "note": "Audited IPv6 /64 rate limiting, loopback-only last-entry X-Forwarded-For handling, request timeouts/body caps, WebSocket reauth/close reasons, writer dispatch/epoch tracking, and startup deletion reconciliation. Verified PQ-039 (limiter.rs:32-38, 108-115), 4SS28-002, 4SS27-001, 4SS46-001 (http.rs:1012), 4SS41-001/4SS42-001 (db.rs:1214-1219, 1344-1350, 1425), WT-02 (mod.rs:95-103), and WT-06 (db.rs pooled Readers)."
+    },
+    {
+      "module": "src/server/web/{mod,api,sessions,passwords,passkeys}.rs",
+      "depth": "full",
+      "note": "Audited CSP, Origin/CSRF middleware, setup code, passkey WebAuthn SPKI/COSE/UV/UP/sign_count verification, Argon2id concurrency/rate-limiting, SSE live hints, and all web API handlers. Verified PQ-025/PQ-037 (passwords.rs:186-254, api.rs:514-530), PQ-027 (sessions.rs:593-595, 750, 811), PQ-038 (passwords.rs:163-173), PQ-039 (api.rs:373-376, 417-420), PQ-074 [fixed pending review] (passwords.rs:619-639 deterministic oneshot channel in hanging_up_does_not_start_more_slow_work_than_allowed), WT-02 [fixed pending review] (api.rs:244-245 runtime.public_origin().await), WT-06 [fixed pending review] (api.rs:1505-1565 pooled reader and per-account SSE cap), 4SS21-001, 4SS22-001, 4SS29-001, and 4SS35-001 (sessions.rs:1120-1139)."
+    },
+    {
+      "module": "src/server/routes/{mod,admin,channels,claims,coordination,invitations,lifecycle,messages,org,retention,sessions,transitions,uploads}.rs",
+      "depth": "full",
+      "note": "Audited every HTTP route parser, body field allowlist, UUID/input validation, and handler dispatch. Verified WT-12 [fixed pending review] (routes/uploads.rs:677-722 X-Content-Type-Options: nosniff and bidi-stripped Content-Disposition: attachment) and PATCH member removal rejection (routes/admin.rs:257)."
+    },
+    {
+      "module": "src/server/{lifecycle,purge,retention}.rs",
+      "depth": "full",
+      "note": "Audited archive/restore/purge previews, second-admin purge approval, legal hold gating, chunked deletion, file deletion/scanning, trim previews/jobs/cancellation, standing retention policies, and prepared WAL-reader validation. Verified PQ-012 (retention.rs:4101-4103), PQ-013 (purge.rs:1661-1662, 1824-1870), PQ-026 (purge.rs:2996-3063), PQ-029 (retention.rs:3260-3292), PQ-031 (retention.rs:4753-4763), PQ-040 (retention.rs:2441-2445), 4SS19-001, 4SS20-001, 4SS23-001, 4SS24-001, 4SS25-001, 4SS41-001/4SS42-001 (retention.rs:664-905), 4SS43-001 (purge.rs:2466-2478), 3SM50-001, 3SM51-001 (purge.rs:2501-2532), and ARCH40-001/002."
+    },
+    {
+      "module": "src/server/{uploads,agents,sessions,account_leave,sync,migrate}.rs and src/server/schema/{013,014,016,017}_*.sql",
+      "depth": "full",
+      "note": "Followed execution paths out of the assigned area to verify upload download recheck, agent rename/assign admin re-checks, session ownership and label validation, account departure last-channel-admin and work/claim/lease cleanup, events/snapshot visible_from_seq and retirement redaction, and SQLite delete triggers. Verified PQ-015 (uploads.rs:1062-1065), PQ-028 (agents.rs:93, 272), 4SS26-001, 4SS28-001 (agents.rs:355-363), and ARCH56-001 (claims.rs:696-709)."
+    },
+    {
+      "module": "src/backup.rs and src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Audited backup creation/encryption/lease management, restore verification/revocation replay/session-and-ticket invalidation, deletion log merge and startup reconciliation, and local server admin CLI commands. Verified PQ-013, PQ-030 (backup.rs:1804-1840 merge_deletions owner check), and PQ-032 (backup.rs:1366-1474)."
+    },
+    {
+      "module": "src/server/{claims,coordination,transitions,messages}.rs",
+      "depth": "partial",
+      "note": "Audited authorisation, session binding, receipt scoping, admin checks, and cross-tenant guards on claims, effect resolution, coordinator leases/grants, transfer proposals/overrides, and message publication."
+    },
+    {
+      "module": "web/index.html and web/src/{main.tsx,lib/*,pages/*,components/*}",
+      "depth": "full",
+      "note": "Audited browser session/CSRF handling, sign-in/join/setup/approval flows, open-redirect validation, plain-text message rendering, and bidi control stripping. Verified PQ-033 (web/src/lib/session.ts, web/src/main.tsx:96-102), PQ-036 (web/src/pages/channels.tsx:244-255, web/src/lib/api.ts:110-124), 4SS46-001 (web/src/lib/utils.ts:43-45), and 4SS48-001 (stripBidi at main.tsx:167-168, channels.tsx:310, computers.tsx:312,336,340, welcome.tsx:218,386)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source inspection of /tmp/pq-audit/neon at commit c039cc3 (no builds, tests, git commands, or network requests were run)."
+  ],
+  "limitations": [
+    "Strictly read-only static code audit: no cargo test, npm test, cargo audit/deny, or live HTTP/browser execution was performed.",
+    "Audit focused on server security, identity, authorisation, data deletion, and browser sign-in/rendering paths; local daemon/client, TUI, and deployment shell scripts were out of primary scope except where referenced by server boundaries."
+  ],
+  "release_blockers": []
+}

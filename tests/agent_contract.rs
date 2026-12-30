@@ -1,8 +1,8 @@
 //! F-049 versioned agent command contract. Each fixture runs against one real
 //! disposable daemon and asserts the documented exit, envelope shape and data
-//! keys. Linux only because an approved session needs the sealed memfd handle.
+//! keys.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 mod support;
 
@@ -45,7 +45,7 @@ fn default_session() -> String {
 
 struct Harness {
     home: PathBuf,
-    _guard: ServiceGuard,
+    guard: Option<ServiceGuard>,
     infra_binding: String,
     owner_binding: String,
     infra_ws: PathBuf,
@@ -82,7 +82,7 @@ impl Harness {
 
         let mut harness = Self {
             home,
-            _guard: guard,
+            guard: Some(guard),
             infra_binding,
             owner_binding,
             infra_ws,
@@ -286,6 +286,7 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
+        drop(self.guard.take());
         agent::cleanup(&self.home);
     }
 }

@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 31;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -29,6 +29,37 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (13, include_str!("schema/013_retention.sql")),
     (14, include_str!("schema/014_retention_jobs.sql")),
     (15, include_str!("schema/015_retention_policy.sql")),
+    (16, include_str!("schema/016_keys.sql")),
+    (17, include_str!("schema/017_passwords.sql")),
+    (18, include_str!("schema/018_transfer_index.sql")),
+    (19, include_str!("schema/019_upload_published.sql")),
+    (20, include_str!("schema/020_upload_retired.sql")),
+    (
+        21,
+        include_str!("schema/021_message_retirements_job_index.sql"),
+    ),
+    (
+        22,
+        include_str!("schema/022_uploads_channel_message_index.sql"),
+    ),
+    (23, include_str!("schema/023_purge_channel_indexes.sql")),
+    (
+        24,
+        include_str!("schema/024_agent_ops_and_previews_index.sql"),
+    ),
+    (25, include_str!("schema/025_auth_and_web_indexes.sql")),
+    (26, include_str!("schema/026_query_plan_indexes.sql")),
+    (27, include_str!("schema/027_purge_jobs_by_channel.sql")),
+    (
+        28,
+        include_str!("schema/028_agent_names_and_work_holder_indexes.sql"),
+    ),
+    (29, include_str!("schema/029_work_reconcile_required.sql")),
+    (30, include_str!("schema/030_coordination_view_indexes.sql")),
+    (
+        31,
+        include_str!("schema/031_claims_and_effects_indexes.sql"),
+    ),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -45,8 +76,9 @@ const V2_TABLES: &[&str] = &[
     "devices",
     "refresh_credentials",
     "access_tokens",
-    "exchanged_id_tokens",
 ];
+/// Dropped by migration 016 with OpenID sign-in.
+const V2_ONLY_TABLES: &[&str] = &["exchanged_id_tokens"];
 const V2_INDEXES: &[&str] = &[
     "accounts_by_subject",
     "devices_by_account",
@@ -196,6 +228,26 @@ const V14_REBUILT_TABLES: &[&str] = &["message_receipts", "claim_fencing_counter
 const V15_TABLES: &[&str] = &["retention_policies"];
 const V15_INDEXES: &[&str] = &["retention_policies_by_due", "retention_policies_by_org"];
 
+const V16_TABLES: &[&str] = &[
+    "server_settings",
+    "invites",
+    "script_keys",
+    "passkeys",
+    "passkey_challenges",
+    "web_sessions",
+    "web_links",
+    "approvals",
+];
+const V16_INDEXES: &[&str] = &[
+    "invites_by_account",
+    "script_keys_by_org",
+    "script_keys_by_device",
+    "passkeys_by_account",
+    "web_sessions_by_account",
+    "web_sessions_by_device",
+    "approvals_by_digest",
+];
+
 #[derive(Debug)]
 #[allow(dead_code)] // Fields are diagnostics for tests and logs; public descriptions stay generic.
 pub enum MigrationError {
@@ -251,6 +303,12 @@ impl From<rusqlite::Error> for MigrationError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sqlite(error.to_string())
     }
+}
+
+/// Whether another process already brought this database to this version.
+pub fn is_current(connection: &Connection) -> bool {
+    read_application_id(connection).is_ok_and(|id| id == APPLICATION_ID)
+        && read_user_version(connection).is_ok_and(|version| version == SCHEMA_VERSION)
 }
 
 /// Apply every pending migration and validate the resulting schema. Returns
@@ -394,6 +452,13 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
     for trigger in V1_TRIGGERS {
         if !object_exists(connection, "trigger", trigger)? {
             missing.push(format!("trigger {trigger}"));
+        }
+    }
+    if (2..16).contains(&version) {
+        for table in V2_ONLY_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
         }
     }
     if version >= 2 {
@@ -646,6 +711,159 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             }
         }
     }
+    if version >= 16 {
+        for table in V16_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V16_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+        if !column_exists(connection, "refresh_credentials", "key_id")? {
+            missing.push("column refresh_credentials.key_id".to_owned());
+        }
+    }
+    if version >= 17 {
+        if !object_exists(connection, "table", "passwords")? {
+            missing.push("table passwords".to_owned());
+        }
+        if !object_exists(connection, "index", "passwords_by_account")? {
+            missing.push("index passwords_by_account".to_owned());
+        }
+    }
+    if version >= 18 {
+        for index in [
+            "events_work_transferred",
+            "events_by_thread",
+            "uploads_by_blob",
+            "claim_effects_by_lease",
+            "claim_effects_by_phase",
+            "message_receipts_by_operation",
+            "access_tokens_by_expiry",
+            "refresh_used_by_expiry",
+        ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
+    if version >= 19 {
+        if !column_exists(connection, "uploads", "published_at")? {
+            missing.push("column uploads.published_at".to_owned());
+        }
+        if !object_exists(connection, "index", "uploads_in_flight")? {
+            missing.push("index uploads_in_flight".to_owned());
+        }
+    }
+    if version >= 20 {
+        if !column_exists(connection, "uploads", "retired_at")? {
+            missing.push("column uploads.retired_at".to_owned());
+        }
+        if !object_exists(connection, "index", "uploads_retired_pending")? {
+            missing.push("index uploads_retired_pending".to_owned());
+        }
+    }
+    if version >= 21 && !object_exists(connection, "index", "message_retirements_by_job")? {
+        missing.push("index message_retirements_by_job".to_owned());
+    }
+    if version >= 22 && !object_exists(connection, "index", "uploads_by_channel_message")? {
+        missing.push("index uploads_by_channel_message".to_owned());
+    }
+    if version >= 23 {
+        for index in [
+            "channel_agents_by_channel",
+            "trim_jobs_by_channel",
+            "approvals_by_channel",
+        ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
+    if version >= 24 {
+        for index in [
+            "events_agent_ops",
+            "transition_previews_open",
+            "claim_effects_uncertain_open",
+        ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
+    if version >= 25 {
+        for index in [
+            "device_org_grants_by_device",
+            "script_keys_active_by_org",
+            "web_sessions_by_expiry",
+            "passkey_challenges_by_expiry",
+            "passkey_challenges_by_account",
+            "web_links_by_expiry",
+            "web_links_by_device",
+            "web_links_by_account",
+            "agent_sessions_open_by_device",
+            "agent_sessions_open_by_account",
+        ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
+    if version >= 26 {
+        for index in [
+            "channel_memberships_active_by_account",
+            "claims_active_by_device",
+            "coordinator_leases_active_by_device",
+            "approvals_by_expiry",
+        ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
+    if version >= 27 && !object_exists(connection, "index", "purge_jobs_by_channel")? {
+        missing.push("index purge_jobs_by_channel".to_owned());
+    }
+    if version >= 28 {
+        for index in ["channel_agent_names_by_agent", "work_assignments_by_holder"] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
+    if version >= 29 && !column_exists(connection, "work_assignments", "reconcile_required")? {
+        missing.push("column work_assignments.reconcile_required".to_owned());
+    }
+    if version >= 30 {
+        for index in [
+            "notice_receipts_unacknowledged",
+            "notice_receipts_acknowledged",
+            "work_assignments_by_holder_updated",
+            "work_assignments_unassigned_updated",
+            "work_assignments_held_updated",
+        ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
+    if version >= 31 {
+        for index in [
+            "claim_effects_open_by_lease",
+            "claim_effects_open_by_holder",
+            "claim_effects_unsettled_by_channel",
+            "claim_effects_unsettled_by_holder",
+            "claims_active_by_holder",
+            "claims_active_by_session",
+        ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
     if !missing.is_empty() {
         return Err(MigrationError::InvalidSchema { missing });
     }
@@ -890,6 +1108,35 @@ mod tests {
         assert_eq!(read_user_version(&connection).unwrap(), 4);
         assert!(!object_exists(&connection, "table", "partial_sessions").expect("lookup"));
         assert!(!object_exists(&connection, "table", "agent_sessions").expect("lookup"));
+    }
+
+    #[test]
+    fn every_index_belongs_to_the_schema_check() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        let version = read_user_version(&connection).expect("version");
+        let names: Vec<String> = connection
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")
+            .expect("query")
+            .query_map([], |row| row.get(0))
+            .expect("indexes")
+            .collect::<Result<_, _>>()
+            .expect("names");
+        assert!(names.len() > 40);
+        let unchecked: Vec<&String> = names
+            .iter()
+            .filter(|name| {
+                connection
+                    .execute_batch(&format!("SAVEPOINT one; DROP INDEX \"{name}\""))
+                    .expect("drop");
+                let accepted = validate_objects(&connection, version).is_ok();
+                connection
+                    .execute_batch("ROLLBACK TO one; RELEASE one")
+                    .expect("restore");
+                accepted
+            })
+            .collect();
+        assert!(unchecked.is_empty(), "{unchecked:?}");
     }
 
     #[test]
@@ -2319,6 +2566,64 @@ mod tests {
         assert!(!object_exists(&connection, "table", "partial_policy").expect("lookup"));
         assert!(!object_exists(&connection, "table", "retention_policies").expect("lookup"));
         assert!(!object_exists(&connection, "index", "retention_policies_by_due").expect("lookup"));
+    }
+
+    #[test]
+    fn adding_passwords_keeps_every_approval_and_activity_entry() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..16] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01');
+                 INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000040', 'local', 'sam', 'Sam',
+                         '2026-01-01', '2026-01-01');
+                 INSERT INTO approvals (approval_id, org_id, account_id, channel_id, action,
+                                        ticket_id, digest, summary_json, created_at, expires_at,
+                                        method, approved_at, used_at)
+                 VALUES ('00000000-0000-4000-8000-0000000000c1',
+                         '00000000-0000-4000-8000-000000000010',
+                         '00000000-0000-4000-8000-000000000040',
+                         '00000000-0000-4000-8000-000000000020', 'purge', 'ticket', 'digest',
+                         '{}', 'c', 'e', 'passkey', 'a', 'u');
+                 INSERT INTO org_audit (audit_id, org_id, actor_account_id, action,
+                                        target_account_id, target_device_id, created_at)
+                 VALUES ('00000000-0000-4000-8000-0000000000d1',
+                         '00000000-0000-4000-8000-000000000010',
+                         '00000000-0000-4000-8000-000000000040', 'passkey_add', 'person',
+                         'device', 'when');",
+            )
+            .expect("version 16 rows");
+        let read = |connection: &Connection| -> (String, String) {
+            connection
+                .query_row(
+                    "SELECT (SELECT concat_ws('|', approval_id, org_id, account_id, channel_id,
+                                action, ticket_id, digest, summary_json, created_at, expires_at,
+                                method, approved_at, used_at) FROM approvals),
+                            (SELECT concat_ws('|', audit_id, org_id, actor_account_id, action,
+                                target_account_id, target_device_id, created_at) FROM org_audit)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("one row in each")
+        };
+        let before = read(&connection);
+        assert_eq!(run(&mut connection).expect("upgrade"), SCHEMA_VERSION);
+        assert_eq!(read(&connection), before);
+        connection
+            .execute("UPDATE approvals SET method = 'password'", [])
+            .expect("a password may approve");
+        assert!(
+            connection
+                .execute("UPDATE approvals SET method = 'other'", [])
+                .is_err()
+        );
     }
 
     #[test]

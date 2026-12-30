@@ -1,0 +1,228 @@
+{
+  "summary": "I verified the earlier fixes of the client side by reading and reviewed the area again. The fixes of cycles 5 and 6 are in the code, with one gap: SC6-003 does not cover a direct, queueable send that finds the sign-in lost. That is the only finding (P3). Nothing was run.",
+  "findings": [
+    {
+      "id": "SC7-001",
+      "title": "A direct send that may be queued is still given up when the sign-in turns out to be lost (SC6-003 is incomplete)",
+      "category": "reliability/recovery",
+      "location": "src/service.rs, DeferredKind::Publish in the remote completion (about 16119-16170); src/workers.rs is_passing (2921) and Blocked::refuse (4582); src/messages.rs mark_state (1121)",
+      "evidence": "The completion of a direct publish keeps a consented row queued only when is_passing(failure). is_passing covers Unavailable, InvalidResponse and four server codes, not ReauthRequired, Locked or MissingSecret. held_reason is None for those three, so the allow_queue arm falls through to mark_state(\"failed\"), which also sets payload = NULL. attempt_publish documents that exactly these failures mean the attempt did not commit. The two sibling paths keep the message: Blocked::refuse returns Retry for the same failures in a queue pass, and PendingUpload::handle_failure returns without failing ('Nothing can be sent until someone signs in again', test an_upload_waits_for_a_new_sign_in_instead_of_trying_on). refresh states the rule: 'a sign-in that only ran out lets it go after the next one (S4-R3)'. I found no test that completes a DeferredKind::Publish with any refused failure, so the busy-server half of SC6-003 is not pinned on this path either.",
+      "reproduction": "From reading, not run. 1. A profile is shown as connected, but its refresh secret has expired on the server, or the OS key store has been locked since the last token. 2. An agent sends a text message with allow_queue: true. profile_sendable is true, so the row is committed as queued and published directly. 3. Token renewal answers 401 invalid_token (ReauthRequired), or the store is locked (Locked). 4. The row becomes failed with reauth_required or credential_store_unavailable and its payload is erased. 5. After a new sign-in nothing is sent; queue resubmit answers not_resubmittable; repeating the send with the same operation_id returns the stored failed receipt and does not publish. The same message with a file, or one already waiting in the queue, is sent after the sign-in.",
+      "root_cause": "The SC6-003 fix used is_passing as the only test for 'keep the row'. A lost sign-in is not passing in that sense, but it also says nothing about the message, and the queue pass and the uploads treat it as a separate case.",
+      "impact": "A message whose sender agreed to queueing is dropped from the queue at the first send that notices the lost sign-in. It is not silent: the caller gets the error. The sender must send again with a new operation_id, and the stored text is gone.",
+      "recommendation": "In the allow_queue arm also keep the row queued for ReauthRequired, Locked and MissingSecret. Still return the sign-in error, or the queued receipt, so that the caller knows a sign-in is needed. Reconciliation after the next sign-in then sends it, and the 24-hour expiry still applies. GrantRevoked must stay held. Share one predicate between this path, the queue pass and the upload.",
+      "tradeoffs": "A caller that reacts to the error by sending again with a new operation_id could then produce two messages. Returning the queued receipt avoids that. A profile already known to need a sign-in refuses the send before any write; that can stay.",
+      "verification": "Complete a DeferredKind::Publish with allow_queue true for ReauthRequired, Locked, MissingSecret and Remote(\"queue_full\"): the row stays queued and keeps its payload. With GrantRevoked it moves to held_drafts; with allow_queue false it fails.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "An unclear publish result is settled by its receipt before anything is sent again.",
+    "Purge and retirement checks come before replay and before new content is stored.",
+    "Resubmit and discard re-check the row in the transaction, so a send settled meanwhile is not repeated.",
+    "A download settles its row only while the message and the channel are still there."
+  ],
+  "coverage": [
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Production code read; regression tests of cycle 6 read."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Worker loop, sign-in, publish, queue pass, uploads, downloads and coordination read. Type definitions and most tests only skimmed."
+    },
+    {
+      "module": "src/client/",
+      "depth": "partial",
+      "note": "ws.rs, credential.rs and mod.rs production code read. http.rs mostly read; about 270 lines of simple route wrappers were not."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Production code read."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Production code read, and the test of SC5-007."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Production code read."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Production code and the main tests read."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "partial",
+      "note": "Coordination cache, snapshot assembly, queue and roster parts read (to about line 760); the thread and wire-budget part was not."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Outbox, queue, hold, discard and resubmit code read."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Daemon loop, uploads, hydration, send, publish and sync completion, purge and retirement gates, background sessions, resubmit read. Login completion, history retrieval and local-only commands were not."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "partial",
+      "note": "Cache functions only."
+    },
+    {
+      "module": "SC6-001",
+      "depth": "full",
+      "note": "Present: retry_fetch waits 1 to 60 s and keeps a Retry-After set earlier. The test checks the delays; a second one checks that a failed fetch is asked again."
+    },
+    {
+      "module": "SC6-002",
+      "depth": "full",
+      "note": "Present: is_passing leads to resume_after_break, and answers without a server code (408, 429, 500, 502-504) count as unavailable. The classification test can fail."
+    },
+    {
+      "module": "SC6-003",
+      "depth": "full",
+      "note": "Incomplete. The queue pass and a busy server on the direct path are right. A lost sign-in on the direct path still fails the row: SC7-001."
+    },
+    {
+      "module": "SC6-004",
+      "depth": "full",
+      "note": "Present: queue_pass returns when to go on and the service schedules it. The tests can fail."
+    },
+    {
+      "module": "SC6-005",
+      "depth": "full",
+      "note": "Present: brackets are removed before the address is resolved. The test passes without checking anything where IPv6 loopback is missing."
+    },
+    {
+      "module": "SC6-006",
+      "depth": "full",
+      "note": "Present: a snapshot reports newly stored addressed messages from after the binding was made, and the newest wakes each agent. The test covers the ingest, not the launch."
+    },
+    {
+      "module": "ARCH6-001",
+      "depth": "full",
+      "note": "Same change as SC6-002; present."
+    },
+    {
+      "module": "ARCH6-002",
+      "depth": "full",
+      "note": "Same change as SC6-003; same gap, SC7-001."
+    },
+    {
+      "module": "ARCH6-003",
+      "depth": "full",
+      "note": "Same change as SC6-004; present."
+    },
+    {
+      "module": "SC5-001",
+      "depth": "full",
+      "note": "Present: the next pass starts from the recorded revision. The test can fail."
+    },
+    {
+      "module": "SC5-002",
+      "depth": "partial",
+      "note": "Client side handles the regression reasons. The restore numbering on the server was not checked."
+    },
+    {
+      "module": "SC5-003",
+      "depth": "full",
+      "note": "Present: late reports do not undo a revocation, and hold_after_revocation holds what was being sent. Both tests read."
+    },
+    {
+      "module": "SC5-004",
+      "depth": "full",
+      "note": "Present: refused_twice keeps the server's reason. The test covers 401, 403, 410, 429 and 503."
+    },
+    {
+      "module": "SC5-005",
+      "depth": "full",
+      "note": "Present: a queued upload is left to the upload. The test can fail."
+    },
+    {
+      "module": "SC5-006",
+      "depth": "full",
+      "note": "Present: a pass ends after 10 s or one unanswered send. The test covers both. ARCH5-002 is the same change."
+    },
+    {
+      "module": "SC5-007",
+      "depth": "full",
+      "note": "Present: the process group is stopped at the limit, on cancel and on stop. The test covers all three."
+    },
+    {
+      "module": "SC4-001 to SC4-004",
+      "depth": "partial",
+      "note": "Client side present: ended sign-ins, download refusals, regression reasons and unanswered uploads. The server part of SC4-003 was not checked."
+    },
+    {
+      "module": "SC3-001 to SC3-009",
+      "depth": "partial",
+      "note": "All changes seen in the code; their tests were not read."
+    },
+    {
+      "module": "SC2-001, SC2-002, SC2-003, SC2-006, SC2-007",
+      "depth": "partial",
+      "note": "All present. SC2-006: a lost sign-in resets the row to remote, and a second request shows the first download's progress."
+    },
+    {
+      "module": "SYNC-002, 004, 006, 007, 009, 013, 014",
+      "depth": "partial",
+      "note": "Changes seen in the code; their tests were not read."
+    },
+    {
+      "module": "SYNC-003",
+      "depth": "partial",
+      "note": "Present: both target queries require origin = remote_self."
+    },
+    {
+      "module": "SYNC-010",
+      "depth": "full",
+      "note": "Present: refusals come before hydrating, and a deleted message discards the download. The test can fail."
+    },
+    {
+      "module": "SYNC-011",
+      "depth": "full",
+      "note": "Present: quarantine keeps the held manifest and the spool sweep checks it. The test can fail."
+    },
+    {
+      "module": "LC-001, LC-003, LC-005",
+      "depth": "partial",
+      "note": "Changes seen in the code; their tests were not read."
+    },
+    {
+      "module": "PQ-062, PQ-064, PQ-065, PQ-068",
+      "depth": "full",
+      "note": "Present: capacity check before work, being_sent refusal, upload progress removed on discard, one longer wait for late changes. The tests of PQ-062, PQ-064 and PQ-068 were read."
+    },
+    {
+      "module": "PQ-004, 005, 017, 022, 024, 041, 063, 067",
+      "depth": "partial",
+      "note": "Changes seen in the code; their tests were not read."
+    }
+  ],
+  "checks_run": [
+    "Read and searched the review checkout with sed, grep, awk, cat, wc and ls.",
+    "Read the regression tests named in the coverage notes, without running them.",
+    "Checked that this report parses as JSON and has the fields and values of the schema."
+  ],
+  "limitations": [
+    "No build, test, server or client was run; the finding and the verified fixes rest on reading.",
+    "The results in review-context/evidence.md were not reproduced. changes.diff and baseline.md were not read.",
+    "Server code was read only where a client decision depends on it.",
+    "Parts marked partial were not read completely."
+  ],
+  "release_blockers": []
+}

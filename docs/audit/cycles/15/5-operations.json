@@ -1,0 +1,647 @@
+{
+  "summary": "The area is in good shape: the update journal, rollback, backup and restore, installer, service and cutover paths hold up when traced. Two findings remain, both about replacing the release signing key. The more important one: after a key replacement, an update confirmed in the terminal or the app is refused as unverified, because the rotation file is looked for in the folder of the version and is only published under `stable`; `self update --yes` works. The other: the installer compares public keys with their comments, so documented commands are refused for a key the computer already trusts. Everything here comes from reading the code; nothing was run.",
+  "findings": [
+    {
+      "id": "C15-OPS-001",
+      "title": "After a signing key is replaced, only `self update --yes` works: an update confirmed in the terminal or the app is refused as unverified",
+      "category": "operations / release and update",
+      "location": "src/self_update.rs:1675 release_dir, 1746 update_check, 1811 update, 2242-2262 run_update; src/cli.rs self_update_command (options.version = Some(report.available_version)); src/tui.rs OperatorAction::UpdateApply; scripts/release.py:394 rotate",
+      "evidence": "`rotate` writes rotation.json and its signature only to <target>/stable, and neither `build` nor release.yml puts a copy under releases/<version>. The updater reads the rotation from the same folder as the manifest: `stable` without a version, `releases/<version>` with one. A missing file means 'no rotation' (fetch_rotation returns None on not_found). After the typed confirmation, the command sets options.version to the previewed version, so the preview reads `stable` and verifies, but the update itself reads `releases/<version>`, finds no rotation, and checks a manifest signed by the new key against a store that knows only the old one. The app's UpdateApply always passes a version as well. docs/publishing.md promises that `postquay self update` takes the new key and the new version in one step. In tests/self_update.rs, a_signed_rotation_is_persisted_and_used_for_the_next_release and a_computer_that_knows_the_new_key_updates_past_its_rotation run only `self update --yes`, so they cannot catch this.",
+      "reproduction": "Traced by reading, not run. 1. Install a release signed by key A. 2. Run `release.py rotate --signing-key A --add-key B.pub --rotation-seq 1 --out SITE`. 3. Publish the next version signed by B. 4. Run `postquay self update` and type UPDATE. The preview is shown, then the update ends with release_unverified. The same happens from the update screen of the app, and with `self update --version NEW` or `self update --check --version NEW`. `self update --yes` succeeds.",
+      "root_cause": "Pinning the confirmed version (WT13-03) moved the update from `stable` to `releases/<version>`, while the rotation file (C13-OPS-002) exists only in `stable`. The rotation belongs to the site and target, not to one release.",
+      "impact": "Every existing install that updates in the documented interactive way or from the app is refused after a key replacement, with a message that looks like a tampered release. Nothing is changed on the computer and `--yes` is a way round, but nothing tells the user so. This is the path by which installs are meant to leave an old or exposed key.",
+      "recommendation": "Read rotation.json and its signature from <target>/stable in all three places, whichever version was asked for. Keep manifest and archive in the version's own folder. This also works for sites that are already published.",
+      "tradeoffs": "A pinned request then also depends on `stable` being readable; a missing file must stay harmless as now. apply_pending_rotation already passes over a rotation that is not needed, so pinned older releases should not be affected.",
+      "verification": "In tests/self_update.rs, after a rotation written to `stable` only, run `self update --version NEW --yes` and `self update --check --version NEW`, and a run that goes through the typed confirmation or UpdateApply. All must succeed and persist the new key. The first two fail against the present code.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C15-OPS-002",
+      "title": "install.sh treats the same public key as a conflict when only its comment differs (C14-OPS-003 is fixed incompletely)",
+      "category": "operations / installer",
+      "location": "packaging/install.sh:512-554 validate_trust, 636-639 write_trust_store; docs/publishing.md (the paragraphs on --trust-key)",
+      "evidence": "validate_trust compares the first line of the --trust-key file, comment included, with the stored public_key as whole strings, before --replace-trust is considered. render_installer and rotate store only `ssh-ed25519 <data>`, but `release.py keygen` makes a .pub file that ends with the comment `postquay-release`. The reverse direction fails too: write_trust_store saves the whole line of a --trust-key file, and the branch for embedded keys then compares the comment-free embedded key with it. The Rust side (same_key in src/release.rs) compares the key data only. tests/installer.rs always installs with the same --trust-key file, so stored and supplied text are equal and the mismatch is not covered.",
+      "reproduction": "Traced by reading, not run. Case 1: install with the published install.sh, then follow docs/publishing.md and run the installer with `--trust-key release.pub`, using the file keygen wrote, for a version signed by that key. It ends with exit 8, 'the supplied key conflicts with the pinned trust store', also with --replace-trust. Case 2: install with `--trust-key release-2.pub --replace-trust`, as the document advises after a lost key, then later run the published install.sh without --trust-key. It ends with 'an embedded key conflicts with the pinned trust store'.",
+      "root_cause": "A public key line is compared and stored as text, although its third word is a free comment.",
+      "impact": "The documented commands for installing a version signed by the old key, and for running the installer again after a recovery, are refused on computers that already hold that very key, with a message that suggests an attack. It fails closed and changes nothing. A first install is not affected, and `self update` still works while the store holds the key.",
+      "recommendation": "Reduce the supplied key, the embedded key and the stored key to their first two words before comparing, and store only those two words.",
+      "tradeoffs": "None of substance. Stores that already hold a comment must keep working, so the stored value has to be reduced at comparison as well.",
+      "verification": "In tests/installer.rs, install with a script made by render_installer, then run again with --trust-key and the .pub file with its comment, with and without --replace-trust; and install with --trust-key first, then run the rendered script without it. All must pass. A different key under the same ID must still be refused.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Every step of an update is recorded durably, and recovery decides from the record and the service lock.",
+    "A journal snapshot replaces the live journal only after its digest was checked on the copy.",
+    "Release metadata is verified before it is trusted for any answer, with replay, expiry and revocation checks.",
+    "Cutover never writes to the share, and the rollback bundle is verified before it is moved into place.",
+    "Workflow actions and images are pinned by digest, and the lockfiles name only the public registries."
+  ],
+  "coverage": [
+    {
+      "module": "OPS-01",
+      "depth": "full",
+      "note": "doctor uses managed_install_root."
+    },
+    {
+      "module": "OPS-02",
+      "depth": "full",
+      "note": "doctor_check_bounds reads the `data` object; its unit test covers missing and wrong fields."
+    },
+    {
+      "module": "OPS-03",
+      "depth": "full",
+      "note": "Verification comes before the answer 'current'."
+    },
+    {
+      "module": "OPS-04",
+      "depth": "full",
+      "note": "login_executable points to current/; unit test present."
+    },
+    {
+      "module": "OPS-05",
+      "depth": "full",
+      "note": "peer_role maps both roles."
+    },
+    {
+      "module": "OPS-06",
+      "depth": "full",
+      "note": "PATH edit kept, replay floor and URL characters checked."
+    },
+    {
+      "module": "OPS-07",
+      "depth": "full",
+      "note": "The install record is read again after recovery."
+    },
+    {
+      "module": "OPS-08",
+      "depth": "full",
+      "note": "Lock wait is bounded and the lease renewed at intervals."
+    },
+    {
+      "module": "OPS-09",
+      "depth": "full",
+      "note": "The schema number comes from the constant."
+    },
+    {
+      "module": "OPS-10",
+      "depth": "full",
+      "note": "Keys and default address are pinned into the installer."
+    },
+    {
+      "module": "OPS2-01",
+      "depth": "full",
+      "note": "Continues as the current program; pause cleared at recovery."
+    },
+    {
+      "module": "OPS2-02",
+      "depth": "full",
+      "note": "The updater follows an installer run."
+    },
+    {
+      "module": "OPS2-03",
+      "depth": "full",
+      "note": "doctor reports a pending record."
+    },
+    {
+      "module": "OPS2-04",
+      "depth": "full",
+      "note": "Change present in the current code."
+    },
+    {
+      "module": "OPS2-05",
+      "depth": "full",
+      "note": "Same lease change as OPS-08."
+    },
+    {
+      "module": "OPS2-06",
+      "depth": "full",
+      "note": "The fingerprint is compared again under the lock."
+    },
+    {
+      "module": "OPS2-07",
+      "depth": "full",
+      "note": "The service lock decides whether it stopped."
+    },
+    {
+      "module": "OPS2-08",
+      "depth": "full",
+      "note": "build_export sends a message only after its parent and thread; the rest is quarantined."
+    },
+    {
+      "module": "OPS2-09",
+      "depth": "full",
+      "note": "Pinned toolchain and cargo-deny in CI; SOURCE_DATE_EPOCH in the release workflow."
+    },
+    {
+      "module": "OPS3-01",
+      "depth": "full",
+      "note": "The rotation is stored after the health check."
+    },
+    {
+      "module": "OPS3-02",
+      "depth": "full",
+      "note": "Restore ends claims and leases."
+    },
+    {
+      "module": "OPS3-03",
+      "depth": "full",
+      "note": "Installer consent and state-in-use checks present."
+    },
+    {
+      "module": "OPS3-04",
+      "depth": "full",
+      "note": "The login item is matched exactly; unit test for macOS read."
+    },
+    {
+      "module": "OPS3-05",
+      "depth": "full",
+      "note": "Same as OPS-08."
+    },
+    {
+      "module": "OPS4-01",
+      "depth": "full",
+      "note": "Same path as OPS2-01."
+    },
+    {
+      "module": "OPS4-02",
+      "depth": "full",
+      "note": "build_export leaves out messages proven to be on the share, by the same evidence as parity."
+    },
+    {
+      "module": "OPS4-03",
+      "depth": "full",
+      "note": "The lock is held through uninstall."
+    },
+    {
+      "module": "OPS4-04",
+      "depth": "full",
+      "note": "The stored expiry is updated."
+    },
+    {
+      "module": "OPS4-05",
+      "depth": "full",
+      "note": "The rotation stays on the site; a rerun is safe."
+    },
+    {
+      "module": "C5-OPS-001",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C5-OPS-002",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C5-OPS-003",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C5-OPS-004",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C5-OPS-005",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C5-OPS-006",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C5-OPS-007",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C5-OPS-008",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C5-OPS-009",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C5-OPS-010",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C6-OPS-001",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C6-OPS-002",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C6-OPS-003",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C6-OPS-005",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C6-OPS-006",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C6-OPS-007",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C6-OPS-008",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C6-OPS-009",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C7-OPS-001",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C7-OPS-002",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C7-OPS-003",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C7-OPS-004",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C7-OPS-005",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C7-OPS-006",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C7-OPS-007",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C8-OPS-001",
+      "depth": "full",
+      "note": "Links are followed one step at a time."
+    },
+    {
+      "module": "C8-OPS-002",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C8-OPS-003",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C8-OPS-004",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C8-OPS-005",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C9-OPS-001",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C9-OPS-002",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C9-OPS-003",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C9-OPS-004",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C9-OPS-005",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C9-OPS-006",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C10-OPS-001",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C10-OPS-002",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C10-OPS-003",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C11-OPS-001",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C11-OPS-002",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C11-OPS-003",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C11-OPS-004",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C12-OPS-001",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C12-OPS-002",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C12-OPS-003",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C13-OPS-001",
+      "depth": "full",
+      "note": "is_protocol_file is checked in the export; such messages are quarantined as reserved_file_name."
+    },
+    {
+      "module": "C13-OPS-002",
+      "depth": "full",
+      "note": "The rotate command exists, but the file is found only without a version: see C15-OPS-001."
+    },
+    {
+      "module": "C13-OPS-003",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C13-OPS-004",
+      "depth": "full",
+      "note": "Cache header rule read and holds."
+    },
+    {
+      "module": "C13-OPS-005",
+      "depth": "full",
+      "note": "The changed code was read and holds."
+    },
+    {
+      "module": "C13-OPS-006",
+      "depth": "full",
+      "note": "npm audit runs in CI."
+    },
+    {
+      "module": "C14-OPS-001",
+      "depth": "full",
+      "note": "A needless rotation is passed over. Correct for `stable`."
+    },
+    {
+      "module": "C14-OPS-002",
+      "depth": "full",
+      "note": "The rotation is signed in a temporary folder before anything is written."
+    },
+    {
+      "module": "C14-OPS-003",
+      "depth": "full",
+      "note": "Incomplete: the documented command is refused on installs that hold the key without its comment. See C15-OPS-002."
+    },
+    {
+      "module": "WT13-03",
+      "depth": "full",
+      "note": "The confirmed version is pinned as intended, but this caused C15-OPS-001."
+    },
+    {
+      "module": "PQ-030",
+      "depth": "full",
+      "note": "merge_deletions refuses owner conflicts."
+    },
+    {
+      "module": "PQ-032",
+      "depth": "full",
+      "note": "Restore ends invites and approvals."
+    },
+    {
+      "module": "OPS-11",
+      "depth": "partial",
+      "note": "The index is in the list in src/server/migrate.rs; the rest of that file was not read."
+    },
+    {
+      "module": "OPS-12",
+      "depth": "partial",
+      "note": "Cargo.lock holds one tungstenite; libdbus-sys is still listed. The statement that it is not in the Linux build rests on cargo tree, which was not run."
+    },
+    {
+      "module": "C6-OPS-004",
+      "depth": "partial",
+      "note": "Fixed in part and documented as such."
+    },
+    {
+      "module": "PQ-069",
+      "depth": "partial",
+      "note": "The part in this area was seen; its tests were not checked."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "All product code and the first test module; not the second test module at the end."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "All product code; its tests not."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Product code."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "macOS and Linux."
+    },
+    {
+      "module": "src/lifecycle.rs",
+      "depth": "partial",
+      "note": "Lines 1-193."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "partial",
+      "note": "Lines 1-920: verification, trust store and rotation."
+    },
+    {
+      "module": "src/legacy/cutover.rs",
+      "depth": "full",
+      "note": "Product code."
+    },
+    {
+      "module": "src/legacy/import.rs",
+      "depth": "partial",
+      "note": "From line 230; the type definitions before it only in part."
+    },
+    {
+      "module": "src/legacy/adapter.rs, protocol.rs, share.rs, writer.rs",
+      "depth": "full",
+      "note": "Product code, one pass."
+    },
+    {
+      "module": "src/legacy/inventory.rs",
+      "depth": "not_read",
+      "note": "Not read."
+    },
+    {
+      "module": "src/server/check.rs, src/server/shutdown.rs",
+      "depth": "full",
+      "note": "Read."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Read."
+    },
+    {
+      "module": "scripts/release.py",
+      "depth": "partial",
+      "note": "Installer rendering, build, keys and rotation."
+    },
+    {
+      "module": "scripts/verify.py",
+      "depth": "full",
+      "note": "Read."
+    },
+    {
+      "module": "scripts/host_pilot.py, sprint_workflow.py, sync_agent_skills.py",
+      "depth": "not_read",
+      "note": "Not read."
+    },
+    {
+      "module": ".github/workflows/",
+      "depth": "full",
+      "note": "release.yml and preview.yml."
+    },
+    {
+      "module": "Cargo.toml, deny.toml, build.rs",
+      "depth": "full",
+      "note": "Read."
+    },
+    {
+      "module": "Cargo.lock",
+      "depth": "partial",
+      "note": "Sources only: every package with a source comes from crates.io; two packages looked up."
+    },
+    {
+      "module": "web/package-lock.json",
+      "depth": "partial",
+      "note": "Every resolved address is on registry.npmjs.org; versions not reviewed."
+    },
+    {
+      "module": "docs/publishing.md",
+      "depth": "full",
+      "note": "Read."
+    },
+    {
+      "module": "docs/release/",
+      "depth": "partial",
+      "note": "Beginning of the candidate record and the lines about updates only."
+    },
+    {
+      "module": "tests/self_update.rs, tests/installer.rs",
+      "depth": "partial",
+      "note": "The rotation, trust and update tests only."
+    },
+    {
+      "module": "tests/deploy.rs, tests/backup.rs, tests/test_release.py",
+      "depth": "not_read",
+      "note": "Not read, so whether the tests for backup, deploy and release-script fixes can fail was not checked."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "partial",
+      "note": "Only searched for its lease handling."
+    },
+    {
+      "module": "src/cli.rs, src/tui.rs",
+      "depth": "partial",
+      "note": "Only the update commands."
+    }
+  ],
+  "checks_run": [
+    "Read and searched the checkout with sed, grep, find and similar commands.",
+    "Listed the package sources in Cargo.lock and web/package-lock.json by search.",
+    "Parsed this report and checked its keys and allowed values against schema.json with a short script."
+  ],
+  "limitations": [
+    "Nothing was built or run: no test, installer, updater, workflow or audit. 'Confirmed' means that the complete path was traced in the code.",
+    "For most earlier findings the code of the fix was checked, but not whether its regression test can fail; only the rotation and installer trust tests were examined for that.",
+    "Files marked partial or not_read in `coverage` may hold defects that this pass did not see.",
+    "The code was read in one long session, partly from notes on the earlier part."
+  ],
+  "release_blockers": []
+}

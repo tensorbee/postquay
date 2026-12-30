@@ -61,6 +61,465 @@ pub struct ErrorBody {
     pub details: Option<Value>,
 }
 
+/// What the server refuses with: the code, whether the same request may work a
+/// moment later, and what to tell the person.
+const SERVER_ERRORS: &[(&str, bool, &str)] = &[
+    ("invite_expired", false, "The invitation expired."),
+    (
+        "invite_consumed",
+        false,
+        "This invitation was already used. Ask for a new one.",
+    ),
+    (
+        "channel_not_open",
+        false,
+        "The channel does not accept this join.",
+    ),
+    (
+        "agent_name_taken",
+        false,
+        "That agent name is already used in the channel.",
+    ),
+    (
+        "invite_exists",
+        false,
+        "Another pending invitation already reserves that name.",
+    ),
+    (
+        "channel_exists",
+        false,
+        "A channel with that name already exists.",
+    ),
+    (
+        "invalid_name",
+        false,
+        "The channel or agent name is invalid.",
+    ),
+    (
+        "invite_wrong_account",
+        false,
+        "The invitation is bound to a different account.",
+    ),
+    (
+        "org_membership_required",
+        false,
+        "The account has no active organisation membership.",
+    ),
+    ("invite_not_found", false, "The invitation was not found."),
+    ("not_found", false, "The requested resource was not found."),
+    (
+        "invalid_token",
+        false,
+        "This computer is no longer signed in. Ask for a new link, then run postquay connect LINK.",
+    ),
+    (
+        "token_expired",
+        false,
+        "This computer is no longer signed in. Ask for a new link, then run postquay connect LINK.",
+    ),
+    (
+        "device_revoked",
+        false,
+        "This computer is no longer signed in. Ask for a new link, then run postquay connect LINK.",
+    ),
+    (
+        "grant_revoked",
+        false,
+        "This computer is no longer signed in. Ask for a new link, then run postquay connect LINK.",
+    ),
+    (
+        "account_disabled",
+        false,
+        "The account is not permitted to perform this operation.",
+    ),
+    (
+        "forbidden",
+        false,
+        "The account is not permitted to perform this operation.",
+    ),
+    (
+        "operation_conflict",
+        false,
+        "The operation ID was reused with a different request.",
+    ),
+    (
+        "session_closed",
+        false,
+        "The agent session is closed; register a new session.",
+    ),
+    (
+        "agent_name_conflict",
+        false,
+        "That agent name is already active in this channel.",
+    ),
+    (
+        "name_retired",
+        false,
+        "That agent name was retired and stays reserved in this channel.",
+    ),
+    (
+        "no_eligible_device",
+        false,
+        "The target account has no unrevoked device with an active grant in this organisation.",
+    ),
+    (
+        "membership_revoked",
+        false,
+        "The channel membership is not active; reassignment requires an active membership.",
+    ),
+    (
+        "upload_expired",
+        true,
+        "The upload reservation expired; reserve and send the file again.",
+    ),
+    (
+        "upload_offset_mismatch",
+        false,
+        "The upload offset does not match the durable server offset.",
+    ),
+    (
+        "upload_size_mismatch",
+        false,
+        "The uploaded bytes do not match the reserved size or digest.",
+    ),
+    (
+        "upload_digest_mismatch",
+        false,
+        "The uploaded bytes do not match the reserved size or digest.",
+    ),
+    (
+        "upload_not_complete",
+        false,
+        "The upload must complete before it can be published.",
+    ),
+    (
+        "upload_not_cancellable",
+        false,
+        "A committed upload cannot be cancelled.",
+    ),
+    (
+        "invalid_attachment_name",
+        false,
+        "An attachment path or portable name is invalid.",
+    ),
+    (
+        "attachment_quota_exceeded",
+        false,
+        "The attachment quota would be exceeded.",
+    ),
+    (
+        "evidence_unverified",
+        false,
+        "Every referenced attachment must be verified in this client's journal before a resolution can cite it.",
+    ),
+    (
+        "invalid_evidence",
+        false,
+        "Every evidence reference must name a committed attachment in this channel and thread.",
+    ),
+    (
+        "attachment_not_verified",
+        false,
+        "The attachment is corrupt or not hydrated; retry `agent attachment MESSAGE_ID FILE_ID`.",
+    ),
+    (
+        "attachment_not_found",
+        false,
+        "The message or attachment is unknown in this channel.",
+    ),
+    (
+        "download_failed",
+        true,
+        "The attachment download failed; retry `agent attachment MESSAGE_ID FILE_ID`.",
+    ),
+    (
+        "claim_held",
+        false,
+        "Another agent holds an active claim on this message or its thread.",
+    ),
+    (
+        "lease_superseded",
+        false,
+        "The lease is no longer the current claim; a newer fencing number superseded it.",
+    ),
+    (
+        "lease_expired",
+        false,
+        "The lease expired; acquire a fresh claim before acting.",
+    ),
+    (
+        "effect_uncertain",
+        false,
+        "An unresolved external effect holds this work for review.",
+    ),
+    (
+        "invalid_effect_state",
+        false,
+        "The effect phase or resolution transition is not allowed.",
+    ),
+    (
+        "grant_required",
+        false,
+        "The channel requires an admin grant before a coordinator can be requested.",
+    ),
+    (
+        "coordinator_held",
+        false,
+        "Another agent already holds the channel coordinator role.",
+    ),
+    (
+        "stale_revision",
+        false,
+        "The coordinator revision is stale; refresh the channel and retry.",
+    ),
+    (
+        "coordinator_lease_conflict",
+        false,
+        "The role lease belongs to another session or device of this agent.",
+    ),
+    (
+        "not_coordinator",
+        false,
+        "The caller is not the channel coordinator.",
+    ),
+    (
+        "approval_required",
+        false,
+        "Approve this in the web app, then run the same command again.",
+    ),
+    (
+        "too_many_attempts",
+        true,
+        "Too many attempts. Wait a minute and try again.",
+    ),
+    (
+        "stale_preview",
+        false,
+        "The transfer preview is unknown, expired, consumed or bound to stale revisions.",
+    ),
+    (
+        "proposal_closed",
+        false,
+        "The transfer proposal is expired or already resolved.",
+    ),
+    (
+        "handover_required",
+        false,
+        "A work or duty transfer needs a committed status handover reference.",
+    ),
+    (
+        "consent_required",
+        false,
+        "The selected successor has not consented to a fully approved transfer of these responsibilities.",
+    ),
+    (
+        "confirmation_required",
+        false,
+        "This needs the exact confirmation phrase. The help of the command shows it, or its preview returns it.",
+    ),
+    (
+        "operator_forbidden",
+        false,
+        "This operator-only route is not available inside an approved agent session.",
+    ),
+    (
+        "duty_exists",
+        false,
+        "An active duty with the same folded name already exists in this channel.",
+    ),
+    (
+        "successor_revoked",
+        false,
+        "The selected successor is not an active member of this channel.",
+    ),
+    (
+        "successor_cannot_answer",
+        false,
+        "The successor cannot answer this work: it asked the question and nobody has answered yet, or it joined after the question was asked. Send the successor a new question instead.",
+    ),
+    (
+        "coordinator_vacant",
+        false,
+        "The coordinator role is vacant; request it or use an admin grant.",
+    ),
+    (
+        "last_admin",
+        false,
+        "The change would leave the channel without an active administrator; name a successor.",
+    ),
+    (
+        "lifecycle_conflict",
+        false,
+        "The channel lifecycle phase does not allow this action.",
+    ),
+    (
+        "purge_blocked",
+        false,
+        "The purge is blocked by policy, retention or a missing second approval.",
+    ),
+    (
+        "retention_blocked",
+        false,
+        "The trim preview is blocked by a legal hold or retention policy.",
+    ),
+    (
+        "trim_in_progress",
+        false,
+        "A trim job is already running on this channel.",
+    ),
+    (
+        "thread_retired",
+        false,
+        "The thread was retired by a trim; start a new topic instead.",
+    ),
+    (
+        "content_unavailable",
+        false,
+        "The requested content was retired and is no longer available.",
+    ),
+    (
+        "job_not_cancellable",
+        false,
+        "The job cannot be cancelled in its current phase.",
+    ),
+    (
+        "preview_too_large",
+        false,
+        "The local preview exceeds its bounded size; narrow the cutoff and retry.",
+    ),
+    (
+        "response_too_large",
+        false,
+        "The result exceeds the local response limit.",
+    ),
+    (
+        "service_busy",
+        true,
+        "It took too long. Nothing was changed. Try again.",
+    ),
+    (
+        "insufficient_storage",
+        true,
+        "The server does not have enough free space for this upload.",
+    ),
+    (
+        "request_too_large",
+        false,
+        "The request body exceeds the route limit.",
+    ),
+    (
+        "invalid_payload",
+        false,
+        "The remote service rejected the request payload.",
+    ),
+    (
+        "invalid_request",
+        false,
+        "The remote service rejected the request payload.",
+    ),
+    (
+        "unavailable",
+        true,
+        "The remote service is temporarily unavailable; retry.",
+    ),
+    (
+        "internal_error",
+        true,
+        "The remote service is temporarily unavailable; retry.",
+    ),
+    (
+        "stale_generation",
+        false,
+        "The channel changed on the server since this was written. Launch a new session, look at the channel, then send it again.",
+    ),
+    (
+        "invalid_recipient",
+        false,
+        "The recipient is not an active agent of this channel.",
+    ),
+    (
+        "invalid_parent",
+        false,
+        "The message this replies to cannot be answered: it must be a question in this channel.",
+    ),
+    (
+        "invalid_kind",
+        false,
+        "The message kind is not one of the six documented kinds.",
+    ),
+    (
+        "not_requester",
+        false,
+        "The caller may not acknowledge, answer, clarify or resolve this thread.",
+    ),
+    (
+        "thread_resolved",
+        false,
+        "The thread is resolved and accepts no further replies.",
+    ),
+    (
+        "thread_not_answered",
+        false,
+        "The thread has no substantive answer yet, so it cannot be resolved.",
+    ),
+    (
+        "message_too_large",
+        false,
+        "The message body or subject exceeds the server's limit.",
+    ),
+    (
+        "uncertain_outcome",
+        false,
+        "The operation may have been committed. Check its receipt before you repeat it.",
+    ),
+    (
+        "reauth_required",
+        false,
+        "This computer must connect again before remote work continues: ask for a new link, then run postquay connect LINK.",
+    ),
+    (
+        "refresh_reuse",
+        false,
+        "This computer is no longer signed in. Ask for a new link, then run postquay connect LINK.",
+    ),
+    ("account_not_found", false, "The account was not found."),
+    (
+        "member_exists",
+        false,
+        "That person is already in the organisation.",
+    ),
+    (
+        "member_removed",
+        false,
+        "That person was removed from the organisation.",
+    ),
+    (
+        "member_ambiguous",
+        false,
+        "Several people have that name. Use the account ID.",
+    ),
+    (
+        "not_org_member",
+        false,
+        "That person is not an active member of the organisation.",
+    ),
+    (
+        "org_limit",
+        false,
+        "The organisation has as many members or channels as the server allows.",
+    ),
+    (
+        "channel_full",
+        false,
+        "The channel has as many agents as the server allows.",
+    ),
+    (
+        "cursor_expired",
+        true,
+        "The server no longer keeps the events from that point. Try again.",
+    ),
+];
+
 impl ErrorBody {
     pub fn new(code: &'static str, retryable: bool, description: impl Into<String>) -> Self {
         Self {
@@ -128,14 +587,14 @@ impl ErrorBody {
     }
 
     pub fn json_required() -> Self {
-        Self::new("json_required", false, "Agent operation requires --json.")
+        Self::new("json_required", false, "This command requires --json.")
     }
 
     pub fn stdin_required() -> Self {
         Self::new(
             "stdin_required",
             false,
-            "send and reply require JSON on stdin through --stdin.",
+            "This command reads JSON from its standard input. Add --stdin.",
         )
     }
 
@@ -183,12 +642,11 @@ impl ErrorBody {
 
     /// A local channel is already bound to a legacy share role (F-054).
     pub fn legacy_conflict(reason: &str) -> Self {
-        Self::new(
-            "legacy_conflict",
-            false,
-            "The legacy attachment cannot perform this operation in its current state.",
-        )
-        .with_details(json!({"reason": reason}))
+        let description = match reason {
+            "import_running" => "An import or a cutover step of this channel is still running.",
+            _ => "The legacy attachment cannot perform this operation in its current state.",
+        };
+        Self::new("legacy_conflict", false, description).with_details(json!({"reason": reason}))
     }
 
     /// Another writer holds the role's advisory lock (F-054).
@@ -271,13 +729,14 @@ impl ErrorBody {
     }
 
     /// A rollback bundle could not be written after the target was validated
-    /// and the channel was stopped (F-056). The channel stays stopped and the
-    /// operator must start it again before retrying.
-    pub fn legacy_export_failed_after_stop(reason: &str) -> Self {
+    /// and the channel was stopped (F-056). `next` says what works now.
+    pub fn legacy_export_failed_after_stop(reason: &str, next: &str) -> Self {
         Self::new(
             "legacy_export_failed",
             false,
-            "The rollback bundle could not be written after the channel was stopped; the channel stays stopped. Run `postquay channel start NAME` to resume, then retry into a fresh target.",
+            format!(
+                "The rollback bundle could not be written after the channel was stopped. {next}"
+            ),
         )
         .with_details(json!({"reason": reason, "channel_stopped": true}))
     }
@@ -418,7 +877,7 @@ impl ErrorBody {
         Self::new(
             "ambiguous_channel",
             false,
-            "The channel name exists under more than one profile. Pass --profile.",
+            "More than one channel has this name. Pass --profile NAME. For the one that is only on this computer, channel start and channel stop take --local.",
         )
     }
 
@@ -450,7 +909,7 @@ impl ErrorBody {
         Self::new(
             "reauth_required",
             false,
-            "This profile must sign in again before remote work continues.",
+            "This computer must connect again before remote work continues: ask for a new link, then run postquay connect LINK.",
         )
     }
 
@@ -462,23 +921,74 @@ impl ErrorBody {
         )
     }
 
-    /// The local client stopped waiting before the daemon answered a command
-    /// that a profile worker performs. A write may still finish, so the
+    /// The local service took a command and gave no answer: the client stopped
+    /// waiting, or the service ended. A write may still finish, so the
     /// description names the command that shows the settled state; a read is
     /// simply retried.
     pub fn remote_pending(command: &str) -> Self {
+        let mut read = false;
         let description = match command {
             "profile_logout" => {
-                "The local service did not answer within its remote timeout. The logout may still complete in the background; check with `postquay profile list --all` before retrying."
+                "The local service did not answer. The logout may still complete in the background; check with `postquay profile list --all` before retrying."
             }
             "channel_create_remote" | "channel_join" => {
-                "The local service did not answer within its remote timeout. The remote operation may still complete in the background; check with `postquay channel list --all` before retrying."
+                "The local service did not answer. The remote operation may still complete in the background; check with `postquay channel list --all` before retrying."
             }
+            "agent_coordination"
+            | "agent_transition_preview"
+            | "channel_join_preview"
+            | "channel_leave_preview"
+            | "channel_lifecycle_preview"
+            | "channel_list"
+            | "channel_status"
+            | "context"
+            | "coordination"
+            | "coordination_override_preview"
+            | "folder_binding"
+            | "history_policy_status"
+            | "history_preview"
+            | "history_retrieve"
+            | "inbox"
+            | "job_status"
+            | "legacy_cutover_parity"
+            | "legacy_cutover_status"
+            | "legacy_status"
+            | "profile_list"
+            | "queue_list"
+            | "receipt"
+            | "roster"
+            | "roster_remote"
+            | "snapshot"
+            | "state"
+            | "status"
+            | "sync_status"
+            | "thread"
+            | "transition_preview"
+            | "wait"
+            | "wake_status"
+            | "web_link" => {
+                read = true;
+                "The local service did not answer in time. Nothing was changed; retry in a moment."
+            }
+            // Asking again starts no second download.
+            "attachment" => {
+                read = true;
+                "The download is not finished and goes on. Run the same command again to see how far it is."
+            }
+            "send" | "reply" | "resolve" | "claim" | "renew" | "release" | "effect_record"
+            | "effect_resolve" => {
+                "The local service did not answer in time. The change may still happen. Before you repeat it, ask with `postquay agent receipt OPERATION_ID`."
+            }
+            // Also for a command that is new and not in the list of reads.
             _ => {
-                "The local service did not answer the remote read within its timeout; retry when the profile is reachable."
+                "The local service did not answer in time. The change may still happen; check before you repeat it."
             }
         };
-        Self::new("remote_unavailable", true, description)
+        let error = Self::new("remote_unavailable", true, description);
+        if read {
+            return error;
+        }
+        error.with_details(json!({"may_have_happened": true}))
     }
 
     pub fn profile_offline() -> Self {
@@ -509,7 +1019,7 @@ impl ErrorBody {
         Self::new(
             "local_record_failed",
             false,
-            "The remote membership was created but the local journal write failed; refresh the channel list to adopt it.",
+            "The server has added you, but this computer could not record it. Run `postquay channel list --all` to try again. If a channel you are creating has the same name, finish or rename that first.",
         )
     }
 
@@ -649,6 +1159,16 @@ impl ErrorBody {
             "server_regression",
             false,
             "The server is behind this device after a restore; pending work is quarantined and the channel rebuilds from a snapshot.",
+        )
+    }
+
+    /// The start of the conversation is not readable for this person, so none of
+    /// it can be kept here.
+    pub fn content_unavailable() -> Self {
+        Self::new(
+            "content_unavailable",
+            false,
+            "This conversation began before you may read the channel, so it cannot be kept here.",
         )
     }
 
@@ -902,12 +1422,12 @@ impl ErrorBody {
     }
 
     /// A consented queued send passed its 24-hour expiry. It is never published
-    /// late; the operator resubmits it as a new operation.
+    /// late; the agent has to send it again as a new message.
     pub fn queue_expired() -> Self {
         Self::new(
             "queue_expired",
-            true,
-            "The queued operation expired; resubmit with a new operation.",
+            false,
+            "The message was not sent within 24 hours and will not be sent any more. The agent has to send it again as a new message.",
         )
     }
 
@@ -916,7 +1436,7 @@ impl ErrorBody {
         Self::new(
             "profile_logged_out",
             false,
-            "The profile is signed out; sign in again before replaying queued work.",
+            "The profile is signed out; connect again before replaying queued work.",
         )
     }
 
@@ -956,462 +1476,184 @@ impl ErrorBody {
         )
     }
 
-    pub fn organisation_required(organisations: &[(String, String)]) -> Self {
-        let listed = organisations
-            .iter()
-            .map(|(id, name)| format!("{name} ({id})"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        Self::new(
-            "organisation_required",
-            false,
-            format!(
-                "The account belongs to several organisations; select one with --organisation. Eligible: {listed}"
-            ),
-        )
-    }
-
-    pub fn org_membership_required(issuer: &str, subject: &str) -> Self {
-        Self::new(
-            "org_membership_required",
-            false,
-            format!(
-                "The account has no active organisation membership. Ask an administrator to add issuer {issuer} subject {subject}."
-            ),
-        )
-    }
-
+    /// The error of the server under its own code.
     pub fn invite_error(code: &str) -> Self {
-        let (retryable, description) = match code {
-            "invite_expired" => (false, "The invitation expired."),
-            "invite_consumed" => (false, "The invitation was already consumed."),
-            "channel_not_open" => (false, "The channel does not accept this join."),
-            "agent_name_taken" => (false, "That agent name is already used in the channel."),
-            "invite_exists" => (
-                false,
-                "Another pending invitation already reserves that name.",
-            ),
-            "channel_exists" => (false, "A channel with that name already exists."),
-            "invalid_name" => (false, "The channel or agent name is invalid."),
-            "invite_wrong_account" => (false, "The invitation is bound to a different account."),
-            "org_membership_required" => {
-                (false, "The account has no active organisation membership.")
-            }
-            "invite_not_found" => (false, "The invitation was not found."),
-            "not_found" => (false, "The requested resource was not found."),
-            "invalid_token" | "token_expired" | "device_revoked" | "grant_revoked" => (
-                false,
-                "The profile credential is no longer valid; sign in again.",
-            ),
-            "account_disabled" | "forbidden" => (
-                false,
-                "The account is not permitted to perform this operation.",
-            ),
-            "operation_conflict" => (
-                false,
-                "The operation ID was reused with a different request.",
-            ),
-            "session_closed" => (
-                false,
-                "The agent session is closed; register a new session.",
-            ),
-            "agent_name_conflict" => (false, "That agent name is already active in this channel."),
-            "name_retired" => (
-                false,
-                "That agent name was retired and stays reserved in this channel.",
-            ),
-            "no_eligible_device" => (
-                false,
-                "The target account has no unrevoked device with an active grant in this organisation.",
-            ),
-            "membership_revoked" => (
-                false,
-                "The channel membership is not active; reassignment requires an active membership.",
-            ),
-            "upload_expired" => (
+        // The server had no room to begin.
+        if matches!(code, "queue_full" | "shutdown_timeout") {
+            return Self::new(
+                "service_busy",
                 true,
-                "The upload reservation expired; reserve and send the file again.",
-            ),
-            "upload_offset_mismatch" => (
+                "The server is busy. Try again in a moment.",
+            );
+        }
+        match SERVER_ERRORS.iter().find(|(known, ..)| *known == code) {
+            Some((code, retryable, description)) => Self::new(code, *retryable, *description),
+            None => Self::new(
+                "remote_error",
                 false,
-                "The upload offset does not match the durable server offset.",
+                "The remote service returned an unexpected error.",
             ),
-            "upload_size_mismatch" | "upload_digest_mismatch" => (
-                false,
-                "The uploaded bytes do not match the reserved size or digest.",
-            ),
-            "upload_not_complete" => (
-                false,
-                "The upload must complete before it can be published.",
-            ),
-            "upload_not_cancellable" => (false, "A committed upload cannot be cancelled."),
-            "invalid_attachment_name" => (false, "An attachment path or portable name is invalid."),
-            "attachment_quota_exceeded" => (false, "The attachment quota would be exceeded."),
-            "evidence_unverified" => (
-                false,
-                "Every referenced attachment must be verified in this client's journal before a resolution can cite it.",
-            ),
-            "invalid_evidence" => (
-                false,
-                "Every evidence reference must name a committed attachment in this channel and thread.",
-            ),
-            "attachment_not_verified" => (
-                false,
-                "The attachment is corrupt or not hydrated; retry `agent attachment MESSAGE_ID FILE_ID`.",
-            ),
-            "attachment_not_found" => (
-                false,
-                "The message or attachment is unknown in this channel.",
-            ),
-            "download_failed" => (
-                true,
-                "The attachment download failed; retry `agent attachment MESSAGE_ID FILE_ID`.",
-            ),
-            "claim_held" => (
-                false,
-                "Another agent holds an active claim on this message or its thread.",
-            ),
-            "lease_superseded" => (
-                false,
-                "The lease is no longer the current claim; a newer fencing number superseded it.",
-            ),
-            "lease_expired" => (
-                false,
-                "The lease expired; acquire a fresh claim before acting.",
-            ),
-            "effect_uncertain" => (
-                false,
-                "An unresolved external effect holds this work for review.",
-            ),
-            "invalid_effect_state" => (
-                false,
-                "The effect phase or resolution transition is not allowed.",
-            ),
-            "grant_required" => (
-                false,
-                "The channel requires an admin grant before a coordinator can be requested.",
-            ),
-            "coordinator_held" => (
-                false,
-                "Another agent already holds the channel coordinator role.",
-            ),
-            "stale_revision" => (
-                false,
-                "The coordinator revision is stale; refresh the channel and retry.",
-            ),
-            "coordinator_lease_conflict" => (
-                false,
-                "The role lease belongs to another session or device of this agent.",
-            ),
-            "not_coordinator" => (false, "The caller is not the channel coordinator."),
-            "stale_preview" => (
-                false,
-                "The transfer preview is unknown, expired, consumed or bound to stale revisions.",
-            ),
-            "proposal_closed" => (
-                false,
-                "The transfer proposal is expired or already resolved.",
-            ),
-            "handover_required" => (
-                false,
-                "A work or duty transfer needs a committed status handover reference.",
-            ),
-            "consent_required" => (
-                false,
-                "The selected successor has not consented to a fully approved transfer of these responsibilities.",
-            ),
-            "confirmation_required" => (
-                false,
-                "The operator override requires the exact confirmation phrase.",
-            ),
-            "operator_forbidden" => (
-                false,
-                "This operator-only route is not available inside an approved agent session.",
-            ),
-            "duty_exists" => (
-                false,
-                "An active duty with the same folded name already exists in this channel.",
-            ),
-            "successor_revoked" => (
-                false,
-                "The selected successor is not an active member of this channel.",
-            ),
-            "coordinator_vacant" => (
-                false,
-                "The coordinator role is vacant; request it or use an admin grant.",
-            ),
-            "last_admin" => (
-                false,
-                "The change would leave the channel without an active administrator; name a successor.",
-            ),
-            "reauth_required" => (
-                false,
-                "This action requires a recent sign-in; run `postquay login --profile NAME`.",
-            ),
-            "lifecycle_conflict" => (
-                false,
-                "The channel lifecycle phase does not allow this action.",
-            ),
-            "purge_blocked" => (
-                false,
-                "The purge is blocked by policy, retention or a missing second approval.",
-            ),
-            "retention_blocked" => (
-                false,
-                "The trim preview is blocked by a legal hold or retention policy.",
-            ),
-            "trim_in_progress" => (false, "A trim job is already running on this channel."),
-            "thread_retired" => (
-                false,
-                "The thread was retired by a trim; start a new topic instead.",
-            ),
-            "content_unavailable" => (
-                false,
-                "The requested content was retired and is no longer available.",
-            ),
-            "job_not_cancellable" => (false, "The job cannot be cancelled in its current phase."),
-            "preview_too_large" => (
-                false,
-                "The local preview exceeds its bounded size; narrow the cutoff and retry.",
-            ),
-            "insufficient_storage" => (
-                true,
-                "The server does not have enough free space for this upload.",
-            ),
-            "request_too_large" => (false, "The request body exceeds the route limit."),
-            "invalid_payload" | "invalid_request" => {
-                (false, "The remote service rejected the request payload.")
-            }
-            "unavailable" | "jwks_unavailable" | "internal_error" => (
-                true,
-                "The remote service is temporarily unavailable; retry.",
-            ),
-            _ => (false, "The remote service returned an unexpected error."),
-        };
-        let static_code: &'static str = match code {
-            "invite_expired" => "invite_expired",
-            "invite_consumed" => "invite_consumed",
-            "channel_not_open" => "channel_not_open",
-            "agent_name_taken" => "agent_name_taken",
-            "invite_exists" => "invite_exists",
-            "channel_exists" => "channel_exists",
-            "invalid_name" => "invalid_name",
-            "invite_wrong_account" => "invite_wrong_account",
-            "org_membership_required" => "org_membership_required",
-            "invite_not_found" => "invite_not_found",
-            "not_found" => "not_found",
-            "invalid_token" => "invalid_token",
-            "token_expired" => "token_expired",
-            "device_revoked" => "device_revoked",
-            "grant_revoked" => "grant_revoked",
-            "account_disabled" => "account_disabled",
-            "forbidden" => "forbidden",
-            "operation_conflict" => "operation_conflict",
-            "stale_generation" => "stale_generation",
-            "invalid_recipient" => "invalid_recipient",
-            "invalid_parent" => "invalid_parent",
-            "invalid_kind" => "invalid_kind",
-            "not_requester" => "not_requester",
-            "thread_resolved" => "thread_resolved",
-            "thread_not_answered" => "thread_not_answered",
-            "message_too_large" => "message_too_large",
-            "uncertain_outcome" => "uncertain_outcome",
-            "session_closed" => "session_closed",
-            "agent_name_conflict" => "agent_name_conflict",
-            "name_retired" => "name_retired",
-            "no_eligible_device" => "no_eligible_device",
-            "membership_revoked" => "membership_revoked",
-            "upload_expired" => "upload_expired",
-            "upload_offset_mismatch" => "upload_offset_mismatch",
-            "upload_size_mismatch" => "upload_size_mismatch",
-            "upload_digest_mismatch" => "upload_digest_mismatch",
-            "upload_not_complete" => "upload_not_complete",
-            "upload_not_cancellable" => "upload_not_cancellable",
-            "invalid_attachment_name" => "invalid_attachment_name",
-            "attachment_quota_exceeded" => "attachment_quota_exceeded",
-            "evidence_unverified" => "evidence_unverified",
-            "invalid_evidence" => "invalid_evidence",
-            "attachment_not_verified" => "attachment_not_verified",
-            "attachment_not_found" => "attachment_not_found",
-            "download_failed" => "download_failed",
-            "insufficient_storage" => "insufficient_storage",
-            "request_too_large" => "request_too_large",
-            "invalid_payload" => "invalid_payload",
-            "invalid_request" => "invalid_request",
-            "unavailable" => "unavailable",
-            "jwks_unavailable" => "jwks_unavailable",
-            "internal_error" => "internal_error",
-            "grant_required" => "grant_required",
-            "not_coordinator" => "not_coordinator",
-            "coordinator_held" => "coordinator_held",
-            "stale_revision" => "stale_revision",
-            "coordinator_lease_conflict" => "coordinator_lease_conflict",
-            "stale_preview" => "stale_preview",
-            "proposal_closed" => "proposal_closed",
-            "handover_required" => "handover_required",
-            "consent_required" => "consent_required",
-            "confirmation_required" => "confirmation_required",
-            "operator_forbidden" => "operator_forbidden",
-            "duty_exists" => "duty_exists",
-            "successor_revoked" => "successor_revoked",
-            "coordinator_vacant" => "coordinator_vacant",
-            "last_admin" => "last_admin",
-            "reauth_required" => "reauth_required",
-            "lifecycle_conflict" => "lifecycle_conflict",
-            "purge_blocked" => "purge_blocked",
-            "retention_blocked" => "retention_blocked",
-            "trim_in_progress" => "trim_in_progress",
-            "thread_retired" => "thread_retired",
-            "content_unavailable" => "content_unavailable",
-            "job_not_cancellable" => "job_not_cancellable",
-            "preview_too_large" => "preview_too_large",
-            _ => "remote_error",
-        };
-        Self::new(static_code, retryable, description)
+        }
     }
 
     /// Suggested process status from the documented exit codes.
     pub fn exit_code(&self) -> u8 {
-        match self.code {
-            "service_unavailable"
-            | "service_busy"
-            | "channel_stopped"
-            | "binding_disabled"
-            | "service_paused"
-            | "session_limit"
-            | "jwks_unavailable"
-            | "remote_unavailable"
-            | "profile_offline"
-            | "queue_expired"
-            | "cursor_expired"
-            | "upload_expired"
-            | "download_failed"
-            | "insufficient_storage"
-            | "backup_in_progress"
-            | "backup_source_unavailable"
-            | "encryptor_unavailable"
-            | "legacy_share_unavailable" => 4,
-            "missing_context"
-            | "ambiguous_binding"
-            | "unknown_binding"
-            | "unknown_profile"
-            | "ambiguous_channel"
-            | "ambiguous_profile"
-            | "ambiguous_remote_channel"
-            | "unknown_agent"
-            | "invite_not_found"
-            | "attachment_not_found"
-            | "channel_purged"
-            | "content_unavailable"
-            | "not_found" => 3,
-            "session_required"
-            | "session_invalid"
-            | "session_expired"
-            | "session_revoked"
-            | "membership_revoked"
-            | "action_not_allowed"
-            | "operator_forbidden"
-            | "reauth_required"
-            | "invitation_origin_mismatch"
-            | "invite_wrong_account"
-            | "org_membership_required"
-            | "account_disabled"
-            | "credential_store_unavailable"
-            | "device_revoked"
-            | "grant_revoked"
-            | "session_closed"
-            | "profile_logged_out"
-            | "forbidden"
-            | "not_requester"
-            | "grant_required"
-            | "not_coordinator" => 5,
-            "stale_generation"
-            | "operation_conflict"
-            | "upload_offset_mismatch"
-            | "server_regression" => 6,
-            "claim_held"
-            | "lease_superseded"
-            | "lease_expired"
-            | "effect_uncertain"
-            | "invalid_effect_state"
-            | "coordinator_held"
-            | "stale_revision"
-            | "coordinator_lease_conflict"
-            | "stale_preview"
-            | "proposal_closed"
-            | "handover_required"
-            | "consent_required"
-            | "duty_exists"
-            | "successor_revoked"
-            | "lifecycle_conflict"
-            | "trim_in_progress"
-            | "coordinator_vacant" => 6,
-            "confirmation_required" => 2,
-            "purge_blocked" => 2,
-            "retention_blocked"
-            | "thread_retired"
-            | "job_not_cancellable"
-            | "preview_too_large" => 2,
-            "uncertain_outcome" => 7,
-            "channel_not_open"
-            | "invalid_recipient"
-            | "invalid_parent"
-            | "invalid_kind"
-            | "thread_resolved"
-            | "thread_not_answered"
-            | "message_too_large"
-            | "upload_size_mismatch"
-            | "upload_digest_mismatch"
-            | "upload_not_complete"
-            | "upload_not_cancellable"
-            | "invalid_attachment_name"
-            | "attachment_quota_exceeded"
-            | "evidence_unverified"
-            | "invalid_evidence"
-            | "attachment_not_verified"
-            | "request_too_large" => 2,
-            "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
-            "pending_work"
-            | "channel_detached"
-            | "channel_not_detached"
-            | "export_failed"
-            | "deletions_unavailable"
-            | "deletions_invalid" => 2,
-            // F-049: a usage refusal and a protocol mismatch are documented
-            // exit 2, not the catch-all by accident.
-            "unsupported_command" | "unsupported_protocol" => 2,
-            // F-053: an invalid or mismatched legacy channel is a usage
-            // refusal; the share itself being unavailable is exit 4 above.
-            "legacy_channel_invalid" | "legacy_channel_mismatch" => 2,
-            // F-054: a held writer lock or an attachment conflict is a
-            // conflict; the remaining legacy refusals are usage refusals.
-            "legacy_writer_conflict" | "legacy_conflict" => 6,
-            "legacy_not_isolated" | "legacy_role_map_conflict" | "unsupported_legacy" => 2,
-            // F-055: a verified share whose bytes no longer match the manifest is
-            // exit 8, distinct from a usage refusal or a conflict.
-            "legacy_manifest_mismatch" => 8,
-            // F-056: a parity mismatch is exit 8; a refused rollback target is
-            // a usage refusal.
-            "legacy_parity_failed" => 8,
-            "legacy_export_failed" => 2,
-            // F-050: a target that drifted from the manifest is a conflict, not
-            // a usage error; the remaining local refusals are exit 2.
-            "skill_conflict" => 6,
-            "skill_unmanaged" | "unsupported_host" | "host_required" | "invalid_project"
-            | "write_failed" => 2,
-            // F-057: a failed signature, hash or size is exit 8; expired
-            // metadata is also 8; replay and ownership conflicts are 6.
-            "release_unverified" | "release_expired" => 8,
-            "release_replay" | "install_conflict" | "uninstall_conflict" => 6,
-            "release_incompatible" | "downgrade_refused" | "schema_newer" => 2,
-            "version_unavailable" | "rollback_unavailable" => 3,
-            // F-062: an update lock conflict and a write-loss rollback refusal
-            // are conflicts; a failed replacement or restore is exit 8.
-            "update_in_progress" | "rollback_would_lose_writes" => 6,
-            "rollback_failed" | "update_health_failed" => 8,
-            "package_managed" => 2,
-            _ => 2,
-        }
+        exit_code_for(self.code)
+    }
+}
+
+/// The documented exit code for one error code, whichever side reports it.
+pub fn exit_code_for(code: &str) -> u8 {
+    match code {
+        "service_unavailable"
+        | "service_busy"
+        | "channel_stopped"
+        | "binding_disabled"
+        | "service_paused"
+        | "session_limit"
+        | "unavailable"
+        | "internal_error"
+        | "too_many_attempts"
+        | "remote_unavailable"
+        | "profile_offline"
+        | "queue_expired"
+        | "cursor_expired"
+        | "upload_expired"
+        | "download_failed"
+        | "insufficient_storage"
+        | "backup_in_progress"
+        | "backup_source_unavailable"
+        | "encryptor_unavailable"
+        | "legacy_share_unavailable"
+        | "being_sent"
+        | "service_still_running"
+        | "restart_required" => 4,
+        "missing_context"
+        | "ambiguous_binding"
+        | "unknown_binding"
+        | "unknown_profile"
+        | "ambiguous_channel"
+        | "ambiguous_profile"
+        | "ambiguous_remote_channel"
+        | "unknown_agent"
+        | "unknown_channel"
+        | "invite_not_found"
+        | "attachment_not_found"
+        | "channel_purged"
+        | "content_unavailable"
+        | "account_not_found"
+        | "member_ambiguous"
+        | "not_found" => 3,
+        "session_required"
+        | "session_invalid"
+        | "session_expired"
+        | "session_revoked"
+        | "membership_revoked"
+        | "action_not_allowed"
+        | "operator_forbidden"
+        | "reauth_required"
+        | "invalid_token"
+        | "token_expired"
+        | "refresh_reuse"
+        | "invitation_origin_mismatch"
+        | "invite_wrong_account"
+        | "org_membership_required"
+        | "account_disabled"
+        | "credential_store_unavailable"
+        | "device_revoked"
+        | "grant_revoked"
+        | "session_closed"
+        | "profile_logged_out"
+        | "forbidden"
+        | "not_requester"
+        | "grant_required"
+        | "approval_required"
+        | "not_coordinator" => 5,
+        "stale_generation"
+        | "operation_conflict"
+        | "send_held"
+        | "upload_offset_mismatch"
+        | "server_regression" => 6,
+        "claim_held"
+        | "lease_superseded"
+        | "lease_expired"
+        | "effect_uncertain"
+        | "invalid_effect_state"
+        | "coordinator_held"
+        | "stale_revision"
+        | "coordinator_lease_conflict"
+        | "stale_preview"
+        | "proposal_closed"
+        | "handover_required"
+        | "consent_required"
+        | "duty_exists"
+        | "successor_revoked"
+        | "successor_cannot_answer"
+        | "lifecycle_conflict"
+        | "trim_in_progress"
+        | "coordinator_vacant" => 6,
+        "confirmation_required" => 2,
+        "purge_blocked" => 2,
+        "retention_blocked" | "thread_retired" | "job_not_cancellable" | "preview_too_large" => 2,
+        "uncertain_outcome" => 7,
+        "channel_not_open"
+        | "invalid_recipient"
+        | "invalid_parent"
+        | "invalid_kind"
+        | "thread_resolved"
+        | "thread_not_answered"
+        | "message_too_large"
+        | "upload_size_mismatch"
+        | "upload_digest_mismatch"
+        | "upload_not_complete"
+        | "upload_not_cancellable"
+        | "invalid_attachment_name"
+        | "attachment_quota_exceeded"
+        | "evidence_unverified"
+        | "invalid_evidence"
+        | "attachment_not_verified"
+        | "request_too_large" => 2,
+        "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
+        "pending_work"
+        | "channel_detached"
+        | "channel_not_detached"
+        | "export_failed"
+        | "deletions_unavailable"
+        | "deletions_invalid" => 2,
+        // F-049: a usage refusal and a protocol mismatch are documented
+        // exit 2, not the catch-all by accident.
+        "unsupported_command" | "unsupported_protocol" => 2,
+        // F-053: an invalid or mismatched legacy channel is a usage
+        // refusal; the share itself being unavailable is exit 4 above.
+        "legacy_channel_invalid" | "legacy_channel_mismatch" => 2,
+        // F-054: a held writer lock or an attachment conflict is a
+        // conflict; the remaining legacy refusals are usage refusals.
+        "legacy_writer_conflict" | "legacy_conflict" => 6,
+        "legacy_not_isolated" | "legacy_role_map_conflict" | "unsupported_legacy" => 2,
+        // F-055: a verified share whose bytes no longer match the manifest is
+        // exit 8, distinct from a usage refusal or a conflict.
+        "legacy_manifest_mismatch" => 8,
+        // F-056: a parity mismatch is exit 8; a refused rollback target is
+        // a usage refusal.
+        "legacy_parity_failed" => 8,
+        "legacy_export_failed" => 2,
+        // F-050: a target that drifted from the manifest is a conflict, not
+        // a usage error; the remaining local refusals are exit 2.
+        "skill_conflict" => 6,
+        "skill_unmanaged" | "unsupported_host" | "host_required" | "invalid_project"
+        | "write_failed" => 2,
+        // F-057: a failed signature, hash or size is exit 8; expired
+        // metadata is also 8; replay and ownership conflicts are 6.
+        "release_unverified" | "release_expired" => 8,
+        "release_replay" | "install_conflict" | "uninstall_conflict" => 6,
+        "release_incompatible" | "downgrade_refused" | "schema_newer" => 2,
+        "version_unavailable" | "rollback_unavailable" => 3,
+        // F-062: an update lock conflict and a write-loss rollback refusal
+        // are conflicts; a failed replacement or restore is exit 8.
+        "update_in_progress" | "rollback_would_lose_writes" => 6,
+        "rollback_failed" | "update_health_failed" => 8,
+        "package_managed" => 2,
+        _ => 2,
     }
 }
 
@@ -1544,12 +1786,14 @@ mod tests {
             ErrorBody::new("operation_conflict", false, "").exit_code(),
             6
         );
+        assert_eq!(ErrorBody::new("send_held", false, "").exit_code(), 6);
         assert_eq!(
             ErrorBody::uncertain_outcome().exit_code(),
             7,
             "exit 7 is introduced by F-023 and reused unchanged"
         );
         assert_eq!(ErrorBody::queue_expired().exit_code(), 4);
+        assert!(!ErrorBody::queue_expired().retryable);
         assert_eq!(ErrorBody::profile_logged_out().exit_code(), 5);
         assert_eq!(ErrorBody::grant_revoked().exit_code(), 5);
         assert_eq!(ErrorBody::membership_revoked().exit_code(), 5);
@@ -1626,6 +1870,7 @@ mod tests {
             "backup_schema_newer",
             "backup_application_newer",
             "backup_target_not_empty",
+            "decryption_failed",
             "decryption_required",
             "invalid_backup_arguments",
         ] {
@@ -1646,6 +1891,7 @@ mod tests {
             ("handover_required", 6),
             ("duty_exists", 6),
             ("successor_revoked", 6),
+            ("successor_cannot_answer", 6),
             ("coordinator_vacant", 6),
             ("confirmation_required", 2),
             ("purge_blocked", 2),
@@ -1654,6 +1900,64 @@ mod tests {
             let body = ErrorBody::invite_error(code);
             assert_eq!(body.code, code);
             assert_eq!(body.exit_code(), exit);
+        }
+    }
+
+    /// A script decides by both whether it tries again.
+    #[test]
+    fn every_refusal_of_the_server_is_named_and_agrees_with_its_exit_code() {
+        // Only the web application is answered with these.
+        let web = [
+            "already_set_up",
+            "not_set_up",
+            "sign_in_required",
+            "passkey_rejected",
+            "passkey_required",
+            "wrong_password",
+            "weak_password",
+        ];
+        let source = include_str!("server/error.rs");
+        let from = source.find("pub fn code(").expect("codes");
+        let codes = &source[from..];
+        let codes = &codes[..codes.find("\n    }\n").expect("end")];
+        let mut seen = 0;
+        for line in codes.lines().filter(|line| line.contains("=> \"")) {
+            let code = line.split('"').nth(1).expect("code");
+            seen += 1;
+            if !web.contains(&code) {
+                assert_eq!(ErrorBody::invite_error(code).code, code);
+            }
+        }
+        assert!(seen > 80, "{seen}");
+        for (code, retryable, _) in SERVER_ERRORS {
+            let body = ErrorBody::invite_error(code);
+            assert_eq!(body.exit_code() == 4, *retryable, "{code}");
+        }
+        for code in ["queue_full", "shutdown_timeout"] {
+            let body = ErrorBody::invite_error(code);
+            assert_eq!((body.code, body.retryable), ("service_busy", true));
+            assert_eq!(body.exit_code(), 4);
+        }
+        for code in ["invalid_token", "token_expired", "refresh_reuse"] {
+            assert_eq!(exit_code_for(code), 5, "{code}");
+        }
+        for code in ["account_not_found", "member_ambiguous"] {
+            assert_eq!(exit_code_for(code), 3, "{code}");
+        }
+        assert_eq!(ErrorBody::invite_error("new_code").code, "remote_error");
+    }
+
+    /// Told that a change may have happened, an agent would not ask again.
+    #[test]
+    fn a_read_that_takes_long_is_not_reported_as_a_change() {
+        for (command, change) in [
+            ("attachment", false),
+            ("coordination_override_preview", false),
+            ("coordination_override", true),
+        ] {
+            let body = ErrorBody::remote_pending(command);
+            assert_eq!(body.details.is_some(), change, "{command}");
+            assert!(body.retryable, "{command}");
         }
     }
 

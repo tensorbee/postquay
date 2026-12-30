@@ -9,6 +9,8 @@
 **Publish:** none
 **Deploy:** none
 
+**Since this record:** the server schema is now 31 and the local journal schema 22 (see [system.md](../system.md)). The numbers below are those of the candidate that was checked on the date above.
+
 This record is the release decision, kept separate from shipping. It does not claim that a release was shipped. It records that the S11 candidate is conditionally acceptable on the evidence available locally, and that the operator decides shipping only after the external conditions below are recorded.
 
 The decision follows S11-R10: the release decision is `conditional` with `shipping:false`, no tag, publish or deploy; the version stays `0.1.0`; the guide has no images; and there is one Windows-not-supported statement.
@@ -28,7 +30,7 @@ The decision follows S11-R10: the release decision is `conditional` with `shippi
 | S5-O1: live DigitalOcean pilot | Operator | TLS, private listeners, restart, WebSocket reconnect, replacement-host restore and the full-disk guard are unverified on a real Droplet. |
 | S9-O1: live coding hosts | Operator | Codex, Claude Code, Antigravity, OpenCode and OMP were not launched; no model credits were spent. |
 | S10-O1: real legacy layout | Operator | The Desktop/comms protocol is an assumption; the real share must be inventoried by the operator. |
-| S11-O3: key ceremony, notarisation and URL | Operator | The production signing key, Apple signing and notarisation, stable HTTPS URL and DNS ownership are not done. |
+| S11-O3: key ceremony and URL | Operator | The production signing key, stable HTTPS URL and DNS ownership are not done. |
 | S11-O4: macOS CI | Operator/CI | The `macos-native` job has not run; native macOS evidence is pending. |
 | S11-O1: Windows | Operator/F-065 | Windows x64/arm64 is deferred and is not a supported target. |
 
@@ -36,9 +38,9 @@ The decision follows S11-R10: the release decision is `conditional` with `shippi
 
 Approval for shipping becomes possible only when all of the following are recorded:
 
-1. The `macos-native` CI job passes on `macos-13` and `macos-14`, or the operator records the equivalent native macOS run (S11-O4).
+1. The `macos-native` CI job passes on `macos-15-intel` and `macos-15`, or the operator records the equivalent native macOS run (S11-O4).
 2. The production key ceremony is completed and the pinned trust store is updated by a signed rotation; no private key is committed (S11-O3).
-3. Apple signing and notarisation are completed for the macOS archives (S11-O3).
+3. Withdrawn by the operator on 2026-12-26: Apple signing and notarisation are not required, because installs go through `curl` (see [publishing](../publishing.md)).
 4. The stable HTTPS URL and DNS ownership are verified, and the installer is exercised from that URL with the production trust key (S11-O3).
 5. The live DigitalOcean pilot and the live coding-host pilot are recorded by the operator (S5-O1, S9-O1).
 6. The operator records the real legacy-share inventory and accepts or replaces the assumed v1 layout (S10-O1).

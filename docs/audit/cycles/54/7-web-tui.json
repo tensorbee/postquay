@@ -1,0 +1,114 @@
+{
+  "summary": "Complete read-only Cycle 54 adversarial audit of Postquay's web application (web/src, web/dist, src/server/web) and terminal interface (src/tui.rs, src/ui.rs, src/terminal.rs, src/model.rs), cross-checked against docs/guide/index.html, docs/guide/operator-reference.html, and docs/hld/17-keys-and-web-app.md. All prior web/TUI findings marked fixed pending review (PQ-074, WT-01 through WT-13) and recent Cycle 43-52 web/TUI fixes (WT43-001, WT44-001, WT44-002, WT47-001, WT48-001/4SS48-001, WT51-001, WT52-001) were verified directly in the snapshot code; Cycle 53 introduced no 7-web-tui findings. No new proven defects or release blockers were found in the 7-web-tui surface.",
+  "findings": [],
+  "strengths": [
+    "Strict separation between /v1 bearer-token auth and /web/api HttpOnly SameSite=Strict cookie sessions with double-submit CSRF validation, strict Origin/Sec-Fetch-Site checks, per-response CSP nonces, and Cache-Control: no-store across all dynamic web endpoints (src/server/web/mod.rs, src/server/web/api.rs, src/server/web/sessions.rs).",
+    "Multi-tab identity isolation and race protection in the web app: session storage marker + focus/visibility rechecks reset all React state via a keyed SignedIn subtree when identity changes, and useAction generation tracking prevents stale form errors or late responses from corrupting reopened dialogs (web/src/main.tsx, web/src/lib/session.ts, web/src/lib/api.ts).",
+    "Consistent Unicode bidi-control stripping (stripBidi / fileName) across user names, organisation names, device/script-key labels, and attachment filenames in both React rendering and Content-Disposition headers (web/src/lib/utils.ts, src/server/routes/uploads.rs, src/server/people.rs).",
+    "Robust TUI mutation and channel-pinning discipline: off-thread bounded snapshot/action workers, 64x20 viewport gating at the top of handle_key, pinned channel_id validation before and after async reads/previews, confirmation phrase checks, and update-in-progress quit/notice protection (src/tui.rs, src/ui.rs, src/terminal.rs).",
+    "Defensive terminal sanitization and cleanup: all remote/untrusted strings pass through sanitize() stripping C0/C1/CSI/OSC/bidi controls before rendering, and TerminalGuard restores raw mode, alternate screen, and cursor visibility on normal exit, panic, or POSIX signal (src/tui.rs, src/terminal.rs)."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-485. Verified embedded static assets, per-request CSP nonce injection, strict security headers (X-Content-Type-Options, X-Frame-Options, Referrer-Policy), Origin/Sec-Fetch-Site/CSRF middleware, cookie flags, and /web/api routing."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Read lines 1-1731. Verified setup/join/sign-in/passkey/password/approval/people/computers/script-keys/channels/messages/SSE live handlers. Verified WT-02 (state uses address() and runtime.public_origin() at lines 230-267) and WT-06 (live() caps per-account streams via state.stream().open() and uses pooled runtime.read() at lines 1529-1630)."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Read lines 1-2266. Verified session lifecycle, short-lived link handoff, recent-sign-in enforcement (can_change / passkey_required), password and passkey registration/sign-in/approval transactions, and session revocation on removal/reset."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Read lines 1-652. Verified Argon2id parameters, bounded concurrent verification queue, per-account/IP rate limiting, password-strength checks, and PQ-074 fix (hanging_up_does_not_start_more_slow_work_than_allowed uses an explicit mpsc channel barrier at lines 616-643)."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Read lines 1-393. Verified WebAuthn CBOR/COSE attestation and assertion parsing, RP ID hash verification, UV/UP flags, origin checks, and signature verification."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800. Verified WT-12: download_attachment sets X-Content-Type-Options: nosniff and Content-Disposition: attachment with bidi-stripped filename encoding at lines 647-686."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "full",
+      "note": "Read lines 1-502. Verified approval request binding to account/org/channel/action/digest, single-use spending, expiry extension on approval, and bounded index-backed pruning."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800. Verified clean_name, invite purpose/second-use expiry, returning-member handling, and create_key label validation enforcing hostname/bidi rules (WT47-001)."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400. Verified events_page validation for channel_id, after_seq >= 0, thread_id UUID, visibility floor clamping, and serialized byte budget."
+    },
+    {
+      "module": "src/server/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-150. Verified plaintext subject/body bounds and kind/recipient validation for messages rendered in web and TUI."
+    },
+    {
+      "module": "web/src/main.tsx & web/src/lib/*",
+      "depth": "full",
+      "note": "Read main.tsx, app.css, and all files in web/src/lib/ (api.ts, session.ts, live.ts, threads.ts, router.ts, approvals.ts, utils.ts, clipboard.ts, passkeys.ts) plus web/package.json, vite.config.ts, index.html, and web/dist/index.html. Verified WT-10 (useAction generation tracking in api.ts:138-167), WT-11 (live.ts:10-22 starts Connecting and sets Live only on onopen), and WT47-001/WT48-001/4SS48-001 (stripBidi/fileName in utils.ts and main.tsx)."
+    },
+    {
+      "module": "web/src/pages/* & web/src/components/*",
+      "depth": "full",
+      "note": "Read all pages (approve.tsx, channels.tsx, computers.tsx, people.tsx, settings.tsx, welcome.tsx) and all components (layout.tsx, link.tsx, copy.tsx, confirm.tsx, password.tsx, recent-sign-in.tsx, logo.tsx, ui/button.tsx, ui/dialog.tsx, ui/field.tsx, ui/menu.tsx) plus web unit/page tests. Verified WT-05 (channels.tsx:118-137 threadsWithoutStart root fetch and lines 167-184 incremental follow), WT-10 (welcome.tsx:96-103 invite_not_found step reset), WT-11 (channels.tsx:257-285,361 h1 headings and ui/dialog.tsx:52-55 conditional aria-describedby), and WT47-001/WT48-001/4SS48-001 (consistent stripBidi across all pages/components and regression tests in pages.test.tsx:1310-1542)."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-7750) plus test sections (lines 7751-8800, 12600-13394). Verified WT-01 (lines 3291-3342 mutation/size gates), WT-03 (lines 3443-3477 profile preservation on channel/bind actions), WT-04 (lines 5142-5166, 5490-5500 Departure read and checked_sub(1) successor indexing), WT-07 (lines 7065-7075 roster key interception), WT-13 (lines 7081-7084 Enter opens Detail pane), WT43-001/WT44-001/WT44-002 (lines 3845-3970, 5610-5616, 7671-7682 pinned read error/mismatch guards, TrimApproval.channel_id, pending_action guard), WT51-001 (lines 4822-4829, 7052-7057 help overlay/coord_form precedence), and WT52-001 (lines 7042-7048 too_small gate)."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read lines 1-3452. Verified WT-04 (lines 1388-1416 Departure No successor index 0), WT-08 (lines 2704-2706 live_sidebar scroll keeping both selected channel rows visible), WT-09 (lines 548-580 dynamic wrapped popup height), WT-13 (lines 701-705 accurate History footer copy), WT52-001 (lines 202-227 action_notice surfaced while update_running), and 64x20 viewport layout safety."
+    },
+    {
+      "module": "src/terminal.rs",
+      "depth": "full",
+      "note": "Read lines 1-682. Verified TerminalGuard raw-mode/alternate-screen restoration, POSIX signal handling, panic hook restoration, and terminal capability queries."
+    },
+    {
+      "module": "src/model.rs",
+      "depth": "full",
+      "note": "Read lines 1-600. Verified postquay demo TUI state transitions, dialog handling, bounds safety when channels list empties, and synthetic fixture isolation."
+    },
+    {
+      "module": "docs/guide/index.html, docs/guide/operator-reference.html, docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Read operator-reference.html (lines 1-965), 17-keys-and-web-app.md (full), and all prose/command/keybinding sections of guide/index.html (skipping embedded base64 WebP image payloads). Verified consistency with web app routes, password/passkey flows, approval flows, and TUI keybindings/layout."
+    },
+    {
+      "module": "review-context/*",
+      "depth": "partial",
+      "note": "Read baseline.md, coverage.md, evidence.md, findings.md (including Cycle 1 WT-01..WT-13, PQ-074, and Cycles 42-53), and changes.diff (lines 1-800)."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection and end-to-end execution-path tracing across web/src/, src/server/web/, src/tui.rs, src/ui.rs, src/terminal.rs, src/model.rs, and docs/guide/.",
+    "Direct code-level verification of fixed-pending-review and prior cycle findings in 7-web-tui (PQ-074, WT-01 through WT-13, WT43-001, WT44-001, WT44-002, WT47-001, WT48-001/4SS48-001, WT51-001, WT52-001).",
+    "No shell commands, builds, Cargo/Vitest suites, or live browser/terminal runs were executed (prohibited by read-only audit rules)."
+  ],
+  "limitations": [
+    "Read-only static audit only: cargo test, vitest, vite build parity verification against web/dist/, and live Chromium/TTY/PTY runtime tests were not executed in this pass.",
+    "macOS Terminal/iTerm2/Safari WebAuthn behavior and real-device mobile viewport rendering were not exercised live.",
+    "Large embedded base64 WebP screenshot payloads inside docs/guide/index.html were not visually decoded; only surrounding HTML, alt text, SVG terminal captures, and prose were verified."
+  ],
+  "release_blockers": []
+}

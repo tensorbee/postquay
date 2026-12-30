@@ -1,0 +1,296 @@
+{
+ "summary": "No finding still needs a change. The six fixes pending review in this area (ARCH18-001, SC17-003, SC18-001, SC18-002, SC18-003, LC17B-01) remove their cause in the current code, and I saw nothing that they broke. A fresh reading of catch-up, the outbox, uploads, downloads, sign-in handling, profiles, the snapshot and wakes gave no proven defect. This rests on reading alone: no test was run.",
+ "findings": [],
+ "strengths": [
+  "A send whose outcome is unknown is settled by its server receipt, and the server consults that receipt before other refusals except a lost agent, membership or session.",
+  "Replay waits until the server has said whether the channel or its threads were removed.",
+  "One thread writes the journal; workers and file threads only send results back.",
+  "A stopped worker can neither use nor replace the stored secret of a newer sign-in.",
+  "Background work is limited per profile and in all, and what finds no place stays due.",
+  "Waits the server asked for and the client's own waits are kept apart."
+ ],
+ "coverage": [
+  {
+   "module": "ARCH18-001",
+   "depth": "full",
+   "note": "note_ready drops the failure count and only a wait listed in own_wait; schedule_retry takes a channel out of own_wait, so a wait the server asked for stays. The test fails if either half is undone (read, not run)."
+  },
+  {
+   "module": "SC17-003",
+   "depth": "full",
+   "note": "poll_sync now checks retry_ready before it schedules or submits. The test expects no job during a 600 s wait and one after it, so it fails without the check (read, not run)."
+  },
+  {
+   "module": "SC18-001",
+   "depth": "full",
+   "note": "inbox, thread, the snapshot and the terminal view carry 'removed'; inbox --open leaves such messages out and its cursor still advances. Local trims only take resolved or standalone informational threads, so no open question is hidden by one. The three tests check each surface (read, not run)."
+  },
+  {
+   "module": "SC18-002",
+   "depth": "full",
+   "note": "record_arrival returns before the delivery record and the wake list for a retired message; ingest and snapshot both use it. The test holds a retired, later, addressed message and expects only the other one (read, not run)."
+  },
+  {
+   "module": "SC18-003",
+   "depth": "full",
+   "note": "resume_after_break records 'uncertain' when an earlier run may have sent the message and every file was complete, and has the receipt asked for. Other failure paths follow a server answer, and the server consults its receipt first. The test covers the three combinations (read, not run)."
+  },
+  {
+   "module": "LC17B-01",
+   "depth": "full",
+   "note": "apply_retirements clears staged_files of accepted and failed rows before the check whether the message is stored; trim_thread and schema 20 do the same. A queued or uncertain row whose own message was retired is held as thread_retired instead. The retirement and upgrade tests were read in the relevant parts."
+  },
+  {
+   "module": "SC17-001",
+   "depth": "full",
+   "note": "reserve_upload renews the session once on session_closed. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC17-002",
+   "depth": "full",
+   "note": "Blocked::refuse does not bar the channel for thread_retired. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC16-001",
+   "depth": "full",
+   "note": "drain_worker_events ignores Stream and StreamAuth events of an older sign-in through has_newer. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "ARCH17-002",
+   "depth": "full",
+   "note": "Same guard as SC16-001. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "ARCH16-001",
+   "depth": "full",
+   "note": "has_upload_place limits one profile to 4 uploads, both when starting and when resuming. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "ARCH17-001",
+   "depth": "full",
+   "note": "Room limits background jobs per profile and in all; poll_sync, background_sync, follow_up_sync and background_queue_reconcile use it and keep what found no place due. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC15-001",
+   "depth": "full",
+   "note": "first_visible is used by the detach and regression rewinds read here. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC15-002",
+   "depth": "full",
+   "note": "The roster is limited to 50 and enforce_wire_budget shortens lists in stages, keeping counts. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC9-001",
+   "depth": "full",
+   "note": "StoreCheck asks the store on another thread, sooner after a command, and reopen_profile replaces the worker and makes the queue due. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC9-003",
+   "depth": "full",
+   "note": "follow_owners sets own agents and their first visible sequence and turns the others into peers. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC8-001",
+   "depth": "partial",
+   "note": "Client side only: a lost renewal answer is Unavailable and the stored secret stays. The hour of grace on the server was not read."
+  },
+  {
+   "module": "SC8-002",
+   "depth": "full",
+   "note": "A status answer resets the attempts only when the upload is complete or got further. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC8-004",
+   "depth": "full",
+   "note": "rehydrate_thread keeps server_retirement placeholders, and the service refuses pages older than the applied revision. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC10-001",
+   "depth": "full",
+   "note": "A refusal ends the sign-in only for a token this thread renewed itself. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC10-002",
+   "depth": "full",
+   "note": "Both download counters start again when bytes arrive. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC10-003",
+   "depth": "full",
+   "note": "An overdue background read is answered as unavailable. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC2-002",
+   "depth": "full",
+   "note": "Every store access goes through while_current; dropping the handle ends it. The test was read and fails without it."
+  },
+  {
+   "module": "SC3-002",
+   "depth": "full",
+   "note": "Logout compares the sign-in number, and a stopped worker does not use the stored secret. The worker test was read."
+  },
+  {
+   "module": "SC4-001",
+   "depth": "full",
+   "note": "ended_by_server keeps the reason over a restart. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC5-003",
+   "depth": "full",
+   "note": "apply_worker_status ignores later reports once a revocation is recorded. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "full",
+   "note": "A queue pass ends after its time or one unanswered send and says when to go on. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC5-007",
+   "depth": "full",
+   "note": "The supervisor keeps an ended launcher until its process group is gone and ends it at the limit. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC6-001",
+   "depth": "full",
+   "note": "retry_fetch waits 1, 2, 4 and so on up to 60 s. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC6-002",
+   "depth": "full",
+   "note": "is_passing sends an upload back to resume_after_break; a proxy's 502 to 504 without a code is Unavailable. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC6-003",
+   "depth": "full",
+   "note": "The same is_passing test decides in the queue pass and for direct sends. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC6-004",
+   "depth": "full",
+   "note": "A failed or panicked pass is scheduled again after QUEUE_BACKOFF. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC6-005",
+   "depth": "full",
+   "note": "Brackets are removed before the address is resolved. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "SC7-001",
+   "depth": "full",
+   "note": "A direct send with consent stays queued on a passing failure or a lost sign-in. Code read, cause gone. The named test was not opened."
+  },
+  {
+   "module": "Other verified sync-client ids in review-context/findings.md",
+   "depth": "skimmed",
+   "note": "Only their rows were read. No contradiction was noticed, but they were not traced one by one."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "full",
+   "note": "All non-test code; selected tests."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "full",
+   "note": "All non-test code; selected tests."
+  },
+  {
+   "module": "src/client/ws.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/client/mod.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/client/credential.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/client/http.rs",
+   "depth": "partial",
+   "note": "Transport helpers, credentials parsing and the upload and download calls. The trait and most one-line route wrappers were only listed."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "full",
+   "note": "Non-test code and one test."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "partial",
+   "note": "Non-test code except the last helpers after the start-up sweep."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Start-up, most of the loop, uploads, hydration, worker status, send, reply and resolve dispatch, queue, retirement and sync results, polling and store check. Not read: many lifecycle, history, coordination, claim and legacy arms, and most tests."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Outbox, holds, queue, retirement holds, inbox."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "Only the removal of a trimmed thread."
+  },
+  {
+   "module": "src/server/messages.rs and src/server/uploads.rs",
+   "depth": "partial",
+   "note": "Publish and upload paths, to check what the client assumes. src/server/sessions.rs: create_session only."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "not_read",
+   "note": "The current code was read instead."
+  },
+  {
+   "module": "review-context/baseline.md and coverage.md",
+   "depth": "not_read",
+   "note": "Not needed for a finding."
+  }
+ ],
+ "checks_run": [
+  "Read-only search and reading of the exported checkout with sed, grep and similar commands.",
+  "The regression tests of the pending fixes were read to judge whether they can fail; none was run.",
+  "The report was parsed as JSON and its top-level and nested fields were compared with the schema by a short script."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, no network, no real credential store, no sleep and wake of a computer, no timing.",
+  "src/service.rs was read in part, as listed under coverage. For fixes marked so, the named test was not opened.",
+  "Not reported because docs/system.md describes it: the wake supervisor takes four waiting launches, and one refused for that reason is recorded as failed and not repeated. Whether a page that addresses more agents at once can reach this limit was not measured.",
+  "A report that a stopped worker sent just before a new sign-in carries no sign-in number, unlike the connection events. I found no practical way to reach that moment, because a profile must already have lost its sign-in and then gets no new jobs, so it is not a finding."
+ ],
+ "release_blockers": []
+}

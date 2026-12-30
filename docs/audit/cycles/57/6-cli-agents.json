@@ -1,0 +1,132 @@
+{
+  "summary": "Round 57 independent read-only audit of pass 6-cli-agents against commit 7e3b012 found zero new actionable defects across CLI routing, agent contracts, onboarding, server administration, skills management, session launching, self-update CLI flows, and user/agent documentation. Cycle 56 fix C56-OPS-001 (pre-check restart-journal recovery in self_update_command without --yes) and Cycle 55 fix CLI55-001 (double-dash handling in own_words, flags_are_clear, and wants_json) are both independently verified in the inspected source and regression tests, alongside all earlier fixed CLI findings (CLI48-001, CLI48-002, CLI47-001, CLI45-001, CLI45-002, CLI39-001, CLI38-001..003, CLI-001..012).",
+  "findings": [],
+  "strengths": [
+    "Strict session isolation: src/cli.rs::route blocks every operator command before parsing when an inherited agent session is present (including agent rename, agent assign, device, skills, wake, legacy, server, self, doctor, uninstall) and passes capabilities only via sealed Linux memfd or unlinked read-only macOS shared memory on FD 3 (src/session.rs).",
+    "Fail-closed CLI parsing and envelope discipline: parse_command_args, flags_are_clear, own_words, and wants_json reject duplicate flags, missing values, unknown flags, literal '--' outside session launch, and '--'-prefixed flag values while scoping '--launcher-arg' passthrough to a single argument; all JSON output escapes terminal control characters via printable() and stdout stays machine-clean while prompts/previews go to stderr.",
+    "C56-OPS-001 restart-journal recovery is properly ordered in src/cli.rs::self_update_command: read-only --check never mutates or locks, while non---yes self update runs self_update::recover_pending() under updates/update.lock before update_check, refuses package-managed installs before network access, and preserves recovery status in both no-op and update reports.",
+    "Strict schema and field allowlisting across client and daemon: src/contract.rs rejects reserved identity/routing fields and unknown payload fields before dispatch (with explicit --stdin gating and 128 KiB stdin cap), and src/service.rs validates every IPC command's field set, URL safety (client::is_web_page on web_link), and live ProfileRuntime state (context_with_session and profile_values).",
+    "Project-local skills management (src/skills.rs) refuses symlinks, path traversal, unmanaged targets, and local drift (exit 6 skill_conflict) under a project lock with atomic 0600 temp-file-plus-rename writes and content-free JSON outputs.",
+    "Agent skills (skills/postquay/SKILL.md, skills/postquay-coordinator/SKILL.md), prompts/README.md, docs/agents.md, README.md, src/cli.rs::help(), and docs/guide/ align accurately with the shipped CLI verbs, flags, limits, exit codes, and current schema versions (server 31, local journal 21, 55 objects)."
+  ],
+  "coverage": [
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Read lines 1-81 in full. Verified UTF-8 argv validation (non-UTF-8 fails closed with invalid_request exit 2), session::claim_inherited() invocation at startup before CLI dispatch, and delegation to cli::run."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Read lines 1-8574 in full. Verified C56-OPS-001 at lines 4377-4457 (self_update_command keeps --check read-only, calls self_update::recover_pending() before update_check when !yes, reports recovered in current JSON/human output and preserves pre_recovered into update report). Verified CLI55-001 at lines 1599-1628 (own_words skips only the single arg after --launcher-arg; flags_are_clear rejects literal -- and --prefixed values), lines 3995-4009 (wants_json limits -- cutoff to session launch), and unit test cycle55_cli_flags_and_wants_json_handle_double_dash at lines 8525-8573. Verified earlier fixes: CLI45-001 (lines 2555-2557 wake status rejects --binding with --channel/--profile), CLI39-001 (lines 1245-1315 single-pass route_override_preview with json_required), CLI38-001..003 (lines 4420, 4499, 1245-1385), CLI-001 (lines 770-809 session blocks operator/device/rename/assign), CLI-005 (previews to stderr, !may_ask() gate), CLI-006 (lines 5566-5568 domain::exit_code_for), CLI-008/009 (parse_command_args and flags_are_clear across routers), CLI-011 (lines 4621-4666 read_masked_line too_long). Audited all routers, FLAGS_WITH_VALUE completeness, help() text, confirmation prompts, and service_error_body."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Read lines 1-1058 in full. Verified connect (invite link and --key-stdin flows, preflight before invite consumption, revocation on login_complete failure), web (uses service::web_link validated by client::is_web_page in daemon), here (channel/agent creation, conflict suffixes, non-UTF-8 current_folder rejection), and run_agent (CLI-007 verified at line 956 passing folder.to_str(); CLI-010 verified at lines 356-391)."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Read lines 1-674 in full. Verified route_server, setup, invite, reset, people, remove, key create/list/revoke, and approve; verified db::open_plain usage (with busy_timeout, foreign_keys, synchronous=FULL), DataDirLock handling for initial setup/migration, key lifetime bounds, and non-interactive/--json refusal in answer()."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Read lines 1-1496 in full. Verified CLI-004 at lines 514-526 (managed_roots), project lock acquisition, symlink and traversal rejection, SHA-256 drift detection (skill_conflict exit 6), atomic 0600 writes, bundled skill assets, and content-free plan/install/update/uninstall reports."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Read lines 1-1301 in full. Verified FD 3 inherited capability protocol (Linux sealed memfd, macOS unlinked read-only shm), fail-closed Windows unsupported_platform, pre-exec FD hygiene, and TTL bounds."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read lines 1-469 in full. Verified STDIN_BYTES, INBOX_MAX, WAIT bounds, per-command payload field allowlists, and capability_block matching shipped CLI verbs."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "partial",
+      "note": "Read lines 1-4000 of 5957. Verified C56-OPS-001 implementation of pub fn recover_pending() at lines 1895-1908 (managed_install_root, package_managed refusal, update.lock acquisition, recover_pending_locked without network access), update_check (lines 1851-1893), update (lines 1910-2025), recover_pending_steps/finish_rollback/abort_rollback (lines 2125-2450), rollback_preview (lines 3044-3091), and rollback (lines 3106-3410)."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 of 1245. Verified CLI47-001 at lines 583-641 (profile_values overlays ProfileRuntime status including LOGGED_OUT -> SIGNED_OUT/LOGGED_OUT and live metadata over SQLite rows)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read daemon loop, all client-side IPC request functions and client_read_timeout (lines 801-4800), IPC handlers for session/legacy/bind/profile/login/context/send/reply/resolve/inbox/wait/thread/receipt/claims/coordination/web_link (lines 8400-12400, 15200-17600, 18000-20400, 22000-22800, 24800-25600). Verified CLI48-001 at lines 25148-25163 (context_with_session overlays live ProfileRuntime connection state) and DeferredKind::WebLink URL validation via client::is_web_page at lines 18253-18275."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1998 (all error constructors, remote_pending, exit_code_for, Envelope, and AGENT_OPERATIONS). Verified exit code mappings and operation_id/may_have_happened semantics."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read lines 1-1542 in full. Verified read-only diagnostics, exit code mapping, bundle 0600 write refusal on existing files/symlinks, and content-free check details."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-489 in full. Verified validate_profile_name, validate_origin, is_web_page, open_browser, parse_invitation, and suggested_hostname."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1050 of 2189. Verified redirect blocking, response size bounds, parse_credentials, and HTTP error/timeout handling."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-203 in full. Verified ANSWER_TIMEOUT (10 s), DEFERRED_READ_TIMEOUT (80 s), REQUEST_LIMIT, RESPONSE_LIMIT, and timeout classification."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1400 of 3222. Verified db::open_plain (lines 460-466) sets foreign_keys=ON, busy_timeout, and synchronous=FULL without altering journal mode."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 of 1632. Verified setup, add_person, create_invite, redeem_invite, and create_key lifetime/label validation."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2800 of 11707 (skipped lines 1601-1999). Verified WorkerRequest/WorkerOutcome mappings, WORKER_RESULT_TIMEOUT (75 s < 80 s client timeout), and recovery/uncertain handling."
+    },
+    {
+      "module": "skills/postquay/SKILL.md, skills/postquay/agents/openai.yaml, skills/postquay-coordinator/SKILL.md, skills/postquay-coordinator/agents/openai.yaml",
+      "depth": "full",
+      "note": "Read all four files in full. Verified CLI-003 and checked every CLI verb, flag, payload field, and recovery rule against src/cli.rs and src/service.rs."
+    },
+    {
+      "module": "prompts/README.md, README.md, docs/agents.md",
+      "depth": "full",
+      "note": "Read all three files in full. Verified alignment with shipped agent/operator CLI contracts, capabilities, exit codes, and safety boundaries."
+    },
+    {
+      "module": "docs/guide/operator-reference.html, docs/guide/index.html",
+      "depth": "partial",
+      "note": "Read operator-reference.html in full (lines 1-965) and verified CLI48-002 at line 957 (server schema 31 and local journal 21). Read key sections of index.html (command lists, doctor SVG, troubleshooting, status; lines 1-400, 1400-1550, 1730-1813) and verified CLI45-002 at line 1762 (schema 21; 55 objects)."
+    },
+    {
+      "module": "tests/cli.rs, tests/skills.rs, tests/onboard.rs, tests/guide.rs, tests/self_update.rs",
+      "depth": "partial",
+      "note": "Read tests/guide.rs (full), tests/onboard.rs (full), tests/skills.rs (full), tests/cli.rs (lines 1-1600), and tests/self_update.rs (lines 1800-2215, verifying C56-OPS-001 test cycle56_self_update_without_yes_recovers_pending_rollback_and_late_crash at lines 2125-2215)."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection only (strictly read-only audit inside /tmp/pq-audit/neon at commit 7e3b012); no builds, tests, shell commands, or network calls were executed."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: cargo test, cargo clippy, live CLI/daemon execution, interactive TTY walkthroughs, and macOS/Windows runtime verification were not run.",
+    "Large out-of-scope portions of src/service.rs, src/workers.rs, src/self_update.rs, src/server/, and embedded SVG/data sections of docs/guide/index.html were not read line-by-line beyond execution paths directly reachable from the CLI and agent contracts."
+  ],
+  "release_blockers": []
+}

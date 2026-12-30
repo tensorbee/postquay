@@ -1,0 +1,85 @@
+{
+  "summary": "Full read-only Round 54 specialist audit (pass 1d-local-core-service) of src/service.rs lines 14038..25383 and all traced callees/callers across src/service.rs, src/sync.rs, src/messages.rs, src/bindings.rs, src/profiles.rs, src/workers.rs, src/retention.rs, src/snapshot.rs, src/wake.rs, src/client/http.rs, and src/server/{lifecycle,membership,sync}.rs. Cycle 53 fixes LC53-001/LC53B-002/LC53C-001/LC53D-001, LC53D-002/LC53C-002/SC53-001, and LC53D-003 are verified fixed in the snapshot. LC53-002/LC53B-001 is fixed in bindings::set_observed_lifecycle and messages::{hold_draft_archived,revoke_agent_in_transaction,hold_waiting_channel_in_transaction}, but one confirmed P2 sibling defect (LC54D-001) remains in sync::ingest_events_notifying and sync::ingest_snapshot (called by apply_events_page and apply_snapshot_page), which transition a channel to observed_state='archived' while calling only hold_older_generation_in_transaction and never hold_waiting_channel_in_transaction (and calling no hold at all on has_more=true archived snapshot pages when local generation already matches). No P0 or P1 release blockers were found.",
+  "findings": [
+    {
+      "id": "LC54D-001",
+      "title": "Archive sync ingest misses sibling S4-R3 waiting-row hold for same-generation and mid-snapshot rows (incomplete LC53-002 coverage)",
+      "category": "Messaging integrity and durability",
+      "location": "src/service.rs:23051 (apply_events_page -> sync::ingest_events_notifying), src/service.rs:23244 (apply_snapshot_page -> sync::ingest_snapshot), src/sync.rs:2317-2353 (ingest_events_notifying), src/sync.rs:2548-2615 (ingest_snapshot)",
+      "evidence": "Cycle 53 fixed LC53-002 in bindings::set_observed_lifecycle (src/bindings.rs:1059-1073) and messages::hold_draft_archived (src/messages.rs:2434-2445) by calling messages::hold_waiting_channel_in_transaction(&transaction, channel_id, \"stale_generation\") whenever a channel transitions to observed_state = 'archived', regardless of generation. However, the two sibling sync-ingest archive transitions invoked from apply_events_page (src/service.rs:23051) and apply_snapshot_page (src/service.rs:23244) were not updated:\n1. In src/sync.rs:2317-2353 (ingest_events_notifying), the Some(\"archived\") branch sets desired_state = 'stopped' and observed_state = 'archived', then calls only crate::messages::hold_older_generation_in_transaction(&transaction, channel_id, page.generation)? (lines 2348-2352), which filters strictly on entry.generation < generation (src/messages.rs:2589) and skips waiting rows whose stored generation equals page.generation.\n2. In src/sync.rs:2548-2615 (ingest_snapshot), when page.phase == \"archived\", lines 2550-2576 immediately set desired_state = 'stopped' and observed_state = 'archived' even when page.has_more is true, without calling any hold function when raised == 0; and on !page.has_more (lines 2609-2613), it calls only hold_older_generation_in_transaction(&transaction, channel_id, page.generation)?, again missing same-generation waiting rows.\nMeanwhile, server LIST_CHANNELS_SQL (src/server/membership.rs:1218-1226) returns archived channels, workers::reconcile (src/workers.rs:3515-3522) drops the channel state/phase, and bindings::adopt_remote_channel (src/bindings.rs:1895-1904) inserts adopted channels with generation = server_generation, desired_state = 'stopped', observed_state = 'offline'. Neither apply_events_page nor apply_snapshot_page sets sync_runtime.reconcile_due, while messages::expire_queued_excluding runs directly in queue_list (src/service.rs:8203) and before reconcile_due on reconnect (src/service.rs:21803).",
+      "reproduction": "Path A (deterministic, no race): 1. Archive channel C on the server at generation = 2. 2. On a second device, reconcile/adopt C via list_channels -> adopt_remote_channel inserts C with generation = 2, desired_state = 'stopped', observed_state = 'offline'. 3. Bind C and run channel start (desired_state = 'running', observed_state = 'running', generation = 2). 4. While offline or before first sync completes, stage a consented send (allow_queue: true) or an attachment send (staged_files != '[]') on C -> stage_remote sees observed_state != 'archived' and inserts an outbox row with generation = 2, state = 'queued', expires_at = now + 24h. 5. First sync returns either an events page containing channel_archived at generation = 2 (ingest_events_notifying) or a snapshot page with phase = 'archived', generation = 2 (ingest_snapshot). Both mark C desired_state = 'stopped', observed_state = 'archived' and call only hold_older_generation_in_transaction(..., 2), which leaves the generation = 2 row in outbox. 6. Run queue_list (sees state='queued'/'uploading' instead of 'held'/'stale_generation'), or after expires_at passes run queue_list or reconnect the profile: expire_queued_excluding transitions the unheld row to state='failed', result='queue_expired', payload=NULL and spool::reclaim deletes its staged attachment spool files.\nPath B (multi-page archive events): Channel running at generation = 1; server archives at generation = 2 with >100 events. Page 1 (has_more = true, generation = 2, channel_archived on page 2) triggers lifecycle = Some('raised') (src/sync.rs:2295-2297), setting generation = 2, observed_state = 'stopped'. Operator restarts the channel before page 2 and stages a consented/attachment send at generation = 2. Page 2 arrives with channel_archived at generation = 2 -> ingest_events_notifying sets observed_state = 'archived' and misses the generation = 2 row.\nPath C (multi-page archived snapshot): Archived snapshot page 1 arrives with page.phase = 'archived', page.has_more = true, and raised == 0 -> ingest_snapshot marks the channel stopped/archived immediately without calling any hold helper; if page 2 is delayed past expires_at or fails, queued rows remain in outbox and are destroyed by expire_queued_excluding.",
+      "root_cause": "Incomplete sibling fix for LC53-002: bindings::set_observed_lifecycle and messages::hold_draft_archived were updated to call hold_waiting_channel_in_transaction when observed_state becomes 'archived', but sync::ingest_events_notifying and sync::ingest_snapshot still relied solely on hold_older_generation_in_transaction (and deferred snapshot holding until !page.has_more), assuming a channel can only become locally archived concurrently with a generation increase.",
+      "impact": "Violates S4-R3 and S5-R4 archive-barrier guarantees: consented queued writes and queued attachment-staged sends on an archived channel remain in outbox instead of moving atomically to held_drafts (stale_generation). Because the channel is now desired_state = 'stopped', observed_state = 'archived', upload resumption skips it and no queue reconciliation is scheduled by sync ingest; when expires_at passes (or on queue_list / reconnect), expire_queued_excluding permanently destroys the message payload as failed/queue_expired and spool::reclaim deletes staged attachment files.",
+      "recommendation": "In src/sync.rs::ingest_events_notifying (Some(\"archived\") branch, after the UPDATE channels) and src/sync.rs::ingest_snapshot (inside the if page.phase == \"archived\" block so it executes immediately on every page including has_more = true), query the channel's post-update observed_state within the same transaction and, if observed_state == \"archived\", call crate::messages::hold_waiting_channel_in_transaction(&transaction, channel_id, \"stale_generation\")? in addition to hold_older_generation_in_transaction(&transaction, channel_id, page.generation)?. Optionally also carry server channel phase in RemoteChannelSummary so adopt_remote_channel can record archived channels immediately on adoption.",
+      "tradeoffs": "Calling hold_waiting_channel_in_transaction inside the existing sync ingest transaction adds one indexed query on outbox per archive transition (zero cost on normal open-channel sync pages) and leaves non-consented receipt-only rows in outbox for settlement, matching LC53-002 semantics in bindings::set_observed_lifecycle.",
+      "verification": "Add regression tests in src/sync.rs and src/service.rs covering: (1) ingest_events_notifying receiving channel_archived at generation == outbox.generation with both a consented queued row and a queued attachment-staged row, verifying both move atomically to held_drafts as stale_generation while a non-consented receipt-only row stays in outbox; (2) ingest_snapshot receiving page.phase == \"archived\" with has_more == true and generation == outbox.generation (raised == 0), verifying waiting rows move immediately to held_drafts on page 1 and survive expire_queued_excluding after expires_at; (3) end-to-end adopt_remote_channel on an archived channel -> start -> stage consented send -> apply_events_page/apply_snapshot_page -> expire_queued_excluding confirms draft preservation.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "S4-R3 revocation, logout, and queue-reconciliation fault-tolerance paths in src/service.rs (revocation_epochs, pending_logout, pending_stream_auth, pending_accepted, pending_uncertain, pending_revoked_holds, preserve_failed_queue_outcomes, hold_after_revocation, hold_publish_after_revocation, drain_pending_logout, drain_pending_stream_auth, drain_pending_revoked_holds) consistently preserve committed acceptances, delivery doubt, and revocation/logout barriers across transient SQLite and credential-store faults.",
+    "Epoch fencing on DeferredKind::Sync, DeferredKind::Tombstone, and DeferredKind::Retirements (with rearm_stale_sync, rearm_stale_tombstone + channel_owes_purge_probe, rearm_stale_retirements, and apply_regression epoch bump) cleanly prevents stale pre-detach/pre-repair/pre-regression fetches from corrupting local state or triggering unsolicited polls on stopped channels.",
+    "Cycle 53 hardening of prepare_queue_entries (LC53-001) and sync page parsers parse_events_page/parse_snapshot_page (LC53D-002) closes attachment-barrier starvation and malformed negative/non-advancing/empty-has_more pagination edge cases cleanly.",
+    "Strict field allow-listing (reject_fields), bounded payload/response caps, bounded remote/per-profile concurrency (Room), and single-writer SQLite ownership on the service thread keep IPC parsing and worker orchestration predictable and deadlock-free."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:14038..25386 (assigned area: history_policy_command through end of production code before #[cfg(test)])",
+      "depth": "full",
+      "note": "Read 100% line-by-line. Traced history/retention commands, transition/coordination/admin/profile/login/logout/sync/queue/publish/resubmit/claim/lease/effect/tombstone/retirement/reconcile/attachment/wait handlers, apply_worker_status, apply_events_page, apply_snapshot_page, apply_tombstone, apply_retirements_page, drain_worker_events, poll_sync/submit_sync/follow_up_sync, prepare_queue_entries, preserve_failed_queue_outcomes, hold_after_revocation, hold_publish_after_revocation, apply_queue_outcomes, hold_refused, and start_attachment. Verified fixed: LC53-001/LC53B-002/LC53C-001/LC53D-001 (prepare_queue_entries lines 23836-23863); LC-008 (DeferredKind::Roster local_channel_id lines 17590, 18355); LC38D-01/LC39D-01/SC39-001/LC40-002/SC40-001/LC40C-001/SC40-002/LC40D-001/LC40D-003/LC41-002/LC41D-002/LC41D-003/SC41-003/LC42-001/LC42-004/LC42C-002/LC42D-001/LC42D-002/SC42-002/SC42-003/LC43D-002/LC44-001/SC44-001/LC45C-001/LC45D-001/LC45D-002/SC45-002/LC47D-001/LC47D-002 (lines 18457-19470, 23450-23500, 24420-24837); LC40B-001/SC52-001/SC52-002/LC50D-001/LC50D-002/LC49D-001/SC50-002/SC48-001/SC49-001/SC49-002/CLI48-001 (lines 19015-19060, 21200-21345, 22740-23460, 25055-25065). Found LC54D-001 via apply_events_page (23051) and apply_snapshot_page (23244)."
+    },
+    {
+      "module": "src/service.rs:1..14037 (surrounding daemon loop, dispatch, PendingUpload/PendingAttach/PendingHydration/PendingWait, auth-loss drains)",
+      "depth": "partial",
+      "note": "Read lines 1..8800, 9250..10400, 12401..14030 to trace callers and daemon lifecycle end-to-end. Verified fixed: LC53D-003 (channel_owes_purge_probe and rearm_stale_tombstone lines 1547-1597); LC-005 (settle_unanswered/record_unanswered lines 7343-7468); LC-012 (shutdown drain lines 1330-1410); LC45D-002/LC47D-002/LC39D-03 (drain_pending_logout, drain_pending_stream_auth, drain_pending_revoked_holds lines 7630-7850)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1..4000 (entire production code before unit tests). Verified fixed: LC53D-002/LC53C-002/SC53-001 (parse_events_page and parse_snapshot_page lines 1244-1335); SC42-001 (follow_up_target and snapshot_targets_in_progress lines 3280-3330). Identified confirmed sibling gap LC54D-001 in ingest_events_notifying (lines 2317-2353) and ingest_snapshot (lines 2548-2615)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 401..4500 covering staging, outbox state transitions, barrier_for, hold_draft, is_waiting_for_hold, revoke_agent_in_transaction, record_membership_revoked, hold_agent_drafts, hold_draft_archived, hold_waiting_channel_in_transaction, hold_older_generation_in_transaction, hold_profile_drafts_with_reason, expire_queued_excluding, resubmit_source/resubmit_commit/accept_held, receipt_for_owner. Verified LC53-002/LC53B-001 helpers at lines 2280-2510."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 400..1100 and 1401..2700 covering detach/reattach, apply_purged, set_observed_lifecycle, adopt_remote_channel, channel_list, remote_session_target, running_remote_targets. Verified LC53-002/LC53B-001 fix in set_observed_lifecycle (lines 1013-1074) and confirmed adopt_remote_channel (lines 1859-1940) inserts adopted channels as stopped/offline without recording archived phase."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 1..800 (entire production code before unit tests) to verify ProfileRuntime::restore, upsert_signed_in_replacing, set_observed_and_pause_channels, pause/resume/reopen_profile_channels, and profile_values overlay."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 1..3900 covering WorkerRegistry, run_job, stream lifecycle, refresh/call_with_token, remote_failure, reconcile (confirming RemoteChannelSummary omits channel state/phase at lines 3515-3522), fetch_events/fetch_snapshot/fetch_tombstone/fetch_retirements, and mutation_with_recovery."
+    },
+    {
+      "module": "src/retention.rs, src/snapshot.rs, src/wake.rs, src/client/http.rs, src/server/{lifecycle,membership,sync}.rs",
+      "depth": "skimmed",
+      "note": "Targeted reads to verify cross-module guards: retention::local_preview protection of unshared legacy history (src/retention.rs:688-704), CoordinationCache::block generation invalidation (src/snapshot.rs:285-299), WakeSupervisor::stop_closed (src/wake.rs:1045), client::http::refusal non-JSON proxy body mapping to Value::Null (src/client/http.rs:163-180), server LIST_CHANNELS_SQL returning archived channels (src/server/membership.rs:1218-1226), and server archive/restore generation bumps."
+    },
+    {
+      "module": "review-context/{findings.md,baseline.md,coverage.md,evidence.md,changes.diff}",
+      "depth": "partial",
+      "note": "Read baseline.md, coverage.md, evidence.md in full; findings.md lines 1..800 and 1400..1814 (covering Cycles 38..53 in full); changes.diff lines 1..800."
+    }
+  ],
+  "checks_run": [
+    "Static code audit and end-to-end execution-path tracing of src/service.rs:14038..25386 and its callees/callers in /tmp/pq-audit/neon.",
+    "Direct code verification of all Cycle 53 and earlier fixed-pending-review findings in this area against /tmp/pq-audit/neon."
+  ],
+  "limitations": [
+    "Read-only audit environment per pass rules: no cargo build, cargo test, clippy, fuzzing, or live daemon/server execution was performed.",
+    "Unit test modules (src/service.rs:25384..49881, src/sync.rs:4001..7465, etc.) were not audited beyond production code paths."
+  ],
+  "release_blockers": []
+}

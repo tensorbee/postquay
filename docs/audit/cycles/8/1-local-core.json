@@ -1,0 +1,277 @@
+{
+ "summary": "Of the six local findings of cycle 7, three are fixed completely (LC7-02, LC7-04, LC7-05) and three leave a gap (LC7-01, LC7-03, LC7-06). Two more problems are new: a passing read error ends a message with files, and an assigned agent cannot be used when its new owner already has the channel. All five are P3. None blocks the release.",
+ "findings": [
+  {
+   "id": "LC8-01",
+   "title": "After a channel is deleted on the server, the computer where it is stopped still cannot create a new one with that name (LC7-03 is incomplete)",
+   "category": "reliability and recovery",
+   "location": "src/bindings.rs:1378 pending_remote_channel, src/bindings.rs:1346 free_the_name, src/service.rs:11066, src/service.rs:19976 background_purge_checks",
+   "evidence": "free_the_name is called only from adopt_remote_channel. channel_create_remote first calls pending_remote_channel, which looks up profile and name and returns channel_exists for any row with a remote_channel_id, before the server is asked. The archive and purge answers set the local channel to archived and stopped (service.rs, LifecycleAction arm). A stopped channel is no sync::target, so background_purge_checks marks it as checked without asking for its tombstone, and apply_purged, which gives the old row its other name, is reached only from a tombstone answer. The PurgeApprove and JobStatus arms do not touch the local row.",
+   "reproduction": "1. On one computer create remote channel pilot, archive it and purge it. 2. Wait until the purge job is completed on the server. 3. On the same computer run channel create pilot with the same profile, or postquay here with that name. The answer is channel_exists, although the server has no such channel. The person who deleted the channel is the usual one to meet this.",
+   "root_cause": "The fix for LC7-03 frees the name when another channel is adopted, but the create path decides from the local row alone.",
+   "impact": "A name that docs/removal.md says is free cannot be used again from the computer that deleted the channel, and the message does not say why. Starting the archived channel once asks for the tombstone and frees the name, but nothing points to that. No data is lost.",
+   "recommendation": "When the local row with the name is archived or its membership ended, do not refuse in pending_remote_channel. Either ask for the tombstone first, or let the server decide (it has a unique name per organisation) and call free_the_name when it has created the new channel. Asking for the tombstone once when a purge job is reported as completed would also do.",
+   "tradeoffs": "Letting the server decide needs a pending row that does not collide with the old name in the local unique index, so asking for the tombstone first is the smaller change.",
+   "verification": "Test: adopt a channel, set it archived and stopped, let a fake server answer the create with 201, and expect the new channel under the name and the old one under its purged name. A second case where the server answers channel_exists must leave the old row as it is.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "LC8-02",
+   "title": "An upload the server refused is asked again without a pause when the held draft cannot be written (LC7-01 is incomplete)",
+   "category": "reliability and recovery",
+   "location": "src/service.rs:5247 PendingUpload::hold, src/service.rs:5416 note_upload_end, src/service.rs:5341 resume_uploads",
+   "evidence": "Every other write of the upload now calls wait_for_journal when it fails. hold ignores the result of hold_draft and hold_draft_archived (an empty 'if held.is_ok() {}'), then sets the phase to Done with the end still Settled. note_upload_end removes the cooldown for Settled, and the row is still queued with its progress, so the next pass of resume_uploads creates the upload again at once. A side effect of the same earlier fix: resume_uploads gives an upload that waited for the journal its last attempt only, so without allow_queue one passing network failure right after that ends the message and deletes its files.",
+   "reproduction": "1. Queue a message with a file on a running remote channel. 2. Let the server refuse the upload with a code that holds the message, for example membership_revoked or stale_generation. 3. Make the insert into held_drafts fail, for example with a full disk or a trigger that aborts. The same request goes out again on each pass of the service loop until the write works.",
+   "root_cause": "hold was not included when the other write failures of the upload got a cooldown.",
+   "impact": "With a full disk the service sends the same refused request to the server continuously and uses the processor. The message and its files stay.",
+   "recommendation": "Call wait_for_journal when the hold fails or when queue_entry returns an error. Give the single-attempt rule in resume_uploads only to uploads that waited because of the connection, not because of the journal.",
+   "tradeoffs": "The refused message waits up to a minute longer before it is held.",
+   "verification": "Extend an_upload_waits_for_a_journal_that_cannot_be_written with a trigger on inserts into held_drafts and a membership_revoked failure; expect UploadEnd::Waiting and a queued row.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC8-03",
+   "title": "A passing error while reading the stored copy of a file ends the message and deletes the copy",
+   "category": "messaging integrity",
+   "location": "src/service.rs:4509 PendingUpload::poll, src/file_io.rs:240 RealFs::read_chunk, src/service.rs:5269 PendingUpload::fail",
+   "evidence": "read_chunk maps every failure of open, seek and read to FileFailure::Io. The upload treats any error from it as attachment_changed and calls fail, which marks the message failed, releases the stored copies and deletes the progress. That includes running out of open files, which the service expects elsewhere: accept in src/ipc/unix.rs handles it, and MAX_CALLS is chosen because macOS gives a program 256 open files. allow_queue is not looked at.",
+   "reproduction": "1. Queue a message with a file for a remote channel. 2. While the upload reads its next chunk, let File::open fail once with EMFILE or read fail with EIO. 3. The message is failed with attachment_changed and its stored copy is deleted, although the copy was intact.",
+   "root_cause": "One error value stands for both a missing or short copy and a temporary failure to read it, and the caller takes the harsher meaning.",
+   "impact": "A message that was accepted for sending is given up and its only local copy is deleted, with a reason that is not true. It needs a rare condition at the wrong moment.",
+   "recommendation": "Return Changed when the file is missing or too short, and keep Io for the rest. For Io use resume_after_break, so that the message waits and is given up only after the usual attempts, or stays when it may be queued.",
+   "tradeoffs": "A disk that stays broken is reported after the usual retries instead of at once.",
+   "verification": "A fake FileOps whose read_chunk fails once with Io and then works: the upload must end accepted. With a missing file it must still fail.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC8-04",
+   "title": "An agent assigned to somebody who already has the channel can be used by nobody",
+   "category": "functional correctness",
+   "location": "src/workers.rs:3150 reconcile, src/bindings.rs:1612 adopt_remote_channel, src/bindings.rs:935 bind_resolved, src/server/agents.rs:262 assign",
+   "evidence": "agent assign moves the agent to another account on the server and ends its sessions. On the computer of the new owner, an own agent is written only by complete_remote_channel and adopt_remote_channel (the only two places that write origin remote_self). For a channel that is already known, the reconcile pass sets agent to None, so nothing is written. If the agent has written before, it is stored there as remote_peer, and both inserts leave the origin of an existing row unchanged. bind_resolved accepts only the origins local and remote_self and answers unknown_agent. No event handler and no roster answer changes the origin.",
+   "reproduction": "1. Two people have remote channel pilot on their computers, each with an own agent. 2. An organisation administrator runs agent assign to give the first person's agent to the second. 3. The second person runs channel list, then bind with that agent's name. The answer is unknown_agent. The first person's agent is refused by the server from now on.",
+   "root_cause": "The local copy of a channel learns its own agent once, when the channel is first stored, and never again.",
+   "impact": "The documented command succeeds and leaves an agent that neither person can use, in the most likely case, where both already work in the channel. Assigning it back restores it. Nothing is lost.",
+   "recommendation": "In a full reconcile, compare the agents of this account in the roster with the stored ones, and set the origin (and visible_from_seq) of those that are now its own. Set agents that moved away to remote_peer. Doing the same when an agent_assigned event arrives would make it immediate.",
+   "tradeoffs": "One roster request for each known channel in a full reconcile, unless it is tied to the event. The origin may only be raised from an answer of the server for this account, because it decides who may be bound.",
+   "verification": "Test with two profiles: ingest a message of agent A as a peer, assign A to this account, run the full reconcile and bind A. Also check that the previous owner can no longer bind it.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "LC8-05",
+   "title": "A failed cutover freeze leaves the legacy channel shown as running while nothing is exchanged, and a timed-out export does not say it stopped the channel (LC7-06 is incomplete)",
+   "category": "reliability and recovery",
+   "location": "src/service.rs:7248 legacy_cutover_freeze, src/service.rs:10135 PendingCutover::poll (Scan phase), src/service.rs:732",
+   "evidence": "legacy_cutover_freeze stops the adapter before the scan of the share starts. If the scan fails, or freeze itself cannot be written, the outcome is the plain error: the adapter is not started again and neither the attachment (state running) nor the channel (desired_state running) is changed. Only a successful freeze_attachment records the stop. The adapter was removed from the map in src/legacy/adapter.rs:526, so later sends only wait. For a rollback export, the deadline branch in the service loop calls fail with a general service_busy text and never uses channel_stopped_error, although Validate may already have stopped the channel.",
+   "reproduction": "1. Attach and start a legacy channel and run legacy cutover plan. 2. Put one unreadable or incomplete message directory in the share, or unmount it. 3. Run legacy cutover freeze. It fails, legacy status still says running, and new messages of the other side no longer arrive.",
+   "root_cause": "The writer is stopped before the step that can fail, and the failure paths do not undo or report that.",
+   "impact": "Messages on a legacy channel silently stop until somebody runs channel start or the service restarts. They stay in the share and are read then, so nothing is lost. Only people who are moving from the old share are affected.",
+   "recommendation": "When a freeze fails, start the adapter again, or record the channel as stopped and return channel_stopped_error. Use channel_stopped_error in the deadline branch when the action is a rollback export that is past Validate.",
+   "tradeoffs": "Starting the adapter again can fail while the share is away; recording the stop is simpler and always true.",
+   "verification": "Test: a freeze on a share with a broken message must leave either a running adapter that still receives, or a channel shown as stopped with the hint how to start it.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The outbox keeps a message through nearly every failure: an unknown outcome is settled only by the receipt of the server.",
+  "Nothing is replayed before the tombstone and the retirement feed have been checked.",
+  "Journal writes stay on one thread in short transactions, and file work is done elsewhere.",
+  "Failed copies and imports release what they reserved."
+ ],
+ "coverage": [
+  {
+   "module": "LC7-01",
+   "depth": "full",
+   "note": "reserve, advance, complete, reset, accept and fail now wait with their files for 60 seconds. The test covers two tables and a final refusal and fails without the fix. hold was left out: LC8-02."
+  },
+  {
+   "module": "LC7-02",
+   "depth": "full",
+   "note": "The copy phase submits what the pool has room for and keeps the rest for the next pass. The test has 96 files, more than the pool takes, so it can fail."
+  },
+  {
+   "module": "LC7-03",
+   "depth": "full",
+   "note": "Adopting frees the name, and one channel that cannot be stored no longer stops the others. The create path still refuses: LC8-01. The test covers only adopting."
+  },
+  {
+   "module": "LC7-04",
+   "depth": "full",
+   "note": "The operation ID is kept; the row is replaced in one transaction and exactly one row must be taken. The regression test exists; I did not read its body."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "full",
+   "note": "The wait checks every 250 ms whether the caller is gone. The test covers the check itself, not that the wait uses it, as findings.md says."
+  },
+  {
+   "module": "LC7-06",
+   "depth": "full",
+   "note": "The scan, build, write and commit failures of an export say that the channel was stopped. The deadline does not: LC8-05."
+  },
+  {
+   "module": "SC7-001",
+   "depth": "full",
+   "note": "A queued row with consent stays queued for a lost sign-in and for passing failures. The named test exists; I did not read its body."
+  },
+  {
+   "module": "ARCH7-001",
+   "depth": "full",
+   "note": "give_up frees the channel and schedules a retry. The test calls give_up directly."
+  },
+  {
+   "module": "ARCH7-002",
+   "depth": "full",
+   "note": "A paused upload rests for 500 ms. The test can fail."
+  },
+  {
+   "module": "ARCH7-003",
+   "depth": "full",
+   "note": "Calls not begun at a stop are answered that nothing was changed."
+  },
+  {
+   "module": "LC6-01",
+   "depth": "full",
+   "note": "The channel is freed before the answer is applied, and failed passes are repeated."
+  },
+  {
+   "module": "LC6-02",
+   "depth": "full",
+   "note": "not_found settles an action that is uncertain here; a new record that could not be submitted is forgotten."
+  },
+  {
+   "module": "LC6-03",
+   "depth": "full",
+   "note": "The retention query looks only at actions without a resolution."
+  },
+  {
+   "module": "LC5-01",
+   "depth": "partial",
+   "note": "Attachment sends wake after the commit in the attach loop. Test not reread."
+  },
+  {
+   "module": "LC4-02, SC4-004",
+   "depth": "partial",
+   "note": "An unanswered publish becomes uncertain, and its receipt is asked for. Tests not reread."
+  },
+  {
+   "module": "LC3-06, LC2-01, LC2-03, LC2-05, LC2-06",
+   "depth": "partial",
+   "note": "Seen as fixed in the code read. Tests not reread."
+  },
+  {
+   "module": "LC-002, LC-003, LC-007, LC-008, LC-009, LC-011, LC-012",
+   "depth": "partial",
+   "note": "Seen as fixed in the code read. Tests not reread."
+  },
+  {
+   "module": "PQ-005, PQ-007, PQ-008, PQ-014, PQ-016, PQ-021, PQ-041, PQ-063, PQ-065, PQ-066, PQ-067, PQ-075, PQ-076, PQ-077, PQ-083",
+   "depth": "partial",
+   "note": "Seen as fixed in the code read. Tests not reread."
+  },
+  {
+   "module": "SC3-005, SC5-003, SC5-005, SC6-002, SC6-003, SC6-004",
+   "depth": "partial",
+   "note": "Seen as fixed in the code read. Tests not reread."
+  },
+  {
+   "module": "ARCH2-001, ARCH5-001, ARCH6-004",
+   "depth": "partial",
+   "note": "The limits on calls and the handling of accept errors are in place. Tests not reread."
+  },
+  {
+   "module": "Other earlier findings of this area",
+   "depth": "not_read",
+   "note": "LC-001, LC-004, LC-005, LC-006, LC-010, LC-013, LC2-02, LC2-04, LC2-07 to LC2-09, LC3-01 to LC3-05, LC4-01, LC4-03, LC4-04, LC5-02 to LC5-04, PQ-006, PQ-062, PQ-064, PQ-068 and PQ-082 were not checked one by one in this cycle."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Non-test code. Not read in this cycle: 2300 to 2934 (client wrappers), 12230 to 12640 and 12700 to 12990 (history and lifecycle commands). The ranges that cycle 7 had left out, apart from part of the wrappers, were read."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Non-test code except lines 2977 to 3029."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "full",
+   "note": "Non-test code, and schema 020."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/ipc/",
+   "depth": "partial",
+   "note": "mod.rs and unix.rs in full. windows.rs not read; Windows is not supported in this release."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "skimmed",
+   "note": "Outline and the first 170 lines."
+  },
+  {
+   "module": "src/sync.rs, src/workers.rs, src/legacy/, src/server/agents.rs, src/snapshot.rs",
+   "depth": "partial",
+   "note": "Only the paths that lead out of this area."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with sed, grep and awk; nothing was built or run.",
+  "Compared the calls of free_the_name, apply_purged and pending_remote_channel for LC8-01.",
+  "Listed every place that writes a membership with origin remote_self for LC8-04.",
+  "Checked with grep that the eight regression tests named for cycle 7 exist, and read the bodies of five of them.",
+  "Checked that this report parses and has exactly the fields of schema.json."
+ ],
+ "limitations": [
+  "No test, build or program was run, so no finding was reproduced by running it. All are confirmed by reading the code.",
+  "review-context/changes.diff was not read; the fixes were judged in the current code.",
+  "Three search results were too long and the tool saved them outside the checkout. I did not open those files and repeated the searches in smaller parts.",
+  "Older fixes were checked in the code that was read, but most of their tests were not reread."
+ ],
+ "release_blockers": []
+}

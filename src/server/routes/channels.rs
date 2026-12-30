@@ -64,10 +64,9 @@ pub async fn list_channels(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         membership::list_channels(&connection, &context)
     })
     .await;
@@ -89,10 +88,9 @@ pub async fn channel_detail(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         membership::channel_detail(&connection, &context, &channel_id)
     })
     .await;
@@ -121,12 +119,11 @@ pub async fn tombstone(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let org_id = context.org.org_id.clone();
     let account_id = context.account_id.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         // A tombstone proves a purge to any active organisation member: the
         // purge removed the channel and its memberships, so membership cannot
         // prove past access (S7-R6).
@@ -190,17 +187,24 @@ pub async fn roster(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let now = state.clock().now();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
-        roster::roster(&connection, &context, &channel_id, now)
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
+        roster::roster_part(
+            &connection,
+            &context,
+            &channel_id,
+            now,
+            roster::MAX_SESSIONS,
+        )
     })
     .await;
     match result {
-        Ok(Ok(agents)) => Json(json!({
+        Ok(Ok((agents, truncated))) => Json(json!({
             "agents": agents.iter().map(roster_json).collect::<Vec<_>>(),
+            // Only the sessions seen last are listed then.
+            "truncated": truncated,
         }))
         .into_response(),
         Ok(Err(error)) => error.into_response(),
@@ -221,12 +225,11 @@ pub async fn events(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let reader_context = context.clone();
     let reader_channel = channel_id.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         let page = crate::server::sync::events_page(
             &connection,
             &reader_context,
@@ -235,6 +238,11 @@ pub async fn events(
             crate::server::sync::DEFAULT_RETAINED_FROM_SEQ,
             thread_id.as_deref(),
         )?;
+        let event_ids: Vec<String> = page
+            .events
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect();
         // S6-R7: the read connection decides whether this page carries an
         // undelivered notice; only then does the route submit one writer
         // transaction. A page with no such receipt submits no write.
@@ -242,22 +250,21 @@ pub async fn events(
             &connection,
             &reader_context,
             &reader_channel,
-            page.next_after_seq,
+            &event_ids,
         )
         .unwrap_or(false);
-        Ok::<_, AuthError>((page, needs_delivery))
+        Ok::<_, AuthError>((page, needs_delivery.then_some(event_ids)))
     })
     .await;
     match result {
-        Ok(Ok((page, needs_delivery))) => {
-            if needs_delivery {
+        Ok(Ok((page, delivered))) => {
+            if let Some(event_ids) = delivered {
                 // Marking is best effort: the page is returned even if the
                 // writer is unavailable or the short transaction fails.
-                if let Ok(receiver) = runtime.writer.try_mark_notices_delivered(
-                    context,
-                    channel_id,
-                    page.next_after_seq,
-                ) {
+                if let Ok(receiver) = runtime
+                    .writer
+                    .try_mark_notices_delivered(context, channel_id, event_ids)
+                {
                     let _ = receiver.await;
                 }
             }
@@ -296,10 +303,9 @@ pub async fn snapshot(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         crate::server::sync::snapshot_page(
             &connection,
             &context,
@@ -328,6 +334,11 @@ pub async fn snapshot(
                 "next_after_seq": page.next_after_seq,
                 "has_more": page.has_more,
                 "retention_revision": page.retention_revision,
+                "own_agents": page.own_agents.iter().map(|(agent_id, name, visible_from_seq)| json!({
+                    "agent_id": agent_id,
+                    "name": name,
+                    "visible_from_seq": visible_from_seq,
+                })).collect::<Vec<_>>(),
             }))
             .into_response()
         }
@@ -424,6 +435,7 @@ fn parse_create_channel(value: &Value) -> Result<CreateChannelInput, AuthError> 
         "history_policy",
         "agent",
         "operation_id",
+        "join_existing",
     ];
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err(AuthError::InvalidPayload);
@@ -460,7 +472,13 @@ fn parse_create_channel(value: &Value) -> Result<CreateChannelInput, AuthError> 
         Some(Value::String(value)) => Some(value.clone()),
         Some(_) => return Err(AuthError::InvalidPayload),
     };
+    let join_existing = match object.get("join_existing") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
     let input = CreateChannelInput {
+        join_existing,
         name: name.to_owned(),
         display_name,
         visibility,

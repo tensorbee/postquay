@@ -20,10 +20,10 @@
 
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
+use crate::server::is_uuid;
 use crate::server::membership::{self, ChannelEvent, MAX_EVENT_PAGE, MessageRecord};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 /// The retained floor used by the running server until S08 implements
 /// retention. Unit tests inject a higher value to exercise `cursor_expired`.
@@ -64,6 +64,36 @@ pub struct SnapshotPage {
     pub has_more: bool,
     /// The channel's published retention revision (F-044).
     pub retention_revision: i64,
+    /// The caller's agents here as ID, name and first event they may read. A
+    /// rebuilding device skips the events that would tell it.
+    pub own_agents: Vec<(String, String, i64)>,
+}
+
+/// The agents of one account that work in a channel.
+fn own_agents(
+    connection: &Connection,
+    channel_id: &str,
+    account_id: &str,
+) -> Result<Vec<(String, String, i64)>, AuthError> {
+    connection
+        .prepare(
+            "SELECT a.agent_id, n.name, m.visible_from_seq
+             FROM channel_memberships m
+             JOIN channel_agents a ON a.channel_id = m.channel_id AND a.agent_id = m.agent_id
+             JOIN channel_agent_names n
+                 ON n.channel_id = a.channel_id AND n.agent_id = a.agent_id
+             WHERE m.channel_id = ?1 AND m.account_id = ?2 AND m.state = 'active'
+               AND a.state = 'active' AND n.retired_at IS NULL
+             ORDER BY n.name",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![channel_id, account_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect()
+        })
+        .map_err(|_| AuthError::Internal)
 }
 
 /// The published retention revision, or 0 when the channel predates schema 013
@@ -172,8 +202,8 @@ pub fn events_page(
     retained_from_seq: i64,
     thread_id: Option<&str>,
 ) -> Result<EventsPage, AuthError> {
-    if Uuid::parse_str(channel_id).is_err() || after_seq < 0 {
-        return Err(if Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) || after_seq < 0 {
+        return Err(if !is_uuid(channel_id) {
             AuthError::NotFound
         } else {
             AuthError::InvalidRequest
@@ -185,16 +215,16 @@ pub fn events_page(
     let channel = membership::resolve_channel(&transaction, &context.org.org_id, channel_id)?
         .ok_or(AuthError::NotFound)?;
     let membership = membership::require_channel_member_read(&transaction, context, channel_id)?;
-    if after_seq + 1 < retained_from_seq {
+    if after_seq.saturating_add(1) < retained_from_seq {
         return Err(AuthError::CursorExpired {
             retained_from_seq,
             head_seq: channel.head_seq,
         });
     }
-    let first = (after_seq + 1).max(membership.visible_from_seq);
+    let first = after_seq.saturating_add(1).max(membership.visible_from_seq);
     let floor = retained_from_seq.max(membership.visible_from_seq);
     if let Some(thread_id) = thread_id {
-        if Uuid::parse_str(thread_id).is_err() {
+        if !is_uuid(thread_id) {
             return Err(AuthError::InvalidRequest);
         }
         // The thread filter must not bypass visibility or the retained floor: a
@@ -239,11 +269,17 @@ pub fn events_page(
         }
     }
     let retention_revision = retention_revision(&transaction, channel_id)?;
+    // SQLite finds a thread through `events_by_thread` only when the condition
+    // is this one alone.
+    let in_thread = match thread_id {
+        Some(_) => "json_extract(e.payload, '$.thread_id') = ?3",
+        None => "?3 IS NULL",
+    };
     let mut events: Vec<ChannelEvent> = Vec::new();
     let mut serialized = 0usize;
     {
         let mut statement = transaction
-            .prepare(
+            .prepare(&format!(
                 "SELECT e.seq, e.event_id, e.kind, e.payload, e.created_at,
                         e.actor_account_id, e.actor_device_id, e.actor_agent_id,
                         e.actor_session_id, e.actor_username, e.actor_hostname,
@@ -257,8 +293,8 @@ pub fn events_page(
                          LIMIT 1),
                         (SELECT n.name FROM channel_agent_names n
                          WHERE n.channel_id = m.channel_id
-                           AND n.agent_id = m.recipient_agent_id AND n.retired_at IS NULL
-                         LIMIT 1),
+                           AND n.agent_id = m.recipient_agent_id
+                         ORDER BY n.retired_at IS NOT NULL, n.retired_at DESC LIMIT 1),
                         r.message_id
                  FROM events e
                  LEFT JOIN messages m ON m.channel_id = e.channel_id
@@ -267,11 +303,10 @@ pub fn events_page(
                  LEFT JOIN message_retirements r ON r.channel_id = e.channel_id
                                     AND e.kind = 'message_published'
                                     AND r.message_id = json_extract(e.payload, '$.message_id')
-                 WHERE e.channel_id = ?1 AND e.seq >= ?2
-                   AND (?3 IS NULL OR json_extract(e.payload, '$.thread_id') = ?3)
+                 WHERE e.channel_id = ?1 AND e.seq >= ?2 AND {in_thread}
                  ORDER BY e.seq
-                 LIMIT ?4",
-            )
+                 LIMIT ?4"
+            ))
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
             .query_map(
@@ -286,8 +321,7 @@ pub fn events_page(
                     &transaction,
                     channel_id,
                     &message.message_id,
-                )
-                .unwrap_or_default();
+                )?;
             }
             let bytes = serialized_len(&event_json(&event));
             // Always include at least one event, so one maximal message can
@@ -305,11 +339,12 @@ pub fn events_page(
     } else {
         transaction
             .query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM events e
-                     WHERE e.channel_id = ?1 AND e.seq > ?2
-                       AND (?3 IS NULL OR json_extract(e.payload, '$.thread_id') = ?3)
-                 )",
+                &format!(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM events e
+                         WHERE e.channel_id = ?1 AND e.seq > ?2 AND {in_thread}
+                     )"
+                ),
                 params![channel_id, last_seq, thread_id],
                 |row| row.get::<_, bool>(0),
             )
@@ -341,11 +376,8 @@ pub fn snapshot_page(
     generation: Option<i64>,
     retained_from_seq: i64,
 ) -> Result<SnapshotPage, AuthError> {
-    if Uuid::parse_str(channel_id).is_err()
-        || after_seq < 0
-        || snapshot_head.is_some_and(|head| head < 0)
-    {
-        return Err(if Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) || after_seq < 0 || snapshot_head.is_some_and(|head| head < 0) {
+        return Err(if !is_uuid(channel_id) {
             AuthError::NotFound
         } else {
             AuthError::InvalidRequest
@@ -364,7 +396,8 @@ pub fn snapshot_page(
     if head > channel.head_seq {
         return Err(AuthError::StaleGeneration);
     }
-    let first = (after_seq + 1)
+    let first = after_seq
+        .saturating_add(1)
         .max(membership.visible_from_seq)
         .max(retained_from_seq);
     let retention_revision = retention_revision(&transaction, channel_id)?;
@@ -382,8 +415,8 @@ pub fn snapshot_page(
                          LIMIT 1),
                         (SELECT n.name FROM channel_agent_names n
                          WHERE n.channel_id = m.channel_id
-                           AND n.agent_id = m.recipient_agent_id AND n.retired_at IS NULL
-                         LIMIT 1),
+                           AND n.agent_id = m.recipient_agent_id
+                         ORDER BY n.retired_at IS NOT NULL, n.retired_at DESC LIMIT 1),
                         e.payload, r.message_id,
                         e.actor_account_id, e.actor_device_id, e.actor_agent_id,
                         e.actor_session_id, e.actor_username, e.actor_hostname,
@@ -420,6 +453,7 @@ pub fn snapshot_page(
                             created_at: row.get(10)?,
                             sender: row
                                 .get::<_, Option<String>>(11)?
+                                .or(row.get(21)?)
                                 .unwrap_or_else(|| "unknown".into()),
                             recipient: row.get(12)?,
                             actor_account_id: row.get(15)?,
@@ -487,8 +521,7 @@ pub fn snapshot_page(
                     &transaction,
                     channel_id,
                     &message.message_id,
-                )
-                .unwrap_or_default();
+                )?;
             }
             let bytes = serialized_len(&message_json(&message, Some(message.seq)));
             if !messages.is_empty() && serialized + bytes > MAX_PAGE_SERIALIZED_BYTES {
@@ -532,6 +565,7 @@ pub fn snapshot_page(
         next_after_seq,
         has_more,
         retention_revision,
+        own_agents: own_agents(&transaction, channel_id, &context.account_id)?,
     };
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(page)
@@ -561,8 +595,10 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelEvent> {
             subject: row.get(19)?,
             body: row.get(20)?,
             created_at: row.get(21)?,
+            // An agent that left has no current name. The one it wrote under stays.
             sender: row
                 .get::<_, Option<String>>(22)?
+                .or_else(|| actor_agent_name.clone())
                 .unwrap_or_else(|| "unknown".into()),
             recipient: row.get(23)?,
             actor_account_id: actor_account_id.clone(),
@@ -645,6 +681,7 @@ mod tests {
     use crate::server::membership::{self, ChannelVisibility, CreateChannelInput, HistoryPolicy};
     use crate::server::test_support::{FixedClock, migrated_connection};
     use rusqlite::Connection;
+    use uuid::Uuid;
 
     const ISSUER: &str = "https://id.example.test";
 
@@ -710,6 +747,7 @@ mod tests {
             connection,
             context,
             &CreateChannelInput {
+                join_existing: false,
                 name: "infra".to_owned(),
                 display_name: None,
                 visibility: ChannelVisibility::Private,
@@ -737,6 +775,35 @@ mod tests {
             page.next_after_seq,
             page.events.last().map(|event| event.seq).unwrap_or(first)
         );
+    }
+
+    #[test]
+    fn a_snapshot_names_the_agents_of_the_caller() {
+        let mut connection = migrated_connection();
+        let context = fixture_context(&connection);
+        let (channel_id, agent_id) = channel(&mut connection, &context, HistoryPolicy::Full);
+        let own = |connection: &Connection| {
+            snapshot_page(connection, &context, &channel_id, None, 0, None, 1)
+                .unwrap()
+                .own_agents
+        };
+        let found = own(&connection);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].0.as_str(), found[0].2), (agent_id.as_str(), 1));
+        let others = own_agents(&connection, &channel_id, "somebody else").unwrap();
+        assert!(others.is_empty());
+    }
+
+    #[test]
+    fn the_largest_cursor_is_simply_past_the_end() {
+        let mut connection = migrated_connection();
+        let context = fixture_context(&connection);
+        let (channel_id, _) = channel(&mut connection, &context, HistoryPolicy::Full);
+        let page = events_page(&connection, &context, &channel_id, i64::MAX, 1, None).unwrap();
+        assert!(page.events.is_empty() && !page.has_more);
+        let page =
+            snapshot_page(&connection, &context, &channel_id, None, i64::MAX, None, 1).unwrap();
+        assert!(page.messages.is_empty() && !page.has_more);
     }
 
     #[test]
@@ -911,6 +978,33 @@ mod tests {
         );
     }
 
+    /// The web application reads many old conversations of a busy channel at
+    /// once, so each must cost the same however long the channel is.
+    #[test]
+    fn a_thread_is_read_without_the_rest_of_the_channel() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let mut connection = migrated_connection();
+        let context = fixture_context(&connection);
+        let (channel_id, agent_id) = channel(&mut connection, &context, HistoryPolicy::Full);
+        let transaction = connection.transaction().unwrap();
+        let first = insert_message_event(&transaction, &channel_id, &agent_id, 2, "first");
+        for seq in 3..5_000 {
+            insert_message_event(&transaction, &channel_id, &agent_id, seq, "");
+        }
+        transaction.commit().unwrap();
+        let steps = std::sync::Arc::new(AtomicI64::new(0));
+        let counter = steps.clone();
+        let count = move || {
+            counter.fetch_add(100, Ordering::Relaxed);
+            false
+        };
+        connection.progress_handler(100, Some(count)).unwrap();
+        let page = events_page(&connection, &context, &channel_id, 0, 1, Some(&first)).unwrap();
+        assert_eq!((page.events.len(), page.has_more), (1, false));
+        let taken = steps.load(Ordering::Relaxed);
+        assert!(taken < 2_000, "one thread took {taken} steps");
+    }
+
     #[test]
     fn the_page_stops_below_the_serialized_byte_budget() {
         let mut connection = migrated_connection();
@@ -1024,5 +1118,23 @@ mod tests {
             snapshot_page(&connection, &context, &channel_id, None, 0, Some(9), 1).unwrap_err();
         assert_eq!(error, AuthError::StaleGeneration);
         assert_eq!(error.status().as_u16(), 409);
+    }
+
+    #[test]
+    fn a_page_fails_when_its_files_cannot_be_read() {
+        let mut connection = migrated_connection();
+        let context = fixture_context(&connection);
+        let (channel_id, agent_id) = channel(&mut connection, &context, HistoryPolicy::Full);
+        insert_message_event(&connection, &channel_id, &agent_id, 2, "body");
+        assert!(events_page(&connection, &context, &channel_id, 0, 1, None).is_ok());
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF; ALTER TABLE message_attachments RENAME TO gone",
+            )
+            .expect("break the file list");
+        let page = events_page(&connection, &context, &channel_id, 0, 1, None);
+        assert_eq!(page.err(), Some(AuthError::Internal));
+        let page = snapshot_page(&connection, &context, &channel_id, None, 0, None, 1);
+        assert_eq!(page.err(), Some(AuthError::Internal));
     }
 }

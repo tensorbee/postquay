@@ -1,0 +1,279 @@
+{
+ "summary": "Pass 6 (CLI, onboarding, skills, agent documents) of cycle 17, by reading only. The fixes of cycle 16 remove the reported causes, but both are incomplete at an edge. Four findings: one P3 (plain `postquay here` still calls a folder ready after its person left the channel) and three P4. No P0, P1 or P2 was found in this area.",
+ "findings": [
+  {
+   "id": "CLI17-001",
+   "title": "`postquay here` calls a folder ready although the person has left its channel or was removed from it",
+   "category": "CLI / onboarding (11, 14, 4)",
+   "location": "src/cli/onboard.rs:664-699 (run_here); src/bindings.rs:1093-1149 (for_folder); src/service.rs:17296-17324 (AccountLeft) and 19553-19593 (404 answer)",
+   "evidence": "Same class as CLI16-001 and SC13-001, still open for the plain command. When the account leaves, the service calls hold_channel_drafts(.., membership_revoked), which sets only observed_state and last_error; snapshot::leave_local only counts. The binding stays and desired_state stays `running`. for_folder returns only desired_state and does not look at observed_state or last_error, so read_binding gives stopped=false and run_here prints `This folder is already set up` and `Start your agent with: postquay run claude`. binding_context, used by session_launch, does not check the lost membership either, so the tool starts; its messages are then held by messages::barrier_for (src/messages.rs:1736). In the 404 case the channel is also set to stopped, so `here` says to start it. set_resolved_state then changes observed_state to `running` (last_error stays), and the next `here` says ready.",
+   "reproduction": "By reading, not run: 1) `postquay here --channel checkout --agent api --yes`. 2) `postquay channel account-leave --profile P --channel checkout --yes`. 3) `postquay here --yes` in the same folder: it prints already set up and `postquay run claude`. 4) `postquay run claude` starts; a send is held with membership_revoked. The existing test a_person_who_left_a_channel_can_join_it_again passes --channel and --agent, which takes the other path.",
+   "root_cause": "for_folder reports only the wish of the user (desired_state), not that the membership is known to be lost.",
+   "impact": "The person is told that all is ready, but nothing arrives and nothing is sent. The working way back (`postquay here --channel NAME`) is not named. Nothing is lost or disclosed: unsent messages are held.",
+   "recommendation": "Return from for_folder whether the membership is lost (the condition of left_remote_channel). In run_here say that this person is no longer in the channel and name `postquay here --channel NAME`, or in interactive use go on to the normal set-up. Do this before the stopped check.",
+   "tradeoffs": "One more field in an internal answer. It should not join again without being asked, because leaving was deliberate.",
+   "verification": "Extend a_person_who_left_a_channel_can_join_it_again: after account-leave run `here --yes` without --channel; it must not contain `postquay run claude` and must name the command that joins again.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI17-002",
+   "title": "The start command that `here` prints does not work for a local channel whose name a server channel also has, and such a channel cannot be stopped from the CLI (CLI16-001 incomplete)",
+   "category": "CLI contract (11)",
+   "location": "src/cli/onboard.rs:687-693; src/cli.rs:1799 (channel start|stop); src/bindings.rs:103-155; src/service.rs:3215-3226, 7925-7935; src/domain.rs:876",
+   "evidence": "For a local channel `here` prints `postquay channel start NAME` without a profile. The CLI sends no `local` field, so resolve_channel looks in all profiles and returns ambiguous_channel when a server channel has the same name. The text says `Pass --profile.`, but a local channel has none. The interactive answer works, because start_folder_channel sends local:true. channel_stop does not accept `local` at all, and the CLI has no flag for it.",
+   "reproduction": "By reading, not run: 1) In folder A `postquay here --channel checkout --local --yes`, then `postquay channel stop checkout`. 2) Connect to a server and in folder B run `postquay here --channel checkout --yes`. 3) In folder A `postquay here --yes` prints `Start it with: postquay channel start checkout`. 4) That command fails with ambiguous_channel. Once the local channel runs, `postquay channel stop checkout` fails the same way.",
+   "root_cause": "The local/profile distinction was added to the service call of `here`, not to the public start and stop commands.",
+   "impact": "Rare, but the printed instruction fails and its error gives advice that cannot work. A running local channel of that name cannot be stopped from the command line. `postquay here --channel checkout --local --yes` does start it.",
+   "recommendation": "Give `channel start` and `channel stop` a `--local` switch (refused together with --profile), accept `local` in channel_stop through named_channel, print `--local` in `here` for a local binding, and name it in the ambiguous_channel text.",
+   "tradeoffs": "A small addition to the public command line. Printing only the `here --channel NAME --local` form would fix the hint but not the stop.",
+   "verification": "A test with a local and a server channel of one name: stop the local one, run `here --yes`, run the printed command, and check that only the local one changed.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI17-003",
+   "title": "The coordinator skill does not say that applying a leave must repeat the proposal and the selected items (CLI16-002 incomplete)",
+   "category": "Agent integration (4)",
+   "location": "skills/postquay-coordinator/SKILL.md:32 and :36; src/server/transitions.rs:1916-1961, 2389-2466",
+   "evidence": "The skill now names successor_agent_id and proposal_id for the leave preview, but not for the apply. commit_leave resolves the proposal again from the apply body, and leave_binding_digest covers the proposal, the successor, work_ids and duty_ids. An apply with only action and preview_id resolves no proposal, so the digest differs and the server answers stale_revision, although nothing changed. The skill mentions repeating proposal_id only for accept and decline, and tells the agent to stop on a stale preview. The operator command does it right: src/service.rs:11624-11627 repeats proposal_id.",
+   "reproduction": "By reading, not run: with an approved proposal, preview {action:leave, successor_agent_id, proposal_id}, then apply {action:leave, preview_id}. The answer is stale_revision. Adding the same proposal_id succeeds; work_ids and duty_ids must be repeated too if the preview had them.",
+   "root_cause": "The preview is stateless, so its inputs must be sent again; the skill does not say so.",
+   "impact": "An agent that follows the skill cannot leave with a successor and reports a conflict that does not exist. It fails closed: nothing is moved or lost.",
+   "recommendation": "Add to the leave section: apply with the preview ID and the same proposal_id, successor_agent_id, work_ids and duty_ids as in the preview. Say the same in the help of `agent transition`.",
+   "tradeoffs": "None beyond a longer sentence.",
+   "verification": "A test that applies a leave with exactly the fields that the skill names, and one that leaves proposal_id out and expects stale_revision.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI17-004",
+   "title": "The postquay skill names `evidence` for `resolve` without its form or that it is optional",
+   "category": "Agent integration (4)",
+   "location": "skills/postquay/SKILL.md:32; src/attachments.rs:288-323 (parse_evidence); src/service.rs:5707-5717; src/domain.rs:601-607",
+   "evidence": "The skill says that resolve `takes operation_id, parent_id and evidence`. The code takes an optional array of exactly {message_id, file_id} objects, and an optional `body` note, which the skill does not name. Any other form is invalid_payload with the text `The message payload is invalid or contains unsupported fields.`, which does not name the field. docs/agents.md describes it correctly, but the skill is what is installed in a project. Elsewhere the same skill uses `evidence` for free text (`A reply should explain evidence`).",
+   "reproduction": "By reading, not run: an agent resolves with {operation_id, parent_id, evidence:\"tests pass\"}. It is refused with invalid_payload (exit 2).",
+   "root_cause": "The line lists field names only, unlike the lines for send and reply, which give kinds and defaults.",
+   "impact": "A refused resolve and a guess at the right form. Nothing wrong is stored.",
+   "recommendation": "Write: takes operation_id, parent_id, an optional body note and optional evidence, a list of {message_id, file_id} of attachments in this thread.",
+   "tradeoffs": "None.",
+   "verification": "Compare the field names in the skill with the field lists in src/contract.rs in the test that already checks its commands.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Agent sessions cannot run operator commands, and the capability is passed by a private handle, not in arguments or the environment.",
+  "A departure whose apply differs from its preview is refused before any write.",
+  "Text from other people is cleaned before it reaches the terminal.",
+  "Skill installation checks for conflicts before it writes, and records what it manages.",
+  "A test checks that every command named in the skills exists."
+ ],
+ "coverage": [
+  {
+   "module": "src/cli.rs",
+   "depth": "partial",
+   "note": "Production code read, apart from a short part near 5400-5440 seen only in part. Of the tests only 7600-7947 were read."
+  },
+  {
+   "module": "src/cli/onboard.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/cli/server_admin.rs",
+   "depth": "full",
+   "note": "Read in full; no defect found."
+  },
+  {
+   "module": "src/skills.rs",
+   "depth": "full",
+   "note": "All production code read; tests only at the start."
+  },
+  {
+   "module": "src/main.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/session.rs",
+   "depth": "partial",
+   "note": "Production code read, tests not."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "partial",
+   "note": "To about line 420."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the paths that the CLI and agent commands of this area use."
+  },
+  {
+   "module": "src/bindings.rs, src/messages.rs, src/wake.rs, src/attachments.rs, src/workers.rs",
+   "depth": "partial",
+   "note": "Only the functions traced from the CLI."
+  },
+  {
+   "module": "src/server/transitions.rs, src/server/routes/transitions.rs",
+   "depth": "partial",
+   "note": "Routes in full; preview, accept and leave in transitions.rs."
+  },
+  {
+   "module": "skills/, prompts/, README.md, docs/agents.md",
+   "depth": "full",
+   "note": "Read and compared with the code."
+  },
+  {
+   "module": "docs/guide/",
+   "depth": "partial",
+   "note": "All text read; images and drawings not looked at."
+  },
+  {
+   "module": "tests/onboard.rs",
+   "depth": "partial",
+   "note": "170-420 and 494-528."
+  },
+  {
+   "module": "CLI16-001",
+   "depth": "full",
+   "note": "The cause is gone for a stopped channel, and the test would fail without the fix. Incomplete for a local channel that shares its name with a server channel (CLI17-002); a channel that the person left is still called ready (CLI17-001)."
+  },
+  {
+   "module": "CLI16-002",
+   "depth": "full",
+   "note": "Accept, decline and the leave preview now match the code. The leave apply is missing (CLI17-003). No test."
+  },
+  {
+   "module": "LC16-01",
+   "depth": "full",
+   "note": "Lease and fencing are absent from the fields of the agent and operator transition commands and from the server's parser; they are refused as unknown fields. No test of its own."
+  },
+  {
+   "module": "3SM16-01",
+   "depth": "full",
+   "note": "See LC16-01."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "partial",
+   "note": "No lease or fencing left in the transition apply path that the CLI uses."
+  },
+  {
+   "module": "SC13-001",
+   "depth": "partial",
+   "note": "Fixed for `here --channel NAME`, with a test. Plain `here` still says that all is ready (CLI17-001)."
+  },
+  {
+   "module": "CLI15-001",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. wake configure previews first and asks only for confirmation_required."
+  },
+  {
+   "module": "CLI15-002",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. stop_closed stops programs of a binding that is gone."
+  },
+  {
+   "module": "CLI15-003",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. A missing program is named; asserted in tests/onboard.rs."
+  },
+  {
+   "module": "CLI14-001",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. Printed JSON goes through one sanitising function."
+  },
+  {
+   "module": "CLI14-002",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. The refusal lists the valid hosts."
+  },
+  {
+   "module": "CLI13-001",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. The supervisor waits for the same binding or folder."
+  },
+  {
+   "module": "CLI13-002",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. The CLI makes the path absolute."
+  },
+  {
+   "module": "CLI13-003",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. Reattach uses the current folder."
+  },
+  {
+   "module": "CLI12-001",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. Covered by stop_closed."
+  },
+  {
+   "module": "CLI12-002",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. Asked to end first, then killed."
+  },
+  {
+   "module": "CLI11-001",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. The supervisor waits for the launch before it."
+  },
+  {
+   "module": "CLI11-003",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. SIGTERM first, then kill."
+  },
+  {
+   "module": "CLI10-001",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. The normal end sends ended:true, which does not cancel the wake."
+  },
+  {
+   "module": "CLI10-002",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. An error before the session starts is launch_failed."
+  },
+  {
+   "module": "CLI10-003",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. Examples use whole paths."
+  },
+  {
+   "module": "CLI10-004",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. An unanswered launcher does not make the command an operator's."
+  },
+  {
+   "module": "CLI10-006",
+   "depth": "partial",
+   "note": "Seen in place in the current code by reading; the test was not run. The guide has the steps for a private channel."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source, tests and documents in the snapshot; traced each finding from the command to the service, journal or server code.",
+  "Compared the fields named in both skills with the code that parses them.",
+  "Parsed this report as JSON and checked its fields against schema.json."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, product commands, server, network, git or docker. All reproductions are derived from the code.",
+  "No real coding tool, terminal or screen reader was used.",
+  "Most tests in src/cli.rs and src/skills.rs were not read.",
+  "Fixes older than cycle 16 were checked by reading the current code, not by judging every regression test.",
+  "Windows and Intel Mac behaviour was not assessed."
+ ],
+ "release_blockers": []
+}

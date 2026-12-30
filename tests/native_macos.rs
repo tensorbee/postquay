@@ -2,7 +2,7 @@
 
 //! Native macOS acceptance that does not need a logged-in desktop.
 //!
-//! These tests run on GitHub-hosted `macos-13` and `macos-14` runners in the
+//! These tests run on GitHub-hosted `macos-15-intel` and `macos-15` runners in the
 //! `macos-native` CI job. They use disposable state and a temporary `HOME`, and
 //! never call `launchctl`, write a real login keychain, read a real Desktop
 //! share or contact a real server, channel, identity provider or coding host.
@@ -133,7 +133,7 @@ fn start(state: &Path, home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(state: &Path, home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(state, home, &["service", "status"]);
         let value = envelope(&output);
@@ -148,7 +148,7 @@ fn wait_ready(state: &Path, home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -216,6 +216,10 @@ fn session_request(capability: &str, command: &str, fields: Value) -> Value {
     Value::Object(object)
 }
 
+/// A shell command that prints the capability line inherited on descriptor 3.
+/// Shared memory can only be mapped, never read, so it needs a helper.
+const PRINT_HANDLE: &str = "python3 -c 'import mmap; print(mmap.mmap(3, 4096, mmap.MAP_SHARED, mmap.PROT_READ)[:].split(bytes([10]))[0].decode())'";
+
 struct SessionHandle {
     child: Child,
     capability: String,
@@ -224,28 +228,43 @@ struct SessionHandle {
 
 impl SessionHandle {
     fn launch(state: &Path, home: &Path, binding: &str, ttl_seconds: u64) -> Self {
+        struct LaunchGuard(Option<Child>);
+        impl Drop for LaunchGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take()
+                    && child.try_wait().ok().flatten().is_none()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
         let ttl = ttl_seconds.to_string();
-        let mut child = command(
-            state,
-            home,
-            &[
-                "session",
-                "launch",
-                "--binding",
-                binding,
-                "--ttl",
-                &ttl,
-                "--",
-                "/bin/sh",
-                "-c",
-                "IFS= read -r line <&3; printf '%s\\n' \"$line\"; read line",
-            ],
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("launch session");
+        let mut guard = LaunchGuard(Some(
+            command(
+                state,
+                home,
+                &[
+                    "session",
+                    "launch",
+                    "--binding",
+                    binding,
+                    "--ttl",
+                    &ttl,
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    &format!("{PRINT_HANDLE}; read line"),
+                ],
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("launch session"),
+        ));
+        let child = guard.0.as_mut().expect("launched child");
 
         let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
         let mut handle = String::new();
@@ -269,7 +288,7 @@ impl SessionHandle {
         );
 
         Self {
-            child,
+            child: guard.0.take().expect("launched child"),
             capability,
             session_id,
         }
@@ -304,7 +323,7 @@ fn launch_capture(state: &Path, home: &Path, binding: &str) -> (String, String, 
             "--",
             "/bin/sh",
             "-c",
-            "IFS= read -r line <&3; printf '%s\\n' \"$line\"",
+            PRINT_HANDLE,
         ],
     );
     assert!(
@@ -721,13 +740,14 @@ fn expiry_revocation_and_restart_fail_closed() {
     let root = workspace(base.path());
     let binding = prepare(&state, &home, "cleanroom", "infra", &root);
 
-    let expiring = SessionHandle::launch(&state, &home, &binding, 1);
+    let expiring = SessionHandle::launch(&state, &home, &binding, 5);
+    let launched = Instant::now();
     let context = raw_request(
         &state,
         session_request(&expiring.capability, "context", json!({})),
     );
     assert_eq!(context["ok"].as_bool(), Some(true));
-    sleep(Duration::from_millis(1_200));
+    sleep(Duration::from_millis(5_200).saturating_sub(launched.elapsed()));
     let expired = raw_request(
         &state,
         session_request(&expiring.capability, "context", json!({})),
@@ -858,7 +878,8 @@ fn a_local_question_and_answer_survive_a_service_restart() {
 
 struct Pty {
     master: File,
-    slave: File,
+    // Held open so the last slave descriptor does not close with the child.
+    _slave: File,
     output: Arc<Mutex<Vec<u8>>>,
     child: Child,
     cols: u16,
@@ -949,7 +970,7 @@ impl Pty {
 
         Self {
             master,
-            slave,
+            _slave: slave,
             output,
             child,
             cols,
@@ -961,8 +982,16 @@ impl Pty {
         String::from_utf8_lossy(&self.output.lock().expect("pty output")).into_owned()
     }
 
+    fn raw_len(&self) -> usize {
+        self.output.lock().expect("pty output").len()
+    }
+
+    fn raw_since(&self, offset: usize) -> String {
+        decode_lossy_since(&self.output.lock().expect("pty output"), offset)
+    }
+
     fn wait_for(&self, needle: &str) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if self.raw().contains(needle) {
                 return;
@@ -1005,7 +1034,9 @@ impl Pty {
 
     fn raw_mode(&self) -> bool {
         let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
-        let result = unsafe { libc::tcgetattr(self.slave.as_raw_fd(), termios.as_mut_ptr()) };
+        // macOS revokes the slave once the session leader exits. The master
+        // reports the same terminal settings.
+        let result = unsafe { libc::tcgetattr(self.master.as_raw_fd(), termios.as_mut_ptr()) };
         assert_eq!(
             result,
             0,
@@ -1037,24 +1068,43 @@ fn tui_pty_accepts_keys_narrow_resize_no_color_and_detaches() {
     let mut pty = Pty::spawn(&state, &home, 100, 30);
     pty.wait_for("POSTQUAY LIVE");
 
-    // Keyboard onboarding: N opens the new-channel form.
+    // Keyboard onboarding: N opens the new-channel form. It is refused until the
+    // first snapshot has loaded.
+    pty.wait_for("updated");
     pty.send(b"n");
-    pty.wait_for("New channel");
+    // One word only: a redraw skips the unchanged blank between two words.
+    pty.wait_for("submit");
+    // Wait for the TUI to consume Esc and redraw the closed popup (restoring
+    // the two-column separator at row 11, col 35 that NEW CHANNEL overwrote)
+    // before resizing, otherwise an unread ESC byte in the PTY buffer collides
+    // with Viewport::Inline's `\x1b[6n` cursor-position query on resize.
+    let before_esc = pty.raw_len();
     pty.send(b"\x1b");
+    let esc_deadline = Instant::now() + Duration::from_secs(15);
+    while !pty.raw_since(before_esc).contains("\x1b[11;35H│") {
+        assert!(
+            Instant::now() < esc_deadline,
+            "tui did not close the new-channel popup after Esc:\n{}",
+            pty.raw()
+        );
+        sleep(Duration::from_millis(20));
+    }
 
     // Narrow resize: below 64x20 the view shows a resize hint.
     pty.resize(40, 12);
-    pty.wait_for("Resize to");
+    pty.wait_for("64x20+");
 
     let raw = pty.raw();
     assert!(
-        !raw.contains("\x1b[38;5;"),
+        !["38;2;", "48;2;", "38;5;", "48;5;"]
+            .iter()
+            .any(|colour| raw.contains(colour)),
         "NO_COLOR must suppress truecolor output"
     );
 
     // Detach with Q; the terminal is restored and the service keeps running.
     pty.send(b"q");
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Some(status) = pty.child.try_wait().expect("try_wait") {
             break status;
@@ -1074,4 +1124,22 @@ fn tui_pty_accepts_keys_narrow_resize_no_color_and_detaches() {
     assert_eq!(envelope(&status)["data"]["state"].as_str(), Some("running"));
 
     stop(&state, &home, &mut service);
+}
+
+fn decode_lossy_since(bytes: &[u8], offset: usize) -> String {
+    String::from_utf8_lossy(&bytes[offset..]).into_owned()
+}
+
+#[test]
+fn raw_since_handles_split_multibyte_utf8_without_panicking() {
+    // Leading byte of `·` (U+00B7 = 0xC2 0xB7) arrives in chunk 1; continuation
+    // byte and `│` (U+2502 = 0xE2 0x94 0x82) arrive in chunk 2 (TESTB39-003).
+    let mut buf = vec![b'a', 0xC2];
+    let offset = buf.len();
+    // Previously, capturing String::from_utf8_lossy(&buf).len() yielded 4
+    // (1 + 3 for U+FFFD), which panicked when slicing the later 6-byte string
+    // "a·│" at byte index 4 (mid-char inside `│`).
+    buf.extend_from_slice(&[0xB7, 0xE2, 0x94, 0x82]);
+    let suffix = decode_lossy_since(&buf, offset);
+    assert!(suffix.contains('│'), "suffix={suffix:?}");
 }

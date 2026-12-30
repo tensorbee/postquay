@@ -1,0 +1,193 @@
+{
+ "summary": "The CLI, the onboarding, the session hand-over, the skills installer and the agent documents were read against the code. The fixes of cycles 21 to 23 in this area that were checked hold, and no regression from them was found. Two optional documentation corrections remain (P4). No defect of P0 to P3 was found. All conclusions come from reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "CLI24-001",
+   "title": "The agent skill lists `subject` for every reply, but an acknowledgement, answer or clarification with a subject is refused",
+   "category": "agent integration",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "skills/postquay/SKILL.md:30-31; docs/agents.md:177; src/messages.rs (local reply near 240-256 and remote reply 518-540)",
+   "evidence": "The skill says `agent reply` takes \"kind (ack, answer, clarification or status), subject, body, requires_response, ...\" without a condition; docs/agents.md:177 does the same. In src/messages.rs a non-empty subject on any reply that is not a status returns `invalid_payload` (\"`subject` is only for a question or a status\"), `requires_response: true` on any reply returns \"is only for a question\", and a status subject over 32 characters (threads::MAX_STATUS_MARKER) returns \"is too long for a status\". The 32-character limit also holds for a standalone status sent with `agent send`, which the coordinator skill tells an agent to use for a handover. None of these limits is in either skill.",
+   "reproduction": "Traced, not run. In a session, reply to an open question with {operation_id, parent_id, kind: \"answer\", subject: \"Re: staging window\", body: \"...\"}. The parser refuses it with invalid_payload, exit 2. Likewise send a handover with kind status and the subject \"Handover of the checkout API work to web\" (more than 32 characters).",
+   "root_cause": "The skill lists the accepted field names of the parser, not which kind may use them.",
+   "impact": "An agent that follows the skill literally can have its first answer or handover refused. Nothing is written and the error names the field and the reason, so it can correct itself: one wasted call, no loss.",
+   "recommendation": "Say in the skill (and docs/agents.md:177) that in a reply `subject` is only for a status, that a status subject is a marker of at most 32 characters with the text in body, and that `requires_response` true is only for a question.",
+   "tradeoffs": "One more sentence in the skill text. Accepting and dropping the subject instead would hide data from the sender and is not advised.",
+   "verification": "Read the changed skill against the reply parsers; optionally a test that sends each documented field for each kind and compares with the text."
+  },
+  {
+   "id": "CLI24-002",
+   "title": "The operator guide advises `--allow-downgrade` for `release_replay`, which `self update` and the installer do not accept as a way out",
+   "category": "documentation of CLI contracts",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "docs/guide/operator-reference.html:773 and :907; src/self_update.rs:1829-1837; packaging/install.sh:575-595",
+   "evidence": "The error table says for release_replay: \"Use the current release, or an explicit --allow-downgrade.\" In self_update.rs a lower sequence without the flag is `downgrade_refused`; `release_replay` is returned for an equal sequence with another version, and that condition does not look at allow_downgrade. install.sh is the same: both release_replay branches ignore ALLOW_DOWNGRADE. A replayed key rotation (release.rs:388) ignores it as well. Only `self verify` (release.rs:671) lifts release_replay with the flag. Line 773 also says a lower sequence is release_replay, directly after saying that it is downgrade_refused.",
+   "reproduction": "Traced, not run. Point a managed install at a mirror whose manifest has the installed release_seq but another version, and run `postquay self update --yes`: release_replay, exit 6. Follow the table and add --allow-downgrade: the same check returns the same error.",
+   "root_cause": "The table describes the rule of `self verify` as if it were the rule of the updater.",
+   "impact": "An operator who follows the guide repeats a command that cannot succeed. The refusal itself is safe and correct.",
+   "recommendation": "In the table, say that the mirror offers a different release under a used number: keep the current release and get a correct one; the flag applies only to `self verify`. At line 773 say that an equal sequence with another version is release_replay, and leave a lower one to downgrade_refused.",
+   "tradeoffs": "None beyond a text change.",
+   "verification": "Compare the text with self_update.rs:1829-1837, install.sh:575-595 and release.rs:671."
+  }
+ ],
+ "strengths": [
+  "One versioned envelope and one mapping from error code to exit code (domain::exit_code_for) serve every command.",
+  "A timed-out command says whether something may have happened and names the command that settles it (ErrorBody::remote_pending); unknown commands default to the careful answer.",
+  "The session capability goes through an inherited descriptor; the private-socket fallback checks that the caller descends from the launcher.",
+  "The skills installer records ownership by SHA-256 and leaves edited or unmanaged files alone.",
+  "tests/guide.rs checks the commands and flags named in the skills against the help text.",
+  "Payload refusals name the field and the reason, so an agent can correct itself."
+ ],
+ "coverage": [
+  {
+   "module": "CLI21-001",
+   "depth": "full",
+   "note": "Fixed. auth_server_error maps queue_full to service_busy and shutdown or internal errors to service_unavailable, retryable, exit 4. The test a_busy_server_does_not_end_a_connect_for_good asserts code and exit code and would fail without the fix."
+  },
+  {
+   "module": "CLI22-001",
+   "depth": "full",
+   "note": "Fixed. An empty code with a proxy status (502 to 504 and the others of from_a_proxy) is retryable; the same test covers 502, 503, 504 and 404 as the negative case."
+  },
+  {
+   "module": "CLI23-001",
+   "depth": "full",
+   "note": "Fixed. refusal() in client/http.rs keeps the status of an unreadable proxy page for the request helpers. the_error_page_of_a_proxy_keeps_its_status covers 502, 503 and 404. Traced into mutation recovery, publishing and provisioning replay: no regression found."
+  },
+  {
+   "module": "CLI21-004",
+   "depth": "full",
+   "note": "Fixed. The skill names evidence for resolve, as RESOLVE_FIELDS does."
+  },
+  {
+   "module": "CLI23-002",
+   "depth": "full",
+   "note": "Fixed. The skill names lease_id and fencing and how to mark a conversation blocked; this matches the reply parser and threads.rs. CLI24-001 is a separate gap in the same line."
+  },
+  {
+   "module": "CLI-003",
+   "depth": "full",
+   "note": "Fixed. skills_name_only_commands_that_exist in tests/guide.rs compares commands and flags with the help."
+  },
+  {
+   "module": "LC21-02",
+   "depth": "partial",
+   "note": "The CLI prints the may_have_arrived sentence for queue discard and channel detach. The service side was not traced in full."
+  },
+  {
+   "module": "CLI21-002",
+   "depth": "partial",
+   "note": "The branch in onboard.rs that asks before moving a folder is present; tests/onboard.rs connecting_another_server_asks_before_it_moves_the_folder covers both answers."
+  },
+  {
+   "module": "CLI17-001, CLI17-002, CLI18-001, CLI18-003, CLI19-001 to CLI19-003, CLI20-002, CLI20-003, CLI14-001, CLI13-003, CLI6-005, CLI7-001, CLI5-002, CLI15-001",
+   "depth": "partial",
+   "note": "Already marked independently verified. Their code was seen to be in place while reading; the tests were not examined again."
+  },
+  {
+   "module": "src/cli.rs",
+   "depth": "partial",
+   "note": "Product code and help text, lines 1 to 6628, read. Of its tests only the part around 8080 to 8147."
+  },
+  {
+   "module": "src/cli/onboard.rs",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "src/cli/server_admin.rs",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "src/skills.rs",
+   "depth": "partial",
+   "note": "Product code, lines 1 to 1403, read; its tests not."
+  },
+  {
+   "module": "src/main.rs",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "src/session.rs",
+   "depth": "partial",
+   "note": "Product code read; tests not."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "partial",
+   "note": "Run socket, descendant check and read timeout only."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "partial",
+   "note": "Lines 1 to 420."
+  },
+  {
+   "module": "src/client/mod.rs, src/client/http.rs",
+   "depth": "partial",
+   "note": "mod.rs read completely; of http.rs the request, refusal and test parts."
+  },
+  {
+   "module": "src/messages.rs, src/threads.rs, src/domain.rs, src/bindings.rs",
+   "depth": "partial",
+   "note": "Send and reply parsing, status marker, exit codes, timeout messages and the folder lookup."
+  },
+  {
+   "module": "src/service.rs, src/workers.rs",
+   "depth": "partial",
+   "note": "Only the client side of the commands, bind, folder_binding, operator leave, timeouts and publish or replay handling."
+  },
+  {
+   "module": "src/release.rs, src/self_update.rs, packaging/install.sh",
+   "depth": "partial",
+   "note": "Only the replay and downgrade rules, to check the operator guide."
+  },
+  {
+   "module": "skills/, prompts/, docs/agents.md, README.md",
+   "depth": "full",
+   "note": "Read and compared with the code where it was read."
+  },
+  {
+   "module": "docs/guide/index.html",
+   "depth": "full",
+   "note": "Read as text, without markup, images and styles."
+  },
+  {
+   "module": "docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Text read up to the known-gaps table at the end; the last thousand characters or so were not. Its server and deployment procedures were not checked against the code."
+  },
+  {
+   "module": "src/wake.rs and the server side of coordinator transitions",
+   "depth": "not_read",
+   "note": "Only their use from the CLI was seen."
+  },
+  {
+   "module": "review-context/",
+   "depth": "partial",
+   "note": "evidence.md read; findings.md read with its long later rows cut short; coverage.md in part; changes.diff and baseline.md not opened."
+  }
+ ],
+ "checks_run": [
+  "Read and searched files with cat, sed, grep, awk and wc.",
+  "Converted the two guide pages to text with an inline Python command, without writing a file.",
+  "Parsed this report as JSON and checked its fields against the schema."
+ ],
+ "limitations": [
+  "Nothing was built, run or tested, as the brief requires. That tests pass is not confirmed here; whether they can fail was judged by reading.",
+  "Appearance of terminal output and of the guide pages was not looked at.",
+  "No live run with a real coding tool.",
+  "Some long rows of findings.md were cut short when read, so an earlier decision on a detail there could have been missed. A search for `subject` and for `release_replay` or `allow-downgrade` in that file showed no earlier entry for the two findings."
+ ],
+ "release_blockers": []
+}

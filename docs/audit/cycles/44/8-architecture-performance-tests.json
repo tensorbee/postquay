@@ -1,0 +1,100 @@
+{
+  "summary": "Read-only architecture, performance, resource-bounding, and build/CI audit of Postquay snapshot /tmp/pq-audit/neon (commit 2fc4ef3, server schema 23, local journal schema 21). Overall system architecture, thread/process isolation, bounded queues, WAL reader pooling, two-phase retention prepare, IPC/WebSocket/SSE backpressure, and reproducible release CI are mature and disciplined. Twelve prior fixed-pending-review findings in this area (ARCH43-001, ARCH43-002, ARCH43-003, ARCH40-001, ARCH40-002, CONC-01, CONC-04, PERF-02, PERF-03, PERF-04, TEST-01, BUILD-01) were verified directly against the code. Two actionable P3 scaling defects remain: (1) ARCH44-001, an unfixed sibling of ARCH43-003 in src/server/purge.rs::restored_reclaimable_blobs that still uses SELECT DISTINCT ... ORDER BY b.blob_id LIMIT ?2 against uploads_retired_pending(channel_id, upload_id), causing O(B^2/100) full-channel scans and TEMP B-TREE sorts during pre-readiness restore reconciliation; and (2) ARCH44-002, where src/server/retention.rs::retire_batch calls load_input(..., Some(&threads)) inside the single SQLite writer transaction on every 50-thread batch, executing 3 unindexed whole-channel claim_effects scans, 2 unindexed whole-channel transition_previews scans, 3 additional discarded counts() queries, and an unused message_attachments JOIN blobs query per batch. No release blockers were found.",
+  "findings": [
+    {
+      "id": "ARCH44-001",
+      "title": "restored_reclaimable_blobs retains the DISTINCT + ORDER BY b.blob_id LIMIT anti-pattern fixed in retention::reclaimable_blobs (ARCH43-003 sibling)",
+      "category": "performance",
+      "location": "src/server/purge.rs:2444-2473 (restored_reclaimable_blobs), called in loop at src/server/purge.rs:2725-2790 (reconcile_message_retired) during startup src/server/mod.rs:550 (reconcile_pending_deletions)",
+      "evidence": "src/server/schema/020_upload_retired.sql:33-35 defines partial index uploads_retired_pending ON uploads(channel_id, upload_id) WHERE state = 'complete' AND retired_at IS NOT NULL AND blob_id IS NOT NULL. In ARCH43-003, src/server/retention.rs:2905-2960 (RECLAIMABLE_BLOBS_SQL / reclaimable_blobs) removed SELECT DISTINCT b.blob_id ... ORDER BY b.blob_id LIMIT ?2 and switched to ORDER BY u.upload_id LIMIT ?2 with in-Rust BTreeSet deduplication so SQLite stops after TRIM_BATCH_BLOBS rows without a TEMP B-TREE. However, its restore-path copy in src/server/purge.rs:2444-2473 (restored_reclaimable_blobs) still runs `SELECT DISTINCT b.blob_id FROM uploads u INDEXED BY uploads_retired_pending JOIN blobs b ... JOIN message_retirements r ... WHERE u.channel_id = ?1 ... AND NOT EXISTS (SELECT 1 FROM message_attachments a ...) ORDER BY b.blob_id LIMIT ?2` inside reconcile_message_retired's TRIM_BATCH_BLOBS (100-blob) drain loop (src/server/purge.rs:2725-2790).",
+      "reproduction": "1. Restore a server backup containing a channel with many pending retired blobs (e.g., backup captured mid-trim or after a cancelled/failed trim with thousands of uploads_retired_pending rows, or a restored thread carrying >100 attachments) and a pending MessageRetired deletion record. 2. Run EXPLAIN QUERY PLAN on the SQL in src/server/purge.rs:2450-2465 or start `postquay serve` to trigger reconcile_pending_deletions -> reconcile_message_retired. 3. Observe USE TEMP B-TREE FOR DISTINCT / ORDER BY in the query plan and repeated full-channel scans of uploads_retired_pending on every 100-blob batch before readiness.",
+      "root_cause": "ARCH43-003 refactored RECLAIMABLE_BLOBS_SQL in src/server/retention.rs to align ORDER BY with uploads_retired_pending(channel_id, upload_id) and deduplicate blob_id in Rust, but missed the duplicated query in src/server/purge.rs::restored_reclaimable_blobs.",
+      "impact": "Because SELECT DISTINCT + ORDER BY b.blob_id does not match uploads_retired_pending(channel_id, upload_id), SQLite must scan every pending retired upload of the channel, probe blobs/message_retirements/message_attachments, and sort all matching blob_ids in a TEMP B-TREE before applying LIMIT 100 on every batch. Draining B pending blobs during startup restore reconciliation performs O(B^2 / 100) row probes and repeated sorts synchronously before the server prints readiness and binds request handling.",
+      "recommendation": "Update src/server/purge.rs::restored_reclaimable_blobs to match src/server/retention.rs::reclaimable_blobs (or share a single helper): remove DISTINCT, change ORDER BY b.blob_id LIMIT ?2 to ORDER BY u.upload_id LIMIT ?2, and deduplicate blob_id in Rust via a BTreeSet/HashSet while preserving bounded batch size.",
+      "tradeoffs": "If multiple retired upload rows point to the same blob_id, one batch may yield slightly fewer than TRIM_BATCH_BLOBS distinct blobs before the loop advances, which is already accepted in retention::reclaimable_blobs and guarantees progress because every returned blob_id is cleared from uploads_retired_pending in the same iteration.",
+      "verification": "Add a unit test in src/server/purge.rs running EXPLAIN QUERY PLAN on the restored_reclaimable_blobs SQL against a migrated schema-23 database and asserting SEARCH u USING INDEX uploads_retired_pending with no USE TEMP B-TREE, plus a functional test restoring a channel with >TRIM_BATCH_BLOBS retired blobs.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH44-002",
+      "title": "retention::retire_batch performs unindexed whole-channel claim_effects and transition_previews scans plus discarded counts() and attachments queries inside the writer on every 50-thread batch",
+      "category": "performance",
+      "location": "src/server/retention.rs:254-305, 367-443, 2771-2785 (retire_batch -> load_input -> counts); src/server/schema/008_claims.sql:71-98; src/server/schema/010_transitions.sql:46-71",
+      "evidence": "Inside the single SQLite writer's BEGIN IMMEDIATE transaction, retire_batch (src/server/retention.rs:2771-2785) calls `let (retention_input, _counts) = load_input(transaction, &job.channel_id, &job.cutoff, job.high_water_seq, now_text, legal_hold, Some(&threads))?;` once per TRIM_BATCH_THREADS (50 threads) and only uses result.eligible_threads (line 2785) and thread_reason (line 2837, which clears attachments at line 2491). In src/retention.rs:312-327, evaluate() uses attachments solely to compute counts.attachments/counts.bytes, never eligibility. Yet when only.is_some(), load_input still runs: (1) two whole-channel claim_effects scans at lines 262-275 (`WHERE channel_id = ?1 AND phase IN ('intent', 'started')` and `WHERE channel_id = ?1 AND phase = 'uncertain' AND resolution IS NULL`), where claim_effects only has PK(channel_id, effect_id) and claim_effects_by_message(channel_id, message_id, phase) (no (channel_id, phase) index), so SQLite scans all historical completed effects of the channel twice and discards every row not in the 50-thread batch's thread_of_message map; (2) a whole-channel transition_previews scan at lines 293-301 (`WHERE channel_id = ?1 AND expires_at > ?2 AND consumed_at IS NULL`), where transition_previews only has PK(channel_id, preview_id), (channel_id, actor_account_id, created_at), and (expires_at) (no (channel_id, expires_at) index), so SQLite uses equality on channel_id and scans all historical previews of the channel; (3) counts(transaction, channel_id, now_text) at lines 403 and 412-443, running 5 more whole-channel COUNT(*) queries (a 3rd full-channel claim_effects scan and a 2nd full-channel transition_previews scan) whose result is immediately dropped as _counts; and (4) an unused message_attachments JOIN blobs query at lines 367-401.",
+      "reproduction": "1. Populate a channel with thousands of historical completed claim_effects rows, historical expired/consumed transition_previews rows, and >500 resolved eligible threads. 2. Run a server trim job and inspect EXPLAIN QUERY PLAN for the claim_effects, transition_previews, and counts() queries executed by load_input(..., Some(&threads)) on each retire_batch iteration. 3. Observe repeated full-channel scans of claim_effects (3x per batch) and transition_previews (2x per batch) plus unused attachment joins inside the single writer BEGIN IMMEDIATE transaction.",
+      "root_cause": "load_input was written for full-channel preview/trim preparation (which needs channel-wide counts() and attachment byte totals) and later reused in retire_batch with `only = Some(&threads)` that only scoped messages and message_attachments, leaving claim_effects unscoped by batch message_ids and unconditionally running counts() and attachments.",
+      "impact": "During a trim job over T threads (ceil(T / 50) writer transactions), each 50-thread batch holds the single serialized SQLite writer lock across 3 full-channel scans of historical claim_effects, 2 full-channel scans of historical transition_previews, 3 additional discarded COUNT(*) queries, and an unused message_attachments JOIN blobs pass. In channels with heavy claim/transfer history, writer lock hold time scales as O((T / 50) * (E + P)), increasing p99 write latency for concurrent message publishes, sessions, and heartbeats.",
+      "recommendation": "1. When only.is_some() (or via a dedicated load_batch_input helper called by retire_batch), skip counts() and the message_attachments JOIN blobs query entirely because retire_batch discards _counts and never reads attachment byte counts. 2. When only.is_some(), scope the claims and claim_effects queries with `AND message_id IN (SELECT value FROM json_each(?2))` (passing the batch's message_ids) so SQLite probes claim_effects_by_message(channel_id, message_id, phase) in O(batch_messages * log E) instead of scanning all channel claim_effects. 3. In a future schema migration (if schema 24 is opened), consider partial indexes on claim_effects(channel_id, phase) WHERE resolution IS NULL and transition_previews(channel_id, expires_at) WHERE consumed_at IS NULL to also bound full-channel preview/counts and coordination_view_with.",
+      "tradeoffs": "Scoping claim_effects by batch message_ids inside retire_batch is behaviorally identical because collect_fact already filters results through thread_of_message (which only holds the batch's messages). Adding partial indexes would slightly increase write cost on claim_effects/transition_previews inserts, so steps 1 and 2 can be shipped immediately with zero schema change.",
+      "verification": "Add a unit test in src/server/retention.rs verifying that retire_batch produces identical eligibility/skip decisions on active claims, in-progress/uncertain effects, active transfers, and unexpired previews, plus an EXPLAIN QUERY PLAN check asserting that batch claim_effects lookup uses claim_effects_by_message(channel_id, message_id, phase) rather than a full-channel scan.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Clear process and concurrency boundaries: single-writer SQLite actors on both server (src/server/db.rs::Writer with bounded queue capacity 64, WAL readers pool of 8) and local daemon (single-threaded service loop delegating blocking I/O to bounded FilePool of 4 threads / queue 16 and per-profile WorkerRegistry threads).",
+    "Two-phase WAL-reader retention preparation (ARCH40-002 / 4SS41-001 / 4SS42-001) with O(1) monotonic WriterEpochGuard + PRAGMA data_version verification and lossless ChannelStamp fallback keeps expensive retention evaluation off the serialized writer thread.",
+    "Strong backpressure and resource caps across network, IPC, and auth boundaries: per-route HTTP timeouts (10s/120s/600s), bounded unread-body drain (2 MiB / 5s), bounded Argon2id semaphore (AT_ONCE=2) and candidate cap (MAX_CANDIDATES=16), bounded rate limiter (MAX_KEYS=4096 preserving blocked entries), MAX_STREAMS_PER_ACCOUNT=100, bounded IPC Attendants (32) / Seat (128), and bounded daemon pending queues (MAX_PENDING_REMOTE=64, MAX_PENDING_ATTACHMENTS=16, MAX_PENDING_WAITS=8).",
+    "Disciplined idle power/CPU behavior: LegacyRuntime sleeps IDLE=3600s when idle, WakeSupervisor parks indefinitely when no children are running/pending, SSE Live sleeps until REAUTH_INTERVAL, and local daemon idle queries use prepare_cached against normally empty upload_progress.",
+    "Reproducible, pinned build and release pipeline: locked Cargo/npm builds, SHA-pinned GitHub Actions and manylinux containers, matching RUST_VERSION 1.98.1 across preview and release workflows, cargo-deny + npm audit gates, committed web/dist parity check in scripts/verify.py and preview.yml, and schema-version parity (DEFAULT_LOCAL_SCHEMA_MAX = 21 in scripts/release.py)."
+  ],
+  "coverage": [
+    {
+      "module": "Cargo.toml, deny.toml, src/main.rs, scripts/verify.py, scripts/release.py, docs/audit/bench.py, .github/workflows/preview.yml, .github/workflows/release.yml",
+      "depth": "full",
+      "note": "Verified whole-program crate structure, single-binary architecture, dependency policy, bench harness, and CI/release workflows. Verified TEST-01 (scripts/verify.py:13-37 runs npm test and checks web_changed_the_build; .github/workflows/preview.yml:87-105 runs npm ci/audit/test/build and git diff --exit-code -- dist) and BUILD-01 (.github/workflows/release.yml:1-215 and preview.yml:15-16 pin RUST_VERSION 1.98.1, SHA-pinned actions/containers, SOURCE_DATE_EPOCH, --locked, tag/version verification, and scripts/release.py:41 matches local journal schema 21)."
+    },
+    {
+      "module": "src/server/mod.rs, src/server/db.rs, src/server/migrate.rs, src/server/schema/*.sql",
+      "depth": "full",
+      "note": "Verified server startup, ordered shutdown, WAL writer/readers pool (WRITER_QUEUE_CAPACITY=64, IDLE_READERS=8), and all schema migrations through version 23. Verified CONC-04 (src/server/mod.rs:580-835 JoinSet background workers, off-writer reads/file ops, background.shutdown(), 500ms stream goodbye wait, readers.close(), writer.shutdown(remaining.max(2s))), ARCH40-001 (schema/021_message_retirements_job_index.sql), ARCH41-002 (schema/022_uploads_channel_message_index.sql), and schema/023_purge_channel_indexes.sql."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-3000) including inventory, deleting, verification, and restore deletion reconciliation. Verified ARCH43-001 (lines 1164-1540: all 18 INVENTORY_TABLES use index-aligned keyset cursors) and ARCH43-002 (lines 922-1040, 1545-1895: thread-peeled messages delete via messages_by_thread, SELECT EXISTS has_remaining, cached inventory totals across chunked retirement drains, narrowed revoke_all). Found ARCH44-001 in restored_reclaimable_blobs (lines 2444-2473)."
+    },
+    {
+      "module": "src/server/retention.rs, src/server/routes/retention.rs, src/retention.rs",
+      "depth": "full",
+      "note": "Audited all production code of server retention, routes, and shared retention eligibility engine. Verified ARCH40-002 (retention.rs:133-175, 575-700, 880-1280, 1980-2170; routes/retention.rs:60-115, 420-465; db.rs:700-1370: two-phase WAL-reader prepare + WriterEpochGuard + ChannelStamp fallback) and ARCH43-003 (retention.rs:2855-3037: RETIRE_BATCH_SQL keyset cursor + SELECT EXISTS, RECLAIMABLE_BLOBS_SQL ORDER BY u.upload_id + Rust BTreeSet dedup, HAS_RECLAIMABLE_BLOBS_SQL SELECT EXISTS). Found ARCH44-002 in retire_batch -> load_input -> counts (retention.rs:254-305, 367-443, 2771-2785)."
+    },
+    {
+      "module": "src/server/http.rs, src/server/stream.rs, src/server/uploads.rs, src/server/routes/uploads.rs, src/server/routes/channels.rs, src/server/routes/messages.rs, src/server/messages.rs, src/server/sync.rs, src/server/coordination.rs, src/server/transitions.rs, src/server/auth/tokens.rs, src/server/limiter.rs",
+      "depth": "partial",
+      "note": "Audited core production query paths, routing/timeouts, upload locking/sweeps/reclaim_disk_blobs, download streaming rechecks, message publish/sync pagination, coordination_view_with, token cleanup, and bounded rate limiting."
+    },
+    {
+      "module": "src/server/web/mod.rs, src/server/web/api.rs, src/server/web/passwords.rs, web/package.json, web/vite.config.ts, web/src/pages/channels.tsx",
+      "depth": "full",
+      "note": "Verified PERF-03 across server and web client (server/db.rs:550-625 Readers pool of 8, server/web/api.rs:1485-1600 SSE Live with OpenStream cap 100, mpsc(4), hidden cache, REAUTH_INTERVAL sleep; web/src/pages/channels.tsx:39-130, 316-326 THREADS_AT_ONCE=4 batching, coalesced hint refetch, single-turn queue). Verified production Argon2id concurrency cap (server/web/passwords.rs:24, 71-86, 155-260 AT_ONCE=2 semaphore + spawn_blocking + MAX_CANDIDATES=16); test-side PQ-074 remains in pass 8b/8c scope."
+    },
+    {
+      "module": "src/client/http.rs, src/client/ws.rs, src/ipc/mod.rs, src/ipc/unix.rs, src/file_io.rs, src/workers.rs, src/legacy/mod.rs, src/legacy/adapter.rs, src/wake.rs",
+      "depth": "partial",
+      "note": "Verified PERF-02 (client/http.rs:61-125 KeptAgent pooling for 10s across agent/streaming_agent/completion_agent), CONC-01 (ipc/unix.rs:39-67 2s whole-request deadline + READ_SLICE=100ms + Waker), PERF-04 (legacy/adapter.rs:743-748 IDLE=3600s sleep; wake.rs:1244-1250 thread::park() when idle), FilePool bounds (4 threads, queue 16), and per-profile worker bounds (MAX_FRAMES_PER_VISIT=256)."
+    },
+    {
+      "module": "src/service.rs, src/journal.rs, src/schema.sql, src/schema_020.sql, src/schema_021.sql, src/messages.rs, src/snapshot.rs, src/sync.rs, src/bindings.rs, src/backup.rs, docs/system.md",
+      "depth": "partial",
+      "note": "Audited daemon_loop scheduling/bounds (Room MAX_PENDING_REMOTE=64, Attendants 32, Seat 128, MAX_PENDING_ATTACHMENTS=16, PendingWait 250ms cadence), local journal schema/indexes, inbox/thread/outbox/upload_progress queries (prepare_cached empty-table checks on upload_progress), snapshot wire budget/queries, backup/restore pipeline, and architecture contract."
+    }
+  ],
+  "checks_run": [
+    "Static read-only inspection of source files, SQL schemas, build/CI workflows, and review context strictly inside /tmp/pq-audit/neon and /tmp/pq-audit/rev/c44-8-architecture-performance-tests.md",
+    "Manual SQLite query-plan and index-alignment tracing across server schema 001-023 and local journal schema 001-021",
+    "Manual verification of all 12 fixed-pending-review findings in domain scope from /tmp/pq-audit/neon/review-context/findings.md against current code in /tmp/pq-audit/neon"
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no cargo test, cargo clippy, EXPLAIN QUERY PLAN runtime execution, docs/audit/bench.py profiling, or npm/verify.py commands were run.",
+    "Non-production unit/integration test suites (covered by specialist passes 8b and 8c) and Windows-specific IPC/service paths were not exhaustively audited."
+  ],
+  "release_blockers": []
+}

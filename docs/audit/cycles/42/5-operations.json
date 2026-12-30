@@ -1,0 +1,147 @@
+{
+  "summary": "Independent read-only operations and supply-chain audit of Postquay Round 42 (commit d69beae). Verified all prior operations and build/packaging fixes in /tmp/pq-audit/neon (OPS-01 through OPS-12, BUILD-01, TEST-01, TESTB33-001, TESTB35-001, C37-OPS-003, C37-OPS-004, C38-OPS-001, C39-OPS-001..003, C40-OPS-001..002, ARCH41-002): all verified fixes hold against the current tree with no release-blocking regressions. Three non-blocking edge-case defects were confirmed afresh: (1) C42-OPS-001 (P3) self_update::recover_pending_before_start clears lifecycle.json paused=false before recover_pending_locked runs, so a failed service-start recovery that leaves pending.json open causes a subsequent self update or self rollback to spawn the unverified target binary unpaused before doctor checks pass; (2) C42-OPS-002 (P4) rollback_preview and rollback collapse journal_fingerprint errors to \"\" via unwrap_or_default(), colliding with the Some(\"\") unknown-journal sentinel written by finish_replacement on resumed updates; (3) C42-OPS-003 (P4) release::parse_rfc3339 and doctor::parse_rfc3339 accept signed numeric fields (-9/+1) and doctor::parse_rfc3339 omits trailing-Z and Gregorian day validation (sibling parity with 3SM37-02). No release blockers found in operations or supply chain.",
+  "findings": [
+    {
+      "id": "C42-OPS-001",
+      "title": "recover_pending_before_start clears lifecycle pause before recovery finishes, letting a retry spawn an unverified binary unpaused",
+      "category": "reliability-and-recovery",
+      "location": "src/self_update.rs:1975-1998 (recover_pending_before_start); src/self_update.rs:2128-2169 (finish_rollback); src/self_update.rs:2709-2786 (finish_replacement); src/service.rs:300-316 (run_foreground)",
+      "evidence": "In src/self_update.rs:1988-1996, recover_pending_before_start captures `let pause_is_ours = holds_a_pause(&root)?;` and immediately writes `lifecycle.set_paused(false)` (lines 1991-1994) before invoking `recover_pending_locked(&root, state, false)` (line 1996). If recover_pending_locked returns Err while leaving pending.json in a non-terminal phase (for example PHASE_REPLACED after put_previous_back returns Err(still_in_place) where fail_pending returns early at lines 2386-2394; PHASE_HEALTH_CHECKED on write_update_state/apply_rotation failure; or PHASE_REQUESTED/PHASE_ROLLBACK_ABORTING on finish_rollback/abort_rollback failure), service::run_foreground exits with error while pending.json remains open (`holds_a_pause == true`) and lifecycle.json now has `paused: false`. Neither finish_replacement (lines 2719-2732) nor finish_rollback (lines 2147-2157) re-pauses the service before calling spawn_daemon(&binary), because both rely on lifecycle.json staying `paused: true` until doctor checks pass (lines 2784 and 2167).",
+      "reproduction": "1. Interrupt a self-update of a running daemon at PHASE_REPLACED with `prior_service_state: \"running\"` and `lifecycle.json` containing `paused: true`. 2. Run `postquay service start` while `finish_replacement` fails without terminating pending.json (e.g., doctor_check fails and restore_current/restore_snapshot fails on read-only install root or ENOSPC, or write_update_state fails at PHASE_HEALTH_CHECKED). Observe `lifecycle.json` now has `paused: false` while `updates/pending.json` remains in PHASE_REPLACED/PHASE_HEALTH_CHECKED. 3. After resolving the filesystem fault, run `postquay self update --yes` (or `postquay self rollback --yes`). `recover_pending_locked(..., true)` spawns `current/postquay` via `spawn_daemon` with `paused: false`, allowing outbound uploads (PendingUpload::poll) and wakes (resolve_deferred) to execute before `doctor_check` completes.",
+      "root_cause": "recover_pending_before_start cleared `lifecycle.set_paused(false)` eagerly before running recover_pending_locked rather than gating unpause on recovery actually leaving `holds_a_pause(&root) == false`, despite recover_pending_locked (lines 2018-2023) already implementing the post-recovery `if paused && !holds_a_pause(root).unwrap_or(true)` pattern.",
+      "impact": "Violates the self-update/rollback health-check isolation invariant (S11-R10): an unverified or unhealthy release binary starts unpaused on the subsequent recovery attempt, potentially releasing queued uploads, triggering agent wakes, and mutating journal.sqlite before doctor health checks pass.",
+      "recommendation": "Move `lifecycle.set_paused(false)` in `recover_pending_before_start` after `recover_pending_locked(&root, state, false)`, gated on `if pause_is_ours && !holds_a_pause(&root).unwrap_or(true)` (mirroring lines 2018-2023 of `recover_pending_locked`), propagating a write error when `recovered.is_ok()`. Optionally also ensure `finish_replacement` / `finish_rollback` enforce `paused: true` in `lifecycle.json` before `spawn_daemon` when `prior == \"running\"`.",
+      "tradeoffs": "If the process crashes in the tiny window after `pending.json` reaches a terminal phase and before `lifecycle.set_paused(false)` completes, the service stays safely paused (fail-closed, recoverable via `postquay service resume`) instead of failing open by unpausing an unverified binary.",
+      "verification": "Add a unit/integration test in `src/self_update.rs` or `tests/self_update.rs` that invokes `recover_pending_before_start` with `pending.json` in PHASE_REPLACED (or PHASE_ROLLBACK_ABORTING), `prior_service_state: \"running\"`, `lifecycle.json` `paused: true`, and an injected write/restore fault leaving `pending.json` open; assert `lifecycle.json` stays `paused: true` on failure and transitions to `paused: false` once recovery finishes or rolls back to PHASE_FAILED.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C42-OPS-002",
+      "title": "rollback_preview and rollback collapse journal_fingerprint errors to empty string, colliding with the Some(\"\") unknown-journal sentinel",
+      "category": "reliability-and-recovery",
+      "location": "src/self_update.rs:2813-2817,2836 (finish_replacement); src/self_update.rs:2327 (record_rollback); src/self_update.rs:3036-3056 (rollback_preview, has_newer_writes); src/self_update.rs:3098-3100,3157-3161,3249 (rollback); src/self_update.rs:4046-4116 (journal_fingerprint)",
+      "evidence": "In src/self_update.rs:2813-2817,2836, when a resumed update with a pre-update snapshot commits without `pending.new_journal` (the C12-OPS-001 guard), `finish_replacement` stores `journal_fingerprint: Some(\"\")` (empty string) in `updates/state.json` (and lines 2816, 2327, 3249 also collapse `journal_fingerprint` errors into `Some(\"\")`). In `rollback_preview` (line 3036), `rollback` (line 3098), and the post-stop snapshot gate (line 3157), `journal_fingerprint(&state_dir).unwrap_or_default()` likewise turns any `Err` into `\"\"`. `has_newer_writes` (lines 3049-3056) checks `Some(recorded) => recorded != fingerprint` without rejecting empty strings, so `Some(\"\")` compared against an errored `\"\"` evaluates to `false` (no newer writes) and line 3157 evaluates `\"\" == \"\"` as `true`. Inside `journal_fingerprint` itself (lines 4059-4109), SQLite query errors on `PRAGMA user_version`, `SELECT COUNT(*)`, and `SELECT COALESCE(MAX(updated_at), '')` are also swallowed via `.unwrap_or(0)`/`.unwrap_or_default()`.",
+      "reproduction": "1. Commit a resumed schema-upgrading update that had a snapshot (`pending.snapshot_id.is_some()`) and `pending.new_journal == None`, persisting `journal_fingerprint: Some(\"\")` in `updates/state.json`. 2. Trigger an `Err` from `journal_fingerprint(&state_dir)` during `rollback_preview` or `rollback` (for example, `SQLITE_BUSY` past 5s or a `sqlite_master`/`PRAGMA table_info` read error after `journal_schema` returned `Ok(found)` on `UnsupportedSchema` and `journal_counts` fell back to `0`). 3. `let fingerprint = journal_fingerprint(&state_dir).unwrap_or_default()` yields `\"\"`, causing `has_newer_writes` to return `false` instead of failing closed (`true` or `Err`). If the error persists after `stop_for_rollback`, line 3157 (`\"\" == \"\"`) also passes and restores the pre-update snapshot.",
+      "root_cause": "Using `\"\"` via `.unwrap_or_default()` both as the persisted sentinel for an unknown journal fingerprint and as the error fallback when computing the current fingerprint causes error paths to match the sentinel and fail open.",
+      "impact": "Under a journal_fingerprint read error coinciding with a `Some(\"\")` recorded fingerprint, `rollback_preview` falsely reports `newer_writes: false` and `rollback` can bypass the C12-OPS-001 newer-writes guard instead of failing closed.",
+      "recommendation": "Store `journal_fingerprint: None` (not `Some(\"\")`) when the fingerprint is unknown or unreadable; in `has_newer_writes`, treat empty `recorded` or empty `fingerprint` as `true` (newer writes / fail closed); propagate `journal_fingerprint(&state_dir)?` (or treat `Err` as `would_lose_writes`) in `rollback_preview` and `rollback` (lines 3036, 3098, 3157); and propagate SQLite errors for `user_version`, `COUNT(*)`, and `MAX(updated_at)` inside `journal_fingerprint`.",
+      "tradeoffs": "Minimal code change; eliminates fail-open sentinel collision while remaining fully backward-compatible with any existing `updates/state.json` containing `\"journal_fingerprint\": \"\"`.",
+      "verification": "Extend `going_back_over_an_unknown_journal_is_refused` in `src/self_update.rs` to assert `has_newer_writes` returns `true` when `journal_fingerprint` is `Some(\"\")` and observed `fingerprint` is `\"\"` (or when `fingerprint` is empty with any recorded value), and add a test verifying `rollback_preview`/`rollback` fail closed when `journal_fingerprint` returns `Err`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C42-OPS-003",
+      "title": "release::parse_rfc3339 and doctor::parse_rfc3339 accept signed numeric fields (-9/+1) and doctor::parse_rfc3339 omits trailing-Z and calendar-day checks",
+      "category": "security-and-input-validation",
+      "location": "src/release.rs:822-841 (parse_rfc3339); src/doctor.rs:1362-1384 (parse_rfc3339)",
+      "evidence": "In src/release.rs:832-841, `year`, `month`, `day`, `hour`, `minute`, and `second` are parsed via `.parse::<i64>()` without checking `is_ascii_digit()` or lower bounds on `hour`/`minute`/`second` (`if hour > 23 || minute > 59 || second > 59`). Signed inputs such as `\"2026-01-01T-9:-9:-9Z\"` or `\"2026-+1-+1T+0:+0:+0Z\"` pass validation, with negative time fields silently subtracting up to 9h 9m 9s from manifest `created_at`/`expires_at` and trust-key `not_before`/`not_after`. In src/doctor.rs:1362-1384, `parse_rfc3339` has the same missing digit/lower-bound checks, accepts any string with `bytes.len() >= 20` without verifying `bytes.len() == 20 && bytes[19] == b'Z'` (silently treating non-UTC offsets such as `+09:00` or trailing junk as UTC), and checks `!(1..=31).contains(&day)` rather than Gregorian `days_in_month` (silently rolling over impossible dates like Feb 31 when evaluating `trust_store.expires_at`).",
+      "reproduction": "Call `release::parse_rfc3339(\"2026-01-01T-9:-9:-9Z\")` -> returns `Some(...)` instead of `None`. Call `doctor::parse_rfc3339(\"2026-02-31T-1:00:00+09:00\")` -> returns `Some(...)` instead of `None`.",
+      "root_cause": "Hand-rolled RFC 3339 parsers in `src/release.rs` and `src/doctor.rs` were not updated alongside the Cycle 37 fix `3SM37-02` in `src/server/sessions.rs::parse_rfc3339_seconds`.",
+      "impact": "Malformed release metadata timestamps, trust-key validity windows, or `install.json` `trust_store.expires_at` values with signed fields, non-UTC offsets, or invalid calendar dates are silently accepted and shifted rather than rejected. Practical risk is low because release manifests are signed and `install.json` is local, but this leaves an inconsistent validation gap.",
+      "recommendation": "Require exact 20-byte `YYYY-MM-DDTHH:MM:SSZ` format with ASCII digits (`bytes[i].is_ascii_digit()`) on all numeric positions and Gregorian `days_in_month(year, month)` bounds (or share the hardened parser from `src/server/sessions.rs::parse_rfc3339_seconds`) in both `src/release.rs` and `src/doctor.rs`.",
+      "tradeoffs": "Strictly rejects malformed non-RFC3339 timestamps while preserving full compatibility with all valid UTC `YYYY-MM-DDTHH:MM:SSZ` strings generated by Postquay and `scripts/release.py`.",
+      "verification": "Add unit tests in `src/release.rs` and `src/doctor.rs` rejecting signed fields (`\"2026-01-01T-9:00:00Z\"`, `\"2026-+1-01T00:00:00Z\"`), non-UTC offsets/trailing characters (`\"2026-01-01T00:00:00+09:00\"`), and impossible dates (`\"2026-02-31T00:00:00Z\"`).",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Self-update and rollback state machine (src/self_update.rs) is thoroughly hardened after Cycles 1-41: metadata verification precedes current-version no-op (OPS-03), doctor health checks inspect envelope data.* fields strictly (OPS-02), rollback verifies target health before mutating install records and uses PHASE_ROLLBACK_ABORTING + abort_rollback without self-deadlocking on service.lock (C37-OPS-003/004, C38-OPS-001, C39-OPS-001..003), and recovery preserves previous_release (C40-OPS-002).",
+    "Backup and restore pipeline (src/backup.rs, src/server/purge.rs, src/server/uploads.rs) provides strong consistency and durability guarantees: online SQLite backup with bounded busy timeout and 60s lease renewal (OPS-08), exclusion of trim-retired uploads (C40-OPS-001), mandatory independent deletion log or explicit acknowledgement, revocation/session/ticket invalidation on restore, fsync before removing plaintext during age encryption (C34-OPS-001), and indexed reconciliation on server startup (ARCH41-002).",
+    "CI/release supply-chain posture (.github/workflows/{preview,release}.yml, scripts/release.py, scripts/verify.py, deny.toml) is disciplined: GitHub Actions pinned by full commit SHA, manylinux images pinned by sha256 digest, rustup-init pinned by version and SHA-256, fixed Rust toolchain (1.98.1) and SOURCE_DATE_EPOCH, tag release gated on preview checks, npm audit on runtime deps, reproducible canonical tar.gz archives with OpenSSH sshsig signing and key rotation, and documented cargo-deny license/advisory policy.",
+    "Deployment and POSIX installer scripts (packaging/install.sh, deploy/{provision,pilot-check}.sh, deploy/postquay.service) follow least-privilege hardening: systemd sandboxing with dedicated postquay user, 0700 data dir / 0640 root:postquay config, idempotent provision.sh preserving server.toml unless --replace-config is passed, schema-22 parity enforced by tests/deploy.rs, and read-only pilot-check.sh.",
+    "Legacy share bridge (src/legacy/*) isolates share I/O to a dedicated LegacyRuntime thread with atomic temp-dir + rename publication, strict role separation (OWNER/INFRA fixed in OPS-05), millisecond RFC3339 parity (C37-OPS-002), and checksummed cutover/rollback export."
+  ],
+  "coverage": [
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all production code and tests (lines 1-5591). Verified OPS-02 (doctor_check_bounds parses envelope data.* at lines 3890-3945), OPS-03 (verify_metadata_bytes_with_rotation before current no-op at lines 1900-1925), OPS-04 (login_executable resolves current/postquay at lines 144-149), OPS-07 (rollback re-reads record/state after recovery at lines 3064-3074), OPS-10 (DEFAULT_BASE_URL=https://tensorbee.github.io/postquay at line 1166), C37-OPS-003 (if went_back.is_ok() guard at lines 2747-2750), C37-OPS-004 & C38-OPS-001 (restore_current, health before record_rollback, PHASE_ROLLBACK_ABORTING, abort_rollback at lines 2128-2240, 3169-3265), C39-OPS-001..003 (spawn_service guard in abort_rollback at lines 2195-2204, active_release check in cannot_resume at lines 2356-2374, no service::resume on rollback stop failure at line 3209), and C40-OPS-002 (previous_release preserved at lines 2853-2868). Found C42-OPS-001 and C42-OPS-002."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read all 1018 lines covering manifest/rotation parsing, sshsig OpenSSH verification, trust-store rotation, and replay/downgrade checks. Found C42-OPS-003 (signed fields accepted in parse_rfc3339 at lines 822-841)."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read all 1507 lines. Verified OPS-01 (managed_install_root() used for install.json and updates/{pending,state}.json at lines 308-315) and read-only content-free bundle generation. Found C42-OPS-003 (doctor::parse_rfc3339 at lines 1362-1384)."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3200). Verified OPS-08 (BUSY_LIMIT=30s and LEASE_RENEW_SECONDS=60 at lines 58-60, 645-656, 942-960) and C40-OPS-001 (referenced_blobs filters uploads.retired_at IS NULL at lines 1577-1617), plus age encryption/decryption, restore revocation/session/ticket cleanup, and pending deletion export."
+    },
+    {
+      "module": "src/supervisor.rs & src/service.rs (daemon startup/recovery hooks)",
+      "depth": "partial",
+      "note": "Read src/supervisor.rs in full (1061 lines) and src/service.rs lines 1-2100 and 2950-3120 covering run_foreground, recover_pending_before_start/continue_as_current hooks, run_daemon, daemon_loop, AcceptLoop, pause/resume/stop, and install_at_login/uninstall_at_login. Verified OPS-04 (supervisor.rs:64-66, 133-135 uses login_executable -> current/postquay)."
+    },
+    {
+      "module": "src/server/check.rs, src/server/fs.rs, src/server/migrate.rs, src/server/purge.rs, src/server/uploads.rs, src/server/mod.rs, src/server/schema/022_uploads_channel_message_index.sql",
+      "depth": "partial",
+      "note": "Read server/check.rs (full), server/fs.rs (full), server/migrate.rs (lines 1-800), server/purge.rs (lines 1-2400), server/uploads.rs (lines 1-400, 801-1600), server/mod.rs (lines 1-800), and migration 022 (full). Verified OPS-09 (check.rs:15,112 uses SCHEMA_VERSION=22), OPS-11 (migrate.rs:730-764 validates all indexes including events_work_transferred and uploads_by_channel_message), and ARCH41-002 (schema 22 partial index + purge.rs:2052-2075 reconcile_message_retired)."
+    },
+    {
+      "module": "src/legacy/{mod,adapter,cutover,import,inventory,protocol,share,writer}.rs",
+      "depth": "full",
+      "note": "Read all production code across all 8 legacy modules. Verified OPS-05 (adapter.rs:1022-1028, 2003-2016 peer_role maps OWNER<->INFRA symmetrically) and C37-OPS-002 (protocol::rfc3339_utc_millis 24-byte timestamps in adapter/cutover)."
+    },
+    {
+      "module": "src/journal.rs & src/lifecycle.rs & src/cli.rs (operational commands)",
+      "depth": "partial",
+      "note": "Read journal.rs (lines 1-400 covering SCHEMA_VERSION=20 and diagnose), lifecycle.rs (full), and cli.rs (lines 1-6400 covering routing and handlers for doctor, self verify/snapshot/update/rollback/status, uninstall, backup, service, legacy)."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read all 1400 lines. Verified OPS-06 (check_release_order reads updates/state.json last_release_seq at lines 570-605; preserve_path_edit handles key-order-independent path_edit at lines 841-851; BASE_URL character validation at lines 1286-1288)."
+    },
+    {
+      "module": "deploy/* (provision.sh, pilot-check.sh, postquay.service, Caddyfile.template, server.toml.template, firewall.nft, rollback.md, README.md)",
+      "depth": "full",
+      "note": "Read all deployment scripts, templates, firewall rules, and runbooks. Verified OPS-09 & ARCH41-002 (pilot-check.sh:31,52 defaults EXPECTED_SCHEMA=22 matching server/migrate.rs::SCHEMA_VERSION, enforced by tests/deploy.rs:285-305)."
+    },
+    {
+      "module": ".github/workflows/{preview,release}.yml, scripts/{verify,release,host_pilot}.py, .gitattributes",
+      "depth": "full",
+      "note": "Read workflows, release/verify/host_pilot scripts, and .gitattributes diff. Verified OPS-10 & BUILD-01 (SHA-pinned actions, digest-pinned manylinux images, SHA-256 verified rustup-init 1.28.2, RUST_VERSION 1.98.1, SOURCE_DATE_EPOCH, release build gated on check/preview.yml), TEST-01 (verify.py:11-36 runs npm test and web/dist drift check), TESTB33-001 (tests/test_portable.py), and TESTB35-001 (.gitattributes *.sh text eol=lf and POSIX guards in tests/test_deploy.py:67,79,90)."
+    },
+    {
+      "module": "Cargo.toml, Cargo.lock, build.rs, deny.toml, web/package.json, web/package-lock.json",
+      "depth": "full",
+      "note": "Read all dependency manifests, lockfiles, build.rs, and deny.toml. Verified OPS-12 (single tungstenite/tokio-tungstenite 0.29.0; keyring 3.6.3 uses async-secret-service/zbus on Linux rather than sync-secret-service/libdbus-sys, with dbus-secret-service/libdbus-sys only present in cross-platform Cargo.lock for non-Linux targets; remaining transitive duplicates sha2/digest/aes/cipher/rand/security-framework/windows-sys come from upstream crates; deny.toml documents explicit permissive license allowlist and 4 keyring/zbus advisory ignores). Verified web/package-lock.json (lockfileVersion 3, all packages resolved from registry.npmjs.org with sha512 integrity, permissive runtime licenses MIT/Apache-2.0/0BSD/OFL-1.1)."
+    },
+    {
+      "module": "docs/publishing.md, docs/release/{RELEASE_CANDIDATE,RELEASE_DECISION}.md, docs/guide/operator-reference.html, docs/system.md",
+      "depth": "partial",
+      "note": "Read publishing.md, RELEASE_CANDIDATE.md, RELEASE_DECISION.md, operator-reference.html in full and system.md lines 1-176. Verified BUILD-01 and ARCH41-002 parity (server schema 22, local schema 20)."
+    },
+    {
+      "module": "tests/{self_update,installer,release,backup,deploy}.rs & tests/{test_release,test_deploy,test_portable}.py",
+      "depth": "partial",
+      "note": "Inspected operational and deployment test suites to verify regression coverage for OPS-01..OPS-11, C37-OPS-003/004, C38-OPS-001, C39-OPS-001..003, C40-OPS-001/002, TESTB33-001, TESTB35-001, and ARCH41-002."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code inspection of /tmp/pq-audit/neon (commit d69beae) and /tmp/pq-audit/neon/review-context/{findings.md,baseline.md,coverage.md,changes.diff,evidence.md}; no builds, tests, shell commands, or network calls executed per strict read-only isolation rules."
+  ],
+  "limitations": [
+    "Read-only audit: could not execute cargo test, cargo deny, cargo audit, cargo tree, npm audit, shellcheck, bash -n, or Python test suites; runtime and advisory-database verification relies on static inspection of lockfiles, deny.toml, CI workflows, and review-context/evidence.md.",
+    "External operational gaps documented in review-context/coverage.md and docs/release/RELEASE_DECISION.md remain outside static code verification: live DigitalOcean pilot provisioning/restore, production release signing key ceremony and hosted Pages/CDN verification, macOS/Windows CI runners, and real Desktop/comms legacy share validation.",
+    "src/service.rs (~41.6k lines) and src/cli.rs (~8.4k lines) were inspected in the sections relevant to daemon startup/recovery, lifecycle, backup, doctor, self-update/rollback, uninstall, and legacy commands rather than line-by-line across unrelated messaging/TUI handlers."
+  ],
+  "release_blockers": []
+}

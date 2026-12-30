@@ -1,0 +1,162 @@
+{
+ "summary": "I read lines 4111-12916 of src/service.rs in full and followed calls into the main loop, the legacy adapter, retention, bindings, attachments and messages. One new defect: a repeated start of a running legacy channel fails, records the channel as stopped and leaves its adapter running with the lock. The cycle 24 fixes in this part (LC24C-01, LC24C-02, LC24C-03 and the parts of LC24B-01 and LC24-01 found here) hold in the code. Nothing was built or run.",
+ "findings": [
+  {
+   "id": "LC25C-01",
+   "title": "Starting a legacy channel that already runs fails with legacy_writer_conflict and records it as stopped while its adapter keeps the lock",
+   "category": "functional correctness / reliability (domains 1, 5, 9)",
+   "location": "src/service.rs:7951-8045 (dispatch_async, \"channel_start\"); src/legacy/adapter.rs:431-450 (LegacyRuntime::start_channel), 660-718 (start_adapter); src/legacy/writer.rs:49-65 (lock_role)",
+   "evidence": "channel_start checks only for an import in progress and for the cutover freeze. It does not look at resolved.desired or at whether the adapter runs, and always calls runtime.start_channel. start_adapter does not look in `adapters` for the channel either: it calls writer::lock_role, which opens <role>/.lock again and calls File::try_lock. The running adapter of the same process still holds that lock through its own open file (Adapter._lock), so the second handle gets WouldBlock, LockFailure::Conflict and legacy_writer_conflict. The service then handles the error as if nothing ran: set_resolved_state(..., \"stopped\") and last_error. LegacyRuntime::start_channel sends a Stop only after service_busy, so the first adapter stays in the map and keeps the lock and its polling.",
+   "reproduction": "By reading the code, not run. 1. `postquay legacy attach --share S --role OWNER --channel c --map OWNER=a,INFRA=b`. 2. `postquay channel start c`: exit 0, messages flow. 3. `postquay channel start c` again, or `postquay here --channel c --agent a --local`, which always ends in start_folder_channel (src/cli/onboard.rs:892). Result: exit 6 legacy_writer_conflict, and channels.desired_state is now 'stopped'. 4. Every further `channel start c` fails in the same way, because the adapter of step 2 still holds the lock. `channel stop c` followed by `channel start c` recovers, as does a restart of the service followed by a start.",
+   "root_cause": "The start of an adapter is not idempotent, and the error branch assumes that a failed start means that no adapter runs. For every other channel a repeated start is harmless.",
+   "impact": "Repeating a harmless command ends delivery on a working channel. Agent sends are refused because the channel is stopped. Peer messages that the surviving adapter reads are released without being stored (PendingIngest::poll sees running = false and asks for no retry), so they stay out of the inbox until a stop and a start scan the share again. The error blames another poller (\"stop the other poller first\") although the lock belongs to this service, and the channel already looks stopped, so the working recovery, stopping it, is hard to guess. No message is lost for good, since the share keeps it. Only attached legacy channels are affected.",
+   "recommendation": "Make the start idempotent in the supervisor: in Command::Start, when an adapter for this channel_id already exists, answer Ok without taking the lock again (or remove the old adapter before start_adapter, which releases its lock, and let the reconcile that follows refill its publications). If the old adapter is kept, the service should also not overwrite a frozen state with 'running'. In the service, make sure that no adapter remains whenever the error branch records the channel as stopped.",
+   "tradeoffs": "Answering Ok for an existing adapter keeps its queue and retry times but does not re-check the share at once. Replacing it re-checks the share but scans again. Either is a few lines.",
+   "verification": "In tests/legacy_adapter.rs: attach, start, start again; expect exit 0 both times, desired state 'running', and that a peer message written afterwards arrives. Add a case with a missing share on the second start and check that the recorded state agrees with whether the lock is still held. The first test fails on the present code.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "An upload, import or download that meets a journal it cannot write waits or is settled again instead of dropping the message or its files.",
+  "Every deferred step rechecks channel state when it settles (settle_hydration, PendingIngest::poll, commit_chunk), so a stop, detach or deletion during a copy does not commit into a closed channel.",
+  "changes_the_server and operation_of list every kind without a default, so a new kind of remote work must be decided on at compile time.",
+  "Local trims count a legacy share as a second copy only for messages known to be on that share."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs:4111-12916",
+   "depth": "full",
+   "note": "Read in full, in pieces."
+  },
+  {
+   "module": "src/service.rs:640-1415",
+   "depth": "full",
+   "note": "The main loop, read to follow how pending work is polled, timed out and answered."
+  },
+  {
+   "module": "src/service.rs:1960-2780, 3117-3192, 3343-3371, 13074-13104, 18711-18843",
+   "depth": "partial",
+   "note": "Client functions, time limits, name lookup and timeout errors, read only to follow calls."
+  },
+  {
+   "module": "src/service.rs tests",
+   "depth": "partial",
+   "note": "Only the tests of LC24C-02, LC24C-03 and LC24-01, and part of the client budget test."
+  },
+  {
+   "module": "src/service.rs, all other lines",
+   "depth": "not_read",
+   "note": "Belongs to other reviewers of this pass."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Runtime commands, supervisor loop, start_adapter, scan, messages_on_share, has_pending_publication."
+  },
+  {
+   "module": "src/legacy/writer.rs",
+   "depth": "partial",
+   "note": "lock_role."
+  },
+  {
+   "module": "src/legacy/import.rs, src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "The run limits and complete_delta only."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "local_preview_inner, apply_local_rows, trim_thread, local_policy_due."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "resolve_channel, resolve_local_channel, set_resolved_state."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "thread() only."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "The functions that change the verification state."
+  },
+  {
+   "module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/spool.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Not part of this share of the area, apart from single search hits."
+  },
+  {
+   "module": "LC24C-01",
+   "depth": "full",
+   "note": "IMPORT_TIMEOUT is one hour for all seven import and cutover jobs, and client_read_timeout gives the same commands one hour and 5 seconds. The test compares the two and would fail with the old limit."
+  },
+  {
+   "module": "LC24C-02",
+   "depth": "full",
+   "note": "time_is_up answers the caller, starts no more copies and leaves the rows until no copy runs; the channel stays in active_imports meanwhile. The test would fail if rows were released at once."
+  },
+  {
+   "module": "LC24C-03",
+   "depth": "full",
+   "note": "operation_of names every kind without a default and remote_timeout uses it on both timeout paths. The test checks one kind with a receipt and one without."
+  },
+  {
+   "module": "LC24D-02",
+   "depth": "full",
+   "note": "The same code as LC24C-03."
+  },
+  {
+   "module": "LC24B-01",
+   "depth": "partial",
+   "note": "changes_the_server counts previews, including that of an override, as reads. The client text about a long download and its test were not read."
+  },
+  {
+   "module": "LC24-01",
+   "depth": "full",
+   "note": "The dispatcher takes a cursor and messages::thread returns next_cursor with at least one message a page. The test reads all 17 messages once each over several pages."
+  },
+  {
+   "module": "LC23D-03",
+   "depth": "partial",
+   "note": "HistoryPolicy carries its operation ID and operation_of returns it. Its own test was not read."
+  },
+  {
+   "module": "LC-003",
+   "depth": "partial",
+   "note": "A lost sign-in ends the upload with its progress kept, and poll ends early for a profile that must sign in. Test not read."
+  },
+  {
+   "module": "LC-004",
+   "depth": "partial",
+   "note": "Evidence and attachment checksums go through PendingChecksums and the file pool. Test not read."
+  },
+  {
+   "module": "LC-006",
+   "depth": "partial",
+   "note": "downloads_full and the cache folders are checked before mark_hydrating."
+  },
+  {
+   "module": "LC-010",
+   "depth": "partial",
+   "note": "resume_uploads compares the number of running uploads with the full limit."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source, tests, documents and review-context/findings.md of the checkout",
+  "Parsed this report as JSON and checked its keys and enum values against schema.json"
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires. LC25C-01 is traced in code and was not reproduced.",
+  "Fixes of earlier cycles that are not listed in coverage were not verified again.",
+  "review-context/changes.diff was not used; the fixes were judged in the current code.",
+  "Some long command outputs were saved automatically by the review tool in its own folder under the home directory. Those saved copies were not opened; the searches were repeated with shorter output."
+ ],
+ "release_blockers": []
+}

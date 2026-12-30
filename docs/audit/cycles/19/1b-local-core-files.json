@@ -1,0 +1,79 @@
+{
+ "summary": "The local core files were reviewed again and the earlier fixes that concern them were checked by reading. One low-severity defect remains: a local trim that is interrupted keeps its unfinished state for ever and blocks every later import, and so the cutover, of that channel. No release blocker. Nothing was built or run.",
+ "findings": [
+  {
+   "id": "LC19B-01",
+   "title": "An interrupted local trim blocks every later legacy import and the cutover of its channel",
+   "category": "reliability / crash recovery",
+   "location": "src/legacy/import.rs channel_is_importable (404-415); src/retention.rs start_local_trim_triggered (1012) and set_local_trim_state (1452); src/service.rs finish_local_trim, history_apply_command, run_local_policy_due_at and the startup sequence",
+   "evidence": "start_local_trim_triggered commits a row with state 'pending'. Only set_local_trim_state changes it afterwards, by trim_id, from the call that started the trim. A search of src finds no other UPDATE or DELETE of local_trims, and startup recovers imports (abandon_running_batches), cutovers (reconcile_startup), hydrations and orphan cache files, but not local_trims. channel_is_importable returns false while any row of the channel is 'pending', 'rows_done' or 'files_done'. commit_chunk then returns stopped, and PendingImport::poll ends the batch 'partial' with last_error 'import_running' and answers success with has_more true; its comment says 'the next run resumes', but every next run stops in the same place. A row is left unfinished by a crash or kill during the trim, and also without one: finish_local_trim returns early when writing 'rows_done' fails, and the writes of 'failed' are ignored with `let _ =`, which is the likely case on a full disk. tests/local_trim.rs (about line 317) seeds a 'rows_done' row to imitate such a crash, but that row is not used to test an import. The test in src/legacy/import.rs (about line 2042) deletes its row by hand, so it does not show that nothing in the product does so.",
+   "reproduction": "Traced in the code, not run. 1. On a channel with an attached legacy share and at least one eligible thread, apply a local trim (history apply, or a scheduled local policy). 2. Kill the service after start_local_trim has committed and before 'completed' is written. 3. Start the service and stop the channel, or freeze it for the cutover. 4. Put a new message on the share and run `legacy import`, or `legacy cutover import-delta`. It reports success with has_more true and imports nothing, each time. The cutover stays 'frozen', because complete_delta is only called for a complete run.",
+   "root_cause": "The unfinished states of local_trims are used as a lock, but nothing releases that lock when the trim that holds it has ended without recording it.",
+   "impact": "New messages on the old share can no longer be imported into that channel, and the cutover to the remote channel cannot advance when there is anything left to import. The answer advises running it again, which never helps, and no command clears the row. No data is lost. It needs a crash or a failed write in a short window, on a legacy channel that is trimmed before its cutover.",
+   "recommendation": "At startup, next to abandon_running_batches, set every local_trims row in 'pending', 'rows_done' or 'files_done' to 'failed' with an error class such as 'interrupted' and a completed_at. To cover a failed final write without a restart, also settle leftover rows of the channel when an import begins or drop this check: a trim runs from start to end within one call on the service thread, so none can be in progress when commit_chunk runs there.",
+   "tradeoffs": "The startup update alone is the smallest change, but a failed final write then blocks imports until the next restart. Removing the check covers both cases, but relies on trims staying on the service thread.",
+   "verification": "Add a test that inserts a 'pending' and a 'rows_done' row, runs the startup recovery and expects both to be 'failed' and commit_chunk to import the chunk. It must fail without the recovery.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Trims work one thread per transaction, report what was removed when they stop, and never return a cache path that a kept message still uses.",
+  "Each migration runs in one transaction and the schema is validated by its columns, indexes and triggers.",
+  "The spool and hydration recover at startup from an interrupted copy or download.",
+  "Local IPC checks the peer's user, bounds sizes and waits, and refuses links and foreign owners in the state path."
+ ],
+ "coverage": [
+  {"module": "src/ipc/unix.rs", "depth": "full", "note": "Read in full."},
+  {"module": "src/ipc/mod.rs", "depth": "full", "note": "Read in full."},
+  {"module": "src/ipc/windows.rs", "depth": "partial", "note": "Code outside the tests read; tests not read. Windows is not supported in this release."},
+  {"module": "src/domain.rs", "depth": "full", "note": "Read in full."},
+  {"module": "src/contract.rs", "depth": "full", "note": "Read in full."},
+  {"module": "src/file_io.rs", "depth": "full", "note": "Read in full."},
+  {"module": "src/spool.rs", "depth": "full", "note": "Read in full, with its tests."},
+  {"module": "src/retention.rs", "depth": "partial", "note": "Code outside the tests read in full; of the tests only those named below and a few others."},
+  {"module": "src/journal.rs", "depth": "partial", "note": "Code outside the tests read in full; of the tests mainly the upgrade from 19 to 20."},
+  {"module": "src/bindings.rs", "depth": "partial", "note": "Code outside the tests read in full; most tests not read."},
+  {"module": "src/service.rs, src/sync.rs, src/messages.rs, src/attachments.rs, src/sync_quarantine.rs, src/legacy/import.rs, src/legacy/cutover.rs, src/legacy/adapter.rs, src/workers.rs", "depth": "partial", "note": "Only the parts needed to follow calls."},
+  {"module": "LC-002", "depth": "partial", "note": "Cause gone: cache files are only deleted when the cache was cleared."},
+  {"module": "LC-007", "depth": "partial", "note": "Cause gone: the order of the roster fields is right."},
+  {"module": "LC-008", "depth": "skimmed", "note": "The helper binding_count takes the local id; its caller was only seen in a search."},
+  {"module": "LC-009", "depth": "partial", "note": "Cause gone: quarantined rows are exported and discarded."},
+  {"module": "LC-011", "depth": "partial", "note": "Cause gone: a second private folder is tried; a test exists."},
+  {"module": "SYNC-003", "depth": "partial", "note": "Cause gone: both target queries ask for the own membership."},
+  {"module": "PQ-014", "depth": "partial", "note": "Present: history that exists only here is protected, except messages the share holds."},
+  {"module": "PQ-016", "depth": "partial", "note": "Present: reads are done in slices; a test exists."},
+  {"module": "PQ-021", "depth": "partial", "note": "Schema 20 migration and triggers read; the upgrade test covers both write orders."},
+  {"module": "PQ-066", "depth": "partial", "note": "Cause gone: reply_to is read."},
+  {"module": "LC2-07", "depth": "partial", "note": "Read through set_resolved_state; no problem seen."},
+  {"module": "LC3-05", "depth": "partial", "note": "Read through set_resolved_state; no problem seen."},
+  {"module": "LC10-04", "depth": "partial", "note": "Present: the file and its folder are synced."},
+  {"module": "LC11-03", "depth": "partial", "note": "Present: parent folders are synced too."},
+  {"module": "LC11B-01", "depth": "partial", "note": "Present: a relative export path is refused."},
+  {"module": "LC11B-02", "depth": "partial", "note": "Present: interrupted files are swept."},
+  {"module": "LC12B-001", "depth": "partial", "note": "Present: table of server errors, with a test."},
+  {"module": "LC12B-002", "depth": "partial", "note": "Present: own agents are told apart."},
+  {"module": "LC13B-01", "depth": "partial", "note": "A stopped trim tells what it removed, and the test can fail. The final state write can still be lost: see LC19B-01."},
+  {"module": "LC13B-02", "depth": "partial", "note": "Present: own agents are told apart."},
+  {"module": "LC14B-01", "depth": "partial", "note": "Present: only a new folder gets mode 0700."},
+  {"module": "LC15B-001", "depth": "partial", "note": "Present: bind checks that the channel is not detached."},
+  {"module": "LC16B-001", "depth": "partial", "note": "Present: adopting a channel frees the agent name."},
+  {"module": "LC17B-01", "depth": "partial", "note": "Trim, server retirement and migration all clear the file names of sent messages, each with a test. The manifest kept for imported messages was considered: messages with files in the spool are never trimmed, so it is not a finding."},
+  {"module": "LC17B-02", "depth": "partial", "note": "Present: one transaction."},
+  {"module": "LC18-01", "depth": "partial", "note": "Present: typed ids are normalised in the history and evidence paths read; the test covers the helpers."},
+  {"module": "LC18B-01", "depth": "skimmed", "note": "Documentation change only; its new text was not compared with the code sentence by sentence."},
+  {"module": "LC18B-02", "depth": "partial", "note": "Cause gone: the row is kept on operation_conflict and removed on channel_exists; the test can fail."}
+ ],
+ "checks_run": [
+  "Reading and text search only, in the exported directory; the report was parsed as JSON."
+ ],
+ "limitations": [
+  "Nothing was built or run, so LC19B-01 is traced through the code and not reproduced, and 'the test can fail' is a judgement from reading.",
+  "Most tests of src/retention.rs, src/journal.rs and src/bindings.rs, and those of src/ipc/windows.rs, were not read.",
+  "Of changes.diff only a part around src/journal.rs was read; the current files were reviewed instead."
+ ],
+ "release_blockers": []
+}

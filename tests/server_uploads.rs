@@ -1,7 +1,7 @@
 //! F-029 resumable attachment transport integration tests.
 //!
-//! Real `postquay serve` binary, synthetic accounts and an in-process OIDC
-//! issuer only. The 150 MiB acceptance stream is generated deterministically at
+//! Real `postquay serve` binary, synthetic accounts and one-use
+//! invites only. The 150 MiB acceptance stream is generated deterministically at
 //! test time and never committed as a fixture. No paid host or live channel is
 //! contacted.
 
@@ -11,27 +11,35 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::time::Duration;
-use support::oidc::TestIssuer;
 use support::proxy::DroppingProxy;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, delete, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, delete, get, invite, post, private_tempdir,
+    wait_until_ready,
 };
 
 const ORG: &str = "55555555-5555-4555-8555-555555555555";
+const OTHER_ORG: &str = "66666666-6666-4666-8666-666666666666";
 const CHUNK: usize = 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
-    let seeds = [OrganisationSeed {
-        id: ORG,
-        name: "Synthetic",
-        bootstrap_subject: "subject-a",
-    }];
+    let seeds = [
+        OrganisationSeed {
+            id: ORG,
+            name: "Synthetic",
+            admin: "subject-a",
+        },
+        OrganisationSeed {
+            id: OTHER_ORG,
+            name: "Other",
+            admin: "subject-o",
+        },
+    ];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -39,20 +47,9 @@ fn start(issuer: &TestIssuer) -> TestServer {
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": ORG,
-        "device": {"hostname_label": hostname, "platform": "linux"},
+        "invite": invite(server.address, subject, ORG),"device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -73,11 +70,11 @@ fn device_id(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) -> Value {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) -> Value {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        &json!({"role": "member", "kind": "human", "name": subject}),
         Some(admin_token),
     );
     assert_eq!(status, 201, "add member failed: {body}");
@@ -210,6 +207,10 @@ fn download(
         .call()
     {
         Ok(response) => {
+            // A browser must save the file, never show or run it.
+            let header = |name| response.header(name).unwrap_or_default();
+            assert!(header("content-disposition").starts_with("attachment; filename="));
+            assert_eq!(header("x-content-type-options"), "nosniff");
             let status = response.status();
             let mut bytes = Vec::new();
             response
@@ -366,7 +367,7 @@ fn server_row(server: &TestServer, sql: &str, upload_id: &str) -> Option<(String
 }
 
 fn attachment_count(server: &TestServer, channel_id: &str, message_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("open database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM message_attachments WHERE channel_id = ?1 AND message_id = ?2",
@@ -376,15 +377,100 @@ fn attachment_count(server: &TestServer, channel_id: &str, message_id: &str) -> 
         .expect("attachment count")
 }
 
+/// Neither the file of a message nor an upload that is under way.
+#[test]
+fn another_organisation_reaches_no_file() {
+    let server = start();
+    let token = access(&exchange(&server, "subject-a", "host-a"));
+    let login = json!({
+        "invite": invite(server.address, "subject-o", OTHER_ORG),
+        "device": {"hostname_label": "host-o", "platform": "linux"},
+    });
+    let (status, login) = post(server.address, "/v1/auth/exchange", &login, None);
+    assert_eq!(status, 200, "{login}");
+    let other = access(&login);
+
+    let channel = create_channel(&server, &token);
+    let channel_id = channel["channel_id"].as_str().expect("channel");
+    let agent_id = channel["agent_id"].as_str().expect("agent");
+    let session = create_session(&server, &token, channel_id, agent_id);
+    let session_id = session["session_id"].as_str().expect("session");
+    let id = || uuid::Uuid::new_v4().to_string();
+    let (message_id, operation_id, bytes) = (id(), id(), b"synthetic evidence");
+    let (upload_id, sha) = upload_file(
+        &server,
+        &token,
+        channel_id,
+        session_id,
+        &message_id,
+        &operation_id,
+        "evidence.txt",
+        bytes,
+    );
+    let (status, published) = publish(
+        &server,
+        &token,
+        channel_id,
+        &json!({
+            "message_id": message_id,
+            "operation_id": operation_id,
+            "generation": 1,
+            "session_id": session_id,
+            "kind": "status",
+            "subject": "Evidence",
+            "body": "See the file.",
+            "attachments": [{
+                "manifest_index": 1,
+                "upload_id": upload_id,
+                "name": "evidence.txt",
+                "size_bytes": bytes.len(),
+                "sha256": sha,
+            }],
+        }),
+    );
+    assert_eq!(status, 201, "{published}");
+    let (status, read) = download(server.address, &token, channel_id, &message_id, 1);
+    assert_eq!((status, &read[..]), (200, &bytes[..]));
+    let (status, read) = download(server.address, &other, channel_id, &message_id, 1);
+    assert_eq!(status, 404);
+    let refusal: Value = serde_json::from_slice(&read).expect("an error");
+    assert_eq!(refusal["error"]["code"].as_str(), Some("not_found"));
+
+    let size = bytes.len() as u64;
+    let open = reservation_body(&id(), &id(), session_id, 1, "open.txt", size, &sha);
+    let (status, reserved) = reserve(&server, &token, channel_id, &open);
+    assert_eq!(status, 201, "{reserved}");
+    let upload = reserved["upload_id"].as_str().expect("upload");
+    let path = format!("/v1/uploads/{upload}");
+    let complete = format!("{path}/complete");
+    let answers = [
+        reserve(&server, &other, channel_id, &open),
+        patch_chunk(server.address, &other, upload, 0, bytes).expect("an answer"),
+        get(server.address, &path, Some(&other)),
+        post(server.address, &complete, &json!({}), Some(&other)),
+        delete(server.address, &path, Some(&other)),
+    ];
+    for (number, (status, body)) in answers.iter().enumerate() {
+        assert_eq!(*status, 404, "{number}: {body}");
+        assert_eq!(
+            body["error"]["code"].as_str(),
+            Some("not_found"),
+            "{number}"
+        );
+    }
+    let (status, kept) = get(server.address, &path, Some(&token));
+    assert_eq!(status, 200, "{kept}");
+    assert_eq!(kept["offset"].as_u64(), Some(0));
+}
+
 #[test]
 fn offset_checked_upload_publish_and_download() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
-    let member = add_member(&server, &issuer, &admin_token, "subject-b");
+    let member = add_member(&server, &admin_token, "subject-b");
     assert_eq!(member["role"].as_str(), Some("member"));
-    let member_login = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+    let member_login = exchange(&server, "subject-b", "host-b");
     let member_token = access(&member_login);
 
     let channel = create_channel(&server, &admin_token);
@@ -867,7 +953,7 @@ fn offset_checked_upload_publish_and_download() {
     assert_eq!(huge_status, 413, "a JSON body over 128 KiB stays refused");
 
     // The blob row is immutable and the size/digest are recorded.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let (stored_size, stored_sha): (i64, String) = connection
         .query_row(
             "SELECT size_bytes, sha256 FROM blobs WHERE blob_id = ?1",
@@ -881,9 +967,8 @@ fn offset_checked_upload_publish_and_download() {
 
 #[test]
 fn a_digest_mismatch_discards_the_stage_and_commits_no_blob() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
 
     let channel = create_channel(&server, &admin_token);
@@ -944,7 +1029,7 @@ fn a_digest_mismatch_discards_the_stage_and_commits_no_blob() {
         .join(&channel_id)
         .join(&upload_id);
     assert!(!stage.exists(), "a digest mismatch discards the stage");
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let blobs: i64 = connection
         .query_row("SELECT count(*) FROM blobs", [], |row| row.get(0))
         .expect("blob count");
@@ -959,9 +1044,8 @@ fn a_digest_mismatch_discards_the_stage_and_commits_no_blob() {
 
 #[test]
 fn a_150_mib_upload_resumes_over_a_broken_link_and_a_revoked_download_stops() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
     let device = device_id(&admin);
 
@@ -1092,22 +1176,27 @@ fn a_150_mib_upload_resumes_over_a_broken_link_and_a_revoked_download_stops() {
     );
 
     // A fresh request after the revocation is refused.
-    let (status, _) = download(server.address, &admin_token, &channel_id, &message_id, 1);
-    assert!(status == 401 || status == 404, "status {status}");
+    let (status, body) = download(server.address, &admin_token, &channel_id, &message_id, 1);
+    assert_eq!(status, 401, "status {status}");
+    let parsed: Value = serde_json::from_slice(&body).expect("JSON refusal body");
+    assert_eq!(
+        parsed["error"]["code"].as_str(),
+        Some("device_revoked"),
+        "{parsed}"
+    );
 }
 
 #[test]
 fn evidence_resolution_accepts_only_committed_same_thread_attachments() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
-    let member = add_member(&server, &issuer, &admin_token, "subject-b");
+    let member = add_member(&server, &admin_token, "subject-b");
     let member_account = member["account_id"]
         .as_str()
         .expect("member account")
         .to_owned();
-    let member_login = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+    let member_login = exchange(&server, "subject-b", "host-b");
     let member_token = access(&member_login);
 
     let channel = create_channel(&server, &admin_token);
@@ -1381,7 +1470,7 @@ fn evidence_resolution_accepts_only_committed_same_thread_attachments() {
     );
 
     // A refused resolution writes no resolution row.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let resolutions: i64 = connection
         .query_row(
             "SELECT count(*) FROM messages WHERE channel_id = ?1 AND kind = 'resolution'",
@@ -1390,4 +1479,194 @@ fn evidence_resolution_accepts_only_committed_same_thread_attachments() {
         )
         .expect("resolution count");
     assert_eq!(resolutions, 1, "only the valid resolution committed");
+}
+
+/// An upload whose last step fails can still be finished: the bytes go back to
+/// the stage, or the client is told to start the file again.
+#[test]
+fn an_upload_survives_a_failure_while_it_is_being_completed() {
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
+    let token = access(&admin);
+    let channel = create_channel(&server, &token);
+    let channel_id = channel["channel_id"].as_str().expect("channel").to_owned();
+    let agent_id = channel["agent_id"].as_str().expect("agent").to_owned();
+    let session = create_session(&server, &token, &channel_id, &agent_id);
+    let size = 4096u64;
+    let body = reservation_body(
+        &uuid::Uuid::new_v4().to_string(),
+        &uuid::Uuid::new_v4().to_string(),
+        session["session_id"].as_str().expect("session"),
+        1,
+        "notes.bin",
+        size,
+        &stream_digest(size),
+    );
+    let (status, reserved) = reserve(&server, &token, &channel_id, &body);
+    assert_eq!(status, 201, "{reserved}");
+    let upload_id = reserved["upload_id"].as_str().expect("upload").to_owned();
+    let complete = || {
+        post(
+            server.address,
+            &format!("/v1/uploads/{upload_id}/complete"),
+            &json!({}),
+            Some(&token),
+        )
+    };
+    // Asking too early costs none of the bytes sent so far.
+    for sent in [0, 1024] {
+        upload_bytes(server.address, &token, &upload_id, 0, sent);
+        let (status, early) = complete();
+        assert_eq!(status, 400, "{early}");
+        assert_eq!(
+            early["error"]["code"].as_str(),
+            Some("upload_size_mismatch")
+        );
+    }
+    upload_bytes(server.address, &token, &upload_id, 1024, size);
+    let stage = server
+        .directory
+        .as_ref()
+        .expect("directory")
+        .path()
+        .join("stage")
+        .join(&channel_id)
+        .join(&upload_id);
+
+    // The database cannot record the finished upload.
+    let blocker = support::server::open_db(server.database());
+    blocker
+        .execute_batch(
+            "CREATE TRIGGER synthetic_failure BEFORE INSERT ON blobs
+             BEGIN SELECT RAISE(ABORT, 'synthetic'); END",
+        )
+        .expect("fail the commit");
+    let (status, refused) = complete();
+    assert_eq!(status, 500, "{refused}");
+    assert!(stage.exists(), "the bytes are kept for the retry");
+    blocker
+        .execute_batch("DROP TRIGGER synthetic_failure")
+        .expect("repair");
+
+    // A crash in the same place leaves a full row and no stage.
+    let moved = stage.with_extension("moved");
+    std::fs::rename(&stage, &moved).expect("lose the stage");
+    let (status, refused) = complete();
+    assert_eq!(status, 410, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("upload_expired"));
+    let (status, restarted) = reserve(&server, &token, &channel_id, &body);
+    assert!(matches!(status, 200 | 201), "{restarted}");
+    assert_eq!(restarted["offset"].as_u64(), Some(0));
+    upload_bytes(server.address, &token, &upload_id, 0, size);
+    let (status, completed) = complete();
+    assert_eq!(status, 200, "{completed}");
+}
+
+#[test]
+fn oversized_or_eof_chunk_does_not_corrupt_stage_before_complete() {
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
+    let token = access(&admin);
+    let channel = create_channel(&server, &admin_token_of(&admin));
+    let channel_id = channel["channel_id"].as_str().expect("channel").to_owned();
+    let agent_id = channel["agent_id"].as_str().expect("agent").to_owned();
+    let session = create_session(&server, &token, &channel_id, &agent_id);
+    let session_id = session["session_id"].as_str().expect("session").to_owned();
+
+    let payload = b"hello world!";
+    let payload_sha = format!("{:x}", sha2::Sha256::digest(payload));
+    let body = json!({
+        "session_id": session_id,
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "message_id": uuid::Uuid::new_v4().to_string(),
+        "generation": 1,
+        "manifest_index": 1,
+        "name": "exact.txt",
+        "size_bytes": payload.len(),
+        "sha256": payload_sha,
+    });
+    let (status, reserved) = reserve(&server, &token, &channel_id, &body);
+    assert!(matches!(status, 200 | 201), "{reserved}");
+    let upload_id = reserved["upload_id"].as_str().expect("upload").to_owned();
+
+    // Oversized chunk at offset 0 (longer than size_bytes) must be rejected
+    // with 400 upload_size_mismatch without writing past size_bytes (3SM38-02).
+    let (status, err) =
+        patch_chunk(server.address, &token, &upload_id, 0, &[b'x'; 32]).expect("patch");
+    assert_eq!(status, 400, "{err}");
+    assert_eq!(err["error"]["code"], "upload_size_mismatch");
+
+    // Upload the exact bytes cleanly.
+    let (status, ok) = patch_chunk(server.address, &token, &upload_id, 0, payload).expect("patch");
+    assert_eq!(status, 200, "{ok}");
+
+    // Stray chunk at offset == size_bytes must be rejected immediately without
+    // growing the stage file (3SM38-02).
+    let (status, err) = patch_chunk(
+        server.address,
+        &token,
+        &upload_id,
+        payload.len() as u64,
+        b"extra",
+    )
+    .expect("patch");
+    assert_eq!(status, 400, "{err}");
+    assert_eq!(err["error"]["code"], "upload_size_mismatch");
+
+    let stage = server
+        .directory
+        .as_ref()
+        .expect("directory")
+        .path()
+        .join("stage")
+        .join(&channel_id)
+        .join(&upload_id);
+
+    // Stray chunk at offset == size_bytes using an open chunked stream (no
+    // terminating 0-length chunk yet) must NOT grow the stage file past
+    // size_bytes even while the request body remains open (3SM38-02).
+    {
+        use std::io::Write;
+        let mut stream = std::net::TcpStream::connect(server.address).expect("connect");
+        let req = format!(
+            "PATCH /v1/uploads/{upload_id}?offset={} HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer {token}\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n\
+             5\r\nextra\r\n",
+            payload.len()
+        );
+        stream.write_all(req.as_bytes()).expect("write chunk");
+        stream.flush().expect("flush chunk");
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(10));
+            assert_eq!(
+                std::fs::metadata(&stage).expect("stage meta").len(),
+                payload.len() as u64,
+                "stage file must never grow past size_bytes while an EOF chunk streams"
+            );
+        }
+        drop(stream);
+    }
+
+    assert_eq!(
+        std::fs::metadata(&stage).expect("stage meta").len(),
+        payload.len() as u64,
+        "stage file must not grow past size_bytes"
+    );
+
+    // Complete must still succeed with the intact stage file.
+    let (status, completed) = post(
+        server.address,
+        &format!("/v1/uploads/{upload_id}/complete"),
+        &json!({}),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{completed}");
+}
+
+fn admin_token_of(value: &Value) -> String {
+    access(value)
 }

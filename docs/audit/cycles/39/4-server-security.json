@@ -1,0 +1,225 @@
+{
+  "summary": "Independent read-only Round 39 security audit (pass 4-server-security) of Postquay snapshot commit 3495a74 covering server identity, authentication, authorisation, tenancy, web sessions, browser sign-in/message rendering, and data deletion (lifecycle, purge, retention, approvals, uploads). All earlier fixes in this area marked fixed pending review (4SS38-001, 3SM38-01, 3SM38-02, 3SM38-03, ARCH38-003, TESTA38-003, PQ-074) were verified in the current code along with earlier verified security fixes (4SS27-001, 4SS28-001, 4SS28-002, 4SS29-001, 4SS35-001, 4SS36-001, 4SS36-002) and the documented dependency deferral (PQ-079). A fresh end-to-end review across domains 3 and 12 found no remaining genuine security or authorisation defects.",
+  "findings": [],
+  "strengths": [
+    "Strict separation of authentication surfaces: /v1 accepts only Bearer access tokens (never cookies), while /web/api accepts only HttpOnly SameSite=Strict session cookies (__Host- prefixed on HTTPS) with exact Origin enforcement and constant-time X-Postquay-CSRF verification.",
+    "All server mutations derive org_id, account_id, and device_id exclusively from AuthContext, reject caller-supplied identity fields across route parsers, enforce uniform 404 responses for cross-organisation access, and re-verify active membership and administrator role inside BEGIN IMMEDIATE writer transactions.",
+    "Robust last-active-human-administrator protection across demotion, disabling, and removal, including mutual-demotion race handling and full session/link/credential revocation in the same transaction.",
+    "Well-engineered web authentication: WebAuthn passkeys enforce UV+UP flags, exact origin/RP ID hash, attested credential ID match, single-use purpose/account/subject-bound challenges, and clone-counter checks; passwords use Argon2id with NFKC normalization, bounded 2-permit concurrency surviving disconnects, dummy hashing, and separate per-IP, per-account, and name-only rate limiters that prevent user enumeration.",
+    "Defence-in-depth for destructive server data deletion: operator-only routes refuse agent sessions (operator_forbidden), bind previews/tickets to channel, generation, revision, and typed confirmation phrases, require out-of-band passkey/password/server-operator approval via digest-bound single-use approvals::require + approvals::record, and fail closed under legal hold, second-approver requirements, and unreadable backup leases.",
+    "Browser UI enforces a strict per-response nonce CSP (default-src 'none', script-src 'self', form-action 'none', frame-ancestors 'none') and renders all message bodies, subjects, sender names, and filenames as plain React text nodes with bidi-control stripping and attachment Content-Disposition + nosniff."
+  ],
+  "coverage": [
+    {
+      "module": "4SS38-001",
+      "depth": "full",
+      "note": "Verified fixed in current code: src/server/routes/retention.rs::parse_preview strictly rejects non-string `before` values (lines 46-50, tested by parse_preview_rejects_non_string_before_values); src/server/routes/admin.rs::parse_add_member rejects non-string `account_id`/`name` and rejects `returning` when `account_id` is present (lines 193-214, tested by parse_add_member_rejects_non_string_targets_and_returning_with_account_id); src/server/http.rs::parse_exchange strictly rejects non-string `invite`/`key` (lines 1042-1065, tested by parse_exchange_rejects_non_string_secondary_credential_fields)."
+    },
+    {
+      "module": "3SM38-03",
+      "depth": "full",
+      "note": "Verified fixed (overlaps 4SS38-001 part 1): src/server/routes/retention.rs::parse_preview rejects non-string `before` values with AuthError::InvalidPayload and is covered by parse_preview_rejects_non_string_before_values."
+    },
+    {
+      "module": "3SM38-01",
+      "depth": "full",
+      "note": "Verified fixed: src/server/routes/uploads.rs::download_attachment validates is_uuid(&channel_id) and acquires state.downloads().begin(&channel_id) before uploads::download_record and tokio::fs::File::open, moving the guard into download_stream (lines 559-630); regression test download_attachment_registers_download_guard_before_file_open uses a FIFO to verify guard registration before open completes."
+    },
+    {
+      "module": "3SM38-02",
+      "depth": "full",
+      "note": "Verified fixed: src/server/routes/uploads.rs::takes_chunk rejects offset >= size_bytes, and upload_chunk checks declared Content-Length and streaming status.offset.saturating_add(written) <= status.size_bytes before write_all, truncating the stage file back to status.offset on overshoot (lines 170-275)."
+    },
+    {
+      "module": "ARCH38-003",
+      "depth": "full",
+      "note": "Verified safe for data-deletion and backup-lease invariants in src/server/uploads.rs::sweep_plan, apply_sweep, remove_expired_stage_files, and reclaim_disk_blobs (lines 1368-1650): purging channels, referenced message_attachments, active complete uploads, and un-retired archived uploads are protected, and maintenance leases are re-read before unlinking blobs."
+    },
+    {
+      "module": "TESTA38-003",
+      "depth": "full",
+      "note": "Verified fixed in tests/web.rs::web_approvals_attachments_and_setup_security_surfaces (lines 1475-1641): exercises /web/api/approvals* (view-only refusal, cross-user 404, CSRF/Origin enforcement, approval execution), /web/api/channels/.../attachments/... (nosniff, Content-Disposition, no-store, auth), and /web/api/setup (bad code 404, valid setup 200, replay 409 already_set_up) against a real server binary."
+    },
+    {
+      "module": "PQ-074",
+      "depth": "full",
+      "note": "Verified fixed in src/server/web/passwords.rs::hanging_up_does_not_start_more_slow_work_than_allowed (lines 600-635): uses an explicit mpsc::channel to hold worker permits deterministically across task aborts rather than wall-clock sleeps."
+    },
+    {
+      "module": "PQ-079",
+      "depth": "full",
+      "note": "Verified deferral rationale in deny.toml: RUSTSEC-2026-0724 (zbus D-Bus advisory) is explicitly ignored with documented rationale that remediation requires keyring 5 preview and each Postquay keyring call opens a fresh connection. Deferral remains justified."
+    },
+    {
+      "module": "4SS35-001",
+      "depth": "full",
+      "note": "Re-verified intact: src/server/web/sessions.rs::redeem_link checks people::org_context and active device+device_org_grants inside the transaction (lines 1037-1089)."
+    },
+    {
+      "module": "4SS36-001",
+      "depth": "full",
+      "note": "Re-verified intact: src/server/tenancy.rs::end_account_sessions revokes active web_sessions and deletes web_links alongside agent sessions, leases, and claims (lines 575-609)."
+    },
+    {
+      "module": "4SS36-002",
+      "depth": "full",
+      "note": "Re-verified intact: src/server/tenancy.rs::patch_member_if rejects MembershipState::Removed targets with AuthError::NotFound (lines 405-407), and routes/admin.rs::parse_patch_member rejects state=removed."
+    },
+    {
+      "module": "4SS27-001",
+      "depth": "full",
+      "note": "Re-verified intact: src/client/mod.rs::validate_origin restricts domain names to ASCII alphanumeric plus .-_ (lines 136-143), and src/server/web/mod.rs::join validates both people::is_code and validate_origin before interpolating into the shell script."
+    },
+    {
+      "module": "4SS28-001",
+      "depth": "full",
+      "note": "Re-verified intact: src/server/agents.rs::assign excludes web devices via COALESCE(d.platform, '') <> 'web' (line 368)."
+    },
+    {
+      "module": "4SS28-002",
+      "depth": "full",
+      "note": "Re-verified intact: src/server/limiter.rs::source trusts X-Forwarded-For only from loopback peers and takes the last hop."
+    },
+    {
+      "module": "4SS29-001",
+      "depth": "full",
+      "note": "Re-verified intact: src/server/web/sessions.rs::create_link verifies the caller's access token is still unrevoked and unexpired inside the writer transaction (lines 1003-1017)."
+    },
+    {
+      "module": "src/server/auth/",
+      "depth": "full",
+      "note": "Read mod.rs, config.rs, extractor.rs, and tokens.rs in full: verified Bearer extraction, SHA-256 token lookup, refresh rotation and reuse detection, revocation checks, and zeroization."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "full",
+      "note": "Read in full: verified setup, person creation/restoration, invite code entropy/second-use expiry, script key creation/expiry/revocation, and link-making guards."
+    },
+    {
+      "module": "src/server/tenancy.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-900+) and partial tests: verified member add/patch/delete, last-admin guard, mutual-demotion race handling, device revocation, and audit logging."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-2050): verified channel creation, visibility/history policies, invitations, org/channel role checks, and read/write membership guards."
+    },
+    {
+      "module": "src/server/invitations.rs",
+      "depth": "full",
+      "note": "Read in full: verified secret generation, format validation, SHA-256 hashing, and constant-time comparison."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "full",
+      "note": "Read in full: verified approval creation/dedup, digest-bound single-use consumption, preview expiry extension, and audit recording."
+    },
+    {
+      "module": "src/server/limiter.rs",
+      "depth": "full",
+      "note": "Read in full: verified sliding-window rate limiting, bounded map capacity, refund semantics, and loopback-only X-Forwarded-For extraction."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "full",
+      "note": "Read in full: verified route table, auth classes, per-route body limits and timeouts, invite/exchange/refresh/logout handlers, and request logging redaction."
+    },
+    {
+      "module": "src/server/error.rs",
+      "depth": "partial",
+      "note": "Read all enum variants, status/code/retryable/description mappings, and IntoResponse implementation (lines 1-800); confirmed no secret material is echoed."
+    },
+    {
+      "module": "src/server/config.rs",
+      "depth": "full",
+      "note": "Read in full: verified deny_unknown_fields TOML parsing, non-loopback opt-in, restore window floor, and lifecycle/legal_hold/second_approver defaults."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "full",
+      "note": "Read in full: verified archive/restore preview tickets, admin checks, phrase confirmation, and approvals::require integration."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-2900): verified second approver, legal hold, restore-window enforcement, drain cache, file deletion, tombstones, and post-purge scan."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-4300): verified server history preview, trim request/cancel/step, standing policy approval/expiry/tick, and retirement feed."
+    },
+    {
+      "module": "src/server/web/",
+      "depth": "full",
+      "note": "Read mod.rs, api.rs, sessions.rs, passwords.rs, and passkeys.rs in full: verified CSP/security headers, Origin/CSRF/session middleware, SSE live feed re-auth, WebAuthn verification, and Argon2id password gate."
+    },
+    {
+      "module": "src/server/routes/",
+      "depth": "full",
+      "note": "Read all 13 route files (mod, admin, channels, claims, coordination, invitations, lifecycle, messages, org, retention, sessions, transitions, uploads): verified strict JSON/query parsing, identity-field rejection, and writer dispatch."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "partial",
+      "note": "Read all WriteRequest dispatch arms and reader pool (lines 1-1600): verified every approvals::require caller is wrapped in approvals::record and SQLite pragmas."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-600): verified events_page and snapshot_page validate UUIDs, negative cursors, visibility floor, and retired threads."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-520): verified org-admin-only rename/assign, web-device exclusion on assign, and mutation_receipts recording."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Read in full: verified self-only account departure, last-channel-admin guard, and active human successor validation."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "partial",
+      "note": "Read production code (lines 1-1750): verified upload reservation/chunk/complete/cancel/download authorization, lock management, and sweep reclamation."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-800): verified per-account stream caps and org-scoped hint broadcasting without message content."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read in full: verified validate_origin, is_web_page, and parse_invitation."
+    },
+    {
+      "module": "web/",
+      "depth": "partial",
+      "note": "Read index.html, package.json, main.tsx, lib/{api,session,passkeys,threads,live,utils,approvals,router,clipboard}.ts, pages/{welcome,channels,approve,settings,people,computers}.tsx, and components/{password,recent-sign-in,copy,confirm,layout,link}.tsx; verified plain-text message rendering, sign-in/re-auth flows, and CSP compatibility."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-1641) to inspect web security integration tests including TESTA38-003."
+    },
+    {
+      "module": "deny.toml & Cargo.toml",
+      "depth": "partial",
+      "note": "Reviewed via review-context/changes.diff and docs/hld/17-keys-and-web-app.md for dependency policy, ignored advisories, and documented intentional limits."
+    }
+  ],
+  "checks_run": [
+    "Static read-only source audit of all assigned server identity, authorisation, web, route, and data-deletion modules plus browser sign-in and message-rendering code.",
+    "Line-by-line verification of earlier security and adjacent fixes (4SS38-001, 3SM38-01, 3SM38-02, 3SM38-03, ARCH38-003, TESTA38-003, PQ-074, PQ-079, 4SS35-001, 4SS36-001, 4SS36-002, 4SS27-001, 4SS28-001, 4SS28-002, 4SS29-001) against the snapshot at commit 3495a74.",
+    "Cross-module execution-path tracing across routes -> writer dispatch (db.rs) -> transactional domain logic (tenancy, membership, people, approvals, lifecycle, purge, retention, web/sessions, web/passwords, web/passkeys, sync, uploads) and browser clients."
+  ],
+  "limitations": [
+    "Read-only static audit only: per review rules, no build, test suite (cargo test, vitest, python checks), live server, browser execution, or runtime fuzzing/penetration testing was run.",
+    "No online or offline vulnerability database scanner (cargo-audit, cargo-deny, npm audit) was executed; dependency posture is assessed only from Cargo.toml, Cargo.lock diff context, deny.toml, and web/package.json.",
+    "Built embedded assets in web/dist/ were not separately disassembled or diffed against web/src/."
+  ],
+  "release_blockers": []
+}

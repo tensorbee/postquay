@@ -161,17 +161,19 @@ pub fn active_leases(connection: &Connection) -> Result<Vec<LeaseRow>, ErrorBody
 
 /// Move a lease to a terminal local state. A lease is never moved back to
 /// `active`. An unresolved `intent` or `started` effect on that lease is
-/// promoted to `uncertain` in the same call, so the local hold applies as soon
-/// as the lease ends; a crash between the two statements is recovered by
-/// `mark_interrupted_uncertain` on the next start.
+/// promoted to `uncertain` in the same transaction, so the local hold applies
+/// as soon as the lease ends.
 pub fn set_state(connection: &Connection, lease_id: &str, state: &str) -> Result<(), ErrorBody> {
-    connection
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| journal_error())?;
+    transaction
         .execute(
             "UPDATE claim_leases SET state = ?1 WHERE lease_id = ?2 AND state = 'active'",
             params![state, lease_id],
         )
         .map_err(|_| journal_error())?;
-    connection
+    transaction
         .execute(
             "UPDATE claim_effect_intents
              SET phase = 'uncertain', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
@@ -179,6 +181,32 @@ pub fn set_state(connection: &Connection, lease_id: &str, state: &str) -> Result
             params![lease_id],
         )
         .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())
+}
+
+/// How long after its end a lease is still asked about. The clock of the server
+/// may be behind the one here.
+const LAPSED_AFTER_SECONDS: i64 = 600;
+
+/// End the leases whose time is long over. Most belong to work that was
+/// finished, which nobody releases. Their open effects become uncertain. The end
+/// is a time of the server. Where the clock here is far ahead of it, the last
+/// sign of life, which has a time of this computer, counts instead.
+pub fn end_lapsed(connection: &Connection, now: std::time::SystemTime) -> Result<(), ErrorBody> {
+    let now = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    for lease in active_leases(connection)? {
+        let alive = lease.renewed_at.as_ref().unwrap_or(&lease.created_at);
+        if [&lease.expires_at, alive]
+            .into_iter()
+            .filter_map(|time| crate::release::parse_rfc3339(time))
+            .max()
+            .is_some_and(|end| end + LAPSED_AFTER_SECONDS < now)
+        {
+            set_state(connection, &lease.lease_id, EXPIRED)?;
+        }
+    }
     Ok(())
 }
 
@@ -217,6 +245,43 @@ pub fn record_effect(
             params![
                 effect_id, lease_id, channel_id, message_id, phase, effect_ref
             ],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Forget an intent that never left this computer.
+pub fn forget_effect(connection: &Connection, effect_id: &str) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "DELETE FROM claim_effect_intents WHERE effect_id = ?1 AND phase = 'intent'",
+            params![effect_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Whether the claim under which an action was recorded is still live here.
+pub fn held_by_active_lease(connection: &Connection, effect_id: &str) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM claim_effect_intents e
+             JOIN claim_leases l ON l.lease_id = e.lease_id
+             WHERE e.effect_id = ?1 AND l.state = 'active')",
+            params![effect_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
+}
+
+/// Drop an action that is uncertain here only: the server has it settled and does
+/// not say how. It alone decides from then on whether the message is free.
+pub fn drop_uncertain_effect(connection: &Connection, effect_id: &str) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "DELETE FROM claim_effect_intents
+             WHERE effect_id = ?1 AND phase = 'uncertain' AND resolution IS NULL",
+            params![effect_id],
         )
         .map_err(|_| journal_error())?;
     Ok(())
@@ -263,6 +328,8 @@ pub fn set_effect_phase(
     Ok(())
 }
 
+/// Store what the server settled. It may know before this computer that the
+/// lease of an open effect is over.
 pub fn resolve_effect(
     connection: &Connection,
     effect_id: &str,
@@ -271,28 +338,33 @@ pub fn resolve_effect(
     connection
         .execute(
             "UPDATE claim_effect_intents
-             SET resolution = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-             WHERE effect_id = ?2 AND phase = 'uncertain' AND resolution IS NULL",
+             SET phase = 'uncertain', resolution = ?1,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE effect_id = ?2 AND phase IN ('intent','started','uncertain')
+               AND resolution IS NULL",
             params![resolution, effect_id],
         )
         .map_err(|_| journal_error())?;
     Ok(())
 }
 
-/// True when an unresolved uncertain effect blocks a new claim on the message.
-pub fn uncertain_blocks(
+/// The ID and name of the oldest unresolved uncertain effect that blocks a new
+/// claim on the message.
+pub fn uncertain_effect(
     connection: &Connection,
     channel_id: &str,
     message_id: &str,
-) -> Result<bool, ErrorBody> {
+) -> Result<Option<(String, String)>, ErrorBody> {
     connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM claim_effect_intents
+            "SELECT effect_id, effect_ref FROM claim_effect_intents
              WHERE channel_id = ?1 AND message_id = ?2
-               AND phase = 'uncertain' AND resolution IS NULL)",
+               AND phase = 'uncertain' AND resolution IS NULL
+             ORDER BY created_at, effect_id LIMIT 1",
             params![channel_id, message_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
+        .optional()
         .map_err(|_| journal_error())
 }
 
@@ -428,6 +500,67 @@ mod tests {
     }
 
     #[test]
+    fn a_lease_whose_time_is_long_over_ends_here() {
+        let journal = journal();
+        let connection = journal.connection();
+        grant(connection, LEASE, 1);
+        let effect_id = "00000000-0000-4000-8000-0000000000ee";
+        record_effect(
+            connection,
+            effect_id,
+            LEASE,
+            CHANNEL,
+            MESSAGE,
+            PHASE_INTENT,
+            "deploy-1",
+        )
+        .expect("intent");
+        let end = crate::release::parse_rfc3339("2026-01-01T00:02:00Z").expect("time") as u64;
+        let at = |seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        // The clock here may be far ahead of the server's, which gave the end.
+        let created = |time: &str| {
+            connection
+                .execute("UPDATE claim_leases SET created_at = ?1", [time])
+                .expect("created");
+        };
+        created("2026-01-01T06:00:00Z");
+        end_lapsed(connection, at(end + 6 * 3600)).expect("ahead");
+        assert_eq!(active_leases(connection).expect("leases").len(), 1);
+        created("2026-01-01T00:00:00Z");
+        // Or that of the server a little behind.
+        end_lapsed(connection, at(end + 60)).expect("early");
+        assert_eq!(active_leases(connection).expect("leases").len(), 1);
+        connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_effect_update BEFORE UPDATE OF phase
+                 ON claim_effect_intents BEGIN
+                     SELECT RAISE(ABORT, 'injected write failure');
+                 END;",
+            )
+            .expect("inject an effect update failure");
+        assert!(end_lapsed(connection, at(end + 3600)).is_err());
+        assert_eq!(active_leases(connection).expect("retryable lease").len(), 1);
+        assert_eq!(
+            find_effect(connection, effect_id)
+                .expect("find")
+                .expect("effect")
+                .phase,
+            PHASE_INTENT
+        );
+        connection
+            .execute_batch("DROP TRIGGER refuse_effect_update")
+            .expect("remove the injected failure");
+        end_lapsed(connection, at(end + 3600)).expect("late");
+        let lease = find_lease(connection, LEASE).expect("find").expect("lease");
+        assert_eq!(lease.state, EXPIRED);
+        assert!(
+            uncertain_effect(connection, CHANNEL, MESSAGE)
+                .expect("block")
+                .is_some()
+        );
+    }
+
+    #[test]
     fn an_interrupted_intent_becomes_uncertain_and_blocks_a_claim() {
         let journal = journal();
         let connection = journal.connection();
@@ -443,16 +576,28 @@ mod tests {
             "deploy-1",
         )
         .expect("intent");
-        assert!(!uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+        assert!(
+            uncertain_effect(connection, CHANNEL, MESSAGE)
+                .expect("block")
+                .is_none()
+        );
         assert_eq!(mark_interrupted_uncertain(connection).expect("promote"), 1);
-        assert!(uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+        assert!(
+            uncertain_effect(connection, CHANNEL, MESSAGE)
+                .expect("block")
+                .is_some()
+        );
         let effect = find_effect(connection, effect_id)
             .expect("find")
             .expect("effect");
         assert_eq!(effect.phase, PHASE_UNCERTAIN);
         assert_eq!(effect.effect_ref, "deploy-1");
         resolve_effect(connection, effect_id, RESOLUTION_NOT_STARTED).expect("resolve");
-        assert!(!uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+        assert!(
+            uncertain_effect(connection, CHANNEL, MESSAGE)
+                .expect("block")
+                .is_none()
+        );
         assert_eq!(
             find_effect(connection, effect_id)
                 .expect("find")
@@ -460,6 +605,40 @@ mod tests {
                 .resolution
                 .as_deref(),
             Some(RESOLUTION_NOT_STARTED)
+        );
+    }
+
+    /// The server may settle an action whose lease still looks active here.
+    #[test]
+    fn a_settled_effect_is_stored_whatever_this_computer_believed() {
+        let journal = journal();
+        let connection = journal.connection();
+        grant(connection, LEASE, 1);
+        for (effect_id, phase, settled) in [
+            ("00000000-0000-4000-8000-0000000000e1", PHASE_STARTED, true),
+            (
+                "00000000-0000-4000-8000-0000000000e2",
+                PHASE_COMPLETED,
+                false,
+            ),
+        ] {
+            record_effect(
+                connection, effect_id, LEASE, CHANNEL, MESSAGE, phase, "deploy-1",
+            )
+            .expect("effect");
+            resolve_effect(connection, effect_id, RESOLUTION_NOT_STARTED).expect("resolve");
+            let effect = find_effect(connection, effect_id)
+                .expect("find")
+                .expect("effect");
+            assert_eq!(effect.resolution.is_some(), settled, "{phase}");
+            assert_eq!(effect.phase == PHASE_UNCERTAIN, settled, "{phase}");
+        }
+        // Nothing holds the message any more when its lease ends later.
+        set_state(connection, LEASE, EXPIRED).expect("end");
+        assert!(
+            uncertain_effect(connection, CHANNEL, MESSAGE)
+                .expect("block")
+                .is_none()
         );
     }
 
@@ -488,7 +667,11 @@ mod tests {
             PHASE_UNCERTAIN,
             "a lease that leaves active promotes its interrupted effect"
         );
-        assert!(uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+        assert!(
+            uncertain_effect(connection, CHANNEL, MESSAGE)
+                .expect("block")
+                .is_some()
+        );
     }
 
     #[test]
@@ -542,5 +725,47 @@ mod tests {
             .is_err(),
             "an effect reference is never empty"
         );
+    }
+
+    /// ARCH58-001: what the service asks for every 30 seconds and each time a
+    /// lease ends must not read every lease and effect there ever was.
+    #[test]
+    fn open_leases_and_effects_are_found_by_an_index() {
+        let journal = journal();
+        let connection = journal.connection();
+        for (sql, index) in [
+            (
+                "SELECT lease_id FROM claim_leases WHERE state = 'active'
+                 ORDER BY created_at, lease_id",
+                "claim_leases_active",
+            ),
+            (
+                "UPDATE claim_effect_intents SET phase = 'uncertain'
+                 WHERE lease_id = 'x' AND phase IN ('intent','started')
+                   AND resolution IS NULL",
+                "claim_effects_open_by_lease",
+            ),
+            (
+                "UPDATE claim_effect_intents SET phase = 'uncertain'
+                 WHERE phase IN ('intent','started') AND resolution IS NULL",
+                "claim_effects_open_by_lease",
+            ),
+            (
+                "SELECT effect_id FROM claim_effect_intents
+                 WHERE phase = 'uncertain' AND resolution IS NULL",
+                "claim_effects_uncertain",
+            ),
+        ] {
+            let plan = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("plan")
+                .query_map([], |row| row.get::<_, String>(3))
+                .expect("plan")
+                .map(|line| line.expect("line"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(plan.contains(index), "{sql}\n{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
+        }
     }
 }

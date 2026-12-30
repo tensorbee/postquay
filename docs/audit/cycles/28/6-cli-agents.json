@@ -1,0 +1,203 @@
+{
+ "summary": "The earlier CLI fixes I checked are in place. Argument routing, exit codes, session hand-over, skill installation and the two guides agree with the code. Three things still need a change: the coordinator skill leaves out how to take a vacant role, which is the state every new channel starts in; here, run, web and connect can fail right after `service stop`, because PQ-087 covers only `service start`; and three documents outside the checked guides show commands that the program refuses. Nothing here blocks a release. This was a reading review: nothing was run.",
+ "findings": [
+  {
+   "id": "CLI28-001",
+   "title": "The coordinator skill gives no way to take a vacant coordinator role, the state every new channel starts in",
+   "category": "agent integration",
+   "location": "skills/postquay-coordinator/SKILL.md, section 'Request or accept a handover' (steps 1, 3 and 4); src/server/transitions.rs load_coordinator (about line 627) and select_items; src/server/membership.rs:553",
+   "evidence": "membership.rs:553 creates each channel's coordinator row with holder_agent_id NULL. The skill tells an agent that wants the role to send `transition-preview` with action `request`, target_agent_id and include_coordinator. For include_coordinator, select_items calls load_coordinator, which returns CoordinatorVacant when there is no holder. The command that does work, `postquay agent transition request --json`, is in the help and in docs/coordination.md, but not in the skill; neither is `postquay agent transition release --json`. A search for 'vacant' in skills/ and prompts/ finds nothing. prompts/README.md has the prompt 'Become coordinator', which relies on this skill.",
+   "reproduction": "1. Create a shared channel and start an agent in it with both skills installed. 2. Use the prompt 'Become coordinator'. 3. Following the skill, the agent sends {\"action\":\"request\",\"target_agent_id\":OWN_ID,\"include_coordinator\":true} to `postquay agent transition-preview --stdin --json`. 4. The server answers 409 coordinator_vacant (exit 6): 'The coordinator role is vacant; request it or use an admin grant.' The agent has just used the only request the skill describes. Traced in the code, not run.",
+   "root_cause": "The skill describes only the transfer between two agents (F-035), not the direct request and release of the role (F-034).",
+   "impact": "The first use of the coordinator role in any channel fails when an agent follows its instructions. It has to find the right command in the general help or give up. No data is at risk.",
+   "recommendation": "Add to the skill: read `postquay agent coordination --json` first; if the role has no holder, use `postquay agent transition request --json` (`grant_required` means that an administrator has to grant it); use the preview only when somebody holds the role. Name `postquay agent transition release --json` for giving the role up without a successor.",
+   "tradeoffs": "A few more lines in the skill. Installed copies change only after `postquay skills update`.",
+   "verification": "Extend the skill check in tests/guide.rs to require both commands in the coordinator skill, and in a server test request a vacant role both ways: the preview answers coordinator_vacant and the direct request commits.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI28-002",
+   "title": "`postquay here`, `run`, `web` or `connect` right after `postquay service stop` can fail instead of starting the service (PQ-087 is incomplete)",
+   "category": "reliability",
+   "location": "src/cli/onboard.rs service_answers and ensure_service (lines 173-206); src/service.rs lock_after_a_stop (line 243), calls_not_begun and the end of run_daemon (line 566)",
+   "evidence": "service_answers() is true for every result except Err(Unavailable). After it has answered `stop`, the service still accepts calls until accept.stop() runs, and answers them with the error service_unavailable ('The service was stopped before it began this'). That arrives as Ok(value) with ok:false, so ensure_service believes that a service is running and starts none. A connection that is closed without an answer counts as running too. The repository's own test works around this: tests/onboard.rs, about line 601, says 'The service that was stopped may still answer for a moment' and repeats `here` while the output contains service_unavailable. There is also a second gap: `service start` now waits up to 30 seconds for the old process, but ensure_service gives up after SERVICE_START_WAIT, 10 seconds, and says that the service is not running although the one it started may still come up.",
+   "reproduction": "Run `postquay service stop && postquay run claude` (or `postquay here --yes`) in a folder that is set up. If the snapshot call arrives between the answer to `stop` and the end of the accepting thread, no service is started and the command ends with service_unavailable (exit 4). The time window is short. I did not run it; the retry loop in the repository's test shows that it was met.",
+   "root_cause": "PQ-087 made the explicit start wait for a stopping service. The check that decides whether a start is needed still takes a stopping service for a running one.",
+   "impact": "A command that promises to start the service sometimes fails after a stop. docs/guide/index.html says: 'The next postquay run starts the service again.' Trying again works and nothing is lost.",
+   "recommendation": "In service_answers, count only an answer with ok:true, or an error other than service_unavailable, as running, and treat a closed connection as not running. Let ensure_service wait at least as long as `service start` waits for the old process.",
+   "tradeoffs": "In the rare case of a service that hangs while it stops, the person waits longer before the error.",
+   "verification": "Remove the retry loop from tests/onboard.rs and run stop followed by `here --yes` several times, as a_start_right_after_a_stop_waits_for_the_old_one does for `service start`. Add a unit test that an ok:false service_unavailable answer does not count as running.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI28-003",
+   "title": "Three documents show commands that the program refuses",
+   "category": "documentation",
+   "location": "docs/host-pilot.md:18; docs/retention.md:28-34; docs/implementation-notes.md:98-101; src/cli.rs route_service, route_history and route_skills",
+   "evidence": "host-pilot.md requires that `postquay service status --json` answers `state: running`, but route_service accepts only the single word `status`, so this is unsupported_command (exit 2). scripts/host_pilot.py itself calls `service status` without the flag. The history commands in the block in retention.md have no --json, which route_history requires (json_required, exit 2); its server preview also lacks --profile, which is invalid_request once --json is added. The four `postquay skills` commands in implementation-notes.md lack --json too, and route_skills answers json_required. tests/guide.rs checks only the two HTML guides and the skills, so nothing notices.",
+   "reproduction": "Copy `postquay service status --json` from docs/host-pilot.md, `postquay history preview --channel CHANNEL_ID --scope local --older-than 90d` from docs/retention.md, or `postquay skills plan --host all --project .` from docs/implementation-notes.md. Each is refused with exit 2 before it does anything. Traced in the parsers, not run.",
+   "root_cause": "The Markdown documents are outside the check that compares documented commands with the program. The block in retention.md still calls itself the proposed surface.",
+   "impact": "An operator who follows the pilot runbook or the retention document gets a refusal at the first step. The messages for a missing --json say what to add; the one for `service status --json` only says that the command is unsupported.",
+   "recommendation": "Correct the commands: no --json for `service status`, --json for the history and skills commands, and --profile NAME for the server preview. Drop the word 'proposed' in retention.md. Let the guide check read the console blocks of these documents as well.",
+   "tradeoffs": "The wider check needs a rule for placeholders and for lines that go on with a backslash. Accepting --json for the service commands would also solve the first case, but it is a change of the interface.",
+   "verification": "Run the extended guide check over docs/*.md; it should fail on the present text and pass after the correction.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Agent sessions are refused every operator command in one place, before any parsing; `agent rename` and `agent assign` are covered separately.",
+  "The session capability never enters arguments or the environment; the launcher's socket answers only descendants of the launched program.",
+  "One table of fields drives the command line's input checks and the documented capability block.",
+  "Skill installation stays in the project, refuses symlinks and edited files, and records its intent before the first write.",
+  "Output that may reach a terminal has control characters removed or escaped, and --json never waits for an answer.",
+  "The two guides and the skills are compared with the real commands by a test."
+ ],
+ "coverage": [
+  {
+   "module": "src/cli.rs",
+   "depth": "partial",
+   "note": "Parsing, dispatch, output, errors, session launch and help text read. Not read: the start of the history retrieve parser, a short stretch of the legacy help, and most of the unit tests."
+  },
+  {
+   "module": "src/cli/onboard.rs",
+   "depth": "full",
+   "note": "connect, here, run and web followed into the service start and stop."
+  },
+  {
+   "module": "src/cli/server_admin.rs",
+   "depth": "full",
+   "note": "Read whole; the people, approvals and tenancy code it calls was not followed."
+  },
+  {
+   "module": "src/skills.rs",
+   "depth": "partial",
+   "note": "Plan, install, update and uninstall read; the check before a change was read in part, the diff code and the tests were not."
+  },
+  {
+   "module": "src/main.rs",
+   "depth": "full",
+   "note": "Entry point only."
+  },
+  {
+   "module": "src/session.rs",
+   "depth": "partial",
+   "note": "Inherited handle, launcher socket, Linux spawn, signals and the wait for the program; not the session store or the macOS spawn."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Fields and features compared with the skills and docs/agents.md."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "partial",
+   "note": "Exit code table compared by a script with the error codes built with a literal code and retry flag; no wrong code found for a retryable error."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Start, stop, accept loop, client request path, transition commands and wait; the rest belongs to other passes."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "partial",
+   "note": "Only what a preview needs to pick its items."
+  },
+  {
+   "module": "skills/ and prompts/",
+   "depth": "full",
+   "note": "Both skills with their openai.yaml files, and prompts/README.md."
+  },
+  {
+   "module": "docs/agents.md",
+   "depth": "full",
+   "note": "Read whole; compared with the code where a command, field or exit code could be checked in the parts read."
+  },
+  {
+   "module": "README.md and docs/guide/",
+   "depth": "full",
+   "note": "Text of both guides extracted from the HTML and compared with the parsers; pictures were not looked at."
+  },
+  {
+   "module": "docs/host-pilot.md, docs/retention.md, docs/implementation-notes.md, docs/coordination.md",
+   "depth": "partial",
+   "note": "The pilot runbook was read; of the others mainly the command examples and the parts on the coordinator role."
+  },
+  {
+   "module": "tests/",
+   "depth": "skimmed",
+   "note": "Only the tests named for the fixes below and the outline of tests/guide.rs."
+  },
+  {
+   "module": "CLI25-001",
+   "depth": "full",
+   "note": "The coordinator skill names the fields for applying each action, and they match transition_apply_command. The vacant role is a separate gap, CLI28-001."
+  },
+  {
+   "module": "CLI25-002",
+   "depth": "full",
+   "note": "The effect commands are described in the skill, the help and docs/agents.md with the fields of the contract table."
+  },
+  {
+   "module": "CLI26-001",
+   "depth": "partial",
+   "note": "docs/agents.md and the exit code table of the operator reference say what reauth_required asks for. The other places were not checked one by one."
+  },
+  {
+   "module": "CLI26-002",
+   "depth": "partial",
+   "note": "The guide asks for a new UUID, and a search found no document that still allows any text. The corrected sentence itself was not identified."
+  },
+  {
+   "module": "CLI27-001",
+   "depth": "full",
+   "note": "One text for all commands; the forms of effect, resolve, transition and transition-preview without --stdin reach it, and `agent send --stdin` is told to add --json. The test names each code and can fail."
+  },
+  {
+   "module": "CLI27-002",
+   "depth": "full",
+   "note": "`run` alone routes to missing_command; the same test holds it."
+  },
+  {
+   "module": "WT26-04",
+   "depth": "partial",
+   "note": "ACCEPT, DECLINE, CANCEL and DISABLE are in the guide and the help overlay."
+  },
+  {
+   "module": "WT27-02",
+   "depth": "full",
+   "note": "Both policy phrases are in the operator reference and the command help; the help overlay shows the one with the days."
+  },
+  {
+   "module": "PQ-087",
+   "depth": "full",
+   "note": "`service start` waits only for a service with a recorded manual stop, and the test covers both cases. The commands that start the service by themselves are not covered: CLI28-002."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with shell commands",
+  "A read-only script compared literal error codes and retry flags with the exit code table",
+  "Listed the postquay commands in docs/*.md, deploy/*.md and docs/release/*.md and compared suspicious ones with the parsers",
+  "Extracted the text of the two HTML guides",
+  "Parsed this report as JSON and checked its fields and allowed values against the schema"
+ ],
+ "limitations": [
+  "The product, its tests, a browser and a terminal session were not run, as the brief requires. All findings come from tracing the code.",
+  "No real coding tool was started, so nothing is said about how Codex, Claude Code or others behave with the skills.",
+  "The results in evidence.md were read, not repeated.",
+  "Not every earlier finding of this area was checked again; the coverage list names those that were."
+ ],
+ "release_blockers": []
+}

@@ -1,28 +1,28 @@
 //! S08 exit demonstration, F-048 retention controls and automation.
 //!
-//! One real `postquay serve` binary, the synthetic OIDC issuer and two
+//! One real `postquay serve` binary, one-use invites and two
 //! disposable homes ("desk" and "laptop") in one channel holding old resolved
 //! threads, a recent open thread and new work. The laptop trims its local cache
-//! while offline from the server; the desk trims the server with a fresh
-//! sign-in, preview ticket and TRIM phrase. A pre-trim backup is restored with
+//! while offline from the server; the desk trims the server with an
+//! approval, preview ticket and TRIM phrase. A pre-trim backup is restored with
 //! the exported deletion log, and the returning laptop clears retired bodies,
 //! holds its queued reply `thread_retired` and delivers a legitimate new message
 //! exactly once.
 //!
 //! Time moves only through a stopped server's SQLite fixture (S8-R11). The test
 //! runs only inside a disposable Secret Service on Linux; native macOS and
-//! Windows acceptance is deferred to F-065. Synthetic accounts, an in-process
-//! OIDC issuer and disposable databases only. No real identity provider,
+//! Windows acceptance is deferred to F-065. Synthetic accounts, one-use
+//! invites and disposable databases only. No real identity provider,
 //! channel, backup or credential is contacted.
 
 #![cfg(target_os = "linux")]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -51,7 +51,7 @@ fn envelope(output: &Output) -> Value {
 }
 
 fn ok(home: &Path, args: &[&str]) -> Value {
-    let output = run(home, args);
+    let output = crate::support::server::approved_run(|| run(home, args));
     let value = envelope(&output);
     assert!(
         output.status.success(),
@@ -73,15 +73,21 @@ impl Drop for ServiceGuard {
 }
 
 fn start(home: &Path) -> ServiceGuard {
+    // One log for every start of the test.
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join("daemon.log"))
+        .expect("daemon log");
     let child = command(home)
         .args(["service", "start"])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(log.try_clone().expect("the log twice")))
+        .stderr(Stdio::from(log))
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard(child);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let value = envelope(&run(home, &["service", "status"]));
         if value["data"]["state"].as_str() == Some("running") {
@@ -96,7 +102,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -109,15 +115,31 @@ fn stop(home: &Path, mut guard: ServiceGuard) {
     }
 }
 
-fn home(name: &str) -> PathBuf {
+struct TempHome(PathBuf);
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn home(name: &str) -> TempHome {
     let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!(
+    let path = scratch::dir(format!(
         "pq-exit-s08-{name}-{}-{}",
         std::process::id(),
         &id[..8]
     ));
     private_dir(&path);
-    path
+    TempHome(path)
 }
 
 fn private_dir(path: &Path) {
@@ -126,7 +148,7 @@ fn private_dir(path: &Path) {
 }
 
 fn open(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 fn wait_until(limit: Duration, what: &str, mut predicate: impl FnMut() -> bool) {
@@ -138,11 +160,6 @@ fn wait_until(limit: Duration, what: &str, mut predicate: impl FnMut() -> bool) 
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         sleep(Duration::from_millis(25));
     }
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
 }
 
 fn backup_create(config: &Path, output: &Path) -> Output {
@@ -205,9 +222,9 @@ fn created_set(output: &Output) -> PathBuf {
 #[cfg(target_os = "linux")]
 mod acceptance {
     use super::*;
-    use support::oidc::TestIssuer;
     use support::server::{
-        OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+        OrganisationSeed, TestServer, config_text, get, invite, invite_link, post, private_tempdir,
+        wait_until_ready,
     };
 
     fn tools_available() -> bool {
@@ -229,7 +246,7 @@ mod acceptance {
             return true;
         }
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return false;
         }
         let temp = tempfile::tempdir().expect("temp dir");
@@ -283,19 +300,15 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
-            "public_origin = \"{origin}\"\n\
-             [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+            "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         fs::write(&config, text).expect("write server config");
         config
@@ -305,13 +318,12 @@ mod acceptance {
         let output = run(
             home,
             &[
-                "login",
+                "connect",
+                &invite_link(origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let value = envelope(&output);
@@ -343,11 +355,11 @@ mod acceptance {
             .to_owned()
     }
 
-    fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+    fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
         let (status, body) = post(
             server.address,
             "/v1/admin/members",
-            &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+            &json!({"role": "member", "kind": "human", "name": subject}),
             Some(admin_token),
         );
         assert_eq!(status, 201, "add member failed: {body}");
@@ -355,24 +367,18 @@ mod acceptance {
 
     fn join_member(
         server: &TestServer,
-        issuer: &TestIssuer,
         admin_token: &str,
         channel_id: &str,
         subject: &str,
         agent_name: &str,
     ) -> (String, String) {
-        add_member(server, issuer, admin_token, subject);
-        let nonce = format!("nonce-{subject}");
+        add_member(server, admin_token, subject);
         let hostname = format!("{subject}-host");
-        let token = issuer.browser_token(subject, &nonce);
         let (status, exchanged) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": nonce,
-                "organisation_id": ORG,
+                "invite": invite(server.address, subject, ORG),
                 "device": {"hostname_label": hostname, "platform": "linux"},
             }),
             None,
@@ -464,11 +470,14 @@ mod acceptance {
     }
 
     fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) -> TestServer {
-        let (status, _stderr, directory) = server.stop_keep_directory();
+        let (status, log, directory) = server.stop_keep_directory();
         assert_eq!(status.and_then(|status| status.code()), Some(0));
+        // The messages were sent to this process.
+        assert!(!log.is_empty(), "there is a log to look at");
+        assert!(!log.contains("retired body"), "{log}");
+        assert!(!log.contains("queued reply"), "{log}");
         {
-            let connection = rusqlite::Connection::open(directory.path().join("server.sqlite3"))
-                .expect("database");
+            let connection = support::server::open_db(directory.path().join("server.sqlite3"));
             edit(&connection);
         }
         let config = directory.path().join("server.toml");
@@ -477,16 +486,12 @@ mod acceptance {
         restarted
     }
 
-    fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-        let token = issuer.browser_token("synthetic-subject", "nonce-exit-s08");
+    fn admin_token(server: &TestServer) -> String {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-exit-s08",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "synthetic-subject", ORG),
                 "device": {"hostname_label": "synthetic-exit", "platform": "linux"},
             }),
             None,
@@ -629,7 +634,7 @@ mod acceptance {
     }
 
     fn wait_for_trim(home: &Path, profile: &str, job_id: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let value = ok(
                 home,
@@ -707,18 +712,32 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
-        let port = free_port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let mut server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = format!("http://{}", server.address);
+        // Pin the bound address and public_origin in server.toml so restarts
+        // keep the exact port without any initial bind-and-drop race.
+        let pinned = fs::read_to_string(&config)
+            .expect("read server.toml")
+            .replace(
+                "listen = \"127.0.0.1:0\"",
+                &format!("listen = \"{}\"", server.address),
+            );
+        fs::write(&config, format!("public_origin = \"{origin}\"\n{pinned}"))
+            .expect("pin server.toml");
+        {
+            let db = rusqlite::Connection::open(server.database()).expect("server db");
+            db.busy_timeout(Duration::from_secs(5))
+                .expect("busy timeout");
+            db.execute(
+                "INSERT OR REPLACE INTO server_settings (name, value, updated_at)
+                 VALUES ('public_origin', ?1, '2026-01-01T00:00:00Z')",
+                rusqlite::params![&origin],
+            )
+            .expect("public_origin");
+        }
 
         // Desk signs in, creates the channel and binds a workspace.
         let desk = home("desk");
@@ -750,7 +769,7 @@ mod acceptance {
         // The desk publishes an old resolved thread, a recent open thread and
         // later a new message. The old thread is backdated through a stopped
         // server fixture, never a clock override.
-        let access = admin_token(&issuer, &server);
+        let access = admin_token(&server);
         let generation = channel_generation(&server, &access, &remote_channel_id);
         let session = create_session(&server, &access, &remote_channel_id, &channel_agent_id);
         let retired_one = publish_status(
@@ -771,7 +790,6 @@ mod acceptance {
         );
         let (member_token, member_agent_id) = join_member(
             &server,
-            &issuer,
             &access,
             &remote_channel_id,
             "subject-helper",
@@ -903,7 +921,7 @@ mod acceptance {
             assert!(evicted.is_some());
         }
         // The desk's server copy is untouched by the laptop's local trim.
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         let desk_copy: String = connection
             .query_row(
                 "SELECT body FROM messages WHERE message_id = ?1",
@@ -945,8 +963,7 @@ mod acceptance {
             .to_owned();
         let completed = wait_for_trim(&desk, "eng", &job_id);
         assert_eq!(completed["data"]["kind"].as_str(), Some("trim"));
-        let revision: i64 = rusqlite::Connection::open(server.database())
-            .expect("database")
+        let revision: i64 = support::server::open_db(server.database())
             .query_row(
                 "SELECT revision FROM channel_retention WHERE channel_id = ?1",
                 rusqlite::params![remote_channel_id],
@@ -969,8 +986,7 @@ mod acceptance {
             detail["channel_id"].as_str(),
             Some(remote_channel_id.as_str())
         );
-        let open_body: String = rusqlite::Connection::open(server.database())
-            .expect("database")
+        let open_body: String = support::server::open_db(server.database())
             .query_row(
                 "SELECT body FROM messages WHERE message_id = ?1",
                 rusqlite::params![open_id],
@@ -1022,7 +1038,7 @@ mod acceptance {
 
         let laptop_guard = start(&laptop);
         ok(&laptop, &["channel", "start", "pilot", "--profile", "eng"]);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let value = ok(&laptop, &["sync", "status", "--json"]);
             let channel = &value["data"]["channels"][0];
@@ -1041,7 +1057,7 @@ mod acceptance {
         // Force the desk's stream to re-read the retirement feed.
         ok(&desk, &["channel", "stop", "pilot", "--profile", "eng"]);
         ok(&desk, &["channel", "start", "pilot", "--profile", "eng"]);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let value = ok(&desk, &["sync", "status", "--json"]);
             let channel = &value["data"]["channels"][0];
@@ -1054,7 +1070,7 @@ mod acceptance {
             sleep(Duration::from_millis(50));
         }
         wait_lag_zero(&desk, Duration::from_secs(30));
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let outbox: i64 = open(&laptop)
                 .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
@@ -1138,8 +1154,7 @@ mod acceptance {
             )
             .expect("held draft");
         assert_eq!(held_reason, "thread_retired");
-        let published: i64 = rusqlite::Connection::open(server.database())
-            .expect("server database")
+        let published: i64 = support::server::open_db(server.database())
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE message_id = ?1",
                 rusqlite::params![reply_message_id],
@@ -1151,11 +1166,15 @@ mod acceptance {
         // The server and both devices carry no retired content in logs or
         // output; the status read is content-free.
         let status = ok(&laptop, &["sync", "status", "--json"]);
-        assert!(!status.to_string().contains("retired body"));
-        assert!(!status.to_string().contains("queued reply"));
-
         stop(&laptop, laptop_guard);
         stop(&desk, desk_guard);
+        let log = |home: &Path| fs::read_to_string(home.join("daemon.log")).expect("log");
+        let logs = [log(&laptop), log(&desk)];
+        for told in logs.into_iter().chain([status.to_string()]) {
+            assert!(!told.is_empty(), "there is something to look at");
+            assert!(!told.contains("retired body"), "{told}");
+            assert!(!told.contains("queued reply"), "{told}");
+        }
 
         // Restore the pre-trim backup with the exported deletion log on a
         // replacement host. None of the retired content is served.
@@ -1165,11 +1184,11 @@ mod acceptance {
         let seeds = [OrganisationSeed {
             id: ORG,
             name: "Synthetic",
-            bootstrap_subject: "synthetic-subject",
+            admin: "synthetic-subject",
         }];
         fs::write(
             &restored_config,
-            config_text(&restored_data, "127.0.0.1:0", issuer.issuer(), &seeds),
+            config_text(&restored_data, "127.0.0.1:0", &seeds),
         )
         .expect("write restored config");
         let restored = backup_restore(&restored_config, &pre_set, &deletions);
@@ -1182,7 +1201,7 @@ mod acceptance {
         let restored_server = TestServer::start(&restored_config, replacement_dir);
         wait_until_ready(restored_server.address);
         let database = restored_data.join("server.sqlite3");
-        let connection = rusqlite::Connection::open(&database).expect("restored database");
+        let connection = support::server::open_db(&database);
         for body in [
             "retired body one that must disappear",
             "retired body two that must disappear",
@@ -1205,7 +1224,11 @@ mod acceptance {
             )
             .expect("open count");
         assert_eq!(open_count, 1, "the open thread survives");
-        let _ = restored_server.stop_gracefully();
-        let _ = server.stop_gracefully();
+        for stopped in [restored_server, server] {
+            let (_, log) = stopped.stop_gracefully();
+            assert!(!log.is_empty(), "there is a log to look at");
+            assert!(!log.contains("retired body"), "{log}");
+            assert!(!log.contains("queued reply"), "{log}");
+        }
     }
 }

@@ -1,0 +1,104 @@
+{
+  "summary": "Completed a full read-only adversarial audit (Cycle 54, specialist pass 1b-local-core-files) of src/retention.rs, src/journal.rs, src/bindings.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, and src/ipc/{mod,unix,windows}.rs, tracing execution paths end-to-end into src/messages.rs, src/service.rs, src/sync.rs, src/sync_quarantine.rs, src/attachments.rs, src/legacy/adapter.rs, and src/schema*.sql. All fixed-pending-review findings in this area—including Cycle 53 fixes LC53-002/LC53B-001 and LC53-001/LC53B-002/LC53C-001/LC53D-001, as well as LC-002, LC-007, LC-009, LC-011, SYNC-011, CONC-01, ARCH37-005, and ARCH38-002—were verified directly in the snapshot code with no regressions. Several fresh candidate leads (scheduled local retention vs pending legacy publication, resume_uploads vs pending_accepted, RealFs::copy post-rename metadata error cleanup, and hold_refused when an outbox row has already left the queue) were traced end-to-end and confirmed guarded by existing invariants. Zero actionable defects were proven.",
+  "findings": [],
+  "strengths": [
+    "Atomic SQLite IMMEDIATE transactions protect all cross-table channel lifecycle, archive, revocation, detach, purge, and local retention transitions, with post-commit filesystem cleanup deferred to the bounded FilePool.",
+    "Cycle 53 archive and membership-revocation barrier fixes (LC53-002/LC53B-001) unify waiting-row hold semantics across bindings::set_observed_lifecycle, messages::hold_draft_archived, and messages::revoke_agent_in_transaction, closing the race where queued attachment uploads or non-consented rows could survive an archive or revocation.",
+    "Cycle 53 attachment-hold gating (LC53-001/LC53B-002) in service::prepare_queue_entries and service::hold_after_revocation consistently checks waits_for_files (state == 'queued' && staged_files != '[]') before skipping pending uploads, preventing stalled uploads on barred channels.",
+    "Spool and cache lifecycle integrity is strongly enforced: spool::unreferenced_staged cross-checks outbox, held_drafts, sync_quarantine, message_attachments, and upload_progress (SYNC-011), while RealFs uses O_NOFOLLOW/reparse-point rejection, fstat regular-file checks, size caps, fsync-before-rename, and post-rename source re-verification.",
+    "IPC transport hardening is symmetric and defensive across Unix and Windows: private 0700/user-DACL state directories, peer-UID/non-remote-client checks, squatted /tmp runtime-directory fallback on Unix (LC-011), whole-message IO deadlines (CONC-01), and bounded slow-client attendant pools in AcceptLoop."
+  ],
+  "coverage": [
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2350) and Cycle 46/48/52/53 tests (lines 3100-3433). Verified LC53-002/LC53B-001 fixed: set_observed_lifecycle (lines 1084-1154) atomically calls messages::hold_waiting_channel_in_transaction whenever final_observed == 'archived' regardless of generation (lines 1138-1145) and messages::hold_older_generation_in_transaction for non-purged/non-detached restores with generation > 0 (lines 1146-1151), with tests at lines 3310-3432. Verified LC-002 fixed: detach (lines 536-542) only deletes channel_cache_files when cache_cleared (options.remove_cache) is true. Verified LC-007 fixed: roster (lines 1954-2016) selects m.origin (col 9) and binding_count (col 10) and emits them in matching order. Verified LC-009 fixed: pending_counts (lines 395-401), detach (lines 423-427, 456, 480-482), discard_pending_rows (lines 580-585), and export_pending (lines 647-667) all include sync_quarantine. Verified ARCH37-005/ARCH38-002 fixed: +channel_id = ?1 planner hints present in PENDING_COUNTS_SQL (lines 395-401), discard_pending_rows (line 581), and export_pending (line 614)."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1805) and tests (lines 1806-2100). Verified ARCH37-005/ARCH38-002 fixed: local_preview_inner (lines 783-789) uses +channel_id = ?1 planner hints on pending/held/quarantine scans. Verified eviction guards protect active claims, unresolved uncertain effects, pending/held/quarantined writes, open threads, and local-only history (lines 733-746), and verified via src/legacy/adapter.rs:1676-1699 that scheduled local retention cannot evict threads with pending/held legacy_publish rows because messages_on_share only counts state = 'published'. Spot-checked prior LC38B-001/LC40B-001/LC44B-001/LC46B-001/LC48B-001/LC52B-001 invariants intact."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-930) and tests (lines 931-1100), plus schema files src/schema.sql, schema_008.sql, schema_009.sql, schema_012.sql, schema_013.sql, schema_014.sql, schema_020.sql, schema_021.sql. Verified transactional migration application, 0600 journal file permissions, PRAGMA foreign_keys = ON, WAL mode, busy_timeout, and post-open schema validate() checks."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-465) and tests (lines 466-800). Verified SYNC-011 fixed: unreferenced_staged (lines 253-287) checks sync_quarantine.staged_files (lines 277-281) alongside outbox, held_drafts, message_attachments, and upload_progress, paired with src/sync_quarantine.rs:124-135 preserving held_drafts $.staged_files on quarantine. Verified UUID spool-ID path validation and orphan sweep safety."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-828) and tests (lines 829-1100). Verified FilePool bounded queueing, RealFs symlink/special-file refusal (O_NOFOLLOW / reparse-point check), regular-file fstat check, size-capped streaming copy, fsync-before-rename + parent directory sync (LC42B-002/LC42B-003). Traced RealFs::copy post-rename symlink_metadata(source) error path (lines 235-248) into callers (PendingAttach::fail, PendingIngest::release, PendingImport::fail) and confirmed spool::release + startup spool::sweep guarantee cleanup."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1998). Verified envelope construction, ErrorBody codes/retryability, identifier and name validation, cursor codecs, timestamp parsing/formatting, and payload/control-character bounds."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-469). Verified protocol version, command field whitelists, capability_block generation, and request/response/wait limits align with src/service.rs."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-203). Verified cross-platform IPC timeouts (ANSWER_TIMEOUT, DEFERRED_READ_TIMEOUT, IO_TIMEOUT), error mapping, state directory permissions/symlink checks, and lock acquisition contract."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1067). Verified LC-011 fixed: fallback_dirs, private_runtime_dir, and endpoint_path (lines 365-434) symmetrically fall back from squatted /tmp/pq-<uid>-<hash> to /run/user/<uid> (Linux) or _CS_DARWIN_USER_TEMP_DIR (macOS) with symlink/uid/0700 checks and test at lines 943-969. Verified CONC-01 fixed: read_message (lines 42-69) enforces a whole-message IO_TIMEOUT (2 s) deadline on accepted server connections, combined with bounded slow-client attendant pools in src/service.rs:1820-1895. Verified peer-UID credential verification on accept."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-966). Verified private current-user SID DACL, PIPE_REJECT_REMOTE_CLIENTS, FILE_FLAG_FIRST_PIPE_INSTANCE, bounded frame reads/writes with whole-message deadlines, and client acknowledge() drain handshake."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Traced execution paths (lines 1-3200 and Cycle 41-53 tests lines 8300-8730). Verified LC53-002/LC53B-001 fixed: hold_draft_archived (lines 2393-2402) atomically runs move_to_held, mark_archived_in_transaction, and hold_waiting_channel_in_transaction; revoke_agent_in_transaction (lines 2306-2327), shared by hold_draft('membership_revoked'), record_membership_revoked, and hold_agent_drafts, demotes the agent and holds waiting channel or revoked-agent + dependent-reply rows (is_waiting_for_hold, lines 2302-2304), with tests at lines 8570-8730. Verified ARCH37-005/ARCH38-002 +channel_id = ?1 hint in channel_pending_operation_ids (lines 2704-2711)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Traced execution paths across IPC AcceptLoop, upload scheduler, local retention scheduler, and deferred remote handlers (lines 1-2400, 2801-3600, 4001-8000, 8801-9600, 10401-12000, 12801-16000, 18001-25200). Verified LC53-001/LC53B-002/LC53C-001/LC53D-001 fixed: prepare_queue_entries (lines 23837-23862) and hold_after_revocation (lines 24656-24662) compute waits_for_files = entry.state == 'queued' && entry.staged_files != '[]' and hold barred rows whenever allow_queue || waits_for_files before skipping pending uploads. Verified CONC-01 fixed: AcceptLoop (lines 1820-1895) offloads reads/writes to bounded Attendants pools (MAX_SLOW_CLIENTS = 32, MAX_CALLS = 128). Traced hold_refused (lines 24844-24858), apply_queue_outcomes (lines 24750-24841), preserve_failed_queue_outcomes (lines 24482-24587), resolve_deferred Publish/QueueReconcile/Resubmit, and resume_uploads (lines 6339-6351) with no remaining barrier gaps."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-605). Verified SYNC-011 preservation of held_drafts $.staged_files into sync_quarantine.staged_files (lines 124-135) and transactional regression quarantine behavior."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read production code (lines 1-800) to verify spool/cache path layout, verification states, corruption quarantine, and interaction with retention, spool, and file_io."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3200 to verify sync ingest, retirement application, cursor updates, and interaction with bindings, retention, and sync_quarantine."
+    },
+    {
+      "module": "src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2100 to verify messages_on_share (lines 1676-1699) only marks state = 'published' rows as present on share, guarding scheduled local retention against evicting pending/held legacy publications."
+    }
+  ],
+  "checks_run": [
+    "Static line-by-line code review of all 10 assigned files in /tmp/pq-audit/neon (src/retention.rs, src/journal.rs, src/bindings.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, src/ipc/mod.rs, src/ipc/unix.rs, src/ipc/windows.rs).",
+    "Static cross-module execution-path tracing across src/messages.rs, src/service.rs, src/sync.rs, src/sync_quarantine.rs, src/attachments.rs, src/legacy/adapter.rs, and src/schema*.sql.",
+    "Direct code verification of all fixed-pending-review findings in review-context/findings.md affecting this area (LC53-002/LC53B-001, LC53-001/LC53B-002/LC53C-001/LC53D-001, LC-002, LC-007, LC-009, LC-011, SYNC-011, CONC-01, ARCH37-005, ARCH38-002)."
+  ],
+  "limitations": [
+    "Strictly read-only static audit per isolation rules: no builds, cargo test runs, clippy checks, SQLite EXPLAIN QUERY PLAN executions, fuzzers, or runtime concurrency tests were executed.",
+    "Platform-specific OS behavior in src/ipc/windows.rs (named pipe DACLs, overlapped/acknowledge timing) and macOS _CS_DARWIN_USER_TEMP_DIR / LOCAL_PEERCRED paths in src/ipc/unix.rs were verified statically only, not executed on Windows or macOS.",
+    "Cross-module files outside the assigned area (src/service.rs, src/messages.rs, src/sync.rs, src/attachments.rs, src/legacy/adapter.rs) were read selectively along execution paths connected to the assigned area rather than audited exhaustively."
+  ],
+  "release_blockers": []
+}

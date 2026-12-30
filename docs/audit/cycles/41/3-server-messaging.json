@@ -1,0 +1,111 @@
+{
+  "summary": "Round 41 specialist audit of Postquay server messaging, coordination, storage, streaming, uploads, purge, and retention (3-server-messaging). Cycle 40 fix ARCH40-001 (schema 21 message_retirements_by_job index, uploads_retired_pending driving reclaimable_blobs/trim_live_rows/restored_reclaimable_blobs, reconcile_message_retired stamping uploads.retired_at, deploy/pilot-check.sh schema=21) and prior fixes (3SM39-01/02, ARCH39-002, ARCH38-003, 3SM38-01/02/03, 3SM37-01/02, 3SM36-01/02) are verified complete in code. Cycle 40 fix ARCH40-002 is only partially fixed: Part A (load_input joining messages/message_receipts/events instead of scanning events with json_extract) is verified fixed, but Part B (ChannelStamp CAS for WAL-reader retention preparation) is reopened as confirmed P2 finding 3SM41-001 because ChannelStamp::load relies on lossy SQL aggregates over non-event tables (claim_effects, claims, transfer_proposals) and completely omits devices, allowing concurrent mutations that alter thread eligibility, reasons, or devices to pass writer stamp verification. One additional confirmed P3 defect (3SM41-002) was found in retention::counts, where active_effects omits resolution IS NULL and permanently counts settled uncertain effects as active. No P0/P1 release blockers were found.",
+  "findings": [
+    {
+      "id": "3SM41-001",
+      "title": "ARCH40-002 incomplete: ChannelStamp lossy aggregates and unstamped devices allow stale WAL-reader retention results to pass writer CAS",
+      "category": "concurrency",
+      "location": "src/server/retention.rs:584-705 (ChannelStamp::load), src/server/retention.rs:856-945 (prepare_preview, preview_with_prepared), src/server/retention.rs:1632-1778 (prepare_trim_request, trim_request_with_prepared), src/server/retention.rs:4510-4670 (prepare_policy_run, policy_run_with_prepared)",
+      "evidence": "ChannelStamp::load (src/server/retention.rs:584-705) validates reader-prepared retention results inside BEGIN IMMEDIATE using channels metadata (name, head_seq, generation, state, phase, retention_revision) plus lossy SQL aggregates over tables whose mutations do NOT append channel events (leaving channels.head_seq unchanged): (1) open_effects (lines 626-636) checks only COUNT(*), SUM(resolution IS NULL), MAX(updated_at), MAX(effect_id) WHERE phase IN ('intent','started','uncertain'). Because claims::record_effect (src/server/claims.rs:1370-1375) updates phase from 'intent'/'started' to 'uncertain' without appending an event or changing resolution/effect_id, doing so within the same RFC3339 second leaves open_effects and head_seq identical while load_input (retention.rs:297-315) shifts the thread from effects_in_progress to effects_uncertain. Furthermore, because claims::resolve_effect (src/server/claims.rs:1532-1546) keeps phase = 'uncertain' with non-NULL resolution, any resolved effect row E0 with max effect_id and updated_at = T stays matched by open_effects forever; completing E1 ('started'->'completed') on thread T1 and recording E2 ('intent', effect_id < E0.effect_id) on thread T2 in second T preserves all four open_effects aggregates and head_seq while flipping eligibility of T1 and T2. (2) active_claims (lines 616-625) checks only COUNT(*), SUM(fencing), MIN(lease_id), MAX(lease_id) WHERE state='active'. With >=3 active claims (L_min, L_mid, L_max), releasing L_mid (fencing=1) on T1 and granting L_new (L_min < L_new < L_max, fencing=1) on eligible T2 leaves all four aggregates and head_seq unchanged. (3) open_proposals (lines 637-646) checks only COUNT(*), MAX(proposal_id), MAX(created_at), MIN(expires_at) WHERE state IN ('pending','approved') AND expires_at > now_text; declining/cancelling a non-max proposal on T1 and opening a new proposal on T2 in the same second (id < max_proposal_id, expires_at >= min_expires_at) preserves open_proposals and head_seq (neither action appends an event). (4) devices/device_org_grants and presence_cutoff are completely absent from ChannelStamp, yet preview_with_prepared (lines 924-937) reuses prepared.devices (computed at prepare_preview line 856) verbatim whenever prepared.cutoff == cutoff && current == prepared.stamp; with an explicit input.before cutoff, concurrent device enrollment, revocation, last_seen_at updates, or STALE_SECONDS expiry are invisible.",
+      "reproduction": "1. Open a channel with eligible old thread T2 and protected old threads T0, T1, T3 holding active claims L_min (T0), L_mid (T1, fencing=1), L_max (T3). 2. Mint a retention preview P (digest covers T2). 3. Start POST /v1/admin/channels/{id}/history/trim for P so prepare_trim_request reads on a WAL reader and computes PreparedTrim with stamp S and result matching P.eligible_digest. 4. Before the trim request enters the writer thread, commit claims::release(L_mid) on T1 and claims::claim on T2 producing L_new with L_min < L_new < L_max (fencing=1). Neither mutation appends an event. 5. trim_request_with_prepared runs ChannelStamp::load inside BEGIN IMMEDIATE: COUNT(*)=3, SUM(fencing), MIN(lease_id)=L_min, MAX(lease_id)=L_max, and head_seq all equal S. The stamp matches, so trim_request_with_prepared skips load_input, accepts the stale PreparedTrim instead of returning stale_preview('candidate_changed'), consumes preview P, and inserts T2 (now actively claimed) into trim_items while omitting T1 (now eligible). Analogous races reproduce on claim_effects (same-second transition or swap with a resolved uncertain row), transfer_proposals (same-second decline+offer swap), and preview_with_prepared (device update/revocation between prepare_preview and writer commit with fixed input.before).",
+      "root_cause": "ARCH40-002 replaced writer-side load_input with WAL-reader preparation guarded by ChannelStamp, but ChannelStamp approximates set equality across mutable non-event tables using non-injective aggregate tuples (COUNT/SUM/MIN/MAX with 1-second timestamp granularity) and omits the devices/device_org_grants inputs used by preview_with_prepared.",
+      "impact": "Breaks the F-044/F-046/F-048 CAS guarantee under concurrent activity: trim_request_with_prepared can consume a preview and create a trim job whose trim_items include a newly protected thread and exclude a newly eligible one instead of returning stale_preview('candidate_changed'); preview_with_prepared can mint a preview ticket with stale eligible_digest, reasons, and devices/unconfirmed status; policy_run_with_prepared can schedule a stale job or spuriously pause on volume_exceeded. Severity is P2 rather than P0/P1 because retire_batch (src/server/retention.rs:2492-2508) re-evaluates load_input inside the writer per batch before actual deletion, preventing silent deletion of actively protected threads.",
+      "recommendation": "Replace lossy SQL aggregate stamping with a lossless per-channel monotonic write-generation counter owned by db::Writer (e.g., an AtomicU64/HashMap<String, u64> or a persisted channels.mutation_seq column incremented on every committed writer transaction touching that channel, captured via a short snapshot before reader preparation and compared for exact equality inside BEGIN IMMEDIATE; also reject reuse if now_text crossed any min expires_at boundary for active claims/proposals/previews). In preview_with_prepared, always recompute devices(&transaction, &channel.channel_id, &presence_cutoff) inside the writer transaction (already bounded by LIMIT 100 in lifecycle::computers) or include device/org-grant mutations in the stamp.",
+      "tradeoffs": "A per-channel writer mutation counter is O(1) with zero extra SQL queries on the writer hot path, eliminating both the soundness hole and the 9 aggregate queries currently run by ChannelStamp::load inside BEGIN IMMEDIATE. The only minor tradeoff is slightly more frequent cache misses (falling back to writer load_input) when unrelated writes touch the same channel during the brief prepare-to-commit window, which is strictly safer and negligible for admin retention calls.",
+      "verification": "Add regression unit tests in src/server/retention.rs exercising: (1) release L_mid + grant L_new (L_min < L_new < L_max, same fencing) between prepare_trim_request and trim_request_with_prepared -> must return Err(AuthError::StalePreview { reason: \"candidate_changed\" }); (2) same-second claim_effects transition ('started'->'uncertain') and resolved-row swap between prepare_preview/prepare_trim_request and commit -> must recompute; (3) same-second transfer_proposal decline+offer swap -> must recompute; (4) device revocation or last_seen_at change between prepare_preview and preview_with_prepared with fixed input.before -> must reflect updated devices list.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "3SM41-002",
+      "title": "retention::counts permanently counts resolved uncertain effects as active_effects",
+      "category": "correctness",
+      "location": "src/server/retention.rs:489-500 (counts), src/server/claims.rs:1532-1546 (resolve_effect), src/server/retention.rs:7440-7453 (a_settled_action_does_not_protect_a_thread)",
+      "evidence": "In src/server/claims.rs:1532-1546, resolve_effect settles an uncertain effect by setting resolution ('completed', 'not_started', or 'unknown_accepted') while explicitly keeping phase = 'uncertain': `UPDATE claim_effects SET phase = 'uncertain', resolution = ?1, ... WHERE channel_id = ?5 AND effect_id = ?6 AND resolution IS NULL`. No subsequent code path ever changes phase away from 'uncertain'. While retention::load_input (src/server/retention.rs:306-312) properly filters `phase = 'uncertain' AND resolution IS NULL`, retention::counts (src/server/retention.rs:495-499) computes `active_effects` with `SELECT COUNT(*) FROM claim_effects WHERE channel_id = ?1 AND phase IN ('intent', 'started', 'uncertain')`, omitting `resolution IS NULL`. The existing regression check a_settled_action_does_not_protect_a_thread (src/server/retention.rs:7440-7453) only searches source text for the literal substring `phase = 'uncertain'`, so it missed the `IN ('intent', 'started', 'uncertain')` clause.",
+      "reproduction": "1. Claim a message, record an effect in phase 'started', then transition it to 'uncertain' (or release/expire the lease so promote_effects_on_lease_end sets phase = 'uncertain'). 2. Call claims::resolve_effect to settle the effect with resolution = 'completed'. 3. Call retention::preview (POST /v1/admin/channels/{id}/history/preview). 4. Observe that the thread is no longer blocked by effects_uncertain, yet the returned `counts.active_effects` is 1 instead of 0 and remains permanently inflated until the thread is trimmed.",
+      "root_cause": "retention::counts queried `phase IN ('intent', 'started', 'uncertain')` without `AND resolution IS NULL`, overlooking that resolved uncertain effects retain `phase = 'uncertain'` per schema 008 and claims::resolve_effect.",
+      "impact": "Retention preview impact summaries (`counts.active_effects`) permanently over-report active effects for any channel that has ever had a resolved uncertain effect, misleading operators evaluating whether external actions are still in flight before trimming.",
+      "recommendation": "Update the active_effects query in src/server/retention.rs:495-499 to `SELECT COUNT(*) FROM claim_effects WHERE channel_id = ?1 AND phase IN ('intent', 'started', 'uncertain') AND resolution IS NULL` (by schema 008 CHECK constraint, intent/started rows always have resolution IS NULL, while settled uncertain rows have resolution IS NOT NULL). Strengthen a_settled_action_does_not_protect_a_thread to also check `IN (... 'uncertain')` clauses and add a behavioural test asserting preview `counts.active_effects == 0` after resolve_effect.",
+      "tradeoffs": "None; aligns `counts.active_effects` with `load_input`'s definition of unresolved/active effects and uses the same index scan.",
+      "verification": "Add a unit test in src/server/retention.rs that records an uncertain effect, verifies preview `counts.active_effects == 1`, resolves the effect via claims::resolve_effect, and verifies preview `counts.active_effects == 0`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer SQLite WAL architecture (src/server/db.rs) enforces BEGIN IMMEDIATE serialisation, PRAGMA foreign_keys=ON, PRAGMA synchronous=FULL, bounded SyncSender backpressure returning retryable QueueFull (503), read-only query_only=ON reader pool, and clean WAL truncation checkpoint on shutdown.",
+    "Cycle 40 ARCH40-001 indexing and blob-reclamation fixes are cleanly implemented: schema 21 adds message_retirements_by_job, reclaimable_blobs/trim_live_rows/restored_reclaimable_blobs drive from uploads INDEXED BY uploads_retired_pending without scanning blobs or message_retirements, and purge::reconcile_message_retired stamps uploads.retired_at and redacts name/sha256 for legacy retired uploads.",
+    "ARCH40-002 Part A (retention::load_input by_receipt) removes the full events-table json_extract scan by joining messages, message_receipts, and events via primary/covering indexes.",
+    "Live WebSocket stream (src/server/stream.rs) enforces per-account stream caps (MAX_STREAMS_PER_ACCOUNT), 5-second send timeouts (SEND_TIMEOUT) for slow consumers, periodic membership/generation/phase rechecks, and zero-payload wakeups forcing authenticated cursor-bounded pulls.",
+    "Mutation idempotency via account-keyed mutation_receipts with canonical SHA-256 request digests, strict UUID/state validation, uniform 404 cross-org isolation, and per-batch retention re-evaluation inside retire_batch provide strong defence-in-depth."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/retention.rs",
+      "depth": "full",
+      "note": "Audited full production code and Cycle 40 tests. Verified ARCH40-001 (reclaimable_blobs:2539-2569, trim_live_rows:2616-2631, trim_files_done:2842, cycle40_trim_indexes_and_reader_prepare_regressions:7456-7500) and ARCH40-002 Part A (load_input by_receipt:134-184). Reopened ARCH40-002 Part B as 3SM41-001 (ChannelStamp:584-705, prepare_preview/preview_with_prepared:856-945, prepare_trim_request/trim_request_with_prepared:1632-1778, prepare_policy_run/policy_run_with_prepared:4510-4670). Found 3SM41-002 in counts:489-500. Also verified 3SM39-01 (retire_thread stamping uploads.retired_at and redacting name/sha256)."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Audited approve, request, job_status, revoke_all, delete_batch, verify, step, check_deletion, reconcile_deletion, restored_reclaimable_blobs, reconcile_message_retired, and Cycle 40 test. Verified ARCH40-001: restored_reclaimable_blobs (1861-1888) drives from uploads_retired_pending, reconcile_message_retired (1969-2037) stamps uploads.retired_at and redacts name/sha256 via both message_attachments (uploads_by_blob) and direct message_id, covered by cycle40_reconcile_message_retired_stamps_uploads_retired_at (4878-4974)."
+    },
+    {
+      "module": "src/server/migrate.rs & src/server/schema/001..021",
+      "depth": "full",
+      "note": "Verified SCHEMA_VERSION = 21 (migrate.rs:14), migration 21 registration (42-45), validate_objects check for message_retirements_by_job (565-567), 021_message_retirements_job_index.sql:5-6, 020_upload_retired.sql (3SM39-01), 019_upload_published.sql, 018_transfer_index.sql, 006..015 schemas, and deploy/pilot-check.sh:31,52 EXPECTED_SCHEMA='21'."
+    },
+    {
+      "module": "src/server/db.rs & src/server/mod.rs & src/server/http.rs",
+      "depth": "full",
+      "note": "Audited single-writer dispatch loop, WriterClient bounded queue, Readers query_only pool, shutdown WAL checkpoint, background tasks (policy_tick, trim/purge workers, upload sweep), and HTTP routing/timeouts."
+    },
+    {
+      "module": "src/server/messages.rs & src/server/events.rs & src/server/sync.rs & src/server/stream.rs",
+      "depth": "full",
+      "note": "Audited message publish/receipts/validation, transactional event sequencing, cursor/snapshot sync pagination and visible_from_seq enforcement, retired-message tombstones, and WebSocket StreamHub fanout/slow-consumer/recheck handling."
+    },
+    {
+      "module": "src/server/uploads.rs & src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Audited reserve, quota, chunk commit, complete, cancel, download_record, recheck_stream, sweep_plan, apply_sweep, and reclaim_disk_blobs. Verified ARCH38-003, ARCH39-002, 3SM39-01 (sweep_plan using uploads_in_flight + uploads_retired_pending and single pooled reader), 3SM38-01 (routes/uploads.rs:519-525 UUID + download slot acquired before DB/File::open), and 3SM38-02 (routes/uploads.rs:124,167-170,192-195,244-247 strict size_bytes cap with stage truncation)."
+    },
+    {
+      "module": "src/server/claims.rs & src/server/coordination.rs & src/server/transitions.rs & src/server/duties.rs",
+      "depth": "full",
+      "note": "Audited claims/leases/fencing/effects (identifying resolve_effect keeping phase='uncertain' for 3SM41-001 and 3SM41-002), coordinator grants/leases/notices/views, transition previews/proposals/commits/overrides, and named duties. Verified 3SM36-01 (coordination.rs:1805-1812,1935-1940 active org_memberships join for eligible_members)."
+    },
+    {
+      "module": "src/server/sessions.rs & src/server/agents.rs & src/server/roster.rs & src/server/work.rs & src/server/account_leave.rs & src/server/membership.rs",
+      "depth": "full",
+      "note": "Audited session creation/heartbeat/close/RFC3339 parsing, agent rename/assign, roster projection, work view, account leave, and channel membership/invitations. Verified 3SM37-01 (agents.rs:199-210,368-379 mutation_receipts), 3SM37-02 (sessions.rs:146-184 strict RFC3339 validation), and 3SM36-02 (membership.rs:978-1007 non-primary active agent replay in team_open join_channel)."
+    },
+    {
+      "module": "src/server/lifecycle.rs & src/server/routes/*",
+      "depth": "full",
+      "note": "Audited lifecycle preview/archive/restore/status/computers/residual_from_report and all messaging/upload/retention/lifecycle/channel HTTP route handlers. Verified 3SM39-02 (lifecycle.rs::residual_from_report) and 3SM38-03 (routes/retention.rs:42-46 non-string before rejection)."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Read pure retention evaluation engine (lines 1-450) to verify how RetentionFacts (active_claims, effects_in_progress, effects_uncertain, active_transfers, active_previews, requester_departed) affect thread eligibility, reasons, and eligible_digest."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code review of /tmp/pq-audit/neon/src/server/{retention,purge,db,migrate,messages,sync,stream,events,sessions,agents,claims,coordination,transitions,duties,uploads,roster,work,account_leave,membership,lifecycle,mod,http}.rs",
+    "Static review of /tmp/pq-audit/neon/src/server/routes/{mod,messages,uploads,claims,coordination,transitions,sessions,channels,lifecycle,retention,invitations}.rs",
+    "Static review of SQLite schemas 001..021 and /tmp/pq-audit/neon/deploy/pilot-check.sh",
+    "Verification of Cycle 40 and prior fixed-pending-review findings from /tmp/pq-audit/neon/review-context/{findings.md,evidence.md,changes.diff}"
+  ],
+  "limitations": [
+    "Strictly read-only static audit inside /tmp/pq-audit/neon; no cargo build, cargo test, SQLite EXPLAIN QUERY PLAN runtime execution, benchmarks, or git commands were run.",
+    "Modules outside the server-messaging execution path (e.g., client TUI rendering, auth cryptography/keychain, and deployment scripts beyond pilot-check.sh schema check) were not audited in this specialist pass."
+  ],
+  "release_blockers": []
+}

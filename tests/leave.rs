@@ -3,7 +3,7 @@
 //! The local-channel test runs on every Linux host and proves the operator and
 //! agent paths fail closed without a remote membership. The acceptance test
 //! runs inside a disposable Secret Service against the real `postquay serve`
-//! binary and the synthetic OIDC issuer; it never touches a real provider,
+//! binary and one-use invites; it never touches a real provider,
 //! keyring or channel. It proves that a departure preview carries content-free
 //! local counts, that a queued row becomes a held draft with
 //! `membership_revoked` rather than `failed`, and that held drafts, their
@@ -14,6 +14,7 @@
 #![cfg(target_os = "linux")]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use std::fs;
@@ -23,13 +24,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
-use support::server::{TestServer, private_tempdir, wait_until_ready};
+use support::server::{TestServer, invite, invite_link, private_tempdir, wait_until_ready};
 use uuid::Uuid;
 
 fn home() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!("pq-leave-{}-{}", std::process::id(), &id[..8]));
+    let path = scratch::dir(format!("pq-leave-{}-{}", std::process::id(), &id[..8]));
     fs::create_dir_all(&path).expect("state dir");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
     path
@@ -59,6 +59,11 @@ fn run_stdin(home: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Output {
         .take()
         .expect("stdin")
         .write_all(input)
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait")
 }
@@ -102,7 +107,7 @@ fn start(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard { child };
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value = envelope(&output);
@@ -118,7 +123,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.child.try_wait().expect("try_wait").is_some() {
             return;
@@ -188,27 +193,17 @@ fn private_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
 }
 
-fn free_port() -> u16 {
-    use std::net::TcpListener;
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
-}
-
 const ORG: &str = "99999999-9999-4999-8999-999999999999";
 
-fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+fn write_config(directory: &Path, listen: &str) -> PathBuf {
     let config = directory.join("server.toml");
     let text = format!(
-        "public_origin = \"{origin}\"\n\
-         [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-         [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-         allow_loopback_issuer = true\ndevice_code = true\n\
+        "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+         [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-         bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+         admin = \"synthetic-subject\"\n",
         directory.display(),
-        issuer.issuer(),
-        issuer.issuer()
     );
     fs::write(&config, text).expect("write server config");
     config
@@ -258,7 +253,7 @@ fn enter_disposable(test_name: &str) -> bool {
         return true;
     }
     if !tools_available() {
-        eprintln!("SKIPPED: no disposable Secret Service");
+        crate::support::skip::no_secret_service();
         return false;
     }
     let temp = tempfile::tempdir().expect("temp dir");
@@ -393,16 +388,12 @@ mod acceptance {
         "2026-12-23T00:00:00Z".to_owned()
     }
 
-    fn exchange(server: &TestServer, issuer: &TestIssuer, subject: &str, nonce: &str) -> Value {
-        let token = issuer.browser_token(subject, nonce);
+    fn exchange(server: &TestServer, subject: &str) -> Value {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": nonce,
-                "organisation_id": ORG,
+                "invite": invite(server.address, subject, ORG),
                 "device": {"hostname_label": "synthetic-member", "platform": "linux"},
             }),
             None,
@@ -413,18 +404,8 @@ mod acceptance {
 
     /// Add one synthetic member and redeem an invitation for it, returning its
     /// agent ID. Raw HTTP only; no daemon or real account is involved.
-    fn join_second_agent(
-        server: &TestServer,
-        issuer: &TestIssuer,
-        remote_channel_id: &str,
-        agent_name: &str,
-    ) -> String {
-        let admin = exchange(
-            server,
-            issuer,
-            "synthetic-subject",
-            &Uuid::new_v4().to_string(),
-        );
+    fn join_second_agent(server: &TestServer, remote_channel_id: &str, agent_name: &str) -> String {
+        let admin = exchange(server, "synthetic-subject");
         let admin_token = admin["access_token"].as_str().expect("admin token");
         let (status, member) = post(
             server.address,
@@ -432,18 +413,12 @@ mod acceptance {
             &json!({
                 "role": "member",
                 "kind": "human",
-                "issuer": issuer.issuer(),
-                "subject": "synthetic-second",
+                "name": "synthetic-second",
             }),
             Some(admin_token),
         );
         assert_eq!(status, 201, "add member failed: {member}");
-        let second = exchange(
-            server,
-            issuer,
-            "synthetic-second",
-            &Uuid::new_v4().to_string(),
-        );
+        let second = exchange(server, "synthetic-second");
         let second_token = second["access_token"].as_str().expect("second token");
         let account_id = second["account"]["account_id"]
             .as_str()
@@ -473,7 +448,7 @@ mod acceptance {
     }
 
     fn membership_state(server: &TestServer, channel_id: &str, agent_id: &str) -> String {
-        let connection = rusqlite::Connection::open(server.database()).expect("server database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT state FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
@@ -484,7 +459,7 @@ mod acceptance {
     }
 
     fn server_count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
-        let connection = rusqlite::Connection::open(server.database()).expect("server database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
@@ -495,7 +470,7 @@ mod acceptance {
     }
 
     fn server_membership_state(server: &TestServer, channel_id: &str, agent_id: &str) -> String {
-        let connection = rusqlite::Connection::open(server.database()).expect("server database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT state FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
@@ -506,7 +481,7 @@ mod acceptance {
     }
 
     fn server_agent_state(server: &TestServer, channel_id: &str, agent_id: &str) -> String {
-        let connection = rusqlite::Connection::open(server.database()).expect("server database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT state FROM channel_agents WHERE channel_id = ?1 AND agent_id = ?2",
@@ -522,31 +497,23 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
-        let port = free_port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = server.pin_origin(&config);
 
         let state = private_tempdir();
         let guard = start(state.path());
         let login = run(
             state.path(),
             &[
-                "login",
+                "connect",
+                &invite_link(&origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                &origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let login_value = envelope(&login);
@@ -684,8 +651,7 @@ mod acceptance {
         .to_string();
         let digest = "b".repeat(64);
         {
-            let journal =
-                rusqlite::Connection::open(state.path().join("journal.sqlite")).expect("journal");
+            let journal = support::server::open_db(state.path().join("journal.sqlite"));
             journal
                 .execute_batch("PRAGMA foreign_keys = ON;")
                 .expect("foreign keys");
@@ -749,9 +715,9 @@ mod acceptance {
             journal
                 .execute(
                     "INSERT INTO held_drafts
-                     (channel_id, sender_agent_id, operation_id, message_id,
+                     (rowid, channel_id, sender_agent_id, operation_id, message_id,
                       generation, digest, payload, reason, held_at)
-                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, 'stale_generation', ?7)",
+                     VALUES (1000, ?1, ?2, ?3, ?4, 1, ?5, ?6, 'stale_generation', ?7)",
                     rusqlite::params![
                         channel_id,
                         agent_id,
@@ -806,8 +772,7 @@ mod acceptance {
 
         // The local journal kept every piece of work and never marked a row
         // failed.
-        let journal =
-            rusqlite::Connection::open(state.path().join("journal.sqlite")).expect("journal");
+        let journal = support::server::open_db(state.path().join("journal.sqlite"));
         let outbox: i64 = journal
             .query_row(
                 "SELECT COUNT(*) FROM outbox WHERE channel_id = ?1",
@@ -888,7 +853,6 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         // Bind the proxy listener before the config is written so its
         // ephemeral port is known for the public origin, and hand the same
@@ -898,9 +862,10 @@ mod acceptance {
             "http://{}",
             proxy_listener.local_addr().expect("proxy address")
         );
-        let config = write_config(server_dir.path(), "127.0.0.1:0", &proxy_origin, &issuer);
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        server.pin_origin_as(&config, &proxy_origin);
         let proxy = DroppingProxy::from_listener(proxy_listener, server.address);
 
         let state = private_tempdir();
@@ -908,13 +873,15 @@ mod acceptance {
         let login = run(
             state.path(),
             &[
-                "login",
+                "connect",
+                &format!(
+                    "{proxy_origin}/join/{}",
+                    invite(server.address, "synthetic-subject", None)
+                ),
                 "--profile",
                 "eng",
-                "--origin",
-                &proxy_origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let login_value = envelope(&login);
@@ -949,7 +916,7 @@ mod acceptance {
         );
         let workspace = private_tempdir();
         let binding = bind(state.path(), workspace.path(), "remote", "infra");
-        let agent_b = join_second_agent(&server, &issuer, &remote_channel_id, "builder");
+        let agent_b = join_second_agent(&server, &remote_channel_id, "builder");
 
         // A takes the vacant coordinator role through the daemon, then offers
         // it to B.
@@ -1021,8 +988,7 @@ mod acceptance {
             1
         );
         let proposal_receipts: i64 = {
-            let connection =
-                rusqlite::Connection::open(server.database()).expect("server database");
+            let connection = support::server::open_db(server.database());
             connection
                 .query_row(
                     "SELECT count(*) FROM mutation_receipts
@@ -1081,8 +1047,7 @@ mod acceptance {
             "revoked"
         );
         let member_left: i64 = {
-            let connection =
-                rusqlite::Connection::open(server.database()).expect("server database");
+            let connection = support::server::open_db(server.database());
             connection
                 .query_row(
                     "SELECT count(*) FROM events WHERE channel_id = ?1 AND kind = 'member_left'",

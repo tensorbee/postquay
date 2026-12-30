@@ -1,0 +1,216 @@
+{
+ "summary": "The local core files hold up. The earlier fixes in this area that were checked remove their causes. One small defect remains: a detached channel can still be bound to a folder, which switches the folder's working channel off before the command fails, and a reattach can return a disabled binding.",
+ "findings": [
+  {
+   "id": "LC15B-001",
+   "title": "A folder can be set to a detached channel, which switches its working channel off",
+   "category": "functional correctness",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/bindings.rs: bind_resolved (929-1039) and reattach (737-752); src/service.rs: \"bind\" (8118-8147); src/cli/onboard.rs: run_here (705-760)",
+   "evidence": "bind_resolved receives a ChannelRef with detached_at but never looks at it, and neither does the \"bind\" command. With replace it runs UPDATE bindings SET enabled = (binding_id = ?1) for the folder and commits. set_resolved_state refuses a detached channel only later, at channel_start. `postquay here` treats channel_exists as 'only needs the binding', then calls set_folder (replace) and only then start_folder_channel. For a detached channel channel_create_remote answers channel_exists through resting_remote_channel. In addition, reattach reuses an existing binding row for the same agent and folder without setting enabled = 1, and still answers reattached: true with that binding_id.",
+   "reproduction": "By reading, not run. 1. Folder F is set to channel Y; channel X of the same profile is detached. 2. In F: `postquay here --channel X --agent <own agent in X> --yes`. It fails with channel_detached, but F's binding to Y is now disabled and an enabled binding to X exists, although detach promises there is none. `postquay run claude` in F now picks X, where agent actions are refused because the channel is stopped. 3. `postquay here --channel Y` repairs F and disables the binding to X. 4. `postquay channel reattach --profile P --channel X --root F` reports success and returns the disabled binding, so using that binding answers binding_disabled.",
+   "root_cause": "The detach marker is checked when a channel starts, not when a folder is bound. reattach assumes that a detached channel has no binding rows, or only enabled ones.",
+   "impact": "A command that reports failure has already taken the folder away from its working channel. A later reattach can report success with a binding that cannot be used. No message is lost, and running `postquay here` or `bind` again for the wanted channel repairs it.",
+   "recommendation": "Refuse in bind_resolved with channel_detached when resolved.detached_at is set, before anything is written. In reattach, set enabled = 1 on an existing row, for journals that already hold one.",
+   "tradeoffs": "Binding a detached channel ahead of its reattach is no longer possible; reattach already takes the folder.",
+   "verification": "Tests: binding a detached channel with replace is refused and the folder keeps its enabled binding to the other channel; reattach over an existing disabled binding leaves it enabled and binding_context accepts it."
+  }
+ ],
+ "strengths": [
+  "A local trim commits thread by thread, reports partial work and never returns a cache file that another message still uses.",
+  "Spool files are reserved in the journal before any copy, and the sweep protects outbox, held, quarantined and upload rows.",
+  "Every journal migration is one transaction, and the schema is validated on opening."
+ ],
+ "coverage": [
+  {
+   "module": "src/retention.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "partial",
+   "note": "All non-test code (1-917). Of the tests only the names were read."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "full",
+   "note": "Read only; Windows is not supported in this release."
+  },
+  {
+   "module": "src/service.rs, src/sync.rs, src/sync_quarantine.rs, src/attachments.rs, src/threads.rs, src/names.rs, src/messages.rs, src/server/agents.rs, src/server/membership.rs, src/cli/onboard.rs, src/cli.rs",
+   "depth": "partial",
+   "note": "Only the parts that calls from the area lead to."
+  },
+  {
+   "module": "src/schema*.sql",
+   "depth": "partial",
+   "note": "schema.sql and versions 7, 8, 12, 13 and 20."
+  },
+  {
+   "module": "tests/detach.rs",
+   "depth": "partial",
+   "note": "Lines 1-330, and a search for reattach."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "detach removes cache files only when the cache was cleared. The ledger names no test of its own."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "roster reads its columns in the right order; the test asserts origin and binding count."
+  },
+  {
+   "module": "LC-008",
+   "depth": "partial",
+   "note": "Only seen that service.rs uses bindings::binding_count; the callers were not traced."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Quarantined rows are counted, exported and discarded with the channel; test present."
+  },
+  {
+   "module": "SYNC-011",
+   "depth": "full",
+   "note": "Quarantine keeps staged_files, and unreferenced_staged protects them."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "Client and service try the same fallback folders in the same order; test present."
+  },
+  {
+   "module": "PQ-016",
+   "depth": "full",
+   "note": "read_message goes on in slices until the timeout; test present."
+  },
+  {
+   "module": "PQ-014",
+   "depth": "full",
+   "note": "An attached share frees only messages it holds; the test covers unpublished, pending and published."
+  },
+  {
+   "module": "LC2-07 / LC3-05",
+   "depth": "full",
+   "note": "set_resolved_state keeps what the server said and returns the stored state; test present."
+  },
+  {
+   "module": "LC3-04",
+   "depth": "partial",
+   "note": "The service refuses to detach while a message is being sent. Seen in code; the test body was not read."
+  },
+  {
+   "module": "LC4-04",
+   "depth": "partial",
+   "note": "Wakes are cancelled only after the detach. Seen in code; the test body was not read."
+  },
+  {
+   "module": "LC7-03 / LC8-01 / LC9-03",
+   "depth": "full",
+   "note": "A deleted channel gives up its name, and a resting one causes a purge check; test present."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "full",
+   "note": "is_gone sees a closed client; test present."
+  },
+  {
+   "module": "LC8-03",
+   "depth": "full",
+   "note": "read_chunk separates a changed source from an I/O error."
+  },
+  {
+   "module": "LC10-04 / LC11-03",
+   "depth": "full",
+   "note": "The export syncs its files, its folder and the parents of new folders."
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "partial",
+   "note": "The service refuses a relative export folder. The test body was not read."
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "full",
+   "note": "Interrupted reservations are removed at start; the sweep test covers a pending row."
+  },
+  {
+   "module": "LC11-01",
+   "depth": "partial",
+   "note": "spool_ids is cleared after the send is stored. Seen in code only."
+  },
+  {
+   "module": "LC12B-001",
+   "depth": "full",
+   "note": "The table of server errors is checked against the exit codes by a test."
+  },
+  {
+   "module": "LC12B-002 / LC13B-02",
+   "depth": "full",
+   "note": "reattach uses the recorded name only while it is the person's own agent, else the only own one. The rest of reattach is in LC15B-001."
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "full",
+   "note": "A trim that stops returns what it removed and both callers handle it; the test uses a refusing trigger and can fail."
+  },
+  {
+   "module": "LC14B-01",
+   "depth": "full",
+   "note": "Only new folders get mode 0700; the test checks an existing 0755 folder too."
+  }
+ ],
+ "checks_run": [
+  "Read-only review with cat, sed, grep and a file reader; calls traced by hand.",
+  "The report was parsed with Python and its keys and enums compared with the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, and no test was executed. The finding is confirmed by reading only.",
+  "The bodies of the journal tests, and most of tests/detach.rs, were not read.",
+  "Findings of other passes that touch messages or the service (LC13-02, LC13-03, LC14-01, LC14-02) were not verified here.",
+  "Against the brief, one empty scratch file (/tmp/.x) was created by mistake and removed at once. Nothing else was written besides this report."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,162 @@
+{
+  "summary": "The web app, its routes and the live terminal code were traced afresh. Both cycle 11 fixes of this area hold. One defect needs a change: the fix for 4SS11-003 ends a session that is only renewed, and this breaks off a download running in that browser. Nothing was run; all conclusions come from reading the code.",
+  "findings": [
+    {
+      "id": "WT12-01",
+      "title": "Confirming a password or passkey breaks off a file download of the same browser (side effect of the fix for 4SS11-003)",
+      "category": "Reliability / browser session (domains 3, 14)",
+      "location": "src/server/web/api.rs begin_session (sessions::sign_out of the replaced session); src/server/uploads.rs:1048-1051 recheck_stream; src/server/routes/uploads.rs:591-600 download_attachment, DownloadState::next",
+      "evidence": "download_attachment stores session.session_hash of the cookie the download was started with. DownloadState::next calls recheck every 16 MiB or 30 s, and recheck_stream calls sessions::lookup_hash for exactly that hash, which requires revoked_at IS NULL. Since the fix for 4SS11-003, begin_session revokes the session the browser had (guard.replaces) after every successful /password/confirm, /sign-in, /sign-in/password and POST /passkeys, also when the new session is for the same person and organisation. The running download still holds the old hash, so its next check fails and the body ends with 'download authorisation revoked'. No code links the new session to the old one.",
+      "reproduction": "Not run; traced in the code. 1. Sign in more than ten minutes ago. 2. In Channels, click a large attachment (up to 256 MiB is allowed) on a connection where it takes a while. 3. While it downloads, open Computers, choose Connect a computer and enter the password in 'Confirm it is you'. 4. At the next check, after at most 16 MiB or 30 s, the server ends the body and the browser reports a failed download. The same happens when somebody who came through `postquay web` starts a download and then uses the 'Sign in' banner, or adds a passkey.",
+      "root_cause": "The download is tied to one session hash. The fix treats a renewed sign-in of the same person in the same browser like a sign-out, and the open download has no way to follow the renewal.",
+      "impact": "A person who only proved that they are still there loses a transfer in progress and sees a network failure with no reason. The answer has no ETag or Last-Modified, so a browser may have to start from the beginning. No data is lost or exposed; the download can be repeated.",
+      "recommendation": "When the replaced session belongs to the same account and organisation, let open downloads follow the renewal: for example, record the successor of the replaced session and let recheck_stream accept the old hash while that successor is valid, or give a session a stable identifier that survives the renewal and check that. Cookie requests with the old secret must stay refused, and a sign-out, a password change elsewhere or a sign-in as another person must still end the download.",
+      "tradeoffs": "Needs a small addition to the session record, probably a schema migration. Simply not revoking the old session would bring 4SS11-003 back.",
+      "verification": "A test that opens a download stream with a browser session, confirms the password, and expects recheck_stream to succeed; then signs the new session out and expects it to fail. Another that signs in as a different person and expects it to fail. Keep the 401 check for the replaced cookie in a_link_or_key_needs_a_recent_sign_in.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "medium"
+    }
+  ],
+  "strengths": [
+    "Every tab holds the token of the sign-in it was loaded with, and answers for another person are dropped.",
+    "Message text is rendered only as text, under a strict content security policy.",
+    "Terminal reads and previews are matched to the open view and channel, and changes are blocked while an outcome is unsettled.",
+    "Actions that give lasting access ask for a recent sign-in, enforced on the server."
+  ],
+  "coverage": [
+    {
+      "module": "web/src (all but the lib tests)",
+      "depth": "full",
+      "note": "Every page, component and library module read. lib/*.test.ts were not opened."
+    },
+    {
+      "module": "web/src/pages/pages.test.tsx",
+      "depth": "full",
+      "note": "Read for what each test can detect; not run."
+    },
+    {
+      "module": "web/dist",
+      "depth": "skimmed",
+      "note": "Only searched for two sentences of the newest source changes, both present. Not rebuilt or compared."
+    },
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Pages, headers, cookies, origin and session checks."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "All routes and the live feed."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "partial",
+      "note": "All product code read; its tests only listed by name."
+    },
+    {
+      "module": "src/server/web/passwords.rs, passkeys.rs",
+      "depth": "not_read",
+      "note": "Only function names listed; belongs to the server security pass."
+    },
+    {
+      "module": "src/server/uploads.rs, src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "The browser download path and its access check."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "partial",
+      "note": "State, keys, forms, results, workers and the main loop read. JSON parsing of the views (about lines 700-2840) and most tests were not read."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "partial",
+      "note": "Live drawing read except the middle of the lifecycle view (about 1330-1560); the offline demo drawing was not read."
+    },
+    {
+      "module": "docs/guide/index.html",
+      "depth": "partial",
+      "note": "Text up to the start of the terminal section, and from Work with a team to the end, compared with the code; pictures not judged visually."
+    },
+    {
+      "module": "docs/guide/operator-reference.html",
+      "depth": "skimmed",
+      "note": "Only lines about the web app, sign-in and terminal."
+    },
+    {
+      "module": "review-context/findings.md",
+      "depth": "partial",
+      "note": "Rows for this area and cycle 11."
+    },
+    {
+      "module": "review-context/changes.diff",
+      "depth": "not_read",
+      "note": "The current code was read instead."
+    },
+    {
+      "module": "WT11-01",
+      "depth": "full",
+      "note": "Cause gone: App.changed clears the state when the reload fails, and usePasskey reports an unknown identity. The test fails without the setState(undefined) branch."
+    },
+    {
+      "module": "WT11-02",
+      "depth": "full",
+      "note": "Cause gone: concurrent actions share one open question, and a late answer closes only its own. Both tests exercise these paths."
+    },
+    {
+      "module": "4SS11-003",
+      "depth": "full",
+      "note": "The replaced session is revoked and tests/web.rs checks the 401. Incomplete: it also ends that browser's downloads, see WT12-01."
+    },
+    {
+      "module": "WT10-01",
+      "depth": "full",
+      "note": "action_refused clears both follow-up flags. A new preview also cannot inherit a waiting F through quick scope changes, because the queue holds one action and a refusal clears the flag."
+    },
+    {
+      "module": "WT10-02",
+      "depth": "full",
+      "note": "history_policy_loading is cleared for a policy change, also when its view is no longer open."
+    },
+    {
+      "module": "WT10-03",
+      "depth": "full",
+      "note": "PasskeyInstead is offered next to the password when the person has a passkey."
+    },
+    {
+      "module": "WT9-02",
+      "depth": "full",
+      "note": "A stale policy is read again, the form is kept and the basis is compared before sending."
+    },
+    {
+      "module": "WT8-01",
+      "depth": "full",
+      "note": "is_where_asked keeps the result of a change from moving another view."
+    },
+    {
+      "module": "WT7-01",
+      "depth": "full",
+      "note": "A transfer preview is accepted only when its body equals the pending transfer."
+    },
+    {
+      "module": "PQ-015",
+      "depth": "full",
+      "note": "The download check still ends after signing out; its test covers that, but not a renewed sign-in."
+    }
+  ],
+  "checks_run": [
+    "Reading and text search of the checkout only",
+    "Search of web/dist/app.js for two sentences from the current source (both found)",
+    "JSON parse and required-field check of this report"
+  ],
+  "limitations": [
+    "The brief forbids building or running the product or tests, so no browser, screen reader, axe, contrast, zoom or real terminal check was made here.",
+    "WT12-01 was traced, not reproduced.",
+    "See coverage for the parts not read; earlier findings without an entry were not verified individually."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,148 @@
+{
+  "summary": "Completed a read-only Round 45 audit of the Postquay sync/client subsystem (snapshot ac2ba3a) across src/workers.rs, src/sync.rs, src/client/*, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/spool.rs, src/wake.rs, src/service.rs, src/messages.rs, src/bindings.rs, src/sync_quarantine.rs, and src/file_io.rs. Cycle 44 fixes SC44-002, SC44-003/LC44D-002, and LC44B-001 are verified solid in code. However, two high-severity (P1) defects remain in the reconciliation and profile auth-loss state machines: (1) SC45-001: src/workers.rs::reconcile with full=true (channel list --all) ignores the Locked/ReauthRequired early break from replay, calls list_channels anyway, and discards the higher-ranked revocation status and replay outcomes on error via `?`, while remote_agents also swallows HTTP 403 revocation; (2) SC45-002: apply_worker_status, queue_pending_auth_loss, DeferredKind::ChannelList/apply_reconcile, and reopen_profile allow a Locked report (and clobbered ProfileRuntime.last_error) to downgrade REAUTH_REQUIRED (including persisted admin-revoked device_revoked) to LOCKED and then erase observed_state/last_error via StoreCheck::run -> reopen_profile, reopening paused channels and rescheduling reconciliation without re-login.",
+  "findings": [
+    {
+      "id": "SC45-001",
+      "title": "reconcile(full = true) falls through after replay Locked/ReauthRequired break, discarding revocation status and replay outcomes on list_channels failure; remote_agents swallows HTTP 403 revocation",
+      "category": "sync-client/auth-revocation",
+      "location": "src/workers.rs:3357-3490 (reconcile), src/workers.rs:3937-3976 (remote_agents), src/service.rs:14780-14835 (channel_list_command)",
+      "evidence": "In src/workers.rs:3366-3423, the replay loop merges status via merge_reconcile_status and breaks on WorkerStatus::Locked | WorkerStatus::ReauthRequired { .. } (lines 3383 and 3421). Line 3425 only returns early when `if !full`. When `full == true` (used by channel_list_command at src/service.rs:14811 for `channel list --all`), execution falls through to line 3434 `call_with_token(..., |token| remote.list_channels(&identity.origin, token))?` and line 3438 `if response.status != 200 { return Err(remote_failure(&response)); }`. Any error returned via `?` or `return Err(...)` at lines 3436, 3438, or 3463 causes run_job (src/workers.rs:2011) to emit `WorkerReport::failed(failure)` using `status_for(&failure)`, completely discarding `status` (including `ReauthRequired { error: \"device_revoked\" }`) and all previously collected `replay_outcomes`. Additionally, in src/workers.rs:3958 (`remote_agents`), `if response.status != 200 { return Ok(None); }` swallows HTTP 403 `device_revoked`/`grant_revoked`/`account_disabled` (which `call_with_token` does not intercept because it only intercepts 401), causing `reconcile` to skip the channel and return `WorkerStatus::Connected`.",
+      "reproduction": "1. Have a signed-in profile with at least one pending local provisioning channel (`replay` non-empty). 2. Run `postquay channel list --all`, which dispatches `WorkerRequest::Reconcile { full: true, replay, known_remote_ids }` (src/service.rs:14811). 3. On `create_channel` for item 0, server returns HTTP 403 `{\"error\":{\"code\":\"device_revoked\"}}` (or `account_disabled`/`grant_revoked`). `reconcile` sets `status = Some(ReauthRequired { error: \"device_revoked\" })` and breaks out of the replay loop at line 3421. 4. Because `full == true`, `reconcile` falls through to line 3434 and calls `remote.list_channels`. If `list_channels` encounters a transient transport error (`Unavailable`), a locked keyring (`Locked`), or non-revocation `401 invalid_token` (`ReauthRequired`), `?` returns `Err(failure)`. 5. `run_job` emits `WorkerReport::failed(failure)` with `Offline { error: \"remote_unavailable\" }` (or `Locked` / non-revoked `ReauthRequired`), dropping `device_revoked`. `DeferredKind::ChannelList` (src/service.rs:17676) fails to pause the profile as revoked, does not bump `revocation_epoch`, does not hold queued drafts (S4-R3), and does not cancel pending wakes. Separately, if `replay` item 0 succeeded (`ReplayOutcome::Created`) and `list_channels` or `remote_agents` fails via `?`, item 0's `Created` outcome is discarded; and if `remote_agents` receives HTTP 403 `device_revoked`, line 3958 returns `Ok(None)` and `reconcile` returns `Connected`.",
+      "root_cause": "Cycle 44 fix SC44-004 added `merge_reconcile_status` and early-break on `Locked`/`ReauthRequired` inside the `replay` loop, but left the early return gated solely on `if !full` (line 3425) and left `?` / `return Err(...)` error paths in the `full == true` body that discard accumulated `status` and `replay_outcomes`. `remote_agents` also treats all non-200 HTTP responses uniformly as `Ok(None)` instead of propagating auth/revocation failures via `remote_failure`.",
+      "impact": "During `channel list --all` (`full = true`), an admin device revocation or account disable observed during provisioning replay can be downgraded to `Offline` / `Locked` / non-revocation `ReauthRequired`, violating S4-R3 (queued drafts are not held, profile is not paused as revoked, wakes are not cancelled). Completed `ReplayOutcome::Created`/`Conflict` entries from earlier replay items are also discarded on subsequent `list_channels`/`remote_agents` errors, and HTTP 403 revocations on `channel_roster` inside `remote_agents` are silently ignored as `Connected`.",
+      "recommendation": "1. In `src/workers.rs::reconcile`, return `Ok((ReconcileOutcome { replay: replay_outcomes, channels: Vec::new() }, existing))` immediately after the replay loop whenever `status` is `Some(WorkerStatus::Locked | WorkerStatus::ReauthRequired { .. })`, regardless of `full`. 2. For `list_channels` and `remote_agents` failures in `reconcile(full = true)`, merge `status_for(&failure)` with `merge_reconcile_status(status, ...)` and, if `!replay_outcomes.is_empty()` or `status` already holds a higher-ranked status, return `Ok((ReconcileOutcome { replay: replay_outcomes, channels: Vec::new() }, merged_status))` instead of discarding state via `?`. 3. In `src/workers.rs::remote_agents` (line 3958), inspect `remote_failure(&response)` for non-200 responses and propagate `GrantRevoked | ReauthRequired | Locked | MissingSecret` as `Err(...)`.",
+      "tradeoffs": "Returning `Ok((ReconcileOutcome { replay, channels: Vec::new() }, merged_status))` when `replay` already made progress or saw a higher-ranked status means `DeferredKind::ChannelList` applies `replay_outcomes` and `report.status` via `apply_worker_status_guarded` rather than entering `WorkerOutcome::Failed`; `apply_reconcile` still leaves `channels` unchanged and returns the local list, preserving user-visible behavior while keeping replay progress and S4-R3 status intact.",
+      "verification": "Add unit tests in `src/workers.rs` covering: (a) `reconcile(full = true)` where `create_channel` returns HTTP 403 `device_revoked` and `list_channels` would fail with `ServiceUnavailable` (assert `list_channels` is NOT called and returned status is `ReauthRequired { error: \"device_revoked\" }`); (b) `reconcile(full = true)` where replay item 0 returns 201 Created and `list_channels` returns `ServiceUnavailable` (assert item 0 `ReplayOutcome::Created` is preserved); (c) `reconcile(full = true)` where `list_channels` returns 200 and `channel_roster` returns HTTP 403 `device_revoked` (assert `ReauthRequired { error: \"device_revoked\" }` is propagated, not `Connected`).",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC45-002",
+      "title": "REAUTH_REQUIRED (including persisted admin-revoked device_revoked) can be downgraded to LOCKED and erased by StoreCheck -> reopen_profile, reopening paused channels without re-login",
+      "category": "sync-client/auth-state-machine",
+      "location": "src/service.rs:17218-17247 (apply_worker_status), src/service.rs:7370-7407 (queue_pending_auth_loss), src/service.rs:20802-20845 (reopen_profile), src/service.rs:17691-17699 (DeferredKind::ChannelList), src/service.rs:17418-17463 (apply_reconcile)",
+      "evidence": "1. In `apply_worker_status` (src/service.rs:17218-17247), the `match (status, profiles.status(profile_id))` guard blocks `Connected` and `Offline` when `REAUTH_REQUIRED`, but has no arm blocking `(WorkerStatus::Locked, Some(profiles::REAUTH_REQUIRED))` or `row.observed_state == profiles::REAUTH_REQUIRED`; line 17246 calls `mark_profile_locked`, overwriting a non-revoked `reauth_required` row to `locked` in SQLite and `ProfileRuntime`. 2. In `DeferredKind::ChannelList` (src/service.rs:17696-17698) and `apply_reconcile` (src/service.rs:17420-17423, 17444-17446, 17460-17462), `entry.last_error` in `ProfileRuntime` is unconditionally overwritten with `body.code` / `error` / `ambiguous_remote_channel` / `channel_exists` even when `entry.status` is `REAUTH_REQUIRED` or `LOCKED`, clobbering `Some(\"device_revoked\")` to `Some(\"remote_unavailable\")` (which `profiles::profile_values` at src/profiles.rs:588-590 also surfaces ahead of `row.last_error`). 3. In `queue_pending_auth_loss` (src/service.rs:7393-7406), `entry_revoked` checks `entry.status == REAUTH_REQUIRED && profiles::is_revoked(entry.last_error.as_deref())`; once `entry.last_error` is non-revoked (or clobbered to `remote_unavailable`), a `WorkerStatus::Locked` on a transient SQLite failure sets `entry.status = LOCKED`, inserts `\"credential_store_unavailable\"` into `pending_stream_auth`, and calls `profiles.look_for_open_store()`. Furthermore, when `drain_pending_stream_auth` later runs `apply_worker_status(..., &WorkerStatus::Locked)` after SQLite recovers on a persisted-revoked row, line 17207 returns `Ok(())` without restoring `entry.status` in memory, and `settle_pending_auth_loss` removes `pending_stream_auth`, leaving `entry.status == LOCKED` in `ProfileRuntime` while SQLite holds `reauth_required`/`device_revoked`. 4. In `reopen_profile` (src/service.rs:20802-20845), after checking `pending_auth_loss` and loading `row` from SQLite (line 20812), it never verifies `row.desired_state == SIGNED_IN && row.observed_state == LOCKED && !profiles::is_revoked(row.last_error.as_deref())`, and unconditionally calls `profiles::set_observed_and_reopen_channels(..., SIGNED_IN, OFFLINE, None, now)` (line 20817).",
+      "reproduction": "Path A (no SQLite fault required): 1. Profile `p` is paused with non-revoked `REAUTH_REQUIRED` (`invalid_token`) in SQLite and `ProfileRuntime` (`StreamAuth` calls `workers.stop_current`, so sibling same-sign-in jobs keep `has_newer == false`). 2. A concurrent in-flight job on the same sign-in reports `WorkerStatus::Locked` (momentarily locked keyring). `apply_worker_status` (line 17246) calls `mark_profile_locked`, downgrading SQLite and `ProfileRuntime` to `LOCKED`. 3. On the next `StoreCheck::run` (src/service.rs:20760) when the keyring is readable, `reopen_profile` sets SQLite/runtime to `OFFLINE`, reopens paused channels to `running`, starts a worker, and schedules `reconcile_due` without re-login. Path B (full S4-R3 admin-revocation erasure): 1. Profile `p` persists `observed_state = 'reauth_required', last_error = 'device_revoked'` (`pending_stream_auth` empty). 2. A same-sign-in in-flight `ChannelList` completes with `WorkerOutcome::Failed(Unavailable)`: `apply_worker_status_guarded` ignores `Offline`, then line 17697 overwrites `entry.last_error` in `ProfileRuntime` to `Some(\"remote_unavailable\")`. 3. On tick N, an upload/hydration report (src/service.rs:932/972) arrives with `WorkerStatus::Locked` during a transient SQLite failure; `queue_pending_auth_loss` sees `entry_revoked == false`, flips `entry.status` to `LOCKED`, and calls `profiles.look_for_open_store()`. Later on tick N (line 996), `store_check.run` launches `workers.read_secrets` for `p`. 4. On tick N+1, SQLite recovers: `drain_pending_stream_auth` calls `apply_worker_status(Locked)` which hits line 17207 and returns `Ok(())` without restoring `entry.status`, then `settle_pending_auth_loss` clears `pending_stream_auth` while `entry.status` remains `LOCKED`. Line 996 `store_check.run` receives `Ok(())` from the unlocked keyring (the revoked refresh secret is still stored locally) and calls `reopen_profile`, which overwrites SQLite `observed_state = 'offline', last_error = NULL`, reopens all paused channels, restarts the worker, and queues `reconcile_due`.",
+      "root_cause": "Incomplete monotonic auth-state guards across `apply_worker_status`, `queue_pending_auth_loss`, `reopen_profile`, and `ChannelList`/`apply_reconcile`: `Locked` is not blocked from downgrading `REAUTH_REQUIRED`, `reopen_profile` trusts in-memory `ProfileRuntime.status == LOCKED` without validating the persisted SQLite `profiles` row, and `ChannelList`/`apply_reconcile` mutate `ProfileRuntime.last_error` unconditionally without checking whether the profile is already paused (`REAUTH_REQUIRED`/`LOCKED`).",
+      "impact": "Violates LC43D-004 (`only a new sign-in ends reauth_required`) and S4-R3 / LC44-001 / SC44-001: a server-ended or admin-revoked (`device_revoked`) profile can have its `reauth_required`/`device_revoked` state erased in SQLite, its paused channels reopened to `running`, its worker restarted, and queued reconciliation re-triggered purely from an unlocked local keyring without a new sign-in. Even without a `Locked` event, `ChannelList`/`apply_reconcile` clobbers `device_revoked` in `ProfileRuntime.last_error`, misreporting profile status via `profile list`/`snapshot`.",
+      "recommendation": "1. In `reopen_profile` (src/service.rs:20811-20826), after loading `row` from SQLite, require `row.desired_state == profiles::SIGNED_IN && row.observed_state == profiles::LOCKED && !profiles::is_revoked(row.last_error.as_deref())`; if not, resynchronize `ProfileRuntime` from `row` (or remove it if signed out) and return `Ok(())` without reopening channels or spawning a worker. 2. In `apply_worker_status` (src/service.rs:17207-17232), block `WorkerStatus::Locked` whenever `row.observed_state == profiles::REAUTH_REQUIRED` or `profiles.status(profile_id) == Some(profiles::REAUTH_REQUIRED)`, and whenever an existing persisted `REAUTH_REQUIRED` (revoked or not) suppresses an incoming lower-severity status, resynchronize `ProfileRuntime` (`entry.status` and `entry.last_error`) from `row`. 3. In `queue_pending_auth_loss` (src/service.rs:7370-7407), never let `WorkerStatus::Locked` overwrite an existing `REAUTH_REQUIRED` in `pending_stream_auth` or `ProfileRuntime`. 4. In `DeferredKind::ChannelList` (src/service.rs:17696-17698) and `apply_reconcile` (src/service.rs:17420-17462), skip overwriting `entry.last_error` when `entry.status` is `REAUTH_REQUIRED` or `LOCKED` or `sync_runtime.has_pending_auth_loss(profile_id)` is true.",
+      "tradeoffs": "Resyncing `ProfileRuntime` from the persisted `row` in `reopen_profile` and `apply_worker_status` is a single in-memory update on an already-fetched `ProfileRow`, with zero extra SQLite queries and strictly monotonic auth transitions (`Connected`/`Offline` -> `Locked` -> `ReauthRequired` -> revoked `ReauthRequired`, cleared only by `login_complete` or `reopen_profile` on an actually-`LOCKED` row).",
+      "verification": "Add regression tests in `src/service.rs` covering: (a) `apply_worker_status(Locked)` on a non-revoked `REAUTH_REQUIRED` profile keeps SQLite and `ProfileRuntime` in `REAUTH_REQUIRED`; (b) `DeferredKind::ChannelList` (`Failed(Unavailable)`) and `apply_reconcile` (`ReplayOutcome::Failed`) do not overwrite `entry.last_error` on a `REAUTH_REQUIRED`/`device_revoked` profile; (c) `reopen_profile` called when SQLite holds `REAUTH_REQUIRED`/`device_revoked` (even if `ProfileRuntime` was mutated to `LOCKED`) refuses to reopen, preserves `reauth_required`/`device_revoked` in SQLite, keeps channels paused, and resyncs `ProfileRuntime` to `REAUTH_REQUIRED`.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict thread and I/O isolation: the service thread is the sole SQLite journal writer; network I/O runs only on per-profile worker/transfer/stream threads, and file hashing/copying/cache appends run on the bounded FilePool without holding journal transactions.",
+    "Strong S4-R1 / S4-R3 outbox durability: `being_sent` is refreshed across pending RPCs, active uploads, `pending_accepted`, `pending_uncertain`, and `pending_revoked_holds`; `expire_queued_excluding` uses a single UTC timestamp and guards `may_have_arrived = 1`; `mark_accepted` and `accept_held` atomically reconcile rows concurrently moved to `held_drafts` or `sync_quarantine`.",
+    "Cycle 44 spool release atomicity (`SC44-002`): `spool::release` wraps `delete_rows` in `SAVEPOINT spool_release`, returns `Result<(), ErrorBody>`, unlinks files only after commit, and all three callers (`PendingUpload::commit_accepted`, `PendingUpload::fail`, `release_settled_uploads`) gate `messages::clear_progress` on `spool::release(...).is_ok()`.",
+    "Cycle 44 cross-table `being_sent` detach guard (`LC44B-001`): `channel_detach` resolves via `bindings::resolve_lifecycle_channel` (propagating SQLite errors) and checks `messages::channel_pending_operation_ids` across `outbox`, `held_drafts`, and `sync_quarantine`.",
+    "Cycle 44 archived refusal preservation (`SC44-003`/`LC44D-002`): `PendingRevokedHold.archived` flows through `queue_revoked_hold_with_archived`, `DeferredKind::Publish`, `preserve_failed_queue_outcomes`, and `drain_pending_revoked_holds` -> `hold_draft_archived`.",
+    "Solid transport hardening in `src/client/*`: HTTPS/loopback origin validation, no HTTP redirects, bounded response bodies, RFC 6455 WebSocket handshake validation with bounded frame sizes, Range-fallback 200 OK truncation (`append_cache` `offset == 0` -> `set_len(0)`), and bounded mid-body drop attempts (`SC40-004`/`SC41-001`)."
+  ],
+  "coverage": [
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5500) plus Cycle 40/41/44 tests (lines 10050-10408). Verified SC40-004 (download_attachment 200 OK Range fallback + empty truncation IO error at lines 4730-4825), SC41-001 (bounded MAX_DOWNLOAD_ATTEMPTS on Range-ignoring mid-body drops), SC41-002/LC41-001/LC41D-001 (SignIn generation + while_current), LC42-003/LC42D-003 (stop_current preserves same-sign-in escalation), and SC44-004 partial fix (merge_reconcile_status lines 3338-3355 and reconcile(full=false) lines 3357-3431). Reopened remaining SC44-004 gap in reconcile(full=true) and remote_agents 403 handling as SC45-001."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "full",
+      "note": "Read all production code paths for daemon loop, deferred dispatch/resolution, uploads, hydrations, sync/tombstone/retirements, queue reconciliation, auth/login/logout, detach/reattach, and Cycle 43/44 regression tests (lines 1-2400, 3201-10400, 11201-24800, 42950-43632). Verified fixed pending review items: SC44-002 (lines 5684-5708, 6087-6137), LC44B-001 (lines 9114-9126), SC44-003/LC44D-002 (lines 7546-7573, 18146-18193, 18294-18329, 23683-23718), LC44-001/SC44-001/LC44C-001/LC44D-001 core wiring (lines 5311, 5357-5365, 7370-7460, 14796, 17263-17284, 18802-18821, 20802-20845, 21162-21165, 22894, 23215, 23315, 23426), plus earlier cycles LC36C-01, LC37B-001, LC37C-001, LC38C-02, LC38D-01, LC38D-02, LC39C-01/02/03, LC39D-01/03, SC39-001, LC40-001/002, LC40B-001, LC40C-001/002, LC40D-001/002/003, SC40-001/002, LC41-001/003, LC41B-001, LC41C-002, LC41D-001/003/004, SC41-002, LC42-001/002/003/004, LC42C-002/003/004, LC42D-001/002/003, SC42-002/003, LC43-001/002/003, LC43C-001/002, LC43D-001/002/003/004/005, SC43-001/002/003/004. Found remaining REAUTH_REQUIRED -> LOCKED -> reopen_profile and ChannelList/apply_reconcile last_error clobbering defect, reported as SC45-002."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3900). Verified SYNC-001..SYNC-014, drain_pending tail persistence across snapshot/events, regression detection and rewind bounds, and SC44-003/LC44D-002 PendingRevokedHold.archived + queue_revoked_hold_with_archived (lines 289-297, 456-477) and pending_auth_loss helpers."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-489). Verified origin/profile/invitation parsing, scheme/loopback checks, and secret-free error formatting."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-274). Verified OS keyring abstraction, MemoryStore, zeroing of secrets, and no plaintext fallback."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-2189). Verified no-redirect policy, bounded response/download chunk reading, Retry-After parsing, and proxy error classification."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-800 of 860). Verified RFC 6455 handshake/accept-key validation, bounded frame sizes, 4001 TokenExpired vs 1008/403 Auth mapping, and capped reconnect backoff."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-620). Verified LC37C-001 atomic upsert_signed_in + resume_profile_channels (lines 166-247), LC38D-02 atomic set_observed_and_pause_channels / set_observed_and_reopen_channels (lines 269-319), ended_by_server restore guard (lines 125-138), and profile_values overlay of RuntimeProfile.last_error (lines 588-590, relevant to SC45-002)."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-800). Verified SC44-002 fix in spool::release (lines 342-366: SAVEPOINT spool_release, Result<(), ErrorBody>, unlink only after release), quota accounting, and reclaim."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read all core production code (lines 1-800). Verified manifest validation, cache/quarantine paths, verification state transitions, and clear_channel_cache_rows."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read production code (lines 1-1300). Verified PERF-02 / SC38-002 pre-aggregated spool/bindings/outbox queries, bounded channel/message/wire budgets, and CoordinationCache staleness invalidation."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1760). Verified SC38-003 stop_closed origin <> 'remote_peer' check (lines 1049-1097), bounded supervisor queue, process-group cancellation, and coalesce/rate-limit gates."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-4000 covering staging, pending_upload_operations, settled_upload_operations, mark_accepted/accept_held (LC41D-004/LC42-001/LC43-003/SC43-004), mark_state/mark_unanswered/doubt_operation, expire_queued_excluding (LC38-02/LC39C-02/03), barrier_for, hold_draft/hold_draft_archived/hold_profile_drafts_with_reason (LC40D-002/003), channel_pending_operation_ids (LC44B-001 lines 2659-2678), operation_target, queue_values, discard, resubmit_source/resubmit_commit, and inbox/thread cursor validation."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1600 covering resolve_channel, resolve_lifecycle_channel (LC44B-001), set_resolved_state, detach/reattach (LC37B-001 synchronous deterministic cache unlink lines 555-568), apply_purged, set_observed_lifecycle, validate_session_context, and pending_remote_channel."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-605). Verified quarantine_regression, quarantine_purged, discard, rewind head capping, and schema-12 generation regression marker."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-800). Verified LC38B-002 O_NOFOLLOW/O_NONBLOCK + fstat identity check, append_cache offset == 0 truncation (lines 285-301, confirming SC40-004), finalize_cache fsync+rename+dir fsync, and bounded FilePool."
+    },
+    {
+      "module": "review-context/findings.md & evidence.md",
+      "depth": "full",
+      "note": "Read findings.md (lines 1-1644) and evidence.md (lines 1-27) to cross-check every fixed-pending-review item in sync/client scope (LC-001, LC-003..010, LC-012, SYNC-001..014, PERF-02, Cycles 36-44) and confirm reported Linux x86-64 verification coverage."
+    }
+  ],
+  "checks_run": [
+    "Strictly read-only static code audit and end-to-end execution-path tracing against /tmp/pq-audit/neon (commit ac2ba3a); no builds, tests, git commands, network calls, or file writes were executed."
+  ],
+  "limitations": [
+    "Strictly read-only audit: no compiler, unit tests, integration tests, or live daemon reproduction were executed (existing Cycle 44 Linux x86-64 verification is documented in review-context/evidence.md).",
+    "Windows cross-lint and Windows/macOS native keyring and runtime behavior could not be executed or dynamically verified from this read-only Linux audit.",
+    "Only client-side and daemon-side sync/messaging paths were audited in depth; server-side route handlers, web UI, TUI, and installer/packaging code are outside this specialist pass."
+  ],
+  "release_blockers": [
+    "SC45-001",
+    "SC45-002"
+  ]
+}

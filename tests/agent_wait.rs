@@ -1,22 +1,21 @@
 //! F-049 bounded `agent wait`: timeout, new item, stop, revoke, cursor skip and
-//! a concurrent read that proves the accept loop stays responsive. Linux only
-//! because an approved session needs the sealed memfd handle.
+//! a concurrent read that proves the accept loop stays responsive.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 mod support;
 
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
-use std::process::Output;
+use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 use support::agent::{self, ServiceGuard};
 use uuid::Uuid;
 
 struct Harness {
     home: PathBuf,
-    _guard: ServiceGuard,
+    guard: Option<ServiceGuard>,
     infra_binding: String,
     owner_binding: String,
     infra_ws: PathBuf,
@@ -51,7 +50,7 @@ impl Harness {
         );
         Self {
             home,
-            _guard: guard,
+            guard: Some(guard),
             infra_binding,
             owner_binding,
             infra_ws,
@@ -98,8 +97,34 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
+        drop(self.guard.take());
         agent::cleanup(&self.home);
     }
+}
+
+/// Return once the `agent wait` of this session runs and had time to ask.
+fn let_it_wait(session: &mut Child) {
+    let own = session.id().to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let listing = Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid=,args="])
+            .output()
+            .expect("ps");
+        let waits = String::from_utf8_lossy(&listing.stdout)
+            .lines()
+            .any(|line| {
+                let ours = line.split_whitespace().take(2).any(|id| id == own);
+                ours && line.contains(" agent wait ") && !line.contains(" session ")
+            });
+        if waits {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the wait never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(session.try_wait().expect("session").is_none(), "it waits");
 }
 
 #[test]
@@ -133,14 +158,22 @@ fn wait_times_out_with_ids_only_and_no_content() {
 fn wait_returns_a_new_item_with_ids_only() {
     let harness = Harness::new();
     harness.send_question();
-    let (child, _session) = agent::spawn_session(
+    let head = harness.owner_inbox()["data"]["head_seq"].to_string();
+    let (mut child, _session) = agent::spawn_session(
         &harness.home,
         &harness.owner_ws,
         &harness.owner_binding,
-        &["agent", "wait", "--timeout", "5", "--json"],
+        &[
+            "agent",
+            "wait",
+            "--timeout",
+            "5",
+            "--after-seq",
+            &head,
+            "--json",
+        ],
     );
-    // Let the wait register before publishing.
-    std::thread::sleep(Duration::from_millis(400));
+    let_it_wait(&mut child);
     let sent = harness.send_question();
     let output = child.wait_with_output().expect("wait output");
     assert!(
@@ -171,13 +204,13 @@ fn wait_returns_a_new_item_with_ids_only() {
 fn wait_reports_a_stopped_channel_instead_of_a_timeout() {
     let harness = Harness::new();
     harness.send_question();
-    let (child, _session) = agent::spawn_session(
+    let (mut child, _session) = agent::spawn_session(
         &harness.home,
         &harness.owner_ws,
         &harness.owner_binding,
         &["agent", "wait", "--timeout", "10", "--json"],
     );
-    std::thread::sleep(Duration::from_millis(400));
+    let_it_wait(&mut child);
     let stopped = agent::run(&harness.home, &["channel", "stop", "cleanroom"]);
     assert!(
         stopped.status.success(),
@@ -196,13 +229,13 @@ fn wait_reports_a_stopped_channel_instead_of_a_timeout() {
 fn wait_reports_a_revoked_session_instead_of_a_timeout() {
     let harness = Harness::new();
     harness.send_question();
-    let (child, session_id) = agent::spawn_session(
+    let (mut child, session_id) = agent::spawn_session(
         &harness.home,
         &harness.owner_ws,
         &harness.owner_binding,
         &["agent", "wait", "--timeout", "10", "--json"],
     );
-    std::thread::sleep(Duration::from_millis(400));
+    let_it_wait(&mut child);
     let revoked = agent::run(&harness.home, &["session", "revoke", &session_id]);
     assert!(
         revoked.status.success(),
@@ -252,6 +285,13 @@ fn wait_skips_items_at_or_below_after_seq() {
     let value = agent::envelope(&output);
     assert_eq!(value["data"]["reason"].as_str(), Some("timeout"));
     assert!(value["data"]["item"].is_null());
+
+    // A number that nothing has reached is from before the server was restored.
+    let lost = (head + 1).to_string();
+    let output = harness.owner_wait(&["agent", "wait", "--after-seq", &lost, "--json"]);
+    let value = agent::envelope(&output);
+    assert_eq!(value["data"]["reason"].as_str(), Some("position_lost"));
+    assert!(value["data"]["item"].is_null());
 }
 
 #[test]
@@ -284,17 +324,16 @@ fn wait_bounds_are_refused_before_dispatch() {
 fn wait_reports_a_channel_archive_instead_of_a_timeout() {
     let harness = Harness::new();
     harness.send_question();
-    let (child, _session) = agent::spawn_session(
+    let (mut child, _session) = agent::spawn_session(
         &harness.home,
         &harness.owner_ws,
         &harness.owner_binding,
         &["agent", "wait", "--timeout", "10", "--json"],
     );
-    std::thread::sleep(Duration::from_millis(400));
+    let_it_wait(&mut child);
     // The server archive is observed locally as `archived`; the wait must
     // return its documented refusal, never a timeout.
-    let connection =
-        rusqlite::Connection::open(harness.home.join("journal.sqlite")).expect("open journal");
+    let connection = support::server::open_db(harness.home.join("journal.sqlite"));
     connection
         .execute(
             "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'
@@ -315,17 +354,16 @@ fn wait_reports_a_channel_archive_instead_of_a_timeout() {
 fn wait_reports_a_local_purge_instead_of_a_timeout() {
     let harness = Harness::new();
     harness.send_question();
-    let (child, _session) = agent::spawn_session(
+    let (mut child, _session) = agent::spawn_session(
         &harness.home,
         &harness.owner_ws,
         &harness.owner_binding,
         &["agent", "wait", "--timeout", "10", "--json"],
     );
-    std::thread::sleep(Duration::from_millis(400));
+    let_it_wait(&mut child);
     // A purge deletes the bindings and marks the channel purged, exactly as
     // `bindings::apply_purged` does; the session's binding no longer exists.
-    let connection =
-        rusqlite::Connection::open(harness.home.join("journal.sqlite")).expect("open journal");
+    let connection = support::server::open_db(harness.home.join("journal.sqlite"));
     let channel_id: String = connection
         .query_row(
             "SELECT channel_id FROM channels WHERE name = 'cleanroom' AND profile_id IS NULL",
@@ -359,13 +397,13 @@ fn wait_reports_a_local_purge_instead_of_a_timeout() {
 fn a_pending_wait_does_not_block_other_reads() {
     let harness = Harness::new();
     harness.send_question();
-    let (child, _session) = agent::spawn_session(
+    let (mut child, _session) = agent::spawn_session(
         &harness.home,
         &harness.owner_ws,
         &harness.owner_binding,
         &["agent", "wait", "--timeout", "5", "--json"],
     );
-    std::thread::sleep(Duration::from_millis(400));
+    let_it_wait(&mut child);
     let started = Instant::now();
     let status = agent::run(&harness.home, &["service", "status"]);
     let elapsed = started.elapsed();

@@ -1,0 +1,251 @@
+{
+ "summary": "The structure is sound: one thread owns the journal, slow work runs elsewhere, and places are limited per profile. The fixes of cycles 23 and 24 in this area that I read in full hold. Four things remain, all around imports from an old share: the import takes the whole file pool, a stop waits for queued copies, an interrupted import holds its channel for up to an hour, and ordering a share can take quadratic time. None blocks a release.",
+ "findings": [
+  {
+   "id": "ARCH25-001",
+   "title": "An import from an old share takes every place of the file pool, so sends with files are refused and uploads stand still while it copies (LC7-02, made longer by LC24C-01)",
+   "category": "performance",
+   "location": "src/service.rs PendingImport::poll, ImportPhase::Copy (refill loop); src/file_io.rs:18-19 FILE_THREADS/FILE_QUEUE; src/service.rs:633 IMPORT_TIMEOUT",
+   "evidence": "All file work of the service shares one FilePool of 4 threads and a queue of 16. The Copy phase of an import submits copies until FilePool::copy answers Busy, and repeats that on every pass of daemon_loop (every 10 ms). daemon_loop polls imports before attachments, uploads and checksums, so each place that came free is taken by the import first. Everybody else uses try_send and meets a full queue: PendingAttach sets submit_failed and answers service_busy; attach dispatch answers service_busy when inspect cannot be queued; UploadPhase::ReadChunk waits 250 ms and tries again, without a turn being kept for it; PendingChecksums gives up after 75 s with files_unread. Downloads use a blocking send and wait behind up to 16 copies for each 256 KiB. No limit per user of the pool exists, unlike uploads (MAX_PROFILE_UPLOADS) and background work (MAX_PROFILE_BACKGROUND).",
+   "reproduction": "1. Have an old share on a slow network drive in which 50 consecutive messages have more than 20 files together, some MB each. 2. Run `postquay legacy import`. 3. While it copies, run `postquay agent send` with an attachment in any other channel: it ends with service_busy, 'Too many remote operations are in flight'. An upload that is under way in another channel stops moving. Traced in the code, not run.",
+   "root_cause": "The fix of LC7-02 lets the import refill the shared queue without leaving places for others, and LC24C-01 raised the time it may do so from 75 seconds to an hour.",
+   "impact": "For as long as the import copies from a slow drive, agents in unrelated channels cannot send files, and uploads and downloads stall. Nothing is lost and the refusal can be tried again. On a fast local disk the effect is too short to notice.",
+   "recommendation": "Let one import have at most a few copies in the pool at a time (for example 2 of the 4 threads), counted from its own open receivers.",
+   "tradeoffs": "An import of many small files gets somewhat slower; the thread limit still keeps two copies running.",
+   "verification": "With a FileOps whose copy from the share blocks, start an import of more than 20 files, then check that a send with a file in another channel is accepted and that an upload chunk is read.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH25-002",
+   "title": "Stopping the service waits for every file copy that is still in the queue",
+   "category": "reliability",
+   "location": "src/file_io.rs Drop for FilePool; src/service.rs run_daemon (end), run_foreground (_lock); src/self_update.rs:1126 STOP_TIMEOUT",
+   "evidence": "Dropping the pool closes the channel and joins its threads. A closed std channel still hands out what is queued, so the threads finish up to 4 running and 16 queued copies before recv fails. Each copy reads its source twice. run_daemon drops the pool before run_foreground releases service.lock, and nothing cancels queued jobs or limits the join. The results are useless by then: the import that asked for them is gone, and the next start removes the files.",
+   "reproduction": "Start an import with many files from a slow drive, then `postquay service stop`. The command returns, but the process keeps the lock until up to 20 files are copied. `postquay service start` meets the lock meanwhile, and `postquay self update` gives up after 30 seconds with service_still_running. If the drive hangs, the process stays until it is killed. Traced in the code, not run.",
+   "root_cause": "Shutdown closes the queue but does not tell the threads to skip what is left in it.",
+   "impact": "A stop, restart or update during an import from a slow share takes minutes or fails. No data is lost.",
+   "recommendation": "Set a stop flag before closing the queue; threads drop remaining Copy, Inspect and hash jobs and still do Remove jobs. Let a running copy look at the flag between its 64 KiB pieces.",
+   "tradeoffs": "A thread that hangs inside one read of a dead drive still needs a bounded join.",
+   "verification": "Unit test with a slow FileOps: queue 16 copies, drop the pool, and check that at most the running ones were executed and that queued removals were done.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH25-003",
+   "title": "An import or cutover step whose command was interrupted keeps its channel locked for up to an hour (LC24C-01)",
+   "category": "resource lifecycle",
+   "location": "src/service.rs:633 IMPORT_TIMEOUT; daemon_loop polling of pending_imports and pending_cutovers; channel_start, legacy_attach, legacy_detach and legacy_import handlers",
+   "evidence": "PendingWait::poll asks Connection::is_gone and gives its place up when nobody listens. PendingImport and PendingCutover never ask. Their channel stays in active_imports until the share was read or IMPORT_TIMEOUT is over, which cycle 24 raised from 75 seconds to one hour. Until then channel start, legacy attach and legacy detach answer legacy_conflict import_running, and a second import answers service_busy with the text 'Too many remote operations are in flight; retry shortly.' There is no command that cancels an import.",
+   "reproduction": "Run `postquay legacy import` or a cutover step on a share that is very slow or hangs, press Ctrl-C, and run it again or start the channel: it is refused until the hour is over or the service is restarted. Traced in the code, not run.",
+   "root_cause": "The longer limit was added without a way to end the work earlier when its caller is gone.",
+   "impact": "Someone who interrupts a slow import cannot use that channel or try again for up to an hour, and the message names the wrong reason. Restarting the service helps, but nothing says so.",
+   "recommendation": "While only the scan runs and nothing was changed (import, plan, parity), end the entry when its connection is gone. Say in the refusal that an import of this channel is still running.",
+   "tradeoffs": "The scan thread itself still ends only when its read returns. A freeze or rollback export that has already stopped the channel should go on as now.",
+   "verification": "Test with a scan that does not answer: close the client, poll once, and check that the channel can be started. A client that still listens must keep its import.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH25-004",
+   "title": "Ordering the messages of an old share takes quadratic time on the thread that answers all commands when many replies have no parent",
+   "category": "performance",
+   "location": "src/legacy/import.rs:788-809 build_plan; the same loop at the end of build_export in src/legacy/cutover.rs",
+   "evidence": "For each message put in order, the loop searches the waiting messages again from the oldest. Replies whose parent is missing never leave that map, so with U of them older than N good messages the search does about U*N steps, each with one or two hash lookups of an ID. All absent messages are ordered, although a run takes at most 500, and the next run does it again. Both functions run on the service thread, not on the scan thread.",
+   "reproduction": "A share with 5,000 replies to a removed thread, followed by 5,000 other messages, needs about 25 million steps for each run of 500. I could not measure it; I estimate one to a few seconds in which no local command is answered.",
+   "root_cause": "The parent-first order is found by repeated search instead of by following each parent to its waiting replies.",
+   "impact": "Short pauses of the whole local service for each import run on large, incomplete shares. Ordinary shares are not affected.",
+   "recommendation": "Index waiting messages by the parent or thread they need and keep the ready ones in an ordered set by (created_at, message_id); that gives the same order. Share the function between import and export.",
+   "tradeoffs": "A little more code in one place, less in two. The order must stay identical, because the digests depend on it.",
+   "verification": "Compare old and new order on random synthetic graphs with equal times and missing parents, and count steps for a large U.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "medium"
+  }
+ ],
+ "strengths": [
+  "Remote work is limited in total and per profile, with places kept for commands.",
+  "Slow clients are read and answered on threads of their own and cannot hold up the journal thread.",
+  "changes_the_server and operation_of have no default case, so a new kind of work must be decided.",
+  "Server purge and trim workers share one loop that survives a failed read, and do file work outside the writer.",
+  "Hints are only wake-ups; polling and the stored cursor recover a lost one."
+ ],
+ "coverage": [
+  {
+   "module": "LC24-01",
+   "depth": "partial",
+   "note": "Fixed. thread() pages by event_sequence, always returns at least one message and gives next_cursor. The test was found, not read."
+  },
+  {
+   "module": "LC24B-01",
+   "depth": "partial",
+   "note": "HistoryRetrieve and the previews count as reads in changes_the_server, and the timeout text follows it. The client-side text was not read."
+  },
+  {
+   "module": "LC24C-01",
+   "depth": "full",
+   "note": "The hour applies in the service and the command, and the budget test covers all seven commands. Side effects: ARCH25-001 and ARCH25-003."
+  },
+  {
+   "module": "LC24C-02",
+   "depth": "full",
+   "note": "Fixed. An import that is out of time starts no more copies and releases its rows only after the running ones answered; the test checks both."
+  },
+  {
+   "module": "LC24C-03",
+   "depth": "full",
+   "note": "Fixed. operation_of lists every kind without a default, and remote_timeout uses it for both paths."
+  },
+  {
+   "module": "LC24D-01",
+   "depth": "full",
+   "note": "Fixed. invalid_effect_state from the server drops only an uncertain, unresolved entry here."
+  },
+  {
+   "module": "LC24D-02",
+   "depth": "full",
+   "note": "Same as LC24C-03."
+  },
+  {
+   "module": "4SS24-001",
+   "depth": "full",
+   "note": "Fixed. remove_unrecorded_blobs and the stage selection leave a channel alone while a purge job is not completed; an unreadable answer also skips it."
+  },
+  {
+   "module": "ARCH23-001",
+   "depth": "full",
+   "note": "Fixed. settle_jobs reads the list again after an error and still tries failed jobs once; the test can fail on both points. The trim worker uses the same function."
+  },
+  {
+   "module": "LC7-02",
+   "depth": "full",
+   "note": "The original failure is gone, but the refill takes the whole pool: ARCH25-001."
+  },
+  {
+   "module": "LC24-02",
+   "depth": "skimmed",
+   "note": "expire_queued read; the change in the hold path was not traced."
+  },
+  {
+   "module": "SC24-001",
+   "depth": "skimmed",
+   "note": "The refusal and its test were found, not traced."
+  },
+  {
+   "module": "ARCH-01",
+   "depth": "partial",
+   "note": "The deferral is still reasonable: the file is large, but the split is a story of its own."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: daemon_loop, places and limits, accept and answer threads, request budgets, attachment, upload, checksum, import and cutover state machines, background jobs, timeouts, effect commands. Not read: most other command handlers and the tests."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Read lines 905-2010: registry, sign-in, queues, socket loop and part of run_job."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "Pool, queue, copy and shutdown read."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "build_plan, commit_chunk, scan_share, scan_message and most of existing_messages read."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "compare and build_export read."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "thread, cursors, receipts, load_thread and expiry read."
+  },
+  {
+   "module": "src/claims.rs",
+   "depth": "partial",
+   "note": "Lease and effect storage read."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Only the scheduling state (hints, retries, polls) read."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "State, start of background work, sweep loop and shutdown read."
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "partial",
+   "note": "Worker, job loop and failure recording read."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "partial",
+   "note": "Trim worker and start of the retirement feed read."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "partial",
+   "note": "Maintenance sweep read."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "partial",
+   "note": "First 420 lines read."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "First 520 lines read: requests, limits, connections."
+  },
+  {
+   "module": "src/schema_020.sql",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "docs/audit/bench.py",
+   "depth": "full",
+   "note": "Read. It measures what it names and stops when messages are missing."
+  },
+  {
+   "module": "src/tui.rs, src/cli.rs, web/, src/snapshot.rs",
+   "depth": "not_read",
+   "note": "Only searched for calls."
+  },
+  {
+   "module": "tests/ and .github/workflows/",
+   "depth": "not_read",
+   "note": "The other half of this area; only searched for test names."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with sed and grep",
+  "Parsed this report as JSON and compared its keys and values with the schema"
+ ],
+ "limitations": [
+  "Nothing was built, run or measured, as the brief demands; times in ARCH25-004 are estimates and the reproductions were traced, not run.",
+  "The repository has no measurements after cycle 10.",
+  "Large parts of service.rs and workers.rs were not read in this pass; see coverage."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,128 @@
+{
+  "summary": "Read-only Round 49 architecture, performance, and resource-use audit of Postquay snapshot /tmp/pq-audit/neon (commit 8691f52, server schema 26, local journal schema 21). All Round 48 and Cycle 1 architecture/performance/concurrency/build findings in scope (ARCH48-001 through ARCH48-004, CONC-01 through CONC-04, PERF-01 through PERF-04, TEST-01, BUILD-01, PQ-074) were directly verified as fixed in the snapshot. Three new confirmed P2 defects remain on the server persistence and browser-auth paths: (1) ARCH49-001: lifecycle::preview executes 27 whole-channel COUNT/SUM/join queries (including all 18 purge_inventory_estimate scans even for archive/restore and duplicate channel_agents/messages/blobs scans) inside BEGIN IMMEDIATE on the single SQLite writer thread without WAL-reader precomputation; (2) ARCH49-002: purge_jobs lacks an unpredicated channel_id index, causing cross-organisation full-table scans (and TEMP B-TREE sorts) on lifecycle::status, lifecycle::purged_status, and purge::is_purge_operator_for_channel; (3) ARCH49-003: sessions::new_challenge and begin_session/sessions::replace execute 2-3 separate autocommit synchronous=FULL fsyncs per request on the single server writer thread (and split session creation, replaced_by, and revoked_at across three non-atomic transactions). No P0 or P1 release blockers were found.",
+  "findings": [
+    {
+      "id": "ARCH49-001",
+      "title": "lifecycle::preview executes 27 channel-wide COUNT/SUM/join queries inside BEGIN IMMEDIATE on the single server writer thread",
+      "category": "performance",
+      "location": "src/server/lifecycle.rs:236-460, src/server/routes/lifecycle.rs:108-145, src/server/db.rs:1192-1202",
+      "evidence": "POST /v1/admin/channels/{channel_id}/preview dispatches straight to runtime.writer.try_lifecycle_preview (src/server/routes/lifecycle.rs:125) with no WAL-reader precomputation, unlike POST /v1/admin/channels/{channel_id}/history/preview (src/server/routes/retention.rs:76-119). Inside TransactionBehavior::Immediate on the single SQLite writer connection (src/server/lifecycle.rs:403-405), lifecycle::preview calls impact() (lines 236-331), which unconditionally calls purge_inventory_estimate() (lines 355-385) — running 18 separate SELECT COUNT(*) FROM <table> WHERE channel_id = ?1 queries across channels, channel_agents, channel_memberships, invitations, events, messages, message_receipts, message_attachments, blobs, uploads, coordinator_leases, notice_receipts, channel_coordinators, named_duties, transfer_proposals, transition_previews, override_audit, and lifecycle_tickets even when action is archive or restore — followed by 8 additional COUNT/SUM queries (lines 246-299, re-counting channel_agents and messages a second time and scanning every blobs row in the table for COALESCE(SUM(size_bytes), 0)) plus the 4-table computers() join/sort (lines 300, 1277-1297). None of the three rows written by lifecycle::preview (channel_lifecycle, lifecycle_tickets, lifecycle_audit at lines 437-497) store, hash, or bind impact.",
+      "reproduction": "1. Populate a channel with large history (e.g., 100k messages, events, receipts, attachments, and blobs). 2. Issue concurrent writes across any organisation (message publishes, claims, heartbeats, token refreshes, or web sign-ins) while invoking POST /v1/admin/channels/{channel_id}/preview with {\"action\":\"archive\"} or {\"action\":\"purge\"}. 3. Observe all concurrent server writes queueing behind the single writer thread while lifecycle::preview holds BEGIN IMMEDIATE across all 27 channel-wide COUNT/SUM/join queries.",
+      "root_cause": "When ARCH40-002/4SS41-001/4SS42-001 offloaded retention preview/trim/policy_run evaluation to pooled WAL readers with WriterEpochGuard, lifecycle::preview was left running its entire impact calculation synchronously inside the single writer's BEGIN IMMEDIATE transaction, and impact() also duplicates three table scans already performed inside purge_inventory_estimate().",
+      "impact": "Every lifecycle preview request (archive, restore, or purge) on a large channel stalls the global single SQLite writer thread across all organisations for the full duration of 27 channel-wide scans, increasing tail latency or triggering writer-queue/request timeouts for unrelated tenants.",
+      "recommendation": "Precompute lifecycle::impact (and reuse the single-pass counts for channel_agents, messages, and combined SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM blobs) on a pooled WAL reader inside a single unchecked_transaction() in routes::lifecycle::preview before submitting the short metadata-only write (channel_lifecycle revision increment, lifecycle_tickets insert, lifecycle_audit insert) to the writer thread. If exact post-write freshness of impact is desired when no concurrent write intervened, reuse the existing WriterEpochGuard pattern from retention::preview_with_prepared; otherwise compute impact on a WAL reader right after committing the short ticket write or immediately before it using the committed phase row.",
+      "tradeoffs": "Computing informational impact counts on a WAL reader means counts reflect a consistent WAL snapshot just before or after the ticket commit rather than holding an exclusive write lock across 27 table scans; because lifecycle_tickets and lifecycle_audit only bind generation and preview_revision (not impact counts), correctness invariants are preserved while eliminating global writer stalls.",
+      "verification": "Add a unit/integration test asserting that lifecycle::preview's writer-thread transaction executes only bounded point lookups and the 3 metadata writes (or verify via SQLite profile/statement trace that COUNT/SUM impact queries run on a WAL reader connection), and confirm existing lifecycle preview response JSON fields and error precedence (404/403/409/purge_blocked) remain identical.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH49-002",
+      "title": "purge_jobs lacks an unpredicated channel_id index, causing cross-organisation full-table scans on lifecycle status and purge-operator checks",
+      "category": "performance",
+      "location": "src/server/schema/012_purge.sql:70-72, src/server/lifecycle.rs:1058-1064,1157-1163, src/server/purge.rs:282-292",
+      "evidence": "src/server/schema/012_purge.sql:55-72 creates purge_jobs with only PRIMARY KEY (job_id), partial unique index purge_jobs_one_active ON purge_jobs(channel_id) WHERE phase NOT IN ('completed', 'failed'), and purge_jobs_by_phase ON purge_jobs(phase, created_at). Migrations 013-026 add no other index on purge_jobs (023_purge_channel_indexes.sql added trim_jobs_by_channel for sibling table trim_jobs but omitted purge_jobs). Three production queries filter by channel_id = ?1 without excluding 'completed'/'failed' and therefore cannot use purge_jobs_one_active: (1) lifecycle::status (src/server/lifecycle.rs:1058-1064: SELECT ... FROM purge_jobs WHERE channel_id = ?1 ORDER BY created_at DESC, job_id DESC LIMIT 1, executed on every GET /v1/admin/channels/{channel_id}/lifecycle for open, archived, and purging channels); (2) lifecycle::purged_status (src/server/lifecycle.rs:1157-1163: SELECT ... FROM purge_jobs WHERE channel_id = ?1 AND org_id = ?2 ORDER BY created_at DESC, job_id DESC LIMIT 1); and (3) purge::is_purge_operator_for_channel (src/server/purge.rs:282-292: SELECT EXISTS(SELECT 1 FROM purge_jobs WHERE channel_id = ?1 AND org_id = ?2 AND (actor_account_id = ?3 OR second_approver_account_id = ?3))).",
+      "reproduction": "Run EXPLAIN QUERY PLAN against a migrated V26 database for the three SQL statements at src/server/lifecycle.rs:1059-1062, src/server/lifecycle.rs:1158-1162, and src/server/purge.rs:284-288. SQLite reports SCAN purge_jobs for all three and USE TEMP B-TREE FOR ORDER BY for the two lifecycle status queries.",
+      "root_cause": "The only channel_id index on purge_jobs is a partial index excluding terminal ('completed', 'failed') jobs, whereas lifecycle status and post-purge operator authorization queries deliberately inspect terminal jobs too, and migration 023 only backfilled channel_id indexes for channel_agents, trim_jobs, and approvals.",
+      "impact": "Every GET /v1/admin/channels/{channel_id}/lifecycle request (for live, archived, purging, or purged channels) performs an O(N) full-table scan over all organisations' historical purge_jobs rows (plus a temp B-tree sort), scaling linearly with total historical purges across tenants.",
+      "recommendation": "Add a forward migration (schema 027) creating CREATE INDEX purge_jobs_by_channel ON purge_jobs(channel_id, created_at DESC, job_id DESC); and validate it in src/server/migrate.rs so all three queries become O(log N) index seeks with zero TEMP B-TREE sort.",
+      "tradeoffs": "Minimal write overhead on purge_jobs inserts (which are rare administrative events) and negligible storage overhead in exchange for eliminating cross-org full-table scans and temp sorts on every lifecycle status poll.",
+      "verification": "Add an EXPLAIN QUERY PLAN regression test in src/server/lifecycle.rs or src/server/purge.rs asserting that lifecycle::status, lifecycle::purged_status, and purge::is_purge_operator_for_channel all use SEARCH purge_jobs USING INDEX purge_jobs_by_channel with no SCAN purge_jobs and no USE TEMP B-TREE FOR ORDER BY.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH49-003",
+      "title": "sessions::new_challenge and begin_session/sessions::replace execute 2-3 separate autocommit synchronous=FULL fsyncs on the single server writer thread and split session replacement across transactions",
+      "category": "performance",
+      "location": "src/server/web/sessions.rs:299-370,462-498, src/server/web/api.rs:188-206,373-387,437-445,1203-1212,1487-1505, src/server/db.rs:78",
+      "evidence": "The server writer connection configures PRAGMA synchronous = FULL (src/server/db.rs:78), so each autocommit DML statement that modifies rows performs a synchronous fsync on the single writer thread. (1) sessions::new_challenge (src/server/web/sessions.rs:334-370) executes three separate autocommit DML statements directly on connection without BEGIN IMMEDIATE: PRUNE_EXPIRED_CHALLENGES_SQL (line 341), the overflow cap DELETE ... WHERE rowid IN (SELECT rowid FROM passkey_challenges WHERE account_id IS ?1 ORDER BY rowid DESC LIMIT -1 OFFSET ?2) (lines 348-353, which also scans up to 4,095 passkey_challenges_by_account index entries on every unauthenticated sign-in/start once active challenges approach MAX_SIGN_IN_CHALLENGES = 4096), and INSERT INTO passkey_challenges (lines 354-365). It is called on the writer thread by unauthenticated POST /web/api/sign-in/start (api.rs:437-445, 60 req/min/IP), join/start (api.rs:373-387 via start_registration at sessions.rs:462-498, which also runs 3 reads + 3 autocommit writes with no transaction), passkeys/start (api.rs:1203-1212), and approvals/{id}/start (api.rs:1487-1505). (2) begin_session (src/server/web/api.rs:188-206), used by open_link, join_finish, sign_in, join_password, sign_in_password, and add_passkey, commits work(connection, now) in one transaction (fsync #1) and then invokes sessions::replace (src/server/web/sessions.rs:306-320), which executes two more separate autocommit UPDATE web_sessions statements (SET replaced_by = ?1 at lines 313-319 and sign_out SET revoked_at = ?1 at lines 302-305 — fsyncs #2 and #3) outside any transaction.",
+      "reproduction": "1. Send repeated POST /web/api/sign-in/start requests (or join/start, passkeys/start, approvals/{id}/start) while expired or overflow challenges exist and trace SQLite commit/fsync counts on the writer connection: up to 3 separate commits/fsyncs occur per call. 2. Sign in or add a passkey from a browser that already holds a session cookie: begin_session performs 3 separate commits/fsyncs on the writer thread (new session transaction + replaced_by UPDATE + revoked_at UPDATE). 3. If the process crashes or an error occurs between work() and sessions::replace() or between the two UPDATEs in replace(), the old session remains active or has replaced_by set with revoked_at IS NULL.",
+      "root_cause": "sessions::new_challenge and sessions::replace operate directly on &mut Connection in autocommit mode instead of sharing a single BEGIN IMMEDIATE transaction (the same pattern fixed in ARCH48-003 for approvals::record), and sessions::replace splits two updates to the same web_sessions row across two statements instead of one.",
+      "impact": "Multiplies synchronous=FULL fsync latency by up to 3x on the single global server writer thread for unauthenticated passkey sign-in starts and browser re-authentications, increasing contention with all other server writes; additionally makes replacing an existing browser session non-atomic across three separate commits.",
+      "recommendation": "Wrap start_registration and new_challenge in a single BEGIN IMMEDIATE transaction (matching approvals::record and create_link), and cap the overflow DELETE with a bounded LIMIT (e.g., LIMIT 100 OFFSET ?2 or a single COUNT/oldest-rowid prune). For begin_session/sessions::replace, pass Option<&[u8; 32]> (the replaced session hash) into the transaction that creates the new session (or run one BEGIN IMMEDIATE around work + replacement) and merge replaced_by and revoked_at into a single UPDATE web_sessions statement.",
+      "tradeoffs": "Wrapping these short statements in a single BEGIN IMMEDIATE transaction strictly reduces total writer lock hold time and disk fsyncs with no API or schema changes; merging replace into the session-creation transaction also makes session replacement atomic.",
+      "verification": "Add writer-level tests verifying that new_challenge, start_registration, and begin_session with a replaced cookie each increment SQLite's PRAGMA data_version / commit count at most once per call and that replaced_by and revoked_at are updated atomically in the same transaction as the new web_sessions row.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All Round 48 architecture/performance fixes (ARCH48-001 through ARCH48-004) and Cycle 1 concurrency/performance/build fixes (CONC-01..04, PERF-01..04, TEST-01, BUILD-01, PQ-074) are cleanly implemented and verified directly in code.",
+    "Clear single-writer + pooled-WAL-reader separation on the server (src/server/db.rs, src/server/mod.rs): bounded writer queue (WRITER_QUEUE = 128), Readers pool (IDLE_READERS = 8), WAL-reader precomputation with O(1) PRAGMA data_version + atomic write_epoch CAS for retention previews/trims/policy runs (src/server/retention.rs), and bounded background purge/trim batching with keyset cursors.",
+    "Strict local daemon isolation: IPC Attendants pools capped at MAX_SLOW_CLIENTS = 32 and MAX_CALLS = 128 via Seat (src/service.rs), dedicated FilePool (4 threads, queue 16, 2 import copies in src/file_io.rs), four per-profile worker threads separating slow uploads/downloads/history retrievals from control-plane/hint streams (src/workers.rs), and HTTP keep-alive connection pooling (src/client/http.rs).",
+    "Clean dependency hygiene (deny.toml with documented advisories and allowlisted licenses), pinned Rust toolchain and SHA-pinned release workflow actions (.github/workflows/release.yml, preview.yml), and reproducible verify.py checks including web/dist drift detection."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/schema/001..026 & src/server/migrate.rs",
+      "depth": "full",
+      "note": "Read all 26 server schema migrations and migration validator. Verified ARCH48-001 (026_query_plan_indexes.sql:5-7, migrate.rs:795-805), ARCH48-002 (026_query_plan_indexes.sql:9-15), ARCH48-003 (026_query_plan_indexes.sql:17-18). Identified missing unpredicated purge_jobs(channel_id) index (ARCH49-002)."
+    },
+    {
+      "module": "src/server/lifecycle.rs & src/server/routes/lifecycle.rs",
+      "depth": "full",
+      "note": "Read full lifecycle module and routes. Identified 27 channel-wide COUNT/SUM/join queries inside BEGIN IMMEDIATE in lifecycle::preview (ARCH49-001) and unindexed purge_jobs scans in lifecycle::status (lines 1058-1064) and lifecycle::purged_status (lines 1157-1163) (ARCH49-002)."
+    },
+    {
+      "module": "src/server/web/sessions.rs, src/server/web/api.rs, src/server/web/passwords.rs, src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read browser auth, session, passkey, password, and SSE live() paths. Verified PERF-03/WT-06/ARCH3-004 (web/api.rs:1512-1607) and PQ-074 (web/passwords.rs:590-652). Identified multi-fsync autocommit writes and non-atomic session replacement in sessions::new_challenge and begin_session/sessions::replace (ARCH49-003)."
+    },
+    {
+      "module": "src/server/db.rs, src/server/mod.rs, src/server/http.rs, src/server/auth/extractor.rs, src/server/auth/tokens.rs",
+      "depth": "partial",
+      "note": "Audited server writer loop, Readers pool, PRAGMA settings (synchronous=FULL at db.rs:78), request timeouts/body limits/drain_unread_body, bearer token extractor, and token rotation. Verified CONC-04/3SM2-07 (server/mod.rs:582-842) and PERF-03 (db.rs:565-635)."
+    },
+    {
+      "module": "src/server/approvals.rs, src/server/stream.rs, src/server/membership.rs, src/server/tenancy.rs, src/server/coordination.rs, src/server/claims.rs",
+      "depth": "partial",
+      "note": "Verified ARCH48-001 (stream.rs:285-290, membership.rs:1218-1226), ARCH48-002 (coordination.rs:2125-2142, tenancy.rs:475-476, claims.rs:658-678), and ARCH48-003 (approvals.rs:116-163). Checked coordination_view_with transaction wrapping in routes/coordination.rs:157."
+    },
+    {
+      "module": "src/server/purge.rs, src/server/retention.rs, src/server/routes/retention.rs, src/server/transitions.rs",
+      "depth": "partial",
+      "note": "Audited purge batching/inventory keyset cursors, retention WAL-reader precomputation (prepare_preview, prepare_trim_request, WriterEpochGuard), trim batching/reclamation, and transfer commit paths. Identified unindexed purge_jobs scan in purge::is_purge_operator_for_channel (purge.rs:282-292, ARCH49-002)."
+    },
+    {
+      "module": "src/server/people.rs, src/server/sessions.rs, src/server/agents.rs, src/server/account_leave.rs, src/server/messages.rs, src/server/sync.rs, src/server/roster.rs, src/server/work.rs, src/server/uploads.rs, src/server/routes/uploads.rs, src/server/routes/channels.rs, src/server/limiter.rs, src/server/duties.rs",
+      "depth": "partial",
+      "note": "Inspected hot-path queries, bounded limits, rate limiters, upload lock/staging, and route dispatch to verify no blocking I/O on async tasks or unbounded memory growth."
+    },
+    {
+      "module": "src/service.rs, src/workers.rs, src/file_io.rs, src/ipc/mod.rs, src/ipc/unix.rs, src/client/http.rs, src/client/ws.rs, src/messages.rs, src/journal.rs, src/schema.sql, src/schema_020.sql, src/schema_021.sql, src/legacy/adapter.rs, src/retention.rs, src/backup.rs",
+      "depth": "partial",
+      "note": "Verified CONC-01 (ipc/unix.rs:41-66, service.rs:1596-1790), CONC-02/LC-004 (file_io.rs:1-600), CONC-03/SYNC-007/ARCH2-002/ARCH5-003 (workers.rs:1086-1122,1268-1311), PERF-01/PQ-075/PQ-083 (schema_020.sql), PERF-02 (client/http.rs:64-121), PERF-04 (service.rs:1244-1255, legacy/adapter.rs:664-715), and deferred ARCH-01 (service.rs now 46,158 lines)."
+    },
+    {
+      "module": "docs/audit/bench.py, scripts/verify.py, Cargo.toml, deny.toml, web/package.json, .github/workflows/preview.yml, .github/workflows/release.yml",
+      "depth": "full",
+      "note": "Verified ARCH48-004 (bench.py:34-61,74-77,88-90,154-161,172-185), TEST-01 (verify.py:13-72), and BUILD-01 (release.yml/preview.yml pinned toolchain and SHA-pinned actions)."
+    },
+    {
+      "module": "src/tui/ & web/src/ & tests/",
+      "depth": "not_read",
+      "note": "Out of primary scope for 8-architecture-performance-tests (covered by TUI, web, and dedicated 8b-tests-server / 8c-tests-client passes)."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code and schema inspection across /tmp/pq-audit/neon (commit 8691f52); no commands, builds, tests, git invocations, or network calls executed per strict read-only audit rules.",
+    "Manual SQLite query-plan and index verification against all 26 server schema migrations (001_init.sql through 026_query_plan_indexes.sql) and local journal schemas (schema.sql, schema_020.sql, schema_021.sql).",
+    "Direct line-by-line verification of all prior fixed-pending-review findings in scope (ARCH48-001..004, CONC-01..04, PERF-01..04, TEST-01, BUILD-01, PQ-074)."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no runtime benchmarks (docs/audit/bench.py), live EXPLAIN QUERY PLAN executions, cargo test runs, or cargo deny runs were executed.",
+    "Large monolithic files (notably src/service.rs at 46,158 lines, src/workers.rs at 11,038 lines, src/server/retention.rs at 9,309 lines, src/messages.rs at 8,444 lines) were audited selectively around architectural boundaries, concurrency primitives, polling loops, and SQL hot paths rather than read line-by-line in full.",
+    "Test suites themselves (tests/ and inline test modules) and UI rendering modules (src/tui/, web/src/) were deferred to sibling specialist passes."
+  ],
+  "release_blockers": []
+}

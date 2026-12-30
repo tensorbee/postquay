@@ -4,7 +4,7 @@
 //! disk-limit record and a measured backup recovery.
 //!
 //! The drill runs the real `postquay` and `postquay serve` binaries against a
-//! loopback synthetic issuer and disposable homes. Every message, channel,
+//! loopback server and disposable homes. Every message, channel,
 //! profile and attachment is synthetic; no real provider, keyring, host, share
 //! or network is contacted. The drill is Linux-only; native macOS and Windows
 //! evidence is deferred to F-065. It re-execs itself inside `dbus-run-session`
@@ -18,7 +18,6 @@ mod support;
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -27,8 +26,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
-use support::server::{TestServer, post, private_tempdir, wait_until_ready};
+use support::server::{TestServer, invite, invite_link, post, private_tempdir, wait_until_ready};
 use uuid::Uuid;
 
 const ENV_MARKER: &str = "POSTQUAY_DRILL_DISPOSABLE_SECRET_SERVICE";
@@ -71,7 +69,7 @@ fn twenty_five_channels_two_profiles() {
         if !tools_available() {
             // S11-R6: a skip is recorded pending, never passed. The tools are
             // present on this machine, so this path is not taken here.
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             eprintln!("the drill is recorded pending, never passed");
             return;
         }
@@ -131,6 +129,11 @@ fn run_stdin(home: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Output {
         .take()
         .expect("stdin")
         .write_all(input)
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait for postquay")
 }
@@ -187,15 +190,23 @@ impl UploadLauncher {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         command.process_group(0);
-        let mut child = command.spawn().expect("spawn upload launcher");
-        child
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let mut launcher = Self {
+            child: command.spawn().expect("spawn upload launcher"),
+            output: Arc::clone(&output),
+            reader: None,
+        };
+        if let Err(error) = launcher
+            .child
             .stdin
             .take()
             .expect("launcher stdin")
             .write_all(input)
-            .expect("write launcher stdin");
-        let mut stdout = child.stdout.take().expect("launcher stdout");
-        let output = Arc::new(Mutex::new(Vec::new()));
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("write launcher stdin: {error}");
+        }
+        let mut stdout = launcher.child.stdout.take().expect("launcher stdout");
         let buffer = Arc::clone(&output);
         let reader = thread::spawn(move || {
             let mut chunk = [0u8; 4096];
@@ -211,11 +222,8 @@ impl UploadLauncher {
                 }
             }
         });
-        Self {
-            child,
-            output,
-            reader: Some(reader),
-        }
+        launcher.reader = Some(reader);
+        launcher
     }
 
     fn wait_json(&mut self, timeout: Duration) -> Value {
@@ -236,10 +244,12 @@ impl UploadLauncher {
 
 impl Drop for UploadLauncher {
     fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            unsafe {
-                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-            }
+        // Because `self.child` is never reaped prior to `Drop`, its PGID is
+        // still pinned; unconditionally signal the process group before
+        // `wait()` so a surviving `sleep 300` descendant cannot hang
+        // `reader.join()` after `session launch` exits (TESTA42-001).
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
         }
         let _ = self.child.wait();
         if let Some(reader) = self.reader.take() {
@@ -271,7 +281,7 @@ impl ServiceGuard {
     }
 
     fn wait_ready(&self) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let output = run(&self.home, &["service", "status"]);
             if envelope(&output)["data"]["state"].as_str() == Some("running") {
@@ -286,7 +296,7 @@ impl ServiceGuard {
 
     fn stop(mut self) {
         let _ = run(&self.home, &["service", "stop"]);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
@@ -305,7 +315,7 @@ impl Drop for ServiceGuard {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = run(&self.home, &["service", "stop"]);
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 match self.child.try_wait() {
                     Ok(Some(_)) => return,
@@ -325,13 +335,12 @@ fn login(home: &Path, profile: &str, origin: &str) -> Value {
     let output = run(
         home,
         &[
-            "login",
+            "connect",
+            &invite_link(origin, "synthetic-subject"),
             "--profile",
             profile,
-            "--origin",
-            origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     let value = envelope(&output);
@@ -449,6 +458,9 @@ fn local_upload_state(home: &Path, channel_id: &str) -> String {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .expect("open local journal read-only");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
     let outbox: Vec<(String, String)> = connection
         .prepare("SELECT channel_id, state FROM outbox")
         .and_then(|mut statement| {
@@ -499,6 +511,9 @@ fn server_upload_state(database: &Path, channel_id: &str) -> String {
     let connection =
         rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("open server database read-only");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
     let rows: Vec<(String, i64, i64)> = connection
         .prepare("SELECT state, durable_offset, size_bytes FROM uploads WHERE channel_id = ?1")
         .and_then(|mut statement| {
@@ -675,34 +690,44 @@ fn start_keyring() {
 fn run_drill() {
     start_keyring();
 
-    let issuer = TestIssuer::start();
     let server_dir = private_tempdir();
     let data_dir = server_dir.path().join("server-data");
     let config = server_dir.path().join("server.toml");
-    // The public origin must match the loopback origin the profiles sign in to,
-    // so an invitation minted by the server carries the same origin.
-    let port = {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-        listener.local_addr().expect("local address").port()
-    };
+    // Bind on an ephemeral loopback port, then record the bound origin in
+    // server_settings so invitations carry the exact origin without a port race.
     let text = format!(
-        "public_origin = \"http://127.0.0.1:{port}\"\n\
-         [server]\nlisten = \"127.0.0.1:{port}\"\ndata_dir = '{}'\n\
-         [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-         allow_loopback_issuer = true\ndevice_code = true\n\
+        "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n\
+         [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-         bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"{BOOTSTRAP_SUBJECT}\"\n",
+         admin = \"{BOOTSTRAP_SUBJECT}\"\n",
         data_dir.display(),
-        issuer.issuer(),
-        issuer.issuer()
     );
     fs::write(&config, text).expect("write server config");
     let server = TestServer::start(&config, server_dir);
     wait_until_ready(server.address);
-    assert_eq!(server.address.port(), port, "the reserved port was taken");
-    let origin = format!("http://127.0.0.1:{port}");
+    let origin = format!("http://{}", server.address);
+    // Pin the bound address and public_origin in server.toml so restarts keep
+    // the exact port without any initial bind-and-drop race.
+    let pinned = fs::read_to_string(&config)
+        .expect("read server.toml")
+        .replace(
+            "listen = \"127.0.0.1:0\"",
+            &format!("listen = \"{}\"", server.address),
+        );
+    fs::write(&config, format!("public_origin = \"{origin}\"\n{pinned}")).expect("pin server.toml");
     let database = data_dir.join("server.sqlite3");
+    {
+        let db = rusqlite::Connection::open(&database).expect("server db");
+        db.busy_timeout(Duration::from_secs(5))
+            .expect("busy timeout");
+        db.execute(
+            "INSERT OR REPLACE INTO server_settings (name, value, updated_at)
+             VALUES ('public_origin', ?1, '2026-01-01T00:00:00Z')",
+            rusqlite::params![&origin],
+        )
+        .expect("public_origin");
+    }
 
     let home = private_tempdir();
     let daemon = ServiceGuard::start(home.path());
@@ -785,15 +810,11 @@ fn run_drill() {
     // address one. The other profile joins the same account as `builder`; this
     // is one remote channel with two members, not a new channel.
     let admin_token = {
-        let token = issuer.browser_token(BOOTSTRAP_SUBJECT, "drill-admin");
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "drill-admin",
-                "organisation_id": ORG,
+                "invite": invite(server.address, BOOTSTRAP_SUBJECT, ORG),
                 "device": {"hostname_label": "drill-admin", "platform": "linux"},
             }),
             None,
@@ -955,18 +976,22 @@ fn run_drill() {
             "healthy channels stopped serving under transfer load: {running}"
         );
         let tui_ms = measure_tui_snapshot(home.path());
+        // Only what was measured while the transfer still ran counts.
+        if server_message_count(&database, &beta_id) > 0 {
+            break;
+        }
         service_status = service_status.max(service_ms);
         channel_list = channel_list.max(list_ms);
         tui_snapshot = tui_snapshot.max(tui_ms);
         samples += 1;
-        if server_message_count(&database, &beta_id) > 0
-            || samples >= 5
-            || started.elapsed() >= Duration::from_secs(60)
-        {
+        if samples >= 5 || started.elapsed() >= Duration::from_secs(60) {
             break;
         }
     }
-    assert!(samples >= 1);
+    assert!(
+        samples >= 1,
+        "the transfer ended before anything was measured beside it"
+    );
     let within_target =
         service_status <= TARGET_MS && channel_list <= TARGET_MS && tui_snapshot <= TARGET_MS;
 
@@ -1189,6 +1214,11 @@ fn run_drill() {
         .find(|check| check["name"].as_str() == Some("disk_headroom"))
         .expect("disk_headroom check");
     assert_eq!(disk_headroom["ok"].as_bool(), Some(true));
+    let limits = "alert at 70%, bulk uploads refused with insufficient_storage at 85%";
+    assert!(
+        disk_headroom.to_string().contains(limits),
+        "{disk_headroom}"
+    );
     let disk_limit = json!({
         "alert_percent": 70,
         "refuse_percent": 85,
@@ -1284,7 +1314,6 @@ fn run_drill() {
         home.path().to_str().expect("home"),
         data_dir.to_str().expect("data dir"),
         &origin,
-        issuer.issuer(),
         &admin_token,
         AGENT,
         OTHER_AGENT,

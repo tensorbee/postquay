@@ -1,0 +1,413 @@
+{
+ "summary": "Two findings, both about keeping data that should not be deleted. A legal hold does not stop a channel purge that was requested before the hold was set (P3), and an absurdly large retention period is accepted but counts as already over (P4). Every earlier fix in this area that I checked is present in the code; I found none that is wrong or incomplete. Everything here rests on reading; nothing was run.",
+ "findings": [
+  {
+   "id": "4SS23-001",
+   "title": "A legal hold does not stop a channel deletion that was already requested",
+   "category": "data deletion / legal hold",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/purge.rs:1394 (step), src/server/purge.rs:549, src/server/db.rs:1294-1298, src/server/mod.rs (purge worker started at server start)",
+   "evidence": "The server reads lifecycle.legal_hold only when a purge is previewed (lifecycle.rs:436) and requested (purge.rs:549). `purge::step(connection, job_id, now)` has no access to the setting, and the writer calls it without one (db.rs:1296). A search for legal_hold in src/server finds no other check on the purge path: not in step, drain_clear, run_job or worker. The worker retries every job that is not completed, also a failed one, at each server start. A history trim does check: db.rs passes `lifecycle.legal_hold` to `trim_step`, and `retire_batch` then skips every thread. deploy/server.toml.template says that a global legal hold 'refuses every purge'.",
+   "reproduction": "Derived from the code, not run. 1. Archive a channel and let the restore deadline pass. 2. Hold a backup lease (maintenance/lease-x.json, unexpired), as a running backup does, and request the approved purge. The job waits in `draining`; nothing is deleted yet. A job that ended as `failed` before or during `deleting` works as well. 3. Set legal_hold = true and restart the server, which is the only way to apply the setting. 4. When the lease ends, drain_clear moves the job to `inventory`, `step` goes through `deleting`, and all messages and files are gone. tests/server_purge.rs::a_restart_resumes_deleting_without_a_second_tombstone already shows the same waiting and restart, without the hold.",
+   "root_cause": "The hold is treated as a condition for accepting a purge, not for carrying it out. The later trim job got the check before each batch, and the purge job did not.",
+   "impact": "An administrator who sets the hold while a purge waits for a backup (up to six hours) or has failed loses the content the hold was meant to keep. It cannot be undone, and the restart that applies the hold is itself what starts a failed job again. The usual purge ends within seconds, so the window is small.",
+   "recommendation": "Pass lifecycle.legal_hold to purge::step. While it is set, do not advance a job in requested, revoking, draining, inventory or deleting, and do not delete its files: report `waiting_on: legal_hold` and look again at the next start. Also check it before DeleteFiles in run_job. Say in the configuration comment and docs/removal.md that a purge under way pauses.",
+   "tradeoffs": "The channel stays in `purging`, unreadable and not restorable, until the hold ends; what was already deleted stays deleted. The worker must leave such a job alone instead of repeating its step every 250 ms.",
+   "verification": "Extend tests/server_purge.rs: hold a lease, request a purge, wait for `draining`, restart with legal_hold = true, remove the lease, and check that messages and files remain and the job names the hold. Restart without the hold and check that it completes. Repeat with a job in `failed` whose checkpoint is `deleting`."
+  },
+  {
+   "id": "4SS23-002",
+   "title": "A very large retention or restore period is accepted and then counts as already over",
+   "category": "configuration / data deletion",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/config.rs:333-343, src/server/lifecycle.rs:352-372 and 442, src/server/purge.rs (earliest_purge_at check in the request), src/server/events.rs:218",
+   "evidence": "config.rs sets a minimum for restore_window_seconds and no maximum for it or for retention_seconds. `retention_until` adds the seconds to the archive time and formats the result with `{year:04}`, which gives five digits from the year 10000. `earliest_purge_at`, the preview and the request compare these times as text. \"12019-...\" sorts before \"2026-...\", so the limit counts as passed. `earliest_purge_at` also takes the later of the two times by text and then chooses the ordinary restore deadline.",
+   "reproduction": "By calculation, not run. Write ten years in milliseconds by mistake: retention_seconds = 315360000000. That is about 9,993 years, so a channel archived in 2026 gets a retention end in about the year 12019. `--check-config` accepts it. After the seven-day restore window, a purge preview and request are no longer refused with `purge_blocked`/`retention`. Values that end in the years 10000 to about 20260 all behave this way.",
+   "root_cause": "No upper bound on the two periods, together with comparing times as text, which holds only for years of four digits.",
+   "impact": "A retention floor that was meant to be very long protects nothing, and nothing says so. It needs an operator's mistake, and the purge still needs an administrator, the phrase and an approval.",
+   "recommendation": "Refuse both settings above a sensible maximum, for example 100 years, with a message that names the unit. That also keeps the time addition away from overflow.",
+   "tradeoffs": "A configuration with a larger value no longer starts until it is corrected. That is the wanted result, because such a value does not work now.",
+   "verification": "In config.rs, test that the maximum is accepted and one second more is refused for both settings. In lifecycle.rs, test that at the maximum a purge the day after the restore deadline is refused with reason `retention`."
+  }
+ ],
+ "strengths": [
+  "Browser changes check the session again inside the write transaction, and anything that gives access also needs a recent sign-in there.",
+  "Approvals are bound to a digest of the exact action and used up in the same transaction as the action.",
+  "Trim jobs check the policy, the person, the channel generation and each thread again before every batch.",
+  "A restore ends browsers, links, approvals and tickets, and pauses standing deletion policies.",
+  "Message text reaches the page only as text, attachments are always downloads with a cleaned name, and the page has a strict content policy with a fresh nonce."
+ ],
+ "coverage": [
+  {
+   "module": "4SS22-001",
+   "depth": "full",
+   "note": "Confirmed in code: api.rs::remove_person calls tenancy::delete_member_if, which asks sessions::goes_on in the same transaction. The test holds the write lock, signs the browser out and expects 401 for DELETE on a person; without the check the unknown person would give 404, so it can fail."
+  },
+  {
+   "module": "WT22-01",
+   "depth": "full",
+   "note": "Same fix and test as 4SS22-001."
+  },
+  {
+   "module": "4SS21-001",
+   "depth": "full",
+   "note": "Confirmed: goes_on runs inside the transaction for rename, change_person, remove_person, remove_computer, remove_key and remove_passkey. The test now covers six requests, each able to fail."
+  },
+  {
+   "module": "4SS20-001",
+   "depth": "full",
+   "note": "Confirmed: record_policy_job_outcome changes the policy only if last_job_id matches and granted_at is not later than the job; a job without pending items no longer needs its grantor. The test sets a newer grant and checks that no pause and no audit row appear, for both sources."
+  },
+  {
+   "module": "4SS20-002",
+   "depth": "full",
+   "note": "Confirmed: require_active_member reads the revoked device and organisation grant in the transaction. The test expects DeviceRevoked."
+  },
+  {
+   "module": "4SS19-001",
+   "depth": "full",
+   "note": "Confirmed: fail_trim_job marks pending items skipped for operator_revoked. The test for 4SS20-001 checks the reason after the job is taken up again."
+  },
+  {
+   "module": "4SS18-001",
+   "depth": "full",
+   "note": "Confirmed: redeem_invite removes the old device credentials. Regression test located, not read."
+  },
+  {
+   "module": "4SS18-002",
+   "depth": "full",
+   "note": "Confirmed: add_member reads the stored kind and date back. Regression test located, not read."
+  },
+  {
+   "module": "4SS17-001",
+   "depth": "full",
+   "note": "Confirmed in passwords.rs: the refusal depends on the typed name. Test located, not read."
+  },
+  {
+   "module": "4SS17-002",
+   "depth": "full",
+   "note": "Confirmed: an attempt is counted before the slow check and given back if it was no guess. No test of its own, as recorded."
+  },
+  {
+   "module": "4SS16-001",
+   "depth": "full",
+   "note": "The decision to document it is stated under Limits in docs/hld/17-keys-and-web-app.md and matches the code. The reason is acceptable."
+  },
+  {
+   "module": "4SS16-002",
+   "depth": "full",
+   "note": "Confirmed: names are folded by one rule before counting. Test located, not read."
+  },
+  {
+   "module": "4SS15-001",
+   "depth": "full",
+   "note": "Confirmed: still_recent is asked again in the transaction for links, keys, people and added rights. The test holds the write lock and ages the sign-in; it can fail."
+  },
+  {
+   "module": "4SS15-002",
+   "depth": "full",
+   "note": "Confirmed with 4SS16-002."
+  },
+  {
+   "module": "4SS14-001",
+   "depth": "full",
+   "note": "Confirmed: limiter::source turns an IPv4 address in IPv6 form into its plain form before the loopback check. Test located, not read."
+  },
+  {
+   "module": "4SS13-001",
+   "depth": "full",
+   "note": "Confirmed: a reader answers first for invites, keys, renewal and sign-out. The test holds the write lock while it expects the refusals, so it can fail."
+  },
+  {
+   "module": "4SS12-001",
+   "depth": "full",
+   "note": "Confirmed: sweep_plan takes from an archive only blobs whose message was retired, and leaves a purging channel alone. The test covers archived, purging and open."
+  },
+  {
+   "module": "4SS11-001",
+   "depth": "full",
+   "note": "Confirmed: remove_expired covers script-key secrets. Test located, not read."
+  },
+  {
+   "module": "4SS11-002",
+   "depth": "full",
+   "note": "Confirmed: list_keys shows a key ended by reuse as ended."
+  },
+  {
+   "module": "4SS11-003",
+   "depth": "full",
+   "note": "Confirmed: a new browser sign-in ends the session it replaces."
+  },
+  {
+   "module": "4SS10-001",
+   "depth": "full",
+   "note": "Confirmed: giving administrator rights needs still_recent."
+  },
+  {
+   "module": "4SS10-002",
+   "depth": "full",
+   "note": "Confirmed: remove_expired runs with a renewal and is bounded. Test located, not read."
+  },
+  {
+   "module": "4SS10-003",
+   "depth": "full",
+   "note": "Confirmed: join_with_password ends browsers and computer links. Test located, not read."
+  },
+  {
+   "module": "4SS9-001",
+   "depth": "full",
+   "note": "Confirmed: MAX_INCOMING is 4 KiB and data ends the socket. Test located, not read."
+  },
+  {
+   "module": "4SS9-002",
+   "depth": "full",
+   "note": "Confirmed with 4SS15-001."
+  },
+  {
+   "module": "4SS9-003",
+   "depth": "full",
+   "note": "Confirmed: require_human_member in purge preview, approval and request. Test located, not read."
+  },
+  {
+   "module": "4SS8-001",
+   "depth": "full",
+   "note": "Confirmed: end_computer_links on removal of a passkey and sign-out of a browser. Test located, not read."
+  },
+  {
+   "module": "4SS8-002",
+   "depth": "full",
+   "note": "Confirmed: retire_batch requires expires_at later than now. The test includes this change of the policy."
+  },
+  {
+   "module": "4SS8-003",
+   "depth": "full",
+   "note": "Confirmed: both device lists require a row in device_org_grants."
+  },
+  {
+   "module": "4SS7-001",
+   "depth": "full",
+   "note": "Confirmed: the pause reason is kept with COALESCE. The test checks it for each change."
+  },
+  {
+   "module": "4SS7-002",
+   "depth": "full",
+   "note": "Confirmed: the job compares its cutoff with the current minimum age. The test includes it."
+  },
+  {
+   "module": "4SS7-003",
+   "depth": "full",
+   "note": "Confirmed: sweep_plan clears name and checksum of uploads of retired messages. Test located, not read."
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "full",
+   "note": "Confirmed in change_password. Test located, not read."
+  },
+  {
+   "module": "4SS6-001",
+   "depth": "full",
+   "note": "Confirmed: pending items are skipped once the policy ended, and a failed job can be cancelled unless a restore replaced it. Both tests read and able to fail."
+  },
+  {
+   "module": "4SS6-002",
+   "depth": "full",
+   "note": "Confirmed in backup.rs: a restore pauses every enabled policy, skips pending trim items and uses up tickets. Test located, not read."
+  },
+  {
+   "module": "4SS6-003",
+   "depth": "full",
+   "note": "Confirmed in limiter.rs and passwords.rs. Tests located, not read."
+  },
+  {
+   "module": "4SS6-004",
+   "depth": "full",
+   "note": "Confirmed: POLICY_DEFAULT_MIN_AGE_SECONDS is 7,776,000 (90 days)."
+  },
+  {
+   "module": "4SS6-005",
+   "depth": "full",
+   "note": "Confirmed: trim_files_done clears name and checksum for handled and deferred files. Test read for the handled case."
+  },
+  {
+   "module": "4SS3-001",
+   "depth": "full",
+   "note": "Confirmed: approvals are in the tables of a purge and of its revocation step."
+  },
+  {
+   "module": "4SS3-002",
+   "depth": "full",
+   "note": "Confirmed: settled_refresh and settled_logout answer from a reader. Covered by the test for 4SS13-001."
+  },
+  {
+   "module": "4SS3-003",
+   "depth": "full",
+   "note": "Confirmed: operator_qualifies looks at an administrator membership first. Test located, not read."
+  },
+  {
+   "module": "4SS2-001",
+   "depth": "full",
+   "note": "Confirmed: password attempts are counted before the slow work."
+  },
+  {
+   "module": "4SS2-002",
+   "depth": "full",
+   "note": "Confirmed: announce_early_end runs when a trim fails or is cancelled and publishes once under the next revision. The resume and failure path is in the test I read."
+  },
+  {
+   "module": "4SS2-003",
+   "depth": "full",
+   "note": "Confirmed with 4SS3-002."
+  },
+  {
+   "module": "4SS2-004",
+   "depth": "full",
+   "note": "Confirmed: every /web/api answer gets the common headers and no-store."
+  },
+  {
+   "module": "PQ-012",
+   "depth": "full",
+   "note": "Confirmed: complete_through_revision is limited to the published revision. Test read and able to fail."
+  },
+  {
+   "module": "PQ-013",
+   "depth": "full",
+   "note": "Confirmed: retirements are deleted in the transaction that writes the tombstone."
+  },
+  {
+   "module": "PQ-026",
+   "depth": "full",
+   "note": "Confirmed: the error handling through unless_absent is present."
+  },
+  {
+   "module": "PQ-029",
+   "depth": "full",
+   "note": "Confirmed: a failed trim waits for a running one and takes the next free revision. Test read and able to fail."
+  },
+  {
+   "module": "PQ-031",
+   "depth": "full",
+   "note": "Confirmed: the applied end date is the one from the approval. The test applies it 300 s later and compares."
+  },
+  {
+   "module": "PQ-040",
+   "depth": "full",
+   "note": "Confirmed: trim_cancel asks purge::job_status first, so an outsider gets 404. Test not read."
+  },
+  {
+   "module": "src/server/web/{mod,passkeys,sessions,passwords,api}.rs",
+   "depth": "full",
+   "note": "All code outside the test modules read; of the tests, only those named above."
+  },
+  {
+   "module": "src/server/auth/{extractor,config,tokens}.rs",
+   "depth": "full",
+   "note": "All code outside the test modules read; of the tests, only those named above."
+  },
+  {
+   "module": "src/server/{limiter,invitations,approvals,people,tenancy,http,account_leave,membership,lifecycle,purge,stream,config}.rs",
+   "depth": "full",
+   "note": "All code outside the test modules read; of the tests, only those named above."
+  },
+  {
+   "module": "src/server/routes/{admin,org,channels,invitations,lifecycle,retention}.rs",
+   "depth": "full",
+   "note": "All code outside the test modules read; of the tests, only those named above."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "full",
+   "note": "All code outside the test modules read; of the tests, only those named above."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "Code outside the tests: membership, visible_from_seq, the thread filter and retired messages checked for both page kinds."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "partial",
+   "note": "Codes, statuses and most descriptions read; the end of the response building was not seen."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "partial",
+   "note": "Download record, stream recheck, leases and the sweep read. Reservation, chunk and completion code not read in this pass."
+  },
+  {
+   "module": "src/server/routes/uploads.rs",
+   "depth": "partial",
+   "note": "Reservation route, download, streaming, header building and rename read. Chunk and completion handlers not read."
+  },
+  {
+   "module": "src/server/routes/{messages,sessions}.rs, src/server/messages.rs",
+   "depth": "partial",
+   "note": "Read where they show what is kept after a deletion and that identity comes from the token. The rest belongs to the messaging pass."
+  },
+  {
+   "module": "src/server/{mod,db}.rs",
+   "depth": "partial",
+   "note": "Start of the workers, sweep and shutdown, and the writer's lifecycle and trim requests."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "Only the restore step for revocations, browsers, links, tickets, policies and trims."
+  },
+  {
+   "module": "src/server/schema/*.sql",
+   "depth": "partial",
+   "note": "Only the first part of 014 read, with its message and attachment delete triggers."
+  },
+  {
+   "module": "web/src (main.tsx, lib, pages, sign-in components)",
+   "depth": "full",
+   "note": "All of it except the tests, components/logo.tsx and components/ui/*. No raw HTML is inserted, nothing is kept in browser storage, and `next` accepts only this app's paths."
+  },
+  {
+   "module": "web/src/components/ui/*, web/src tests",
+   "depth": "not_read",
+   "note": "Presentation components and tests."
+  },
+  {
+   "module": "deploy/{Caddyfile.template,server.toml.template,postquay.service}",
+   "depth": "full",
+   "note": "Read. Caddy replaces the forwarded address, so the limiter's last-entry rule holds for the supported setup."
+  },
+  {
+   "module": "Cargo.toml, deny.toml, web/package.json",
+   "depth": "skimmed",
+   "note": "Direct dependencies and the ignored advisories read. No audit tool was run and the lockfiles were not checked."
+  },
+  {
+   "module": "docs/hld/17-keys-and-web-app.md, docs/retention.md, docs/removal.md",
+   "depth": "partial",
+   "note": "The first read whole; the other two read for the rules on deletion and holds, with their last parts not seen."
+  },
+  {
+   "module": "src/server/{claims,coordination,transitions,duties,work,roster,agents,sessions,events,migrate,check,fs}.rs",
+   "depth": "not_read",
+   "note": "Outside this area; only single functions looked up."
+  }
+ ],
+ "checks_run": [
+  "Read the source, tests and documents listed under coverage with cat, sed and the file reader.",
+  "Searched src, docs, deploy and tests for every use of legal_hold and for limits on retention_seconds and restore_window_seconds.",
+  "Searched web/src for raw HTML insertion, eval, browser storage and window.open: none found.",
+  "Checked this report against the keys, types and enumerations of the schema and parsed it again."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires. The two findings follow from the code and from calculation, not from an observed failure.",
+  "Regression tests marked 'located, not read' were only found by name; I cannot say whether they would fail without their fix.",
+  "No dependency audit was run and the lockfiles were not checked against advisories.",
+  "Two command outputs of the harness were cut off and saved outside the permitted folder. I did not open those files and read the sources again from the checkout."
+ ],
+ "release_blockers": []
+}

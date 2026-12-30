@@ -267,8 +267,6 @@ pub const TRANSITION_APPLY_FIELDS: &[&str] = &[
     "successor_agent_id",
     "work_ids",
     "duty_ids",
-    "lease_id",
-    "fencing",
 ];
 
 pub const INBOX_FIELDS: &[&str] = &["open", "limit", "cursor"];

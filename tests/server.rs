@@ -30,7 +30,7 @@ fn private_tempdir() -> tempfile::TempDir {
 }
 
 fn auth_section() -> &'static str {
-    "[auth]\nissuer = \"https://id.example.test\"\nclient_id = \"postquay-client\"\n"
+    "[auth]\naccess_token_ttl_seconds = 900\n"
 }
 
 fn config_text(data_dir: &Path, listen: &str) -> String {
@@ -56,20 +56,39 @@ struct Server {
 }
 
 fn start_server(config: PathBuf) -> Server {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
-        .args(["serve", "--config"])
-        .arg(&config)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the server");
-
-    let stdout = child.stdout.take().expect("server stdout");
+    struct StartGuard(Option<Child>);
+    impl Drop for StartGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take()
+                && child.try_wait().ok().flatten().is_none()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut guard = StartGuard(Some(
+        Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["serve", "--config"])
+            .arg(&config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the server"),
+    ));
+    let stdout = guard
+        .0
+        .as_mut()
+        .expect("guarded child")
+        .stdout
+        .take()
+        .expect("server stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let read = reader.read_line(&mut line).expect("read readiness line");
     if read == 0 {
+        let mut child = guard.0.take().expect("guarded child");
         let status = child.wait().expect("wait for the server");
         let mut stderr = String::new();
         if let Some(mut pipe) = child.stderr.take() {
@@ -87,7 +106,7 @@ fn start_server(config: PathBuf) -> Server {
     );
     assert_eq!(
         readiness["schema_version"].as_u64(),
-        Some(15),
+        Some(31),
         "readiness line: {readiness}"
     );
     let address: SocketAddr = readiness["listen"]
@@ -96,6 +115,7 @@ fn start_server(config: PathBuf) -> Server {
         .parse()
         .expect("socket address");
 
+    let mut child = guard.0.take().expect("guarded child");
     Server {
         stderr: child.stderr.take(),
         child,
@@ -227,6 +247,9 @@ fn assert_refused(output: &Output, exit_code: i32, code: &str) {
 
 fn journal_mode(database: &Path) -> String {
     let connection = rusqlite::Connection::open(database).expect("open database");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
     let mode: String = connection
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .expect("journal mode");
@@ -255,17 +278,6 @@ fn serve_reports_readiness_and_health() {
     let readyz: Value = serde_json::from_str(&body).expect("readyz body");
     assert_eq!(readyz["status"].as_str(), Some("ready"));
 
-    let (status, body) = get(server.address, "/v1/auth/config").expect("auth config response");
-    assert_eq!(status, 200);
-    let auth_config: Value = serde_json::from_str(&body).expect("auth config body");
-    assert_eq!(
-        auth_config["issuer"].as_str(),
-        Some("https://id.example.test")
-    );
-    assert_eq!(auth_config["client_id"].as_str(), Some("postquay-client"));
-    assert!(auth_config.get("account").is_none());
-    assert!(auth_config.get("access_token").is_none());
-
     let (status, body) = get(server.address, "/v1/session").expect("session response");
     assert_eq!(status, 401, "tenant routes require a bearer token");
     let session: Value = serde_json::from_str(&body).expect("session body");
@@ -288,23 +300,22 @@ fn serve_reports_readiness_and_health() {
 fn serve_rejects_invalid_configuration() {
     let directory = private_tempdir();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
-        .arg("serve")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run serve without a config");
-    assert_refused(&output, 2, "missing_config");
-
     let missing = directory.path().join("absent.toml");
     assert_refused(&run_serve(&missing), 2, "config_unreadable");
 
-    let no_auth = directory.path().join("no-auth.toml");
+    // A configuration from an OpenID server says what to change.
+    let openid = directory.path().join("openid.toml");
     std::fs::write(
-        &no_auth,
-        format!("[server]\ndata_dir = '{}'\n", directory.path().display()),
+        &openid,
+        format!(
+            "[server]\ndata_dir = '{}'\n[auth]\nissuer = \"https://id.example.test\"\n",
+            directory.path().display()
+        ),
     )
     .expect("write");
-    assert_refused(&run_serve(&no_auth), 2, "invalid_config");
+    let refused = run_serve(&openid);
+    assert_refused(&refused, 2, "invalid_config");
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("postquay server invite"));
 
     let malformed = directory.path().join("malformed.toml");
     std::fs::write(&malformed, "this is not toml").expect("write");
@@ -477,7 +488,7 @@ fn serve_recovers_after_abrupt_termination() {
 
     let restarted = start_server(config.clone());
     wait_until_ready(restarted.address);
-    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(15));
+    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(31));
     let (status, body) = get(restarted.address, "/readyz").expect("readyz after restart");
     assert_eq!(status, 200);
     assert!(body.contains("\"ready\""));
@@ -643,6 +654,55 @@ fn serve_sigterm_exits_cleanly() {
     assert_eq!(status.code(), Some(0), "SIGTERM clean exit: {stderr}");
 }
 
+/// The ready line promises an ordered stop, however soon the signal follows.
+#[cfg(unix)]
+#[test]
+fn a_signal_right_after_the_ready_line_still_exits_cleanly() {
+    use std::io::BufRead;
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    for _ in 0..40 {
+        let directory = private_tempdir();
+        let config = write_config(directory.path(), "127.0.0.1:0");
+        let mut child = ChildGuard(Some(
+            Command::new(env!("CARGO_BIN_EXE_postquay"))
+                .args(["serve", "--config"])
+                .arg(&config)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn"),
+        ));
+        let mut line = String::new();
+        std::io::BufReader::new(
+            child
+                .0
+                .as_mut()
+                .expect("child")
+                .stdout
+                .take()
+                .expect("stdout"),
+        )
+        .read_line(&mut line)
+        .expect("ready line");
+        assert!(line.contains("\"ready\":true"), "{line}");
+        let pid = child.0.as_ref().expect("child").id() as i32;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let status = wait_timeout(child.0.as_mut().expect("child"), WAIT)
+            .expect("server did not exit within timeout after SIGTERM");
+        child.0 = None;
+        assert_eq!(status.code(), Some(0));
+    }
+}
+
 fn run_check_config(config: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(["serve", "--config"])
@@ -670,6 +730,9 @@ fn check_item<'a>(report: &'a Value, name: &str) -> &'a Value {
 
 fn user_version(database: &Path) -> i64 {
     let connection = rusqlite::Connection::open(database).expect("open database");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
     connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user version")

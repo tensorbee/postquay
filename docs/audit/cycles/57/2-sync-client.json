@@ -1,0 +1,126 @@
+{
+  "summary": "Independent read-only audit pass 2-sync-client against commit 7e3b012 reviewed the entire remote sync/client stack (src/sync.rs, src/workers.rs, src/client/*, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, src/sync_quarantine.rs, and sync/client coordination in src/service.rs, src/bindings.rs, src/messages.rs, and src/file_io.rs). Cycle 56 fix SC56-001 (LC56-001/LC56D-002) is verified complete across src/service.rs and src/bindings.rs. The six observed-archive epoch-bump sites of Cycle 56 fix LC56-002 (LC56D-001) in src/service.rs are verified present, but its src/sync.rs change introduced one confirmed P2 regression (SC57-001): adding `AND generation < ?3` to `restored_stopped` in `sync::ingest_snapshot` made that SQL statement unconditionally unreachable dead code behind `raised` (which already updated `generation < ?3` earlier in the same transaction) and permanently wedges locally `archived` channels after a server backup restore to a pre-archive state (`quarantine_regression` lowers `channels.generation` to `server_generation` before the snapshot runs). No other defects were proven across auth/token/session serialization, HTTP/WebSocket transport, attachment streaming/uploads, retirement cursors, wake supervision, or snapshot/event ingestion.",
+  "findings": [
+    {
+      "id": "SC57-001",
+      "title": "LC56-002 regression in sync::ingest_snapshot makes restored_stopped dead SQL and permanently wedges locally archived channels after a server backup restore to a pre-archive state",
+      "category": "messaging-integrity / reliability-recovery",
+      "location": "src/sync.rs:2580-2603, src/sync.rs:2652-2685, src/sync_quarantine.rs:95-103, src/bindings.rs:278-300",
+      "evidence": "In `sync::ingest_snapshot`, the `raised` UPDATE (`src/sync.rs:2580-2603`) executes first with `WHERE channel_id = ?1 AND generation < ?3` and rewrites `observed_state = 'archived'` to `'stopped'`. Later in the same transaction, on `!page.has_more && page.phase != \"archived\"`, Cycle 56 (`LC56-002`/`LC56D-001`) changed `restored_stopped` (`src/sync.rs:2652-2685`) to `WHERE channel_id = ?1 AND observed_state = 'archived' AND generation < ?3`. Because `raised` already cleared `observed_state = 'archived'` for every row where `generation < ?3`, `restored_stopped` can match 0 rows in all non-regression executions. Worse, during backup-restore recovery (`src/sync_quarantine.rs:95-103`), `quarantine_regression` lowers `channels.generation` to `server_generation` and sets `channels.last_error = 'server_regression'` and `sync_cursors.state = 'snapshot'` while leaving `channels.observed_state = 'archived'`. When the post-regression snapshot arrives with `phase = \"open\"` and `generation = server_generation`, both `raised` and `restored_stopped` evaluate `generation < ?3` as `server_generation < server_generation` (false), leaving `observed_state = 'archived'` and `last_error = 'server_regression'` permanently.",
+      "reproduction": "1. On a running remote channel at `generation = 1`, `head_seq = 5`, take a server backup while the channel is `open`. 2. Archive the channel on the server (`generation = 2`, `head_seq = 6`, `phase = \"archived\"`) and let the client sync so local `channels` has `generation = 2`, `observed_state = 'archived'`, `desired_state = 'stopped'`. 3. Restore the server from the pre-archive backup (`generation = 1`, `head_seq = 5`, `phase = \"open\"`). 4. Run `channel start` on the client: `bindings::set_resolved_state` (`src/bindings.rs:286-300`) sets `desired_state = 'running'` while preserving `observed_state = 'archived'` specifically so sync can discover a restore. 5. Client fetches events, detects regression (`server_generation = 1 < 2`, `server_head = 5 < 6`), and `apply_regression` calls `sync_quarantine::quarantine_regression` (`src/sync_quarantine.rs:51-106`), setting `channels.generation = 1`, `channels.last_error = 'server_regression'`, and `sync_cursors.state = 'snapshot'` while leaving `observed_state = 'archived'`. 6. Client fetches the post-regression snapshot (`phase = \"open\"`, `generation = 1`, `snapshot_head = 5`, `has_more = false`). 7. `sync::ingest_snapshot` executes `raised` (`1 < 1` false) and `restored_stopped` (`1 < 1` false), commits `sync_cursors.state = 'idle'`, and never clears `observed_state = 'archived'`. Subsequent tail event polls see `generation = 1` with no `channel_restored` event.",
+      "root_cause": "To prevent an in-flight pre-archive snapshot at the same generation from overwriting local `observed_state = 'archived'` (`LC56-002`), `AND generation < ?3` was added unconditionally to `restored_stopped` (`src/sync.rs:2681`). That guard overlooks two facts: (1) `raised` (`src/sync.rs:2580-2603`) already transitioned every `generation < ?3` row out of `'archived'` earlier in the same transaction, making `AND generation < ?3` redundant/unreachable on `restored_stopped`; and (2) `quarantine_regression` (`src/sync_quarantine.rs:95-103`) lowers `channels.generation` to the restored server's `server_generation` and marks `channels.last_error = 'server_regression'` before the rebuild snapshot is fetched, so the authoritative post-regression snapshot always arrives with `page.generation == channels.generation`.",
+      "impact": "After a server backup restore to a pre-archive state, any client that had already observed the archive becomes permanently wedged with `observed_state = 'archived'` and `last_error = 'server_regression'` even though the server channel is open and snapshot recovery completed. Every agent command fails with `channel_not_open` (`src/bindings.rs:1379-1381`), `messages::barrier_for` blocks sends and queue resubmits as `stale_generation` (`src/messages.rs:2202-2204`), uploads and wakes refuse to run (`src/service.rs:22067`, `src/wake.rs:1461`), and `channel start`, `channel stop`/`start`, `sync repair`, and re-login cannot unstick the channel without either detaching and reattaching or forcing a new server archive+restore cycle.",
+      "recommendation": "In `sync::ingest_snapshot` (`src/sync.rs:2652-2685`), permit `restored_stopped` on `!page.has_more && page.phase != \"archived\"` to transition `observed_state = 'archived'` to `'stopped'` (and clear `last_error = NULL`) when `generation < ?3 OR COALESCE(last_error, '') = 'server_regression'` (matching the authoritative regression marker written by `quarantine_regression` at `src/sync_quarantine.rs:95-103`). Because an in-flight pre-archive snapshot race (`LC56-002`) has `last_error IS NULL` (not `'server_regression'`) and `generation == page.generation`, it remains blocked from erasing `'archived'`, while post-regression snapshots on restored open channels cleanly transition `'archived' -> 'stopped'`, clear `'server_regression'`, and set `drain_pending = 1` when `was_running && !channel_revoked`.",
+      "tradeoffs": "Minimal complexity with zero schema changes. The only subtle edge case is a client that observed `409 channel_not_open` without ever fetching the archive event (`generation` stayed equal to the backup's generation AND `last_seq <= backup.head_seq`), which never triggers `quarantine_regression` at all; guarding on `COALESCE(last_error, '') = 'server_regression'` strictly fixes the proven regression-recovery contract without weakening `LC56-002`'s same-generation stale-snapshot protection.",
+      "verification": "Add a unit test in `src/sync.rs` (and an integration/service test in `src/service.rs`) that: (1) ingests an archive at `generation = 2, head_seq = 6`, (2) calls `sync_quarantine::quarantine_regression` with `server_head = 5, server_generation = 1, reason = GENERATION_REGRESSION`, (3) ingests a multi-page or single-page snapshot with `phase = \"open\", generation = 1, snapshot_head = 5`, and asserts `observed_state == 'stopped'`, `desired_state == 'stopped'`, `last_error IS NULL`, and `drain_pending == 1` (when `was_running`), while keeping `sync::tests::cycle56_ingest_snapshot_preserves_archived_at_same_generation` passing.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Cycle 56 SC56-001 (LC56-001/LC56D-002) supersession fencing in `resolve_deferred` (`ChannelList`, `Session`, `ReconcileBackground`) and the purged-channel short-circuit in `bindings::adopt_remote_channel` are clean, minimal, and verified against all call sites.",
+    "Worker concurrency in `src/workers.rs` cleanly isolates four per-profile worker roles (Sync, Queue, Interactive, Stream) while serializing sign-in refresh/logout through shared `SignIn`/`TokenCache`/`SessionCache` locks and preventing stale-worker stream or auth downgrades via monotonic ranks and `is_running_sign_in`.",
+    "Attachment download and upload streaming in `src/workers.rs`, `src/client/http.rs`, and `src/file_io.rs` enforce bounded memory chunks, SHA-256 verification, symlink/FIFO protections, 200-OK range-fallback truncation, and bounded retry loops.",
+    "Inbound protocol validation in `src/sync.rs` (`parse_events_page`, `parse_snapshot_page`, `parse_retirement_feed`) and composite retirement cursor progression in `src/service.rs` reject malformed negative bounds, non-advancing cursors, and mismatched channel IDs before mutating SQLite."
+  ],
+  "coverage": [
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read full production implementation (lines 1-3900) and Cycle 54/56 unit tests (lines 7950-8084). Verified `LC56-002`/`LC56D-001` at lines 2652-2685 and identified confirmed regression `SC57-001` (`restored_stopped` dead SQL behind `raised` at lines 2580-2603 and broken post-regression recovery). Also verified earlier sync fixes (`SC51-002`, `LC51D-002`, `SC52-003`, `LC53D-002`/`SC53-001`, `SC54-001`, `SC54D-001`)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Audited all sync/client lifecycle, deferred resolution, auth/logout/revocation barriers, upload/hydration/checksum queues, stream management, and background polling/reconcile/tombstone/retirement paths (lines 1-2400, 4000-7999, 9200-10799, 15200-16000, 17200-25200). Verified `SC56-001`/`LC56-001`/`LC56D-002` at `DeferredKind::ChannelList` (18259-18307), `DeferredKind::Session` (19668-19688), and `DeferredKind::ReconcileBackground` (21401-21423). Verified all six `LC56-002`/`LC56D-001` observed-archive `sync_runtime.bump_epoch` sites: `DeferredKind::Publish` consented (18997-19000) & non-consented (19101-19108), `DeferredKind::QueueReconcile` (19285-19310), `DeferredKind::Resubmit` (19655-19657), `PendingUpload::hold`/`note_upload_end` (6124-6126, 6447-6449), and `drain_pending_revoked_holds` (7930-7932). Verified `SC52-001`/`SC52-002`/`LC55C-001`/`LC55D-001`."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Audited lifecycle state transitions, detach/reattach, purge, session validation, remote channel adoption, and channel list/roster (lines 250-450, 750-2100). Verified `SC56-001`/`LC56-001` purged-channel guard in `adopt_remote_channel` (lines 1800-1814) and traced `set_resolved_state` (lines 270-315) and `validate_session_context` (lines 1379-1381) for `SC57-001`."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read full production code and tests (lines 1-400). Verified `quarantine_regression` (lines 51-106) lowers `channels.generation` to `server_generation` and sets `last_error = 'server_regression'` while preserving `observed_state = 'archived'`, proving `SC57-001`."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-5800). Verified 4-role worker registry, shared `TokenCache`/`SessionCache` locking, upload/download streaming and Range fallback, `reconcile`, `read_published`, `read_thread`, `fetch_tombstone`/`fetch_retirements`/`fetch_events`/`fetch_snapshot`, and `ReportedFailure` auth-loss preservation (`SC45-001`, `SC47-001`, `SC48-001`, `SC49-001`, `SC51-001`, `SC52-004`)."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read full module (lines 1-489). Verified client error classification, retryable vs terminal status mapping, and URL/request helpers."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read full module (lines 1-274). Verified OS keyring / file-backed store abstraction and error mapping (`NotFound`, `Locked`, `Unavailable`)."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read full module (lines 1-2189). Verified TLS/HTTP transport, timeouts, response size limits, retry-after parsing, and streaming download/upload handling."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read full module (lines 1-860). Verified WebSocket frame bounds, ping/pong keepalive, auth close-code classification, and reconnect pacing."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-800). Verified profile persistence, `upsert_signed_in_replacing`, observed-state transitions, and `ProfileRuntime` overlay (`LC46-001`, `CLI47-001`)."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-1400). Verified daemon snapshot projection, channel/profile/queue/wake summaries, and `barrier_for(..., None)` usage."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-800). Verified attachment staging, cache metadata, spool cleanup, and retirement eviction."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-1900). Verified `WakeSupervisor`, `stop_closed`, `channel_running` (line 1461 excluding `'archived'`), and wake suppression on paused/revoked/logged-out profiles."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Audited queue scheduling, barriers, draft holding, revocation/archive helpers, and discard paths (lines 1600-1900, 2100-2560, 2950-3150). Verified `barrier_for` (`observed_state == 'archived'` -> `stale_generation` at lines 2202-2204) and `SC50-002`/`LC53-002`/`SC54-002` fixes."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "partial",
+      "note": "Audited attachment file copy, chunk reads, cache append/finalize, hashing, and `open_source_regular` (lines 220-600). Verified 200-OK Range-fallback truncation (lines 285-296) and regular-file guards."
+    },
+    {
+      "module": "src/schema_012.sql",
+      "depth": "full",
+      "note": "Read full migration (lines 1-49). Verified monotonic `channels.generation` trigger requiring `NEW.last_error = 'server_regression'` to lower generation."
+    },
+    {
+      "module": "src/server/sync.rs & src/server/retention.rs",
+      "depth": "skimmed",
+      "note": "Cross-checked server snapshot/events generation/phase semantics (`src/server/sync.rs:500-800`) and retirement feed composite cursor contract (`src/server/retention.rs:1400-1600, 2500-2800`) against client assumptions."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code-path tracing of Cycle 56 fixes SC56-001 (LC56-001/LC56D-002) and LC56-002 (LC56D-001) against /tmp/pq-audit/neon.",
+    "End-to-end static control-flow and SQLite state-transition tracing across sync ingestion, regression quarantine, snapshot rebuild, worker concurrency, auth-loss monotonicity, attachment streaming, retirement cursors, and wake supervision.",
+    "No builds, tests, git commands, or external/network commands were executed (strictly read-only audit environment)."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no cargo test, compiler checks, runtime fault injection, or live server/OS-keychain execution were performed.",
+    "Non-sync sections of src/service.rs, src/bindings.rs, and src/messages.rs outside remote sync/client/queue/lifecycle paths were not read in full."
+  ],
+  "release_blockers": []
+}

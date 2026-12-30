@@ -1,0 +1,203 @@
+{
+ "summary": "Lines 4117-13032 of src/service.rs were read in full, with the calls that lead out of them. The upload, import, cutover and history paths are in good order, and the earlier fixes that were checked are in place, except that LC21-02 does not reach quarantined messages. Three P4 findings remain: expiry overtakes the doubt about a message in flight, import-delta does not advance the cutover after a run with an unresolved reply, and the gap in LC21-02. All three were found by reading; nothing was run.",
+ "findings": [
+  {
+   "id": "LC22C-01",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "messaging integrity",
+   "title": "A queued message that expires while it is being sent is recorded as expired for good, even when its answer never comes",
+   "location": "src/messages.rs:1644 expire_queued; callers src/service.rs:5344, 6909, 8630, 13689, 18815, 18943, 21122; settling in src/service.rs:6590 settle_unanswered, 5319 stop_unanswered, 6574 record_unanswered",
+   "evidence": "expire_queued changes every row with state 'queued', may_have_arrived = 0 and a passed expires_at to 'failed'/'queue_expired' and clears its payload. No caller leaves out sync_runtime.being_sent, although queue_discard (6920), channel_detach (8203), deliver_staged and hold_profile_drafts all do. The doubt about a pass in flight is written only afterwards, and then no longer works: doubt_operation sets may_have_arrived = 1 on a row that is already 'failed', which reconciliation_entries (state IN ('queued','uncertain')) never reads, and mark_unanswered changes only rows with state = 'queued'. login_complete and the reopening of a locked key store even stop the worker first (8570 and 18811) and call expire_queued before the loop has seen that the answer is lost. The existing test an_expired_message_that_may_have_arrived_is_asked_about marks the row first and expires it afterwards, so it does not cover this order.",
+   "reproduction": "1. Send with allow_queue while offline. 2. Shortly before its 24 hours are over the profile reconnects and a queue pass (or the final publish of an upload) posts it; the server stores it but does not answer. 3. The time passes while the job is still waiting (a pass may wait 75 s and then 600 s more). 4. Anything calls expire_queued: `queue list`, a pass of another profile, or a new sign-in, which also stops the worker. The row is now failed/queue_expired. 5. The job is dropped or its worker stopped: Panicked leads to doubt_operation, or give_up to settle_unanswered; neither changes the state. Found by reading, not run. If an answer does arrive in the end (accepted or uncertain), the row is corrected.",
+   "root_cause": "Expiry works on the stored state alone, and that a message is on its way is known only in memory.",
+   "impact": "The sender reads that the message expired unsent although the recipient may have it, and nothing asks for the receipt. Sending it again makes a duplicate. It needs the expiry to fall into the time of one request whose answer is lost, so it is rare.",
+   "recommendation": "Leave rows that are being sent out of expire_queued (pass being_sent, computed at that moment), or let doubt_operation and mark_unanswered also turn a row with state 'failed' and result 'queue_expired' into 'uncertain'. The second is smaller and does not depend on the caller; the payload is not needed to ask for a receipt.",
+   "tradeoffs": "With the second way the row shows as expired for a short time before it becomes uncertain.",
+   "verification": "A test that expires a row between submitting the queue pass and settle_unanswered, and the same for UploadPhase::Publish with a dropped receiver: the row must end 'uncertain' and the profile must be due for reconciliation.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC22C-02",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "functional correctness",
+   "title": "`legacy cutover import-delta` reports a complete run but does not advance the cutover when it imports something and also meets an unresolved reply",
+   "location": "src/service.rs:10263-10276 PendingImport::poll (Commit), compared with 10014-10022 (empty plan); src/legacy/import.rs ImportPlan::report",
+   "evidence": "After the last chunk, complete_delta is called only if plan.unresolved is empty and has_more is false. When there is nothing new, the other branch calls complete_delta without looking at unresolved. The answer of the first run says success, has_more:false and complete:true (report sets complete to !has_more), but the cutover stays 'frozen'. The parity step accepts only delta_imported and parity_ok (7738-7744) and answers legacy_conflict with reason 'state'. The test an_unresolved_reply_needs_explicit_acceptance_and_is_quarantined imports the orphan and the other messages before the freeze, so its import-delta has an empty plan and does not meet this.",
+   "reproduction": "1. Attach, plan and freeze a cutover. 2. The peer writes one ordinary message and one reply whose parent is not on the share. 3. `legacy cutover import-delta`: exit 0, inserted 1, unresolved 1, has_more false, complete true. 4. `legacy cutover parity`: legacy_conflict, reason state. 5. Repeating import-delta, which now has nothing new, sets delta_imported, and parity works. Found by reading, not run.",
+   "root_cause": "Two places decide whether a delta is complete, by different rules.",
+   "impact": "The runbook (docs/legacy-protocol.md, step 3: import-delta until has_more:false, then parity) fails at step 4, and neither the answer nor the error says that the same command has to be repeated. No data is lost.",
+   "recommendation": "Call complete_delta whenever has_more is false, also with unresolved replies: parity counts them and activation asks for --accept-unresolved, so they are guarded there. Keep the batch 'partial'. Correct the sentence in docs/legacy-protocol.md line 275, which asks for a 'complete' run.",
+   "tradeoffs": "None known; the state is reached today by a second run with the same facts.",
+   "verification": "Extend the orphan test: write the orphan and a normal message after the freeze, run import-delta once, and expect parity to succeed and activation to ask for the count.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC22C-03",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "messaging integrity",
+   "title": "LC21-02 is incomplete: discarding a quarantined message does not say that it may have arrived",
+   "location": "src/messages.rs:2532-2541 discard; src/sync_quarantine.rs quarantine_rows and discard; src/cli.rs:650-657",
+   "evidence": "discard returns for a quarantined row before may_have_arrived is read, and its answer has no may_have_arrived field, so the sentence in cli.rs is not printed. quarantine_rows copies rows from outbox and held_drafts without the may_have_arrived mark. For rows that were uncertain, source_state = 'uncertain' is stored and shown by queue list, but the discard does not use it. The fix of LC21-02 follows the mark for held and queued-again messages only.",
+   "reproduction": "1. A send ends uncertain, or is queued with may_have_arrived = 1. 2. The server is restored from a backup made after it took the message, so the channel regresses and quarantine_regression moves the row. 3. `postquay queue discard ID` answers discarded, state quarantined, and nothing about a possible delivery. Found by reading, not run.",
+   "root_cause": "The quarantine is a third place for a waiting message, and the mark was added to two.",
+   "impact": "After a restore of the server a person discards the message and writes it again, although the others may have it: the case LC21-02 was about.",
+   "recommendation": "Answer may_have_arrived for a quarantined row too. source_state = 'uncertain' is enough for the uncertain ones without a schema change; for queued and held rows carry the mark over, for example in original_reason or in a column.",
+   "tradeoffs": "Carrying the mark for queued and held rows needs a place in sync_quarantine.",
+   "verification": "Extend a_discard_says_that_the_message_may_have_arrived with a quarantined row from an uncertain one and one from a marked queued one.",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Changes of a file's state happen in one short transaction with the check for a detached channel or a removed message.",
+  "Everything that can refuse a download is checked before its row says hydrating, and rows whose result could not be written are settled later.",
+  "Uploads recheck the queue, the barriers, the channel and the sign-in before every step, and a journal fault never discards a message.",
+  "changes_the_server has no default case, so a new remote command must be decided.",
+  "Each cutover step is a compare-and-set on the stored state."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs 4117-13032",
+   "depth": "full",
+   "note": "Read in pieces: hydrations, waits, uploads, checksums and evidence, dispatch_async, legacy ingest, import and cutover, remote_command, channel and history commands, the local policy run."
+  },
+  {
+   "module": "src/service.rs 425-470, 700-1160, 16845-16935, 21095-21215",
+   "depth": "partial",
+   "note": "Read to follow the calls: start, main loop, queue pass and its results."
+  },
+  {
+   "module": "src/service.rs, other lines",
+   "depth": "not_read",
+   "note": "Except single functions (deliver_staged, may_wait, release_lease_command, remote_timeout, give_up, prepare_queue_entries, apply_queue_outcomes, ask_whether_removed) and the tests named below. Others read them."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Outbox states, expiry, uploads, discard, resubmit and queue list only."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "local_preview_inner and local_policy_due only."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "detach only."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "All but most of its tests."
+  },
+  {
+   "module": "src/legacy/import.rs, src/legacy/cutover.rs, src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "build_plan, commit_chunk, report, freeze, complete_delta, close_on_detach, share_in_use, messages_on_share and the end of apply_ingest."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "is_passing, publish_message, read_published and one test."
+  },
+  {
+   "module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/spool.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Left to the other passes, apart from single lines found by search."
+  },
+  {
+   "module": "LC21-01",
+   "depth": "partial",
+   "note": "Fixed for the paths read: resume_after_break and mark_refused keep a doubted send uncertain; a_send_the_last_run_may_have_made_is_not_given_up checks both cases and can fail. A related gap in the order of expiry and doubt is LC22C-01."
+  },
+  {
+   "module": "LC21-02",
+   "depth": "partial",
+   "note": "Right for queued, held and queued-again messages. Quarantined ones are left out: LC22C-03."
+  },
+  {
+   "module": "LC21B-01",
+   "depth": "partial",
+   "note": "messages_on_share compares share_channel_id for ingest, publish and import; the Published event and apply_ingest store it. The migration and tests were not read."
+  },
+  {
+   "module": "LC21C-01",
+   "depth": "partial",
+   "note": "remote_timeout says may_have_happened, and changes_the_server lists every kind without a default. Both named tests were read and can fail."
+  },
+  {
+   "module": "LC21C-02",
+   "depth": "partial",
+   "note": "release_lease_command lets a released lease reach the server, and both named tests were read. The code of effect_resolve was not."
+  },
+  {
+   "module": "LC20-01",
+   "depth": "partial",
+   "note": "The refusal before the request is there and tested. The second check, when the answer arrives, is outside the lines read."
+  },
+  {
+   "module": "LC20B-01",
+   "depth": "partial",
+   "note": "detach accepts a detached channel with remove_cache. Its test was not read."
+  },
+  {
+   "module": "LC20B-02",
+   "depth": "partial",
+   "note": "Preview, apply, setting a policy and the scheduled run all use share_in_use; a_local_policy_stops_when_its_share_is_out_of_use was read and can fail."
+  },
+  {
+   "module": "LC19-01",
+   "depth": "partial",
+   "note": "The legacy commands use resolve_legacy_channel, and legacy_operator_refusal resolves an ambiguous name by its profile. Its tests were not read."
+  },
+  {
+   "module": "LC19-02",
+   "depth": "partial",
+   "note": "standard_id is used for launch, revoke, wake_configure and the leave preview ticket, and optional_uuid normalises the proposal."
+  },
+  {
+   "module": "LC17-01",
+   "depth": "partial",
+   "note": "being_sent is checked in send, reply, resolve, discard and detach. Expiry does not check it: LC22C-01."
+  },
+  {
+   "module": "LC12-01",
+   "depth": "partial",
+   "note": "A marked row becomes uncertain when it expires. A row marked only after it expired is lost: LC22C-01."
+  },
+  {
+   "module": "LC7-02",
+   "depth": "full",
+   "note": "The copy phase submits the remaining files when the pool has room."
+  },
+  {
+   "module": "LC-003",
+   "depth": "partial",
+   "note": "An upload ends on a lost sign-in and waits for the profile; MissingSecret also reports ReauthRequired."
+  },
+  {
+   "module": "SC20-001",
+   "depth": "partial",
+   "note": "ask_whether_removed asks for running channels only; a_running_channel_the_server_no_longer_finds_is_asked_about was read and can fail."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching with sed, awk and grep in the exported checkout. No build, test or program was run, as the brief asks."
+ ],
+ "limitations": [
+  "The findings were not reproduced by running them.",
+  "Tests named in findings.md were read only where the coverage entry says so; whether they fail without the fix was judged by reading.",
+  "review-context/changes.diff was not read.",
+  "Not reported, for a decision: a local retention policy goes on removing the local copy of a detached channel, while history retrieve is refused there until it is attached again. The documents do not say which is meant."
+ ],
+ "release_blockers": []
+}

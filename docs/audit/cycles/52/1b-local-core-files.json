@@ -1,0 +1,145 @@
+{
+  "summary": "Round 52 audit of local core files (retention, journal, bindings, spool, file_io, domain, contract, ipc/{mod,unix,windows}) and their end-to-end execution paths in service, sync, messages, attachments, sync_quarantine, legacy/adapter, and wake. All twelve prior fixed-pending-review findings in this area were verified fixed in code. One confirmed P1 durability/lifecycle-barrier defect (LC52B-001) was found: DeferredKind::LifecycleAction omits holding older-generation outbox rows on channel archive (and purge) while immediately stopping the channel via bindings::set_observed_lifecycle, leaving older-generation queued/uncertain rows in outbox where expire_queued and release_settled_uploads permanently destroy their payloads and spool files (guaranteed for attachment-bearing queued rows, which both prepare_queue_entries and resume_uploads skip).",
+  "findings": [
+    {
+      "id": "LC52B-001",
+      "title": "Channel archive (and purge) on the initiating device stops the channel without holding older-generation outbox rows, allowing expire_queued to destroy queued payloads and spool files",
+      "category": "messaging_integrity_and_durability",
+      "location": "src/service.rs:20593-20637; src/bindings.rs:1010-1065",
+      "evidence": "server::lifecycle::archive (src/server/lifecycle.rs:804-808, 868-875) increments generation = channel.generation + 1 and returns that new generation in the response body. bindings::set_observed_lifecycle (src/bindings.rs:1010-1065) documents that both archive and restore stop the channel and advance generation while 'the caller holds older queued rows separately'. In resolve_deferred (src/service.rs:20593-20637), DeferredKind::LifecycleAction calls bindings::set_observed_lifecycle(..., \"archived\", generation) for action == \"archive\" (lines 20594-20602) and action == \"purge\" (lines 20621-20632) without calling messages::hold_older_generation (unlike action == \"restore\" at lines 20612-20620 and unlike sync::ingest_events_notifying at src/sync.rs:2268-2299, which atomically holds older-generation rows on channel_archived). Because set_observed_lifecycle sets channels.desired_state = 'stopped' (src/bindings.rs:1032) with drain_pending = 0, sync::running_targets (src/sync.rs:3212) and sync::follow_up_target (src/sync.rs:3245) immediately exclude the channel, so this device never ingests the channel_archived event either. Nor does DeferredKind::LifecycleAction mark sync_runtime.reconcile_due. Even when reconciliation or startup later runs, messages::expire_queued (src/service.rs:429) and messages::expire_queued_excluding (src/service.rs:24197) execute BEFORE prepare_queue_entries, and expire_queued_with_timestamps_excluding (src/messages.rs:1998-2013) transitions any expired queued row with may_have_arrived = 0 OR incomplete upload_progress to state = 'failed', result = 'queue_expired', payload = NULL, staged_files = '[]', after which release_settled_uploads (src/service.rs:6164-6189) deletes its spool files and upload_progress. Worse, for any attachment-bearing queued outbox row, prepare_queue_entries (src/service.rs:23747-23750) skips it before checking barrier_for, and resume_uploads (src/service.rs:6247-6250) skips it because channel_running() is false, so it can never move to held_drafts and is guaranteed to be destroyed once expires_at elapses. Additionally, action == \"restore\" (src/service.rs:20604-20620) splits set_observed_lifecycle and hold_older_generation into two separate transactions, leaving the same unheld window if a crash or transient SQLite error occurs between them.",
+      "reproduction": "1. On a running remote channel at generation 1, stage a consented queued message (allow_queue: true) with an attachment (or while offline so may_have_arrived = 0) at generation 1 with a future expires_at. 2. From the same device, execute channel archive on that channel (server advances generation to 2 and returns generation: 2). 3. Observe immediately: channels has desired_state = 'stopped', observed_state = 'archived', generation = 2, while outbox still contains the generation-1 queued row and held_drafts is empty (unlike peer devices that receive channel_archived via sync::ingest_events_notifying). 4. Advance past expires_at and restart the daemon or trigger background_queue_reconcile. 5. Observe: expire_queued marks the outbox row failed/queue_expired with payload = NULL and staged_files = '[]', and release_settled_uploads deletes the spool file and upload_progress row.",
+      "root_cause": "DeferredKind::LifecycleAction in src/service.rs:20593-20637 invokes messages::hold_older_generation only in the action == \"restore\" branch (and in a separate transaction from bindings::set_observed_lifecycle), omitting it entirely from the action == \"archive\" and action == \"purge\" branches while immediately setting desired_state = 'stopped' and cutting off event sync for the channel.",
+      "impact": "Permanent loss of user-consented queued message payloads and staged attachment spool copies on the device that archives (or requests purge of) a channel once expires_at passes—including guaranteed loss for attachment-bearing queued rows even if the daemon stays online—violating F-040's lifecycle barrier guarantee that older-generation queued/uncertain rows move immediately to held_drafts (stale_generation) without expiring. Before expiry, queue list, channel status, and lifecycle/purge previews also misreport the rows as queued/uncertain instead of held, and queue resubmit cannot act on them.",
+      "recommendation": "Have bindings::set_observed_lifecycle (src/bindings.rs:1010-1065) atomically call messages::hold_older_generation_in_transaction(&transaction, channel_id, generation) inside its existing BEGIN IMMEDIATE transaction whenever generation > 0 (or provide a single atomic helper used by all three branches—archive, restore, and purge—in DeferredKind::LifecycleAction at src/service.rs:20593-20637). In addition, in prepare_queue_entries (src/service.rs:23727-23780), evaluate messages::barrier_for before skipping queued attachment rows so any already-unheld attachment-bearing row on a barred channel still transitions to held_drafts rather than waiting to expire.",
+      "tradeoffs": "Holding older-generation rows inside bindings::set_observed_lifecycle's IMMEDIATE transaction adds a bounded indexed read of outbox rows for that single channel (+channel_id = ?1) and moves any older-generation queued/uncertain rows to held_drafts in the same commit; this matches sync::ingest_events_notifying's existing atomic behavior with negligible latency overhead and eliminates split-transaction inconsistency across archive, restore, and purge.",
+      "verification": "Add unit and integration tests covering: (1) channel_archive from a device holding both text-only and attachment-bearing queued/uncertain outbox rows from the prior generation moves all of them atomically to held_drafts with reason = 'stale_generation' while preserving payload, staged_files, upload_progress, and spool files across expires_at and daemon restart; (2) channel_purge on a device that had not yet synced the archive generation likewise holds older-generation rows atomically; (3) channel_restore executes lifecycle update and hold_older_generation in a single atomic transaction.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Journal schema validation (src/journal.rs) exhaustively verifies tables, columns, indexes, and triggers through schema v21 before and after single-transaction migrations, refusing future schemas and nonempty unversioned files fail-closed.",
+    "FilePool (src/file_io.rs) strictly isolates disk I/O off the service thread with bounded queues, fd-pinned atomic temp-write/fsync/rename, symlink/reparse refusal on both Unix and Windows, and drop-guarded import accounting.",
+    "Local retention (src/retention.rs) uses deterministic SHA-256 preview digests, savepoint-isolated per-thread trims, synchronous deterministic cache-file unlinks (LC37B-001), conservative barrier protection including sync_quarantine (LC42B-003) and legacy share_in_use/messages_on_share checks, and indexed +channel_id hints.",
+    "Spool quota accounting (src/spool.rs) enforces per-channel and device bounds inside IMMEDIATE transactions, protects sync_quarantine references during unreferenced_staged sweeps (LC-009/SYNC-011), and cleanly separates temp/final paths.",
+    "IPC transport (src/ipc/{mod,unix,windows}.rs) authenticates peers (SO_PEERCRED/LOCAL_PEERCRED/GetNamedPipeClientProcessId + SID), refuses symlinks/reparse points, enforces bounded total request read deadlines on worker threads (CONC-01), and uses consistent fallback socket directories (LC-011).",
+    "Daemon startup (src/service.rs:373-465) completes all fallible SQLite checks and crash-recovery reconciliations before binding IPC, clearing manual_stop, announcing readiness, or launching workers/adapters (LC37-03/LC38-01)."
+  ],
+  "coverage": [
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1835) and targeted tests (1835-2400). Verified ARCH37-005/ARCH38-002 (+channel_id hints at lines 777-789), LC42B-003 (sync_quarantine parent protection at lines 789-793), local_preview_inner legacy share_in_use/messages_on_share guard (lines 647-662), savepoint per-thread trim_thread and outbox UNIQUE(channel_id, message_id) index coverage, and HistoryPreviewStore bounds."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-947) and targeted tests (947-1600). Verified SCHEMA_VERSION = 21, validate() coverage of V1-V21 tables/columns/indexes/triggers including schema_020 and schema_021, secure_journal_file, WAL/foreign_keys setup, and diagnose()."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2299) and targeted tests (2299-2400). Verified LC-002 (detach cache_files/remove_file gated on remove_cache, lines 562-575), LC-007 (roster origin/binding_count mapping, lines 1951-2026), LC-009/SYNC-011 (discard_pending_rows and export_pending cover sync_quarantine, lines 599-733), ARCH37-005/ARCH38-002 (+channel_id hints, lines 403-407, 610, 646), LC35D-04/LC36D-03 (set_observed_lifecycle preserves purged/detached/membership_revoked, lines 1029-1055). Traced set_observed_lifecycle callers to confirm LC52B-001."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-1184). Verified LC-009/SYNC-011 (unreferenced_staged excludes sync_quarantine references at lines 282-313), quota reservation/release/sweep atomicity, and temp/staged file path isolation."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-1736). Verified bounded FilePool queues, ImportPlace drop-guard accounting (lines 560-571), O_NOFOLLOW/reparse checks, atomic fsync+rename staging, and chunk read/hash verification."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-1998). Verified ErrorBody codes, exit codes, Envelope JSON format, and remote_pending read vs. write classification (lines 943-990)."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-469). Verified command allowlists, capability_block, and field allowlists against daemon handlers."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-203). Verified cross-platform IPC abstraction, framing limits, and state dir / reparse contracts."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-1067). Verified LC-011 (endpoint_path fallback_dirs order for service and client, lines 441-521), CONC-01 (non-resetting IO_TIMEOUT 2 s budget with READ_SLICE 100 ms, lines 43-69, 118-120), peer UID verification, and flock lock ownership."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-966). Verified DACL/SID peer authentication, reparse point refusal, named-pipe framing/timeouts, and lock handling."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Traced all execution paths out of assigned modules: startup sequence (lines 240-750, verified LC37-03/LC38-01 and LC37B-001), daemon_loop/AcceptLoop/Attendants (lines 750-1850, verified CONC-01), PendingHydration/settle_hydration/PendingUpload/resume_uploads/release_settled_uploads (lines 4300-6900), channel_start/stop/detach/reattach/bind (lines 8700-9550, verified LC40B-001), legacy/cutover/import integration (lines 10700-12450), history_preview/apply/policy/run_local_policy_due_at (lines 13600-14450), resolve_deferred LifecycleAction (lines 19900-20900, found LC52B-001), profile auth/delivery helpers (lines 21500-22100), apply_retirements_page/apply_tombstone/apply_events_page/apply_snapshot_page (lines 22730-23600, verified LC51D-002), and prepare_queue_entries/background_queue_reconcile (lines 23600-24350)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3800 covering SyncRuntime, apply_retirements, ingest_events_notifying, ingest_snapshot, insert_message, rehydrate_thread, running_targets, follow_up_target, snapshot_targets_in_progress, purge_target, and status. Verified LC40B-001 and LC51D-002 and confirmed sync::ingest_events_notifying holds older-generation rows on archive while running_targets/follow_up_target stop syncing once set_observed_lifecycle sets desired_state = 'stopped'."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3200 covering send/reply/resolve, stage_remote, upload_progress, expire_queued_with_timestamps_excluding, barrier_for, hold_draft, hold_older_generation, mark_membership_revoked, and queue queries. Verified LC35D-04/LC36D-03 and ARCH37-005/ARCH38-002 and traced LC52B-001 expiry/data-loss path."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 covering cache_file deterministic paths, quarantine_file nonce paths, orphan_cache_files, channel_cache_files, clear_channel_cache_rows, and hydration state transitions."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-605). Verified quarantine_regression, quarantine_purged, discard, and count interactions with spool and bindings."
+    },
+    {
+      "module": "src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 and 1600-2900 covering LegacyRuntime, share_in_use, messages_on_share, enqueue_publication, preflight_ingest, apply_ingest, and has_pending_publication."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Read lines 1-300 and 800-1150 verifying WakeSupervisor::stop_closed cancels pending wakes and running launchers when channels become stopped/archived/purged/detached."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "partial",
+      "note": "Read lines 200-350 and 700-1460 confirming server::lifecycle::archive and restore increment channel.generation and return the new generation in their JSON payloads."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 250-560 verifying pause_profile_channels preserves archived/purged/detached/membership_revoked channel states."
+    },
+    {
+      "module": "src/schema.sql and migrations",
+      "depth": "full",
+      "note": "Read schema.sql, schema_007.sql, schema_008.sql, schema_011.sql, schema_012.sql, schema_013.sql, schema_014.sql, schema_015.sql, schema_020.sql, schema_021.sql to verify indexes (including outbox UNIQUE(channel_id, message_id)), triggers, and journal.rs validation parity."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code review of all 10 assigned local-core files and cross-module callers in /tmp/pq-audit/neon (commit a289ad6)",
+    "Direct code verification of all 12 prior fixed-pending-review findings in this area (LC-002, LC-007, LC-009, LC-011, CONC-01, SYNC-011, LC35D-04, LC36D-03, ARCH37-005, ARCH38-002, LC37B-001, LC37-03, LC38-01, LC40B-001, LC42B-003, LC51D-002)",
+    "End-to-end SQL query, transaction boundary, index, and state-machine tracing across bindings, journal, retention, spool, file_io, ipc, sync, messages, attachments, and service"
+  ],
+  "limitations": [
+    "Read-only static audit only: no cargo build, cargo test, clippy, or runtime/platform execution on Windows or macOS was performed.",
+    "Non-assigned modules (e.g., server HTTP handlers, TUI, CLI rendering, self-update, backup/restore) were read only where execution paths crossed from the assigned core files."
+  ],
+  "release_blockers": [
+    "LC52B-001: Channel archive (and purge) on the initiating device stops the channel via bindings::set_observed_lifecycle without holding older-generation outbox rows, causing expire_queued and release_settled_uploads to permanently destroy queued message payloads and attachment spool files."
+  ]
+}

@@ -1,0 +1,462 @@
+{
+  "summary": "Specialist pass 3-server-messaging reviewed commit b1be06b1262439b4178ba4809d6426bcce320437. I found eight P1 and nine P2 defects through static execution-path analysis. The most serious risks are false acceptance of queued messages, incorrect immutable sender attribution, incomplete thread-wide execution fencing, and authority or consent surviving changes that should invalidate it. I recommend holding release pending resolution of the P1 findings. The review was read-only. No product, build, migration, integration test or benchmark was run.",
+  "findings": [
+    {
+      "id": "3SM-01",
+      "title": "An unrelated operation receipt can silently discard a queued message",
+      "category": "Messaging integrity and retry recovery",
+      "location": "src/server/messages.rs:728-749 receipt; src/server/schema/014_retention_jobs.sql:119-129; src/server/routes/messages.rs:91-110; src/workers.rs:4065-4082 fetch_operation, 4273-4281 queue_reconcile; src/service.rs:18977-18994 apply_queue_outcomes; src/messages.rs:1079-1095 mark_accepted, 1249-1262 queue_entry",
+      "evidence": "Publishing and the outbox use the composite identity of channel, sender and operation. Receipt lookup instead selects the earliest matching operation across the account's organisation. The worker ignores its channel argument, and reconciliation accepts the returned sequence without comparing the returned message ID to the staged message. The journal then clears the replay payload. The normal direct-send response check does not protect this reconciliation path.",
+      "reproduction": "Use two device journals for the same account and organisation. Commit operation U in channel A. On the other device, stage a different message with U in channel B while offline with queuing enabled. Reconnect the second device. Its receipt lookup finds A, suppresses the POST for B and marks B accepted.",
+      "root_cause": "The recovery protocol discards parts of the idempotency key used by both persistence layers.",
+      "impact": "A message can disappear without reaching its intended channel while the sender sees an accepted result. The stored replay payload is cleared, preventing ordinary retry recovery.",
+      "recommendation": "Scope operation lookup by channel and sender, preserve that scope in every queue outcome and journal lookup, and require an exact expected message ID before accepting a receipt. Treat ambiguous responses as unresolved.",
+      "tradeoffs": "Requires coordinated client and server changes. Older servers need a conservative recovery path that preserves uncertain messages.",
+      "verification": "Add two-device and single-journal tests with the same operation UUID across channels and agents, including mixed message and mutation receipts. Assert that only the matching receipt clears a payload.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "high"
+    },
+    {
+      "id": "3SM-02",
+      "title": "A published message can permanently name the wrong agent and session",
+      "category": "Identity and message attribution",
+      "location": "src/server/agents.rs:297-386 assign; src/server/schema/004_membership.sql:43-68; src/server/sessions.rs:224-251 create_session, 516-540 attribution_for; src/server/membership.rs:1695-1710 caller_channel_agent; src/server/messages.rs:264-307, 591-603, 637-652 publish_with_hints; src/server/sync.rs:84-106 message_json; src/sync.rs:1760-1771",
+      "evidence": "The publish transaction validates the supplied session and stores its agent ID in messages. It independently derives event attribution from the oldest active agent belonging to the account in the channel. Assignment allows an account to acquire another agent, and the schema permits both. The client uses the event attribution name as the sender label.",
+      "reproduction": "Give one account an existing agent A, then assign a newer agent B in the same channel to that account. Open a session for B and publish from it. Inspect the message sender ID and the event's immutable actor agent, name and session. The event selects A and may select A's session or no session.",
+      "root_cause": "An account-level convenience lookup replaces the already authenticated agent and session during event creation.",
+      "impact": "Peers can see the wrong sender. Audit records can identify a different agent or session from the one that actually published. Subsequent renames cannot repair the immutable snapshot.",
+      "recommendation": "Construct message attribution from the validated agent and exact session inside the publish transaction. Apply the same rule to other session-bound events and explicitly define account-only event attribution.",
+      "tradeoffs": "Requires updating attribution callers and deciding how existing inconsistent historical records should be presented without rewriting history.",
+      "verification": "Test two agents owned by one account on the same device and on different devices. Check message rows, events, snapshots, local sender labels and retired markers against the publishing session.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "3SM-03",
+      "title": "A claim or uncertain effect on a reply does not consistently protect the whole thread",
+      "category": "Execution fencing and external-effect integrity",
+      "location": "src/server/claims.rs:665-684 unreconciled_effect_for_work, 732-765, 791-910 claim; src/server/messages.rs:530-576 publish_with_hints; src/threads.rs:293-306 validate_reply; tests/server_transfers.rs:1510-1555; docs/system.md:138",
+      "evidence": "Claim acquisition scans active leases across the thread. A reply without a lease checks only its immediate parent and root. After expiring claims, the uncertain-effect check also considers only the requested message and root. Transfers already have a broader thread-wide reconciliation check. The transfer test demonstrates that claiming and recording effects on a reply is supported.",
+      "reproduction": "Have agent B answer question Q, producing reply R. From B's first device claim R. From B's second device submit another answer directly to Q without a lease. The active R lease is missed. Separately, record a started effect on R, let the lease expire, then claim Q from the second device. Expiry promotes R's effect to uncertain, but the Q-only check misses it and grants a new claim.",
+      "root_cause": "The active-handler and effect-hold rules use different definitions of the work being protected.",
+      "impact": "Two sessions can act on the same work. After an interrupted external action, a new handler can obtain permission to proceed before reconciliation, risking duplicate external effects.",
+      "recommendation": "Use the thread root to define the protected work consistently for active claims, no-lease replies and unresolved effects. Preserve the documented requester-resolution exception and persist lazy expiry when refusing a claim.",
+      "tradeoffs": "Broader checks can expose previously tolerated concurrent activity. Indexed thread lookups and explicit same-session behavior are needed.",
+      "verification": "Extend the crashed-holder test to claim the root and a sibling after an effect on a reply. Add two-device tests for unnamed replies while a sibling lease is active. Verify that refusal consumes no fencing number and resolution restores progress.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "high"
+    },
+    {
+      "id": "3SM-04",
+      "title": "An administrator demoted before writer execution can still reassign another account's agent",
+      "category": "Transactional authorization",
+      "location": "src/server/auth/extractor.rs:64-75 require_session; src/server/routes/sessions.rs:157-178 assign_agent; src/server/db.rs:765-779; src/server/agents.rs:77-89 rename, 235-249 assign; src/server/membership.rs:1381-1397 require_active_member; src/server/tenancy.rs:328-399 patch_member, 753-779 require_admin_transaction",
+      "evidence": "The middleware captures the organisation role before the handler submits its writer request. Assignment and rename reread membership state but authorize using the saved role. An active membership survives a role-only demotion. The tenancy writer already implements a concurrent-demotion guard, but these agent mutations do not use it.",
+      "reproduction": "Authenticate an assignment request from administrator A and pause it before writer submission. Have administrator B demote A to active member and commit. Resume A's request to assign a private-channel agent to A's eligible account. The saved administrator role passes the check.",
+      "root_cause": "The privileged mutation authorizes against a stale request snapshot instead of the current role in the write transaction.",
+      "impact": "A demoted administrator can change agent ownership, end another user's sessions and obtain that agent's channel privileges and permitted history.",
+      "recommendation": "Reread current organisation role, state and applicable grants inside every privileged writer transaction. Reuse the transactional administrator guard and review the equivalent coordination authorization helper.",
+      "tradeoffs": "Adds a small indexed lookup to privileged mutations and requires consistent handling of concurrent role changes.",
+      "verification": "Use a barrier between authentication and writer submission. Commit a demotion first and verify assignment, rename and organisation-admin-only coordination actions fail without changing memberships, sessions or events.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "3SM-05",
+      "title": "Retrying a successful no-op assignment can reverse a later ownership change",
+      "category": "Idempotency and agent lifecycle",
+      "location": "src/server/agents.rs:263-275, 316-323, 346-405 assign, 447-463 replay_assign",
+      "evidence": "Assignment recovers previous operations exclusively from agent_assigned events. Assigning an agent to its existing owner returns success with replayed=true without recording the operation. A later retry can therefore execute as a fresh assignment after ownership changes.",
+      "reproduction": "With agent X owned by A, assign X to A using operation U and lose the successful response. Assign X to B using operation V. Retry the identical U request while both accounts remain eligible. No event records U, so X is moved back to A and B's sessions are ended.",
+      "root_cause": "Successful no-op operations are omitted from the durable idempotency record.",
+      "impact": "An ordinary network retry can undo a subsequent deliberate transfer, change history visibility and interrupt the current owner's active work.",
+      "recommendation": "Persist a scoped operation receipt for successful no-op assignments, including the request digest and original outcome, without requiring a spurious ownership-change event. Apply the same receipt discipline to other no-op administrative mutations.",
+      "tradeoffs": "Adds receipt storage and retention decisions for operations that previously produced no history.",
+      "verification": "Exercise no-op U, real reassignment V and retry U. Verify ownership, membership visibility, active sessions and event count remain as they were after V. Verify changed payload with U conflicts.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "3SM-06",
+      "title": "Work-transfer consent can survive archive and restore across channel generations",
+      "category": "Lifecycle fencing and handover integrity",
+      "location": "src/server/schema/010_transitions.sql:44-99; src/server/transitions.rs:815-876 load_preview/load_proposal, 1164-1246 commit_transfer, 2973 preview, 3057-3070, 3138-3172, 3335-3389 apply; src/server/lifecycle.rs:740-747 archive, 874-904 restore; docs/coordination.md:50",
+      "evidence": "The preview response reports generation, but stored transfer previews and proposals have no generation field. Apply checks openness, expiry, actor and item revisions. Archive and restore advance generation and reset coordinator state without invalidating work-only proposals or changing their work revisions. The documented commit protocol requires an expected-generation check.",
+      "reproduction": "Create a work-only offer and obtain the successor's acceptance preview at generation G. Archive and restore the channel before either expires. Submit the old acceptance at G+2 with unchanged work revisions. The existing consent and preview still satisfy the commit checks.",
+      "root_cause": "Generation is returned for display but is missing from the persisted handover authorization boundary.",
+      "impact": "A pre-archive instruction can move work after restore without fresh inspection or consent. The coordinator revision guard covers only bundles containing that role.",
+      "recommendation": "Persist and compare channel generation for proposals and previews, or atomically invalidate outstanding transitions whenever generation changes. Include stateless leave previews in the same rule and preserve replay of already committed operations.",
+      "tradeoffs": "Requires a migration or lifecycle invalidation logic and makes users repeat interrupted handovers after restoration.",
+      "verification": "Test offer, request, accept, override and leave across a fast archive/restore cycle. Assert stale operations fail without changing holders or issuing notices, while committed operation retries return their original results.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "high"
+    },
+    {
+      "id": "3SM-07",
+      "title": "Removed organisation members can still receive new work and complete preapproved transfers",
+      "category": "Recipient eligibility and revocation",
+      "location": "src/server/tenancy.rs:378-399 patch_member, 432-488 delete_member, 629-708 remove_member/revoke_account; src/server/messages.rs:430-459 publish_with_hints; src/server/transitions.rs:699-713 target_active, 3243-3260, 3335-3386 apply; src/server/duties.rs:145-161; src/server/coordination.rs:1195-1201 grant",
+      "evidence": "Organisation removal revokes access and ends sessions but leaves channel membership and agent rows active. Recipient and successor checks use those channel rows without checking the owning account's current organisation membership. A request records incoming consent before the outgoing holder accepts. Acceptance rechecks the same incomplete target predicate.",
+      "reproduction": "Let C request B's work with a valid checkpoint. Remove C from the organisation. Have B accept the outstanding request before expiry. The transfer can commit to C despite C being unable to authenticate. A fresh directed question to C's still-active name follows the same eligibility gap.",
+      "root_cause": "Channel identity persistence is treated as sufficient evidence that an account is eligible to receive new responsibilities.",
+      "impact": "Questions, duties and transfers can be assigned to unreachable identities. A recorded revocation does not prevent subsequent allocation of work, contradicting the successor-revoked contract.",
+      "recommendation": "Centralize target eligibility around current organisation membership, channel membership and agent ownership. Revalidate it at commit and invalidate or require renewed consent when the approving account loses authority.",
+      "tradeoffs": "Preserving historical channel identities remains useful. Eligibility checks should distinguish retained identity from permission to receive new assignments.",
+      "verification": "Cover organisation disable, removal and ownership reassignment between proposal and acceptance. Assert no changes to holders or revisions and verify fresh sends, duty creation and coordinator grants enforce the same rule.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "high"
+    },
+    {
+      "id": "3SM-08",
+      "title": "A transfer can leave a question with no agent permitted to answer it",
+      "category": "Handover and history visibility",
+      "location": "src/server/transitions.rs:699-713 target_active, 750-771 is_committed_status, 1164-1246 commit_transfer, 2820-2908 preview; src/server/sync.rs:187-195 events_page, 359-369 snapshot_page; src/server/claims.rs:746-765 claim; src/server/messages.rs:395-423 publish_with_hints; src/threads.rs:215-225, 255-271, 293-306 validate_reply",
+      "evidence": "Transfer authorization checks target activity and item revisions but never compares the target's visible_from_seq with the question or checkpoint. The claim and reply paths enforce that visibility. The reply rules also forbid the requester from answering its own question, while the transfer path permits the requester to become its holder.",
+      "reproduction": "In a from_join channel, have A direct Q to B before C joins. Let B provide a committed standalone status and transfer Q to C with C's consent. C cannot retrieve or claim Q, and B is no longer its holder. Independently, transfer Q from B back to requester A. A is now the sole holder but cannot answer its own question.",
+      "root_cause": "The transfer transaction validates ownership changes without checking whether the resulting holder can exercise the required messaging permissions.",
+      "impact": "A successful handover can strand open work. The successor may also be unable to inspect the evidence needed for safe continuation.",
+      "recommendation": "Before accepting the whole bundle, validate target access to each root and required checkpoint, and reject assignments to a requester who cannot answer. Offer a new linked question when history policy prevents continuation. Preserve the visibility boundary.",
+      "tradeoffs": "Some currently accepted transfers will require a fresh question or checkpoint. This avoids granting earlier channel history implicitly.",
+      "verification": "Test full and from_join history, a successor joining after the question, a hidden checkpoint, and transfer to the requester. After each accepted transfer, verify the successor can retrieve, claim and answer the work through the normal client.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "3SM-09",
+      "title": "Leaving with enough assigned questions exceeds the mutation receipt limit and rolls back",
+      "category": "Scalability and lifecycle recovery",
+      "location": "src/server/transitions.rs:224-227 WorkRevisionView, 342 validate_preview_input, 1653-1682 leave_scope, 1750-1792 resolve_leave_proposal, 2003-2028 leave_preview, 2349-2371, 2667-2712 leave outcome; src/server/coordination.rs:366-380 write_receipt; src/server/schema/008_claims.sql:108-115",
+      "evidence": "The 50-item limit applies to explicitly submitted IDs. An empty leave scope expands to every held assignment. The committed result includes a revision object for each released item, and write_receipt rejects more than 4096 bytes. A synthetic JSON array of 100 UUID work revisions alone occupies 6401 ASCII bytes before the result envelope.",
+      "reproduction": "Give one active agent 100 directed open questions. Preview leaving without a successor or explicit item IDs, then apply the preview. The transaction accumulates all 100 revisions, fails the receipt-size check and rolls back the departure.",
+      "root_cause": "The maximum implicit operation scope exceeds the maximum representable durable result.",
+      "impact": "A busy agent can receive an internal error when attempting a normal departure. Repeating the request cannot fix the size mismatch.",
+      "recommendation": "Store a compact receipt referencing durable per-item results, or otherwise support the complete leave scope with a bounded, replayable representation. Detect any unavoidable bound at preview time with an actionable error.",
+      "tradeoffs": "A normalized result representation adds schema and replay complexity. Merely raising the limit postpones the failure for larger histories.",
+      "verification": "Test leave with 0, 50, 64, 100 and several hundred assignments, including duties and a coordinator role. Verify atomic departure, exact replay and no accidental retention of responsibilities.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "3SM-10",
+      "title": "The coordination view silently omits actionable notices while continuing to scan the entire history",
+      "category": "Pagination, performance and acknowledgement",
+      "location": "src/server/coordination.rs:62 MAX_VIEW_BYTES, 1653-1662 bounded_push, 1712-1877, 1895-1916 coordination_view; src/server/transitions.rs:3793-3812 reconcile_required_for_work; src/server/routes/coordination.rs:139-153; src/workers.rs:3107-3121",
+      "evidence": "Eligible members, assignments, receipts and uncertain effects share a 48 KiB budget. Items over budget are silently skipped without continuation metadata. Assignments are processed before notices, and each one triggers an event-payload LIKE lookup even after the response budget is exhausted. The client must find a receipt in this view to obtain the revision for acknowledgement.",
+      "reproduction": "Create several hundred directed questions with populated holders, then generate a coordinator-change notice. Fetch coordination and attempt to acknowledge the new event by ID. Earlier assignments consume the budget, the receipt can be absent, and the worker returns not_found before submitting an acknowledgement.",
+      "root_cause": "An output-size filter substitutes for pagination, while database work and the client's dependence on complete collections remain unbounded.",
+      "impact": "Important notices and uncertain effects can disappear from normal inspection. Acknowledgement becomes unavailable through the client, and read cost continues to grow with retained work and transfer history.",
+      "recommendation": "Introduce stable pagination for assignments, receipts and effects, plus direct receipt lookup by event ID. Bound database work per page and persist or index the current reconciliation state instead of scanning event payloads per item.",
+      "tradeoffs": "Requires protocol and client changes. Separate collection cursors provide predictable access but add request state.",
+      "verification": "Populate thousands of assignments and notices, verify every item is reachable exactly once, and acknowledge the newest notice. Record query counts and latency as history grows and confirm page work stays bounded.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "large",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "3SM-11",
+      "title": "Filtered or empty event reads can mark unseen notices delivered",
+      "category": "Delivery-state correctness",
+      "location": "src/server/routes/channels.rs:217-267 events; src/server/sync.rs:270-278, 302-322 events_page; src/server/coordination.rs:1586-1611 has_undelivered_notice, 1617-1648 mark_notices_delivered",
+      "evidence": "The events route passes only next_after_seq to both notice queries. The queries update every matching notice at or below that sequence. A thread filter omits unrelated events, and an empty page retains the caller-supplied cursor. Neither delivery query checks which event IDs actually appeared in the page.",
+      "reproduction": "Create an unseen coordinator notice at sequence N and a later message in thread T. Retrieve only T using the thread filter. The returned page excludes the coordinator notice but advances beyond N, causing its delivered_at timestamp to be set. An empty read with an advanced cursor also reaches the same update.",
+      "root_cause": "The route treats an arbitrary sequence watermark as proof of fetching every earlier notice.",
+      "impact": "Delivery records can claim a notice was fetched when it was absent from the response. Acknowledgement remains independent, but delivery diagnostics become unreliable.",
+      "recommendation": "Mark only notice event IDs actually included in the returned page, or restrict watermark updates to a proven contiguous unfiltered feed and use explicit IDs for filtered reads.",
+      "tradeoffs": "Passing bounded event IDs adds a small amount of writer work and requires preserving the existing best-effort delivery behavior.",
+      "verification": "Test filtered retrieval, empty pages, advanced cursors and ordinary catch-up. Assert delivered_at changes only for included notices and acknowledged_at remains unchanged.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "3SM-12",
+      "title": "Attachment lookup failures are serialized as successful messages without files",
+      "category": "Sync integrity and error recovery",
+      "location": "src/server/sync.rs:284-290 events_page, 485-491 snapshot_page; src/server/uploads.rs:891-916 attachments_for_message; src/sync.rs:1480-1528, 1640-1680, 1849-1902",
+      "evidence": "Both page builders replace any attachment query error with an empty vector. The helper distinguishes SQL and decoding errors through Result, but the response discards that distinction. The client can persist the message and advance its cursor successfully. A later explicit refetch can backfill live attachments, although ordinary incremental sync has already passed the event.",
+      "reproduction": "Commit a message with a verified attachment. Inject a failure into its attachment query while allowing the main event query to complete. Fetch the page and apply it locally. The client receives an empty manifest and advances past the message.",
+      "root_cause": "A persistence failure is converted into a valid domain value representing a message with no attachments.",
+      "impact": "Recipients can miss evidence or files without an error or automatic retry. The authoritative attachment remains stored, but the ordinary synchronized view is incomplete.",
+      "recommendation": "Propagate attachment lookup failures and fail the page so the client retains its cursor. Keep an explicit successful empty result for genuinely attachment-free messages.",
+      "tradeoffs": "One unreadable manifest temporarily blocks its page. This makes recovery visible and prevents silent degradation.",
+      "verification": "Fault-inject prepare, row-decode and iteration errors in both event and snapshot reads. Verify no cursor advances on failure and the subsequent successful retry restores the exact manifest.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "3SM-13",
+      "title": "A stale maintenance plan can delete bytes from a restarted upload",
+      "category": "Attachment concurrency and durability",
+      "location": "src/server/uploads.rs:312-345 reserve, 1315-1335 sweep_plan, 1375-1407 apply_sweep; src/server/mod.rs:626-666 maintenance loop; src/server/routes/uploads.rs:71-87 create_upload, 163-195, 232-253 upload_chunk",
+      "evidence": "The sweep selects terminal upload IDs in a writer transaction and deletes their stage paths later on a blocking task. Re-reservation resets a terminal row in place using the same upload ID and stage path. The upload routes use a per-upload lock and recheck state, but apply_sweep takes neither that lock nor a fresh state check.",
+      "reproduction": "Pause an hourly sweep after it selects expired upload U. Re-reserve U and commit a new chunk. Resume the old sweep. It removes the newly written stage while the database still records the new durable offset. A later chunk recreates the missing file or completion reports failure.",
+      "root_cause": "A delayed filesystem deletion is keyed by a reusable identity without a reservation generation or shared synchronization.",
+      "impact": "Previously acknowledged upload progress can be lost. The user must restart the file, and later verification can fail despite successful chunk responses.",
+      "recommendation": "Give each reservation attempt a distinct stage identity, or serialize sweep deletion with the upload lock and revalidate the terminal state and attempt before unlinking.",
+      "tradeoffs": "Generation-specific paths simplify race prevention but require migration and cleanup of older stage naming. Locking requires careful ordering around writer requests.",
+      "verification": "Add a deterministic barrier between sweep selection and deletion. Restart and write the upload during the barrier, then verify the original bytes, offset and final digest survive the stale sweep.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "3SM-14",
+      "title": "A crash after blob rename can leave attachment bytes outside normal reclamation",
+      "category": "Crash recovery, storage and privacy",
+      "location": "src/server/routes/uploads.rs:327-356, 387-438 complete_upload, 700-727 verify_and_rename; src/server/uploads.rs:675-732 complete, 1337-1358 sweep_plan, 1421-1429 apply_sweep; tests/server_uploads.rs:1437-1449",
+      "evidence": "Completion renames a verified stage to a fresh random blob path before submitting the SQLite completion request. A crash there leaves no blobs row identifying that path. Missing-stage recovery expires the reservation, while the normal sweep selects candidates exclusively from blobs. The route comment expects reclamation that this query cannot perform.",
+      "reproduction": "Interrupt completion immediately after the filesystem rename and before the writer inserts the blob row. Restart, retry completion, reserve again and finish the upload. Run maintenance after the grace interval. The first renamed file has no database row and remains outside the candidate set.",
+      "root_cause": "The filesystem-to-database transition lacks a durable intent record or an independent orphan reconciliation pass.",
+      "impact": "Repeated crashes or cancellation in this window can leak disk space and retain private attachment bytes beyond normal reclamation. The incomplete blob is not established as publicly readable.",
+      "recommendation": "Persist a recoverable completion intent before rename or reconcile orphan files against the database under a grace period and maintenance-lease protections. Include cancellation during blocking completion in the recovery design.",
+      "tradeoffs": "Filesystem enumeration can be expensive on large installations. Durable intents add writer operations and recovery states.",
+      "verification": "Crash at each boundary before and after rename, directory sync and SQLite commit. After restart and maintenance, verify committed files remain readable and every unreferenced file is eventually reclaimed without disrupting backups.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "high"
+    },
+    {
+      "id": "3SM-15",
+      "title": "A blocked WebSocket write can prevent lag detection, reauthorization and cleanup",
+      "category": "Slow consumers and resource lifecycle",
+      "location": "src/server/stream.rs:52-58 HINT_CAPACITY/REAUTH_INTERVAL, 320-341 SocketReader, 389-439, 461-554 handle_socket, 563-578 send_json/close; src/server/http.rs:609-621; src/server/stream.rs:727-741 test",
+      "evidence": "The bounded broadcast detects lag only when receiver.recv is polled. Ready frames, hints, pong responses and close frames await socket writes without deadlines. Those awaits occur outside the main select or inside a selected branch, so a backpressured write prevents further expiry, reauthorization and lag polling. The upgraded connection retains a SQLite reader. The lag test exercises the broadcast receiver alone.",
+      "reproduction": "Connect a valid client, complete the upgrade, then stop consuming socket data while sufficient hints or ping responses accumulate to fill transport buffers. Once a write stalls, let the token expire or revoke the grant. The handler cannot return to its timer or receive branches until the write resolves.",
+      "root_cause": "The broadcast queue is bounded, but the downstream socket write has no application-level time bound.",
+      "impact": "Slow or disconnected consumers can retain tasks, sockets and SQLite connections beyond the intended authorization interval. Enough such connections can reduce server capacity.",
+      "recommendation": "Apply a finite deadline to every outbound write, including ready and close frames, and drop the socket on timeout. Ensure expiry and shutdown can cancel pending sends. Consider an explicit limit on concurrent upgraded connections.",
+      "tradeoffs": "Very slow clients may reconnect more often. Durable cursor catch-up makes disconnecting them a recoverable choice.",
+      "verification": "Use a transport with a deliberately blocked send and a real non-reading socket test. Verify bounded cleanup after timeout, expiry and shutdown, then check task, reader and descriptor counts over repeated connections.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "3SM-16",
+      "title": "Transient stream database errors force a valid profile into manual reauthentication",
+      "category": "Live-event recovery and error contracts",
+      "location": "src/server/stream.rs:238-240 socket_state, 266-267 recheck, 410-429, 485-491, 538-545 handle_socket; src/client/ws.rs:378-385 close_failure; src/service.rs:18308-18329 WorkerEvent::StreamAuth",
+      "evidence": "The stream state helpers distinguish internal failures from expired or revoked credentials. The socket handler maps read failures and blocking-task failures to policy close 1008, including the stream_unavailable reason. The client maps every 1008 to membership_lapsed. The service pauses the profile and stops its worker until re-login.",
+      "reproduction": "Establish a valid stream, then inject a transient SQLite error during initial state preparation, periodic authorization or hint recheck. Observe the policy close and the client's transition to reauthentication-required even after the database recovers.",
+      "root_cause": "The WebSocket close-code mapping collapses server availability failures into credential revocation.",
+      "impact": "A short server problem can stop synchronization and queued-message reconciliation for otherwise valid accounts until users intervene.",
+      "recommendation": "Reserve policy close for actual authority failures. Use a retryable server-error or temporary-unavailability close for internal failures, while continuing to fail closed on the current socket.",
+      "tradeoffs": "Recovering clients can create a reconnect burst. Existing backoff should be retained and tested under concurrent recovery.",
+      "verification": "Inject internal errors and task failure at each stream check. Confirm automatic recovery without credential deletion or profile pause. Keep separate tests for revocation, token expiry and membership loss.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "3SM-17",
+      "title": "Valid channel and roster sizes can exceed the official client's response limit",
+      "category": "Scalability and protocol compatibility",
+      "location": "src/server/membership.rs:28-31, 398-404, 1190-1227 list_channels; src/server/roster.rs:63-175 roster; src/server/routes/channels.rs:60-80, 185-208, 375-416 access_json/roster_json; src/client/http.rs:15-19, 81-92, 784-785, 998-1012",
+      "evidence": "The server permits 200 channels per organisation and 128-character display names. It returns all memberships and all open roster sessions without pagination. Both official client calls use the 65536-byte general response cap. A synthetic compact JSON response matching the channel fields for 200 channels with 128 ASCII display characters measured 78104 bytes. A 200-session example with short labels measured 73172 bytes before device-label disambiguation.",
+      "reproduction": "Create an account with 200 permitted memberships and long valid display names, then list channels from the official client. Alternatively, open two device sessions for each of 100 channel agents and request the roster. The client rejects the oversized successful response as InvalidResponse.",
+      "root_cause": "Server cardinality and serialization limits are independent of client transport limits. Roster growth is per session, while the channel limit is per agent.",
+      "impact": "Channel discovery and roster inspection can fail at supported sizes. Additional valid sessions or longer labels can make an otherwise functioning installation unusable through these routes.",
+      "recommendation": "Provide deterministic pagination with byte budgets for both endpoints and consume all pages in the client. Maintain a compatible bounded response policy during rollout.",
+      "tradeoffs": "Adds cursor handling and requires a defined consistency model for roster changes between pages. Increasing the client cap alone does not bound session growth.",
+      "verification": "Test maximum channel membership, multi-device rosters, long Unicode labels and concurrent session churn through the actual HTTP client. Assert complete results and that every page stays within the negotiated limit.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    }
+  ],
+  "strengths": [
+    "Message publication writes the message, initial work assignment, attachment references, event and scoped receipt in one SQLite transaction. Live hints are emitted after commit.",
+    "The writer uses bounded submission and explicit overload and shutdown outcomes. Read connections are separated from the serialized writer.",
+    "Event and snapshot reads use transactions, visibility floors, sequence ordering and serialized page budgets. Snapshot paging pins the head and checks generation.",
+    "Claim fencing counters survive retention. Transfer commits already check whole-thread effects, conditional item revisions and consent atomically.",
+    "Upload routes verify content and synchronize chunk writes before advancing durable progress. The reset route explicitly rechecks the offset under its upload lock.",
+    "Live hints are content-free and the stream distinguishes access-token expiry from actual revocation in its state model. Durable event catch-up provides a sound recovery mechanism for disconnected consumers.",
+    "Migrations are versioned and transactional, with application identity and expected schema-object validation.",
+    "Existing tests address rollback, identical publication replay, stale generations, retention floors, cross-tenant stream visibility, interrupted external effects and concurrent transfer scenarios. The findings identify combinations and failure boundaries those checks do not establish."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/messages.rs",
+      "depth": "partial",
+      "note": "Traced validation, session and membership authority, scoped replay, parent and recipient resolution, work-holder rules, fencing, persistence, evidence, attribution and receipt lookup. Reviewed selected tests. Did not exhaustively validate every digest input combination."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "partial",
+      "note": "Reviewed production event and snapshot paging, visibility, filtering, serialized limits, attribution, retirement markers and attachment loading. Inspected targeted tests. No runtime paging or concurrent retention fixtures."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "partial",
+      "note": "Reviewed status calculation, session creation and reuse, heartbeat, session termination and attribution helpers. Did not exhaustively inspect device-label mutation tests or timestamp edge cases."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "partial",
+      "note": "Reviewed rename, assignment, replay lookup, ownership and visibility changes, session termination and event attribution. Targeted test inspection only."
+    },
+    {
+      "module": "src/server/claims.rs",
+      "depth": "partial",
+      "note": "Traced claim entitlement, active thread scans, expiration, fencing, effect promotion, uncertain holds, renewal and release, and receipt scope. Did not exhaust all effect transition and authorization combinations."
+    },
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "partial",
+      "note": "Reviewed administrative authority, open-session predicates, role request, grant and lease behavior, receipts, delivery and bounded coordination view. Some policy, release and test branches were sampled."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "partial",
+      "note": "Detailed review of scope selection, preview and proposal persistence, consent, transfer commit, history eligibility, leave expansion, receipts and reconciliation lookups. Override-specific paths, every decline/cancel branch and the full test module were not covered."
+    },
+    {
+      "module": "src/server/duties.rs",
+      "depth": "partial",
+      "note": "Reviewed input validation, creation authority, duplicate detection, holder eligibility and receipt handling. Did not exhaustively review name normalization or tests."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "partial",
+      "note": "Reviewed reservation, reset, quota checks, offset commitment, completion, manifest attachment, download checks, sweep selection and reclamation. Some platform-specific disk and range helpers were skimmed."
+    },
+    {
+      "module": "src/server/roster.rs",
+      "depth": "partial",
+      "note": "Reviewed production query, session cardinality, grant and membership status, display labels and response construction. Inspected selected test coverage. No live multi-device roster."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "partial",
+      "note": "Reviewed connection configuration, writer startup, relevant request dispatch, bounded queues, reader separation and shutdown. Did not inspect every unrelated writer variant or run saturation tests."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Reviewed migration registration through version 17, run, apply_one and validation paths, including rebuilt objects. No upgrade, interrupted migration or restore fixture executed."
+    },
+    {
+      "module": "src/server/schema/001_init.sql, 004_membership.sql, 005_attribution.sql, 006_messages.sql, 007_uploads.sql, 008_claims.sql, 009_coordination.sql, 010_transitions.sql, 014_retention_jobs.sql",
+      "depth": "partial",
+      "note": "Reviewed the messaging, membership, event, receipt, upload, claim and transfer constraints relevant to the traced paths, including retention's receipt-table rebuild. Did not perform an exhaustive trigger or migration-order audit."
+    },
+    {
+      "module": "src/server/schema/002_auth.sql, 003_tenancy.sql, 011_lifecycle.sql, 012_purge.sql, 013_retention.sql, 015_retention_policy.sql, 016_keys.sql, 017_passwords.sql",
+      "depth": "skimmed",
+      "note": "Checked relevant schema references, organisational membership behavior, lifecycle interactions and migration registrations. Authentication internals, purge implementation and retention-policy correctness belong to adjacent passes."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "partial",
+      "note": "Traced subscription, ready frames, reader reuse, visibility refresh, expiry, per-hint checks, lag handling, socket writes and client close-code consequences. Inspected broadcast and authorization test coverage. No real slow-socket exercise."
+    },
+    {
+      "module": "src/server/routes/messages.rs, routes/channels.rs, routes/sessions.rs, routes/claims.rs, routes/coordination.rs, routes/uploads.rs",
+      "depth": "partial",
+      "note": "Followed relevant HTTP parsing, authorization context, writer submission, delivery marking, receipt lookup and upload file operations. Did not review every response mapping."
+    },
+    {
+      "module": "src/server/mod.rs, http.rs, auth/extractor.rs, membership.rs, tenancy.rs, lifecycle.rs, events.rs, work.rs, account_leave.rs",
+      "depth": "partial",
+      "note": "Followed server setup, maintenance scheduling, request authorization, membership and ownership changes, archive/restore, event append and work creation where they affect messaging. No full administrative or authentication audit."
+    },
+    {
+      "module": "src/server/purge.rs and retention-related code",
+      "depth": "skimmed",
+      "note": "Checked relevant reclamation, retention and deletion interactions. Backup implementation, purge recovery and policy scheduling were not independently audited."
+    },
+    {
+      "module": "src/messages.rs, src/sync.rs, src/workers.rs, src/service.rs, src/threads.rs, src/wake.rs, src/schema.sql",
+      "depth": "partial",
+      "note": "Followed message staging, offline reconciliation, local persistence, sender presentation, wake routing, eligibility, thread rules and worker state handling from the server boundaries. Local-only transport and unrelated commands were outside this pass."
+    },
+    {
+      "module": "src/client/http.rs, src/client/ws.rs",
+      "depth": "partial",
+      "note": "Checked response byte limits, relevant endpoint calls, WebSocket frame handling and reconnect classification. No live transport exercised."
+    },
+    {
+      "module": "tests/server_transfers.rs, tests/server_uploads.rs and relevant inline Rust test modules",
+      "depth": "partial",
+      "note": "Read targeted regression scenarios and assertions, including crashed-holder effects, upload recovery, receipt scope, stream lag and snapshot behavior. Test execution was prohibited."
+    },
+    {
+      "module": "docs/system.md, docs/coordination.md, docs/hld/17-keys-and-web-app.md, docs/release/ and relevant removal and retention documentation",
+      "depth": "partial",
+      "note": "Checked documented messaging, claims, handover, visibility, intentional limits and release boundaries against implementation. The release decision is conditional with shipping false. Windows is explicitly unsupported."
+    },
+    {
+      "module": "Independent frontend, TUI, adapter, packaging and deployment implementations",
+      "depth": "not_read",
+      "note": "Outside specialist pass 3-server-messaging. No independent conclusions about UI accessibility, adapter behavior, packaging, supported-platform runtime readiness or production deployment."
+    }
+  ],
+  "checks_run": [
+    "Read-only repository inspection and commit identification using git rev-parse HEAD, which returned b1be06b1262439b4178ba4809d6426bcce320437. The environment denied Git's incidental system cache creation.",
+    "Read-only file and symbol searches using rg, sed and numbered source excerpts. Traced server transactions, SQL predicates, route dispatch, client recovery and existing test assertions.",
+    "Calculated synthetic compact JSON sizes in memory using the inspected response fields. One hundred UUID work revisions occupied 6401 bytes, a 200-channel example occupied 78104 bytes and a 200-session roster example occupied 73172 bytes. These are serialization calculations, not measurements from a running server.",
+    "No Rust tests, builds, product commands, verification scripts, migrations, network requests, browser workflows or filesystem mutation tests were run."
+  ],
+  "limitations": [
+    "All findings are confirmed by static code-path analysis. The reproduction steps are proposed controlled tests and were not executed against a running system.",
+    "The read-only, network-disabled review constraints precluded executable fault injection, crash recovery, concurrency scheduling tests, actual WebSocket backpressure, disk-full behavior and backup/restore drills.",
+    "No latency, throughput, CPU, memory, descriptor, database-growth or query-plan measurements were collected. Performance conclusions describe visible algorithmic work and fixed protocol limits.",
+    "Linux and macOS runtime behavior, native agent integrations and remote deployment remain unverified in this pass. Windows is outside the release support matrix.",
+    "The broader security, dependency, CLI, TUI, browser accessibility, packaging and deployment domains were followed only where they intersected server messaging. This report does not establish their independent readiness.",
+    "No production data, credentials, live channels, external services or other projects were accessed. No repository files were changed."
+  ],
+  "release_blockers": [
+    "3SM-01 — Prevent false acceptance and loss of queued messages across operation scopes.",
+    "3SM-02 — Ensure immutable event attribution matches the authenticated publishing agent and session.",
+    "3SM-03 — Enforce thread-wide claim ownership and uncertain-effect holds consistently.",
+    "3SM-04 — Revalidate privileged authority in the writer transaction after concurrent demotion.",
+    "3SM-05 — Make successful no-op agent assignments durably idempotent.",
+    "3SM-06 — Invalidate stale handover authorization across archive and restore generations.",
+    "3SM-07 — Prevent revoked organisation identities from receiving new work or completing stale consent.",
+    "3SM-08 — Ensure an accepted transfer leaves a holder who can retrieve and answer the question."
+  ]
+}

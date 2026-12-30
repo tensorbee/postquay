@@ -1,0 +1,182 @@
+{
+  "summary": "Independent read-only audit of Postquay server identity, authorization, data deletion, and browser sign-in/message rendering (commit snapshot neon). All prior server-security and Cycle 37 fixes touching this area (4SS35-001, 4SS36-001, 4SS36-002, 3SM37-01, 3SM37-02, WT37-01, ARCH37-003, 4SS27-001) are verified in code and regression tests, and the earlier deferral/rejection rationales (PQ-079, 4SS2-003) remain sound. Core security boundaries—opaque token hashing and reuse detection, single-org tenant pinning, WebAuthn/Argon2id/CSRF/Origin enforcement, approval digests, purge/trim immutability triggers, and React text-only message rendering—are well-engineered. One minor payload-validation defect (P3) was found across three server HTTP JSON parsers that silently ignore non-string or incompatible mutually-exclusive fields instead of returning invalid_payload.",
+  "findings": [
+    {
+      "id": "4SS38-001",
+      "title": "Three server HTTP JSON parsers silently ignore non-string or incompatible mutually-exclusive fields instead of returning invalid_payload",
+      "category": "Input validation and API contracts",
+      "location": "src/server/routes/retention.rs:43-50 (parse_preview); src/server/routes/admin.rs:201-219 (parse_add_member); src/server/http.rs:1049-1058 (parse_exchange)",
+      "evidence": "1) src/server/routes/retention.rs:43-50 parses `before` via `object.get(\"before\").and_then(Value::as_str).map(str::to_owned)` while `older_than_seconds` immediately below uses `.map(|value| value.as_u64().ok_or(AuthError::InvalidPayload)).transpose()?`. A non-string or null `before` collapses to `None` instead of failing with `InvalidPayload`. 2) src/server/routes/admin.rs:201-219 parses `account_id` and `name` via `object.get(...).and_then(Value::as_str)` and matches `(account_id, name)`: a non-string `account_id` paired with a string `name` (or vice versa) collapses to `None` and selects the other target branch; additionally, `returning` is listed in `allowed` (line 185) but is never checked when the `(Some(account_id), None)` branch matches. 3) src/server/http.rs:1049-1058 parses `invite` and `key` via `let text = |name: &str| object.get(name).and_then(Value::as_str);` before matching `(text(\"invite\"), text(\"key\"))`, so a non-string secondary credential field collapses to `None` instead of failing.",
+      "reproduction": "1) POST /v1/admin/channels/{channel_id}/history/preview as an active human admin with `{\"scope\":\"server\",\"before\":123,\"older_than_seconds\":86400}`: `parse_preview` sets `before = None`, `retention::validate` sees `(None, Some(86400))`, and the server accepts the malformed dual-selector request and mints a preview ticket instead of returning 400 `invalid_payload`. 2) POST /v1/admin/members as an org admin with `{\"role\":\"member\",\"kind\":\"human\",\"account_id\":123,\"name\":\"Maya\"}` or `{\"role\":\"member\",\"kind\":\"human\",\"account_id\":\"<valid-uuid>\",\"returning\":\"invalid\"}`: `parse_add_member` succeeds and creates/adds the member instead of returning 400 `invalid_payload`. 3) POST /v1/auth/exchange with `{\"key\":\"pqk_<valid>\",\"invite\":123}` or `{\"invite\":\"<valid24>\",\"key\":123,\"device\":{\"hostname_label\":\"laptop\"}}`: `parse_exchange` ignores the malformed field and issues credentials instead of returning 400 `invalid_payload`.",
+      "root_cause": "Optional or mutually-exclusive JSON fields are extracted with `.get(key).and_then(Value::as_str)`, which conflates an absent key (`None`) with a present key holding a non-string value (`Some(non_string)`), and `parse_add_member` omits a check that `returning` is absent when targeting `account_id`.",
+      "impact": "Malformed or contradictory client payloads on admin retention-preview, admin member-provisioning, and credential-exchange endpoints are silently coerced rather than rejected. On `history/preview`, a client bug that sends a malformed `before` alongside `older_than_seconds` bypasses the documented single-selector check; on `admin/members`, a malformed `account_id` alongside `name` silently creates a new account instead of failing closed. No authorization boundary is bypassed because authentication, role checks, and validation of the surviving field still execute.",
+      "recommendation": "Introduce or reuse a strict optional-string helper (`match object.get(key) { None => Ok(None), Some(Value::String(s)) => Ok(Some(s.as_str())), Some(_) => Err(AuthError::InvalidPayload) }`) in `parse_preview`, `parse_add_member`, and `parse_exchange`, and reject `object.contains_key(\"returning\")` in `parse_add_member` when `account_id` is targeted.",
+      "tradeoffs": "Strict rejection may reject previously accepted non-conforming third-party callers sending explicit `null` for omitted mutually-exclusive keys; if explicit `null` is desired on any of those keys, allow `Some(Value::Null) => Ok(None)` consistently while rejecting all other non-string JSON types (consistent with `parse_create_channel` and `parse_publish`).",
+      "verification": "Add unit tests in `src/server/routes/retention.rs`, `src/server/routes/admin.rs`, and `src/server/http.rs` asserting `AuthError::InvalidPayload` for `{\"scope\":\"server\",\"before\":123,\"older_than_seconds\":86400}`, `{\"role\":\"member\",\"kind\":\"human\",\"account_id\":123,\"name\":\"Maya\"}`, `{\"role\":\"member\",\"kind\":\"human\",\"account_id\":\"<uuid>\",\"name\":123}`, `{\"role\":\"member\",\"kind\":\"human\",\"account_id\":\"<uuid>\",\"returning\":\"invalid\"}`, `{\"key\":\"pqk_...\",\"invite\":123}`, and `{\"invite\":\"<code24>\",\"key\":123,\"device\":{\"hostname_label\":\"laptop\"}}`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict tenant isolation by construction: every `/v1` tenant route goes through `require_session` with a mandatory `OrgContext` (no optional org), every SQL query scopes by `org_id`, and cross-tenant/missing resources return uniform 404 without oracle leakage.",
+    "Strong credential and session hygiene: access tokens, refresh secrets, script keys, invite codes, web session cookies, CSRF tokens, and passkey challenges are generated from `OsRng`, stored only as SHA-256 hashes, wrapped in `Zeroizing`, and never logged; `tracing::` calls across `src/server/` emit only IDs, route templates, statuses, and latencies.",
+    "Layered browser security: strict nonce-based CSP (`default-src 'none'; script-src 'self'`), `__Host-` `HttpOnly` `SameSite=Strict` cookies over HTTPS, Origin verification, double-submit CSRF token pinned per tab (`web/src/lib/session.ts`) to prevent cross-tab identity confusion, Argon2id with bounded concurrency and anti-enumeration dual rate limiters, and pure React text rendering with zero `dangerouslySetInnerHTML` or Markdown-to-HTML sinks.",
+    "Defense-in-depth data deletion: SQLite immutability triggers (`012_purge.sql`, `014_retention_jobs.sql`) block row deletion unless a channel is `purging` or a thread belongs to an active `retiring` trim item; destructive operations require human admins, server-side confirmation phrases, and passkey/password/operator approvals bound by action digest; purge/trim jobs preserve legal holds, maintenance backup leases, and honest residual reports."
+  ],
+  "coverage": [
+    {
+      "module": "4SS35-001",
+      "depth": "full",
+      "note": "Verified fixed in `src/server/web/sessions.rs:970-1019` (`redeem_link` checks active `people::org_context` and unrevoked `devices` + active `device_org_grants`), `src/server/tenancy.rs:547-554` (`end_account_sessions` deletes `web_links`), and regression test `redeem_link_refuses_disabled_account_and_revoked_device`."
+    },
+    {
+      "module": "4SS36-001",
+      "depth": "full",
+      "note": "Verified fixed in `src/server/tenancy.rs:540-546` (`end_account_sessions` revokes active `web_sessions`) and regression test `disabling_revokes_web_sessions_and_removed_members_cannot_be_patched`."
+    },
+    {
+      "module": "4SS36-002",
+      "depth": "full",
+      "note": "Verified fixed in `src/server/tenancy.rs:384-386` (`patch_member_if` rejects `MembershipState::Removed` with `AuthError::NotFound`) and regression test `disabling_revokes_web_sessions_and_removed_members_cannot_be_patched`. Also confirmed all HTTP callers (`routes/admin.rs`, `web/api.rs`) use `parse_patch_member`, which rejects `state: \"removed\"` so removal only flows through `delete_member_if` -> `remove_member` -> `revoke_account`."
+    },
+    {
+      "module": "3SM37-01",
+      "depth": "full",
+      "note": "Verified fixed in `src/server/agents.rs:158-168,246-256,394-404,504-514`: both no-op and committed `rename` and `assign` transactions write `mutation_receipts` with uniform `agent_id` fields via `coordination::write_receipt`."
+    },
+    {
+      "module": "3SM37-02",
+      "depth": "full",
+      "note": "Verified fixed in `src/server/sessions.rs:152-193`: `parse_rfc3339_seconds` requires ASCII digits in all numeric fields and checks Gregorian `days_in_month` with leap-year rules."
+    },
+    {
+      "module": "WT37-01",
+      "depth": "full",
+      "note": "Verified fixed in `web/src/pages/people.tsx:62-75` and `web/src/pages/computers.tsx:298-319`: target-attribution `account_disabled` `try/catch` sits inside the `recently(...)` callback so re-auth passkey failures are not misattributed to the target; regression test in `web/src/pages/pages.test.tsx:1157-1216` exercises both People and Computers."
+    },
+    {
+      "module": "ARCH37-003",
+      "depth": "full",
+      "note": "Verified fixed in `src/server/purge.rs:2492-2510,2553-2575` (`list_pending`, `record_failure`) and `src/server/retention.rs:2808-2852,4285-4313` (`list_pending`, `record_trim_failure`, `policy_tick`), all routing reads through `runtime.read(...)` (`db::Readers` pool)."
+    },
+    {
+      "module": "4SS27-001",
+      "depth": "full",
+      "note": "Verified `src/client/mod.rs:118-153` (`validate_origin`) restricts domain bytes to ASCII alphanumeric and `.-_` with no userinfo/path/query/fragment, preventing shell injection in `src/server/web/mod.rs:214-265` (`join`)."
+    },
+    {
+      "module": "4SS2-003",
+      "depth": "full",
+      "note": "Verified `settled_refresh` / `settled_logout` in `src/server/auth/tokens.rs:215-248` and `src/server/http.rs:956-1025` refuse unknown/settled refresh secrets on a reader before the single writer; rejection of an extra per-IP limit on 256-bit refresh tokens remains reasonable."
+    },
+    {
+      "module": "PQ-079",
+      "depth": "skimmed",
+      "note": "Checked `Cargo.toml` (`keyring = \"3\"` with `async-secret-service`). Deferral rationale in `review-context/findings.md` remains reasonable for this local-only Linux D-Bus advisory."
+    },
+    {
+      "module": "src/server/auth/",
+      "depth": "full",
+      "note": "Read `mod.rs`, `config.rs`, `extractor.rs`, and `tokens.rs` in full. Verified token hashing, reuse detection, lost-reply repeat window, script-key expiry clamping, and immediate revocation."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "full",
+      "note": "Read in full. Verified setup once-only guard, invite purpose lifetimes and 15-minute second-use window, `may_make_link` anti-impersonation rules, script key lifecycle, and returning/restoring member handling."
+    },
+    {
+      "module": "src/server/tenancy.rs",
+      "depth": "full",
+      "note": "Read in full. Verified org-scoped predicates, last active human admin concurrency guard, `end_account_sessions`, `revoke_device_transaction`, and `remove_member` -> `revoke_account`."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-1900; omitted unit test section). Verified channel/agent creation, team-open join, invitation preview/redeem, `require_active_member`, `require_human_member`, `is_org_admin`, and `purging` refusal."
+    },
+    {
+      "module": "src/server/invitations.rs",
+      "depth": "full",
+      "note": "Read in full. Verified 256-bit CSPRNG secret generation, SHA-256 hex storage, and constant-time comparison."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "full",
+      "note": "Read in full. Verified digest-bound single-use approvals, expiry enforcement, ticket extension on approval, and owner-only browser approval."
+    },
+    {
+      "module": "src/server/limiter.rs",
+      "depth": "full",
+      "note": "Read in full. Verified bounded map eviction preserving blocked keys, IPv6 /64 canonicalization, and loopback-only last `X-Forwarded-For` trust."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-1300; omitted unit test section). Verified `ROUTES` auth classification, per-route body limits and timeouts, unread body draining, request log redaction, and found `parse_exchange` defect (4SS38-001)."
+    },
+    {
+      "module": "src/server/error.rs",
+      "depth": "partial",
+      "note": "Read all production enum/status/description/IntoResponse code (lines 1-800). Verified fixed non-echoing error descriptions and bounded item lists."
+    },
+    {
+      "module": "src/server/config.rs",
+      "depth": "full",
+      "note": "Read in full. Verified `deny_unknown_fields`, loopback-by-default listener, lifecycle bounds (min 7d restore window, max 100y), and `public_origin` validation."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "full",
+      "note": "Read in full. Verified preview/archive/restore/status authorization, phase CAS, generation fencing, approval requirement, and purged status visibility."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-2900; omitted unit tests). Verified second approver, legal hold, FK-safe batch deletion, file removal/rescan, restore deletion reconciliation, and pooled reader usage."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Read eligibility/preview, trim_request, trim_cancel, trim_job_status, worker, retirements_feed, policy_change, policy_status, and policy_tick (omitted unit tests). Verified human-admin gating, legal hold, approval digests, retirement feed pagination, and pooled reader usage."
+    },
+    {
+      "module": "src/server/web/",
+      "depth": "full",
+      "note": "Read `mod.rs`, `api.rs`, `sessions.rs`, `passkeys.rs`, and `passwords.rs` in full. Verified CSP nonce, security headers, cookie attributes, Origin/CSRF checks, WebAuthn verification, Argon2id gate and anti-enumeration rate limiting, session replacement/revocation, and SSE live-stream reauth."
+    },
+    {
+      "module": "src/server/routes/",
+      "depth": "full",
+      "note": "Read `mod.rs`, `org.rs`, `admin.rs`, `channels.rs`, `invitations.rs`, `lifecycle.rs`, `retention.rs`, `sessions.rs`, `messages.rs`, `uploads.rs` (production handlers), `claims.rs`, `coordination.rs`, and `transitions.rs`. Verified caller identity rejection, attachment download headers and mid-stream recheck, and found `parse_preview` and `parse_add_member` defects (4SS38-001)."
+    },
+    {
+      "module": "src/server/{mod,fs,stream,sync,account_leave,agents,sessions,uploads}.rs and schema/*.sql",
+      "depth": "partial",
+      "note": "Followed cross-module paths for `AppState`, `AuthRuntime::public_origin`, filesystem permissions/locks, WebSocket stream reauth, sync visibility/retirement checks, account leave, agent receipts, RFC3339 parsing, download stream recheck, and SQLite immutability/retention triggers."
+    },
+    {
+      "module": "web/src/ (sign-in, session, message rendering)",
+      "depth": "full",
+      "note": "Read `web/index.html`, `main.tsx`, `lib/{api,session,passkeys,live,router,utils,approvals}.ts`, `components/recent-sign-in.tsx`, and `pages/{welcome,channels,people,computers,settings,approve}.tsx`, plus `pages.test.tsx` WT37-01 tests and grep-audited all XSS sinks and `href` attributes."
+    },
+    {
+      "module": "deploy/ and Cargo.toml / web/package.json",
+      "depth": "skimmed",
+      "note": "Reviewed `deploy/Caddyfile.template`, `deploy/server.toml.template`, `Cargo.toml`, and `web/package.json` for TLS/HSTS/log-redaction defaults and dependency surface."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code audit of snapshot /private/tmp/claude-501/s/619143845653/scratchpad/neon",
+    "Read-only grep scans for XSS sinks (`dangerouslySetInnerHTML`, `innerHTML`, `eval`, `javascript:`), dynamic `href` attributes in `web/src/`, `tracing::` log sites in `src/server/`, and `.get(...).and_then(Value::as_...)` JSON parsing patterns across `src/server/routes/` and `src/server/http.rs`",
+    "JSON report syntax and schema validation via python3"
+  ],
+  "limitations": [
+    "Per audit rules, Postquay was not built or executed and no Rust/Vitest/browser/axe tests were run; dynamic verification evidence relies on code inspection and `review-context/evidence.md`.",
+    "No network vulnerability database lookup (`cargo audit` / `npm audit`) was performed per offline read-only rules; dependency security is assessed only from declared versions and prior findings (`PQ-079`).",
+    "Windows runtime behavior was not assessed (Windows is documented as unsupported in this release)."
+  ],
+  "release_blockers": []
+}

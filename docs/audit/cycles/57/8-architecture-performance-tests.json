@@ -1,0 +1,243 @@
+{
+  "summary": "Round 57 independent read-only audit pass 8-architecture-performance-tests against commit 7e3b012 verified both Cycle 56 fixes (ARCH56-001 and ARCH56-002 across schema 31, src/server/migrate.rs, src/server/claims.rs, src/server/coordination.rs, src/server/retention.rs, deploy/pilot-check.sh, tests/deploy.rs, and release/system docs) and re-audited the server runtime, single-writer/WAL-reader architecture, SQLite schemas/indexes, background workers, local daemon/worker/file-pool/IPC split, and build/ops/benchmark tooling end-to-end. Zero actionable architectural, concurrency, scalability, or build/packaging defects were proven in this pass.",
+  "findings": [],
+  "strengths": [
+    "Cycle 56 partial indexes in src/server/schema/031_claims_and_effects_indexes.sql cleanly bound both WAL-reader unsettled-effect reads (coordination_view_with, retention::counts, ChannelStamp::load via INDEXED BY claim_effects_unsettled_by_channel) and single-writer claim/effect lifecycle mutations (promote_effects_on_lease_end, revoke_claims_for_agent, end_claims_of_closed_sessions across all 5 call sites, and unreconciled_effect_of_agent) with EXPLAIN QUERY PLAN regression coverage in src/server/claims.rs:3704-3894.",
+    "Clear single-writer / pooled WAL-reader separation on the server (src/server/db.rs) with bounded writer queues, monotonic write_epoch plus cross-process PRAGMA data_version CAS validation (WriterEpochGuard) for off-writer retention previews/trims/policy runs (ARCH40-002), off-writer lifecycle preview impact counts (ARCH49-001), stateless WAL-reader leave previews (ARCH50-003), and off-writer file I/O for uploads, purges, and trims.",
+    "Bounded resource design across the local daemon (src/service.rs, src/workers.rs, src/file_io.rs, src/wake.rs, src/session.rs, src/legacy/adapter.rs): dedicated accept, file-pool, per-profile HTTP/WS/transfer, wake-supervisor, and legacy-adapter threads keep the single SQLite journal thread non-blocking, with explicit caps on pending remote jobs, attachments, hydrations, waits, sessions (MAX_SESSIONS = 256), and IPC frames.",
+    "Strong schema and release-hygiene enforcement: src/server/migrate.rs validates every table, index, and trigger through schema 31, tests/deploy.rs enforces schema-version parity (server 31 / local 21) across deploy/pilot-check.sh and docs, deny.toml documents all advisory ignores with bounded rationale, and scripts/verify.py plus docs/audit/bench.py provide deterministic verification and benchmark gates."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/schema/031_claims_and_effects_indexes.sql",
+      "depth": "full",
+      "note": "Verified ARCH56-001 and ARCH56-002: lines 1-30 define all 6 partial indexes (claim_effects_open_by_lease, claim_effects_open_by_holder, claim_effects_unsettled_by_channel, claim_effects_unsettled_by_holder, claims_active_by_holder, claims_active_by_session)."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Verified ARCH56-001 and ARCH56-002: SCHEMA_VERSION = 31 (line 14), MIGRATIONS entry (31, ...) (lines 55-58), and validate_objects checks all 6 schema-31 indexes when version >= 31 (lines 839-852)."
+    },
+    {
+      "module": "src/server/claims.rs",
+      "depth": "partial",
+      "note": "Verified ARCH56-002 and ARCH56-001 regression suite: promote_effects_on_lease_end (lines 487-502), revoke_claims_for_agent (lines 620-664), end_claims_of_closed_sessions (lines 668-702), unreconciled_effect_of_agent (lines 706-734; semantic equivalence confirmed via record_effect lines 1395-1435 and resolve_effect lines 1525-1535), mutation_receipt (lines 1559-1600), and EXPLAIN QUERY PLAN test cycle56_claims_and_effects_queries_use_schema31_partial_indexes (lines 3704-3894)."
+    },
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "partial",
+      "note": "Verified ARCH56-001: coordination_view_with unsettled-effect list and count queries (lines 1866-1884, 2060-2066) pin INDEXED BY claim_effects_unsettled_by_channel with conjunctive resolution IS NULL AND phase IN ('intent', 'started', 'uncertain'). Also verified end_leases_for_agent/device/account/session (lines 2300-2410) and has_undelivered_notice (lines 1715-1745)."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Verified ARCH56-001, ARCH40-001, and ARCH40-002: counts active_effects (lines 410-415) and ChannelStamp::load effects (lines 586-592) pin INDEXED BY claim_effects_unsettled_by_channel; WriterEpochGuard CAS with PRAGMA data_version (lines 906-942), prepare_preview/prepare_trim_request/prepare_policy_run run on WAL readers, retire_batch/reclaimable_blobs/has_reclaimable_blobs use uploads_retired_pending and message_retirements_by_job, and retirements_feed uses keyset pagination."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "full",
+      "note": "Verified server startup, reader pool, single writer supervision, background task shutdown, stream goodbye drain, and bounded writer.shutdown (lines 1-1046)."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "partial",
+      "note": "Verified single-writer thread loop, bounded command channel, monotonic write_epoch increment, WAL checkpoint on shutdown, and WriterClient/reader pool pragmas (lines 1-1599)."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "partial",
+      "note": "Verified router auth-class separation, request body/timeout limits, and handler dispatch (lines 1-800)."
+    },
+    {
+      "module": "src/server/limiter.rs",
+      "depth": "full",
+      "note": "Verified bounded IP/name/account rate-limiter tables and eviction."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "partial",
+      "note": "Verified WebSocket hint hub, per-account open-stream cap, bounded broadcast capacity, and periodic re-auth / visible-channel refresh (lines 1-800)."
+    },
+    {
+      "module": "src/server/schema/001..030",
+      "depth": "full",
+      "note": "Verified table definitions, FK/immutability triggers, and all secondary/partial indexes across schemas 001 through 030 (including 018-030 performance/scalability migrations)."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "partial",
+      "note": "Verified ARCH56-002 call site close_session (lines 502-507) and newest_open (lines 847-858) against agent_sessions_active and claims_active_by_session."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "partial",
+      "note": "Verified ARCH56-002 call site assign (lines 474-479) against claims_active_by_holder and channel_agent_names_by_agent."
+    },
+    {
+      "module": "src/server/tenancy.rs",
+      "depth": "partial",
+      "note": "Verified ARCH56-002 call sites end_device_sessions and end_account_sessions (lines 532-586) using claims_active_by_device, agent_sessions_open_by_device/account, and coordinator_leases_active_by_device."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "partial",
+      "note": "Verified ARCH56-002 call site archive (lines 740-745), off-writer prepare_preview / preview_with_prepared (lines 235-510), status/purged_status using purge_jobs_by_channel, and computers query (lines 1380-1400)."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "partial",
+      "note": "Verified bounded keyset-paginated insert_inventory_batch, thread-peeled delete_batch on messages without temp B-tree, chunked message_retirements draining in verify, and off-writer file deletion/rescanning (lines 1-2399)."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "partial",
+      "note": "Verified ARCH38-003 off-writer sweep_plan/apply_sweep/remove_expired_stage_files/reclaim_disk_blobs (lines 1600-1770) using message_attachments UNIQUE(channel_id, blob_id), uploads_by_blob, and uploads_in_flight/uploads_retired_pending."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "partial",
+      "note": "Verified commit_transfer, leave_scope, stateless WAL-reader leave_preview, close_open_proposals, O(1) reconcile_required_for_work, and read_state using transfer_proposals_by_channel and named_duties_by_channel (lines 1-3300, 3800-4300)."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Verified per-agent work_assignments_by_holder queries, claims::unreconciled_effect_of_agent, and claims::revoke_claims_for_agent in single-writer account_leave."
+    },
+    {
+      "module": "src/server/roster.rs",
+      "depth": "partial",
+      "note": "Verified roster_part (lines 70-190) bounded by MAX_SESSIONS = 1000 and filtered via partial unique index agent_sessions_active."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "partial",
+      "note": "Verified redeem, join_channel, list_channels (driving from channel_memberships_active_by_account), list_invitations, and require_active_member (lines 1-1599)."
+    },
+    {
+      "module": "src/server/messages.rs",
+      "depth": "partial",
+      "note": "Verified publish, receipt lookup via message_receipts_by_operation, and request digest calculation (lines 1-1599)."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "partial",
+      "note": "Verified bounded events_page and snapshot_page queries on WAL readers (lines 1-800)."
+    },
+    {
+      "module": "src/server/duties.rs",
+      "depth": "full",
+      "note": "Verified duty creation and named_duties_unique_active index usage."
+    },
+    {
+      "module": "src/server/work.rs",
+      "depth": "full",
+      "note": "Verified work_assignments primary-key inserts and lookups."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "full",
+      "note": "Verified bounded approval expiry pruning via approvals_by_expiry and primary-key updates."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "partial",
+      "note": "Verified list_active_keys (script_keys_active_by_org), HAS_JOINED_COMPUTER_SQL (devices_by_account + device_org_grants_by_device), and key/invite flows (lines 1-1600)."
+    },
+    {
+      "module": "src/server/auth/extractor.rs",
+      "depth": "full",
+      "note": "Verified spawn_blocking WAL-reader bearer token lookup and Tenant route enforcement."
+    },
+    {
+      "module": "src/server/auth/tokens.rs",
+      "depth": "partial",
+      "note": "Verified token hashing, refresh rotation, and bounded expired-token cleanup (lines 1-600)."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Verified all web API handlers, list_people/list_computers/activity/list_keys SQL plans, SSE live stream bounded mpsc(4) and shutdown delivery timeout (deliver), and begin_session single-transaction atomicity."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "partial",
+      "note": "Verified bounded pruning of web_sessions/passkey_challenges/web_links using schema-25 expiry/account indexes and single-transaction new_challenge/replace_in (lines 1-800)."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Verified bounded Argon2id concurrency permit, rate limiting, MAX_CANDIDATES cap, and password lookup queries."
+    },
+    {
+      "module": "src/server/routes/{admin,channels,messages,uploads,retention,lifecycle,transitions}.rs",
+      "depth": "partial",
+      "note": "Verified request parsing, off-writer read/prepare paths before writer submission, best-effort notice delivery, and streaming upload/download bounds."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Verified CONC-01..04, PERF-01..04, ARCH-01, ARCH37-005, ARCH38-002: daemon_loop non-blocking accept/file-pool/worker scheduling, bounded pending queues (MAX_PENDING_REMOTE, MAX_PENDING_ATTACHMENTS, MAX_PENDING_WAITS), idle/active polling intervals, and graceful shutdown settlement (lines 1-1599)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Verified per-profile worker plus dedicated downloads/uploads/histories transfer threads, SignIn token refresh lock scope, overdue background-read shedding, sign-in generation fencing, and catch_unwind isolation (lines 1-1599)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Verified local outbox/upload_progress/held_drafts/sync_quarantine queries, +channel_id index hints, schema-20 outbox_by_operation and messages_by_recipient/event_sequence inbox/wait/thread pagination (lines 1-4200)."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Verified shared pure retention evaluator and local_preview_inner single-transaction query structure (lines 1-800)."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "partial",
+      "note": "Verified bounded TUI snapshot assembly and schema-20 messages_by_sender attribution lookups (lines 1-1150)."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Verified bounded LAUNCH_QUEUE sync_channel, WakeSupervisor park/unpark idle sleeping, process-group teardown, and stop_closed checks (lines 1-1500)."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "partial",
+      "note": "Verified MAX_SESSIONS = 256 cap with revoked-slot eviction, memfd/shm capability passing, and non-blocking session pruning (lines 1-800)."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "partial",
+      "note": "Verified bounded off-service-thread file hashing/copy/cache pool (lines 1-800)."
+    },
+    {
+      "module": "src/legacy/{mod,adapter}.rs",
+      "depth": "partial",
+      "note": "Verified dedicated postquay-legacy supervisor thread, bounded event sync_channel(256), and non-blocking ask() drain loop (lines 1-500)."
+    },
+    {
+      "module": "src/{main,journal,client/http,client/ws,ipc/unix}.rs & src/schema*.sql",
+      "depth": "partial",
+      "note": "Verified PQ-074 and local schema 20/21 indexes (events_by_message, messages_by_recipient, messages_by_sender, outbox_by_operation, drain_pending), bounded HTTP/WS timeouts/frame limits, and Unix IPC bounds."
+    },
+    {
+      "module": "Cargo.toml, deny.toml, scripts/verify.py, docs/audit/bench.py, deploy/pilot-check.sh, tests/deploy.rs, docs/system.md, docs/release/RELEASE_{CANDIDATE,DECISION}.md",
+      "depth": "full",
+      "note": "Verified BUILD-01, TEST-01, and Cycle 56 schema-31 / local-21 parity across deploy/pilot-check.sh, tests/deploy.rs, docs/system.md, and release records; verified minimal dependency feature flags, documented advisory ignores in deny.toml, and benchmark/verification tooling."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code and schema audit across /tmp/pq-audit/neon (commit 7e3b012) covering server schemas 001-031, local schemas 1-21, server and client Rust modules, build/dependency manifests, deployment templates, and audit/verification scripts.",
+    "Manual SQLite query-plan and index-matching verification for all Cycle 56 fixes (ARCH56-001, ARCH56-002) and candidate hot paths (agent_sessions/roster, claims/claim_effects, coordination_view_with, retention, purge, uploads, transitions, web API, local inbox/wait/outbox).",
+    "No shell commands, cargo build/test/clippy/deny runs, git commands, or bench.py executions were run due to strict read-only audit sandbox rules."
+  ],
+  "limitations": [
+    "Strictly read-only static inspection: no builds, unit/integration tests, EXPLAIN QUERY PLAN live runs, cargo deny, or docs/audit/bench.py measurements were executed.",
+    "Test suites themselves (tests/*.rs beyond tests/deploy.rs and targeted inline tests such as src/server/claims.rs:3704-3894) were left primarily to passes 8b/8c per the audit brief.",
+    "macOS and Windows platform-specific runtime paths were inspected statically only; runtime behavior on non-Linux hosts remains outside static verification."
+  ],
+  "release_blockers": []
+}

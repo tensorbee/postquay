@@ -1,0 +1,395 @@
+{
+  "summary": "Static review of the local core (service, journal, messages, bindings, domain, contract, ipc, retention, spool, file_io). Every earlier local-core fix I looked up is present in the current code, with one exception: LC5-02 is incomplete. Two further problems remain: a failed journal write while a sync answer is applied stops that channel from receiving until the service restarts, and an external action that was settled still keeps its thread out of every cleanup. Nothing was built or run.",
+  "findings": [
+    {
+      "id": "LC6-01",
+      "title": "A failed journal write while a sync answer is applied stops the channel from receiving until the service restarts",
+      "category": "reliability/recovery",
+      "location": "src/service.rs:17772-17795 (resolve_deferred, DeferredKind::Sync); same early return at src/service.rs:16227-16246 (QueueReconcile) and in the Publish arm that ends in mark_accepted (about 16030-16043)",
+      "evidence": "The Sync arm calls apply_worker_status_guarded first and does `return failure(request_id, error)` when it fails; `sync_runtime.finish(&channel_id)` comes only after that. For a Connected report the call always writes: set_profile_connected -> profiles::set_observed runs an UPDATE on profiles and returns its error (src/service.rs:18049-18069, src/profiles.rs:241-259). The daemon loop has already removed the job from `pending` before it calls resolve_deferred, so the timeout path that also calls finish (src/service.rs:914-918) never sees it. SyncRuntime::finish is the only place that removes a channel from `inflight` (src/sync.rs:440-442), and these are its only two callers. The baseline poll (19483), submit_sync (19506) and follow_up_sync (19611) all skip a channel that is in flight. `sync repair` only bumps the epoch and then calls submit_sync, which returns None. The Tombstone and Retirements arms do it safely: they ignore the status error and release their slot first (17669-17683, 17719-17735).",
+      "reproduction": "1. A signed-in profile has a running remote channel and a sync request is in flight. 2. The disk is full (or the journal stays locked past the 5 s busy timeout) when the answer arrives. 3. The UPDATE on profiles fails, the arm returns and the channel stays in `inflight`. 4. Free the disk space. 5. Every later poll, change hint and `sync repair` skips the channel; its new messages do not arrive until the service is restarted. Traced in code, not run.",
+      "root_cause": "The single-flight slot is released after a step that can fail and return early.",
+      "impact": "After a short local storage fault, one or more channels silently stop receiving although the profile shows as online. The messages are not lost on the server, but agents do not see or answer them. In the QueueReconcile arm the same return drops the outcomes of a pass whose due flag was already cleared, so those sends wait for the next reconnect; in the Publish arm an accepted send stays `queued` for the same time. Both of those recover through the operation ID.",
+      "recommendation": "Call sync_runtime.finish(&channel_id) before the status is applied, as the two sibling arms do. In the QueueReconcile and Publish arms, put the profile back into reconcile_due when the status or the outcomes could not be stored.",
+      "tradeoffs": "None for the Sync arm. Setting reconcile_due again after a failed write can repeat a pass while the disk is still full; use the existing reconcile_later delay for that.",
+      "verification": "Unit test: put a channel in flight with begin(), make the profiles UPDATE fail (for example with a temporary trigger that raises), resolve a Sync job with a Connected report, and assert that is_inflight is false and that the next poll submits again. It fails on the current code.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC6-02",
+      "title": "LC5-02 is incomplete: an action whose record the server refused or never received still leaves a record that nobody can settle",
+      "category": "functional correctness",
+      "location": "src/service.rs:13662-13669 (effect_record_command), src/service.rs:16659-16708 (EffectRecord result), src/service.rs:16710-16757 (EffectResolve result), src/claims.rs:167-183 and 226-234",
+      "evidence": "effect_record_command writes the local `intent` first and calls forget_effect only when workers.submit returns None. When the worker does take the job and then answers Unavailable (no connection) or a refusal such as lease_expired, the EffectRecord arm returns the error and leaves the intent in place; its comment says the next start promotes it to `uncertain`. claims::set_state promotes it as soon as the lease is released, expired or superseded. The server has no row for it, so resolve_effect there answers NotFound (src/server/claims.rs:1475-1477). The EffectResolve arm passes that failure on and changes nothing locally. claim_command then refuses the message with effect_uncertain for as long as the row exists (src/service.rs:13369, src/claims.rs:294-310). background_effect_reports would create the server row, but it runs only at service start and only while the local lease is still active (src/service.rs:18721-18727).",
+      "reproduction": "1. An agent claims a message in a remote channel. 2. The connection drops and `agent effect record` with phase intent fails with service_unavailable, so the agent does not perform the action. 3. The connection returns and the agent releases the claim: the local intent becomes `uncertain`. 4. `agent claim` on the message is refused with effect_uncertain. 5. `agent effect resolve` is refused with not_found, every time. The same happens when the server answers the record with lease_expired or lease_superseded and the lease then ends locally. Traced in code, not run.",
+      "root_cause": "The fix covers only a job that could not be handed to the worker, not one that the worker could not deliver or the server refused, and settling requires a server row that may not exist.",
+      "impact": "This computer can never claim that message again. The only ways out are removing the channel's whole local cache with a detach, or claiming from another computer.",
+      "recommendation": "Keep the cautious hold, but make it possible to settle: when the server answers effect_resolve with not_found for an effect that is `uncertain` locally, store the caller's resolution locally and report success. In addition, take a new intent back when the server gives a definite refusal, because then nothing was recorded and the caller was told not to act.",
+      "tradeoffs": "not_found is also the answer for a channel this account can no longer see. Settling locally is still harmless there, because a claim is refused by the server anyway. An intent whose request got no answer must not be deleted, since the server may hold it.",
+      "verification": "Test with a remote that fails effect record with Unavailable, then release the lease, resolve the effect with a server answer of not_found, and assert that uncertain_blocks is false and a new claim is submitted. A second case answers the record with lease_expired and asserts that no intent remains. The present test a_signed_out_profile_takes_no_remote_work is refused by ready_profile before the intent is written, so it does not exercise forget_effect.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC6-03",
+      "title": "An external action that was settled keeps its thread out of local and server cleanup for ever",
+      "category": "functional correctness",
+      "location": "src/retention.rs:690-693 and src/server/retention.rs:293-301",
+      "evidence": "Both queries collect every effect with `phase = 'uncertain'` and do not look at `resolution`. Settling an effect keeps the phase and only fills the resolution: src/server/claims.rs:1506-1511 sets phase = 'uncertain', resolution = ?1, and src/claims.rs:275-290 sets only the resolution. first_barrier then reports effect_uncertain for the thread. The other readers of the same state do filter on `resolution IS NULL` (src/claims.rs:303 and 316, src/server/claims.rs:726, 756 and 961). docs/retention.md says that unresolved uncertain effects are excluded and that an effect protects its thread until it is promoted to `uncertain` and resolved.",
+      "reproduction": "1. Record an effect and let the claim end, so the effect becomes uncertain. 2. Resolve the effect, then answer and resolve the thread. 3. Wait past the cutoff and run a history preview, local or server. 4. The thread is counted under effect_uncertain and is never eligible. Traced in code, not run.",
+      "root_cause": "The retention queries treat the phase alone as the open state, while the rest of the code uses phase and resolution together.",
+      "impact": "Such threads and their files are never removed by a trim or a retention policy, and the reported reason tells the operator to settle something that is already settled. No data is lost.",
+      "recommendation": "Add `AND resolution IS NULL` to both queries.",
+      "tradeoffs": "A server trim deletes the effect rows of a retired thread, so the reference and resolution of a settled effect go with the thread. The documentation allows this once the work is settled.",
+      "verification": "Extend the local and server adapter tests: the same resolved thread with an uncertain effect is excluded while the resolution is NULL and eligible once it is set.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Changes to the outbox, held drafts, quarantine and detach are single transactions, and files are removed only after the rows commit.",
+    "mark_state never overwrites an accepted row, and resubmit_commit writes only when it really took the old row.",
+    "Only a queued send is published again; an uncertain one is looked up and a settled one returns its receipt.",
+    "Schema 20 keeps the committed order on the message with triggers for both insert orders and for deletion.",
+    "Socket reads have a limit for the whole request, and slow clients are served away from the thread that owns the journal."
+  ],
+  "coverage": [
+    {
+      "module": "PQ-005",
+      "depth": "full",
+      "note": "complete_progress updates one manifest index only. Named test exists."
+    },
+    {
+      "module": "PQ-006",
+      "depth": "full",
+      "note": "An upload no longer depends on the session of the command that started it."
+    },
+    {
+      "module": "PQ-007",
+      "depth": "full",
+      "note": "validate_local_reply returns early for a repeated operation and publish answers with its receipt or a conflict. Named test exists."
+    },
+    {
+      "module": "PQ-008",
+      "depth": "full",
+      "note": "lease_id and fencing are accepted, checked as a pair, stored in the payload and covered by the digest."
+    },
+    {
+      "module": "PQ-014",
+      "depth": "full",
+      "note": "local_only_history is limited to messages that are not on the share. Named test exists."
+    },
+    {
+      "module": "PQ-016",
+      "depth": "full",
+      "note": "Reads wait in 100 ms slices and look again until the time is up. Named tests in ipc/unix.rs read."
+    },
+    {
+      "module": "PQ-021, PQ-075, PQ-083, ARCH4-001",
+      "depth": "full",
+      "note": "Inbox and thread read event_sequence from the message; indexes and triggers in schema_020.sql read. Speed not measured."
+    },
+    {
+      "module": "PQ-062",
+      "depth": "full",
+      "note": "Capacity is checked before remote work starts. Named test exists."
+    },
+    {
+      "module": "PQ-063",
+      "depth": "full",
+      "note": "resubmit_commit stops unless exactly one source row was taken. Named test exists."
+    },
+    {
+      "module": "PQ-064",
+      "depth": "full",
+      "note": "Discard and resubmit check being_sent. Test read."
+    },
+    {
+      "module": "PQ-065",
+      "depth": "full",
+      "note": "Discard removes upload_progress and the copies are reclaimed. Named test exists."
+    },
+    {
+      "module": "PQ-066",
+      "depth": "full",
+      "note": "The parent is read from `reply_to`, the stored name. Named test exists."
+    },
+    {
+      "module": "PQ-067",
+      "depth": "full",
+      "note": "reconcile_waiting brings the profile back once a later channel is checked. Part of the test read."
+    },
+    {
+      "module": "PQ-068",
+      "depth": "full",
+      "note": "keep_for_a_late_result waits once more for changes, not for reads. Test read."
+    },
+    {
+      "module": "PQ-076",
+      "depth": "full",
+      "note": "outbox_by_operation is in schema 20. The held and quarantine tables are searched by operation too. Speed not measured."
+    },
+    {
+      "module": "PQ-077, SC3-005, LC3-03",
+      "depth": "full",
+      "note": "Twelve attempts, then waiting in the queue with a rest of a minute. Named tests exist."
+    },
+    {
+      "module": "PQ-082, LC4-03",
+      "depth": "full",
+      "note": "The Receipt arm returns the failure and settles nothing. Named test exists in workers.rs."
+    },
+    {
+      "module": "LC-001",
+      "depth": "full",
+      "note": "Pause and resume leave purged, revoked, archived, detached and provisioning channels alone. Test read; it would fail without the filter."
+    },
+    {
+      "module": "LC-002",
+      "depth": "full",
+      "note": "detach removes cache files only when the cache rows were cleared. No test of its own, as recorded."
+    },
+    {
+      "module": "LC-003",
+      "depth": "full",
+      "note": "An upload ends on a lost sign-in or a locked store and keeps its progress. Named test exists."
+    },
+    {
+      "module": "LC-004, LC2-08, SC2-005, ARCH2-004",
+      "depth": "full",
+      "note": "Checksums run on the file threads with a deadline and the right request ID. Named test exists."
+    },
+    {
+      "module": "LC-005, LC2-04, SC2-004",
+      "depth": "full",
+      "note": "A send without an answer becomes uncertain at the first deadline and is looked up. Named tests exist."
+    },
+    {
+      "module": "LC-006",
+      "depth": "full",
+      "note": "Download capacity is checked before the row changes. No test of its own, as recorded."
+    },
+    {
+      "module": "LC-007",
+      "depth": "full",
+      "note": "Column order and names in roster agree. Named test exists."
+    },
+    {
+      "module": "LC-008",
+      "depth": "full",
+      "note": "The roster count uses the local channel ID. No test of its own, as recorded."
+    },
+    {
+      "module": "LC-009",
+      "depth": "full",
+      "note": "Quarantined sends count as pending, are exported and are deleted only with discard. Named test exists."
+    },
+    {
+      "module": "LC-010",
+      "depth": "full",
+      "note": "The limit is compared with what is running. No test of its own, as recorded."
+    },
+    {
+      "module": "LC-011",
+      "depth": "full",
+      "note": "Service and client try the same folders in the same order. Test read."
+    },
+    {
+      "module": "LC-012",
+      "depth": "partial",
+      "note": "Pending callers are answered and unanswered sends recorded on stop. A call still waiting in the channel to the daemon at that moment only sees its connection close."
+    },
+    {
+      "module": "LC-013",
+      "depth": "full",
+      "note": "Replaced by PQ-075 and then by schema 20."
+    },
+    {
+      "module": "LC2-01",
+      "depth": "full",
+      "note": "A resubmit keeps the manifest, the progress and the original operation ID. Named test exists."
+    },
+    {
+      "module": "LC2-02",
+      "depth": "full",
+      "note": "A full file queue only delays an upload. Named test exists."
+    },
+    {
+      "module": "LC2-03",
+      "depth": "full",
+      "note": "Uploads wait for the deletion checks and start no worker for a signed-out profile. Named tests exist."
+    },
+    {
+      "module": "LC2-05",
+      "depth": "full",
+      "note": "An upload ends when waiting_upload finds no row. Named test exists."
+    },
+    {
+      "module": "LC2-06",
+      "depth": "full",
+      "note": "settled_upload_operations finds accepted and failed rows with progress. Named test exists."
+    },
+    {
+      "module": "LC2-07, LC3-05",
+      "depth": "full",
+      "note": "set_resolved_state keeps what the server said and returns the stored value. Named test exists."
+    },
+    {
+      "module": "LC2-09",
+      "depth": "full",
+      "note": "Remote work is deferred and does not hold local commands. Named test exists."
+    },
+    {
+      "module": "LC3-01, LC3-02, SC3-003, SC3-004",
+      "depth": "full",
+      "note": "deliver_staged publishes a queued row, looks up an uncertain one and returns the receipt of a settled one. Named tests exist."
+    },
+    {
+      "module": "LC3-04",
+      "depth": "full",
+      "note": "Detach is refused while a message of the channel is on its way. Named test exists."
+    },
+    {
+      "module": "LC3-06",
+      "depth": "full",
+      "note": "operation_in_use covers the outbox, held drafts and quarantine. Named test exists."
+    },
+    {
+      "module": "LC4-01, SC4-001",
+      "depth": "full",
+      "note": "restore keeps a sign-in that the server ended, and a revocation holds the queue. Named tests exist."
+    },
+    {
+      "module": "LC4-02, SC4-004",
+      "depth": "full",
+      "note": "stop_unanswered records uncertain and keeps the files. Named test exists."
+    },
+    {
+      "module": "LC4-04",
+      "depth": "full",
+      "note": "Wakes are cancelled after the detach succeeded. Named test exists."
+    },
+    {
+      "module": "LC5-01",
+      "depth": "partial",
+      "note": "The wake after a local send with files is in the daemon loop. The new case in tests/wake.rs was not read."
+    },
+    {
+      "module": "LC5-02",
+      "depth": "full",
+      "note": "Incomplete: only a job that was never handed over is taken back. See LC6-02."
+    },
+    {
+      "module": "LC5-03",
+      "depth": "full",
+      "note": "remote_profile refuses a signed-out row and ready_profile checks the worker first. Test partly read."
+    },
+    {
+      "module": "LC5-04",
+      "depth": "full",
+      "note": "Wakes are cancelled after the channel stopped. Named test exists."
+    },
+    {
+      "module": "SC5-003",
+      "depth": "full",
+      "note": "apply_worker_status ignores late reports after a revocation, and hold_after_revocation holds what the pass did not send. Named tests exist."
+    },
+    {
+      "module": "SC5-005",
+      "depth": "full",
+      "note": "A queue pass leaves out sends whose files are not complete. Named test exists."
+    },
+    {
+      "module": "ARCH2-001, ARCH5-001",
+      "depth": "full",
+      "note": "Reading and answering run on their own threads with limits, and open calls are limited. Named tests exist."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Most non-test code read, including the daemon loop, uploads, dispatch, resolve_deferred, sync, probes and queue passes. Not read: most client wrappers in 1700-2785 and the test-only dispatch at 10713-10935. The test module was searched and read only in places."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "All non-test code: open, validation, configuration and migration."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "full",
+      "note": "All non-test code; tests searched by name only."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "All non-test code."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "All non-test code."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "All non-test code."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "All non-test code."
+    },
+    {
+      "module": "src/ipc/mod.rs, src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Including the tests."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "not_read",
+      "note": "Windows is not supported in this release."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Including the tests."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "partial",
+      "note": "Envelope and exit codes read; the error constructors from about 340 to 1280 were not."
+    },
+    {
+      "module": "src/claims.rs",
+      "depth": "full",
+      "note": "Non-test code, followed from the service."
+    },
+    {
+      "module": "src/profiles.rs, src/sync.rs, src/workers.rs, src/server/claims.rs, src/server/retention.rs, src/attachments.rs, src/self_update.rs",
+      "depth": "partial",
+      "note": "Only the functions reached from the paths under review."
+    }
+  ],
+  "checks_run": [
+    "Read-only shell commands (sed, grep, wc, ls) in the exported review directory.",
+    "Searched for the regression tests named in the findings ledger for my area; every name I searched for exists.",
+    "Parsed this report as JSON and compared its fields with the schema."
+  ],
+  "limitations": [
+    "Nothing was built, tested or run, as the brief requires. All three findings are proven by reading the code, not by reproducing them.",
+    "For most earlier fixes I confirmed that the named test exists but did not read its body, so I cannot say for each one that it would fail without the fix.",
+    "No timing was measured, so the performance fixes were checked only by their queries and indexes.",
+    "The coverage list names the parts of my area that I did not read."
+  ],
+  "release_blockers": []
+}

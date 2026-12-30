@@ -1,0 +1,78 @@
+{
+  "summary": "Round 57 independent read-only audit pass 3-server-messaging against commit 7e3b012 verified both Cycle 56 fixed-pending-review items in scope (ARCH56-001 and ARCH56-002) and audited the full server messaging, sync, session, agent, claim, coordination, transition, duty, upload, roster, lifecycle, purge, retention, live-stream, HTTP router, and SQLite single-writer/WAL-reader stack end-to-end. Both Cycle 56 fixes are complete and sound across schema 031, migrate.rs, claims.rs, coordination.rs, and retention.rs. Zero actionable defects were proven in the assigned area.",
+  "findings": [],
+  "strengths": [
+    "Single-writer/WAL-reader separation in src/server/db.rs is cleanly enforced: Reader::drop discards any connection with an open transaction (!is_autocommit()), WriterGuard sets writer_up=false and notifies shutdown on exit/panic, write_epoch + PRAGMA data_version guard WAL-prepared retention plans against both in-process and external CLI mutations, and Writer::shutdown checkpoints WAL with TRUNCATE within a bounded deadline.",
+    "Schema 031 partial indexes (ARCH56-001, ARCH56-002) bound every hot claim and effect query on both the single writer (promote_effects_on_lease_end, revoke_claims_for_agent, end_claims_of_closed_sessions, unreconciled_effect_of_agent) and WAL readers (coordination_view_with, retention::counts, ChannelStamp::load) without temp B-tree sorts or full-channel scans, backed by EQP regression tests and migrate::validate_objects verification.",
+    "Multi-query WAL reads that must expose a single consistent point-in-time view (sync::events_page, sync::snapshot_page, routes/coordination.rs::read, uploads::download_record, retention::retirements_feed, retention::prepare_policy_run) explicitly execute inside connection.unchecked_transaction().",
+    "Attachment upload and download paths (src/server/uploads.rs and src/server/routes/uploads.rs) isolate all disk I/O off the single writer, serialize per-upload mutations with UploadLocks + tokio::spawn settle tasks, register DownloadGuard before authorization/file open so channel purge drains cannot race an open inode, and recheck token/session/grant/membership every 16 MiB or 30 s with bounded slow-consumer patience.",
+    "Live event delivery (src/server/stream.rs and src/server/web/api.rs) bounds memory and slow consumers via per-org bounded broadcast queues (HINT_CAPACITY=64), per-account connection caps (MAX_STREAMS_PER_ACCOUNT=100), SEND_TIMEOUT=10 s, periodic 30 s re-authorization, and immediate stop notification during graceful shutdown.",
+    "Resumable purge and retention trim workers keep per-step writer transactions bounded to small batches, enforce scoped SQLite immutability/delete triggers, fail closed on maintenance leases during file reclamation, and clamp retirements_feed complete_through_revision to channel_retention.revision so clients never advance past an in-flight trim."
+  ],
+  "coverage": [
+    {
+      "module": "ARCH56-001 (verified fixed pending review)",
+      "depth": "full",
+      "note": "Verified fixed at commit 7e3b012: src/server/schema/031_claims_and_effects_indexes.sql:1-30 creates claim_effects_open_by_lease, claim_effects_open_by_holder, claim_effects_unsettled_by_holder, claims_active_by_holder, and claims_active_by_session; src/server/migrate.rs:14 sets SCHEMA_VERSION=31, registers migration 31, and validates all six schema-31 indexes in validate_objects (lines 841-854); src/server/claims.rs:515-529, 644-687, 692-728, and 732-751 align predicates with those partial indexes (conjunctive resolution IS NULL AND phase IN ('intent','started','uncertain') in unreconciled_effect_of_agent is sound because only resolve_effect sets resolution and always alongside phase='uncertain' with no transition out of 'uncertain'); src/server/claims.rs:3741-3895 verifies EXPLAIN QUERY PLAN coverage."
+    },
+    {
+      "module": "ARCH56-002 (verified fixed pending review)",
+      "depth": "full",
+      "note": "Verified fixed at commit 7e3b012: src/server/schema/031_claims_and_effects_indexes.sql:14-16 creates claim_effects_unsettled_by_channel(channel_id, created_at, effect_id) WHERE resolution IS NULL AND phase IN ('intent','started','uncertain'); src/server/coordination.rs:1824-1870 and 2248-2254 pin INDEXED BY claim_effects_unsettled_by_channel inside the read transaction opened by src/server/routes/coordination.rs:155 so uncertain_effects and unsettled_effects share one WAL snapshot; src/server/retention.rs:480-485 (counts active_effects) and 770-795 (ChannelStamp::load effects) pin INDEXED BY claim_effects_unsettled_by_channel with matching predicates while preserving lossless stamp invalidation."
+    },
+    {
+      "module": "src/server/db.rs & src/server/mod.rs & src/server/shutdown.rs & src/server/http.rs",
+      "depth": "full",
+      "note": "Audited single-writer thread loop, write_epoch/data_version invalidation, WAL reader pool (Readers/Reader::drop), startup deletion reconciliation, background JoinSet lifecycle, graceful shutdown ordering, route table AuthClass separation, body limits, per-route timeouts, and drain_unread_body."
+    },
+    {
+      "module": "src/server/migrate.rs & src/server/schema/001..031",
+      "depth": "full",
+      "note": "Audited SCHEMA_VERSION=31 migrations, object validation, immutability and scoped-delete triggers, FK relationships, CHECK bounds, and partial/composite index coverage across messaging, uploads, claims, coordination, transitions, lifecycle, purge, and retention tables."
+    },
+    {
+      "module": "src/server/events.rs & src/server/work.rs & src/server/messages.rs & src/server/sync.rs",
+      "depth": "full",
+      "note": "Audited contiguous event append, root work row creation, message publish/replay/receipt/evidence/claim fencing paths, load_thread, and snapshot-consistent paginated events_page and snapshot_page."
+    },
+    {
+      "module": "src/server/sessions.rs & src/server/agents.rs & src/server/roster.rs & src/server/membership.rs",
+      "depth": "full",
+      "note": "Audited session creation/heartbeat/end, attribution snapshots, admin rename/assign and lease/claim teardown, bounded roster_part session query and label sanitization, channel create/join/redeem/list/detail, and tenant/org-membership authorization helpers."
+    },
+    {
+      "module": "src/server/claims.rs & src/server/coordination.rs & src/server/transitions.rs & src/server/duties.rs & src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Audited exclusive work claims/leases/effects/resolution, coordinator role/lease/notice receipts/bounded coordination_view_with, transfer preview/proposal/commit/override/leave paths and CHECK-constraint size bounds, named duties, and human account departure."
+    },
+    {
+      "module": "src/server/uploads.rs & src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Audited resumable reservation/chunk/complete/cancel/discard flows, UploadLocks and settle tasks, disk headroom/quota enforcement, hourly sweep_plan/apply_sweep/reclaim_disk_blobs with maintenance-lease fail-closed checks, and streaming download_attachment/recheck_stream."
+    },
+    {
+      "module": "src/server/lifecycle.rs & src/server/purge.rs & src/server/retention.rs",
+      "depth": "full",
+      "note": "Audited archive/restore/status/purged_status, resumable purge worker and backup deletion reconciliation, retention preview/trim/cancel/policy scheduler/trim worker, and keyset-paginated retirements_feed."
+    },
+    {
+      "module": "src/server/stream.rs & src/server/web/mod.rs & src/server/web/api.rs",
+      "depth": "partial",
+      "note": "Audited WebSocket /v1/events StreamHub, hint pre-filtering, members_changed refresh, periodic/per-hint recheck, slow-consumer close codes, and web SSE /web/api/live consumer of StreamHub; non-messaging web auth/passkey routes were skimmed only for boundary interactions."
+    },
+    {
+      "module": "src/server/routes/{mod,channels,messages,sessions,claims,coordination,transitions,lifecycle,retention}.rs & src/server/tenancy.rs",
+      "depth": "partial",
+      "note": "Audited all messaging, sync, coordination, transition, lifecycle, and retention HTTP route adapters in full, plus tenancy.rs session/claim/lease revocation paths (end_device_sessions, end_account_sessions, revoke_device_transaction, remove_member) where they call into server messaging."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end source audit of commit 7e3b012 under /tmp/pq-audit/neon across server messaging, sync, sessions, agents, claims, coordination, transitions, duties, uploads, roster, lifecycle, purge, retention, live streams, HTTP router, routes, DB writer/readers, and SQLite migrations/schemas 001-031.",
+    "Direct code verification of Cycle 56 fixed-pending-review findings ARCH56-001 and ARCH56-002 against schema 031, migrate.rs, claims.rs, coordination.rs, routes/coordination.rs, and retention.rs."
+  ],
+  "limitations": [
+    "Read-only static audit per isolation rules: no cargo build, cargo test, EXPLAIN QUERY PLAN runtime execution, or live server/load tests were executed.",
+    "Non-messaging subsystems (client sync/TUI, backup CLI, passkey/password web auth internals) were only inspected at boundaries where they interact with server messaging and StreamHub."
+  ],
+  "release_blockers": []
+}

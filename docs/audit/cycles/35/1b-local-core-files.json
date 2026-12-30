@@ -1,0 +1,212 @@
+{
+  "summary": "Independent specialist audit (pass 1b, cycle 35) of the local core storage, domain, contract, retention, bindings, spool, file I/O, and IPC modules in the read-only snapshot. All 10 assigned files were read in full and 11 earlier findings touching these modules (including PQ-090, LC34-01, LC34B-01, LC34C-01, CLI34-001, LC28C-03, LC-002, LC-007, LC-009, LC-011, and LC-013) were verified directly in the current code and regression tests; all verified earlier fixes hold. Fresh adversarial review found 2 confirmed P3 defects: (1) local `--attachments-only` retention previews count all eligible resolved threads and all of their messages and stay non-empty even when zero cached attachments exist, contradicting what `apply_local_rows` actually evicts; and (2) `domain::exit_code_for` omits `invalid_token`, `token_expired`, and `refresh_reuse` from exit 5 and `account_not_found` and `member_ambiguous` from exit 3, causing real CLI failure paths to fall through to exit 2. No P0/P1/P2 release blockers were found in this area.",
+  "findings": [
+    {
+      "id": "LC35B-001",
+      "title": "Local --attachments-only retention preview counts un-evicted messages and attachmentless threads and stays non-empty with zero attachments",
+      "category": "functional_correctness",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/src/retention.rs:803-855 (local_preview_inner), 256-310 (evaluate), 1609-1657 (trim_thread); /private/tmp/claude-501/s/619143845653/scratchpad/neon/src/service.rs:12300-12340, 12463-12555, 13383-13420",
+      "evidence": "In `src/retention.rs::local_preview_inner` (lines 803-855), when `attachments_only` is `true`, only the `attachments` vector is filtered (skipping rows where `spool_id.is_some() || verification_state != \"verified\"`), while `threads` still contains every non-evicted thread in the channel and `evaluate(&RetentionInput { ... })` (lines 256-310) is called with no `attachments_only` flag. In `evaluate`, every eligible resolved or standalone thread increments `counts.threads += 1` and `counts.messages += thread.messages.len() as i64`, adds its ID to `eligible_threads`, and sets `empty = eligible.is_empty()`. In `src/service.rs::local_history_value` (lines 13383-13420), `preview.empty`, `preview.counts.threads`, `preview.counts.messages`, and `estimated_delay_seconds(&preview.counts)` are serialized verbatim, and line 12308 mints a live `preview_id` whenever `!preview.empty`. By contrast, `src/retention.rs::trim_thread` (lines 1616-1657) when `attachments_only == true` never evicts any message (`done.messages` stays `0`) and only increments `done.threads` when `thread_attachments > 0`. Even `tests/local_trim.rs::attachment_only_eviction_resets_the_row_and_keeps_the_message` (lines 505-519) asserts `applied[\"data\"][\"counts\"][\"messages\"] == Some(0)` while never checking `preview_value[\"data\"][\"counts\"][\"messages\"]` or running a second `--attachments-only` preview.",
+      "reproduction": "1. On a remote channel with 1 or more resolved (or standalone status) threads committed before the cutoff and 0 verified cached remote attachments (or immediately after applying a `--local --attachments-only` preview so all verified remote cache rows have been reset to `remote` with `cache_path = NULL`), run `postquay history preview --channel <ch> --profile <p> --scope local --older-than 1d --attachments-only --json`. 2. Observe the preview returns `empty: false`, `counts.threads >= 1`, `counts.messages >= 1`, `counts.attachments: 0`, `counts.bytes: 0`, and a non-null `preview_id`. 3. Run `postquay history apply --preview <preview_id> --json`. Observe `service.rs:12539` inserts a `local_trims` row with non-zero `threads`/`messages` in `counts_json` and `apply_local_rows` executes a no-op returning `{threads: 0, messages: 0, attachments: 0, bytes: 0}`. 4. Similarly, with 10 eligible threads (30 messages) where only 1 thread has a verified cached attachment, preview reports `threads: 10, messages: 30, attachments: 1` while apply reports `threads: 1, messages: 0, attachments: 1`.",
+      "root_cause": "`local_preview_inner` reuses `evaluate` for `attachments_only = true` without post-filtering `eligible_threads` to threads that actually hold at least one eligible cached remote attachment or setting `counts.messages = 0` and recomputing `empty` and `digest` for the attachment-only set.",
+      "impact": "Operators previewing a local `--attachments-only` trim are falsely told that messages and attachmentless threads will be removed (undermining trust in the preview-before-apply safety contract), `estimated_delay_seconds` is inflated by un-evicted message counts, and running `--attachments-only` when no cached attachments exist (including immediately after an apply) falsely returns `empty: false`, mints an apply ticket, and records spurious no-op `local_trims` rows.",
+      "recommendation": "In `src/retention.rs::local_preview_inner`, when `attachments_only` is `true`, after `evaluate` computes the eligible thread set and reclaimable attachments, filter `eligible_threads` to those that have at least one eligible verified cached remote attachment in `attachments`, set `counts.threads = eligible_threads.len() as i64`, set `counts.messages = 0`, recompute `digest = eligible_digest(&eligible_threads)` and `empty = eligible_threads.is_empty()` (keeping `reasons` intact for non-eligible threads and `counts.attachments`/`counts.bytes` as computed by `evaluate`).",
+      "tradeoffs": "Post-filtering in `local_preview_inner` keeps the shared pure `evaluate` engine unchanged for server and full local trims while ensuring preview and apply agree on `threads`, `messages`, `attachments`, `bytes`, `empty`, and `digest`. Note that if an eligible thread shares a `cache_path` with a retained thread, resetting its `message_attachments` row still clears the row reference even though `apply_local_rows` preserves the shared file on disk, so filtering by presence of an eligible thread's verified cached attachment row matches `trim_thread` exactly.",
+      "verification": "Add unit tests in `src/retention.rs` and an integration check in `tests/local_trim.rs` verifying that: (1) for `--attachments-only`, `preview.counts.messages == 0`, `preview.counts.threads` counts only eligible threads with cached remote attachments (ignoring resolved threads without attachments), and (2) running a second `--attachments-only` preview immediately after apply returns `empty == true`, `preview_id == null`, and all counts `0`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC35B-002",
+      "title": "domain::exit_code_for maps invalid_token, token_expired, refresh_reuse, account_not_found, and member_ambiguous to exit 2 instead of documented exits 5 and 3",
+      "category": "cli_contract",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/src/domain.rs:110-126, 480-505, 1500-1655 (exit_code_for); /private/tmp/claude-501/s/619143845653/scratchpad/neon/src/cli.rs:4027-4031, 5482-5498 (auth_server_error); /private/tmp/claude-501/s/619143845653/scratchpad/neon/src/cli/onboard.rs:236, 312; /private/tmp/claude-501/s/619143845653/scratchpad/neon/src/cli/server_admin.rs:146-154, 294",
+      "evidence": "`docs/guide/operator-reference.html` §10.3 documents exit code 5 as \"Authorisation, session or operator boundary\" and exit code 3 as \"Unknown, ambiguous or missing target\". In `src/domain.rs::exit_code_for`, `device_revoked`, `grant_revoked`, `reauth_required`, `account_disabled`, `forbidden`, `org_membership_required`, and session errors map to exit `5` (lines 1538-1561), and `not_found`, `unknown_agent`, `unknown_profile`, `unknown_channel`, `ambiguous_channel`, `ambiguous_profile`, and `invite_not_found` map to exit `3` (lines 1521-1537). However, `invalid_token`, `token_expired`, and `refresh_reuse` (defined in `SERVER_ERRORS` at lines 111, 116, 481 with the same auth-failure message as `device_revoked` and `grant_revoked`, and returned directly to `failure()` by `auth_server_error` at `src/cli.rs:5482-5494` during `postquay connect` at `src/cli/onboard.rs:236,312`) are absent from `exit_code_for` and fall through to `_ => 2`. Likewise, `account_not_found` (returned by `postquay server` commands via `src/cli/server_admin.rs:294` and `server_error` at line 153) and `member_ambiguous` (returned via `server_error` for `AuthError::MemberAmbiguous`) are absent from exit `3` and fall through to `_ => 2`. The existing test `every_refusal_of_the_server_is_named_and_agrees_with_its_exit_code` (`src/domain.rs:1906-1937`) only checks `(body.exit_code() == 4) == *retryable`, so non-retryable misclassifications between 2, 3, and 5 go undetected.",
+      "reproduction": "1. Run `postquay connect --origin https://<host> --key-stdin` with an invalid or expired script key; the server responds 401 `invalid_token` or `token_expired`, `src/cli/onboard.rs:312` calls `failure(auth_server_error(...))`, which calls `error.exit_code()` -> `domain::exit_code_for`, and the process exits with status `2` instead of `5` (whereas a revoked key returns `device_revoked` and exits `5`). 2. Run `postquay server invite <name>` when `earlier_people > 0` (`src/cli/server_admin.rs:294`) or a `postquay server` command that returns `AuthError::AccountNotFound` / `AuthError::MemberAmbiguous` (`src/cli/server_admin.rs:153`); the process exits with status `2` instead of `3` (whereas `not_found` exits `3`).",
+      "root_cause": "When `invalid_token`, `token_expired`, `refresh_reuse`, `account_not_found`, and `member_ambiguous` were added to `SERVER_ERRORS`, `auth_server_error`, and `server_admin.rs`, they were not added to the explicit exit-5 and exit-3 match arms in `src/domain.rs::exit_code_for`, so the wildcard `_ => 2` silently absorbed them.",
+      "impact": "Automation scripts and operators that branch on documented CLI exit codes (3 for missing/ambiguous targets, 5 for authentication/authorisation failures) misclassify invalid/expired script keys during `postquay connect` and missing/ambiguous accounts during `postquay server` administration as invalid CLI arguments (exit 2).",
+      "recommendation": "Add `\"invalid_token\" | \"token_expired\" | \"refresh_reuse\"` to the exit `5` arm and `\"account_not_found\" | \"member_ambiguous\"` to the exit `3` arm in `src/domain.rs::exit_code_for`.",
+      "tradeoffs": "Aligning these codes with the documented exit table is a minor behavioral change for callers currently observing exit 2 on those errors; grep across `tests/` shows no existing test asserts exit 2 for any of these five codes.",
+      "verification": "Add assertions in `src/domain.rs::tests::identity_and_operation_errors_keep_documented_exit_codes` verifying `exit_code_for` returns `5` for `invalid_token`, `token_expired`, `refresh_reuse` and `3` for `account_not_found`, `member_ambiguous`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "IPC transport (`src/ipc/unix.rs`) enforces kernel peer UID checks (`SO_PEERCRED`/`getpeereid`), owner-only state/fallback directories without following symlinks, `O_NOFOLLOW` lock files, slowloris whole-message deadlines on accepted sockets, macOS missed-wakeup retry slicing, and a clean non-blocking `O_CLOEXEC` self-pipe `Waker` so `AcceptLoop::stop` cannot deadlock even if the socket directory is deleted.",
+    "SQLite journal lifecycle (`src/journal.rs` and `src/schema*.sql`) wraps every migration in its own transaction, refuses unknown future, negative, nonempty unversioned, and incomplete schemas without mutating the file, validates schema 1..20 tables/columns/indexes/triggers explicitly, and opens read-only `query_only` connections in `diagnose`.",
+    "Attachment spooling and dedicated file thread pool (`src/spool.rs`, `src/file_io.rs`) strictly separate filesystem I/O from journal transactions, reserve quota in `BEGIN IMMEDIATE` before reading bytes, double-hash and post-stat copies to reject concurrent mutation, cap import copies via RAII `ImportPlace`, and fall back to synchronous unlink on `remove` when the pool queue is saturated.",
+    "Local retention (`src/retention.rs`) shares one pure eligibility engine across local and server scopes, compares server-assigned event timestamps rather than device clocks, commits evictions in bounded 500-thread transactions with per-thread savepoints so a partial failure rolls back only the failing thread and never deletes a still-referenced cache file.",
+    "Single-source command contract (`src/contract.rs`) cleanly aligns capabilities, limits, and stdin allowlists, sanitizing unknown field names before echoing them in errors."
+  ],
+  "coverage": [
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all 3,363 lines in full. Found LC35B-001 in local_preview_inner/evaluate for attachments_only=true; verified shared-file retention, per-thread savepoints, policy transactions, and server-time eligibility."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read all 3,935 lines in full (plus src/schema.sql and src/schema_020.sql). Verified migration atomicity, schema 1..20 validation, read-only diagnosis, and 0600 file hardening."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all 2,732 lines in full. Verified channel resolution, detach/reattach, quarantine handling, session validation, membership_revoked preservation, and roster output."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all 1,165 lines in full. Verified quota reservation, staging size guards, unreferenced_staged SQL (including LC34-01), release ordering, and startup sweep."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all 1,652 lines in full. Verified stat-only inspect, symlink/escape refusal, double-hash copy + fsync, FilePool bounds, ImportPlace RAII cap, shutdown handling, and LC28C-03 error classification."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1,987 lines in full. Verified envelope shape, SERVER_ERRORS, CLI34-001, LC34C-01, and found LC35B-002 in exit_code_for."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines in full. Verified command capability gating, limits, stdin allowlists, and safe unknown-field error formatting."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read all 203 lines in full. Verified protocol constants, timeouts, error types, and platform re-exports."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1,067 lines in full. Verified self-pipe Waker (PQ-090), fallback_dirs (LC-011), peer UID verification, read_message slicing and slowloris timeout, lock acquisition, and run socket cleanup."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read all 966 lines in full. Verified named-pipe ACLs, peer SID checks, overlapped I/O cancellation drain, and Waker. Windows is unsupported in this release and was reviewed statically only."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Followed call sites for AcceptLoop (PQ-090), history_preview/history_apply/local_history_value/run_local_policy_due_at (retention.rs), channel_stopped_error (LC34C-01), and bind_resolved."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Followed membership_revoked preservation in pause_profile_channels, resume_profile_channels, reopen_profile_channels, and test signing_in_again_keeps_the_end_of_a_membership_on_record (LC34B-01)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Followed clear_membership_revoked, mark_archived_in_transaction, reply_to payload fields, outbox uploading state synthesis, and message_published event payload structure."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "partial",
+      "note": "Followed failure(), auth_server_error(), and history command dispatch to verify LC35B-001 and LC35B-002."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "partial",
+      "note": "Followed connect() calls to auth_server_error() to verify LC35B-002."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "partial",
+      "note": "Followed server_error() and refuse() calls for account_not_found and member_ambiguous to verify LC35B-002."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "partial",
+      "note": "Followed bind_run()/connect_run() usage in answer_commands()."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "partial",
+      "note": "Followed regression rewind update on channels to check interaction with membership_revoked and generation triggers."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "partial",
+      "note": "Followed work_transferred event payload format to verify retention.rs handover_evidence parsing."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified fixed: src/ipc/unix.rs Listener::waker creates a non-blocking FD_CLOEXEC self-pipe and sets the listener non-blocking; Listener::accept polls [listener, wake] with EINTR handling, returns Disconnected on wake (including Waker drop/POLLHUP), and restores blocking mode on accepted sockets; src/service.rs AcceptLoop holds the Waker and wakes/joins on stop() and Drop; regression test accept_loop_stops_even_after_its_socket_is_removed drops the socket directory before stop() and would hang without the fix."
+    },
+    {
+      "module": "LC34-01",
+      "depth": "full",
+      "note": "Verified fixed: src/spool.rs::unreferenced_staged wraps h.payload in `CASE WHEN json_valid(h.payload) THEN h.payload ELSE '{}' END` before json_each; grep confirmed no other json_each operates on held_drafts.payload; regression test a_held_message_without_text_does_not_stop_the_clean_up inserts payload='' and fails without the guard."
+    },
+    {
+      "module": "LC34B-01",
+      "depth": "full",
+      "note": "Verified fixed: src/profiles.rs pause_profile_channels, resume_profile_channels, and reopen_profile_channels preserve last_error IN ('membership_revoked', 'channel_purged'), and src/bindings.rs detach and set_observed_lifecycle also preserve it until clear_membership_revoked runs on re-adoption; regression test signing_in_again_keeps_the_end_of_a_membership_on_record covers all three profile paths."
+    },
+    {
+      "module": "LC34C-01",
+      "depth": "full",
+      "note": "Verified fixed: src/domain.rs::ErrorBody::legacy_export_failed_after_stop takes `next: &str`, and src/service.rs::PendingCutover::stopped_error passes a frozen-channel repeat-export message for CutoverAction::RollbackExport { active: false } instead of asking for channel start; covered by tests/legacy_cutover.rs::a_write_failure_before_the_activation_asks_for_no_start."
+    },
+    {
+      "module": "CLI34-001",
+      "depth": "full",
+      "note": "Verified fixed: src/domain.rs::ErrorBody::queue_expired sets retryable=false and tells the agent to send again as a new message; verified by unit test in src/domain.rs and tests/queue.rs asserting retryable == false."
+    },
+    {
+      "module": "LC28C-03",
+      "depth": "full",
+      "note": "Verified fixed: src/file_io.rs RealFs::read_chunk maps only NotFound|UnexpectedEof to FileFailure::Changed and RealFs::hash_file maps only NotFound to FileFailure::Changed, returning FileFailure::Io for all other read/open errors; tested in a_local_spool_file_is_rehashed_on_the_file_thread."
+    },
+    {
+      "module": "LC-002",
+      "depth": "full",
+      "note": "Verified fixed: src/bindings.rs::detach only deletes channel_cache_files when cache_cleared (options.remove_cache) is true (lines 569-576); without --remove-cache, cache_files is empty and on-disk verified cache files are untouched."
+    },
+    {
+      "module": "LC-007",
+      "depth": "full",
+      "note": "Verified fixed: src/bindings.rs::roster selects m.origin at column 9 and binding COUNT(*) at column 10 and emits them under their matching JSON keys, asserted by only_this_computers_agent_stands_for_a_remote_channel."
+    },
+    {
+      "module": "LC-009",
+      "depth": "full",
+      "note": "Verified fixed: src/bindings.rs pending_counts includes sync_quarantine, detach blocks --remove-cache without --discard-pending when quarantined > 0, export_pending exports sync_quarantine rows, and discard_pending_rows deletes sync_quarantine in the same transaction; covered by a_quarantined_send_is_exported_and_discarded_with_the_channel."
+    },
+    {
+      "module": "LC-011",
+      "depth": "full",
+      "note": "Verified fixed: src/ipc/unix.rs endpoint_path iterates fallback_dirs (first /tmp/pq-<uid>-<hash>, second private_runtime_dir() via _CS_DARWIN_USER_TEMP_DIR on macOS or /run/user/<uid> on Linux) in the same order for server and client, skipping squatted/non-private /tmp paths; tested by a_taken_name_in_tmp_does_not_keep_the_service_from_starting."
+    },
+    {
+      "module": "LC-013",
+      "depth": "full",
+      "note": "Verified fixed (via PQ-075): src/schema_020.sql adds messages.event_sequence, events_by_message, messages_by_recipient/messages_by_sender keyed on event_sequence, outbox_by_operation, and 3 triggers using unary +messages.message_id / +NEW.message_id; src/journal.rs validates all v20 columns, indexes, and triggers and tests the 19->20 upgrade."
+    }
+  ],
+  "checks_run": [
+    "Full static source code review of all 10 assigned files (17,539 lines total) plus src/schema.sql and src/schema_020.sql.",
+    "Cross-module static call-path tracing with read-only grep/python3 queries inside the snapshot across src/service.rs, src/profiles.rs, src/messages.rs, src/sync.rs, src/sync_quarantine.rs, src/session.rs, src/cli.rs, src/cli/onboard.rs, src/cli/server_admin.rs, src/server/transitions.rs, tests/, and docs/.",
+    "Automated static audit of every SERVER_ERRORS entry against domain::exit_code_for in src/domain.rs.",
+    "JSON schema validation of this report file using python3."
+  ],
+  "limitations": [
+    "Static code audit only per review rules: did not build or run Postquay, cargo test, clippy, or any runtime/performance/concurrency benchmarks.",
+    "Other modules outside the 10 assigned files (notably src/service.rs and src/messages.rs, assigned to pass 1a) were inspected only along call paths originating from or entering the assigned files.",
+    "Windows is unsupported in this release and src/ipc/windows.rs was audited statically only."
+  ],
+  "release_blockers": []
+}

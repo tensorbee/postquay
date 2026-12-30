@@ -1,0 +1,101 @@
+{
+  "summary": "Completed a full read-only audit of the Postquay web application (web/src, web/dist, src/server/web, and supporting routes/uploads/people/tenancy paths), the live and demo terminal UI (src/tui.rs, src/ui.rs), and docs/guide/ against commit d69beae. Verified all 16 prior 'fixed pending review' findings in the web/TUI area (WT-01 through WT-13, WT35-01, WT38-03, WT41-001) directly against code. Found 1 confirmed P2 defect (WT42-001, extending WT38-03/WT41-001): LiveState::awaits() and apply_action() omit pinned-channel validation and outcome.channel_id matching on HistoryPreview and the other pinned-view read/preview actions, and HistoryPreview sends mutable channel names even for local scope. After a concurrent rename where a sibling channel reuses the old name, pressing F in LiveView::History automatically dispatches an unconfirmed destructive HistoryApply against the sibling channel, evicting its local message bodies and cached attachments.",
+  "findings": [
+    {
+      "id": "WT42-001",
+      "title": "Pinned TUI views accept renamed sibling read/preview responses in awaits()/apply_action(), letting History 'F' auto-apply local eviction to a sibling channel",
+      "category": "UI/UX & State Safety (TUI)",
+      "location": "src/tui.rs:3614-3735, 3865-4073, 4756-4794, 5031-5058, 5367-5414",
+      "evidence": "In src/tui.rs:3614-3619, LiveState::awaits defines is_target comparing only `(channel == name && profile == owner)` while ignoring the pinned `channel_id` and never calling `self.pinned_channel_error(id, channel)`. WT41-001 added `self.pinned_channel_error(id, name).is_none()` only to `OperatorAction::HistoryPolicyStatus` (src/tui.rs:3702-3718), leaving `HistoryPreview` (3637-3645), `LifecyclePreview` (3629-3635), `LifecycleStatus` (3685-3688), `CoordinationRead` (3649-3662), `TransitionPreview` (3665-3678), `LeavePreview` (3679-3684), and `Receipt` (3721-3731) unguarded. Furthermore, `open_view(LiveView::History)` (4756-4794) and `preview_history()` (5367-5414) submit `HistoryPreview` using the mutable short channel name even when `scope == \"local\"`, whereas `HistoryPolicyStatus` and `HistoryPolicy` pass immutable `channel_id` for local scope (4348-4352, 4778-4783, 6494-6498) and `resolve_history_channel` in src/service.rs:14011-14045 accepts `channel_id`. Pressing `F` in History while `history_loading` is true (src/tui.rs:5039-5042) sets `history_apply_after_preview = true` without calling `pinned_channel_error`. When the daemon resolves the mutable name to a sibling channel `c2` (`history_preview_command` at src/service.rs:12994-13054 stores a local preview ticket bound to `c2` and returns `channel_id = \"c2\"` via `local_history_value` at src/service.rs:14091 and `DeferredKind::HistoryPreview` at src/service.rs:19175), `outcome_from_envelope` (src/tui.rs:7166-7176) extracts `outcome.channel_id = Some(\"c2\")`, yet `apply_action` (3865-4073) checks neither `pinned_channel_error` nor `outcome.channel_id`. In `apply_action` for `HistoryPreview` (4052-4060), `history_apply_after_preview && preview.scope == \"local\"` immediately sets `self.pending_action = Some(OperatorAction::HistoryApply { preview_id })`, which `run()` (7449-7451) dispatches immediately via `submit_action` with no confirmation modal or channel-ID check, causing `history_apply_command` (src/service.rs:13114-13245) to evict local message bodies and unlink cached attachment files from sibling channel `c2`. The same unguarded `awaits()` arms also let late sibling responses open `HistoryTrimConfirm` (`T`), `LifecycleConfirm`, `LeaveConfirm`, and `TransferConfirm` modals or overwrite `self.coord` and schedule `JobStatus` on `c1`'s pinned screen.",
+      "reproduction": "1. Have profile `p` with remote channel `c1` named `ops` (and another remote channel `c2` with eligible resolved local threads >90d old). 2. Open `LiveView::History` (`Z`) on `c1`, pinning `history_target = Some((\"c1\", \"ops\", \"p\"))`. 3. Press `F` (local preview + apply), which submits `OperatorAction::HistoryPreview { channel: \"ops\", profile: \"p\", scope: \"local\" }` and sets `history_apply_after_preview = true` (or press `F` while the initial local preview is still in flight). 4. Concurrently, `c1` is renamed to `ops-old` and sibling `c2` takes the name `ops` on profile `p`; the daemon's `history_preview_command` resolves `ops` to `c2`, mints local `preview_id` for `c2`, and returns `data.channel_id = \"c2\"`. Even if the TUI snapshot has already refreshed to show `c1` as `ops-old` and `c2` as `ops`, `awaits(HistoryPreview)` returns `true`, `apply_action` queues `pending_action = Some(HistoryApply { preview_id })`, and `run()` immediately executes `HistoryApply` against `c2`. (Reproducible deterministically in a unit test on `LiveState` matching the setup of `cycle41_history_follow_up_reads_respect_pinned_channel`, asserting `state.pending_action.is_none()` and `state.history.is_none()`.)",
+      "root_cause": "Incomplete pinning enforcement in `LiveState::awaits` and `apply_action` (WT38-03/WT41-001 fixed only `HistoryPolicyStatus`), combined with passing mutable channel names instead of immutable `channel_id` for local `HistoryPreview` and ignoring `outcome.channel_id` before auto-scheduling `HistoryApply` or opening confirmation modals.",
+      "impact": "Under a concurrent channel rename where a sibling channel reuses the original name, pressing `F` in the TUI History view silently evicts local message bodies and deletes cached attachment files from the wrong sibling channel without confirmation. Even before the 2-second snapshot refresh arrives, daemon responses resolved to a sibling channel are accepted onto the pinned view across `HistoryPreview`, `LifecycleStatus`, `LifecyclePreview`, `CoordinationRead`, `TransitionPreview`, and `LeavePreview`, displaying the wrong channel's counts/state or opening confirmation modals stamped with the pinned channel's ID but carrying the sibling channel's preview ticket and phrase.",
+      "recommendation": "1. Update `is_target` inside `LiveState::awaits` (`src/tui.rs:3615-3619`) so every pinned target tuple `(id, channel, profile)` also requires `self.pinned_channel_error(id, channel).is_none()` (matching `HistoryPolicyStatus` at lines 3711-3715), and enforce `pinned_channel_error` on `TransitionPreview` as well. 2. In `apply_action`, verify `outcome.channel_id` against the pinned view target's immutable `channel_id` whenever `outcome.channel_id` is `Some(...)` on pinned read/preview arms (`HistoryPreview`, `HistoryPolicyStatus`, `LifecycleStatus`, `LifecyclePreview`, `CoordinationRead`, `TransitionPreview`, `LeavePreview`), discarding mismatched responses and clearing `history_apply_after_preview`/`history_trim_after_preview` and loading flags cleanly. 3. For `scope == \"local\"` in `HistoryPreview`, pass immutable `channel_id` (matching `HistoryPolicyStatus` and `HistoryPolicy`) and check `pinned_channel_error` in the `F` handler even when `self.history_loading` is true.",
+      "tradeoffs": "Minimal: rejecting renamed or channel-ID-mismatched responses requires the operator to close and reopen the view after a concurrent rename, which is already the documented fail-closed contract of `pinned_channel_error`.",
+      "verification": "Add a unit test in `src/tui.rs` (parallel to `cycle41_history_follow_up_reads_respect_pinned_channel`) proving that: (a) when `c1` (`ops`) is renamed to `ops-old` and `c2` takes `ops` while `HistoryPreview` (`F` or `T`), `LifecycleStatus`, `LifecyclePreview`, `CoordinationRead`, or `LeavePreview` is in flight, `awaits()` returns `false`, `apply_action()` neither schedules `HistoryApply` nor opens a confirmation form nor overwrites view state; (b) even before the snapshot refreshes, an `ActionOutcome` whose `channel_id` is `Some(\"c2\")` is rejected on a view pinned to `c1` and clears `history_apply_after_preview`; and (c) local-scope `HistoryPreview` resolves by immutable `channel_id`.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Web session and CSRF isolation is thoroughly engineered: HttpOnly SameSite=Strict __Host- cookies on HTTPS, constant-time x-postquay-csrf header verification, Origin==public_origin enforcement on all non-GET routes, strict nonce-based CSP with no inline scripts, and cross-tab identity tracking (web/src/lib/session.ts, web/src/main.tsx) that prevents acting on behalf of a person signed in by another tab.",
+    "Browser password/passkey and admin security invariants are re-checked inside SQLite BEGIN IMMEDIATE transactions (still_recent, goes_on, require_admin, active membership, device/grant active checks), with Argon2id constant-time dummy verification and IP + per-account rate limiting.",
+    "Web accessibility and resilience are well covered by design and automated axe-core/jsdom tests: Dialog focus restoration falls back cleanly to underlying dialogs or H1, every route renders a proper H1, SSE disconnects when hidden and backs off with catch-up on reconnect, and mid-read retention trims restart cleanly via retention_revision checks.",
+    "TUI safety gates cleanly separate offline/update/rollback actions from daemon mutations, pin confirmation forms by immutable channel_id, keep invitation secrets ephemeral, and sanitize untrusted text before Ratatui rendering."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-485 in full. Verified CSP nonce injection, security headers (nosniff, no-referrer, DENY, COOP, CORP, no-store/no-cache + OnceLock ETag), Origin enforcement, require_session CSRF + strong-session gating, cookie parsing, and /join/{code} shell script input validation."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Read lines 1-1677 in full. Verified WT-02 (api.rs:222,255-256 uses address(&state, &runtime) and runtime.public_origin().await.is_some() with DB fallback in src/server/mod.rs:103-108) and WT-06 (api.rs:1471-1610 caps SSE via state.stream().open(&session.context.account_id), caches hidden channels, and uses pooled runtime.read)."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Read lines 1-1892 in full. Verified session lifetimes, replace/goes_on chains, require_recent/still_recent 10-minute window, redeem_link active membership/device/grant checks, challenge spending, and passkey/password revocation."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Read lines 1-652 in full. Verified Argon2id hashing, dummy hash verification on unknown/missing accounts, password strength checks, and per-account lockout tracking."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Read lines 1-393 in full. Verified Site RP ID derivation (rejecting plain HTTP and bare IP addresses), COSE ES256/RS256 parsing, origin/challenge/RP-ID-hash/UP verification, and sign-count checking."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 350-750 to trace web attachment downloads. Verified WT-12 (uploads.rs:655-660,670-697 sets X-Content-Type-Options: nosniff and Content-Disposition: attachment with bidi stripping and RFC5987 filename* encoding)."
+    },
+    {
+      "module": "src/server/people.rs, src/server/tenancy.rs, src/server/mod.rs",
+      "depth": "partial",
+      "note": "Traced supporting server web paths: AuthRuntime::public_origin DB fallback (mod.rs:103-108), may_make_link/has_joined/view_invite/add_person (people.rs:260-1000), and revoke_device_transaction/patch_member_if/delete_member_if/end_account_sessions (tenancy.rs:150-700)."
+    },
+    {
+      "module": "web/src/ (all production TypeScript/TSX/CSS) & web/dist/index.html & web/vite.config.ts",
+      "depth": "full",
+      "note": "Read every production file in web/src/ in full plus web/package.json, web/index.html, web/dist/index.html, web/vite.config.ts, and web unit/page tests (session.test.ts, threads.test.ts, clipboard.test.ts, pages.test.tsx lines 1-800). Verified WT-05 (channels.tsx:103-122,158-174 fetches missing thread starts and incremental follow), WT-10 (welcome.tsx:99-109 resets setup step on invite_not_found; api.ts:137-166 useAction tracks form.current + late; people.tsx:54-57 and computers.tsx:76-78,111-114,191-196,222-225,240-243,257-260 call clear()), WT-11 (live.ts:10,22,53 starts Connecting and switches to Live on onopen; channels.tsx:238,252,346 always renders H1; dialog.tsx:54 omits aria-describedby when no description), and WT35-01 (people.tsx:72-86,134-143 gates join/reset links on person.state === 'active' and translates target account_disabled inside recently())."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-7445) in full and recent regression tests (lines 12000-12347). Verified WT-01 (644-677 is_mutation includes HistoryApply; 3476-3485 block_for; 6809-6818 submit_action; 5031-5034 F size_block), WT-03 (417-423, 3637-3645, 3658-3670, 6928-6938 profile Option preserved), WT-04 (4837 Departure submits CoordinationRead; 5142-5145 view_list_len = targets+1; 5216-5221 selected_successor checked_sub(1)), WT-07 (6722-6732 roster popup intercepts all keys), WT-13 (6740-6743 Enter enters Detail pane), WT38-03 (4024-4033, 4339-4357, 4940-4969, 5389-5447 pinned Lifecycle/History targets), and WT41-001 (3702-3718 awaits(HistoryPolicyStatus) and 4339-4357 schedule_history_policy_read). Found WT42-001 extending WT38-03/WT41-001 across HistoryPreview and the remaining pinned-view awaits()/apply_action() arms."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read lines 1-3447 in full. Verified WT-04 (1330-1356 view_departure lists No successor at index 0), WT-08 (2659-2728 full visible height and scroll clamping), WT-09 (413-444 draw_popup/draw_scrolled_popup wrapped line_count sizing), WT-13 (584 History help describes F/T accurately), and WT40-003 (view_handover uses pinned_coordination_block)."
+    },
+    {
+      "module": "src/service.rs & src/retention.rs",
+      "depth": "partial",
+      "note": "Traced history_preview_command (service.rs:12994-13100), history_apply_command (service.rs:13114-13245), resolve_history_channel (service.rs:14011-14045), local_history_value (service.rs:14091), and DeferredKind::HistoryPreview (service.rs:19155-19205) end-to-end to prove WT42-001."
+    },
+    {
+      "module": "docs/guide/index.html, docs/guide/operator-reference.html, docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Read HLD 17, operator-reference.html (lines 1-965), and guide/index.html text sections (skipping embedded base64 screenshots). Verified documented TUI shortcuts, confirmation workflows, web app pages/capabilities, and password/passkey rules match the implementation."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code inspection of web/src, web/dist/index.html, web/vite.config.ts, src/server/web/{mod,api,sessions,passwords,passkeys}.rs, src/tui.rs, src/ui.rs, and docs/guide/{index,operator-reference}.html",
+    "End-to-end cross-file call-chain tracing from TUI LiveState key handlers and ActionWorker through src/service.rs history_preview_command and history_apply_command",
+    "Direct code-level verification of all 16 prior 'fixed pending review' findings in the web/TUI domain (WT-01..WT-13, WT35-01, WT38-03, WT41-001)"
+  ],
+  "limitations": [
+    "Strictly read-only audit per instructions: no cargo test, vitest, typecheck, browser rendering, or live PTY/TUI execution was performed.",
+    "Embedded web/dist/app.js and web/dist/app.css minified bundles were not diffed byte-for-byte against a fresh Vite build of web/src/ because running builds is disallowed; parity relies on CI/evidence records."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,195 @@
+{
+  "summary": "Independent specialist audit (pass 1-local-core, cycle 35) covering all non-test code in src/messages.rs (lines 1-4557) and src/service.rs (lines 1-4203), following calls into src/ipc/unix.rs, src/ipc/mod.rs, src/spool.rs, src/bindings.rs, src/domain.rs, src/journal.rs, src/schema.sql, src/schema_020.sql, src/sync.rs, and selected call sites later in src/service.rs. Recent cycle 34 and pre-cycle 35 fixes in this area (PQ-090, LC34-01, LC34-02, CLI34-001) are verified sound along with their regression tests. Two genuine defects were confirmed: (1) LC35-01 (P3, incomplete LC30-01): messages::accept_held inserts into outbox with a NULL rowid when a held draft was discarded while queue resubmit's FetchOperation was in flight, allowing SQLite to auto-assign a rowid that collides with an unrelated held_drafts row and permanently wedges that held draft with journal_error on future resubmit/accept attempts; (2) LC35-02 (P4, incomplete LC30C-01): run_daemon and mark_purge_checks silently swallow errors from startup purge/retirement gating reads and crash-recovery writes (doubt_queued, mark_interrupted_uncertain, reconcile_hydrations, abandon_interrupted_trims, abandon_running_batches, reconcile_startup), allowing the daemon to serve with unrecovered pre-crash state or without S7-R8 tombstone/retirement gates.",
+  "findings": [
+    {
+      "id": "LC35-01",
+      "title": "LC30-01 incomplete: accept_held inserts NULL rowid after concurrent discard, colliding with held_drafts and permanently wedging unrelated drafts",
+      "category": "Messaging integrity and durability",
+      "location": "src/messages.rs:3238-3292 (messages::accept_held); src/service.rs:6753-6767 (operations_being_sent), 7053-7065 (queue_discard), 17225-17254 (resolve_deferred DeferredKind::Resubmit)",
+      "evidence": "LC30-01 established that outbox and held_drafts share a single disjoint rowid space via NEXT_PLACE (src/messages.rs:1346-1348) and schema_020.sql:151-157 so messages keep their queue order across moves. However, in messages::accept_held (src/messages.rs:3251-3289), `place: Option<i64>` is obtained from `DELETE FROM held_drafts ... RETURNING rowid` and bound directly to `INSERT INTO outbox (rowid, ...) VALUES (?8, ...) ON CONFLICT (channel_id, sender_agent_id, operation_id) DO UPDATE ...`. Because DeferredKind::Resubmit is not tracked in operations_being_sent (src/service.rs:6753-6767), queue_discard (src/service.rs:7053-7065) or channel_detach --discard-pending can delete the held draft while FetchOperation is in flight. When the server replies OperationFound, place is None (?8 = NULL), no conflict occurs on (channel_id, sender_agent_id, operation_id), and SQLite auto-assigns rowid = COALESCE(MAX(outbox.rowid), 0) + 1. If any unrelated row in held_drafts (in the same or another channel) holds that rowid, both tables now contain the same rowid. Subsequent resubmit_commit (src/messages.rs:3134-3175) or accept_held on that unrelated held draft executes INSERT INTO outbox (rowid, ...) VALUES (place, ...) and fails permanently with SQLITE_CONSTRAINT_PRIMARYKEY (UNIQUE constraint failed: outbox.rowid), mapped to journal_error, because ON CONFLICT targets (channel_id, sender_agent_id, operation_id) rather than rowid.",
+      "reproduction": "1. Stage three remote sends: A (rowid 1, accepted in outbox), B (rowid 2, moved to held_drafts), and C (rowid 3, committed on the server earlier but moved to held_drafts, e.g., after a timeout/barrier). Now MAX(outbox.rowid) = 1 and held_drafts holds rowids {2, 3}. 2. Run `postquay queue resubmit C`; the daemon submits DeferredKind::Resubmit (FetchOperation) to the profile worker. 3. Before the worker answers, run `postquay queue discard C`; operations_being_sent does not include DeferredKind::Resubmit, so C is deleted from held_drafts. 4. The server answers OperationFound for C; resolve_deferred calls messages::accept_held(&source_C, seq). DELETE FROM held_drafts RETURNING rowid yields None, so INSERT INTO outbox (rowid, ...) VALUES (NULL, ...) assigns C rowid = 1 + 1 = 2. 5. Run `postquay queue resubmit B`: resubmit_commit deletes B returning rowid = 2 and attempts INSERT INTO outbox (rowid, ...) VALUES (2, ...), which aborts with UNIQUE constraint failed: outbox.rowid -> journal_error. B remains stuck in held_drafts and can never be resubmitted.",
+      "root_cause": "messages::accept_held binds `place: Option<i64>` directly as the `rowid` value instead of falling back to `NEXT_PLACE` when `place` is `None`, assuming `place` is `None` only when another resubmit already inserted the same `(channel_id, sender_agent_id, operation_id)` into `outbox` and forgetting the case where the held draft was discarded while `FetchOperation` was in flight.",
+      "impact": "An unrelated held draft—potentially in a completely different channel because rowid space is table-wide—becomes permanently unresubmittable and un-acceptable, failing every future `queue resubmit` with `journal_error`. The operator has no recovery path other than discarding the wedged draft and losing its stored message text/attachments.",
+      "recommendation": "In messages::accept_held (src/messages.rs:3264-3289), format the SQL to use `COALESCE(?8, {NEXT_PLACE})` for the `rowid` column (matching stage_remote and publish) so that when `place` is `None` and no matching outbox row exists, the inserted accepted row receives a strictly disjoint rowid above both `outbox` and `held_drafts` (while preserving the existing `ON CONFLICT (channel_id, sender_agent_id, operation_id) DO UPDATE` path when an outbox row already exists). Optionally also guard `DeferredKind::Resubmit` against concurrent `queue_discard` if desired, though `COALESCE(?8, {NEXT_PLACE})` is required regardless because `channel detach --discard-pending` can still remove held drafts.",
+      "tradeoffs": "Using `COALESCE(?8, {NEXT_PLACE})` adds two tiny MAX(rowid) index lookups only inside accept_held when a held draft is found committed on the server, with negligible cost and no schema change.",
+      "verification": "Add a unit test in src/messages.rs (and/or src/service.rs) that creates outbox row A (rowid 1), held_drafts rows B (rowid 2) and C (rowid 3), discards C, calls accept_held for C with remote_seq, and then calls resubmit_commit (and accept_held in a second case) for B; verify the test fails with journal_error before the fix and succeeds while preserving queue ordering after the fix.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC35-02",
+      "title": "LC30C-01 incomplete: run_daemon and mark_purge_checks silently swallow errors from startup purge/retirement gates and crash-recovery writes",
+      "category": "Reliability and recovery",
+      "location": "src/service.rs:432, 505, 509-512, 560, 568, 571 (run_daemon); src/service.rs:21325-21338 (mark_purge_checks)",
+      "evidence": "LC30C-01 wrapped several startup reads in `at_start(...)` (profiles::list at line 455, messages::profiles_with_queue at line 513, start_legacy_adapters at line 581, claims::active_leases and claims::uncertain_effects at lines 727-728) so the daemon fails to start when startup state cannot be read. However, in the same startup path, `mark_purge_checks` (src/service.rs:505, implemented at 21325-21338) still wraps both `sync::running_targets` and `messages::channels_with_pending` in `if let Ok(...)`, silently dropping read failures and leaving `sync_runtime.purge_due` and `sync_runtime.retirement_due` empty before `background_queue_reconcile` (line 537) replays queued work. Likewise, `run_daemon` discards errors with `let _ =` on critical crash-recovery writes: `attachments::reconcile_hydrations` (line 432), `claims::mark_interrupted_uncertain` (line 509), `messages::doubt_queued` (line 511), `retention::abandon_interrupted_trims` (line 560), `legacy::import::abandon_running_batches` (line 568), and `legacy::cutover::reconcile_startup` (line 571). Because Journal::open (src/journal.rs:121-131, 893-899) succeeds without writing when the journal is already WAL schema v20, a transient write failure (e.g., SQLITE_BUSY exceeding 5s, transient SQLITE_FULL, or read-only journal file) or a failing read in mark_purge_checks allows all `at_start` reads to pass while crash-recovery invariants are silently skipped.",
+      "reproduction": "1. Prepare a schema-v20 WAL journal containing either (a) queued outbox rows with `may_have_arrived = 0` or interrupted `claim_effect_intents` or a frozen cutover, or (b) running/pending channels requiring an S7-R8 tombstone probe. 2. Trigger a startup write failure (e.g., transient SQLITE_BUSY/SQLITE_FULL/SQLITE_READONLY or a BEFORE UPDATE trigger on outbox/claim_effect_intents/legacy_attachments) or a read failure in `mark_purge_checks` while `Journal::open` and the `at_start` reads succeed. 3. Start `run_daemon`: startup succeeds without error, but `purge_due`/`retirement_due` remain empty (allowing replay without tombstone/retirement probes), `may_have_arrived` stays 0 (allowing later expiry/failure to drop messages that may have reached the server), interrupted effects stay non-uncertain, interrupted hydrations stay stuck in `hydrating`, or a frozen cutover resumes publishing via `start_legacy_adapters` at line 581.",
+      "root_cause": "LC30C-01 applied `at_start(...)` to five startup reads, but did not propagate errors from `mark_purge_checks` or from the startup crash-recovery SQLite writes in `run_daemon`.",
+      "impact": "Under a transient SQLite lock/full/read-only error during daemon startup, documented startup safety invariants (S7-R8 tombstone probe before replay, F-047 retirement gate, F-056 cutover freeze across crashes, promoting interrupted effect intents, marking pre-crash queued sends as may_have_arrived, and resetting interrupted hydrations) are silently bypassed instead of failing startup cleanly.",
+      "recommendation": "Return `Result<(), ErrorBody>` from `mark_purge_checks` and propagate it with `at_start(...)` in `run_daemon` (and on re-login in `login_complete`, fail the command or keep retry due). Also wrap the mandatory crash-recovery startup writes (`attachments::reconcile_hydrations`, `claims::mark_interrupted_uncertain`, `messages::doubt_queued`, `retention::abandon_interrupted_trims`, `legacy::import::abandon_running_batches`, `legacy::cutover::reconcile_startup`) with `at_start(...)` (and ideally run all fail-fast startup recovery before `print_ready` announces readiness).",
+      "tradeoffs": "The daemon will refuse to start when the journal is read-only, full, or locked beyond busy_timeout instead of starting in a half-recovered state; this matches the existing LC30C-01 contract and prevents silent invariant violations.",
+      "verification": "Add unit tests mirroring `a_message_of_an_old_share_survives_a_failed_read` that fault the tables read by `mark_purge_checks` and written by `doubt_queued` / `mark_interrupted_uncertain` / `reconcile_startup` / `reconcile_hydrations` during `run_daemon` startup, asserting that startup returns an error instead of serving with skipped recovery.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "PQ-090 self-pipe waker in src/ipc/unix.rs and AcceptLoop::Drop in src/service.rs cleanly eliminate the Unix shutdown deadlock when the socket or state dir is removed before AcceptLoop::stop runs, properly restoring blocking mode on accepted macOS sockets and handling EINTR.",
+    "messages::inbox and messages::thread enforce bounded response sizes (PAGE_BYTES = 3/4 of RESPONSE_LIMIT), guaranteed forward progress for single large messages, session-bound cursor verification, and ONLY_HERE handling with cursor_expired detection after server regression.",
+    "schema_020.sql cleanly separates pre-v20 held_drafts rowids (negative) from outbox rowids (positive) while preserving FIFO ordering, and event_sequence triggers keep inbox/thread ordering indexed without scanning full channel history.",
+    "daemon_loop bounds all concurrent work (MAX_PENDING_REMOTE, MAX_BACKGROUND_REMOTE, MAX_PROFILE_BACKGROUND, MAX_PENDING_ATTACHMENTS, MAX_PROFILE_UPLOADS, MAX_CALLS, MAX_SLOW_CLIENTS) and drains/answers waiting clients and records uncertain outcomes on shutdown."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs",
+      "depth": "full",
+      "note": "Read all non-test lines 1-4557 in full; read selected regression tests (lines 5001-5080, 6135-6220, 7388-7419). Remaining tests (lines 4558-5000, 5081-6134, 6221-7387) were not read."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read assigned slice lines 1-4203 in full. Followed calls into lines 5580-5615, 5787-5822, 6640-6798, 7050-7085, 8670-8725, 8810-8865, 13945-14046, 17225-17315, 17905-17940, 18530-18560, 19597-19687, 20425-20470, 21265-21360, 21825-21875, and tests at 22410-22485, 24905-24950. Lines 4204-22352 outside those call sites and the rest of mod tests (lines 22353-36714) were not read and belong to other passes."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-203 in full while verifying PQ-090 and IPC limits/timeouts."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "partial",
+      "note": "Read lines 1-500 to verify PQ-090 self-pipe waker, poll loop, blocking-mode restoration on accepted macOS sockets, and peer/state verification. Lines 501-1067 not read."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "partial",
+      "note": "Read lines 260-325, 455-510, and 830-900 to verify LC34-01 (unreferenced_staged and its test) and manifest payload merging."
+    },
+    {
+      "module": "src/schema_020.sql",
+      "depth": "full",
+      "note": "Read lines 1-174 in full to verify outbox/held_drafts rowid migration, event_sequence triggers, and indexes."
+    },
+    {
+      "module": "src/schema.sql",
+      "depth": "partial",
+      "note": "Read lines 112-132 (outbox table schema) to verify implicit rowid behavior."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 1254-1329 (validate_session_context) to trace PendingAttach::poll post-copy revalidation."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "partial",
+      "note": "Read lines 1420-1445 to verify CLI34-001 (ErrorBody::queue_expired)."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "partial",
+      "note": "Read lines 121-166, 805-845, 893-918 to trace Journal::open, configure, and v20 schema validation."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 443-473 to trace SyncRuntime::reconcile_soon and hold_back."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:1658-1800 and src/ipc/unix.rs:163-295. Listener::waker creates a non-blocking O_CLOEXEC self-pipe, accept polls [listener, wake_read] with EINTR handling and restores blocking mode on accepted sockets on macOS, and AcceptLoop::Drop calls stop_inner. Regression test accept_loop_stops_even_after_its_socket_is_removed (src/service.rs:22415) deletes the socket/folder before calling accept.stop() and would hang without the fix."
+    },
+    {
+      "module": "LC34-01",
+      "depth": "full",
+      "note": "Verified fixed in src/spool.rs:278-284. unreferenced_staged wraps h.payload in `CASE WHEN json_valid(h.payload) THEN h.payload ELSE '{}' END` before json_each. Regression test a_held_message_without_text_does_not_stop_the_clean_up (src/spool.rs:852) inserts an empty-payload held_drafts row and asserts unreferenced staged rows are returned; would fail with SQLite malformed JSON without the fix."
+    },
+    {
+      "module": "LC34-02",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:25 and 3473-3545. messages::inbox enforces PAGE_BYTES = RESPONSE_LIMIT / 4 * 3, always emits at least one message so pagination advances, and returns next_cursor at last_included. Regression test a_page_of_the_inbox_stays_below_the_limit_for_an_answer (src/messages.rs:5001) inserts 100 messages with MAX_ATTACHMENTS of 255-byte quote names and verifies every page stays under 90% of RESPONSE_LIMIT and all 100 messages appear once."
+    },
+    {
+      "module": "CLI34-001",
+      "depth": "full",
+      "note": "Verified fixed in src/domain.rs:1426-1433 (used by src/messages.rs:2996). ErrorBody::queue_expired() has retryable=false and directs the agent to send again as a new message without naming a non-existent command."
+    },
+    {
+      "module": "LC30-01",
+      "depth": "full",
+      "note": "Found incomplete (reported as LC35-01). stage_remote, publish, move_to_held, and resubmit_commit maintain the shared outbox/held_drafts rowid invariant and test a_message_keeps_its_place_until_it_is_sent (src/messages.rs:6139) covers normal moves, but accept_held (src/messages.rs:3251-3289) binds place: Option<i64> directly as NULL when a held draft was concurrently discarded, causing rowid collisions with unrelated held_drafts rows."
+    },
+    {
+      "module": "LC30C-01",
+      "depth": "full",
+      "note": "Found incomplete (reported as LC35-02). Five startup reads in run_daemon/daemon_loop use at_start(...), but mark_purge_checks (src/service.rs:505, 21325-21338) still uses if let Ok(...) and six mandatory startup crash-recovery writes (lines 432, 509, 511, 560, 568, 571) still ignore errors with let _ =."
+    },
+    {
+      "module": "LC32-02",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:2392-2399. age_seconds slices the first 19 bytes and appends 'Z' to handle millisecond timestamps; regression test a_time_with_milliseconds_has_an_age_too (src/messages.rs:7393) covers both whole-second and millisecond forms."
+    },
+    {
+      "module": "ARCH31-001",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:2345-2353. WAITING_OF_CHANNEL uses `+o.channel_id = ?1 AND o.state IN ('queued','uncertain')` to force outbox_due index use; test what_waits_is_found_without_reading_what_was_sent (src/messages.rs:7402) verifies EXPLAIN QUERY PLAN uses outbox_due (state=?)."
+    },
+    {
+      "module": "LC31-01",
+      "depth": "full",
+      "note": "Verified in src/messages.rs:1940-1947 (hold_draft handles invalid_parent and cascades via hold_answer) and src/service.rs:13961-13963 (resubmit keeps invalid_parent held until discarded)."
+    },
+    {
+      "module": "LC31-02",
+      "depth": "full",
+      "note": "Verified in src/service.rs:1204, 6753-6767, 7057, 13945. operations_being_sent blocks queue_discard and queue_resubmit during QueueReconcile, Publish, and UploadPhase::Publish. (DeferredKind::Resubmit itself is not in operations_being_sent, which contributes to LC35-01.)"
+    },
+    {
+      "module": "LC33-01",
+      "depth": "full",
+      "note": "Verified in src/service.rs:981-985, 1344-1347, 1422, 1730-1778. AcceptLoop records fatal accept errors and daemon_loop propagates them as Err instead of exiting silently with Ok(())."
+    },
+    {
+      "module": "LC-006",
+      "depth": "full",
+      "note": "Verified in src/service.rs:1200-1204 and 1254-1322. Capacity flags (remote_full, downloads_full, attachments_full, imports_full) are updated before handle_request so bounds are checked before DB mutations or job spawns."
+    },
+    {
+      "module": "LC-012",
+      "depth": "full",
+      "note": "Verified in src/service.rs:595-605 and 1353-1422. Shutdown stops AcceptLoop, settles unanswered pending remote commands and uploads, answers all waiting clients and calls_not_begun, waits up to LAST_ANSWERS for ANSWERING, and stops all workers."
+    },
+    {
+      "module": "ARCH-01",
+      "depth": "skimmed",
+      "note": "Deferral reviewed and not challenged: src/service.rs remains 36,714 lines (22,352 non-test), and deferring a structural split to its own story remains reasonable."
+    },
+    {
+      "module": "ARCH3-001",
+      "depth": "full",
+      "note": "Rejection reviewed and confirmed sound: messages::inbox uses messages_by_recipient(channel_id, recipient_agent_id, event_sequence) from schema_020.sql, guarded by an_inbox_stays_cheap_in_a_busy_channel."
+    },
+    {
+      "module": "LC2-04",
+      "depth": "full",
+      "note": "Rejected portion reviewed and confirmed sound: single worker thread per profile executes jobs in FIFO order, and record_unanswered marks timed-out Publish rows uncertain immediately before LATE_RESULT_TIMEOUT."
+    }
+  ],
+  "checks_run": [
+    "Read-only static audit of src/messages.rs (lines 1-4557) and src/service.rs (lines 1-4203) plus targeted call-chain and regression-test reads in src/ipc/, src/spool.rs, src/bindings.rs, src/domain.rs, src/journal.rs, src/schema.sql, src/schema_020.sql, src/sync.rs, and later sections of src/service.rs.",
+    "Read-only grep/python3 cross-reference of review-context/findings.md, review-context/evidence.md, all INSERT INTO outbox/held_drafts statements, and all callers of messages::hold_* and messages::expire_queued.",
+    "Validated JSON report structure and enums against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Per review rules, Postquay was not built or executed and no tests, benchmarks, fault-injection runs, or git commands were run.",
+    "Only src/messages.rs (non-test code) and src/service.rs (lines 1-4203) were audited in full; src/service.rs lines 4204-22352 and other modules were inspected only to follow calls and verify earlier findings, as they belong to other specialist passes.",
+    "Windows IPC paths were not audited because Windows is documented as unsupported in this release."
+  ],
+  "release_blockers": []
+}

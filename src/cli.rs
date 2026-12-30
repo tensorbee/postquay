@@ -20,6 +20,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 use uuid::Uuid;
 
+mod onboard;
+mod server_admin;
+
 const MAX_STDIN: usize = crate::contract::STDIN_BYTES;
 const MAX_INVITATION: usize = 512;
 const RESERVED_FIELDS: &[&str] = &[
@@ -131,10 +134,12 @@ enum ChannelCommand {
     Start {
         name: String,
         profile: Option<String>,
+        local: bool,
     },
     Stop {
         name: String,
         profile: Option<String>,
+        local: bool,
     },
 }
 
@@ -262,6 +267,8 @@ enum HistoryCommand {
         channel: String,
         scope: String,
         enabled: bool,
+        /// Change the server policy that is there instead of granting a new one.
+        update: bool,
         older_than_seconds: Option<u64>,
         interval_seconds: Option<u64>,
         max_batch_threads: Option<i64>,
@@ -325,7 +332,10 @@ enum Route {
         timeout_seconds: u64,
         after_seq: Option<i64>,
     },
-    AgentThread(String),
+    AgentThread {
+        thread_id: String,
+        cursor: Option<String>,
+    },
     AgentReceipt(String),
     AgentAttachment(String, i64),
     AgentClaim(String, bool),
@@ -345,6 +355,16 @@ enum Route {
         name: String,
         holder: Option<String>,
     },
+    CoordinationOverridePreview {
+        profile: String,
+        channel: String,
+        target: String,
+        work: Vec<String>,
+        duties: Vec<String>,
+        include_coordinator: bool,
+        handover_ref: Option<String>,
+        reconcile_required: bool,
+    },
     CoordinationOverride {
         profile: String,
         channel: String,
@@ -355,7 +375,7 @@ enum Route {
     },
     Service(ServiceCommand),
     Serve {
-        config: String,
+        config: Option<String>,
         check: bool,
     },
     Channel(ChannelCommand),
@@ -390,7 +410,14 @@ enum Route {
         args: Vec<String>,
     },
     SessionRevoke(String),
-    Login(LoginOptions),
+    Connect(onboard::ConnectOptions),
+    Here(onboard::HereOptions),
+    Web(onboard::WebOptions),
+    Run {
+        program: String,
+        args: Vec<String>,
+    },
+    Server(server_admin::ServerOptions),
     ProfileLogout(String),
     ProfileList {
         all: bool,
@@ -442,6 +469,7 @@ enum Route {
         json: bool,
     },
     Uninstall(UninstallOptions),
+    CommandHelp(String),
     Failure(ErrorBody),
 }
 
@@ -449,14 +477,6 @@ struct DoctorOptions {
     json: bool,
     bundle: Option<String>,
     require_service: bool,
-}
-
-struct LoginOptions {
-    profile: String,
-    origin: String,
-    organisation_id: Option<String>,
-    device_code: bool,
-    yes: bool,
 }
 
 #[derive(Debug, Default)]
@@ -473,12 +493,13 @@ struct UninstallOptions {
 }
 
 pub fn run(args: Vec<String>) -> ExitCode {
-    let session = session::read_handle();
-    match route(&args, session.is_some()) {
+    let inherited = session::inherited();
+    let session = inherited.and_then(|session| session.capability.clone());
+    match route(&args, inherited.is_some()) {
         Route::Demo(flags) => demo(flags),
         Route::Tui(flags) => tui(flags),
         Route::Help => {
-            print!("{}", help());
+            print!("{}{}", banner(), help());
             ExitCode::SUCCESS
         }
         Route::AgentContext => agent_context(session.as_deref()),
@@ -494,7 +515,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
             timeout_seconds,
             after_seq,
         } => agent_wait(session.as_deref(), timeout_seconds, after_seq),
-        Route::AgentThread(thread_id) => agent_thread(session.as_deref(), &thread_id),
+        Route::AgentThread { thread_id, cursor } => {
+            agent_thread(session.as_deref(), &thread_id, cursor.as_deref())
+        }
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
         Route::AgentAttachment(message_id, file_id) => {
             agent_attachment(session.as_deref(), &message_id, file_id)
@@ -527,6 +550,25 @@ pub fn run(args: Vec<String>) -> ExitCode {
             &name,
             holder.as_deref(),
         )),
+        Route::CoordinationOverridePreview {
+            profile,
+            channel,
+            target,
+            work,
+            duties,
+            include_coordinator,
+            handover_ref,
+            reconcile_required,
+        } => service_result(service::coordination_override_preview(
+            &profile,
+            &channel,
+            &target,
+            &work,
+            &duties,
+            include_coordinator,
+            handover_ref.as_deref(),
+            reconcile_required,
+        )),
         Route::CoordinationOverride {
             profile,
             channel,
@@ -543,13 +585,10 @@ pub fn run(args: Vec<String>) -> ExitCode {
             reconcile_required,
         )),
         Route::Service(command) => service_command(command),
-        Route::Serve { config, check } => {
-            if check {
-                crate::server::check_config(&config)
-            } else {
-                crate::server::serve(&config)
-            }
-        }
+        Route::Serve { config, check } => match config {
+            Some(config) if check => crate::server::check_config(&config),
+            config => crate::server::serve(config.as_deref()),
+        },
         Route::Channel(command) => channel_command(command),
         Route::History(command) => history_command(command),
         Route::Wake(command) => wake_command(command),
@@ -571,9 +610,13 @@ pub fn run(args: Vec<String>) -> ExitCode {
             ttl_seconds,
             program,
             args,
-        } => session_launch(binding, ttl_seconds, program, args),
+        } => session_launch(binding, ttl_seconds, program, args, true, None),
         Route::SessionRevoke(session_id) => session_revoke(&session_id),
-        Route::Login(options) => login(options),
+        Route::Connect(options) => onboard::connect(options),
+        Route::Here(options) => onboard::here(options),
+        Route::Web(options) => onboard::web(options),
+        Route::Run { program, args } => onboard::run_agent(program, args),
+        Route::Server(options) => server_admin::server(options),
         Route::ProfileLogout(profile) => profile_logout(profile),
         Route::ProfileList { all } => service_result(service::profile_list(all)),
         Route::DeviceSetLabel { profile, label } => {
@@ -608,7 +651,17 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::QueueList { channel, profile } => {
             service_result(service::queue_list(channel.as_deref(), profile.as_deref()))
         }
-        Route::QueueDiscard(operation_id) => service_result(service::queue_discard(&operation_id)),
+        Route::QueueDiscard(operation_id) => {
+            let answer = service::queue_discard(&operation_id);
+            if let Ok(value) = &answer
+                && value["data"]["may_have_arrived"] == true
+            {
+                eprintln!(
+                    "This message may have been delivered before you discarded it. Ask in the channel before you send it again."
+                );
+            }
+            service_result(answer)
+        }
         Route::QueueResubmit(operation_id) => {
             service_result(service::queue_resubmit(&operation_id))
         }
@@ -625,7 +678,79 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::SelfRollback { yes, json } => self_rollback_command(yes, json),
         Route::SelfUpdateStatus { json } => self_update_status_command(json),
         Route::Uninstall(options) => uninstall_command(options),
+        Route::CommandHelp(command) => {
+            print!("{}", command_help(&command));
+            ExitCode::SUCCESS
+        }
+        Route::Failure(error) if error.code == "missing_command" && for_a_person() => {
+            // A command without its subcommand shows what it offers.
+            let shown = args.first().map(|first| command_help(first));
+            match shown.filter(|text| !text.is_empty()) {
+                Some(text) => print!("{text}"),
+                None => println!(
+                    "{}{}postquay --help lists every command.",
+                    banner(),
+                    short_help()
+                ),
+            }
+            ExitCode::from(error.exit_code())
+        }
         Route::Failure(error) => failure(error),
+    }
+}
+
+/// What to do first. The whole list would push it off the screen.
+fn short_help() -> &'static str {
+    let help = help();
+    help.split_once("All commands:")
+        .map_or(help, |(short, _)| short)
+}
+
+/// The part of the help that is about one command. Empty when it has none.
+fn command_help(command: &str) -> String {
+    let usage = format!("  postquay {command}");
+    let mut shown = String::new();
+    let mut inside = false;
+    for line in help().lines() {
+        if line.starts_with("  postquay ") {
+            let rest = line.strip_prefix(usage.as_str());
+            inside = rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+        } else if !line.starts_with("   ") {
+            inside = false;
+        }
+        if inside {
+            shown.push_str(line);
+            shown.push('\n');
+        }
+    }
+    shown
+}
+
+/// `--help` after a command of up to three words. What
+/// follows `run PROGRAM` belongs to that program.
+fn asked_for_help(args: &[String]) -> Option<String> {
+    let (last, command) = args.split_last()?;
+    if (last != "--help" && last != "-h") || !(1..=3).contains(&command.len()) {
+        return None;
+    }
+    if command.len() >= 2 && command[0] == "run" {
+        return None;
+    }
+    let command = command.join(" ");
+    (!command_help(&command).is_empty()).then_some(command)
+}
+
+/// The logo above `--help`, for a person at a wide enough terminal
+/// only. Pipes, agents, `NO_COLOR` and dumb terminals get plain help.
+fn banner() -> String {
+    let plain = !io::stdout().is_terminal()
+        || std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+        || std::env::var("TERM").map_or(true, |term| term == "dumb")
+        || crossterm::terminal::size().map_or(true, |(columns, _)| columns < 72);
+    if plain {
+        String::new()
+    } else {
+        format!("\n{}\n", include_str!("banner.txt"))
     }
 }
 
@@ -651,9 +776,15 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "sync"
                         | "session"
                         | "login"
+                        | "connect"
+                        | "here"
+                        | "run"
+                        | "web"
+                        | "server"
                         | "profile"
                         | "queue"
                         | "backup"
+                        | "device"
                         | "job"
                         | "history"
                         | "coordination"
@@ -667,8 +798,17 @@ fn route(args: &[String], has_session: bool) -> Route {
         {
             Route::Failure(ErrorBody::operator_forbidden())
         }
+        [_, ..] if asked_for_help(args).is_some() => {
+            Route::CommandHelp(asked_for_help(args).unwrap_or_default())
+        }
         [first, rest @ ..] if first == "demo" => route_terminal(rest, false),
         [first, rest @ ..] if first == "tui" => route_terminal(rest, true),
+        // Names and owners are the operator's to change, not an agent's.
+        [first, verb, ..]
+            if has_session && first == "agent" && matches!(verb.as_str(), "rename" | "assign") =>
+        {
+            Route::Failure(ErrorBody::operator_forbidden())
+        }
         [first, rest @ ..] if first == "agent" => route_agent(rest),
         [first, rest @ ..] if first == "service" => route_service(rest),
         [first, rest @ ..] if first == "serve" => route_serve(rest),
@@ -683,7 +823,20 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "roster" => route_roster(rest),
         [first, rest @ ..] if first == "sync" => route_sync(rest),
         [first, rest @ ..] if first == "session" => route_session(rest),
-        [first, rest @ ..] if first == "login" => route_login(rest),
+        [first, rest @ ..] if first == "connect" => onboard::route_connect(rest),
+        [first, rest @ ..] if first == "web" => onboard::route_web(rest),
+        [first, rest @ ..] if first == "here" => onboard::route_here(rest),
+        [first] if first == "run" => Route::Failure(ErrorBody::missing_command()),
+        [first, program, args @ ..] if first == "run" => Route::Run {
+            program: program.clone(),
+            args: args.to_vec(),
+        },
+        [first, rest @ ..] if first == "server" => server_admin::route_server(rest),
+        [first, ..] if first == "login" => Route::Failure(ErrorBody::new(
+            "unsupported",
+            false,
+            "`login` was replaced. Ask your administrator for a link, then run: postquay connect LINK",
+        )),
         [first, rest @ ..] if first == "profile" => route_profile(rest),
         [first, rest @ ..] if first == "device" => route_device(rest),
         [first, rest @ ..] if first == "queue" => route_queue(rest),
@@ -719,6 +872,9 @@ fn route_terminal(args: &[String], live: bool) -> Route {
 }
 
 fn route_queue(args: &[String]) -> Route {
+    if !flags_are_clear(args) {
+        return Route::Failure(ErrorBody::unsupported());
+    }
     match args {
         [operation, rest @ ..] if operation == "list" => {
             let mut channel: Option<String> = None;
@@ -759,9 +915,17 @@ fn route_queue(args: &[String]) -> Route {
             }
             Route::QueueList { channel, profile }
         }
-        [operation, operation_id, flag]
-            if flag == "--json" && matches!(operation.as_str(), "discard" | "resubmit") =>
-        {
+        [operation, rest @ ..] if matches!(operation.as_str(), "discard" | "resubmit") => {
+            let (positionals, _, switches) = match parse_command_args(rest, &[], &["json"]) {
+                Ok(parsed) => parsed,
+                Err(error) => return Route::Failure(error),
+            };
+            if !switches.contains("json") {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let [operation_id] = positionals.as_slice() else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
             if Uuid::parse_str(operation_id).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
@@ -1148,128 +1312,156 @@ fn route_uninstall(args: &[String]) -> Route {
     Route::Uninstall(options)
 }
 
+/// `coordination override-preview`: `--work` and `--duty` may be repeated.
+/// Parsed in one left-to-right pass so a missing value before `--work`/`--duty`
+/// can never stitch an earlier flag to a trailing token, and omitting `--json`
+/// returns `json_required` (CLI39-001).
+fn route_override_preview(args: &[String]) -> Route {
+    let value_flags = ["profile", "channel", "target", "handover-ref"];
+    let repeat_flags = ["work", "duty"];
+    let switch_flags = ["include-coordinator", "reconcile-required", "json"];
+    let mut values: HashMap<String, String> = HashMap::new();
+    let mut work: Vec<String> = Vec::new();
+    let mut duties: Vec<String> = Vec::new();
+    let mut switches: HashSet<String> = HashSet::new();
+    let mut index = 0;
+    while index < args.len() {
+        let Some(flag) = args[index].strip_prefix("--") else {
+            return Route::Failure(ErrorBody::unsupported());
+        };
+        if value_flags.contains(&flag) {
+            index += 1;
+            let Some(value) = args.get(index).filter(|value| !value.starts_with("--")) else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
+            if values.insert(flag.to_owned(), value.clone()).is_some() {
+                return Route::Failure(ErrorBody::unsupported());
+            }
+        } else if repeat_flags.contains(&flag) {
+            index += 1;
+            let value = match args.get(index) {
+                Some(value) if !value.starts_with("--") => value,
+                Some(_) => return Route::Failure(ErrorBody::unsupported()),
+                None => return Route::Failure(ErrorBody::invalid_payload()),
+            };
+            if flag == "work" {
+                work.push(value.clone());
+            } else {
+                duties.push(value.clone());
+            }
+        } else if switch_flags.contains(&flag) {
+            if !switches.insert(flag.to_owned()) {
+                return Route::Failure(ErrorBody::unsupported());
+            }
+        } else {
+            return Route::Failure(ErrorBody::unsupported());
+        }
+        index += 1;
+    }
+    if !switches.contains("json") {
+        return Route::Failure(ErrorBody::json_required());
+    }
+    let (Some(profile), Some(channel), Some(target)) = (
+        values.remove("profile"),
+        values.remove("channel"),
+        values.remove("target"),
+    ) else {
+        return Route::Failure(ErrorBody::unsupported());
+    };
+    let handover_ref = values.remove("handover-ref");
+    let include_coordinator = switches.contains("include-coordinator");
+    let nothing = work.is_empty() && duties.is_empty() && !include_coordinator;
+    if nothing
+        || std::iter::once(&target)
+            .chain(&handover_ref)
+            .chain(&work)
+            .chain(&duties)
+            .any(|id| Uuid::parse_str(id).is_err())
+    {
+        return Route::Failure(ErrorBody::invalid_payload());
+    }
+    Route::CoordinationOverridePreview {
+        profile,
+        channel,
+        target,
+        work,
+        duties,
+        include_coordinator,
+        handover_ref,
+        reconcile_required: switches.contains("reconcile-required"),
+    }
+}
+
 fn route_coordination(args: &[String]) -> Route {
     match args {
-        [
-            duty,
-            create,
-            profile_flag,
-            profile,
-            channel_flag,
-            channel,
-            name_flag,
-            name,
-            json,
-        ] if duty.as_str() == "duty"
-            && create.as_str() == "create"
-            && profile_flag.as_str() == "--profile"
-            && channel_flag.as_str() == "--channel"
-            && name_flag.as_str() == "--name"
-            && json.as_str() == "--json" =>
-        {
-            Route::CoordinationDutyCreate {
-                profile: profile.clone(),
-                channel: channel.clone(),
-                name: name.clone(),
-                holder: None,
+        [command, rest @ ..] if command == "override-preview" => route_override_preview(rest),
+        [duty, create, rest @ ..] if duty == "duty" && create == "create" => {
+            let flags = ["profile", "channel", "name", "holder"];
+            let switches = ["json"];
+            let (positionals, mut values, switches) =
+                match parse_command_args(rest, &flags, &switches) {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Route::Failure(error),
+                };
+            if !positionals.is_empty() {
+                return Route::Failure(ErrorBody::unsupported());
             }
-        }
-        [
-            duty,
-            create,
-            profile_flag,
-            profile,
-            channel_flag,
-            channel,
-            name_flag,
-            name,
-            holder_flag,
-            holder,
-            json,
-        ] if duty.as_str() == "duty"
-            && create.as_str() == "create"
-            && profile_flag.as_str() == "--profile"
-            && channel_flag.as_str() == "--channel"
-            && name_flag.as_str() == "--name"
-            && holder_flag.as_str() == "--holder"
-            && json.as_str() == "--json" =>
-        {
-            if Uuid::parse_str(holder).is_err() {
+            if !switches.contains("json") {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let (Some(profile), Some(channel), Some(name)) = (
+                values.remove("profile"),
+                values.remove("channel"),
+                values.remove("name"),
+            ) else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
+            let holder = values.remove("holder");
+            if let Some(holder) = holder.as_deref()
+                && Uuid::parse_str(holder).is_err()
+            {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
             Route::CoordinationDutyCreate {
-                profile: profile.clone(),
-                channel: channel.clone(),
-                name: name.clone(),
-                holder: Some(holder.clone()),
+                profile,
+                channel,
+                name,
+                holder,
             }
         }
-        [
-            command,
-            profile_flag,
-            profile,
-            channel_flag,
-            channel,
-            preview_flag,
-            preview,
-            reason_flag,
-            reason,
-            confirm_flag,
-            confirm,
-            json,
-        ] if command.as_str() == "override"
-            && profile_flag.as_str() == "--profile"
-            && channel_flag.as_str() == "--channel"
-            && preview_flag.as_str() == "--preview"
-            && reason_flag.as_str() == "--reason"
-            && confirm_flag.as_str() == "--confirm"
-            && json.as_str() == "--json" =>
-        {
-            if Uuid::parse_str(preview).is_err() {
+        [command, rest @ ..] if command == "override" => {
+            let flags = ["profile", "channel", "preview", "reason", "confirm"];
+            let switches = ["reconcile-required", "json"];
+            let (positionals, mut values, switches) =
+                match parse_command_args(rest, &flags, &switches) {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Route::Failure(error),
+                };
+            if !positionals.is_empty() {
+                return Route::Failure(ErrorBody::unsupported());
+            }
+            if !switches.contains("json") {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let (Some(profile), Some(channel), Some(preview), Some(reason), Some(confirm)) = (
+                values.remove("profile"),
+                values.remove("channel"),
+                values.remove("preview"),
+                values.remove("reason"),
+                values.remove("confirm"),
+            ) else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
+            if Uuid::parse_str(&preview).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
             Route::CoordinationOverride {
-                profile: profile.clone(),
-                channel: channel.clone(),
-                preview_id: preview.clone(),
-                reason: reason.clone(),
-                confirm: confirm.clone(),
-                reconcile_required: false,
-            }
-        }
-        [
-            command,
-            profile_flag,
-            profile,
-            channel_flag,
-            channel,
-            preview_flag,
-            preview,
-            reason_flag,
-            reason,
-            confirm_flag,
-            confirm,
-            reconcile_flag,
-            json,
-        ] if command.as_str() == "override"
-            && profile_flag.as_str() == "--profile"
-            && channel_flag.as_str() == "--channel"
-            && preview_flag.as_str() == "--preview"
-            && reason_flag.as_str() == "--reason"
-            && confirm_flag.as_str() == "--confirm"
-            && reconcile_flag.as_str() == "--reconcile-required"
-            && json.as_str() == "--json" =>
-        {
-            if Uuid::parse_str(preview).is_err() {
-                return Route::Failure(ErrorBody::invalid_payload());
-            }
-            Route::CoordinationOverride {
-                profile: profile.clone(),
-                channel: channel.clone(),
-                preview_id: preview.clone(),
-                reason: reason.clone(),
-                confirm: confirm.clone(),
-                reconcile_required: true,
+                profile,
+                channel,
+                preview_id: preview,
+                reason,
+                confirm,
+                reconcile_required: switches.contains("reconcile-required"),
             }
         }
         [] => Route::Failure(ErrorBody::missing_command()),
@@ -1294,6 +1486,9 @@ fn route_service(args: &[String]) -> Route {
 }
 
 fn route_serve(args: &[String]) -> Route {
+    if !flags_are_clear(args) {
+        return Route::Failure(ErrorBody::unsupported());
+    }
     let mut config: Option<String> = None;
     let mut check = false;
     let mut index = 0;
@@ -1319,80 +1514,10 @@ fn route_serve(args: &[String]) -> Route {
             _ => return Route::Failure(ErrorBody::unsupported()),
         }
     }
-    match config {
-        Some(config) => Route::Serve { config, check },
-        None => Route::Failure(ErrorBody::missing_config()),
+    if check && config.is_none() {
+        return Route::Failure(ErrorBody::missing_config());
     }
-}
-
-fn route_login(args: &[String]) -> Route {
-    let mut profile: Option<String> = None;
-    let mut origin: Option<String> = None;
-    let mut organisation: Option<String> = None;
-    let mut device_code = false;
-    let mut yes = false;
-
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--profile" => {
-                if profile.is_some() {
-                    return Route::Failure(ClientError::InvalidLoginArgs.to_error_body());
-                }
-                match args.get(index + 1) {
-                    Some(value) => profile = Some(value.clone()),
-                    None => return Route::Failure(ClientError::InvalidLoginArgs.to_error_body()),
-                }
-                index += 2;
-            }
-            "--origin" => {
-                if origin.is_some() {
-                    return Route::Failure(ClientError::InvalidLoginArgs.to_error_body());
-                }
-                match args.get(index + 1) {
-                    Some(value) => origin = Some(value.clone()),
-                    None => return Route::Failure(ClientError::InvalidLoginArgs.to_error_body()),
-                }
-                index += 2;
-            }
-            "--organisation" => {
-                if organisation.is_some() {
-                    return Route::Failure(ClientError::InvalidLoginArgs.to_error_body());
-                }
-                match args.get(index + 1) {
-                    Some(value) => organisation = Some(value.clone()),
-                    None => return Route::Failure(ClientError::InvalidLoginArgs.to_error_body()),
-                }
-                index += 2;
-            }
-            "--device-code" => {
-                if device_code {
-                    return Route::Failure(ClientError::InvalidLoginArgs.to_error_body());
-                }
-                device_code = true;
-                index += 1;
-            }
-            "--yes" => {
-                if yes {
-                    return Route::Failure(ClientError::InvalidLoginArgs.to_error_body());
-                }
-                yes = true;
-                index += 1;
-            }
-            _ => return Route::Failure(ClientError::InvalidLoginArgs.to_error_body()),
-        }
-    }
-
-    match (profile, origin) {
-        (Some(profile), Some(origin)) => Route::Login(LoginOptions {
-            profile,
-            origin,
-            organisation_id: organisation,
-            device_code,
-            yes,
-        }),
-        _ => Route::Failure(ClientError::InvalidLoginArgs.to_error_body()),
-    }
+    Route::Serve { config, check }
 }
 
 fn route_profile(args: &[String]) -> Route {
@@ -1413,6 +1538,76 @@ fn route_profile(args: &[String]) -> Route {
     }
 }
 
+/// Flags of the hand-written parsers that take a value.
+const FLAGS_WITH_VALUE: &[&str] = &[
+    "--accept-unresolved",
+    "--after-seq",
+    "--before",
+    "--binding",
+    "--channel",
+    "--channel-id",
+    "--coalesce",
+    "--config",
+    "--confirm",
+    "--cursor",
+    "--expires-in",
+    "--host",
+    "--interval",
+    "--launcher",
+    "--launcher-arg",
+    "--limit",
+    "--map",
+    "--max-batch",
+    "--max-runtime",
+    "--older-than",
+    "--out",
+    "--preview",
+    "--profile",
+    "--project",
+    "--rate-limit",
+    "--role",
+    "--scope",
+    "--share",
+    "--thread",
+    "--timeout",
+    "--ttl",
+];
+
+/// The word after it goes to the launcher, whatever it is.
+const LAUNCHER_ARG: &str = "--launcher-arg";
+
+/// The words that are for Postquay: without the word after `--launcher-arg`.
+fn own_words(args: &[String]) -> impl Iterator<Item = &String> {
+    let mut passed_on = false;
+    args.iter().filter(move |word| {
+        let own = !std::mem::take(&mut passed_on);
+        passed_on = own && *word == LAUNCHER_ARG;
+        own
+    })
+}
+
+/// False when a flag is given twice, is literal `--`, or is followed by another
+/// flag instead of its value. Only `--launcher-arg` may repeat and take
+/// anything: it is passed on.
+fn flags_are_clear(args: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    let mut args = own_words(args);
+    while let Some(flag) = args.next() {
+        if !flag.starts_with("--") || flag == LAUNCHER_ARG {
+            continue;
+        }
+        if flag == "--" || !seen.insert(flag) {
+            return false;
+        }
+        if FLAGS_WITH_VALUE.contains(&flag.as_str())
+            && args.next().is_some_and(|value| value.starts_with("--"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 type ParsedArgs = (Vec<String>, HashMap<String, String>, HashSet<String>);
 
 /// Parse `--flag VALUE` pairs, `--switch` booleans and positional words. Any
@@ -1431,10 +1626,17 @@ fn parse_command_args(
         if let Some(flag) = arg.strip_prefix("--") {
             if value_flags.contains(&flag) {
                 index += 1;
-                let value = args.get(index).ok_or_else(ErrorBody::unsupported)?;
-                values.insert(flag.to_owned(), value.clone());
+                let value = args
+                    .get(index)
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or_else(ErrorBody::unsupported)?;
+                if values.insert(flag.to_owned(), value.clone()).is_some() {
+                    return Err(ErrorBody::unsupported());
+                }
             } else if switch_flags.contains(&flag) {
-                switches.insert(flag.to_owned());
+                if !switches.insert(flag.to_owned()) {
+                    return Err(ErrorBody::unsupported());
+                }
             } else {
                 return Err(ErrorBody::unsupported());
             }
@@ -1457,11 +1659,17 @@ fn route_channel(args: &[String]) -> Route {
                     let Some(agent) = values.remove("agent") else {
                         return Route::Failure(ErrorBody::unsupported());
                     };
+                    let profile = values.remove("profile");
+                    let team_open = switches.contains("team-open");
+                    // A channel on this computer only has no team to be open to.
+                    if team_open && profile.is_none() {
+                        return Route::Failure(ErrorBody::invalid_request());
+                    }
                     Route::Channel(ChannelCommand::Create {
                         name: positionals[0].clone(),
                         agent,
-                        profile: values.remove("profile"),
-                        team_open: switches.contains("team-open"),
+                        profile,
+                        team_open,
                     })
                 }
                 _ => Route::Failure(ErrorBody::unsupported()),
@@ -1669,18 +1877,32 @@ fn route_channel(args: &[String]) -> Route {
             }
             _ => Route::Failure(ErrorBody::unsupported()),
         },
-        "start" | "stop" => match parse_command_args(&args[1..], &["profile"], &["json"]) {
-            Ok((positionals, mut values, _)) if positionals.len() == 1 => {
-                let name = positionals[0].clone();
-                let profile = values.remove("profile");
-                if command == "start" {
-                    Route::Channel(ChannelCommand::Start { name, profile })
-                } else {
-                    Route::Channel(ChannelCommand::Stop { name, profile })
+        "start" | "stop" => {
+            match parse_command_args(&args[1..], &["profile"], &["json", "local"]) {
+                Ok((positionals, mut values, switches))
+                    if positionals.len() == 1
+                        && !(switches.contains("local") && values.contains_key("profile")) =>
+                {
+                    let name = positionals[0].clone();
+                    let profile = values.remove("profile");
+                    let local = switches.contains("local");
+                    if command == "start" {
+                        Route::Channel(ChannelCommand::Start {
+                            name,
+                            profile,
+                            local,
+                        })
+                    } else {
+                        Route::Channel(ChannelCommand::Stop {
+                            name,
+                            profile,
+                            local,
+                        })
+                    }
                 }
+                _ => Route::Failure(ErrorBody::unsupported()),
             }
-            _ => Route::Failure(ErrorBody::unsupported()),
-        },
+        }
         _ => Route::Failure(ErrorBody::unsupported()),
     }
 }
@@ -1748,7 +1970,11 @@ fn backup_arguments_error() -> ErrorBody {
 }
 
 fn route_history(args: &[String]) -> Route {
+    if !flags_are_clear(args) {
+        return Route::Failure(ErrorBody::unsupported());
+    }
     match args {
+        [] => Route::Failure(ErrorBody::missing_command()),
         [policy, status, rest @ ..] if policy == "policy" && status == "status" => {
             let mut profile: Option<String> = None;
             let mut channel: Option<String> = None;
@@ -1796,6 +2022,7 @@ fn route_history(args: &[String]) -> Route {
             let mut channel: Option<String> = None;
             let mut scope: Option<String> = None;
             let mut enable = false;
+            let mut update = false;
             let mut disable = false;
             let mut older_than: Option<u64> = None;
             let mut interval: Option<u64> = None;
@@ -1841,6 +2068,13 @@ fn route_history(args: &[String]) -> Route {
                             return Route::Failure(ErrorBody::unsupported());
                         }
                         enable = true;
+                        index += 1;
+                    }
+                    "--update" => {
+                        if update {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        update = true;
                         index += 1;
                     }
                     "--disable" => {
@@ -1927,7 +2161,10 @@ fn route_history(args: &[String]) -> Route {
             if !json {
                 return Route::Failure(ErrorBody::json_required());
             }
-            if enable == disable {
+            // `--interval off` belongs to a policy that is being disabled.
+            if [enable, update, disable].iter().filter(|set| **set).count() != 1
+                || (!disable && interval == Some(0))
+            {
                 return Route::Failure(ErrorBody::invalid_request());
             }
             let (Some(channel), Some(scope)) = (channel, scope) else {
@@ -1939,14 +2176,16 @@ fn route_history(args: &[String]) -> Route {
             if scope == "server" && profile.is_none() {
                 return Route::Failure(ErrorBody::invalid_request());
             }
-            // `--interval off` disables the policy; `--enable` cannot be paired
-            // with `off`.
-            let enabled = enable && interval != Some(0);
+            // A local policy has no expiry and no phrase, and `--enable` changes it.
+            if scope == "local" && (update || expires_in.is_some() || confirm.is_some()) {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
             Route::History(HistoryCommand::Policy {
                 profile,
                 channel,
                 scope,
-                enabled,
+                enabled: !disable,
+                update,
                 older_than_seconds: older_than,
                 interval_seconds: interval,
                 max_batch_threads: max_batch,
@@ -2198,65 +2437,43 @@ fn route_history(args: &[String]) -> Route {
                 thread,
             })
         }
-        [status, job_id, rest @ ..] if status == "status" => {
-            let mut profile: Option<String> = None;
-            let mut json = false;
-            let mut index = 0;
-            while index < rest.len() {
-                match rest[index].as_str() {
-                    "--profile" => {
-                        if profile.is_some() {
-                            return Route::Failure(ErrorBody::unsupported());
-                        }
-                        match rest.get(index + 1) {
-                            Some(value) => profile = Some(value.clone()),
-                            None => return Route::Failure(ErrorBody::unsupported()),
-                        }
-                        index += 2;
-                    }
-                    "--json" => {
-                        json = true;
-                        index += 1;
-                    }
-                    _ => return Route::Failure(ErrorBody::unsupported()),
-                }
-            }
-            if !json || Uuid::parse_str(job_id).is_err() {
+        [status, rest @ ..] if status == "status" => {
+            let (positionals, mut values, switches) =
+                match parse_command_args(rest, &["profile"], &["json"]) {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Route::Failure(error),
+                };
+            if !switches.contains("json") {
                 return Route::Failure(ErrorBody::json_required());
             }
+            let [job_id] = positionals.as_slice() else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
+            if Uuid::parse_str(job_id).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
             Route::History(HistoryCommand::Status {
-                profile,
+                profile: values.remove("profile"),
                 job_id: job_id.clone(),
             })
         }
-        [cancel, job_id, rest @ ..] if cancel == "cancel" => {
-            let mut profile: Option<String> = None;
-            let mut json = false;
-            let mut index = 0;
-            while index < rest.len() {
-                match rest[index].as_str() {
-                    "--profile" => {
-                        if profile.is_some() {
-                            return Route::Failure(ErrorBody::unsupported());
-                        }
-                        match rest.get(index + 1) {
-                            Some(value) => profile = Some(value.clone()),
-                            None => return Route::Failure(ErrorBody::unsupported()),
-                        }
-                        index += 2;
-                    }
-                    "--json" => {
-                        json = true;
-                        index += 1;
-                    }
-                    _ => return Route::Failure(ErrorBody::unsupported()),
-                }
-            }
-            if !json || Uuid::parse_str(job_id).is_err() {
+        [cancel, rest @ ..] if cancel == "cancel" => {
+            let (positionals, mut values, switches) =
+                match parse_command_args(rest, &["profile"], &["json"]) {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Route::Failure(error),
+                };
+            if !switches.contains("json") {
                 return Route::Failure(ErrorBody::json_required());
             }
+            let [job_id] = positionals.as_slice() else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
+            if Uuid::parse_str(job_id).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
             Route::History(HistoryCommand::Cancel {
-                profile,
+                profile: values.remove("profile"),
                 job_id: job_id.clone(),
             })
         }
@@ -2268,7 +2485,11 @@ fn route_history(args: &[String]) -> Route {
 /// require `--json` so the result carries IDs, integers, state words and
 /// timestamps rather than labels.
 fn route_wake(args: &[String]) -> Route {
+    if !flags_are_clear(args) {
+        return Route::Failure(ErrorBody::unsupported());
+    }
     match args {
+        [] => Route::Failure(ErrorBody::missing_command()),
         [status, rest @ ..] if status == "status" => {
             let mut binding: Option<String> = None;
             let mut channel: Option<String> = None;
@@ -2322,7 +2543,7 @@ fn route_wake(args: &[String]) -> Route {
             {
                 return Route::Failure(ErrorBody::invalid_request());
             }
-            if channel.is_some() && binding.is_some() {
+            if binding.is_some() && (channel.is_some() || profile.is_some()) {
                 return Route::Failure(ErrorBody::invalid_request());
             }
             Route::Wake(WakeCommand::Status {
@@ -2342,7 +2563,6 @@ fn route_wake(args: &[String]) -> Route {
             let mut rate_limit_per_hour: Option<i64> = None;
             let mut max_runtime_seconds: Option<i64> = None;
             let mut yes = false;
-            let mut json = false;
             let mut index = 0;
             while index < rest.len() {
                 match rest[index].as_str() {
@@ -2425,15 +2645,9 @@ fn route_wake(args: &[String]) -> Route {
                         yes = true;
                         index += 1;
                     }
-                    "--json" => {
-                        json = true;
-                        index += 1;
-                    }
+                    "--json" => index += 1,
                     _ => return Route::Failure(ErrorBody::unsupported()),
                 }
-            }
-            if !json {
-                return Route::Failure(ErrorBody::json_required());
             }
             let Some(binding) = binding else {
                 return Route::Failure(ErrorBody::invalid_request());
@@ -2472,36 +2686,27 @@ fn route_wake(args: &[String]) -> Route {
 }
 
 fn route_job(args: &[String]) -> Route {
+    if !flags_are_clear(args) {
+        return Route::Failure(ErrorBody::unsupported());
+    }
     match args {
-        [status, job_id, rest @ ..] if status == "status" => {
-            let mut profile: Option<String> = None;
-            let mut json = false;
-            let mut index = 0;
-            while index < rest.len() {
-                match rest[index].as_str() {
-                    "--profile" => {
-                        if profile.is_some() {
-                            return Route::Failure(ErrorBody::unsupported());
-                        }
-                        match rest.get(index + 1) {
-                            Some(value) => profile = Some(value.clone()),
-                            None => return Route::Failure(ErrorBody::unsupported()),
-                        }
-                        index += 2;
-                    }
-                    "--json" => {
-                        json = true;
-                        index += 1;
-                    }
-                    _ => return Route::Failure(ErrorBody::unsupported()),
-                }
-            }
-            if !json || Uuid::parse_str(job_id).is_err() {
+        [status, rest @ ..] if status == "status" => {
+            let (positionals, mut values, switches) =
+                match parse_command_args(rest, &["profile"], &["json"]) {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Route::Failure(error),
+                };
+            if !switches.contains("json") {
                 return Route::Failure(ErrorBody::json_required());
             }
-            let profile = profile;
+            let [job_id] = positionals.as_slice() else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
+            if Uuid::parse_str(job_id).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
             Route::Job(JobCommand::Status {
-                profile,
+                profile: values.remove("profile"),
                 job_id: job_id.clone(),
             })
         }
@@ -2522,6 +2727,9 @@ fn job_command(command: JobCommand) -> ExitCode {
 /// operator commands, require `--json` and are refused inside an approved agent
 /// session before any parsing.
 fn route_skills(args: &[String]) -> Route {
+    if !flags_are_clear(args) {
+        return Route::Failure(ErrorBody::unsupported());
+    }
     let Some(command) = args.first() else {
         return Route::Failure(ErrorBody::missing_command());
     };
@@ -2579,7 +2787,12 @@ fn route_skills(args: &[String]) -> Route {
     if !json {
         return Route::Failure(ErrorBody::json_required());
     }
-    if action == crate::skills::Action::Uninstall && force {
+    if force
+        && matches!(
+            action,
+            crate::skills::Action::Plan | crate::skills::Action::Uninstall
+        )
+    {
         return Route::Failure(ErrorBody::unsupported());
     }
     Route::Skills(match action {
@@ -2604,6 +2817,15 @@ fn route_skills(args: &[String]) -> Route {
 /// the daemon. Every subcommand is refused inside an approved agent session
 /// before any parsing or read.
 fn route_legacy(args: &[String]) -> Route {
+    match parse_legacy(args) {
+        // The parsers refuse a repeated flag, not one that takes the next flag
+        // for its value.
+        route if matches!(route, Route::Failure(_)) || flags_are_clear(args) => route,
+        _ => Route::Failure(ErrorBody::invalid_request()),
+    }
+}
+
+fn parse_legacy(args: &[String]) -> Route {
     let Some(command) = args.first() else {
         return Route::Failure(ErrorBody::missing_command());
     };
@@ -2719,7 +2941,7 @@ fn route_legacy(args: &[String]) -> Route {
             if !parsed.json {
                 return Route::Failure(ErrorBody::json_required());
             }
-            if parsed.accept_unresolved.is_some() {
+            if parsed.accept_unresolved.is_some() || parsed.out.is_some() {
                 return Route::Failure(ErrorBody::unsupported());
             }
             match command.as_str() {
@@ -2802,6 +3024,9 @@ struct LegacyFlags {
 }
 
 fn parse_legacy_flags(args: &[String]) -> Result<LegacyFlags, ErrorBody> {
+    if !flags_are_clear(args) {
+        return Err(ErrorBody::unsupported());
+    }
     let mut flags = LegacyFlags::default();
     let mut index = 0;
     while index < args.len() {
@@ -2886,7 +3111,7 @@ fn legacy_command(command: LegacyCommand) -> ExitCode {
                         json!({"service": "operator"}),
                         data,
                     );
-                    println!("{envelope}");
+                    print_json(&envelope);
                     ExitCode::SUCCESS
                 }
                 Err(error) => failure(error),
@@ -2897,7 +3122,10 @@ fn legacy_command(command: LegacyCommand) -> ExitCode {
             role,
             channel,
             map,
-        } => service_result(service::legacy_attach(&share, &role, &channel, &map)),
+        } => match absolute_path(&share) {
+            Ok(share) => service_result(service::legacy_attach(&share, &role, &channel, &map)),
+            Err(error) => failure(error),
+        },
         LegacyCommand::Detach { channel } => service_result(service::legacy_detach(&channel)),
         LegacyCommand::Status { channel } => {
             service_result(service::legacy_status(channel.as_deref()))
@@ -2907,7 +3135,10 @@ fn legacy_command(command: LegacyCommand) -> ExitCode {
             channel,
             map,
             dry_run,
-        } => service_result(service::legacy_import(&share, &channel, &map, dry_run)),
+        } => match absolute_path(&share) {
+            Ok(share) => service_result(service::legacy_import(&share, &channel, &map, dry_run)),
+            Err(error) => failure(error),
+        },
         LegacyCommand::Cutover {
             action,
             channel,
@@ -2926,7 +3157,13 @@ fn legacy_command(command: LegacyCommand) -> ExitCode {
                 let Some(out) = out else {
                     return failure(ErrorBody::invalid_request());
                 };
-                service_result(service::legacy_cutover_rollback_export(&channel, &out))
+                // The service runs in another folder.
+                match absolute_path(&out) {
+                    Ok(out) => {
+                        service_result(service::legacy_cutover_rollback_export(&channel, &out))
+                    }
+                    Err(error) => failure(error),
+                }
             }
             "status" => service_result(service::legacy_cutover_status(&channel)),
             _ => failure(ErrorBody::unsupported()),
@@ -2957,7 +3194,7 @@ fn skills_command(command: SkillsCommand) -> ExitCode {
         Ok(data) => {
             let envelope =
                 Envelope::success(domain::request_id(), json!({"service": "operator"}), data);
-            println!("{envelope}");
+            print_json(&envelope);
             ExitCode::SUCCESS
         }
         Err(error) => failure(error),
@@ -3036,7 +3273,7 @@ fn parse_launch(args: &[String]) -> Route {
     };
     let options = &args[..separator];
     let program_args = &args[separator + 1..];
-    if program_args.is_empty() {
+    if program_args.is_empty() || !flags_are_clear(options) {
         return Route::Failure(ErrorBody::invalid_session_launch());
     }
 
@@ -3193,8 +3430,9 @@ fn route_agent(args: &[String]) -> Route {
         _ => {}
     }
     let json = args.iter().any(|arg| arg == "--json");
-    let operation = match args.iter().find(|arg| arg.as_str() != "--json") {
-        Some(operation) => operation.as_str(),
+    let operation = match args.first().map(String::as_str) {
+        Some("--json") if args.len() == 1 => return Route::Failure(ErrorBody::missing_command()),
+        Some(operation) => operation,
         None => return Route::Failure(ErrorBody::missing_command()),
     };
     if !domain::AGENT_OPERATIONS.contains(&operation) {
@@ -3220,8 +3458,29 @@ fn route_agent(args: &[String]) -> Route {
             },
             Err(error) => Route::Failure(error),
         },
-        "thread" if args.len() == 3 && args[2] == "--json" => Route::AgentThread(args[1].clone()),
-        "receipt" if args.len() == 3 && args[2] == "--json" => Route::AgentReceipt(args[1].clone()),
+        "thread" if args.len() == 3 && !args[1].starts_with("--") && args[2] == "--json" => {
+            Route::AgentThread {
+                thread_id: args[1].clone(),
+                cursor: None,
+            }
+        }
+        "thread"
+            if args.len() == 5
+                && !args[1].starts_with("--")
+                && args[2] == "--cursor"
+                && args[4] == "--json" =>
+        {
+            match cursor_argument(&args[3]) {
+                Ok(cursor) => Route::AgentThread {
+                    thread_id: args[1].clone(),
+                    cursor: Some(cursor),
+                },
+                Err(error) => Route::Failure(error),
+            }
+        }
+        "receipt" if args.len() == 3 && !args[1].starts_with("--") && args[2] == "--json" => {
+            Route::AgentReceipt(args[1].clone())
+        }
         "attachment" if args.len() == 4 && args[3] == "--json" => {
             if uuid::Uuid::parse_str(&args[1]).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
@@ -3282,7 +3541,11 @@ fn route_agent(args: &[String]) -> Route {
             {
                 Route::AgentEffectResolve
             }
-            _ => Route::Failure(ErrorBody::stdin_required()),
+            // It only forgot its input.
+            [_, verb, json] if (verb == "record" || verb == "resolve") && json == "--json" => {
+                Route::Failure(ErrorBody::stdin_required())
+            }
+            _ => Route::Failure(ErrorBody::unsupported_argument()),
         },
         "coordination" if exact(args, &["coordination", "--json"]) => Route::AgentCoordination,
         "coordination" if args.len() == 4 && args[1] == "grant" && args[3] == "--json" => {
@@ -3309,6 +3572,9 @@ fn route_agent(args: &[String]) -> Route {
         "transition" if exact(args, &["transition", "--stdin", "--json"]) => {
             Route::AgentTransitionApply
         }
+        "transition" | "transition-preview" if args.len() == 2 => {
+            Route::Failure(ErrorBody::stdin_required())
+        }
         "transition" if exact(args, &["transition", "request", "--json"]) => {
             Route::AgentTransition("request".to_owned(), None)
         }
@@ -3327,7 +3593,9 @@ fn route_agent(args: &[String]) -> Route {
             Err(error) => Route::Failure(error),
         },
         "resolve" if exact(args, &["resolve", "--stdin", "--json"]) => Route::AgentResolve,
-        "resolve" => Route::Failure(ErrorBody::stdin_required()),
+        "resolve" if exact(args, &["resolve", "--json"]) => {
+            Route::Failure(ErrorBody::stdin_required())
+        }
         _ => Route::Failure(ErrorBody::unsupported_argument()),
     }
 }
@@ -3335,7 +3603,21 @@ fn route_agent(args: &[String]) -> Route {
 /// Parse `inbox` arguments: `--open`, `--limit N`, `--cursor C` and `--json`.
 /// Without `--limit` the request carries no limit and the daemon applies the
 /// pre-F-049 bound of 100; an explicit limit stays within 1..=100 (F-049).
+fn cursor_argument(value: &str) -> Result<String, ErrorBody> {
+    if value.is_empty()
+        || value.len() > crate::contract::CURSOR_BYTES
+        || value.chars().any(char::is_control)
+        || value.starts_with("--")
+    {
+        return Err(ErrorBody::invalid_payload());
+    }
+    Ok(value.to_owned())
+}
+
 fn parse_inbox_args(args: &[String]) -> Result<(bool, Option<usize>, Option<String>), ErrorBody> {
+    if !flags_are_clear(args) {
+        return Err(ErrorBody::invalid_payload());
+    }
     let mut open = false;
     let mut limit: Option<usize> = None;
     let mut cursor: Option<String> = None;
@@ -3362,14 +3644,7 @@ fn parse_inbox_args(args: &[String]) -> Result<(bool, Option<usize>, Option<Stri
                 let Some(value) = args.get(index + 1) else {
                     return Err(ErrorBody::invalid_payload());
                 };
-                if value.is_empty()
-                    || value.len() > crate::contract::CURSOR_BYTES
-                    || value.chars().any(char::is_control)
-                    || value.starts_with("--")
-                {
-                    return Err(ErrorBody::invalid_payload());
-                }
-                cursor = Some(value.clone());
+                cursor = Some(cursor_argument(value)?);
                 index += 1;
             }
             _ => return Err(ErrorBody::unsupported_argument()),
@@ -3386,6 +3661,9 @@ fn parse_inbox_args(args: &[String]) -> Result<(bool, Option<usize>, Option<Stri
 /// `--after-seq N` (default: the caller's current addressed head) and `--json`
 /// (F-049).
 fn parse_wait_args(args: &[String]) -> Result<(u64, Option<i64>), ErrorBody> {
+    if !flags_are_clear(args) {
+        return Err(ErrorBody::invalid_payload());
+    }
     let mut timeout_seconds = crate::contract::WAIT_DEFAULT_SECONDS;
     let mut after_seq: Option<i64> = None;
     let mut json = false;
@@ -3442,8 +3720,8 @@ fn parse_message_args(args: &[String]) -> Result<Vec<String>, ErrorBody> {
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
-            "--stdin" => stdin = true,
-            "--json" => json = true,
+            "--stdin" if !stdin => stdin = true,
+            "--json" if !json => json = true,
             "--attach" => {
                 let Some(path) = args.get(index + 1) else {
                     return Err(ErrorBody::invalid_attachment_name());
@@ -3529,6 +3807,7 @@ fn history_command(command: HistoryCommand) -> ExitCode {
             channel,
             scope,
             enabled,
+            update,
             older_than_seconds,
             interval_seconds,
             max_batch_threads,
@@ -3546,7 +3825,7 @@ fn history_command(command: HistoryCommand) -> ExitCode {
             max_batch_bytes,
             expires_in_seconds,
             confirm.as_deref(),
-            None,
+            update.then_some("update"),
         )),
         HistoryCommand::PolicyStatus { profile, channel } => {
             service_result(service::history_policy_status(profile.as_deref(), &channel))
@@ -3612,7 +3891,8 @@ fn wake_command(command: WakeCommand) -> ExitCode {
             if preview.get("ok").and_then(Value::as_bool) == Some(true) {
                 return print_service_value(&preview);
             }
-            if !io::stdin().is_terminal() {
+            // Only a request that is fine so far is worth a question.
+            if !may_ask() || preview["error"]["code"] != "confirmation_required" {
                 return print_service_value(&preview);
             }
             let details = preview
@@ -3679,9 +3959,111 @@ fn exact(args: &[String], expected: &[&str]) -> bool {
 
 fn failure(error: ErrorBody) -> ExitCode {
     let code = error.exit_code();
-    let envelope = Envelope::failure(domain::request_id(), error);
-    println!("{envelope}");
+    print_failure(&Envelope::failure(domain::request_id(), error).to_json());
     ExitCode::from(code)
+}
+
+/// The arguments of this program, or `None` when one of them is not text.
+pub fn own_arguments() -> Option<Vec<String>> {
+    std::env::args_os()
+        .skip(1)
+        .map(|argument| argument.into_string().ok())
+        .collect()
+}
+
+/// Answer arguments that are not text. They are not repeated, as they may be
+/// anything.
+pub fn refuse_arguments() -> ExitCode {
+    let mut error = ErrorBody::invalid_request();
+    error.description = "An argument is not valid UTF-8 text. Nothing was done.".to_owned();
+    failure(error)
+}
+
+/// Whether a person reads this output. Programs, agents and `--json` always
+/// get the one-line envelope on standard output.
+fn for_a_person() -> bool {
+    io::stdout().is_terminal()
+        && session::inherited().is_none()
+        && !wants_json(&own_arguments().unwrap_or_default())
+}
+
+/// Whether somebody can answer a question here. A program that asked for JSON
+/// may have a terminal too, and would wait for ever.
+fn may_ask() -> bool {
+    io::stdin().is_terminal() && !wants_json(&own_arguments().unwrap_or_default())
+}
+
+/// What follows `run` or `session launch ... --` belongs to the program it names.
+fn wants_json(args: &[String]) -> bool {
+    if args.first().is_none_or(|command| command == "run") {
+        return false;
+    }
+    let is_session_launch = args.first().map(String::as_str) == Some("session")
+        && args.get(1).map(String::as_str) == Some("launch");
+    if is_session_launch {
+        own_words(args)
+            .take_while(|word| *word != "--")
+            .any(|argument| argument == "--json")
+    } else {
+        own_words(args).any(|argument| argument == "--json")
+    }
+}
+
+fn print_failure(envelope: &serde_json::Value) {
+    if for_a_person() {
+        eprintln!("{}", explain(envelope));
+    } else {
+        print_json(envelope);
+    }
+}
+
+/// JSON for an output that may be a terminal. Its writer leaves some characters
+/// as they are that control one. Written as `\uXXXX` they mean the same.
+fn printable(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for character in json.chars() {
+        // Line ends are the layout of the JSON itself.
+        if character != '\n' && crate::tui::controls_the_screen(character) {
+            out.push_str(&format!("\\u{:04x}", u32::from(character)));
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
+fn print_json(value: &impl std::fmt::Display) {
+    println!("{}", printable(&value.to_string()));
+}
+
+/// Text from somewhere else, for a terminal: without what would control it.
+fn shown(text: &str) -> String {
+    crate::tui::sanitize(text, 2_000)
+}
+
+/// One refusal in plain words, with its code for looking it up.
+fn explain(envelope: &serde_json::Value) -> String {
+    let error = &envelope["error"];
+    let text = |name: &str| error[name].as_str().unwrap_or_default();
+    let mut lines = vec![format!(
+        "{} ({})",
+        shown(text("description")),
+        shown(text("code"))
+    )];
+    if let Some(operation) = error["operation_id"].as_str() {
+        lines.push(format!("Operation: {}", shown(operation)));
+    }
+    if let Some(details) = error["details"].as_object() {
+        // The approval address has a message of its own.
+        let listed = details.iter().filter(|(name, _)| *name != "approval_url");
+        lines.extend(listed.map(|(name, value)| {
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            format!("{}: {}", name.replace('_', " "), shown(&value))
+        }));
+    }
+    lines.join("\n")
 }
 
 fn service_command(command: ServiceCommand) -> ExitCode {
@@ -3792,12 +4174,16 @@ fn channel_command(command: ChannelCommand) -> ExitCode {
             service_result(service::channel_status(&profile, &channel))
         }
         ChannelCommand::ListAll => service_result(service::channel_list()),
-        ChannelCommand::Start { name, profile } => {
-            service_result(service::channel_start(&name, profile.as_deref()))
-        }
-        ChannelCommand::Stop { name, profile } => {
-            service_result(service::channel_stop(&name, profile.as_deref()))
-        }
+        ChannelCommand::Start {
+            name,
+            profile,
+            local,
+        } => service_result(service::channel_start(&name, profile.as_deref(), local)),
+        ChannelCommand::Stop {
+            name,
+            profile,
+            local,
+        } => service_result(service::channel_stop(&name, profile.as_deref(), local)),
     }
 }
 
@@ -3859,29 +4245,22 @@ fn doctor_command(options: DoctorOptions) -> ExitCode {
             if let Some(path) = bundle.as_deref()
                 && let Err(error) = crate::doctor::write_bundle(path, &envelope)
             {
-                let code = error.exit_code();
-                println!(
-                    "{}",
-                    Envelope::failure(domain::request_id(), error.to_error_body())
-                );
-                return ExitCode::from(code);
+                return doctor_failure(&error);
             }
             if options.json {
-                println!("{envelope}");
+                print_json(&envelope);
             } else {
                 report.print_human();
             }
             ExitCode::from(report.exit_code())
         }
-        Err(error) => {
-            let code = error.exit_code();
-            println!(
-                "{}",
-                Envelope::failure(domain::request_id(), error.to_error_body())
-            );
-            ExitCode::from(code)
-        }
+        Err(error) => doctor_failure(&error),
     }
+}
+
+fn doctor_failure(error: &crate::doctor::DoctorError) -> ExitCode {
+    print_failure(&Envelope::failure(domain::request_id(), error.to_error_body()).to_json());
+    ExitCode::from(error.exit_code())
 }
 
 /// `postquay --version` prints the compiled binary version. `--version --json`
@@ -3894,7 +4273,7 @@ fn version_command(json: bool) -> ExitCode {
     }
     match self_update::version_json() {
         Ok(value) => {
-            println!("{value}");
+            print_json(&value);
             ExitCode::SUCCESS
         }
         Err(error) => failure(error),
@@ -3910,7 +4289,7 @@ fn self_verify(options: release::VerifyOptions, json: bool) -> ExitCode {
                     json!({"service": "operator"}),
                     report.to_json(),
                 );
-                println!("{envelope}");
+                print_json(&envelope);
             } else {
                 println!(
                     "verified postquay {} for {} (release_seq {}{})",
@@ -3936,7 +4315,7 @@ fn self_snapshot(options: SelfSnapshotOptions) -> ExitCode {
                     json!({"service": "operator"}),
                     report.to_json(),
                 );
-                println!("{envelope}");
+                print_json(&envelope);
             } else {
                 println!(
                     "snapshot {} schema {} {} bytes sha256 {}",
@@ -3950,7 +4329,7 @@ fn self_snapshot(options: SelfSnapshotOptions) -> ExitCode {
 }
 
 fn self_update_command(
-    options: self_update::UpdateOptions,
+    mut options: self_update::UpdateOptions,
     check: bool,
     yes: bool,
     json: bool,
@@ -3959,14 +4338,11 @@ fn self_update_command(
         return match self_update::update_check(&options) {
             Ok(report) => {
                 if json {
-                    println!(
-                        "{}",
-                        Envelope::success(
-                            domain::request_id(),
-                            json!({"service": "operator"}),
-                            report.to_json()
-                        )
-                    );
+                    print_json(&Envelope::success(
+                        domain::request_id(),
+                        json!({"service": "operator"}),
+                        report.to_json(),
+                    ));
                 } else {
                     println!(
                         "current postquay {} (release_seq {}) · available {} for {} · {} · expires {}",
@@ -3986,7 +4362,10 @@ fn self_update_command(
                         report.expires_at
                     );
                     if !report.notes.is_empty() {
-                        println!("notes: {}", report.notes);
+                        println!(
+                            "notes: {}",
+                            crate::tui::sanitize_lines(&report.notes, usize::MAX).0
+                        );
                     }
                 }
                 ExitCode::SUCCESS
@@ -3994,37 +4373,48 @@ fn self_update_command(
             Err(error) => failure(error),
         };
     }
+    let mut pre_recovered = None;
     if !yes {
+        // Settle any interrupted update or rollback journal locally BEFORE
+        // checking remote metadata so an interrupted rollback from `stable`,
+        // a late-stage crash after `install.json` updated, or an offline mirror
+        // never bypasses restart-journal recovery (S11-R12, C56-OPS-001).
+        pre_recovered = match self_update::recover_pending() {
+            Ok(recovered) => recovered,
+            Err(error) => return failure(error),
+        };
         // A no-op needs no confirmation; otherwise preview and require the
         // typed phrase (or `--yes`) before any mutation.
         match self_update::update_check(&options) {
             Ok(report) if report.current => {
                 if json {
-                    println!(
-                        "{}",
-                        Envelope::success(
-                            domain::request_id(),
-                            json!({"service": "operator"}),
-                            json!({
-                                "command": "update",
-                                "outcome": "current",
-                                "current_version": report.current_version,
-                                "current_release": report.current_release,
-                                "release_seq": report.current_seq,
-                                "installed": false,
-                            })
-                        )
-                    );
+                    print_json(&Envelope::success(
+                        domain::request_id(),
+                        json!({"service": "operator"}),
+                        json!({
+                            "command": "update",
+                            "outcome": "current",
+                            "current_version": report.current_version,
+                            "current_release": report.current_release,
+                            "release_seq": report.current_seq,
+                            "installed": false,
+                            "recovered": pre_recovered,
+                        }),
+                    ));
                 } else {
                     println!(
                         "postquay {} is current; no changes.",
                         report.current_release
                     );
+                    if let Some(recovered) = pre_recovered.as_deref() {
+                        println!("recovery: {recovered}");
+                    }
                 }
                 return ExitCode::SUCCESS;
             }
+            Ok(_) if json || !may_ask() => return failure(ErrorBody::confirmation_required()),
             Ok(report) => {
-                println!(
+                eprintln!(
                     "update preview: {} -> {} for {} (release_seq {})",
                     report.current_release,
                     report.available_version,
@@ -4032,28 +4422,33 @@ fn self_update_command(
                     report.available_seq
                 );
                 if report.downgrade {
-                    println!("warning: this is an older release and needs --allow-downgrade.");
+                    eprintln!("warning: this is an older release and needs --allow-downgrade.");
                 }
                 if typed_confirmation("Type UPDATE to confirm: ", "UPDATE").is_none() {
                     return failure(ErrorBody::confirmation_required());
                 }
+                // A newer one may have come out while the question stood there.
+                options.version = Some(report.available_version);
             }
             Err(error) => return failure(error),
         }
     }
     match self_update::update(&options) {
-        Ok(report) => {
+        Ok(mut report) => {
+            if pre_recovered.is_some() {
+                report.recovered = pre_recovered;
+            }
             if json {
-                println!(
-                    "{}",
-                    Envelope::success(
-                        domain::request_id(),
-                        json!({"service": "operator"}),
-                        report.to_json()
-                    )
-                );
+                print_json(&Envelope::success(
+                    domain::request_id(),
+                    json!({"service": "operator"}),
+                    report.to_json(),
+                ));
             } else if report.outcome == "current" {
                 println!("postquay {} is current; no changes.", report.to_version);
+                if let Some(recovered) = report.recovered.as_deref() {
+                    println!("recovery: {recovered}");
+                }
             } else {
                 println!(
                     "updated postquay {} -> {} (release_seq {}); service {}; queued {}; held {}",
@@ -4079,6 +4474,30 @@ fn self_rollback_command(yes: bool, json: bool) -> ExitCode {
         Ok(preview) => preview,
         Err(error) => return failure(error),
     };
+    if preview.finished {
+        // It was cut off before. Going on would bring the newer release back.
+        if json {
+            print_json(&Envelope::success(
+                domain::request_id(),
+                json!({"service": "operator"}),
+                json!({
+                    "command": "rollback",
+                    "outcome": "rolled_back",
+                    "from_version": preview.previous_version,
+                    "to_version": preview.current_version,
+                    "schema_version": preview.schema_version,
+                    "queued": preview.queued,
+                    "held": preview.held,
+                }),
+            ));
+        } else {
+            println!(
+                "finished the rollback that was cut off: postquay {} -> {}",
+                preview.previous_version, preview.current_version
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
     if preview.newer_writes {
         return failure(ErrorBody::rollback_would_lose_writes().with_details(json!({
             "current_release": preview.current_version,
@@ -4091,8 +4510,11 @@ fn self_rollback_command(yes: bool, json: bool) -> ExitCode {
             ],
         })));
     }
-    if !json {
-        println!(
+    if !yes {
+        if json || !may_ask() {
+            return failure(ErrorBody::confirmation_required());
+        }
+        eprintln!(
             "rollback preview: {} -> {}; schema {}; queued {}; held {}; newer writes {}",
             preview.current_version,
             preview.previous_version,
@@ -4101,21 +4523,18 @@ fn self_rollback_command(yes: bool, json: bool) -> ExitCode {
             preview.held,
             preview.newer_writes
         );
-    }
-    if !yes && typed_confirmation("Type ROLLBACK to confirm: ", "ROLLBACK").is_none() {
-        return failure(ErrorBody::confirmation_required());
+        if typed_confirmation("Type ROLLBACK to confirm: ", "ROLLBACK").is_none() {
+            return failure(ErrorBody::confirmation_required());
+        }
     }
     match self_update::rollback() {
         Ok(report) => {
             if json {
-                println!(
-                    "{}",
-                    Envelope::success(
-                        domain::request_id(),
-                        json!({"service": "operator"}),
-                        report.to_json()
-                    )
-                );
+                print_json(&Envelope::success(
+                    domain::request_id(),
+                    json!({"service": "operator"}),
+                    report.to_json(),
+                ));
             } else {
                 println!(
                     "rolled back postquay {} -> {} (release_seq {}); schema {}; queued {}; held {}; snapshot restored {}",
@@ -4138,14 +4557,11 @@ fn self_update_status_command(json: bool) -> ExitCode {
     match self_update::update_status() {
         Ok(report) => {
             if json {
-                println!(
-                    "{}",
-                    Envelope::success(
-                        domain::request_id(),
-                        json!({"service": "operator"}),
-                        report.to_json()
-                    )
-                );
+                print_json(&Envelope::success(
+                    domain::request_id(),
+                    json!({"service": "operator"}),
+                    report.to_json(),
+                ));
             } else if !report.managed {
                 println!("not a managed install; no update state is available.");
             } else {
@@ -4167,7 +4583,8 @@ fn self_update_status_command(json: bool) -> ExitCode {
 }
 
 fn uninstall_command(options: UninstallOptions) -> ExitCode {
-    match self_update::uninstall(options.yes, options.purge_data) {
+    // Whoever asks for JSON is not there to answer a question.
+    match self_update::uninstall(options.yes, options.purge_data, !options.json) {
         Ok(report) => {
             if options.json {
                 let envelope = Envelope::success(
@@ -4175,7 +4592,7 @@ fn uninstall_command(options: UninstallOptions) -> ExitCode {
                     json!({"service": "operator"}),
                     report.to_json(),
                 );
-                println!("{envelope}");
+                print_json(&envelope);
             } else {
                 println!(
                     "removed {} owned files; bin link {}; PATH block {}; data purged {}; service stopped {}; login unit removed {}",
@@ -4198,7 +4615,7 @@ fn uninstall_command(options: UninstallOptions) -> ExitCode {
 /// lease paths or key material).
 fn backup_success(data: Value) -> ExitCode {
     let envelope = Envelope::success(domain::request_id(), json!({"service": "operator"}), data);
-    println!("{envelope}");
+    print_json(&envelope);
     ExitCode::SUCCESS
 }
 
@@ -4220,14 +4637,17 @@ fn read_invitation(from_stdin: bool) -> Result<String, ErrorBody> {
         }
         return Ok(trimmed.to_owned());
     }
-    if !io::stdin().is_terminal() {
+    if !may_ask() {
         return Err(ErrorBody::invitation_required());
     }
     eprint!("Invitation (input is hidden): ");
     if io::stderr().flush().is_err() {
         return Err(ErrorBody::invitation_required());
     }
-    let line = read_masked_line().map_err(|_| ErrorBody::invitation_required())?;
+    let line = read_masked_line().map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidInput => ErrorBody::input_too_large(),
+        _ => ErrorBody::invitation_required(),
+    })?;
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Err(ErrorBody::invitation_required());
@@ -4241,7 +4661,16 @@ fn read_invitation(from_stdin: bool) -> Result<String, ErrorBody> {
 /// Read one line from a terminal without echo so an invitation secret never
 /// appears in the scrollback or logs.
 fn read_masked_line() -> io::Result<String> {
+    // The terminal goes back to normal however this ends.
+    struct RawMode;
+    impl Drop for RawMode {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
     crossterm::terminal::enable_raw_mode()?;
+    let raw = RawMode;
+    let mut too_long = false;
     let mut line = String::new();
     let outcome = loop {
         match event::read()? {
@@ -4255,18 +4684,21 @@ fn read_masked_line() -> io::Result<String> {
                     KeyCode::Backspace => {
                         line.pop();
                     }
+                    KeyCode::Char(character) if line.is_empty() && character.is_whitespace() => {}
                     KeyCode::Char(character) if line.len() < MAX_INVITATION => {
                         line.push(character);
                     }
+                    KeyCode::Char(character) if !character.is_whitespace() => too_long = true,
                     _ => {}
                 }
             }
             _ => {}
         }
     };
-    let _ = crossterm::terminal::disable_raw_mode();
+    drop(raw);
     eprintln!();
     match outcome {
+        Ok(()) if too_long => Err(io::Error::new(io::ErrorKind::InvalidInput, "too long")),
         Ok(()) => Ok(line),
         Err(()) => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
     }
@@ -4288,8 +4720,7 @@ fn channel_join(profile: &str, from_stdin: bool, yes: bool) -> ExitCode {
     let field = |key: &str| {
         data.get(key)
             .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned()
+            .map_or_else(|| "unknown".to_owned(), shown)
     };
     eprintln!(
         "Join {} ({}) on {} at {} as agent {}.",
@@ -4307,7 +4738,7 @@ fn channel_join(profile: &str, from_stdin: bool, yes: bool) -> ExitCode {
             .unwrap_or(1)
     );
     if !yes {
-        if from_stdin || !io::stdin().is_terminal() {
+        if from_stdin || !may_ask() {
             return failure(ClientError::ConfirmationRequired.to_error_body());
         }
         eprint!("Join this channel? [y/N] ");
@@ -4352,14 +4783,14 @@ fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: boo
     let successor_name = data
         .get("target_agent_id")
         .and_then(Value::as_str)
-        .unwrap_or("unassigned");
+        .map_or_else(|| "unassigned".to_owned(), shown);
     let coordinator = match data.get("coordinator").and_then(Value::as_object) {
         Some(coordinator) => format!(
             "{} (revision {})",
             coordinator
                 .get("disposition")
                 .and_then(Value::as_str)
-                .unwrap_or("vacant"),
+                .map_or_else(|| "vacant".to_owned(), shown),
             coordinator
                 .get("revision")
                 .and_then(Value::as_i64)
@@ -4371,7 +4802,7 @@ fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: boo
         "Leave {channel} as agent {} on profile {profile}; successor {successor_name}.",
         data.get("agent_id")
             .and_then(Value::as_str)
-            .unwrap_or("unknown")
+            .map_or_else(|| "unknown".to_owned(), shown)
     );
     eprintln!(
         "Held work {}; duties {}; returned to unassigned {}; coordinator {coordinator}.",
@@ -4383,7 +4814,9 @@ fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: boo
             .and_then(|impact| impact.get("duty_count"))
             .and_then(Value::as_i64)
             .unwrap_or(0),
-        count("will_be_unassigned"),
+        data.get("unassigned_count")
+            .and_then(Value::as_i64)
+            .unwrap_or(count("will_be_unassigned") as i64),
     );
     if let Some(local) = data.get("local").and_then(Value::as_object) {
         eprintln!(
@@ -4407,12 +4840,12 @@ fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: boo
     {
         for warning in warnings {
             if let Some(warning) = warning.as_str() {
-                eprintln!("Warning: {warning}");
+                eprintln!("Warning: {}", shown(warning));
             }
         }
     }
     if !yes {
-        if !io::stdin().is_terminal() {
+        if !may_ask() {
             return failure(ClientError::ConfirmationRequired.to_error_body());
         }
         eprint!("Type the channel name to confirm leaving {channel}: ");
@@ -4450,7 +4883,7 @@ fn channel_account_leave(
         eprintln!("Transfer the channel admin role to agent {transfer}.");
     }
     if !yes {
-        if !io::stdin().is_terminal() {
+        if !may_ask() {
             return failure(ClientError::ConfirmationRequired.to_error_body());
         }
         eprint!("Type the channel name to confirm leaving {channel}: ");
@@ -4484,6 +4917,11 @@ fn channel_detach(
     remove_cache: bool,
     yes: bool,
 ) -> ExitCode {
+    // The service runs in another folder.
+    let export = match export.map(absolute_path).transpose() {
+        Ok(export) => export,
+        Err(error) => return failure(error),
+    };
     eprintln!("Detach {channel} locally on profile {profile}; the server membership is kept.");
     if keep_held {
         eprintln!("Keep queued and held work in the local held queue and keep its spool files.");
@@ -4491,7 +4929,7 @@ fn channel_detach(
     if discard_pending {
         eprintln!("Discard queued and held work and its spool files after any export copy.");
     }
-    if let Some(directory) = export {
+    if let Some(directory) = &export {
         eprintln!(
             "Export the send fields and staged manifest only to {directory}; attachment bytes are never exported."
         );
@@ -4502,14 +4940,25 @@ fn channel_detach(
     if !yes && typed_confirmation("Type DETACH to confirm the local detach: ", "DETACH").is_none() {
         return failure(ClientError::ConfirmationRequired.to_error_body());
     }
-    service_result(service::channel_detach(
+    let answer = service::channel_detach(
         profile,
         channel,
         keep_held,
         discard_pending,
-        export,
+        export.as_deref(),
         remove_cache,
-    ))
+    );
+    if let Ok(value) = &answer
+        && value["data"]["may_have_arrived"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+    {
+        eprintln!(
+            "{} of the discarded messages may have been delivered before. Ask in the channel before you send them again.",
+            value["data"]["may_have_arrived"]
+        );
+    }
+    service_result(answer)
 }
 
 /// Re-bind one detached remote channel locally (F-039/F-043). The channel stays
@@ -4521,17 +4970,35 @@ fn channel_reattach(
     agent: Option<&str>,
     yes: bool,
 ) -> ExitCode {
-    eprintln!("Reattach {channel} on profile {profile}; the channel stays stopped.");
+    let root = match root {
+        Some(root) => absolute_path(root),
+        None => std::env::current_dir()
+            .ok()
+            .and_then(|folder| folder.to_str().map(str::to_owned))
+            .ok_or_else(invalid_path),
+    };
+    let root = match root {
+        Ok(root) => root,
+        Err(error) => return failure(error),
+    };
+    eprintln!(
+        "Reattach {channel} on profile {profile} to the folder {root}; the channel stays stopped."
+    );
     if !yes && typed_confirmation("Type REATTACH to confirm: ", "REATTACH").is_none() {
         return failure(ClientError::ConfirmationRequired.to_error_body());
     }
-    service_result(service::channel_reattach(profile, channel, root, agent))
+    service_result(service::channel_reattach(
+        profile,
+        channel,
+        Some(&root),
+        agent,
+    ))
 }
 
 /// Read one typed confirmation from a terminal. A non-terminal run refuses; the
 /// phrase is never supplied automatically.
 fn typed_confirmation(prompt: &str, expected: &str) -> Option<()> {
-    if !io::stdin().is_terminal() {
+    if !may_ask() {
         return None;
     }
     eprint!("{prompt}");
@@ -4561,20 +5028,27 @@ fn channel_lifecycle_action(
     let confirm = match confirm {
         Some(confirm) if !confirm.is_empty() => confirm.to_owned(),
         _ => {
-            if !io::stdin().is_terminal() {
-                return failure(ClientError::ConfirmationRequired.to_error_body());
+            let need_phrase = || {
+                ErrorBody::new(
+                    "confirmation_required",
+                    false,
+                    "This action requires confirmation on a terminal or --confirm PHRASE.",
+                )
+            };
+            if !may_ask() {
+                return failure(need_phrase());
             }
             eprint!("Type the {action} phrase shown by channel preview: ");
             if io::stderr().flush().is_err() {
-                return failure(ClientError::ConfirmationRequired.to_error_body());
+                return failure(need_phrase());
             }
             let mut answer = String::new();
             if io::stdin().read_line(&mut answer).is_err() {
-                return failure(ClientError::ConfirmationRequired.to_error_body());
+                return failure(need_phrase());
             }
             let answer = answer.trim().to_owned();
             if answer.is_empty() {
-                return failure(ClientError::ConfirmationRequired.to_error_body());
+                return failure(need_phrase());
             }
             answer
         }
@@ -4590,7 +5064,13 @@ fn channel_lifecycle_action(
 
 fn bind_command(path: String, channel: String, agent: String, profile: Option<String>) -> ExitCode {
     match absolute_path(&path) {
-        Ok(path) => service_result(service::bind(&path, &channel, &agent, profile.as_deref())),
+        Ok(path) => service_result(service::bind(
+            &path,
+            &channel,
+            &agent,
+            profile.as_deref(),
+            false,
+        )),
         Err(error) => failure(error),
     }
 }
@@ -4607,9 +5087,23 @@ fn sync_repair_command(channel: &str, profile: Option<String>) -> ExitCode {
     service_result(service::sync_repair(channel, profile.as_deref()))
 }
 
+/// Why there is no session: none is open for this program, or the one that is
+/// open did not answer in time.
+fn no_session() -> ErrorBody {
+    if session::inherited().is_some_and(|inherited| inherited.unanswered) {
+        ErrorBody::new(
+            "service_unavailable",
+            true,
+            "The session did not answer in time. Try again.",
+        )
+    } else {
+        ErrorBody::session_required()
+    }
+}
+
 fn agent_context(session: Option<&str>) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::context(session))
 }
@@ -4648,7 +5142,7 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
         return failure(ErrorBody::invalid_attachment_name());
     }
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     if !merged.is_empty() {
         fields.insert("attachments".into(), serde_json::json!(merged));
@@ -4670,35 +5164,35 @@ fn agent_inbox(
     cursor: Option<&str>,
 ) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::inbox(session, open, limit, cursor))
 }
 
 fn agent_wait(session: Option<&str>, timeout_seconds: u64, after_seq: Option<i64>) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::wait(session, timeout_seconds, after_seq))
 }
 
-fn agent_thread(session: Option<&str>, thread_id: &str) -> ExitCode {
+fn agent_thread(session: Option<&str>, thread_id: &str, cursor: Option<&str>) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
-    service_result(service::thread(session, thread_id))
+    service_result(service::thread(session, thread_id, cursor))
 }
 
 fn agent_receipt(session: Option<&str>, operation_id: &str) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::receipt(session, operation_id))
 }
 
 fn agent_attachment(session: Option<&str>, message_id: &str, file_id: i64) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::attachment(session, message_id, file_id))
 }
@@ -4709,7 +5203,7 @@ fn agent_claim(session: Option<&str>, message_id: &str, stdin: bool) -> ExitCode
         Err(error) => return failure(error),
     };
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     fields.insert("message_id".into(), serde_json::json!(message_id));
     service_result(service::claim(session, serde_json::Value::Object(fields)))
@@ -4721,7 +5215,7 @@ fn agent_renew(session: Option<&str>, lease_id: &str, stdin: bool) -> ExitCode {
         Err(error) => return failure(error),
     };
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     fields.insert("lease_id".into(), serde_json::json!(lease_id));
     service_result(service::renew(session, serde_json::Value::Object(fields)))
@@ -4733,7 +5227,7 @@ fn agent_release(session: Option<&str>, lease_id: &str, stdin: bool) -> ExitCode
         Err(error) => return failure(error),
     };
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     fields.insert("lease_id".into(), serde_json::json!(lease_id));
     service_result(service::release(session, serde_json::Value::Object(fields)))
@@ -4764,7 +5258,7 @@ fn agent_lease_fields(
 
 fn agent_effect(session: Option<&str>, command: &str) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     let payload = match stdin_payload() {
         Ok(payload) => payload,
@@ -4784,35 +5278,35 @@ fn agent_effect(session: Option<&str>, command: &str) -> ExitCode {
 
 fn agent_coordination(session: Option<&str>) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::coordination(session))
 }
 
 fn agent_coordination_grant(session: Option<&str>, target_agent_id: &str) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::coordination_grant(session, target_agent_id))
 }
 
 fn agent_coordination_policy(session: Option<&str>, self_request: bool) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::coordination_policy(session, self_request))
 }
 
 fn agent_transition(session: Option<&str>, action: &str, event_id: Option<&str>) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::transition(session, action, event_id))
 }
 
 fn agent_transition_preview(session: Option<&str>) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     let payload = match stdin_payload() {
         Ok(payload) => payload,
@@ -4828,7 +5322,7 @@ fn agent_transition_preview(session: Option<&str>) -> ExitCode {
 
 fn agent_transition_apply(session: Option<&str>) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     let payload = match stdin_payload() {
         Ok(payload) => payload,
@@ -4847,6 +5341,8 @@ fn session_launch(
     ttl_seconds: u64,
     program: String,
     args: Vec<String>,
+    announce: bool,
+    folder: Option<&str>,
 ) -> ExitCode {
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return failure(ErrorBody::unsupported_platform());
@@ -4878,23 +5374,33 @@ fn session_launch(
         "agent": data.get("agent").cloned().unwrap_or(serde_json::Value::Null),
         "expires_in_seconds": data.get("expires_in_seconds").cloned().unwrap_or(serde_json::Value::Null),
     });
-    eprintln!("{info}");
+    if announce {
+        eprintln!("{info}");
+    }
 
-    let mut child = match session::spawn(&program, &args, capability, root) {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = service::session_revoke(session_id);
-            return match error {
-                HandleError::Unsupported => failure(ErrorBody::unsupported_platform()),
-                HandleError::Io(_) => failure(ErrorBody::session_launch_failed()),
-            };
+    let place = folder.unwrap_or(root);
+    let ended = session::run_to_end(&program, &args, capability, place);
+    let _ = service::session_ended(session_id);
+    match ended {
+        Ok(Ok(status)) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
+        Err(HandleError::Unsupported) => failure(ErrorBody::unsupported_platform()),
+        // The system gives the same answer for a folder that is gone.
+        Err(HandleError::Io(error))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) && std::path::Path::new(place).is_dir() =>
+        {
+            failure(ErrorBody::new(
+                "session_launch_failed",
+                false,
+                format!(
+                    "{} could not be found or started. Check its name and that your PATH has it.",
+                    shown(&program)
+                ),
+            ))
         }
-    };
-    let status = child.wait();
-    let _ = service::session_revoke(session_id);
-    match status {
-        Ok(status) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
-        Err(_) => failure(ErrorBody::session_launch_failed()),
+        Ok(Err(_)) | Err(HandleError::Io(_)) => failure(ErrorBody::session_launch_failed()),
     }
 }
 
@@ -4903,189 +5409,6 @@ fn session_revoke(session_id: &str) -> ExitCode {
         return failure(ErrorBody::unsupported_platform());
     }
     service_result(service::session_revoke(session_id))
-}
-
-fn login(options: LoginOptions) -> ExitCode {
-    if !client::validate_profile_name(&options.profile) {
-        return failure(ClientError::InvalidProfile.to_error_body());
-    }
-    let origin = match client::validate_origin(&options.origin) {
-        Ok(origin) => origin,
-        Err(error) => return failure(error.to_error_body()),
-    };
-    let organisation_id = match options.organisation_id.as_deref() {
-        None => None,
-        Some(value) => match Uuid::parse_str(value) {
-            Ok(uuid) => Some(uuid.to_string()),
-            Err(_) => return failure(ClientError::InvalidLoginArgs.to_error_body()),
-        },
-    };
-
-    // Preflight: the profile name and origin are valid and the OS credential
-    // store is usable. A locked or missing store fails before any browser flow.
-    let preflight = match service::login_preflight(&options.profile, &origin) {
-        Ok(value) => value,
-        Err(error) => return service_failure(error),
-    };
-    if preflight.get("ok").and_then(Value::as_bool) != Some(true) {
-        return print_service_value(&preflight);
-    }
-    // A signed-out profile at the same origin offers its previous device id so
-    // the server can reuse the device row. A different origin never supplies it.
-    let previous_device_id = preflight
-        .get("data")
-        .and_then(|data| data.get("device_id"))
-        .and_then(Value::as_str)
-        .filter(|value| Uuid::parse_str(value).is_ok())
-        .map(str::to_owned);
-
-    let config = match client::http::fetch_auth_config(&origin) {
-        Ok(config) => config,
-        Err(error) => return failure(error.to_error_body()),
-    };
-    let issuer = match client::validate_issuer(&config.issuer) {
-        Ok(issuer) => issuer,
-        Err(error) => return failure(error.to_error_body()),
-    };
-    let discovery = match client::oidc::discover(&issuer) {
-        Ok(discovery) => discovery,
-        Err(error) => return failure(error.to_error_body()),
-    };
-
-    let (id_token, flow, nonce) = if options.device_code {
-        if !config.device_code {
-            return failure(ClientError::UnsupportedDeviceCode.to_error_body());
-        }
-        let grant = match client::oidc::start_device(&discovery, &config) {
-            Ok(grant) => grant,
-            Err(error) => return failure(error.to_error_body()),
-        };
-        let id_token = match client::oidc::poll_device(&discovery, &config, &grant, |grant| {
-            eprintln!(
-                "Open {} and enter the code {}.",
-                grant.verification_uri, grant.user_code
-            );
-            if let Some(complete) = &grant.verification_uri_complete {
-                eprintln!("Or open {complete} to approve this device.");
-            }
-        }) {
-            Ok(token) => token,
-            Err(error) => return failure(error.to_error_body()),
-        };
-        (id_token, "device", None)
-    } else {
-        let browser = match client::oidc::BrowserFlow::start(&discovery, &config) {
-            Ok(browser) => browser,
-            Err(error) => return failure(error.to_error_body()),
-        };
-        if let Err(error) = browser.open() {
-            return failure(error.to_error_body());
-        }
-        let code = match browser.wait_for_code() {
-            Ok(code) => code,
-            Err(error) => return failure(error.to_error_body()),
-        };
-        let id_token = match browser.finish(&discovery, &config, &code) {
-            Ok(token) => token,
-            Err(error) => return failure(error.to_error_body()),
-        };
-        // Keep the transient nonce copy zeroized on drop.
-        let nonce = Some(browser.nonce.clone());
-        (id_token, "browser", nonce)
-    };
-
-    let mut body = Map::new();
-    body.insert("id_token".into(), json!(id_token.as_str()));
-    body.insert("flow".into(), json!(flow));
-    if let Some(nonce) = &nonce {
-        body.insert("nonce".into(), json!(nonce.as_str()));
-    }
-    if let Some(organisation_id) = &organisation_id {
-        body.insert("organisation_id".into(), json!(organisation_id));
-    }
-    let mut device = Map::new();
-    device.insert("hostname_label".into(), json!(client::suggested_hostname()));
-    device.insert("platform".into(), json!(client::platform()));
-    if let Some(device_id) = &previous_device_id {
-        device.insert("device_id".into(), json!(device_id));
-    }
-    body.insert("device".into(), Value::Object(device));
-
-    let response = match client::http::exchange(&origin, &Value::Object(body)) {
-        Ok(response) => response,
-        Err(error) => return failure(error.to_error_body()),
-    };
-    if response.status != 200 {
-        return failure(auth_server_error(&response.body));
-    }
-    let credentials = match client::http::parse_credentials(&response.body) {
-        Ok(credentials) => credentials,
-        Err(error) => return failure(error.to_error_body()),
-    };
-
-    eprintln!(
-        "Signing in to {origin} as {}.",
-        credentials
-            .username
-            .as_deref()
-            .unwrap_or(credentials.account_id.as_str())
-    );
-    eprintln!("Device label: {}.", credentials.hostname_label);
-    // The server resolves and verifies the organisation during exchange. Show
-    // it before the confirmation prompt and save the verified values.
-    let (Some(verified_organisation_id), Some(verified_organisation_name)) = (
-        credentials.organisation_id.as_deref(),
-        credentials.organisation_name.as_deref(),
-    ) else {
-        let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
-        return failure(ClientError::InvalidResponse.to_error_body());
-    };
-    eprintln!("Verified organisation: {verified_organisation_name} ({verified_organisation_id}).");
-    if !options.yes {
-        if !io::stdin().is_terminal() {
-            let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
-            return failure(ClientError::ConfirmationRequired.to_error_body());
-        }
-        eprint!("Save this profile? [y/N] ");
-        if io::stderr().flush().is_err() {
-            let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
-            return failure(ClientError::ConfirmationRequired.to_error_body());
-        }
-        let mut answer = String::new();
-        if io::stdin().read_line(&mut answer).is_err() {
-            let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
-            return failure(ClientError::ConfirmationRequired.to_error_body());
-        }
-        if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
-            let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
-            return failure(ClientError::ConfirmationRequired.to_error_body());
-        }
-    }
-
-    let completion = service::LoginCompletion {
-        profile: &options.profile,
-        origin: &origin,
-        issuer: &issuer,
-        organisation_id: Some(verified_organisation_id),
-        organisation_name: Some(verified_organisation_name),
-        account_id: &credentials.account_id,
-        username: credentials.username.as_deref(),
-        subject: &credentials.subject,
-        device_id: &credentials.device_id,
-        hostname_label: &credentials.hostname_label,
-        refresh_secret: credentials.refresh_secret.as_str(),
-        access_token: credentials.access_token.as_str(),
-        access_expires_at: &credentials.access_expires_at,
-    };
-    match service::login_complete(completion) {
-        Ok(value) => print_service_value(&value),
-        Err(error) => {
-            // The daemon could not persist the profile; revoke the exchange so
-            // the refresh secret we are about to drop cannot be replayed.
-            let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
-            service_failure(error)
-        }
-    }
 }
 
 fn profile_logout(profile: String) -> ExitCode {
@@ -5097,84 +5420,74 @@ fn profile_logout(profile: String) -> ExitCode {
 
 /// Map a server authentication error to a stable local error body. Server
 /// descriptions are not echoed; the code set is fixed.
-fn auth_server_error(body: &Value) -> ErrorBody {
+fn auth_server_error(status: u16, body: &Value) -> ErrorBody {
     let code = body
         .get("error")
         .and_then(|error| error.get("code"))
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let unfinished = || {
+        ErrorBody::new(
+            "service_unavailable",
+            true,
+            "The server could not finish this. Try again in a moment. If it then says that the link was already used, ask for a new one.",
+        )
+    };
     match code {
-        "organisation_required" => {
-            let organisations = body
-                .get("organisations")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| {
-                            let id = item.get("org_id").and_then(Value::as_str)?;
-                            let name = item.get("name").and_then(Value::as_str)?;
-                            Some((id.to_owned(), name.to_owned()))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            ErrorBody::organisation_required(&organisations)
-        }
-        "org_membership_required" => {
-            let issuer = body
-                .get("issuer")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let subject = body
-                .get("subject")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            ErrorBody::org_membership_required(issuer, subject)
-        }
-        "invalid_token" => {
-            ErrorBody::new("invalid_token", false, "The identity token was rejected.")
-        }
-        "token_expired" => ErrorBody::new("token_expired", false, "The identity token expired."),
-        "nonce_mismatch" => ErrorBody::new(
-            "nonce_mismatch",
+        "invite_not_found" => ErrorBody::new(
+            "invite_not_found",
             false,
-            "The identity token did not match this sign-in.",
+            "This link is not valid. Check that you copied all of it.",
         ),
-        "id_token_replayed" => ErrorBody::new(
-            "id_token_replayed",
+        "invite_expired" => ErrorBody::new(
+            "invite_expired",
             false,
-            "This identity token was already used.",
+            "This link expired. Ask your administrator for a new one.",
+        ),
+        "invite_consumed" => ErrorBody::new(
+            "invite_consumed",
+            false,
+            "This link was already used. Ask your administrator for a new one.",
+        ),
+        "account_disabled" => ErrorBody::new(
+            "account_disabled",
+            false,
+            "This account is turned off. Ask your administrator.",
+        ),
+        "invalid_token" => ErrorBody::new("invalid_token", false, "The key is not valid."),
+        "token_expired" => ErrorBody::new("token_expired", false, "The key expired."),
+        "device_revoked" => ErrorBody::new("device_revoked", false, "The key was turned off."),
+        "too_many_attempts" => ErrorBody::new(
+            "too_many_attempts",
+            true,
+            "Too many attempts. Wait a minute and try again.",
         ),
         "refresh_reuse" => ErrorBody::new(
             "refresh_reuse",
             false,
-            "The refresh secret was already used; sign in again.",
+            "The refresh secret was already used; connect again with a new link.",
         ),
         "grant_revoked" => ErrorBody::new(
             "grant_revoked",
             false,
-            "The sign-in was revoked; sign in again.",
+            "The connection was revoked; connect again with a new link.",
         ),
-        "jwks_unavailable" => ErrorBody::new(
-            "jwks_unavailable",
-            true,
-            "The identity provider keys are unavailable; retry.",
-        ),
-        "payload_too_large" => ErrorBody::new(
-            "payload_too_large",
-            false,
-            "The sign-in request was too large.",
-        ),
+        "queue_full" => ErrorBody::invite_error("queue_full"),
+        // Unlike a full queue, these may come after the link was used up.
+        "shutdown_timeout" | "internal_error" => unfinished(),
+        "" if client::http::from_a_proxy(status) => unfinished(),
+        "payload_too_large" => {
+            ErrorBody::new("payload_too_large", false, "The request was too large.")
+        }
         "invalid_payload" => ErrorBody::new(
             "invalid_payload",
             false,
-            "The service rejected the sign-in payload.",
+            "The service rejected the request.",
         ),
         "invalid_request" => ErrorBody::new(
             "invalid_request",
             false,
-            "The service rejected the sign-in request.",
+            "The service rejected the request.",
         ),
         _ => ErrorBody::new(
             "invalid_response",
@@ -5216,101 +5529,33 @@ fn service_result(result: Result<serde_json::Value, service::ServiceError>) -> E
 }
 
 fn print_service_value(value: &serde_json::Value) -> ExitCode {
-    println!("{value}");
     if value.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        if for_a_person() {
+            println!("{}", printable(&format!("{value:#}")));
+        } else {
+            print_json(value);
+        }
         return ExitCode::SUCCESS;
     }
+    print_failure(value);
     let code = value
         .get("error")
         .and_then(|error| error.get("code"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
+    if let Some(url) = value
+        .pointer("/error/details/approval_url")
+        .and_then(serde_json::Value::as_str)
+        && io::stderr().is_terminal()
+    {
+        let safe = shown(url);
+        eprintln!("Approve this in your browser, then run the same command again:\n\n  {safe}\n");
+    }
     ExitCode::from(service_exit_code(code))
 }
 
 fn service_exit_code(code: &str) -> u8 {
-    match code {
-        "service_unavailable"
-        | "service_busy"
-        | "channel_stopped"
-        | "binding_disabled"
-        | "service_paused"
-        | "session_limit"
-        | "jwks_unavailable"
-        | "remote_unavailable"
-        | "profile_offline"
-        | "queue_expired"
-        | "cursor_expired"
-        | "legacy_share_unavailable" => 4,
-        "missing_context"
-        | "ambiguous_binding"
-        | "unknown_binding"
-        | "unknown_profile"
-        | "ambiguous_channel"
-        | "ambiguous_remote_channel"
-        | "unknown_agent"
-        | "invite_not_found"
-        | "attachment_not_found"
-        | "channel_purged"
-        | "content_unavailable"
-        | "not_found" => 3,
-        "session_required"
-        | "session_invalid"
-        | "session_expired"
-        | "session_revoked"
-        | "membership_revoked"
-        | "action_not_allowed"
-        | "operator_forbidden"
-        | "reauth_required"
-        | "invitation_origin_mismatch"
-        | "invite_wrong_account"
-        | "org_membership_required"
-        | "account_disabled"
-        | "credential_store_unavailable"
-        | "device_revoked"
-        | "grant_revoked"
-        | "session_closed"
-        | "profile_logged_out"
-        | "forbidden"
-        | "not_requester"
-        | "grant_required"
-        | "not_coordinator" => 5,
-        "stale_generation" | "operation_conflict" | "server_regression" => 6,
-        "claim_held"
-        | "lease_superseded"
-        | "lease_expired"
-        | "effect_uncertain"
-        | "invalid_effect_state"
-        | "coordinator_held"
-        | "stale_revision"
-        | "coordinator_lease_conflict"
-        | "stale_preview"
-        | "proposal_closed"
-        | "handover_required"
-        | "consent_required"
-        | "duty_exists"
-        | "successor_revoked"
-        | "coordinator_vacant"
-        | "lifecycle_conflict"
-        | "legacy_writer_conflict"
-        | "legacy_conflict" => 6,
-        "legacy_manifest_mismatch" | "legacy_parity_failed" => 8,
-        "legacy_export_failed" => 2,
-        "release_unverified" | "release_expired" => 8,
-        "release_replay" | "install_conflict" | "uninstall_conflict" => 6,
-        "release_incompatible" | "downgrade_refused" | "schema_newer" => 2,
-        "version_unavailable" => 3,
-        "uncertain_outcome" => 7,
-        "channel_not_open"
-        | "invalid_recipient"
-        | "invalid_parent"
-        | "invalid_kind"
-        | "thread_resolved"
-        | "thread_not_answered"
-        | "message_too_large" => 2,
-        "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
-        _ => 2,
-    }
+    domain::exit_code_for(code)
 }
 
 fn absolute_path(path: &str) -> Result<String, ErrorBody> {
@@ -5385,11 +5630,24 @@ fn service_error_body(error: service::ServiceError) -> ErrorBody {
         service::ServiceError::Io(_) => {
             ErrorBody::new("io_error", false, "Local service I/O failed.")
         }
-        service::ServiceError::ClientTimeout(command) => ErrorBody::remote_pending(&command),
+        service::ServiceError::ClientTimeout {
+            command,
+            operation_id,
+        }
+        | service::ServiceError::Ended {
+            command,
+            operation_id,
+        } => {
+            let error = ErrorBody::remote_pending(&command);
+            match operation_id {
+                Some(operation_id) => error.with_operation_id(operation_id),
+                None => error,
+            }
+        }
         service::ServiceError::Unavailable => ErrorBody::new(
             "service_unavailable",
             true,
-            "The local service is not running.",
+            "The local service is not running. Start it with `postquay service start`, or run `postquay here` in your project folder.",
         ),
         service::ServiceError::PeerRejected => ErrorBody::new(
             "peer_rejected",
@@ -5519,7 +5777,48 @@ fn help() -> &'static str {
     "\
 Postquay 0.1.0
 
-Usage:
+Start here:
+  postquay connect LINK         Connect this computer with the link you were sent.
+  postquay here                 Set up this folder: pick a channel and name its agent.
+  postquay run PROGRAM [ARGS]   Start an agent in this folder, for example
+                                postquay run claude.
+  postquay web [--profile NAME] [--print]
+                                Open your team's web page in the browser; --print
+                                shows the link instead.
+
+Run a server for your team:
+  postquay serve [--config PATH]
+                                Start the server. With no configuration it keeps
+                                its data in your own data folder and listens on
+                                this computer only.
+  postquay server setup [--organisation NAME --name NAME --address URL]
+                                Answer three questions, or give the answers here,
+                                and get your first link.
+  postquay server invite NAME [--admin] [--restore | --new]
+                                Add a person, or make a new link for one.
+  postquay server people        List everyone.
+  postquay server reset NAME    Make a link that replaces a lost password or passkey.
+  postquay server remove NAME   End a person's access at once.
+  postquay server key create --user NAME [--label TEXT] [--expires DAYSd]
+                                Create a key for a script; it is shown once.
+  postquay server key list      List script keys.
+  postquay server key revoke KEY_ID
+                                Stop a script key now.
+  postquay server approve LINK_OR_ID
+                                Approve a deletion someone asked for.
+                                Every server command takes --config PATH,
+                                --organisation NAME and --json. Only approve
+                                has no --organisation: the approval knows it.
+
+All commands:
+  postquay connect LINK [--profile NAME] [--yes] [--json]
+  postquay connect --key-stdin --origin URL [--profile NAME] [--yes] [--json]
+                                Connect with an invite link, or with a script
+                                key read from standard input.
+  postquay here [--channel NAME] [--agent NAME] [--profile NAME] [--local]
+                [--yes]
+                                Join or create the channel, bind this folder and
+                                start receiving. --local uses no server.
   postquay --version [--json]
                                 Print the compiled binary version; --json adds
                                 the managed release label, sequence and target
@@ -5599,8 +5898,8 @@ Usage:
                                 SSH; TERM=dumb also uses inline rendering.
                                 Ctrl-C restores the terminal and exits 0;
                                 SIGTERM exits 143 and SIGHUP exits 129.
-                                Rendering and help need 64x20; mutations stay
-                                blocked below the unchanged 60x16 gate.
+                                A window below 64x20 shows a resize hint and
+                                blocks every change.
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
@@ -5628,8 +5927,6 @@ Usage:
                                 refuses an existing file or symlink. No
                                 credential, token, header, body, subject,
                                 attachment name or local path is ever printed.
-  postquay serve --config PATH  Run the private self-hosted server.
-                                Requires an absolute data_dir in the TOML config.
   postquay serve --config PATH --check-config
                                 Validate the server configuration and data
                                 directory without binding, locking or migrating.
@@ -5649,26 +5946,25 @@ Usage:
                                 Export the durable purge tombstone log from a
                                 read-only connection at mode 0600 for off-host
                                 custody.
-  postquay login --profile NAME --origin URL [--organisation ID]
-                [--device-code] [--yes]
-                                Sign in through the configured identity provider.
-  postquay profile list [--all]
+  postquay profile list [--all] [--json]
                                 List saved profiles and their connection state.
   postquay profile logout --profile NAME
                                 Sign out a saved profile and delete its credential.
   postquay channel create NAME --agent AGENT [--profile NAME] [--team-open]
+                [--json]
                                 Create a local channel, or a remote channel when
                                 --profile is given.
-  postquay channel join --profile NAME [--stdin] [--yes]
+  postquay channel join --profile NAME [--stdin] [--yes] [--json]
                                 Preview and redeem a masked invitation.
   postquay channel leave --profile NAME --channel NAME [--successor AGENT_ID] [--yes]
+                [--json]
                                 Preview and confirm this agent's own departure;
                                 transfer a consenting successor's selected work
                                 or return it to unassigned, clear or transfer
                                 the coordinator role, revoke the membership and
                                 keep held drafts and spool copies.
   postquay channel account-leave --profile NAME --channel NAME
-                [--transfer-admin-to AGENT_ID] [--yes]
+                [--transfer-admin-to AGENT_ID] [--yes] [--json]
                                 Leave this channel as the account: revoke its
                                 memberships, end its sessions, retire its agents
                                 and names, return its work and duties and clear
@@ -5676,6 +5972,7 @@ Usage:
                                 for the last channel admin.
   postquay channel detach --profile NAME --channel NAME [--keep-held]
                 [--discard-pending] [--export DIR] [--remove-cache] [--yes]
+                [--json]
                                 Detach one remote channel locally with no server
                                 call: settle queued, uncertain and held work,
                                 delete every binding and mark it detached. A
@@ -5685,13 +5982,15 @@ Usage:
                                 bytes; --keep-held preserves spool files, while
                                 --discard-pending removes them after the export
                                 copy is written. --remove-cache runs only once
-                                no pending work remains. On a terminal type
-                                DETACH to confirm; a non-terminal run needs
+                                no pending work remains, and also later on a
+                                channel that is detached already. On a terminal
+                                type DETACH to confirm; a non-terminal run needs
                                 --yes.
   postquay channel reattach --profile NAME --channel NAME [--root PATH]
-                [--agent NAME] [--yes]
+                [--agent NAME] [--yes] [--json]
                                 Re-bind a detached channel to its existing
-                                remote agent without a server call; the channel
+                                remote agent without a server call, in this
+                                folder unless --root names another; the channel
                                 stays stopped until channel start. On a terminal
                                 type REATTACH to confirm; a non-terminal run
                                 needs --yes.
@@ -5720,8 +6019,10 @@ Usage:
                 [--confirm \"PURGE NAME ID8\"]
                                 Request the irreversible purge job after the
                                 restore deadline, legal hold and retention
-                                checks. Requires the exact phrase, a fresh
-                                sign-in and the second approval when configured;
+                                checks. Requires the exact phrase, a person's
+                                approval (approval_required gives the link) and
+                                a second one from another administrator when
+                                configured;
                                 returns the durable job ID. A lost response is
                                 uncertain_outcome (exit 7) with the operation ID.
   postquay channel purge-approve --profile NAME --channel NAME --ticket TICKET
@@ -5747,9 +6048,9 @@ Usage:
                                 reclaimable bytes, every named exclusion reason,
                                 disconnected devices and the active backup
                                 retention (unknown). Local scope reads the local
-                                journal and stays within the 2 s budget; server
-                                scope needs a profile, a fresh sign-in and a
-                                human administrator role and returns a one-use
+                                journal and answers within 10 s; server
+                                scope needs a profile and a human
+                                administrator role and returns a one-use
                                 ticket with the phrase TRIM NAME ID8 COUNT. It
                                 never prints a body, subject, name, label, path
                                 or token.
@@ -5770,8 +6071,8 @@ Usage:
   postquay history apply --profile NAME --channel NAME_OR_ID
                 --preview PREVIEW_ID --confirm \"TRIM NAME ID8 COUNT\" --json
                                 Request one authorised server trim from an
-                                unexpired server preview. It requires a fresh
-                                sign-in and a human administrator role, records a
+                                unexpired server preview. It requires a human
+                                administrator role and an approval, records a
                                 checkpointed job distinct from a purge and
                                 returns its job ID. A stale, consumed or changed
                                 preview is stale_preview (exit 6), a second job
@@ -5788,20 +6089,31 @@ Usage:
                                 committed threads, messages and bytes with no
                                 undo. A terminal job or a purge job answers
                                 job_not_cancellable (exit 2); an unknown job is
-                                the uniform 404 (exit 3). It requires a fresh
-                                sign-in and a human administrator role.
+                                the uniform 404 (exit 3). It requires a
+                                human administrator role.
   postquay history policy --channel NAME_OR_ID [--profile NAME]
-                --scope local|server (--enable|--disable) [--older-than AGE]
+                --scope local|server (--enable|--update|--disable)
+                [--older-than AGE]
                 [--interval daily|weekly|off] [--max-batch N]
                 [--expires-in DAYS] [--confirm PHRASE] --json
                                 Enable, update or disable one local or server
-                                standing retention policy. Both scopes default
+                                standing retention policy. For a server policy,
+                                --enable grants a new one with the defaults for
+                                what is not named, and --update keeps what is
+                                not named, the grantor and the expiry. A local
+                                one is changed with --enable and takes neither
+                                --expires-in nor --confirm. Both scopes default
                                 off and a local rule is never promoted to server
-                                scope. Local scope stays within the 2 s budget
+                                scope. Local scope answers within 10 s
                                 and reads the local journal; server scope is
                                 deferred to the worker and needs a profile, a
-                                human channel or organisation administrator, a
-                                fresh sign-in and the exact POLICY phrase. A
+                                human channel or organisation administrator, an
+                                approval (none to turn a policy off) and
+                                --confirm with the exact phrase
+                                `POLICY NAME ID DAYS`, or `POLICY NAME ID REVOKE`
+                                with --disable. NAME is the channel, ID the first
+                                8 characters of its number on the server and
+                                DAYS the age as a number of days. A
                                 server policy records its grantor, expiry, next
                                 due and last content-free outcome; a volume spike,
                                 an expired grant or a revoked grantor pauses it
@@ -5833,11 +6145,16 @@ Usage:
                 (--enable --host HOST --launcher PROGRAM [--launcher-arg ARG]...
                  | --disable)
                 [--coalesce SECS] [--rate-limit N] [--max-runtime SECS]
-                [--yes] --json
+                [--yes] [--json]
                                 Enable, update or disable one binding's fixed
                                 launcher. The host is one of codex, claude-code,
                                 antigravity, opencode or omp; the launcher must
-                                be absolute and exist. Enabling shows the exact
+                                be absolute and exist. It has no terminal and no
+                                session of its own, so let postquay open one:
+                                --launcher /PATH/TO/postquay and one
+                                --launcher-arg for each word of `session launch
+                                --binding UUID -- /PATH/TO/TOOL ARG...`, where
+                                TOOL does one fixed task and ends. Enabling shows the exact
                                 launcher and cwd and needs a terminal
                                 confirmation or --yes (confirmation_required,
                                 exit 2 otherwise); --disable needs neither and
@@ -5972,10 +6289,11 @@ Usage:
                                 Content-free read of the persisted state,
                                 watermarks, parity report, quarantine counts and
                                 export directory.
-  postquay channel list --all   List local and remote channels by profile.
-  postquay channel start NAME [--profile NAME]
+  postquay channel list --all [--json]
+                                List local and remote channels by profile.
+  postquay channel start NAME [--profile NAME | --local] [--json]
                                 Mark a channel running.
-  postquay channel stop NAME [--profile NAME]
+  postquay channel stop NAME [--profile NAME | --local] [--json]
                                 Mark a channel stopped.
   postquay bind PATH --channel NAME --agent AGENT [--profile NAME]
                                 Bind a workspace root to a channel and agent.
@@ -5999,8 +6317,8 @@ Usage:
                                 remote call is made.
   postquay queue resubmit OPERATION_ID --json
                                 Reconcile a held draft or queued row, then
-                                queue it again; an attachment keeps its
-                                operation ID and resumes.
+                                queue it again with the same operation ID; an
+                                attachment resumes where it stopped.
   postquay device set-label --profile NAME --label LABEL --json
                                 Edit the enrolled device alias (owner or admin).
   postquay agent rename --profile NAME --channel NAME --agent-id UUID
@@ -6045,9 +6363,13 @@ Usage:
                                 is minted and echoed.
   postquay agent effect record --stdin --json
                                 Record an external-effect checkpoint on a
-                                remote lease.
+                                remote lease: operation_id, lease_id,
+                                effect_id, effect_ref and phase (intent,
+                                started, completed or uncertain).
   postquay agent effect resolve --stdin --json
-                                Resolve an uncertain external effect.
+                                Resolve an uncertain external effect:
+                                operation_id, effect_id and resolution
+                                (completed, not_started or unknown_accepted).
   postquay agent coordination --json
                                 Read the bounded coordinator view: holder, role
                                 revision, lease, eligible members, assignments,
@@ -6090,6 +6412,12 @@ Usage:
   postquay coordination duty create --profile NAME --channel NAME --name NAME [--holder AGENT_ID] --json
                                 Create one named duty as a channel or
                                 organisation admin.
+  postquay coordination override-preview --profile NAME --channel NAME --target AGENT_ID [--work ID]... [--duty ID]... [--include-coordinator] [--handover-ref MESSAGE_ID] [--reconcile-required] --json
+                                Show what an operator override would give to an
+                                agent. The answer holds the preview_id and the
+                                phrase to confirm. Work and duties need the ID
+                                of a committed status message with the handover,
+                                or --reconcile-required when there is none.
   postquay coordination override --profile NAME --channel NAME --preview PREVIEW_ID --reason REASON --confirm PHRASE [--reconcile-required] --json
                                 Apply an audited operator override. The phrase
                                 is OVERRIDE followed by the first 8 characters
@@ -6098,7 +6426,8 @@ Usage:
   postquay agent inbox [--open] [--limit N] [--cursor C] --json
                                 List messages addressed to this agent in
                                 committed order, one page at a time. `--open`
-                                excludes only resolved threads. `--limit` is
+                                excludes resolved threads and messages that are
+                                gone (`removed` says why). `--limit` is
                                 1..=100; without it the first page carries up
                                 to 100 items, the pre-F-049 bound. The opaque
                                 `next_cursor` continues after the last returned
@@ -6109,10 +6438,17 @@ Usage:
                                 next item addressed to this agent after
                                 `--after-seq` (default: the current head). The
                                 answer is reason new_item or timeout with IDs
-                                only; a stop, revoke or expiry returns its
+                                only, or position_lost at once when the server
+                                was restored to before that sequence: read
+                                `inbox --open` again and go on from its
+                                `head_seq`. A stop, revoke or expiry returns its
                                 documented error.
-  postquay agent thread ID --json
-                                Read a thread this agent participates in.
+  postquay agent thread ID [--cursor C] --json
+                                Read a thread of this channel, oldest first. A long
+                                one comes in pages: pass `next_cursor` as
+                                `--cursor` until it is null. In a channel that is
+                                only on this computer: one this agent takes part in,
+                                or one without a recipient.
   postquay agent receipt OPERATION_ID --json
                                 Read a caller-scoped operation receipt; a
                                 transfer receipt is readable by the target and
@@ -6129,8 +6465,9 @@ Usage:
   postquay --help, -h           Show this help.
 
 Agent commands:
-  context, inbox, thread, attachment, claim, renew, release,
-  send, reply, resolve, receipt, wait
+  context, inbox, thread, attachment, claim, renew, release, effect,
+  send, reply, resolve, receipt, wait, coordination, transition,
+  transition-preview
 
 Agent commands require an operator-approved session. Launch a tool with
 `postquay session launch --binding BINDING_UUID -- PROGRAM`; the session
@@ -6173,8 +6510,7 @@ A set that predates the tombstone export has no authoritative log at all and
 still requires `--deletions`. Restore refuses `deletions_unavailable` without
 either input, `invalid_backup_arguments` when both are supplied, and
 `deletions_invalid` for a malformed record, and writes `pending-deletions.jsonl`
-for the server to apply before readiness. F-042 adds local journal schema 12 and
-no server migration.
+for the server to apply before readiness.
 `send --attach` and `reply --attach` accept workspace-relative paths on a local
 channel; the daemon snapshots them into a private spool on a dedicated file
 thread, records a portable-name/size/SHA-256 manifest and commits the message,
@@ -6190,8 +6526,7 @@ and before the publish; a barred send moves to `held_drafts` with its spool copy
 and progress intact. The spool copy is deleted only after the publish is
 accepted, the draft or queued row is discarded, the send finally fails or a
 queued row expires. `receipt OPERATION_ID` reports `uploading` with aggregate
-progress and then the settled state. The server schema is 7 (`uploads`, `blobs`,
-`message_attachments`) and the local journal is schema 9.
+progress and then the settled state.
 `agent attachment MESSAGE_ID FILE_ID` exposes the four verification states
 (`remote`, `hydrating`, `verified`, `corrupt`) from the journal, hydrates a
 remote attachment into `<state>/cache/attachments/` through the file pool,
@@ -6207,9 +6542,8 @@ unexpired `maintenance/lease-<id>.json` blocks blob reclamation (S5-R6).
 `queue list` shows queued, uncertain, held and recently expired drafts without
 bodies, subjects or payloads; `queue discard` removes a held draft or queued row locally;
 `queue resubmit` reconciles first, rechecks server-observed barriers and queues
-the stored payload; a plain row gets a fresh operation ID, while an attachment
-row keeps its operation ID and durable progress so the transfer resumes from
-the server's offset. A revoked grant, revoked
+the stored payload; the row keeps its operation ID, and an attachment also its
+durable progress, so the transfer resumes from the server's offset. A revoked grant, revoked
 membership, logged-out profile or stale generation holds a replay as a draft
 with `grant_revoked`, `membership_revoked`, `profile_logged_out` or
 `stale_generation`; it is never retried automatically.
@@ -6240,7 +6574,7 @@ bounded at 10 s per attempt, frames and messages at 256 KiB; a `ready` frame of
 any channel count is accepted because the server chunks it at 100. A 4001 close
 at the access token's own expiry clears the cached token and reconnects at the
 first rung so the worker refreshes it; only a refresh that fails auth pauses. A
-1008 close or a 401/403 at the upgrade after one forced refresh marks only that
+1008 close or a refusal by the server at the upgrade after one refresh marks only that
 profile `reauth_required` and stops its socket until re-login. `sync repair` rewinds the cursor, preserves
 receipts and schedules a fixed-head snapshot rebuild in the background. An
 ingested peer is
@@ -6287,30 +6621,31 @@ validates the configuration and data directory read-only: it never binds,
 locks, migrates or creates anything, and it prints one JSON report. It binds loopback only unless
 allow_non_loopback is set, prints one JSON readiness line after migrations and
 the writer are up, and exposes public health routes plus the auth routes
-(/v1/auth/config, /v1/auth/exchange, /v1/auth/refresh, /v1/auth/logout), the
+(/v1/auth/exchange, /v1/auth/refresh, /v1/auth/logout), the web app, the
 authenticated GET /v1/session, and organisation-scoped channel, invitation and
-membership routes. Sign-in uses the configured OIDC issuer with browser PKCE or
-the device code flow; tokens are opaque and only hashes are stored server-side.
+membership routes. The server issues its own sign-ins: a one-use link connects a
+computer, a password or passkey opens the web app and a key signs in a script. Links,
+keys and tokens are random, and only hashes of them and of passwords are stored. Archiving, purging,
+trimming and granting a retention policy answer `approval_required` with a link: a
+person approves it with a password or passkey, or the operator does with `server approve`, and
+the same command then succeeds once.
 Refresh secrets live in the OS credential store, never in a plaintext file.
 TLS termination remains a future story; resumable attachment upload, status,
 completion, cancellation and streamed download are implemented.
 The profile hint client uses blocking `tungstenite` over rustls and the server
 enables Axum's `ws` feature; the daemon keeps one standard-library thread per
-profile and adds no async runtime. F-025 adds no migration. F-029 raises the
-server to schema 7 and the local journal to schema 9 for resumable attachment
-transport, and message bodies and attachment bytes stay unencrypted (S4-R7).
-Native server
-acceptance is Linux-only for now; macOS and Windows are cross-checked with
-Clippy and their native acceptance, including WebSocket sockets, is deferred to
-F-065.
+profile and adds no async runtime. Message bodies and attachment bytes stay
+unencrypted (S4-R7).
+The
+server is tested on Linux and macOS; Windows is not supported yet.
 `postquay tui` reads bounded
 operator snapshots from the running local daemon and applies explicit keyboard
 actions: create a channel, bind a workspace, start or stop a channel, and pause
 or resume local scheduling. It never changes agent session identity. A stale,
 overflowing or uncertain view blocks mutations until a refresh reconciles it;
 detach and refresh stay responsive. The live terminal is rejected inside an
-approved agent session. Linux controls are implemented; macOS and Windows
-terminal integration is deferred to F-065.
+approved agent session. It works on Linux and macOS; Windows is not supported
+yet.
 "
 }
 
@@ -6366,6 +6701,121 @@ mod tests {
         assert_eq!(service_exit_code("legacy_conflict"), 6);
         assert_eq!(service_exit_code("legacy_role_map_conflict"), 2);
         assert_eq!(service_exit_code("legacy_not_isolated"), 2);
+    }
+
+    #[test]
+    fn a_flag_is_given_once_and_never_taken_for_a_value() {
+        let words = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
+        for refused in [
+            "serve --config --check-config",
+            "skills install --host --json",
+            "agent wait --timeout 10 --timeout 20 --json",
+            "agent inbox --json --json",
+            "queue list --channel --json",
+            "wake status --json --json",
+            "channel create one --agent web --team-open --team-open",
+            "session launch --ttl 5 --ttl 6 -- true",
+        ] {
+            let session = refused.starts_with("agent");
+            let routed = route(&words(refused), session);
+            assert!(matches!(routed, Route::Failure(_)), "{refused}");
+        }
+        assert!(flags_are_clear(&words(
+            "configure --launcher-arg --json --launcher-arg --json --json"
+        )));
+        // `parse_launch` slices before `--`, so child flags after `--` stay
+        // valid while raw `flags_are_clear` rejects literal `--` (CLI55-001).
+        assert!(!flags_are_clear(&words("--ttl 5 -- tool --ttl --ttl")));
+        assert!(!matches!(
+            route(
+                &words(
+                    "session launch --binding 11111111-0000-4000-8000-000000000001 --ttl 5 -- tool --ttl --ttl"
+                ),
+                false
+            ),
+            Route::Failure(_)
+        ));
+    }
+
+    /// What a command cannot do is refused rather than left out.
+    #[test]
+    fn an_argument_that_has_no_effect_is_refused() {
+        let words = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
+        for (line, code) in [
+            (
+                "channel create one --agent web --team-open",
+                "invalid_request",
+            ),
+            ("here --local --profile ops", "invalid_request"),
+            (
+                "server approve ID --organisation other",
+                "unsupported_command",
+            ),
+            ("agent thread --json --json", "unsupported_command"),
+            ("agent receipt --json --json", "unsupported_command"),
+            ("agent --json thread --json", "unsupported_command"),
+            ("agent effect bogus --stdin --json", "unsupported_command"),
+            ("agent effect record --json", "stdin_required"),
+            (
+                "agent resolve --stdin --extra --json",
+                "unsupported_command",
+            ),
+            ("agent resolve --json", "stdin_required"),
+            ("agent transition --json", "stdin_required"),
+            ("agent send --stdin", "json_required"),
+            ("run", "missing_command"),
+            ("agent resolve --bogus --json", "unsupported_command"),
+            ("agent effect record --bogus --json", "unsupported_command"),
+        ] {
+            match route(&words(line), line.starts_with("agent")) {
+                Route::Failure(error) => assert_eq!(error.code, code, "{line}"),
+                _ => panic!("{line} is accepted"),
+            }
+        }
+        for line in [
+            "channel create one --agent web --team-open --profile ops",
+            "here --local",
+            "wake configure --binding 00000000-0000-4000-8000-000000000001 --disable",
+        ] {
+            let routed = route(&words(line), false);
+            assert!(!matches!(routed, Route::Failure(_)), "{line}");
+        }
+    }
+
+    #[test]
+    fn help_is_found_for_commands_of_three_words() {
+        let words = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
+        for command in ["server key create", "legacy cutover plan", "queue list"] {
+            let asked = asked_for_help(&words(&format!("{command} --help")));
+            assert_eq!(asked.as_deref(), Some(command));
+        }
+        assert_eq!(asked_for_help(&words("run claude chat --help")), None);
+        assert!(wants_json(&words("doctor --json")));
+        assert!(!wants_json(&words("run my-tool --json")));
+        assert!(!wants_json(&words("session launch -- tool --json")));
+        // What the guide shows for a wake.
+        let guide = "configure --binding 11111111-0000-4000-8000-000000000001 --enable --host codex \
+                     --launcher /opt/postquay --launcher-arg session --launcher-arg launch \
+                     --launcher-arg --binding --launcher-arg UUID --launcher-arg -- \
+                     --launcher-arg codex --launcher-arg exec --launcher-arg PROMPT --yes --json";
+        match route_wake(&words(guide)) {
+            Route::Wake(WakeCommand::Configure { launcher_args, .. }) => assert_eq!(
+                launcher_args,
+                words("session launch --binding UUID -- codex exec PROMPT")
+            ),
+            _ => panic!("the guide's command is understood"),
+        }
+        // The launcher's own words, and one of ours after them.
+        assert!(!wants_json(&words("wake configure --launcher-arg --json")));
+        assert!(wants_json(&words(
+            "wake configure --launcher-arg -- --json"
+        )));
+        assert!(!flags_are_clear(&words(
+            "--launcher-arg -- --yes --launcher-arg --yes --yes"
+        )));
+        assert!(flags_are_clear(&words(
+            "--launcher-arg --json --launcher-arg --json --json"
+        )));
     }
 
     #[test]
@@ -6555,6 +7005,73 @@ mod tests {
     }
 
     #[test]
+    fn an_override_preview_names_what_it_moves() {
+        let id = "00000000-0000-4000-8000-0000000000e1";
+        let start = ["coordination", "override-preview", "--profile", "ops"];
+        let command =
+            |more: &[&str]| args(&[&start[..], &["--channel", "c", "--json"], more].concat());
+        let full = command(&["--target", id, "--work", id, "--duty", id, "--work", id]);
+        match route(&full, false) {
+            Route::CoordinationOverridePreview { work, duties, .. } => {
+                assert_eq!((work.len(), duties.len()), (2, 1));
+            }
+            _ => panic!("the command is known"),
+        }
+        for (wrong, code) in [
+            (command(&["--target", id]), "invalid_payload"),
+            (command(&["--target", id, "--work"]), "invalid_payload"),
+            (command(&["--include-coordinator"]), "unsupported_command"),
+        ] {
+            match route(&wrong, false) {
+                Route::Failure(error) => assert_eq!(error.code, code, "{wrong:?}"),
+                _ => panic!("{wrong:?}"),
+            }
+        }
+        match route(&full, true) {
+            Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
+            _ => panic!("an agent may not"),
+        }
+    }
+
+    #[test]
+    fn flags_that_mean_nothing_or_contradict_each_other_are_refused() {
+        for (line, code) in [
+            (
+                "legacy inventory --share --channel-id --json",
+                "invalid_request",
+            ),
+            ("legacy status --out /tmp/x --json", "unsupported_command"),
+            (
+                "legacy detach --channel c --out /tmp/x --json",
+                "unsupported_command",
+            ),
+            (
+                "skills plan --host codex --force --json",
+                "unsupported_command",
+            ),
+            ("agent send --stdin --stdin --json", "unsupported_command"),
+            ("agent send --stdin --json --json", "unsupported_command"),
+            (
+                "history policy --channel c --scope local --enable --interval off --json",
+                "invalid_request",
+            ),
+        ] {
+            match route(&args(&line.split(' ').collect::<Vec<_>>()), false) {
+                Route::Failure(error) => assert_eq!(error.code, code, "{line}"),
+                _ => panic!("accepted: {line}"),
+            }
+        }
+        for line in [
+            "legacy status --json",
+            "skills plan --host codex --json",
+            "history policy --channel c --scope local --disable --interval off --json",
+        ] {
+            let route = route(&args(&line.split(' ').collect::<Vec<_>>()), false);
+            assert!(!matches!(route, Route::Failure(_)), "{line}");
+        }
+    }
+
+    #[test]
     fn terminal_flags_are_parsed_and_conflicting_duplicates_are_refused() {
         match route(&args(&["tui"]), false) {
             Route::Tui(flags) => {
@@ -6608,7 +7125,7 @@ mod tests {
     fn routes_serve_with_a_config_path() {
         match route(&args(&["serve", "--config", "/tmp/server.toml"]), false) {
             Route::Serve { config, check } => {
-                assert_eq!(config, "/tmp/server.toml");
+                assert_eq!(config.as_deref(), Some("/tmp/server.toml"));
                 assert!(!check);
             }
             _ => panic!("expected the serve route"),
@@ -6619,7 +7136,7 @@ mod tests {
         ] {
             match route(&args(values), false) {
                 Route::Serve { config, check } => {
-                    assert_eq!(config, "/tmp/server.toml", "{values:?}");
+                    assert_eq!(config.as_deref(), Some("/tmp/server.toml"), "{values:?}");
                     assert!(check, "{values:?}");
                 }
                 _ => panic!("expected the check-config route for {values:?}"),
@@ -6628,10 +7145,13 @@ mod tests {
     }
 
     #[test]
-    fn serve_without_a_config_or_with_extra_options_fails_closed() {
+    fn serve_needs_no_config_and_refuses_extra_options() {
         match route(&args(&["serve"]), false) {
-            Route::Failure(error) => assert_eq!(error.code, "missing_config"),
-            _ => panic!("expected missing_config"),
+            Route::Serve { config, check } => {
+                assert_eq!(config, None, "the usual places are searched");
+                assert!(!check);
+            }
+            _ => panic!("expected the serve route"),
         }
         for values in [
             &["serve", "--config"][..],
@@ -6716,8 +7236,8 @@ mod tests {
                 _ => panic!("expected invalid_payload for {command}"),
             }
             match route(&args(&["queue", command, &operation_id]), false) {
-                Route::Failure(error) => assert_eq!(error.code, "unsupported_command"),
-                _ => panic!("expected unsupported_command for {command}"),
+                Route::Failure(error) => assert_eq!(error.code, "json_required"),
+                _ => panic!("expected json_required for {command}"),
             }
         }
     }
@@ -6819,25 +7339,59 @@ mod tests {
     }
 
     #[test]
+    fn printed_json_cannot_control_the_terminal() {
+        let value = json!({"name": "a\u{9b}2J\u{7f}\u{202e}b\nc é"});
+        for text in [value.to_string(), format!("{value:#}")] {
+            let printed = printable(&text);
+            assert!(!printed.contains(['\u{9b}', '\u{7f}', '\u{202e}']));
+            let read: serde_json::Value = serde_json::from_str(&printed).expect("JSON");
+            assert_eq!(read, value, "a program reads the same");
+        }
+    }
+
+    #[test]
     fn a_client_timeout_explains_background_completion_and_how_to_check() {
-        let create = service_error_body(service::ServiceError::ClientTimeout(
-            "channel_create_remote".into(),
-        ));
+        let late = |command: &str| {
+            service_error_body(service::ServiceError::ClientTimeout {
+                command: command.into(),
+                operation_id: Some("op-1".into()),
+            })
+        };
+        let claim = late("claim");
+        assert_eq!(claim.operation_id.as_deref(), Some("op-1"));
+        for change in [
+            "claim",
+            "send",
+            "channel_leave",
+            "bind",
+            "queue_discard",
+            "something_new",
+        ] {
+            let error = late(change);
+            assert!(error.description.contains("may still"), "{change}");
+            assert_eq!(
+                error.details.unwrap()["may_have_happened"],
+                true,
+                "{change}"
+            );
+        }
+        for read in ["profile_list", "status", "history_preview", "inbox"] {
+            assert!(late(read).details.is_none(), "{read}");
+        }
+        let create = late("channel_create_remote");
         assert_eq!(create.code, "remote_unavailable");
         assert_eq!(create.exit_code(), 4);
         assert!(create.description.contains("complete in the background"));
         assert!(create.description.contains("postquay channel list --all"));
 
-        let logout = service_error_body(service::ServiceError::ClientTimeout(
-            "profile_logout".into(),
-        ));
+        let logout = late("profile_logout");
         assert_eq!(logout.code, "remote_unavailable");
         assert_eq!(logout.exit_code(), 4);
         assert!(logout.description.contains("complete in the background"));
         assert!(logout.description.contains("postquay profile list --all"));
 
         // A remote read has nothing to finish in the background.
-        let list = service_error_body(service::ServiceError::ClientTimeout("channel_list".into()));
+        let list = late("channel_list");
         assert_eq!(list.code, "remote_unavailable");
         assert_eq!(list.exit_code(), 4);
         assert!(!list.description.contains("complete in the background"));
@@ -6870,13 +7424,55 @@ mod tests {
         ));
         assert!(matches!(
             route(&args(&["job", "status", "not-a-uuid", "--json"]), false),
-            Route::Failure(error) if error.code == "json_required"
+            Route::Failure(error) if error.code == "invalid_payload"
         ));
         assert!(matches!(
             route(&args(&["job", "status", id, "--json"]), true),
             Route::Failure(error) if error.code == "operator_forbidden"
         ));
         assert!(help().contains("postquay job status JOB_ID [--profile NAME] --json"));
+    }
+
+    #[test]
+    fn a_policy_can_be_updated_and_a_local_one_takes_no_server_options() {
+        let policy = |rest: &str| {
+            let words = format!("history policy --channel pilot {rest} --json");
+            route(&args(&words.split(' ').collect::<Vec<_>>()), false)
+        };
+        assert!(matches!(
+            policy("--scope server --profile eng --update --older-than 30d --confirm X"),
+            Route::History(HistoryCommand::Policy { update: true, .. })
+        ));
+        for refused in [
+            "--scope local --update --older-than 30d",
+            "--scope local --enable --older-than 30d --expires-in 30",
+            "--scope local --enable --older-than 30d --confirm X",
+            "--scope server --profile eng --update --enable --older-than 30d --confirm X",
+        ] {
+            assert!(matches!(policy(refused), Route::Failure(_)), "{refused}");
+        }
+        for family in ["history", "wake"] {
+            assert!(matches!(
+                route(&args(&[family]), false),
+                Route::Failure(error) if error.code == "missing_command"
+            ));
+        }
+    }
+
+    /// A server is not trusted with the terminal of the person who reads this.
+    #[test]
+    fn a_refusal_cannot_control_the_terminal() {
+        let told = explain(&serde_json::json!({
+            "ok": false,
+            "error": {"code": "bad\u{1b}[2J", "description": "a\u{1b}]0;title\u{7}b",
+                      "details": {"name": "c\u{9b}31md"}},
+        }));
+        let escapes = |text: &str| {
+            text.chars()
+                .any(|character| character.is_control() && character != '\n')
+        };
+        assert!(!escapes(&told), "{told:?}");
+        assert!(!escapes(&shown("\u{1b}[1mname")));
     }
 
     #[test]
@@ -7484,5 +8080,495 @@ mod tests {
             Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
             _ => panic!("expected operator_forbidden"),
         }
+    }
+
+    #[test]
+    fn every_command_explains_itself() {
+        let ask = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            route(&args, false)
+        };
+        for line in [
+            "here --help",
+            "server -h",
+            "channel leave --help",
+            "self update --help",
+        ] {
+            let Route::CommandHelp(command) = ask(line) else {
+                panic!("{line} has no help");
+            };
+            let shown = command_help(&command);
+            for usage in shown.lines().filter(|line| line.starts_with("  postquay")) {
+                assert!(
+                    usage.starts_with(&format!("  postquay {command}")),
+                    "{usage}"
+                );
+            }
+        }
+        assert!(!command_help("server").contains("postquay serve ["));
+        assert!(short_help().contains("postquay here") && short_help().lines().count() < 40);
+        assert!(matches!(ask("run claude --help"), Route::Run { .. }));
+        assert!(matches!(ask("nothing --help"), Route::Failure(_)));
+    }
+
+    #[test]
+    fn a_refusal_reads_as_a_sentence_for_a_person() {
+        let error = ErrorBody::new("pending_work", false, "Work is waiting.")
+            .with_operation_id("op-1")
+            .with_details(json!({"queued": 2, "approval_url": "https://a.test"}));
+        let envelope = Envelope::failure(domain::request_id(), error).to_json();
+        assert_eq!(
+            explain(&envelope),
+            "Work is waiting. (pending_work)\nOperation: op-1\nqueued: 2"
+        );
+    }
+
+    #[test]
+    fn an_agent_session_cannot_change_computers_or_owners() {
+        for values in [
+            &["device", "list"][..],
+            &["agent", "rename", "infra", "ops"],
+            &["agent", "assign", "infra", "sam"],
+        ] {
+            assert!(
+                matches!(
+                    route(&args(values), true),
+                    Route::Failure(error) if error.code == "operator_forbidden"
+                ),
+                "{values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_flag_is_given_once_and_never_swallows_the_next_one() {
+        let parse = |values: &[&str]| parse_command_args(&args(values), &["profile"], &["json"]);
+        assert!(parse(&["--profile", "ops", "--json"]).is_ok());
+        assert!(parse(&["--profile", "--json"]).is_err());
+        assert!(parse(&["--profile", "ops", "--profile", "dev"]).is_err());
+    }
+
+    #[test]
+    fn every_error_exits_the_same_way_wherever_it_was_found() {
+        for error in [
+            ErrorBody::release_replay(),
+            ErrorBody::confirmation_required(),
+        ] {
+            assert_eq!(service_exit_code(error.code), error.exit_code());
+        }
+        for (code, exit) in [
+            ("being_sent", 4),
+            ("download_failed", 4),
+            ("upload_offset_mismatch", 6),
+            ("ambiguous_profile", 3),
+            ("update_health_failed", 8),
+        ] {
+            assert_eq!(service_exit_code(code), exit, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_busy_server_does_not_end_a_connect_for_good() {
+        for code in ["queue_full", "shutdown_timeout", "internal_error"] {
+            let error = auth_server_error(503, &serde_json::json!({"error": {"code": code}}));
+            assert!(error.retryable, "{code}");
+            assert_eq!(error.exit_code(), 4, "{code}");
+        }
+        // A proxy in front of a server that restarts answers with nothing.
+        for (status, again) in [(502, true), (503, true), (504, true), (404, false)] {
+            let error = auth_server_error(status, &serde_json::Value::Null);
+            assert_eq!(error.retryable, again, "{status}");
+        }
+        let odd = auth_server_error(400, &serde_json::json!({"error": {"code": "other"}}));
+        assert_eq!((odd.code, odd.retryable), ("invalid_response", false));
+    }
+
+    #[test]
+    fn confirmation_required_descriptions_and_sanitized_notes() {
+        let generic = ClientError::ConfirmationRequired.to_error_body();
+        assert!(!generic.description.contains("Saving a profile"));
+        assert!(generic.description.contains("--yes"));
+        let dirty = "ok\rfake\u{202e}notes";
+        let clean = crate::tui::sanitize_lines(dirty, usize::MAX).0;
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn route_coordination_accepts_permuted_flags_and_requires_json() {
+        let holder = "00000000-0000-4000-8000-000000000001";
+        let preview = "00000000-0000-4000-8000-000000000002";
+        // CLI38-003: duty create accepts permuted flags and optional --holder.
+        let duty_args: Vec<String> = [
+            "duty",
+            "create",
+            "--channel",
+            "cleanroom",
+            "--name",
+            "review",
+            "--holder",
+            holder,
+            "--profile",
+            "engineering",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&duty_args) {
+            Route::CoordinationDutyCreate {
+                profile,
+                channel,
+                name,
+                holder: got_holder,
+            } => {
+                assert_eq!(profile, "engineering");
+                assert_eq!(channel, "cleanroom");
+                assert_eq!(name, "review");
+                assert_eq!(got_holder.as_deref(), Some(holder));
+            }
+            _ => panic!("expected CoordinationDutyCreate"),
+        }
+        // Missing --json returns json_required instead of unsupported_command.
+        let no_json: Vec<String> = [
+            "duty",
+            "create",
+            "--profile",
+            "engineering",
+            "--channel",
+            "cleanroom",
+            "--name",
+            "review",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&no_json) {
+            Route::Failure(err) => assert_eq!(err.code, "json_required"),
+            _ => panic!("expected json_required"),
+        }
+        // CLI38-003: override accepts permuted flags including --reconcile-required anywhere.
+        let ov_args: Vec<String> = [
+            "override",
+            "--reconcile-required",
+            "--confirm",
+            "OVERRIDE cleanroom 00000000",
+            "--reason",
+            "handover",
+            "--preview",
+            preview,
+            "--channel",
+            "cleanroom",
+            "--profile",
+            "engineering",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&ov_args) {
+            Route::CoordinationOverride {
+                profile,
+                channel,
+                preview_id,
+                reason,
+                confirm,
+                reconcile_required,
+            } => {
+                assert_eq!(profile, "engineering");
+                assert_eq!(channel, "cleanroom");
+                assert_eq!(preview_id, preview);
+                assert_eq!(reason, "handover");
+                assert_eq!(confirm, "OVERRIDE cleanroom 00000000");
+                assert!(reconcile_required);
+            }
+            _ => panic!("expected CoordinationOverride"),
+        }
+        // Invalid preview UUID returns invalid_payload.
+        let bad_ov: Vec<String> = [
+            "override",
+            "--profile",
+            "engineering",
+            "--channel",
+            "cleanroom",
+            "--preview",
+            "not-a-uuid",
+            "--reason",
+            "r",
+            "--confirm",
+            "c",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&bad_ov) {
+            Route::Failure(err) => assert_eq!(err.code, "invalid_payload"),
+            _ => panic!("expected invalid_payload"),
+        }
+
+        // CLI39-001: override-preview rejects flag-value smuggling across
+        // `--work`/`--duty`, returns `json_required` when `--json` is omitted,
+        // rejects `--work --json`, and accepts repeated/permuted flags.
+        let smuggled: Vec<String> = [
+            "override-preview",
+            "--profile",
+            "--work",
+            holder,
+            "prod",
+            "--channel",
+            "ops",
+            "--target",
+            preview,
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&smuggled) {
+            Route::Failure(err) => assert_eq!(err.code, "unsupported_command"),
+            _ => panic!("expected unsupported_command for smuggled --profile value"),
+        }
+        let smuggled_flag_value: Vec<String> = [
+            "override-preview",
+            "--profile",
+            "--include-coordinator",
+            "--channel",
+            "ops",
+            "--target",
+            preview,
+            "--work",
+            holder,
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&smuggled_flag_value) {
+            Route::Failure(err) => assert_eq!(err.code, "unsupported_command"),
+            _ => panic!("expected unsupported_command when --profile value starts with --"),
+        }
+        let preview_no_json: Vec<String> = [
+            "override-preview",
+            "--profile",
+            "ops",
+            "--channel",
+            "cleanroom",
+            "--target",
+            preview,
+            "--include-coordinator",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&preview_no_json) {
+            Route::Failure(err) => assert_eq!(err.code, "json_required"),
+            _ => panic!("expected json_required for override-preview without --json"),
+        }
+        let work_flag_val: Vec<String> = [
+            "override-preview",
+            "--profile",
+            "ops",
+            "--channel",
+            "cleanroom",
+            "--target",
+            preview,
+            "--work",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&work_flag_val) {
+            Route::Failure(err) => assert_eq!(err.code, "unsupported_command"),
+            _ => panic!("expected unsupported_command for --work --json"),
+        }
+        let valid_preview: Vec<String> = [
+            "override-preview",
+            "--work",
+            holder,
+            "--duty",
+            preview,
+            "--channel",
+            "cleanroom",
+            "--target",
+            preview,
+            "--profile",
+            "ops",
+            "--work",
+            preview,
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&valid_preview) {
+            Route::CoordinationOverridePreview {
+                profile,
+                channel,
+                target,
+                work,
+                duties,
+                ..
+            } => {
+                assert_eq!(profile, "ops");
+                assert_eq!(channel, "cleanroom");
+                assert_eq!(target, preview);
+                assert_eq!(work, vec![holder.to_owned(), preview.to_owned()]);
+                assert_eq!(duties, vec![preview.to_owned()]);
+            }
+            _ => panic!("expected CoordinationOverridePreview"),
+        }
+    }
+
+    #[test]
+    fn cycle44_job_history_and_queue_flag_order_and_missing_ids() {
+        let id = "00000000-0000-4000-8000-0000000000f1";
+
+        // 1. Missing ID with --json must never falsely report json_required.
+        for (label, route) in [
+            (
+                "job status --json",
+                route_job(&["status".into(), "--json".into()]),
+            ),
+            (
+                "history status --json",
+                route_history(&["status".into(), "--json".into()]),
+            ),
+            (
+                "history cancel --json",
+                route_history(&["cancel".into(), "--json".into()]),
+            ),
+        ] {
+            match route {
+                Route::Failure(err) => assert_eq!(
+                    err.code, "unsupported_command",
+                    "{label} must not return json_required"
+                ),
+                _ => panic!("{label}: expected Failure"),
+            }
+        }
+
+        // 2. Permuted --profile / --json before JOB_ID must route cleanly.
+        assert!(matches!(
+            route_job(&[
+                "status".into(),
+                "--profile".into(),
+                "eng".into(),
+                id.into(),
+                "--json".into(),
+            ]),
+            Route::Job(JobCommand::Status {
+                profile: Some(ref p),
+                ref job_id,
+            }) if p == "eng" && job_id == id
+        ));
+        assert!(matches!(
+            route_history(&[
+                "status".into(),
+                "--profile".into(),
+                "eng".into(),
+                id.into(),
+                "--json".into(),
+            ]),
+            Route::History(HistoryCommand::Status {
+                profile: Some(ref p),
+                ref job_id,
+            }) if p == "eng" && job_id == id
+        ));
+        assert!(matches!(
+            route_history(&[
+                "cancel".into(),
+                "--profile".into(),
+                "eng".into(),
+                id.into(),
+                "--json".into(),
+            ]),
+            Route::History(HistoryCommand::Cancel {
+                profile: Some(ref p),
+                ref job_id,
+            }) if p == "eng" && job_id == id
+        ));
+
+        // 3. queue discard/resubmit without --json must return json_required,
+        //    and --json before operation_id must route cleanly.
+        for op in ["discard", "resubmit"] {
+            match route_queue(&[op.into(), id.into()]) {
+                Route::Failure(err) => assert_eq!(err.code, "json_required", "queue {op}"),
+                _ => panic!("queue {op}: expected json_required"),
+            }
+        }
+        assert!(matches!(
+            route_queue(&["discard".into(), "--json".into(), id.into()]),
+            Route::QueueDiscard(ref op_id) if op_id == id
+        ));
+        assert!(matches!(
+            route_queue(&["resubmit".into(), "--json".into(), id.into()]),
+            Route::QueueResubmit(ref op_id) if op_id == id
+        ));
+    }
+
+    #[test]
+    fn cycle45_wake_status_rejects_binding_with_profile() {
+        let id = "00000000-0000-4000-8000-000000000099";
+        match route_wake(&[
+            "status".into(),
+            "--binding".into(),
+            id.into(),
+            "--profile".into(),
+            "eng".into(),
+            "--json".into(),
+        ]) {
+            Route::Failure(err) => assert_eq!(
+                err.code, "invalid_request",
+                "wake status --binding --profile must fail with invalid_request"
+            ),
+            _ => panic!("expected invalid_request"),
+        }
+    }
+
+    #[test]
+    fn cycle55_cli_flags_and_wants_json_handle_double_dash() {
+        let words = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
+        let binding = "00000000-0000-4000-8000-000000000001";
+
+        // Six hand-written routers must fail closed with unsupported_command
+        // whenever literal `--` follows a value flag or stands alone.
+        for line in [
+            "queue list --channel -- --profile --json --json",
+            "queue list -- --json",
+            &format!(
+                "wake configure --binding {binding} --enable --host -- --launcher --yes --yes --enable --json --json"
+            ),
+            "skills plan --host -- --project --force --json",
+            "history preview --channel -- --scope local --before --json --json",
+            "legacy attach --share -- --role OWNER --channel c --map --json --json",
+            "serve --config -- --check-config",
+        ] {
+            let argv = words(line);
+            assert!(!flags_are_clear(&argv[1..]), "flags_are_clear: {line}");
+            match route(&argv, false) {
+                Route::Failure(err) => assert_eq!(err.code, "unsupported_command", "{line}"),
+                _ => panic!("expected unsupported_command for `{line}`"),
+            }
+        }
+
+        // `--launcher-arg --` followed by `--json` on `wake configure` still works.
+        let wake_ok = words(&format!(
+            "wake configure --binding {binding} --enable --host codex --launcher /opt/postquay --launcher-arg -- --yes --json"
+        ));
+        assert!(flags_are_clear(&wake_ok[1..]));
+        assert!(wants_json(&wake_ok));
+        assert!(matches!(
+            route(&wake_ok, false),
+            Route::Wake(WakeCommand::Configure { .. })
+        ));
+
+        // `wants_json` stops at `--` only for `session launch`, not other commands.
+        assert!(!wants_json(&words(&format!(
+            "session launch --binding {binding} -- tool --json"
+        ))));
+        assert!(wants_json(&words("queue list --channel -- --json")));
+        assert!(wants_json(&words("channel create foo --agent -- --json")));
     }
 }

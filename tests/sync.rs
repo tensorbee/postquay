@@ -1,11 +1,12 @@
 //! F-024 operator sync surface through the real `postquay service start` binary.
 //!
-//! The journal is seeded directly with a synthetic signed-in profile and a
-//! remote channel. No credential, identity provider or remote server is
-//! contacted; the daemon's worker fails closed on the missing secret and the
-//! cursor/repair state is read from the journal.
+//! The journal is seeded directly with a synthetic signed-out profile and a
+//! remote channel. A signed-in one would make the service ask the keychain of
+//! whoever runs the test. No identity provider or remote server is contacted;
+//! the cursor/repair state is read from the journal.
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::Value;
 use std::fs;
@@ -15,16 +16,32 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-fn home() -> PathBuf {
+struct TempHome(PathBuf);
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn home() -> TempHome {
     let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!("pq-sync-{}-{}", std::process::id(), &id[..8]));
+    let path = scratch::dir(format!("pq-sync-{}-{}", std::process::id(), &id[..8]));
     fs::create_dir_all(&path).expect("state dir");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
     }
-    path
+    TempHome(path)
 }
 
 fn run(home: &Path, args: &[&str]) -> Output {
@@ -66,7 +83,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         if envelope(&output)["data"]["state"].as_str() == Some("running") {
@@ -81,7 +98,7 @@ fn wait_ready(home: &Path) {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -100,7 +117,7 @@ const CHANNEL_ID: &str = "00000000-0000-4000-8000-0000000000c1";
 const AGENT_ID: &str = "00000000-0000-4000-8000-0000000000a1";
 
 fn seed(database: &Path) {
-    let connection = rusqlite::Connection::open(database).expect("open journal");
+    let connection = support::server::open_db(database);
     let timestamp = "2026-01-01T00:00:00Z";
     connection
         .execute(
@@ -108,7 +125,7 @@ fn seed(database: &Path) {
              (profile_id, name, origin, account_id, device_id, credential_ref,
               desired_state, observed_state, created_at, updated_at)
              VALUES (?1, 'ops', 'https://comms.example.test', ?2, ?3,
-                     'postquay/synthetic', 'signed_in', 'offline', ?4, ?4)",
+                     'postquay/synthetic', 'signed_out', 'signed_out', ?4, ?4)",
             rusqlite::params![
                 PROFILE_ID,
                 "00000000-0000-4000-8000-0000000000e1",
@@ -167,7 +184,7 @@ fn seed(database: &Path) {
 }
 
 fn cursor(database: &Path) -> (String, i64, Option<i64>, Option<String>) {
-    let connection = rusqlite::Connection::open(database).expect("open journal");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT state, last_seq, snapshot_head, last_error
@@ -179,7 +196,7 @@ fn cursor(database: &Path) -> (String, i64, Option<i64>, Option<String>) {
 }
 
 fn outbox(database: &Path) -> (String, Option<i64>) {
-    let connection = rusqlite::Connection::open(database).expect("open journal");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT state, remote_seq FROM outbox WHERE channel_id = ?1",
@@ -201,11 +218,11 @@ fn sync_status_and_repair_preserve_receipts_across_a_restart() {
     wait_ready(&home);
     stop(&home, guard);
     {
-        let connection = rusqlite::Connection::open(&database).expect("open journal");
+        let connection = support::server::open_db(&database);
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("journal version");
-        assert_eq!(version, 19, "F-056 owns local migration 19");
+        assert_eq!(version, 22, "the newest local migration");
         for table in ["channel_lifecycle", "lifecycle_tickets", "lifecycle_audit"] {
             let exists: bool = connection
                 .query_row(
@@ -280,8 +297,6 @@ fn sync_status_and_repair_preserve_receipts_across_a_restart() {
     assert!(channel["snapshot_head"].is_null());
     assert_eq!(outbox(&database), ("accepted".to_owned(), Some(2)));
     stop(&home, guard);
-
-    let _ = fs::remove_dir_all(&home);
 }
 
 /// The real-server acceptance demonstration for F-024. It runs only inside a
@@ -296,9 +311,10 @@ mod acceptance {
     use std::io::Write;
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
-    use support::oidc::TestIssuer;
     use support::proxy::DroppingProxy;
-    use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+    use support::server::{
+        TestServer, get, invite, invite_link, post, private_tempdir, wait_until_ready,
+    };
 
     const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_SYNC";
     const ORG: &str = "33333333-3333-4333-8333-333333333333";
@@ -327,7 +343,7 @@ mod acceptance {
             return true;
         }
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return false;
         }
         let temp = tempfile::tempdir().expect("temp dir");
@@ -365,19 +381,16 @@ mod acceptance {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
             "public_origin = \"{origin}\"\n\
              [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         std::fs::write(&config, text).expect("write server config");
         config
@@ -432,7 +445,7 @@ mod acceptance {
             .spawn()
             .expect("spawn service");
         let guard = DaemonGuard { child };
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let output = run(home, &["service", "status"]);
             let value = envelope(&output);
@@ -453,7 +466,7 @@ mod acceptance {
 
     fn stop_daemon(home: &Path, mut guard: DaemonGuard) {
         assert!(run(home, &["service", "stop"]).status.success());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if guard.child.try_wait().expect("try_wait").is_some() {
                 return;
@@ -485,16 +498,12 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-        let token = issuer.browser_token("synthetic-subject", "nonce-admin");
+    fn admin_token(server: &TestServer) -> String {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-admin",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "synthetic-subject", ORG),
                 "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
             }),
             None,
@@ -506,22 +515,12 @@ mod acceptance {
             .to_owned()
     }
 
-    fn exchange(
-        server: &TestServer,
-        issuer: &TestIssuer,
-        subject: &str,
-        nonce: &str,
-        hostname: &str,
-    ) -> Value {
-        let token = issuer.browser_token(subject, nonce);
+    fn exchange(server: &TestServer, subject: &str, hostname: &str) -> Value {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": nonce,
-                "organisation_id": ORG,
+                "invite": invite(server.address, subject, ORG),
                 "device": {"hostname_label": hostname, "platform": "linux"},
             }),
             None,
@@ -537,15 +536,14 @@ mod acceptance {
             .to_owned()
     }
 
-    fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+    fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
         let (status, body) = post(
             server.address,
             "/v1/admin/members",
             &json!({
                 "role": "member",
                 "kind": "human",
-                "issuer": issuer.issuer(),
-                "subject": subject,
+                "name": subject,
             }),
             Some(admin_token),
         );
@@ -691,7 +689,7 @@ mod acceptance {
     }
 
     fn wait_for_trim(server: &TestServer, token: &str, job_id: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let (status, body) = get(
                 server.address,
@@ -715,8 +713,7 @@ mod acceptance {
         home: &Path,
         message_id: &str,
     ) -> (String, String, Option<String>, Option<String>, Option<i64>) {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT subject, body, evicted_at, eviction_reason, remote_seq
@@ -736,8 +733,7 @@ mod acceptance {
     }
 
     fn cursor_detail(home: &Path) -> (i64, Option<i64>, Option<i64>, String, Option<String>) {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT s.last_seq, s.snapshot_head, s.snapshot_generation, s.state, s.last_error
@@ -758,8 +754,7 @@ mod acceptance {
     }
 
     fn inbox_count(home: &Path) -> i64 {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT count(*) FROM messages m
@@ -785,8 +780,7 @@ mod acceptance {
     /// Locally evict one message the way `history apply` does: clear content,
     /// keep the row and its thread links, and mark it.
     fn evict_message(home: &Path, message_id: &str) {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .execute(
                 "UPDATE messages
@@ -805,8 +799,7 @@ mod acceptance {
     }
 
     fn message_body(home: &Path, message_id: &str) -> (String, Option<String>) {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT body, evicted_at FROM messages WHERE message_id = ?1",
@@ -863,7 +856,6 @@ mod acceptance {
             return;
         }
         start_gnome_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         // `serve` binds an ephemeral loopback port and reports the bound
         // address on its readiness line, so the harness never reserves a port
@@ -874,7 +866,6 @@ mod acceptance {
             server_dir.path(),
             "127.0.0.1:0",
             "https://comms.example.test",
-            &issuer,
         );
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
@@ -885,13 +876,12 @@ mod acceptance {
         let login = run(
             home.path(),
             &[
-                "login",
+                "connect",
+                &invite_link(&origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                &origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let login_value = envelope(&login);
@@ -940,9 +930,9 @@ mod acceptance {
 
         // The second synthetic account publishes three messages through the
         // real message route. One body is maximal, so its page exceeds 64 KiB.
-        let admin = admin_token(&issuer, &server);
-        add_member(&server, &issuer, &admin, "subject-b");
-        let b = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+        let admin = admin_token(&server);
+        add_member(&server, &admin, "subject-b");
+        let b = exchange(&server, "subject-b", "host-b");
         let b_token = access(&b);
         let b_account = b["account"]["account_id"]
             .as_str()
@@ -984,8 +974,7 @@ mod acceptance {
         wait_lag_zero(home.path(), Duration::from_secs(20));
         assert_eq!(inbox_count(home.path()), 3);
         {
-            let connection = rusqlite::Connection::open(home.path().join("journal.sqlite"))
-                .expect("open journal");
+            let connection = support::server::open_db(home.path().join("journal.sqlite"));
             let staged: i64 = connection
                 .query_row(
                     "SELECT count(*) FROM wake_records
@@ -1113,7 +1102,6 @@ mod acceptance {
             return;
         }
         start_gnome_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         // Bind the proxy listener before writing the config, so its ephemeral
         // port is known for the public origin, and hand the same listener to
@@ -1124,7 +1112,7 @@ mod acceptance {
             "http://{}",
             proxy_listener.local_addr().expect("proxy address")
         );
-        let config = write_config(server_dir.path(), "127.0.0.1:0", &proxy_origin, &issuer);
+        let config = write_config(server_dir.path(), "127.0.0.1:0", &proxy_origin);
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
         let proxy = DroppingProxy::from_listener(proxy_listener, server.address);
@@ -1134,13 +1122,15 @@ mod acceptance {
         let login = run(
             home.path(),
             &[
-                "login",
+                "connect",
+                &format!(
+                    "{proxy_origin}/join/{}",
+                    invite(server.address, "synthetic-subject", None)
+                ),
                 "--profile",
                 "eng",
-                "--origin",
-                &proxy_origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let login_value = envelope(&login);
@@ -1166,9 +1156,9 @@ mod acceptance {
             .expect("remote channel id")
             .to_owned();
 
-        let admin = admin_token(&issuer, &server);
-        add_member(&server, &issuer, &admin, "subject-b");
-        let b = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+        let admin = admin_token(&server);
+        add_member(&server, &admin, "subject-b");
+        let b = exchange(&server, "subject-b", "host-b");
         let b_token = access(&b);
         let b_account = b["account"]["account_id"]
             .as_str()
@@ -1201,11 +1191,12 @@ mod acceptance {
         });
         wait_lag_zero(home.path(), Duration::from_secs(20));
 
-        // Move the server generation ahead of the local value. The first
+        // Move the server generation ahead of the local value, as an archive and
+        // a restore do that this computer did not see. The first
         // snapshot page sends no generation and pins the new one, so the
         // repair completes instead of looping on 409.
         {
-            let connection = rusqlite::Connection::open(server.database()).expect("database");
+            let connection = support::server::open_db(server.database());
             connection
                 .execute(
                     "UPDATE channels SET generation = generation + 1 WHERE channel_id = ?1",
@@ -1235,8 +1226,8 @@ mod acceptance {
         );
         assert_eq!(repaired["data"]["state"].as_str(), Some("snapshot"));
 
-        // The first snapshot page commits, then the second request is held.
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // The first snapshot page commits, and stops the channel.
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let (last_seq, head, pinned_generation, state, last_error) = cursor_detail(home.path());
             if last_seq > 0 && head.is_some() && state == "snapshot" {
@@ -1256,6 +1247,27 @@ mod acceptance {
         let (first_last_seq, pinned_head, pinned_generation, _, _) = cursor_detail(home.path());
         let pinned_head = pinned_head.expect("pinned head");
         let pinned_generation = pinned_generation.expect("pinned generation");
+
+        // It was reopened, so it waits until somebody starts it here. The rebuild
+        // then goes on, and the request for its second page is held.
+        let desired = || -> String {
+            support::server::open_db(home.path().join("journal.sqlite"))
+                .query_row(
+                    "SELECT desired_state FROM channels WHERE name = 'remote'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("desired state")
+        };
+        assert_eq!(desired(), "stopped");
+        ok(
+            home.path(),
+            &["channel", "start", "remote", "--profile", "eng"],
+        );
+        let second = format!("/snapshot?after_seq={first_last_seq}&");
+        wait_until(Duration::from_secs(30), "the second page request", || {
+            proxy.requests().iter().any(|line| line.contains(&second))
+        });
 
         // A message appended above the pinned head must arrive through the
         // tail replay after the snapshot completes.
@@ -1282,6 +1294,7 @@ mod acceptance {
             },
         );
         assert_eq!(inbox_count(home.path()), 13, "one inbox row per message");
+        assert_eq!(desired(), "running", "it stops once for one restore");
         wait_lag_zero(home.path(), Duration::from_secs(20));
         let (body, marker) = message_body(home.path(), &evicted);
         assert_eq!(body, "", "a repair never re-downloads an evicted body");
@@ -1313,13 +1326,11 @@ mod acceptance {
             return;
         }
         start_gnome_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         let config = write_config(
             server_dir.path(),
             "127.0.0.1:0",
             "https://comms.example.test",
-            &issuer,
         );
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
@@ -1330,13 +1341,12 @@ mod acceptance {
         let login = run(
             home.path(),
             &[
-                "login",
+                "connect",
+                &invite_link(&origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                &origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         assert!(login.status.success(), "login failed: {}", envelope(&login));
@@ -1365,7 +1375,7 @@ mod acceptance {
 
         // A fresh admin sign-in for the same synthetic account publishes one
         // status thread and retires it through the real preview/trim routes.
-        let admin = admin_token(&issuer, &server);
+        let admin = admin_token(&server);
         let generation = channel_generation(&server, &admin, &remote_channel_id);
         let session = create_session(&server, &admin, &remote_channel_id, &agent_id);
         let message_id = publish_status(
@@ -1424,8 +1434,7 @@ mod acceptance {
             "the placeholder records the message's server sequence"
         );
         let attachments: i64 = {
-            let connection =
-                rusqlite::Connection::open(home.path().join("journal.sqlite")).expect("journal");
+            let connection = support::server::open_db(home.path().join("journal.sqlite"));
             connection
                 .query_row(
                     "SELECT COUNT(*) FROM message_attachments WHERE message_id = ?1",

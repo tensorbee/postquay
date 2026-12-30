@@ -16,6 +16,7 @@ use crate::server::coordination::{
 };
 use crate::server::error::AuthError;
 use crate::server::events::{self, append_in_transaction, rfc3339_utc};
+use crate::server::is_uuid;
 use crate::server::membership::require_active_member;
 use crate::server::sessions;
 use crate::server::stream::StreamHub;
@@ -23,9 +24,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::SystemTime;
-use uuid::Uuid;
 
 pub const KIND_ACCOUNT_LEAVE: &str = "account_leave";
+/// How many agent IDs fit in a receipt of 4 KiB with room to spare.
+const MAX_RECEIPT_AGENTS: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountLeaveInput {
@@ -46,11 +48,11 @@ pub struct AccountLeaveOutcome {
 }
 
 fn validate(input: &AccountLeaveInput) -> Result<(), AuthError> {
-    if Uuid::parse_str(&input.operation_id).is_err() {
+    if !is_uuid(&input.operation_id) {
         return Err(AuthError::InvalidPayload);
     }
     if let Some(target) = &input.transfer_admin_to_agent_id
-        && Uuid::parse_str(target).is_err()
+        && !is_uuid(target)
     {
         return Err(AuthError::InvalidPayload);
     }
@@ -101,9 +103,15 @@ pub fn account_leave(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        &[KIND_ACCOUNT_LEAVE],
     )? {
+        let result = crate::server::transitions::whole_result(
+            &transaction,
+            &input.channel_id,
+            &result_json,
+        )?;
         let mut outcome: AccountLeaveOutcome =
-            serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
+            serde_json::from_value(result).map_err(|_| AuthError::Internal)?;
         outcome.replayed = true;
         transaction.commit().map_err(|_| AuthError::Internal)?;
         return Ok(outcome);
@@ -214,25 +222,32 @@ pub fn account_leave(
     // Every work item held by one of the account's agents is checked before
     // anything moves. An abandoned effect is promoted first; an unresolved
     // uncertain or in-flight effect refuses the whole departure (S7-R5).
-    let work_ids: Vec<String> = {
+    // Query per active agent_id so SQLite probes `work_assignments_by_holder`
+    // directly without scanning all historical channel work items (ARCH50-002).
+    let mut work_ids: Vec<String> = Vec::new();
+    {
         let mut statement = transaction
             .prepare(
                 "SELECT work_id FROM work_assignments
                  WHERE channel_id = ?1
-                   AND holder_agent_id IN (
-                       SELECT agent_id FROM channel_memberships
-                       WHERE channel_id = ?1 AND account_id = ?2 AND state = 'active')
+                   AND holder_agent_id = ?2
+                   AND holder_agent_id IS NOT NULL
                  ORDER BY work_id",
             )
             .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map(params![&channel.channel_id, &context.account_id], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(|_| AuthError::Internal)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| AuthError::Internal)?
-    };
+        for agent_id in &agent_ids {
+            let rows = statement
+                .query_map(params![&channel.channel_id, agent_id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|_| AuthError::Internal)?;
+            for row in rows {
+                work_ids.push(row.map_err(|_| AuthError::Internal)?);
+            }
+        }
+    }
+    work_ids.sort();
+    work_ids.dedup();
     for work_id in &work_ids {
         claims::promote_abandoned_effects_for_work(
             &transaction,
@@ -250,20 +265,36 @@ pub fn account_leave(
         }
     }
 
+    for agent_id in &agent_ids {
+        if let Some((effect_id, effect_ref)) =
+            claims::unreconciled_effect_of_agent(&transaction, &channel.channel_id, agent_id)?
+        {
+            return Err(AuthError::EffectUncertain {
+                effect_id,
+                effect_ref,
+            });
+        }
+    }
+
     // Return held work and duties to unassigned with revision + 1 while the
     // memberships are still active, so a human departure never leaves work on a
     // retired agent.
-    transaction
-        .execute(
-            "UPDATE work_assignments
-             SET holder_agent_id = NULL, revision = revision + 1, updated_at = ?1
-             WHERE channel_id = ?2
-               AND holder_agent_id IN (
-                   SELECT agent_id FROM channel_memberships
-                   WHERE channel_id = ?2 AND account_id = ?3 AND state = 'active')",
-            params![&now_text, &channel.channel_id, &context.account_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
+    {
+        let mut statement = transaction
+            .prepare(
+                "UPDATE work_assignments
+                 SET holder_agent_id = NULL, revision = revision + 1, updated_at = ?1
+                 WHERE channel_id = ?2
+                   AND holder_agent_id = ?3
+                   AND holder_agent_id IS NOT NULL",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        for agent_id in &agent_ids {
+            statement
+                .execute(params![&now_text, &channel.channel_id, agent_id])
+                .map_err(|_| AuthError::Internal)?;
+        }
+    }
     transaction
         .execute(
             "UPDATE named_duties
@@ -300,6 +331,7 @@ pub fn account_leave(
             &transaction,
             context,
             &channel.channel_id,
+            Some(&holder),
             &holder,
             revision,
             new_revision,
@@ -410,7 +442,7 @@ pub fn account_leave(
         event_id: event.event_id.clone(),
         replayed: false,
     };
-    let result = json!({
+    let mut result = json!({
         "state": outcome.state,
         "account_id": outcome.account_id,
         "revoked_agents": outcome.revoked_agents,
@@ -419,6 +451,11 @@ pub fn account_leave(
         "event_id": outcome.event_id,
         "replayed": false,
     });
+    if outcome.revoked_agents.len() > MAX_RECEIPT_AGENTS {
+        // The event of this departure lists them all, so the receipt names it.
+        result["revoked_agents"] = json!([]);
+        result["agents_event"] = json!(event.seq);
+    }
     write_receipt(
         &transaction,
         &channel.channel_id,

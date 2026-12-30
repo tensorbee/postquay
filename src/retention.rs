@@ -24,9 +24,9 @@
 
 use crate::domain::ErrorBody;
 use crate::threads::{self, QUESTION, ThreadMessage, ThreadState};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The largest relative age a preview accepts (100 years). It bounds a caller
@@ -88,6 +88,7 @@ pub struct RetentionMessage {
     pub parent_id: Option<String>,
     pub seq: i64,
     pub kind: String,
+    pub status_blocked: bool,
     pub requires_response: bool,
     pub sender_agent_id: String,
     pub account_id: String,
@@ -190,18 +191,24 @@ fn thread_message(message: &RetentionMessage) -> ThreadMessage {
         sender_agent_id: message.sender_agent_id.clone(),
         recipient_agent_id: None,
         kind: message.kind.clone(),
-        subject: String::new(),
+        subject: if message.status_blocked {
+            crate::threads::STATUS_BLOCKED.to_owned()
+        } else {
+            String::new()
+        },
         account_id: message.account_id.clone(),
         visible: true,
     }
 }
 
 /// A standalone informational thread is one message that is not a question,
-/// requires no reply and has no replies.
+/// requires no reply and has no replies. An answer never stands alone: the rest
+/// of its thread cannot be read here, so nobody knows whether it is over.
 fn standalone_informational(thread: &RetentionThread) -> bool {
     thread.messages.len() == 1
         && thread.messages[0].kind != QUESTION
         && !thread.messages[0].requires_response
+        && thread.messages[0].parent_id.is_none()
 }
 
 fn state_reason(state: ThreadState) -> &'static str {
@@ -268,7 +275,7 @@ pub fn evaluate(input: &RetentionInput) -> RetentionResult {
         } else if thread.messages.iter().any(|message| {
             !message.time_confirmed
                 || message.seq > input.high_water_seq
-                || message.created_at.as_str() >= input.cutoff.as_str()
+                || is_at_or_after_cutoff(&message.created_at, &input.cutoff)
         }) {
             Some("recent_activity")
         } else if !standalone_informational(thread) {
@@ -331,6 +338,41 @@ pub fn evaluate(input: &RetentionInput) -> RetentionResult {
     }
 }
 
+/// Parse a UTC RFC3339 timestamp with optional fractional seconds into
+/// `(whole_seconds, nanoseconds)`. Returns `None` for malformed values.
+fn parse_utc_nanos(text: &str) -> Option<(i64, u32)> {
+    let body = text.strip_suffix('Z')?;
+    let (whole, nanos) = match body.split_once('.') {
+        Some((prefix, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let mut scaled = 0u32;
+            for (index, byte) in frac.bytes().take(9).enumerate() {
+                let digit = u32::from(byte - b'0');
+                let scale = 10u32.pow(8 - index as u32);
+                scaled += digit * scale;
+            }
+            (prefix, scaled)
+        }
+        None => (body, 0),
+    };
+    let seconds = crate::server::sessions::parse_rfc3339_seconds(&format!("{whole}Z"))?;
+    Some((seconds, nanos))
+}
+
+/// True when `created_at` is at or after `cutoff` (or cannot be parsed, failing
+/// conservatively so unparseable timestamps are never deleted).
+fn is_at_or_after_cutoff(created_at: &str, cutoff: &str) -> bool {
+    let Some(created) = parse_utc_nanos(created_at) else {
+        return true;
+    };
+    let Some(limit) = parse_utc_nanos(cutoff) else {
+        return true;
+    };
+    created >= limit
+}
+
 /// Normalize an explicit `--before` UTC instant to the server's stored form
 /// (`YYYY-MM-DDTHH:MM:SSZ`). Anything else is refused before any read.
 pub fn normalize_cutoff(before: &str) -> Option<String> {
@@ -372,6 +414,17 @@ pub fn parse_age_seconds(text: &str) -> Option<u64> {
         return None;
     }
     Some(seconds)
+}
+
+/// The shortest exact text that `parse_age_seconds` reads as this age.
+pub fn age_text(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    for (unit, name) in [(86_400, 'd'), (3_600, 'h'), (60, 'm')] {
+        if seconds % unit == 0 {
+            return format!("{}{name}", seconds / unit);
+        }
+    }
+    format!("{seconds}s")
 }
 
 /// Format a UTC instant in the host's local time. The preview reports both so
@@ -561,7 +614,8 @@ fn local_preview_inner(
         let mut statement = transaction
             .prepare(
                 "SELECT message_id, thread_id, parent_id, sender_agent_id,
-                        kind, requires_response, created_at, actor_account_id
+                        kind, requires_response, created_at, actor_account_id,
+                        CASE WHEN kind = 'status' AND subject = 'blocked' THEN 1 ELSE 0 END
                  FROM messages
                  WHERE channel_id = ?1 AND evicted_at IS NULL
                  ORDER BY thread_id, message_id",
@@ -578,6 +632,7 @@ fn local_preview_inner(
                     row.get::<_, i64>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             })
             .map_err(|_| journal_error())?;
@@ -591,6 +646,7 @@ fn local_preview_inner(
                 requires_response,
                 row_created_at,
                 account_id,
+                status_blocked,
             ) = row.map_err(|_| journal_error())?;
             // A remote channel's eligibility time is the ingested event's
             // server time; a local-only channel's event time is its own commit
@@ -612,6 +668,7 @@ fn local_preview_inner(
                     parent_id,
                     sender_agent_id,
                     kind,
+                    status_blocked: status_blocked != 0,
                     requires_response: requires_response != 0,
                     created_at,
                     seq,
@@ -645,13 +702,25 @@ fn local_preview_inner(
         })
         .collect();
     let mut facts = RetentionFacts::default();
-    // A purely local channel has no other copy, so a local trim would destroy
-    // the only history (F-045's conservative barrier). An attached legacy
-    // channel is different: the source share keeps the original bytes, so a
-    // local trim evicts only this device's cache and stays available (F-054).
-    let attached = crate::legacy::adapter::is_attached(&transaction, channel_id)?;
-    if local_channel != 0 && !attached {
-        facts.local_only_history = threads.iter().map(|t| t.thread_id.clone()).collect();
+    // A local message has no other copy, so a local trim would destroy the only
+    // history (F-045's conservative barrier). An attached legacy share keeps the
+    // original of what came from it or went to it, and of nothing else (F-054).
+    if local_channel != 0 {
+        let elsewhere = if crate::legacy::adapter::share_in_use(&transaction, channel_id)? {
+            crate::legacy::adapter::messages_on_share(&transaction, channel_id)?
+        } else {
+            HashSet::new()
+        };
+        facts.local_only_history = threads
+            .iter()
+            .filter(|thread| {
+                thread
+                    .messages
+                    .iter()
+                    .any(|message| !elsewhere.contains(&message.message_id))
+            })
+            .map(|thread| thread.thread_id.clone())
+            .collect();
     }
     let collect = |sql: &str, target: &mut BTreeSet<String>| -> Result<(), ErrorBody> {
         let mut statement = transaction.prepare(sql).map_err(|_| journal_error())?;
@@ -676,12 +745,13 @@ fn local_preview_inner(
         &mut facts.effects_in_progress,
     )?;
     collect(
-        "SELECT message_id FROM claim_effect_intents WHERE channel_id = ?1 AND phase = 'uncertain'",
+        "SELECT message_id FROM claim_effect_intents
+         WHERE channel_id = ?1 AND phase = 'uncertain' AND resolution IS NULL",
         &mut facts.effects_uncertain,
     )?;
     // A queued, uncertain or held reply protects the parent's whole thread even
-    // though its own message is not committed locally; read the replay payload's
-    // parent ID rather than the new message ID.
+    // though its own message is not committed locally; read the message it
+    // answers from the replay payload rather than the new message ID.
     let collect_parent = |sql: &str, target: &mut BTreeSet<String>| -> Result<(), ErrorBody> {
         let mut statement = transaction.prepare(sql).map_err(|_| journal_error())?;
         let rows = statement
@@ -695,7 +765,7 @@ fn local_preview_inner(
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
                 continue;
             };
-            let Some(parent_id) = value.get("parent_id").and_then(|value| value.as_str()) else {
+            let Some(parent_id) = value.get("reply_to").and_then(|value| value.as_str()) else {
                 continue;
             };
             if let Some(thread_id) = thread_of_message.get(parent_id) {
@@ -705,15 +775,21 @@ fn local_preview_inner(
         Ok(())
     };
     collect_parent(
-        "SELECT payload FROM outbox WHERE channel_id = ?1 AND state = 'queued'",
+        "SELECT payload FROM outbox WHERE +channel_id = ?1 AND state = 'queued'",
         &mut facts.queued_work,
     )?;
     collect_parent(
-        "SELECT payload FROM outbox WHERE channel_id = ?1 AND state = 'uncertain'",
+        "SELECT payload FROM outbox WHERE +channel_id = ?1 AND state = 'uncertain'",
         &mut facts.uncertain_work,
     )?;
     collect_parent(
         "SELECT payload FROM held_drafts WHERE channel_id = ?1",
+        &mut facts.held_drafts,
+    )?;
+    // Unsettled quarantined replies after a server regression also protect
+    // their local context thread until exported or discarded (LC42B-003).
+    collect_parent(
+        "SELECT payload FROM sync_quarantine WHERE channel_id = ?1",
         &mut facts.held_drafts,
     )?;
     collect(
@@ -775,11 +851,12 @@ fn local_preview_inner(
     }
 
     let mut attachments: Vec<RetentionAttachment> = Vec::new();
+    let mut threads_with_attachments: BTreeSet<String> = BTreeSet::new();
     {
         let mut statement = transaction
             .prepare(
                 "SELECT message_id, COALESCE(cache_path, spool_id), size_bytes,
-                        verification_state, spool_id
+                        verification_state, spool_id, origin, cache_path
                  FROM message_attachments
                  WHERE channel_id = ?1
                    AND (cache_path IS NOT NULL OR spool_id IS NOT NULL)",
@@ -793,22 +870,29 @@ fn local_preview_inner(
                     row.get::<_, i64>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             })
             .map_err(|_| journal_error())?;
         for row in rows {
-            let (message_id, key, size_bytes, verification_state, spool_id) =
+            let (message_id, key, size_bytes, verification_state, spool_id, origin, cache_path) =
                 row.map_err(|_| journal_error())?;
             let Some(thread_id) = thread_of_message.get(&message_id) else {
                 continue;
             };
             if attachments_only {
-                if spool_id.is_some() || verification_state != "verified" {
+                if origin != "remote"
+                    || cache_path.is_none()
+                    || spool_id.is_some()
+                    || verification_state != "verified"
+                {
                     continue;
                 }
             } else if verification_state == "corrupt" {
                 continue;
             }
+            threads_with_attachments.insert(thread_id.clone());
             attachments.push(RetentionAttachment {
                 key,
                 size_bytes: size_bytes.max(0) as u64,
@@ -818,14 +902,24 @@ fn local_preview_inner(
     }
     transaction.commit().map_err(|_| journal_error())?;
 
-    Ok(evaluate(&RetentionInput {
+    let mut result = evaluate(&RetentionInput {
         scope: RetentionScope::Local,
         cutoff: cutoff.to_owned(),
         high_water_seq,
         threads,
         facts,
         attachments,
-    }))
+    });
+    if attachments_only {
+        result
+            .eligible_threads
+            .retain(|thread_id| threads_with_attachments.contains(thread_id));
+        result.counts.threads = result.eligible_threads.len() as i64;
+        result.counts.messages = 0;
+        result.digest = eligible_digest(&result.eligible_threads);
+        result.empty = result.eligible_threads.is_empty();
+    }
+    Ok(result)
 }
 
 /// One in-memory local preview ticket. It binds the profile, device, channel,
@@ -971,6 +1065,8 @@ pub struct LocalTrimRows {
     pub attachments: i64,
     pub bytes: u64,
     pub cache_files: Vec<std::path::PathBuf>,
+    /// Why the trim ended before its last thread. What it counts was removed.
+    pub stopped: Option<ErrorBody>,
 }
 
 /// Start one local trim in `pending` with the preview's cutoff and high-water
@@ -1116,14 +1212,20 @@ pub fn local_policy_set(
     let next_due_at = crate::server::events::rfc3339_utc(
         now + Duration::from_secs(if enabled { interval_seconds } else { 0 }),
     );
-    let existing: Option<i64> = connection
+    // The existence check, upsert, and audit record share one transaction, and
+    // any SQLite read error fails closed as `journal_error` (LC38B-001).
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| journal_error())?;
+    let existing: Option<i64> = transaction
         .query_row(
             "SELECT enabled FROM retention_policies WHERE channel_id = ?1",
             params![channel_id],
             |row| row.get(0),
         )
-        .ok();
-    connection
+        .optional()
+        .map_err(|_| journal_error())?;
+    transaction
         .execute(
             "INSERT INTO retention_policies
              (channel_id, enabled, older_than_seconds, interval_seconds,
@@ -1161,7 +1263,7 @@ pub fn local_policy_set(
         "policy_enable"
     };
     local_policy_audit(
-        connection,
+        &transaction,
         channel_id,
         action,
         &serde_json::json!({
@@ -1174,6 +1276,7 @@ pub fn local_policy_set(
         }),
         &now_text,
     )?;
+    transaction.commit().map_err(|_| journal_error())?;
     local_policy_status(connection, channel_id, now)
 }
 
@@ -1223,7 +1326,8 @@ pub fn local_policy_status(
                 ))
             },
         )
-        .ok();
+        .optional()
+        .map_err(|_| journal_error())?;
     let (
         enabled,
         older_than,
@@ -1355,7 +1459,11 @@ pub fn local_policy_record_run(
     if report_json.len() > 8192 {
         return Err(journal_error());
     }
-    connection
+    // The change and its record are stored together or not at all.
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| journal_error())?;
+    transaction
         .execute(
             "UPDATE retention_policies
              SET last_run_at = ?2, next_due_at = ?3, last_trim_id = ?4,
@@ -1373,7 +1481,7 @@ pub fn local_policy_record_run(
         )
         .map_err(|_| journal_error())?;
     local_policy_audit(
-        connection,
+        &transaction,
         channel_id,
         "policy_run",
         &serde_json::json!({
@@ -1385,7 +1493,7 @@ pub fn local_policy_record_run(
         }),
         now_text,
     )?;
-    Ok(())
+    transaction.commit().map_err(|_| journal_error())
 }
 
 /// Pause one local policy visibly. It never resumes without an operator change.
@@ -1400,7 +1508,11 @@ pub fn local_policy_pause(
     if report_json.len() > 8192 {
         return Err(journal_error());
     }
-    connection
+    // The change and its record are stored together or not at all.
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| journal_error())?;
+    transaction
         .execute(
             "UPDATE retention_policies
              SET last_outcome = 'paused', pause_reason = ?2,
@@ -1410,13 +1522,13 @@ pub fn local_policy_pause(
         )
         .map_err(|_| journal_error())?;
     local_policy_audit(
-        connection,
+        &transaction,
         channel_id,
         "policy_pause",
         &serde_json::json!({"reason": reason}),
         now_text,
     )?;
-    Ok(())
+    transaction.commit().map_err(|_| journal_error())
 }
 
 /// Record a trim's honest state. `completed`, `failed` and `cancelled` also set
@@ -1443,8 +1555,29 @@ pub fn set_local_trim_state(
     Ok(())
 }
 
-/// Evict one eligible thread's content or reset its verified attachments in one
-/// short transaction. The caller schedules the returned files after the commit.
+/// End every trim that was cut off. A trim runs within one call of the service,
+/// so whatever is open when nothing trims has nobody left to finish it. Each
+/// thread was trimmed as a whole, and a new preview finds the rest.
+pub fn abandon_interrupted_trims(connection: &Connection) -> Result<usize, ErrorBody> {
+    connection
+        .execute(
+            "UPDATE local_trims
+             SET state = 'failed', error_class = 'interrupted',
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                 completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE state IN ('pending','rows_done','files_done')",
+            [],
+        )
+        .map_err(|_| journal_error())
+}
+
+/// How many threads one transaction trims. Each commit waits for the disk, and
+/// the whole service with it.
+const TRIM_GROUP: usize = 500;
+
+/// Evict each eligible thread's content or reset its verified attachments, every
+/// thread as a whole. A thread that fails ends the trim,
+/// and the ones before it stay trimmed: `stopped` says so. The caller schedules the returned files after the commit.
 /// A cache path still referenced by a retained message is never returned for
 /// deletion. The placeholder rows keep IDs, kind, timestamps and thread links.
 pub fn apply_local_rows(
@@ -1480,138 +1613,209 @@ pub fn apply_local_rows(
 
     let mut report = LocalTrimRows::default();
     let mut files: BTreeMap<String, u64> = BTreeMap::new();
-    for thread_id in eligible_threads {
-        let transaction = connection.transaction().map_err(|_| journal_error())?;
-        if attachments_only {
-            let mut thread_attachments = 0i64;
-            {
-                let mut statement = transaction
-                    .prepare(
-                        "SELECT ma.message_id, ma.attachment_index, ma.cache_path, ma.size_bytes
-                         FROM message_attachments ma
-                         JOIN messages m ON m.channel_id = ma.channel_id
-                                       AND m.message_id = ma.message_id
-                         WHERE ma.channel_id = ?1 AND m.thread_id = ?2
-                           AND m.evicted_at IS NULL
-                           AND ma.origin = 'remote' AND ma.verification_state = 'verified'
-                           AND ma.cache_path IS NOT NULL AND ma.spool_id IS NULL",
-                    )
-                    .map_err(|_| journal_error())?;
-                let rows = statement
-                    .query_map(params![channel_id, thread_id], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, i64>(3)?,
-                        ))
-                    })
-                    .map_err(|_| journal_error())?;
-                for row in rows {
-                    let (message_id, index, path, size) = row.map_err(|_| journal_error())?;
-                    let changed = transaction
-                        .execute(
-                            "UPDATE message_attachments
-                             SET verification_state = 'remote', cache_path = NULL,
-                                 verified_at = NULL, error = NULL, download_offset = 0
-                             WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = ?3
-                               AND origin = 'remote' AND verification_state = 'verified'
-                               AND cache_path IS NOT NULL",
-                            params![channel_id, message_id, index],
-                        )
-                        .map_err(|_| journal_error())?;
-                    if changed > 0 {
-                        thread_attachments += 1;
-                        if !retained_paths.contains(&path) {
-                            files.insert(path, size.max(0) as u64);
-                        }
+    for group in eligible_threads.chunks(TRIM_GROUP) {
+        let mut trimmed = Vec::new();
+        let mut stopped = None;
+        let mut trim = || -> Result<(), ErrorBody> {
+            let mut transaction = connection.transaction().map_err(|_| journal_error())?;
+            for thread_id in group {
+                let whole = transaction.savepoint().map_err(|_| journal_error())?;
+                match trim_thread(&whole, channel_id, thread_id, attachments_only) {
+                    Ok(done) => trimmed.push(done),
+                    // Leaving it takes back what it did, and nothing else.
+                    Err(error) => {
+                        stopped = Some(error);
+                        break;
                     }
                 }
+                whole.commit().map_err(|_| journal_error())?;
             }
-            transaction.commit().map_err(|_| journal_error())?;
-            if thread_attachments > 0 {
-                report.threads += 1;
-                report.attachments += thread_attachments;
-            }
-            continue;
-        }
-
-        let message_ids: Vec<String> = {
-            let mut statement = transaction
-                .prepare(
-                    "SELECT message_id FROM messages
-                     WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL",
-                )
-                .map_err(|_| journal_error())?;
-            let rows = statement
-                .query_map(params![channel_id, thread_id], |row| {
-                    row.get::<_, String>(0)
-                })
-                .map_err(|_| journal_error())?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|_| journal_error())?
+            transaction.commit().map_err(|_| journal_error())
         };
-        if message_ids.is_empty() {
-            transaction.commit().map_err(|_| journal_error())?;
-            continue;
+        if let Err(error) = trim() {
+            // Nothing of this group was kept.
+            report.stopped = Some(error);
+            break;
         }
-        let mut thread_attachments = 0i64;
-        {
-            let mut statement = transaction
-                .prepare(
-                    "SELECT ma.cache_path, ma.size_bytes
-                     FROM message_attachments ma
-                     JOIN messages m ON m.channel_id = ma.channel_id
-                                   AND m.message_id = ma.message_id
-                     WHERE ma.channel_id = ?1 AND m.thread_id = ?2
-                       AND m.evicted_at IS NULL",
-                )
-                .map_err(|_| journal_error())?;
-            let rows = statement
-                .query_map(params![channel_id, thread_id], |row| {
-                    Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
-                })
-                .map_err(|_| journal_error())?;
-            for row in rows {
-                let (path, size) = row.map_err(|_| journal_error())?;
-                thread_attachments += 1;
-                if let Some(path) = path
-                    && !retained_paths.contains(&path)
-                {
-                    files.insert(path, size.max(0) as u64);
-                }
-            }
+        for (done, paths) in trimmed {
+            report.threads += done.threads;
+            report.messages += done.messages;
+            report.attachments += done.attachments;
+            files.extend(
+                paths
+                    .into_iter()
+                    .filter(|(path, _)| !retained_paths.contains(path)),
+            );
         }
-        transaction
-            .execute(
-                "DELETE FROM message_attachments
-                 WHERE channel_id = ?1 AND message_id IN (
-                     SELECT message_id FROM messages
-                     WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL
-                 )",
-                params![channel_id, thread_id],
-            )
-            .map_err(|_| journal_error())?;
-        transaction
-            .execute(
-                "UPDATE messages
-                 SET subject = '', body = '', manifest_digest = NULL,
-                     evicted_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
-                     eviction_reason = 'local_trim'
-                 WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL",
-                params![channel_id, thread_id],
-            )
-            .map_err(|_| journal_error())?;
-        transaction.commit().map_err(|_| journal_error())?;
-        report.threads += 1;
-        report.messages += message_ids.len() as i64;
-        report.attachments += thread_attachments;
+        if stopped.is_some() {
+            report.stopped = stopped;
+            break;
+        }
     }
     for (path, size) in files {
+        // A thread that was not reached may still show the same file.
+        if report.stopped.is_some() && cached_somewhere(connection, channel_id, &path) {
+            continue;
+        }
         report.bytes += size;
         report.cache_files.push(std::path::PathBuf::from(path));
     }
     Ok(report)
+}
+
+/// Whether a kept row names this cache file. Without an answer it does.
+fn cached_somewhere(connection: &Connection, channel_id: &str, path: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_attachments
+                           WHERE channel_id = ?1 AND cache_path = ?2)",
+            params![channel_id, path],
+            |row| row.get(0),
+        )
+        .unwrap_or(true)
+}
+
+/// Trim one thread, all of it or nothing. The files it named are returned.
+fn trim_thread(
+    transaction: &Connection,
+    channel_id: &str,
+    thread_id: &str,
+    attachments_only: bool,
+) -> Result<(LocalTrimRows, BTreeMap<String, u64>), ErrorBody> {
+    let mut done = LocalTrimRows::default();
+    let mut files: BTreeMap<String, u64> = BTreeMap::new();
+    if attachments_only {
+        let mut thread_attachments = 0i64;
+        {
+            let mut statement = transaction
+                .prepare_cached(
+                    "SELECT ma.message_id, ma.attachment_index, ma.cache_path, ma.size_bytes
+                     FROM message_attachments ma
+                     JOIN messages m ON m.channel_id = ma.channel_id
+                                   AND m.message_id = ma.message_id
+                     WHERE ma.channel_id = ?1 AND m.thread_id = ?2
+                       AND m.evicted_at IS NULL
+                       AND ma.origin = 'remote' AND ma.verification_state = 'verified'
+                       AND ma.cache_path IS NOT NULL AND ma.spool_id IS NULL",
+                )
+                .map_err(|_| journal_error())?;
+            let rows = statement
+                .query_map(params![channel_id, thread_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|_| journal_error())?;
+            for row in rows {
+                let (message_id, index, path, size) = row.map_err(|_| journal_error())?;
+                let changed = transaction
+                    .prepare_cached(
+                        "UPDATE message_attachments
+                         SET verification_state = 'remote', cache_path = NULL,
+                             verified_at = NULL, error = NULL, download_offset = 0
+                         WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = ?3
+                           AND origin = 'remote' AND verification_state = 'verified'
+                           AND cache_path IS NOT NULL",
+                    )
+                    .and_then(|mut statement| {
+                        statement.execute(params![channel_id, message_id, index])
+                    })
+                    .map_err(|_| journal_error())?;
+                if changed > 0 {
+                    thread_attachments += 1;
+                    files.insert(path, size.max(0) as u64);
+                }
+            }
+        }
+        if thread_attachments > 0 {
+            done.threads += 1;
+            done.attachments += thread_attachments;
+        }
+        return Ok((done, files));
+    }
+
+    let message_ids: Vec<String> = {
+        let mut statement = transaction
+            .prepare_cached(
+                "SELECT message_id FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL",
+            )
+            .map_err(|_| journal_error())?;
+        let rows = statement
+            .query_map(params![channel_id, thread_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|_| journal_error())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| journal_error())?
+    };
+    if message_ids.is_empty() {
+        return Ok((done, files));
+    }
+    let mut thread_attachments = 0i64;
+    {
+        let mut statement = transaction
+            .prepare_cached(
+                "SELECT ma.cache_path, ma.size_bytes
+                 FROM message_attachments ma
+                 JOIN messages m ON m.channel_id = ma.channel_id
+                               AND m.message_id = ma.message_id
+                 WHERE ma.channel_id = ?1 AND m.thread_id = ?2
+                   AND m.evicted_at IS NULL",
+            )
+            .map_err(|_| journal_error())?;
+        let rows = statement
+            .query_map(params![channel_id, thread_id], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|_| journal_error())?;
+        for row in rows {
+            let (path, size) = row.map_err(|_| journal_error())?;
+            thread_attachments += 1;
+            if let Some(path) = path {
+                files.insert(path, size.max(0) as u64);
+            }
+        }
+    }
+    // The names of the files are part of the content.
+    transaction
+        .prepare_cached(
+            "UPDATE outbox SET staged_files = '[]'
+             WHERE channel_id = ?1 AND state IN ('accepted', 'failed')
+               AND staged_files <> '[]' AND message_id IN (
+                 SELECT message_id FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL
+             )",
+        )
+        .and_then(|mut statement| statement.execute(params![channel_id, thread_id]))
+        .map_err(|_| journal_error())?;
+    transaction
+        .prepare_cached(
+            "DELETE FROM message_attachments
+             WHERE channel_id = ?1 AND message_id IN (
+                 SELECT message_id FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL
+             )",
+        )
+        .and_then(|mut statement| statement.execute(params![channel_id, thread_id]))
+        .map_err(|_| journal_error())?;
+    transaction
+        .prepare_cached(
+            "UPDATE messages
+             SET subject = '', body = '', manifest_digest = NULL,
+                 evicted_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                 eviction_reason = 'local_trim'
+             WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL",
+        )
+        .and_then(|mut statement| statement.execute(params![channel_id, thread_id]))
+        .map_err(|_| journal_error())?;
+    done.threads += 1;
+    done.messages += message_ids.len() as i64;
+    done.attachments += thread_attachments;
+    Ok((done, files))
 }
 
 /// Remaining cached attachment bytes for one channel. It reads the rows, never
@@ -1653,6 +1857,7 @@ mod tests {
             parent_id: (id != thread).then(|| thread.to_owned()),
             seq,
             kind: kind.to_owned(),
+            status_blocked: false,
             requires_response,
             sender_agent_id: "agent-a".to_owned(),
             account_id: "account-a".to_owned(),
@@ -1784,10 +1989,24 @@ mod tests {
                 "2026-01-01T00:00:00Z",
             )],
         };
-        let result = evaluate(&input(vec![open, acknowledged, answered, standalone]));
+        // The question it answers cannot be read here.
+        let mut answer = message(
+            "far",
+            "far-a",
+            8,
+            "clarification",
+            false,
+            "2026-01-01T00:00:00Z",
+        );
+        answer.parent_id = Some("far".to_owned());
+        let far = RetentionThread {
+            thread_id: "far".to_owned(),
+            messages: vec![answer],
+        };
+        let result = evaluate(&input(vec![open, acknowledged, answered, standalone, far]));
         assert_eq!(result.counts.threads, 1);
         assert_eq!(result.eligible_threads, vec!["status".to_owned()]);
-        assert_eq!(reason(&result, "open"), 1);
+        assert_eq!(reason(&result, "open"), 2);
         assert_eq!(reason(&result, "acknowledged"), 1);
         assert_eq!(reason(&result, "answered"), 1);
         assert_eq!(reason(&result, "pinned"), 0);
@@ -2176,6 +2395,42 @@ mod tests {
         assert_eq!(enabled, 0);
     }
 
+    /// What cannot be recorded is not changed.
+    #[test]
+    fn a_policy_change_and_its_record_go_together() {
+        let (journal, channel_id, _) = remote_journal();
+        let connection = journal.connection();
+        let now = SystemTime::now();
+        let set = |enabled| {
+            local_policy_set(
+                connection,
+                &channel_id,
+                enabled,
+                86_400,
+                3_600,
+                100,
+                536_870_912,
+                now,
+            )
+        };
+        let enabled = || {
+            local_policy_status(connection, &channel_id, now).expect("status")["enabled"] == true
+        };
+        connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER refused BEFORE INSERT ON main.retention_policy_audit
+                 BEGIN SELECT RAISE(ABORT, 'full'); END;",
+            )
+            .expect("trigger");
+        assert!(set(true).is_err());
+        assert!(!enabled());
+        connection
+            .execute_batch("DROP TRIGGER refused")
+            .expect("room");
+        set(true).expect("enabled");
+        assert!(enabled());
+    }
+
     #[test]
     fn the_local_adapter_reads_a_migrated_journal() {
         // The local adapter queries the client journal schema. A blank journal
@@ -2335,7 +2590,7 @@ mod tests {
                     uuid::Uuid::new_v4().to_string(),
                     uuid::Uuid::new_v4().to_string(),
                     "d".repeat(64),
-                    serde_json::json!({"parent_id": question}).to_string(),
+                    serde_json::json!({"reply_to": question}).to_string(),
                     now
                 ],
             )
@@ -2410,6 +2665,246 @@ mod tests {
             local_preview(connection, &channel_id, "2031-01-01T00:00:00Z", false).expect("preview");
         assert!(result.empty);
         assert_eq!(reason(&result, "recent_activity"), 1);
+    }
+
+    /// The journal refuses the second of three threads. The first is gone, and so
+    /// is its file; nothing else is.
+    #[test]
+    fn a_trim_that_stops_tells_what_it_removed() {
+        let (mut journal, channel_id, agent_id) = remote_journal();
+        let threads: Vec<String> = (0..3).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        for (index, thread) in threads.iter().enumerate() {
+            let connection = journal.connection();
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, sender_agent_id, kind,
+                      requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?2, ?3, 'status', 0, '', 'synthetic', '2025-01-01T00:00:00Z')",
+                    params![channel_id, thread, agent_id],
+                )
+                .expect("message");
+            // The first and the third share one file besides their own.
+            for (file, path) in [
+                (1, format!("/synthetic/{index}")),
+                (2, "/synthetic/both".into()),
+            ] {
+                connection
+                    .execute(
+                        "INSERT INTO message_attachments
+                         (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                          sha256, blob_id, cache_path, verification_state, created_at)
+                         VALUES (?1, ?2, ?3, 'remote', 'a.bin', 100, ?4, 'blob', ?5,
+                                 'verified', '2025-01-01T00:00:00Z')",
+                        params![channel_id, thread, file, "a".repeat(64), path],
+                    )
+                    .expect("attachment");
+            }
+        }
+        journal
+            .connection()
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER refused BEFORE UPDATE ON main.messages
+                 WHEN NEW.thread_id = '{}' BEGIN SELECT RAISE(ABORT, 'full'); END;",
+                threads[1]
+            ))
+            .expect("trigger");
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, created_at, updated_at)
+                 SELECT channel_id, sender_agent_id, message_id, message_id, 1, 'digest',
+                        '[{\"name\":\"synthetic.pdf\"}]', 'accepted', created_at, created_at
+                 FROM messages",
+                [],
+            )
+            .expect("receipts");
+        let mut trim =
+            || apply_local_rows(journal.connection_mut(), &channel_id, &threads, false).unwrap();
+        let rows = trim();
+        assert!(rows.stopped.is_some());
+        assert_eq!((rows.threads, rows.messages, rows.attachments), (1, 1, 2));
+        assert_eq!(rows.cache_files, [std::path::PathBuf::from("/synthetic/0")]);
+        assert_eq!(rows.bytes, 100);
+        let rows = trim();
+        assert_eq!((rows.threads, rows.cache_files.len()), (0, 0));
+        let named: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE staged_files <> '[]'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("names");
+        assert_eq!(named, 2, "only the trimmed one lost the names of its files");
+    }
+
+    /// Each commit waits for the disk, and everybody else for it.
+    #[test]
+    fn a_large_clean_up_commits_a_few_times() {
+        let (mut journal, channel_id, agent_id) = remote_journal();
+        let connection = journal.connection();
+        connection
+            .execute_batch(&format!(
+                "BEGIN;
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200)
+                 INSERT INTO messages
+                 (channel_id, message_id, thread_id, sender_agent_id, kind, requires_response,
+                  subject, body, created_at)
+                 SELECT '{channel_id}', printf('00000000-0000-4000-8000-%012d', i),
+                        printf('00000000-0000-4000-8000-%012d', i), '{agent_id}', 'status', 0, '',
+                        'synthetic', '2025-01-01T00:00:00Z' FROM n;
+                 INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, created_at, updated_at)
+                 SELECT channel_id, sender_agent_id, message_id, message_id, 1, 'digest', '[]',
+                        'accepted', created_at, created_at FROM messages;
+                 COMMIT;"
+            ))
+            .expect("many");
+        let threads: Vec<String> = (1..=1_200)
+            .map(|i| format!("00000000-0000-4000-8000-{i:012}"))
+            .collect();
+        let commits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = commits.clone();
+        journal
+            .connection_mut()
+            .commit_hook(Some(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                false
+            }))
+            .expect("hook");
+        let rows =
+            apply_local_rows(journal.connection_mut(), &channel_id, &threads, false).expect("trim");
+        let commits = commits.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((1..10).contains(&commits), "{commits} commits");
+        assert_eq!(rows.messages, 1_200);
+    }
+
+    /// Attaching an old share does not copy what was already here to it.
+    #[test]
+    fn an_attached_share_only_frees_messages_it_holds() {
+        let (journal, channel_id, agent_id) = remote_journal();
+        let connection = journal.connection();
+        let now = "2025-01-01T00:00:00Z";
+        connection
+            .execute(
+                "UPDATE channels SET profile_id = NULL, remote_channel_id = NULL",
+                [],
+            )
+            .expect("a local channel");
+        connection
+            .execute(
+                "INSERT INTO legacy_attachments
+                 (channel_id, share_root, role, role_map_json, legacy_channel_id,
+                  protocol_version, state, attached_at, updated_at)
+                 VALUES (?1, '/synthetic/share', 'OWNER', '{}', ?2, 1, 'idle', ?3, ?3)",
+                params![channel_id, uuid::Uuid::new_v4().to_string(), now],
+            )
+            .expect("attach");
+        let threads: Vec<String> = (0..3).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        for (index, thread) in threads.iter().enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, sender_agent_id, kind,
+                      requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?2, ?3, 'status', 0, '', 'synthetic', ?4)",
+                    params![channel_id, thread, agent_id, now],
+                )
+                .expect("message");
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, ?2, ?3, 'message_published', ?4, 1, ?5, ?6)",
+                    params![
+                        channel_id,
+                        index as i64 + 1,
+                        uuid::Uuid::new_v4().to_string(),
+                        agent_id,
+                        now,
+                        serde_json::json!({"message_id": thread}).to_string()
+                    ],
+                )
+                .expect("event");
+        }
+        // The first was here before; the second waits to be copied; the third
+        // is on the share.
+        for (thread, state) in [(&threads[1], "pending"), (&threads[2], "published")] {
+            connection
+                .execute(
+                    "INSERT INTO legacy_publish
+                     (channel_id, message_id, state, created_at, updated_at, share_channel_id)
+                     VALUES (?1, ?2, ?3, ?4, ?4,
+                             (SELECT legacy_channel_id FROM legacy_attachments))",
+                    params![channel_id, thread, state, now],
+                )
+                .expect("publish row");
+        }
+        let preview =
+            local_preview(connection, &channel_id, "2030-01-01T00:00:00Z", false).expect("preview");
+        assert_eq!(reason(&preview, "local_only_history"), 2);
+        // Another share never had what went to the first one.
+        let move_to = |share: &str| {
+            connection
+                .execute(
+                    "UPDATE legacy_attachments SET legacy_channel_id = ?1",
+                    [share],
+                )
+                .expect("another share");
+        };
+        let first: String = connection
+            .query_row(
+                "SELECT legacy_channel_id FROM legacy_attachments",
+                [],
+                |row| row.get(0),
+            )
+            .expect("share");
+        // One was read from it, and one was imported from it.
+        connection
+            .execute(
+                "INSERT INTO legacy_ingest (channel_id, legacy_message_id, message_id,
+                     sender_role, ingested_at, share_channel_id)
+                 VALUES (?1, ?2, ?2, 'OWNER', ?3, ?4)",
+                params![channel_id, threads[0], now, first],
+            )
+            .expect("read");
+        let batch = uuid::Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO legacy_import_batches (batch_id, channel_id, legacy_channel_id,
+                     share_root, role_map_json, state, started_at)
+                 VALUES (?1, ?2, ?3, '/synthetic/share', '{}', 'complete', ?4)",
+                params![batch, channel_id, first, now],
+            )
+            .expect("batch");
+        connection
+            .execute(
+                "INSERT INTO legacy_import_messages (channel_id, legacy_message_id, message_id,
+                     thread_id, sender_role, legacy_created_at, batch_id, imported_at)
+                 VALUES (?1, ?2, ?2, ?2, 'OWNER', ?3, ?4, ?3)",
+                params![channel_id, threads[1], now, batch],
+            )
+            .expect("imported");
+        let preview =
+            local_preview(connection, &channel_id, "2030-01-01T00:00:00Z", false).expect("preview");
+        assert_eq!(reason(&preview, "local_only_history"), 0);
+        move_to(&uuid::Uuid::new_v4().to_string());
+        let preview =
+            local_preview(connection, &channel_id, "2030-01-01T00:00:00Z", false).expect("preview");
+        assert_eq!(reason(&preview, "local_only_history"), 3);
+        move_to(&first);
+        // After a cutover the share is out of use, so nothing has a second copy.
+        connection
+            .execute("UPDATE legacy_attachments SET state = 'retired'", [])
+            .expect("cutover");
+        let preview =
+            local_preview(connection, &channel_id, "2030-01-01T00:00:00Z", false).expect("preview");
+        assert_eq!(reason(&preview, "local_only_history"), 3);
     }
 
     #[test]
@@ -2936,5 +3431,287 @@ mod tests {
             local.ends_with(":00") || local.contains('+') || local.contains('-'),
             "{local}"
         );
+    }
+
+    #[test]
+    fn attachments_only_preview_excludes_attachmentless_threads_and_counts_zero_messages() {
+        let (mut journal, ch, agent_id) = remote_journal();
+        let connection = journal.connection_mut();
+        let now = "2026-01-01T00:00:00Z";
+        let m1 = "00000000-0000-4000-8000-0000000000a1";
+        let m2 = "00000000-0000-4000-8000-0000000000a2";
+        for (seq, mid) in [(1i64, m1), (2i64, m2)] {
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, ?2, ?3, 'message_published', ?4, 1, ?5, ?6)",
+                    params![
+                        &ch,
+                        seq,
+                        uuid::Uuid::new_v4().to_string(),
+                        &agent_id,
+                        now,
+                        serde_json::json!({"message_id": mid}).to_string()
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                      kind, requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?2, NULL, ?3, 'status', 0, '', 'synthetic', ?4)",
+                    params![&ch, mid, &agent_id, now],
+                )
+                .unwrap();
+        }
+        // Without cached remote attachments, attachments_only preview must be empty.
+        let empty = local_preview(connection, &ch, "2026-06-01T00:00:00Z", true).unwrap();
+        assert!(empty.empty, "{empty:?}");
+        assert_eq!(empty.counts.threads, 0);
+        assert_eq!(empty.counts.messages, 0);
+        assert_eq!(empty.counts.attachments, 0);
+
+        // Add one verified cached remote attachment on m2.
+        connection
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, blob_id, cache_path, verification_state, created_at)
+                 VALUES (?1, ?2, 1, 'remote', 'log.txt', 128, ?3, ?4,
+                         '/tmp/cache/log.txt', 'verified', ?5)",
+                params![
+                    &ch,
+                    m2,
+                    "a".repeat(64),
+                    uuid::Uuid::new_v4().to_string(),
+                    now,
+                ],
+            )
+            .unwrap();
+        let preview = local_preview(connection, &ch, "2026-06-01T00:00:00Z", true).unwrap();
+        assert!(!preview.empty);
+        assert_eq!(preview.eligible_threads, vec![m2]);
+        assert_eq!(preview.counts.threads, 1);
+        assert_eq!(preview.counts.messages, 0);
+        assert_eq!(preview.counts.attachments, 1);
+        assert_eq!(preview.counts.bytes, 128);
+    }
+
+    #[test]
+    fn blocked_status_threads_are_excluded_as_blocked_and_fractional_cutoffs_are_strict() {
+        let (mut journal, ch, agent_id) = remote_journal();
+        let connection = journal.connection_mut();
+        let root_blocked = "00000000-0000-4000-8000-0000000000b1";
+        let status_blocked = "00000000-0000-4000-8000-0000000000b2";
+        let frac_after = "00000000-0000-4000-8000-0000000000b3";
+        let frac_before = "00000000-0000-4000-8000-0000000000b4";
+        let rows = [
+            (
+                1i64,
+                root_blocked,
+                root_blocked,
+                None,
+                "question",
+                1,
+                "help",
+                "2026-01-01T00:00:00Z",
+            ),
+            (
+                2i64,
+                status_blocked,
+                root_blocked,
+                Some(root_blocked),
+                "status",
+                0,
+                "blocked",
+                "2026-01-01T00:00:01Z",
+            ),
+            (
+                3i64,
+                frac_after,
+                frac_after,
+                None,
+                "status",
+                0,
+                "working",
+                "2026-06-01T00:00:00.500Z",
+            ),
+            (
+                4i64,
+                frac_before,
+                frac_before,
+                None,
+                "status",
+                0,
+                "working",
+                "2026-05-31T23:59:59.999Z",
+            ),
+        ];
+        for (seq, mid, tid, parent, kind, req, subj, ts) in rows {
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, ?2, ?3, 'message_published', ?4, 1, ?5, ?6)",
+                    params![
+                        &ch,
+                        seq,
+                        uuid::Uuid::new_v4().to_string(),
+                        &agent_id,
+                        ts,
+                        serde_json::json!({"message_id": mid}).to_string()
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                      kind, requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'synthetic', ?9)",
+                    params![&ch, mid, tid, parent, &agent_id, kind, req, subj, ts],
+                )
+                .unwrap();
+        }
+        let preview = local_preview(connection, &ch, "2026-06-01T00:00:00Z", false).unwrap();
+        assert_eq!(preview.eligible_threads, vec![frac_before]);
+        let reasons: BTreeMap<&str, i64> = preview.reasons.into_iter().collect();
+        assert_eq!(reasons.get("blocked").copied(), Some(1), "{reasons:?}");
+        assert_eq!(
+            reasons.get("recent_activity").copied(),
+            Some(1),
+            "fractional-second message after whole-second cutoff must be excluded: {reasons:?}"
+        );
+    }
+
+    #[test]
+    fn local_policy_status_and_set_fail_closed_on_sqlite_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = crate::journal::Journal::open(dir.path().join("j.sqlite3")).unwrap();
+        let connection = journal.connection();
+        let ch = uuid::Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO channels (channel_id, name, created_at, updated_at)
+                 VALUES (?1, 'pol', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![&ch],
+            )
+            .unwrap();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_000_000);
+        // Enable then update: verifies `policy_enable` then `policy_update` audit classification.
+        local_policy_set(connection, &ch, true, 86_400, 3_600, 100, 1_000_000, now).unwrap();
+        local_policy_set(connection, &ch, true, 172_800, 3_600, 100, 1_000_000, now).unwrap();
+        let actions: Vec<String> = connection
+            .prepare("SELECT action FROM retention_policy_audit ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(actions, vec!["policy_enable", "policy_update"]);
+
+        // Drop retention_policies to force a SQLite read error: both status and
+        // set must fail closed with `journal_error` rather than returning
+        // fabricated defaults (LC38B-001).
+        connection
+            .execute_batch("DROP TABLE retention_policies;")
+            .unwrap();
+        let status_err = local_policy_status(connection, &ch, now).unwrap_err();
+        assert_eq!(status_err.code, "journal_error");
+        let set_err = local_policy_set(connection, &ch, true, 86_400, 3_600, 100, 1_000_000, now)
+            .unwrap_err();
+        assert_eq!(set_err.code, "journal_error");
+
+        // ARCH38-002: local_preview_inner's outbox queries use outbox_due via +channel_id.
+        let plan: Vec<String> = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT payload FROM outbox WHERE +channel_id = ?1 AND state = 'queued'",
+            )
+            .unwrap()
+            .query_map(params![&ch], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.join(" | ").contains("USING INDEX outbox_due"),
+            "expected outbox_due index: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn cycle42_local_preview_protects_sync_quarantine_reply_parent() {
+        // LC42B-003: a thread referenced by a reply in sync_quarantine must be
+        // excluded from local retention eviction with reason "held_draft".
+        let (journal, ch, agent) = remote_journal();
+        let connection = journal.connection();
+        let root_msg = uuid::Uuid::new_v4().to_string();
+        let res_msg = uuid::Uuid::new_v4().to_string();
+        let ts = "2025-01-01T00:00:00Z";
+        for (seq, mid, parent, kind, req) in [
+            (1i64, &root_msg, None, "question", 1i64),
+            (2i64, &res_msg, Some(root_msg.as_str()), "resolution", 0i64),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, ?2, ?3, 'message_published', ?4, 1, ?5, ?6)",
+                    params![
+                        &ch,
+                        seq,
+                        uuid::Uuid::new_v4().to_string(),
+                        &agent,
+                        ts,
+                        serde_json::json!({"message_id": mid}).to_string()
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                      kind, requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 's', 'synthetic', ?8)",
+                    params![&ch, mid, &root_msg, parent, &agent, kind, req, ts],
+                )
+                .unwrap();
+        }
+        // Control: without sync_quarantine row, thread is eligible.
+        let before = local_preview(connection, &ch, "2026-01-01T00:00:00Z", false).unwrap();
+        assert_eq!(before.eligible_threads, vec![root_msg.clone()]);
+
+        // Insert a sync_quarantine reply referencing root_msg.
+        connection
+            .execute(
+                "INSERT INTO sync_quarantine
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, staged_files, source_state, original_reason,
+                  reason, may_have_arrived, quarantined_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'd', ?5, '[]', 'queued', '',
+                         'server_regression', 0, ?6)",
+                params![
+                    &ch,
+                    &agent,
+                    uuid::Uuid::new_v4().to_string(),
+                    uuid::Uuid::new_v4().to_string(),
+                    serde_json::json!({"kind": "answer", "reply_to": root_msg, "body": "hi"})
+                        .to_string(),
+                    ts,
+                ],
+            )
+            .unwrap();
+        let after = local_preview(connection, &ch, "2026-01-01T00:00:00Z", false).unwrap();
+        assert!(
+            after.eligible_threads.is_empty(),
+            "quarantined reply parent thread must not be eligible: {after:?}"
+        );
+        let reasons: BTreeMap<&str, i64> = after.reasons.into_iter().collect();
+        assert_eq!(reasons.get("held_draft").copied(), Some(1));
     }
 }

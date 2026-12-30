@@ -1,0 +1,118 @@
+{
+  "summary": "Completed a full read-only Round 47 operations and supply-chain audit of /tmp/pq-audit/neon (commit 2b631f1) covering self-update/rollback, release verification, client doctor, server backup/restore/check/migrate/fs, login supervisor/lifecycle/service startup recovery, legacy import/adapter/cutover, POSIX installer, server deployment assets, CI/release workflows, scripts, manifests, and release docs. Verified all prior fixed-pending-review operations and build findings directly in source (OPS-01 through OPS-12, BUILD-01, C37-OPS-003, C37-OPS-004, C38-OPS-001, C39-OPS-001, C39-OPS-003, C42-OPS-001, C42-OPS-002, C43-OPS-001, C44-OPS-001, C45-OPS-001, C46-OPS-001, C46-OPS-002). Found zero new confirmed code defects; remaining release blockers are documented external operator gates (key ceremony and live HTTPS mirror, native macOS/arm64 CI execution, live Droplet pilot, live host wake, and real legacy share validation).",
+  "findings": [],
+  "strengths": [
+    "Self-update and rollback state machine (src/self_update.rs, src/release.rs) enforces fail-closed Ed25519 sshsig verification (ssh-key 0.7 in postquay-release namespace), expiry/revocation/rotation checks, monotonic release_seq replay floor (even across rollbacks and downgrades), atomic temp-file+fsync+rename activation, bounded health verification (version, schema bounds, doctor JSON data.* checks), durable pause enforcement while holding service.lock, and crash recovery before journal open in src/service.rs.",
+    "POSIX installer (packaging/install.sh) stays portable sh without Bashisms, verifies manifest signatures via ssh-keygen -Y and archive size/SHA-256 before extraction or execution, enforces https:// or file:// schemes with strict character validation, preserves updates/state.json replay floors and trust-store revocations/rotations across reruns, supports symlinked install roots during uninstall, and safely cleans up only manifest-verified owned files.",
+    "Backup and restore (src/backup.rs, src/server/mod.rs, src/server/fs.rs) use read-only SQLite online backups with bounded busy wait (30s) and periodic lease renewal (60s), verify SHA-256 of every restored artifact, invoke age without a shell, and enforce independent deletion-log reconciliation before the restored server advertises readiness.",
+    "CI and release supply-chain hygiene (.github/workflows/preview.yml, .github/workflows/release.yml, scripts/release.py, Cargo.toml, deny.toml) pin all GitHub Actions by 40-char commit SHA, container images by sha256 digest, Rust toolchain (1.98.1), rustup-init (1.28.2 with SHA-256), cargo-deny (0.19.6 with SHA-256), and reproducible tar.gz packaging via SOURCE_DATE_EPOCH, while gating release builds on preview.yml and testing pipe-install on all four target runners before gh-pages publication.",
+    "Diagnostics and server preflight (src/doctor.rs, src/server/check.rs, src/server/migrate.rs, deploy/) are strictly read-only, use content-free diagnostic allowlists, validate all schema 24 objects and indexes, harden the systemd unit and nftables firewall, and maintain automated schema-version parity checks across code and deploy scripts."
+  ],
+  "coverage": [
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-4800) and regression tests in tests/self_update.rs and tests/installer.rs. Verified OPS-02 (doctor_check_bounds parses data.* at lines 3984-4027), OPS-03 (verify_metadata_bytes_with_rotation runs at lines 1898-1910 before returning current at lines 1911-1925), OPS-04 (login_executable at lines 154-160), OPS-07 (rollback_preview lines 3051-3056 and rollback lines 3128-3131 re-read InstallRecord after recover_pending_locked), OPS-10 (DEFAULT_BASE_URL https://tensorbee.github.io/postquay at line 1126), C37-OPS-003 (finish_replacement guards restart_prior_service on went_back.is_ok() at lines 2855-2857), C37-OPS-004 (rollback uses restore_current at line 3259), C38-OPS-001 (health check before record_rollback, PHASE_ROLLBACK_ABORTING, abort_rollback, finish_rollback health check at lines 2174-2314, 3282-3345), C39-OPS-001/C39-OPS-003 (abort_rollback skips stop_service_and_hold when !spawn_service at lines 2261-2268; rollback avoids resuming unhealthy target on stop failure at lines 3318-3340), C42-OPS-001/C42-OPS-002 (recover_pending_before_start_at clears paused only when terminal at lines 2013-2027; never stores empty fingerprint at lines 2913-2923), C43-OPS-001/C44-OPS-001/C45-OPS-001 (durable paused=true under service.lock at lines 2604-2620, 3215-3228; safe_to_restart guards on install_conflict/snapshot_restored at lines 2640-2656, 3260-3274), C46-OPS-001 (symlinked root handling in path_under_root lines 456-462, parse_install_record lines 351-368, uninstall purge checks lines 798-812, symlink_under lines 892-921), and C46-OPS-002 (aborted_and_restarted at lines 3211, 3338-3340, 3357-3363)."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1038). Verified ssh-key 0.7 Ed25519 sshsig verification in postquay-release namespace, canonical manifest/rotation/trust-store parsing, expiry/not_before/not_after/revocation/replay enforcement, archive size/SHA-256 verification, and schema/protocol compatibility bounds."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1542). Verified OPS-01: run() resolves managed_install_root() at lines 304-312 and passes install_root to read_install_record() and updates_check() at line 363. Verified strictly read-only SQLite open (SQLITE_OPEN_READ_ONLY + query_only), 0600 create_new bundle write refusing existing files/symlinks, and content-free diagnostic allowlist."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2633) plus unit tests (lines 2634-3200), cross-checked with src/server/uploads.rs (lines 801-2400) and src/server/mod.rs::reconcile_pending_deletions (lines 437-468). Verified OPS-08: BUSY_LIMIT = 30s and LEASE_RENEW_SECONDS = 60s at lines 62-65, 673-685, 926-937. Verified referenced_blobs matches uploads.rs blob reclamation, atomic writes, age argv invocation, and independent deletion enforcement."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1061). Verified OPS-04: Linux install (lines 68-70) and macOS install_for (lines 147-149) resolve current/postquay via self_update::login_executable. Verified marker ownership checks, atomic writes, XML/systemd escaping, and uninstall_for_install scoping."
+    },
+    {
+      "module": "src/lifecycle.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-273). Verified atomic owner-only (0600) lifecycle.json persistence for paused and manual_stop preferences and symlink refusal."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read startup, recovery, and lifecycle client sections (lines 1-800, 1700-3300). Verified run_foreground calls recover_pending_before_start and continue_as_current on release switch or is_superseded before journal open, reloads lifecycle after recovery, runs all fallible SQLite startup checks before IPC bind or manual_stop clearing, and detaches background_start via process_group(0)."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-575). Verified OPS-09: strictly read-only config/data-dir/subdir/lock/SQLite-header validation comparing user_version against SCHEMA_VERSION (24) at lines 16, 114, 155-230 without binding, locking, or migrating."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-800). Verified SCHEMA_VERSION = 24 at line 14 and OPS-11: validate_objects checks events_work_transferred and all schema 18..24 tables/indexes/triggers at lines 720-767."
+    },
+    {
+      "module": "src/server/fs.rs",
+      "depth": "full",
+      "note": "Read all production code and tests (lines 1-800). Verified umask 0077, 0700 owner-only dir checks without silent chmod on existing dirs, symlink/reparse refusal, non-blocking flock on server.lock (0600), and 100-byte read-only SQLite header inspection."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "partial",
+      "note": "Read startup, data lock, migration, bootstrap, and reconcile_pending_deletions sections (lines 1-600). Verified DataDirLock acquisition before bind/open, WAL enablement, and pre-readiness deletion reconciliation (lines 437-468, 520-523)."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "full",
+      "note": "Read mod.rs, protocol.rs, writer.rs, share.rs, inventory.rs (all prod code), adapter.rs (all prod code), cutover.rs (all prod code), and import.rs (all prod code, lines 1-1600). Verified OPS-05: peer_role() at src/legacy/adapter.rs:1027-1033 and recipient_role_for() at lines 1915-1917 return peer role for status messages. Verified reparse/symlink refusal, bounded reads, Kahn parent-first import, and cutover startup reconciliation."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read full file (lines 1-1404) plus tests/installer.rs, tests/test_installer.py, and tests/test_pipe_install.py. Verified OPS-06 (check_release_order replay floor from updates/state.json at lines 599-620, key-order-independent preserve_path_edit at lines 838-848, BASE_URL validation at lines 1218-1220), OPS-10 (DEFAULT_BASE_URL at line 15), and C46-OPS-001 (remove_owned_login_unit matches both $INSTALL_ROOT and real_root at lines 1106-1135)."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Read provision.sh, pilot-check.sh, firewall.nft, Caddyfile.template, postquay.service, server.toml.template, rollback.md, README.md, tests/deploy.rs, and tests/test_deploy.py. Verified OPS-09: deploy/pilot-check.sh lines 31 and 52 check EXPECTED_SCHEMA=24 matching src/server/migrate.rs:14 (guarded by tests/deploy.rs:277-297)."
+    },
+    {
+      "module": ".github/workflows/",
+      "depth": "full",
+      "note": "Read preview.yml (lines 1-128) and release.yml (lines 1-215). Verified OPS-10 and BUILD-01: release.yml gates build on check: uses ./.github/workflows/preview.yml (lines 14-16), pins actions by commit SHA, manylinux containers by sha256 digest, RUST_VERSION=1.98.1, rustup-init 1.28.2 by SHA-256, cargo-deny 0.19.6 by SHA-256, exports SOURCE_DATE_EPOCH, verifies tag matches binary version, runs pipe-install try matrix across 4 OS/arch runners, and protects gh-pages against version overwrite and release_seq regression."
+    },
+    {
+      "module": "scripts/",
+      "depth": "full",
+      "note": "Read release.py (full), verify.py (full), host_pilot.py (full), sprint_workflow.py (full), and sync_agent_skills.py (full). Verified reproducible tar.gz generation, DEFAULT_LOCAL_SCHEMA_MAX=21 matching src/journal.rs:34, canonical JSON manifests, keygen refusal inside repo, render_installer marker replacement, and offline verification orchestration."
+    },
+    {
+      "module": "Cargo.toml, Cargo.lock, deny.toml, build.rs, web/package.json, web/package-lock.json",
+      "depth": "partial",
+      "note": "Read Cargo.toml (full), deny.toml (full), build.rs (full), web/package.json (full), and inspected Cargo.lock (lines 1200-1800, 2800-3300) and web/package-lock.json (lines 1-1100). Verified OPS-12: tungstenite unified to single 0.29.0 (Cargo.toml:32, Cargo.lock:3006-3024); keyring uses async-secret-service + crypto-rust + tokio (Cargo.toml:39-45), with libdbus-sys present in Cargo.lock only as an inactive optional dependency of keyring's unused sync-secret-service feature (Cargo.lock:1553-1573)."
+    },
+    {
+      "module": "docs/publishing.md, docs/release/, docs/installation.md, src/cli.rs",
+      "depth": "partial",
+      "note": "Read docs/publishing.md, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, docs/installation.md (full), docs/hld/17-keys-and-web-app.md (full), and src/cli.rs routing (lines 1-800). Verified OPS-10 canonical URL https://tensorbee.github.io/postquay and alignment of documented exit codes, flags, support matrix, and external release gates."
+    }
+  ],
+  "checks_run": [
+    "Strictly read-only static source audit of /tmp/pq-audit/neon (commit 2b631f1) and /tmp/pq-audit/rev/c47-5-operations.md; no builds, tests, linters, shell commands, git commands, or network requests were executed."
+  ],
+  "limitations": [
+    "Strictly read-only static inspection only: did not execute cargo test, cargo clippy, cargo-deny, npm audit, sh -n/shellcheck, or scripts/verify.py.",
+    "Non-Linux runtime behavior (macOS Intel/Apple Silicon, Linux arm64) and Windows deferred paths (S11-O1) were evaluated statically only; live OS toolchains, launchd, and Keychain were not exercised.",
+    "Live external infrastructure (DigitalOcean Droplet provisioning/TLS/restore/rollback, GitHub Pages hosting, production Ed25519 key ceremony, live coding-host launchers, and real legacy share layouts) is outside the read-only snapshot.",
+    "Large lockfiles (Cargo.lock, web/package-lock.json) and src/service.rs (45k lines) were inspected at targeted sections relevant to operations, startup recovery, and supply chain rather than every line."
+  ],
+  "release_blockers": [
+    "S11-O3 (external operator gate): Production release Ed25519 key ceremony, replacing the embedded placeholder key in packaging/install.sh via the signed release workflow, and live HTTPS install/update/rollback smoke test against https://tensorbee.github.io/postquay have not yet been executed.",
+    "S11-O4 (external CI gate): Native macOS (macos-15-intel, macos-15) and Linux arm64 (ubuntu-24.04-arm) CI builds and installer/self-update/exit_s11 test suites in preview.yml and release.yml remain pending live GitHub Actions execution.",
+    "S5-O1 (external pilot gate): Live DigitalOcean Droplet server pilot covering deploy/provision.sh, real DNS/TLS via Caddy, deploy/pilot-check.sh, backup/restore, and rollback has not yet been executed.",
+    "S9-O1 / S10-O1 (external environment gates): Live coding-host wake validation and validation against a real legacy file-share layout remain open external verification items before claiming production sign-off for those workflows."
+  ]
+}

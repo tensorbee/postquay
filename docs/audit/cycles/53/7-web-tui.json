@@ -1,0 +1,109 @@
+{
+  "summary": "Independent Round 53 read-only audit of Postquay web backend, React web client, Ratatui terminal UI, and user/operator guides at commit c45349a found zero confirmed actionable defects. All prior web/TUI fixed-pending-review items (WT52-001, WT38-03 and its Cycles 39-51 follow-ups, and Cycle 1 WT-01 through WT-13) were verified directly against the code and hold cleanly across input routing, terminal resize/modal precedence, browser security headers/CSP/CSRF/session handling, streaming attachment downloads, SSE lifecycle, and documentation parity.",
+  "findings": [],
+  "strengths": [
+    "Consistent defence-in-depth on web security boundaries: per-request CSPRNG CSP nonces (script-src 'self' 'nonce-...'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'), strict X-Postquay-Web CSRF header and Origin checks, __Host- Secure HttpOnly SameSite=Lax cookies over HTTPS, Cache-Control: no-store on all API/HTML responses, and atomic single-transaction session replacement (begin_session).",
+    "Attachment downloads from the browser enforce X-Content-Type-Options: nosniff and sanitised Content-Disposition: attachment (stripping control/bidi/path characters), acquire the DownloadTracker concurrency guard prior to DB/file reads, and recheck session validity every 16 MiB or 30 s during streaming.",
+    "Strong web client accessibility and UX discipline: skip link, semantic landmarks, aria-live announcements, focus restoration and Escape-to-close on modal dialogs and menus, prefers-reduced-motion support, keyboard-accessible channel/thread navigation, and shared thread-state computation matching the Rust backend.",
+    "Live TUI modal/overlay precedence in LiveState::handle_key (src/tui.rs:6795-6845) mirrors the exact visual z-order in ui::draw_live (src/ui.rs:153-276), with a top-level too_small (<64x20) gate that blocks hidden forms/views while preserving Q detach, R refresh, Ctrl+C, and in-flight update status visibility.",
+    "Terminal lifecycle safety in src/terminal.rs: panic/drop guard restores raw mode, cursor, and alternate screen, handles SIGTERM/SIGHUP/SIGINT cleanly, supports --no-color, NO_COLOR, --plain ASCII, --no-alt-screen, and TERM=dumb inline fallback, and sanitises untrusted control/bidi/ANSI sequences before rendering.",
+    "Destructive and privileged actions across both TUI and web require explicit previews, typed confirmation phrases, recent strong authentication (password or WebAuthn passkey), and refuse weak token-opened sessions for mutations."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-485. Verified per-request CSP nonce substitution, common security headers (nosniff, no-referrer, DENY, COOP/CORP same-origin), Cache-Control no-store on HTML/API and no-cache+ETag on static assets, Origin/CSRF checks, __Host- cookies, weak vs strong session gating, /join/{code} validation, and WT-02 public_origin handling (lines 259-264)."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Read lines 1-1731. Verified open/session/SSE routes, atomic begin_session replacement, Guard rate limiting, approval_json server-side expired flag (WT48-001), WT-02 DB-backed public_origin on /web/api/state (lines 241, 273-274), and WT-06 SSE connection cap, hidden-state cache, and pooled reader usage on /web/api/live (lines 1503-1630)."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1600 (all production code and primary unit tests). Verified session token hashing, atomic replace_in, strong/recent sign-in enforcement, registration/sign-in/approval/passkey removal/link redemption transactions, and cross-session invalidation."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Read lines 1-652. Verified NFKC normalisation, Argon2id concurrency semaphore (AT_ONCE=2 with OwnedSemaphorePermit held inside spawn_blocking), and per-person/per-name throttling."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Read lines 1-393. Verified WebAuthn RP/origin validation, ES256/RS256 signature verification, credential ID matching, and sign_count monotonicity."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 1-850 (all browser attachment download paths). Verified DownloadTracker guard acquisition before DB/file open, streaming 16 MiB / 30 s session recheck, and WT-12/WT17-03 Content-Disposition: attachment filename sanitisation with bidi/control stripping and nosniff (lines 647-680)."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "partial",
+      "note": "Read lines 1-300. Verified AuthRuntime::public_origin DB fallback (WT-02, lines 124-129) and pooled read connections."
+    },
+    {
+      "module": "web/src/lib/* (api.ts, session.ts, router.ts, approvals.ts, utils.ts, live.ts, threads.ts, passkeys.ts, clipboard.ts)",
+      "depth": "full",
+      "note": "Read all 9 library modules plus web/index.html, web/dist/index.html, web/vite.config.ts, web/package.json, web/src/main.tsx, and web/src/app.css. Verified WT-05 shared thread-state derivation (threads.ts:50-54) cross-checked against src/threads.rs, WT-10 unified API error mapping (api.ts:144-169), WT-11 SSE reconnect/lifecycle handling (live.ts:10, 20-21), and recent-sign-in timestamp refresh on 204 responses."
+    },
+    {
+      "module": "web/src/pages/* (approve.tsx, channels.tsx, computers.tsx, people.tsx, settings.tsx, welcome.tsx)",
+      "depth": "full",
+      "note": "Read all 6 page modules in full. Verified WT-05 channel/thread state and selection rendering (channels.tsx:109-125, 160-175), WT-10 error display and in-flight mutation guards (welcome.tsx:31-34, 100-106; people.tsx:58-61; computers.tsx:76, 97, 118, 151, 203, 234, 254, 274), and WT-11 live updates/visibility handling (channels.tsx:224-251, 347-349)."
+    },
+    {
+      "module": "web/src/components/* (layout.tsx, link.tsx, copy.tsx, confirm.tsx, password.tsx, recent-sign-in.tsx, logo.tsx, ui/button.tsx, ui/dialog.tsx, ui/field.tsx, ui/menu.tsx)",
+      "depth": "full",
+      "note": "Read all 11 component modules in full. Verified focus trapping/restoration, Escape closing, accessible labels/live regions, recent-sign-in re-auth flow, and WT-11 dialog scroll/focus handling (ui/dialog.tsx:54)."
+    },
+    {
+      "module": "web/src/**/*.test.* (threads.test.ts, session.test.ts, utils.test.ts, clipboard.test.ts, pages.test.tsx)",
+      "depth": "full",
+      "note": "Read all 5 web test suites in full to verify behavioural coverage of auth flows, approvals, channels, people, computers, settings, and accessibility attributes."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-7610) plus test blocks (lines 7611-8000, 12900-13394). Verified WT52-001 fixed: top-level too_small gate at lines 6795-6806 blocks hidden modals/views while preserving Q and R, covered by cycle52_too_small_gates_hidden_modals_and_views_while_preserving_q_and_r (lines 13305-13393). Verified WT38-03 and follow-ups WT39-01/WT40-001..003/WT43-001/WT44-001/WT44-002/WT51-001 (lines 3730-3965, 4520-4575, 4675-4715, 4829-4845, 5395-5455, 5636-5650, 6358-6392). Verified WT-01 (lines 584-621, 3345-3355, 5460-5505), WT-03 (lines 3578-3591, 3605-3620, 7166-7176), WT-04 (lines 5249-5260, 5527-5530, 5577-5583), WT-07 (lines 6822-6833), and WT-13 (lines 6841-6844)."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read lines 1-3452. Verified visual z-order matches LiveState::handle_key, WT52-001 too-small screen renders in-flight update notice in GOLD (lines 153-184), WT38-03/follow-up rendering parity (lines 942, 2290, 2475), WT-04 (lines 1329-1361), WT-08 (lines 2829-2892), WT-09 (lines 327-350, 2513), and WT-13 (lines 444-447)."
+    },
+    {
+      "module": "src/terminal.rs",
+      "depth": "full",
+      "note": "Read lines 1-682. Verified raw-mode/alt-screen lifecycle, panic/drop terminal restoration, inline viewport fallback for TERM=dumb/--no-alt-screen, and signal handling (SIGINT/SIGTERM/SIGHUP)."
+    },
+    {
+      "module": "src/model.rs & src/main.rs & src/cli.rs (tui/demo routing)",
+      "depth": "partial",
+      "note": "Read src/model.rs (full, lines 1-600), src/main.rs (full, lines 1-81), and src/cli.rs terminal/demo/tui routing and help text (lines 1-1000, 5700-5900). Confirmed demo is strictly read-only in-memory sample navigation and tui/demo terminal flags match documentation."
+    },
+    {
+      "module": "docs/guide/index.html, docs/guide/operator-reference.html, docs/hld/17-keys-and-web-app.md, docs/release/RELEASE_CANDIDATE.md",
+      "depth": "partial",
+      "note": "Read operator-reference.html (full), 17-keys-and-web-app.md (full), RELEASE_CANDIDATE.md (full), and index.html prose/tables (skipping raw base64/SVG payload blobs). Verified TUI keybindings, minimum size guidance, web sign-in/weak-session rules, and documented platform limits match implementation."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code review of Rust server web routes, session/password/passkey modules, and browser attachment download streaming",
+    "Static end-to-end code review of React web client source, built dist/index.html, CSS, and unit/page test suites",
+    "Static end-to-end code review of Ratatui TUI state machine, key routing, modal/overlay z-order, terminal lifecycle, and regression tests",
+    "Cross-check of review-context/findings.md fixed-pending-review web/TUI findings (WT52-001, WT38-03, WT-01..WT-13) against current code at c45349a",
+    "Cross-check of docs/guide/index.html, docs/guide/operator-reference.html, and docs/hld/17-keys-and-web-app.md against current web and TUI behaviour"
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no cargo/npm builds, unit tests, integration tests, or linters were executed.",
+    "No live browser rendering, Playwright/Chromium interaction, screen-reader testing, or automated axe-core accessibility scan was run against web/dist.",
+    "No interactive PTY/terminal emulator resize, ANSI rendering, or signal-delivery execution was run against postquay tui or postquay demo.",
+    "web/dist/app.js and web/dist/app.css were not rebuilt to verify byte-for-byte freshness against web/src (though web/dist/index.html and review-context/evidence.md confirm the latest build).",
+    "Documented project limits remain outside static verification: macOS native CI evidence is pending and Windows native support is deferred."
+  ],
+  "release_blockers": []
+}

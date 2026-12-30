@@ -1,0 +1,280 @@
+{
+ "summary": "The client tests, scripts and workflows are in good order. The earlier fixes listed under coverage are present in the current code. Four P4 findings remain, all about tests that can pass although the thing they name is broken. No product defect was found, and no test was found that touches real data or credentials.",
+ "findings": [
+  {
+   "id": "TESTB26-001",
+   "title": "No test holds the promise that a missed server retention slot runs once and not once per slot",
+   "category": "tests",
+   "location": "tests/retention_policy.rs:574-581; product code src/server/retention.rs:4010",
+   "evidence": "docs/retention.md promises: 'A missed slot runs once and advances next_due_at by one interval, never once per missed slot.' The product computes now + interval. The test's comment says the next due moves one interval forward, but it only asserts next_due > 2020-01-01T00:00:00Z, the value it had set itself. The counts of one job and one policy_run row are read right after the first run, and the scheduler runs only at start and hourly, so they are one either way. The next restart in the test overwrites next_due_at. A search of tests/ and of the policy_run unit tests in src/server/retention.rs found no other assertion on the new value; those tests only set the column.",
+   "reproduction": "By reading: replace now with the old due time in the calculation at retention.rs:4010. The slot becomes 2020-01-01T01:00:00Z, which is still in the past, so the policy would run again at every start and every hour. The assertion at line 581 still passes, and so do the counts. Not run.",
+   "root_cause": "The assertion compares with the old slot and not with the present time.",
+   "impact": "A regression to one run per missed slot in a path that deletes server content on its own would not be noticed. The current product code is correct.",
+   "recommendation": "Assert that next_due_at lies about one interval after the time of the run, for example later than the time taken before the restart plus 3600 seconds, less a small margin. An exact comparison in a unit test of policy_run with its fixed now is simpler still.",
+   "tradeoffs": "None of note. The unit test needs no clock tolerance.",
+   "verification": "Make the change described under reproduction and see the new assertion fail; restore it and see it pass.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB26-002",
+   "title": "The five-host exit test does not look for injected files in the folder where the launcher runs",
+   "category": "tests",
+   "location": "tests/exit_s09.rs:1674; src/wake.rs:1301",
+   "evidence": "The message body holds $(touch PWNED) and `touch PWNED2`. The test looks for the files in project, requester_home and launcher_dir. The launcher is started with the binding root as its working directory, which is requester_dir = project/requester (exit_s09.rs:826), and the same test asserts that folder as the first line of the launcher log. The loop does not look there. tests/wake.rs:543 does look in the right folder for a local channel.",
+   "reproduction": "By reading: if a shell evaluated the body in the launcher's working directory, it would create project/requester/PWNED, and the loop would pass. Not run.",
+   "root_cause": "The list of folders leaves out the working directory of the process under test.",
+   "impact": "For a message from a remote channel this check cannot see the failure it is there for. The check of the launcher's arguments beside it and the test in wake.rs still guard most of it.",
+   "recommendation": "Add &requester_dir to the list of folders.",
+   "tradeoffs": "None.",
+   "verification": "Let the synthetic launcher create PWNED in its working directory once and see the test fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB26-003",
+   "title": "The terminal check that a pasted invitation stays masked can pass when it is shown",
+   "category": "tests",
+   "location": "tests/tui_coordination.rs:987-992 and 1037-1042; src/tui.rs event loop near 7286",
+   "evidence": "The test writes the invitation to the terminal and reads the screen in the next statement, with no wait. The program must first read the keys one at a time and draw, so the screen normally does not hold the field yet. The later check searches the raw output for the whole secret. The event loop draws once and then reads one key event, so an unmasked secret would be written one character per frame, with cursor movements between, and would not appear as one string.",
+   "reproduction": "By reading: with an unmasked field, text() returns the screen from before the paste, and raw() holds the characters apart from each other. Not run; that the raw output is split follows from the loop and was not observed.",
+   "root_cause": "A negative check with no sign that the thing it looks at has happened.",
+   "impact": "The end-to-end check gives little evidence for a secret on the screen. The unit test a_masked_invitation_is_never_rendered (src/tui.rs:9854) does hold the masking, so the behaviour is not unguarded.",
+   "recommendation": "Wait until the field shows its 24 bullets before reading the screen, then assert that the secret is absent.",
+   "tradeoffs": "None.",
+   "verification": "Turn off the mask of the field and see this test fail.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB26-004",
+   "title": "Two acceptance tests say they check logs and the raw terminal for content, and do not",
+   "category": "tests",
+   "location": "tests/exit_s08.rs:1131-1135 and tests/tui_lifecycle.rs:916-920",
+   "evidence": "exit_s08 says 'The server and both devices carry no retired content in logs or output', then reads only `sync status` of the laptop. Its daemon.log is read only for panic messages, the desk is not looked at, and the server log that stop_gracefully returns is discarded. tui_lifecycle says that no invitation secret, body or subject is in the raw terminal stream, then searches it only for pqa_ and for synthetic-unlock, the password of the test keyring, which the terminal program is never given. BODY_MARKER and SUBJECT_MARKER exist in that file and are compared only with one earlier screen (lines 733 and 737).",
+   "reproduction": "By reading: write a retired body to daemon.log or to the server log, or a message body to a later screen of the lifecycle test. Neither block would fail. Not run.",
+   "root_cause": "The comments promise more than the assertions do, and one marker is a value that cannot appear. This is the same kind of gap as TESTA25-02.",
+   "impact": "A leak of message content into these logs or screens would pass tests that are read as evidence that there is none.",
+   "recommendation": "In exit_s08, read daemon.log of both homes and the server log, assert that they are not empty, and look for the retired bodies and the queued reply. In tui_lifecycle, search the raw stream for BODY_MARKER and SUBJECT_MARKER, after checking that no screen of this test shows them on purpose, and drop the keyring password. Otherwise shorten the comments to what is checked.",
+   "tradeoffs": "If a log is empty in normal use, the check for a non-empty log has to be left out for it.",
+   "verification": "Write a marker into each source once and see the tests fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Tests that need a Secret Service run in a disposable session with their own HOME, and CI fails instead of skipping them.",
+  "The web tests for a request that waited hold the database lock, so they reach the race they describe.",
+  "The host pilot tests put only stub programs on PATH, so no installed coding tool can be started."
+ ],
+ "coverage": [
+  {
+   "module": "TESTB25-001",
+   "depth": "partial",
+   "note": "native_macos.rs uses a five-second session, counted from the launch; session.rs does the same."
+  },
+  {
+   "module": "TESTB25-002",
+   "depth": "partial",
+   "note": "agent_wait.rs let_it_wait looks for the waiting program below this session and checks that it still waits. A further 400 ms sleep follows that sign."
+  },
+  {
+   "module": "TESTB23-005",
+   "depth": "partial",
+   "note": "Covered by the same helper as TESTB25-002."
+  },
+  {
+   "module": "TESTB24-001",
+   "depth": "partial",
+   "note": "guide.rs has a_redirect_does_not_hide_the_commands_after_it, and tags are removed before entities are decoded."
+  },
+  {
+   "module": "TESTB23-001",
+   "depth": "partial",
+   "note": "guide.rs skips signatures with a <command> placeholder."
+  },
+  {
+   "module": "TESTB24-002",
+   "depth": "partial",
+   "note": "tui_coordination.rs reads the Actions line before it asserts that grant is absent."
+  },
+  {
+   "module": "TESTB24-003",
+   "depth": "partial",
+   "note": "HOME is set in the release, self_update, exit_s11 and installer suites."
+  },
+  {
+   "module": "TESTB24-004",
+   "depth": "partial",
+   "note": "tui_wake.rs and native_macos.rs look for 38;2, 48;2, 38;5 and 48;5."
+  },
+  {
+   "module": "TESTB23-004",
+   "depth": "partial",
+   "note": "wake.rs waits for two more answered calls."
+  },
+  {
+   "module": "TESTB22-001",
+   "depth": "partial",
+   "note": "support::leak::stored reads the database and its WAL; profiles.rs and exit_s09.rs use it."
+  },
+  {
+   "module": "TESTB22-002",
+   "depth": "partial",
+   "note": "skip.rs, preview.yml (POSTQUAY_REQUIRE_SECRET_SERVICE) and verify.py make a missing Secret Service visible."
+  },
+  {
+   "module": "TESTB22-004",
+   "depth": "partial",
+   "note": "attachments.rs asserts that the large send is not finished."
+  },
+  {
+   "module": "TESTA24-01",
+   "depth": "partial",
+   "note": "operational_drills.rs counts only samples taken while the transfer runs and requires at least one."
+  },
+  {
+   "module": "TESTA24-02",
+   "depth": "partial",
+   "note": "support/scratch.rs cleans up per test thread."
+  },
+  {
+   "module": "TESTA25-02",
+   "depth": "partial",
+   "note": "tests/auth.rs part: the secrets are used before the log and database are read. auth.rs has no explicit assertion that the log is not empty; the assertion exists in web.rs and in two server suites."
+  },
+  {
+   "module": "OPS4-05",
+   "depth": "partial",
+   "note": "test_release.py runs the real lines of the workflow for the download site."
+  },
+  {
+   "module": "C5-OPS-009",
+   "depth": "partial",
+   "note": "Seen with OPS4-05 in test_release.py."
+  },
+  {
+   "module": "C5-OPS-008",
+   "depth": "partial",
+   "note": "deploy.rs and test_deploy.py hold the order and the stop time of 45 seconds."
+  },
+  {
+   "module": "C6-OPS-006",
+   "depth": "partial",
+   "note": "Seen in deploy.rs and test_deploy.py: the proxy log settings."
+  },
+  {
+   "module": "C7-OPS-007",
+   "depth": "partial",
+   "note": "Seen in deploy.rs and test_deploy.py: addresses and headers are removed from the proxy log."
+  },
+  {
+   "module": "C13-OPS-002",
+   "depth": "partial",
+   "note": "release.py rotate and its tests are present."
+  },
+  {
+   "module": "PQ-003",
+   "depth": "partial",
+   "note": "skills.rs has an_install_waits_for_another_one_to_finish."
+  },
+  {
+   "module": "CLI10-001",
+   "depth": "partial",
+   "note": "wake.rs shows that another session's normal end leaves the launcher running."
+  },
+  {
+   "module": "PQ-004",
+   "depth": "partial",
+   "note": "onboard.rs has files_sent_to_another_computer_arrive."
+  },
+  {
+   "module": "TEST-01",
+   "depth": "partial",
+   "note": "verify.py runs the web tests and compares the built files."
+  },
+  {
+   "module": ".github/workflows/ (preview.yml, release.yml)",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "scripts/",
+   "depth": "full",
+   "note": "verify.py, sync_agent_skills.py, test_sync_agent_skills.py, sprint_workflow.py, test_sprint_workflow.py, release.py, host_pilot.py and test_host_pilot.py read in full."
+  },
+  {
+   "module": "tests/*.py and tests/linux_reboot/",
+   "depth": "full",
+   "note": "test_release, test_installer, test_pipe_install, test_deploy, test_preview and test_linux_reboot read in full."
+  },
+  {
+   "module": "tests/support/",
+   "depth": "partial",
+   "note": "agent, host, leak, mod, scratch, skip and terminal read in full; proxy.rs to line 230 and server.rs from line 60."
+  },
+  {
+   "module": "tests/deploy.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/onboard.rs, web.rs, agent_contract.rs",
+   "depth": "partial",
+   "note": "Read except the first helper lines (from lines 60, 100 and 20)."
+  },
+  {
+   "module": "tests/wake.rs, queue.rs, sync.rs, retention_policy.rs, local_trim.rs, lifecycle.rs",
+   "depth": "partial",
+   "note": "The larger part of the test bodies read; the rest searched."
+  },
+  {
+   "module": "tests/ agent_wait, attachments, attribution, auth, backup, cli, credential_store, detach, doctor, exit_s07, exit_s08, exit_s09, exit_s11, guide, native_macos, operational_drills, profiles, purge_job, self_update, session, trim_job, tui, tui_coordination, tui_lifecycle, tui_retention, tui_wake",
+   "depth": "partial",
+   "note": "Ranges around waits, negative checks and leak checks read; the rest searched by pattern."
+  },
+  {
+   "module": "tests/ installer, leave, legacy_adapter, release, retirement_convergence, skills",
+   "depth": "skimmed",
+   "note": "Short ranges read, the rest searched by pattern."
+  },
+  {
+   "module": "tests/ claims, cli_lifecycle, cli_retention, coordination, exit_s10, journal_schema, legacy_cutover, legacy_import, legacy_inventory, lifecycle_admin, release_reproduction, restore_regression, retention_eligibility, service, threads, transitions",
+   "depth": "skimmed",
+   "note": "Only searched by pattern for waits, weak assertions, skips and use of HOME; not read."
+  },
+  {
+   "module": "tests/server.rs, tests/server_*.rs",
+   "depth": "not_read",
+   "note": "Part of another pass. Two lines were seen in a search."
+  },
+  {
+   "module": "docs/audit/bench.py",
+   "depth": "full",
+   "note": "Read in full."
+  }
+ ],
+ "checks_run": [
+  "Read and searched files only (cat, sed, grep, wc).",
+  "One read-only Python scan for tests with few assertions.",
+  "Parsed this report as JSON after writing it."
+ ],
+ "limitations": [
+  "No test, build or product run was done, as the brief requires. The reproductions are reasoned from the code.",
+  "Many large test files were searched and not read in full; see coverage.",
+  "The statement in review-context/evidence.md that the suites pass was not checked."
+ ],
+ "release_blockers": []
+}

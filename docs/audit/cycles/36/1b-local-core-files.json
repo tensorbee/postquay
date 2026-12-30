@@ -1,0 +1,226 @@
+{
+  "summary": "Independent read-only audit pass 1b (local core files) of commit snapshot 5603338 covering src/retention.rs, src/journal.rs, src/bindings.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, and src/ipc/{mod,unix,windows}.rs. All cycle 35 fixes in scope (LC35B-001, LC35B-002, LC35D-04) and prior fixes (PQ-090, LC34-01, LC34B-01, LC-002, LC-007, LC-009, LC-011, PQ-014, PQ-016, PQ-066) are verified as sound in the current code with meaningful regression tests. Fresh review found two confirmed P3 defects in src/retention.rs: (1) RetentionMessage omits the status subject marker so ThreadState::Blocked can never be derived and the documented \"blocked\" exclusion reason is permanently 0 across both local and server previews, and (2) retention::evaluate compares RFC3339 timestamps lexicographically against whole-second cutoffs, treating fractional-second timestamps (such as messages::commit_local's %fZ timestamps on legacy-share channels) at or up to 999 ms after the cutoff as strictly before the cutoff because ASCII '.' < 'Z'. No release blockers (P0/P1/P2) were found in this scope.",
+  "findings": [
+    {
+      "id": "LC36B-001",
+      "title": "Retention engine omits status subject marker, making the documented 'blocked' exclusion reason permanently 0 and misclassifying blocked threads",
+      "category": "functional_correctness",
+      "location": "src/retention.rs:85-96 (RetentionMessage), src/retention.rs:185-197 (thread_message), src/retention.rs:575-633 (local_preview_inner), src/server/retention.rs:190-248 (load_input)",
+      "evidence": "src/threads.rs:139 and 149-151 derive ThreadState::Blocked from `STATUS => latest_status = Some(message.subject.as_str())` followed by `if latest_status == Some(STATUS_BLOCKED) { return ThreadState::Blocked; }`. src/retention.rs:56 includes `\"blocked\"` in `REASONS` (not listed among the reserved-at-zero reasons at lines 45-47) and src/retention.rs:214 maps `ThreadState::Blocked => \"blocked\"` in `state_reason`. However, `RetentionMessage` (src/retention.rs:85-96) has no field for the status marker/subject, `thread_message` (src/retention.rs:193) hardcodes `subject: String::new()`, `local_preview_inner` (src/retention.rs:576-580) does not query `subject`, and `src/server/retention.rs:192-194` (`load_input`) likewise does not query `subject`.",
+      "reproduction": "1. Create a question thread and post a `status` reply with `subject = \"blocked\"` (no resolution) dated strictly before the retention cutoff (e.g., 2025-01-01T00:00:00Z with cutoff 2026-01-01T00:00:00Z). 2. Run `postquay history preview --scope local` or `--scope server` (or call `retention::local_preview` / `server::retention::preview`). 3. Inspect the returned `reasons` counts: `blocked` is 0 and the thread is miscounted under `open` (or `acknowledged`/`waiting_clarification`/`answered` depending on earlier replies).",
+      "root_cause": "When constructing the content-free `RetentionMessage` projection for the shared retention engine, `subject` was omitted completely even though `status` messages store the bounded `\"blocked\"` state marker in the `subject` column (documented in src/threads.rs:7-10 and docs/agents.md:181).",
+      "impact": "No data loss occurs because a blocked thread still lacks a `resolution` and therefore derives a different non-resolved state (`open`, `acknowledged`, `waiting_clarification`, or `answered`) rather than `resolved`. However, operators inspecting local or server retention previews always see `blocked: 0` and inaccurate exclusion breakdowns, and `state_reason`'s `ThreadState::Blocked` arm is unreachable dead code.",
+      "recommendation": "Add a content-free boolean `pub status_blocked: bool` (or bounded marker `Option<&'static str>`) to `RetentionMessage`, populate it in both `src/retention.rs::local_preview_inner` and `src/server/retention.rs::load_input` via SQL `CASE WHEN kind = 'status' AND subject = 'blocked' THEN 1 ELSE 0 END` (so free-form subjects never leave SQLite), and map it to `threads::STATUS_BLOCKED` in `retention::thread_message` when true.",
+      "tradeoffs": "Adds one boolean field to `RetentionMessage` and one SQL expression in two queries; keeps the retention model strictly content-free because no arbitrary subject text is read or stored.",
+      "verification": "Add unit tests in `src/retention.rs` (both pure `evaluate` and `local_preview`) and `src/server/retention.rs` with an old question + `status` (`subject = \"blocked\"`) reply, asserting `result.empty`, `reason(&result, \"blocked\") == 1`, and `reason(&result, \"open\") == 0`; also verify a later non-`blocked` status reply clears `blocked` back to its underlying state.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC36B-002",
+      "title": "retention::evaluate compares RFC3339 timestamps lexicographically against whole-second cutoffs, treating fractional-second messages up to 999 ms after the cutoff as eligible",
+      "category": "messaging_integrity_and_durability",
+      "location": "src/retention.rs:270-275 (evaluate), interacting with src/retention.rs:614-620 (local_preview_inner) and src/messages.rs:3899-3908 (commit_local)",
+      "evidence": "src/retention.rs:6-8 documents that a thread is eligible only when every message committed strictly before the cutoff. `normalize_cutoff` and `cutoff_from_age` (src/retention.rs:338-349) always format `input.cutoff` as 20-character whole-second UTC (`YYYY-MM-DDTHH:MM:SSZ`). However, `messages::commit_local` (src/messages.rs:3907) stores `messages.created_at` using `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')` (e.g., `2026-02-01T00:00:00.500Z`). On a local channel attached to a legacy share (`local_channel != 0`), `local_preview_inner` (src/retention.rs:618) passes `row_created_at` directly into `RetentionMessage.created_at`. In `evaluate` (src/retention.rs:273), `message.created_at.as_str() >= input.cutoff.as_str()` compares byte 19: `'.'` (ASCII 0x2E) < `'Z'` (ASCII 0x5A), so `\"2026-02-01T00:00:00.000Z\" >= \"2026-02-01T00:00:00Z\"` and `\"2026-02-01T00:00:00.500Z\" >= \"2026-02-01T00:00:00Z\"` both evaluate to `false`.",
+      "reproduction": "1. On a local channel attached to a legacy share, commit a standalone `status` message via `commit_local` (which records `created_at` with `.fffZ`, e.g. `2026-02-01T00:00:00.500Z`) and publish it to the share so it is not excluded by `local_only_history`. 2. Call `retention::local_preview` (or `retention::evaluate`) with `cutoff = \"2026-02-01T00:00:00Z\"`. 3. Observe that `evaluate` treats `2026-02-01T00:00:00.500Z` as strictly before `2026-02-01T00:00:00Z`, marking the thread eligible instead of excluding it as `recent_activity`.",
+      "root_cause": "Raw lexicographical string comparison of RFC3339 UTC strings breaks when one side has fractional seconds (`.fffZ`) and the other omits them (`Z`), because ASCII `'.'` sorts before `'Z'`.",
+      "impact": "Violates the strict `< cutoff` retention boundary by up to 999 ms on legacy-share channels (and any future/ingested RFC3339 timestamp with fractional seconds): a resolved thread or standalone status committed at or within the cutoff second can be selected for eviction instead of retained as `recent_activity`.",
+      "recommendation": "Replace the raw string comparison at `src/retention.rs:273` with a small helper `is_at_or_after_cutoff(created_at: &str, cutoff: &str) -> bool` that parses UTC RFC3339 timestamps with optional fractional seconds (or compares whole seconds plus fractional nanoseconds, failing closed to `true` / recent if unparseable). Because `cutoff` has whole-second precision (`YYYY-MM-DDTHH:MM:SSZ`), any valid UTC instant with whole seconds `>= cutoff_secs` (including `.000Z`..`.999Z`) is `>= cutoff`.",
+      "tradeoffs": "Minimal overhead per message in `evaluate` (a simple fixed-format byte parser with no external crate), and failing closed on malformed timestamps makes eligibility strictly safer.",
+      "verification": "Extend `strict_cutoff_and_high_water_mark_keep_recent_work` in `src/retention.rs` to assert that `2026-02-01T00:00:00.000Z` and `2026-02-01T00:00:00.500Z` are excluded as `recent_activity` against cutoff `2026-02-01T00:00:00Z`, while `2026-01-31T23:59:59.999Z` remains eligible.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "src/ipc/unix.rs handles macOS-specific socket quirks thoroughly: self-pipe non-blocking `O_CLOEXEC` waker with blocking restoration on accepted sockets (PQ-090), 100 ms `READ_SLICE` to survive missed wakeups (PQ-016), `unless_closed` for macOS `EINVAL` on closed peers (PQ-084), kernel peer-UID verification, and private runtime directory fallback when `/tmp` is squatted (LC-011).",
+    "src/file_io.rs and src/spool.rs enforce strict separation between file I/O and SQLite transactions: `FilePool` holds no journal handle by construction, bounds import copies via RAII `ImportPlace`, never drops tracked deletions when saturated, and `RealFs::copy` hashes before/during copy and re-stats after fsynced rename.",
+    "src/journal.rs validates every schema version 1..=20 (tables, columns, indexes, triggers) before configuring WAL or migrating, wraps each migration in a single transaction, secures the journal file mode 0600 before WAL creation, and supports read-only `query_only` diagnosis.",
+    "src/contract.rs centralizes all agent command verbs, stdin field allowlists, capability blocks, and safe unknown-field error formatting without echoing hostile input.",
+    "src/domain.rs includes a compile-time-backed test (`every_refusal_of_the_server_is_named_and_agrees_with_its_exit_code`) that parses `src/server/error.rs` to prevent drift between server error codes, `SERVER_ERRORS`, retryability, and exit codes."
+  ],
+  "coverage": [
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all 3,448 lines including pure eligibility engine, local preview adapter, preview store, policy CRUD/scheduler, batched savepoint trim execution, and all unit tests. Found LC36B-001 and LC36B-002."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read all 3,935 lines including Journal::open, diagnose, schema validation for versions 1..=20, transactional migration runner, and all migration/rollback tests. No defects found."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all 2,749 lines including channel creation/resolution, detach/reattach/purge/observed lifecycle transitions, export_pending, provisioning/adoption, roster, and session context validation. Verified LC35D-04, LC-002, LC-007, LC-009. No new defects found."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all 1,165 lines including quota reservation, staging, unreferenced_staged, release/reclaim, startup sweep, and all unit tests. Verified LC34-01. No defects found."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all 1,652 lines including RealFs inspect/copy/read_chunk/append_cache/finalize_cache/hash_file/quarantine, FilePool bounded queue, ImportPlace RAII guard, stopping/Drop behavior, and all unit tests. No defects found."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1,998 lines including SERVER_ERRORS, ErrorBody constructors, remote_pending read/write classification, exit_code_for, Envelope, and all unit tests. Verified LC35B-002. No defects found."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines including COMMANDS, limits, features, capability_block, stdin field allowlists, unknown_field sanitization, and tests. No defects found."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read all 203 lines including protocol constants, timeouts, Error types, is_timeout, platform re-exports, and unsupported stubs. No defects found."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1,067 lines including read_message, Connection, Listener self-pipe waker, bind/connect/bind_run/connect_run, fallback_dirs/private_runtime_dir, acquire_lock, peer credential/parent checks, and all tests. Verified PQ-090, PQ-016, LC-011. No defects found."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read all 966 lines including named-pipe Connection/Listener/Waker, overlapped I/O draining, user SID DACL creation/verification, lock acquisition, and tests. Note: Windows is documented unsupported in this release and was not executed."
+    },
+    {
+      "module": "src/schema_020.sql",
+      "depth": "full",
+      "note": "Read all 174 lines referenced by src/journal.rs to verify schema 20 triggers, indexes, table rebuilds, and foreign-key safety."
+    },
+    {
+      "module": "src/threads.rs",
+      "depth": "partial",
+      "note": "Read lines 1-300 (`derive_state`, `derive_for`, `validate_reply`) to trace `ThreadState::Blocked` and `subject` marker handling for LC36B-001."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Inspected `load_input` (lines 176-250) and `evaluate` callers to confirm `LC36B-001` affects both local and server retention previews."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Followed callers of `bindings::detach`, `bindings::set_observed_lifecycle`, `bindings::apply_purged`, `bindings::validate_session_context`, `retention::local_preview`, `retention::local_preview_at`, and `retention::apply_local_rows` to verify interaction invariants."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Followed `commit_local` (`strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`), `ONLY_HERE` message ordering, and outbox payload `\"reply_to\"` key to verify `LC36B-002`, `PQ-066`, and `only_here` retention safety."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Followed `clear_channel_cache_rows`, `channel_cache_files`, and `cache_file` path scoping for `bindings::detach` and `retention::apply_local_rows`."
+    },
+    {
+      "module": "src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Followed `ingest_record` timestamp handling for `LC36B-002`."
+    },
+    {
+      "module": "docs/agents.md",
+      "depth": "partial",
+      "note": "Read portable command surface, exit code documentation, and queue/retention semantics to verify `domain::exit_code_for` and `retention` contracts."
+    },
+    {
+      "module": "review-context/evidence.md",
+      "depth": "full",
+      "note": "Read all 21 lines to review test execution evidence and known limits."
+    },
+    {
+      "module": "review-context/findings.md",
+      "depth": "partial",
+      "note": "Parsed full table and read cycles 33-35 plus all entries referencing the 10 assigned files and rejected/deferred items."
+    },
+    {
+      "module": "LC35B-001",
+      "depth": "full",
+      "note": "Verified fixed in `src/retention.rs:857-868`: `local_preview_inner` retains only `eligible_threads` in `threads_with_attachments` (verified cached remote attachments), sets `counts.threads = eligible_threads.len()`, zeros `counts.messages`, and recomputes `digest` and `empty`. Regression test `attachments_only_preview_excludes_attachmentless_threads_and_counts_zero_messages` (lines 3386-3447) fails without the fix."
+    },
+    {
+      "module": "LC35B-002",
+      "depth": "full",
+      "note": "Verified fixed in `src/domain.rs:1546-1561`: `invalid_token`, `token_expired`, `refresh_reuse` map to exit 5, and `account_not_found`, `member_ambiguous` map to exit 3. Regression assertions added to `every_refusal_of_the_server_is_named_and_agrees_with_its_exit_code` (lines 1942-1946)."
+    },
+    {
+      "module": "LC35D-04",
+      "depth": "full",
+      "note": "Verified fixed in `src/bindings.rs:971-978`: `set_observed_lifecycle` uses `CASE WHEN detached_at IS NOT NULL THEN 'detached' ELSE ?2 END`, preserving detached state while still updating `generation` and preserving `membership_revoked`. Regression test `an_archive_does_not_forget_that_the_person_left` (lines 2466-2485) exercises both `archived` and `stopped` on a detached channel."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified fixed in `src/ipc/unix.rs:177-276`: `Listener::waker` creates a non-blocking `O_CLOEXEC` self-pipe, `accept` polls `[listener, wake]` prioritizing the wake pipe, and accepted sockets are restored to blocking mode via `unless_closed(stream.set_nonblocking(false))`."
+    },
+    {
+      "module": "LC34-01",
+      "depth": "full",
+      "note": "Verified fixed in `src/spool.rs:277-281`: `unreferenced_staged` guards `json_each` with `CASE WHEN json_valid(h.payload) THEN h.payload ELSE '{}' END`, covered by `a_held_message_without_text_does_not_stop_the_clean_up` (lines 856-885)."
+    },
+    {
+      "module": "LC34B-01",
+      "depth": "full",
+      "note": "Verified in `src/bindings.rs:285-296`, `473-475`, `974-975`, and `src/service.rs:13372-13384`: `membership_revoked` is preserved in `last_error` across `detach`, `set_resolved_state` stop, and `set_observed_lifecycle` and checked by `history_membership_revoked` before local retention preview/apply/policy."
+    },
+    {
+      "module": "LC-002",
+      "depth": "full",
+      "note": "Verified fixed in `src/bindings.rs:441-452` and `489-504`: on-disk `channel_cache_files` and `cache_files` are deleted only when `cache_cleared` (`options.remove_cache`) is true."
+    },
+    {
+      "module": "LC-007",
+      "depth": "full",
+      "note": "Verified fixed in `src/bindings.rs:1931-1988`: `roster` selects `m.origin` as column 9 (`String`) and `binding_count` as column 10 (`i64`) and writes them to their matching JSON keys, covered by `only_this_computers_agent_stands_for_a_remote_channel` (lines 2643-2652)."
+    },
+    {
+      "module": "LC-009",
+      "depth": "full",
+      "note": "Verified fixed in `src/bindings.rs:348`, `546-550`, and `646-666`: `pending_counts`, `discard_pending_rows`, and `export_pending` all include `sync_quarantine`, covered by `a_quarantined_send_is_exported_and_discarded_with_the_channel` (lines 2674-2748)."
+    },
+    {
+      "module": "LC-011",
+      "depth": "full",
+      "note": "Verified fixed in `src/ipc/unix.rs:453-520`: `endpoint_path` iterates `fallback_dirs` trying `/tmp/pq-{uid}-{hash}` and then `private_runtime_dir()` (`_CS_DARWIN_USER_TEMP_DIR` on macOS, `/run/user/{uid}` on Linux), covered by `a_taken_name_in_tmp_does_not_keep_the_service_from_starting` (lines 943-970)."
+    },
+    {
+      "module": "PQ-014",
+      "depth": "full",
+      "note": "Verified fixed in `src/retention.rs:640-657`: for local channels, `local_preview_inner` populates `facts.local_only_history` for any thread with a message not in `legacy::adapter::messages_on_share`, covered by `an_attached_share_only_frees_messages_it_holds` (lines 2743-2854)."
+    },
+    {
+      "module": "PQ-016",
+      "depth": "full",
+      "note": "Verified fixed in `src/ipc/unix.rs:20-23`, `40-67`, and `157-160`: Unix socket reads use 100 ms `READ_SLICE` and retry timeouts until `waiting_since.elapsed() >= timeout`, covered by `a_missed_wake_up_does_not_lose_a_complete_message` (lines 892-907)."
+    },
+    {
+      "module": "PQ-066",
+      "depth": "full",
+      "note": "Verified fixed in `src/retention.rs:703` (`value.get(\"reply_to\")`), matching `src/messages.rs:629` (`\"reply_to\": reply_to`), covered by `the_local_adapter_selects_a_resolved_thread_and_counts_one_unique_file` (lines 2527-2548)."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code audit of all 10 assigned Rust source modules and src/schema_020.sql inside /private/tmp/claude-501/s/619143845653/scratchpad/neon.",
+    "Cross-module call-graph and SQL schema/query verification via read-only Python/file inspection against src/threads.rs, src/server/retention.rs, src/service.rs, src/messages.rs, src/attachments.rs, src/legacy/adapter.rs, and docs/agents.md.",
+    "JSON syntax and schema validation of the generated report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Read-only audit pass: did not compile, run `cargo test`, run Clippy, execute Postquay binaries, run benchmarks, or perform live OS/filesystem/network fault injection per review rules.",
+    "Windows transport (`src/ipc/windows.rs`) was reviewed statically only; Windows is documented unsupported in this release and tests are not executed on Windows per `review-context/evidence.md`.",
+    "`src/messages.rs` and `src/service.rs` were assigned to pass 1a and were inspected only where needed to follow calls from the 10 assigned files."
+  ],
+  "release_blockers": []
+}

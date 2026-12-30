@@ -1,0 +1,218 @@
+{
+  "summary": "Independent read-only audit of Postquay architecture, module boundaries, concurrency, resource lifecycle, and performance (Round 36, pass 8-architecture-performance-tests). Verified Cycle 35 fix ARCH35-001 (UploadLocks cancellation cleanup and UUID validation) along with related concurrency/resource fixes PQ-090, PQ-091, LC35C-01, LC35D-02, SC35-002, and C35-OPS-001; all verified fixes are sound in the current snapshot, and existing deferrals/rejections (ARCH-01, PQ-079, ARCH3-001/002/004, ARCH4-004) remain justified. Fresh review across the server, local daemon, workers, IPC, HTTP/WebSocket clients, legacy adapter, wake supervisor, TUI, and web frontend identified 4 substantiated defects (1 P2, 2 P3, 1 P4) with no P0/P1 release blockers.",
+  "findings": [
+    {
+      "id": "ARCH36-001",
+      "title": "Server upload reservation check_quota scans all historical published uploads in the channel inside the single writer transaction",
+      "category": "performance-scalability",
+      "location": "src/server/uploads.rs:390-440 (check_quota), src/server/uploads.rs:836-935 (insert_published_attachments), src/server/uploads.rs:1360-1465 (sweep_plan), src/server/schema/007_uploads.sql:29-70",
+      "evidence": "In `src/server/uploads.rs:836-935`, `insert_published_attachments` verifies `uploads.state == \"complete\"` and inserts into `message_attachments`, but never transitions `uploads.state` out of `'complete'` or records a `published_at` marker. Consequently, every published attachment remains `state = 'complete'` in `uploads` until trimmed or purged. On every new upload reservation (`POST /v1/channels/{channel_id}/uploads`), `uploads::reserve` runs `check_quota` (`src/server/uploads.rs:417-432`) inside a `BEGIN IMMEDIATE` transaction on the single server writer thread, executing `SELECT COALESCE(SUM(u.size_bytes), 0) FROM uploads u WHERE u.channel_id = ?1 AND u.upload_id IS NOT ?2 AND (u.state IN ('reserved','uploading') OR (u.state = 'complete' AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.channel_id = u.channel_id AND ma.blob_id = u.blob_id)))`. Even with `uploads_by_channel(channel_id, state)`, evaluating the `state = 'complete'` branch visits every historical published attachment in the channel, fetches its `uploads` row for `blob_id`/`size_bytes`, and performs a correlated `NOT EXISTS` index lookup into `message_attachments(channel_id, blob_id)`. Similarly, the hourly `uploads::sweep_plan` (`src/server/uploads.rs:1378-1429`, also inside `BEGIN IMMEDIATE` on the single writer) selects all historical `'expired'`/`'cancelled'`/`'failed'` rows in `uploads` (causing `apply_sweep` at lines 1490-1505 to stat every historical failed/cancelled stage path every hour forever) and scans all `blobs` rows (`WHERE b.created_at <= ?1`, with no index on `blobs.created_at`) with four correlated `NOT EXISTS` subqueries per row.",
+      "reproduction": "1. Publish N messages with attachments in a channel (e.g., 5,000 messages with 2 attachments each = 10,000 `uploads` rows with `state = 'complete'` and matching `message_attachments` rows). 2. Issue a new `POST /v1/channels/{channel_id}/uploads` reservation. 3. Observe SQLite step count (or `EXPLAIN QUERY PLAN`) inside `uploads::reserve` -> `check_quota`: the query scans all 10,000 `complete` rows in `uploads` for that channel and runs 10,000 lookups against `message_attachments` while holding the single server writer transaction. 4. Similarly, observe `uploads::sweep_plan` scanning every historical `blobs` row and every historical `expired`/`cancelled`/`failed` upload row on each hourly sweep.",
+      "root_cause": "`uploads` keeps published rows in `state = 'complete'` indistinguishable from completed-but-unpublished uploads, forcing `check_quota` to inspect every historical published attachment via a `NOT EXISTS` join against `message_attachments` inside the single writer lock; likewise, swept stage rows and referenced blobs have no schema state or partial index separating active/unreclaimed candidates from settled history.",
+      "impact": "Every attachment upload reservation (up to 16 per message) scales linearly `O(N)` with the channel's total attachment history while holding the server's single SQLite writer lock (`BEGIN IMMEDIATE`), increasing write-queue latency and blocking concurrent message publishes, session heartbeats, and token refreshes across all organisations. Hourly maintenance sweeps similarly degrade linearly with cumulative server blob and failed-upload history.",
+      "recommendation": "Add a server schema migration that records publication on `uploads` (e.g., `published_at TEXT` set in `insert_published_attachments`, or transitioning `uploads.state` to `'published'` while backfilling existing rows joined to `message_attachments`) plus a partial index `CREATE INDEX uploads_in_flight ON uploads(channel_id, size_bytes) WHERE state IN ('reserved', 'uploading') OR (state = 'complete' AND published_at IS NULL)` so `check_quota` touches only genuinely in-flight/unpublished uploads in `O(in_flight)`. For `sweep_plan`, record when a stage file has been cleaned (or index uncleaned expired/cancelled/failed uploads) and maintain a narrow candidate query/index for unreferenced blobs so hourly sweeps do not re-scan all historical published blobs and already-deleted stage rows.",
+      "tradeoffs": "Requires a small additive server schema migration (version 19) and backfill of existing `uploads` rows joined to `message_attachments`, plus updating any queries that assume published uploads have `state = 'complete'` (using `published_at IS NULL` avoids changing the `state` CHECK constraint and existing replay checks).",
+      "verification": "Add a SQLite step-count regression test (matching the style of `ARCH3-003`/`ARCH4-003` tests) populating a channel with 1,000 vs 4,000 published attachments and asserting that `uploads::reserve` (`check_quota`) executes a constant, small number of database steps independent of published attachment count, and verify that completed-but-unpublished uploads still count against `MAX_CHANNEL_IN_FLIGHT`.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH36-002",
+      "title": "Server purge::worker head-of-line blocks independent channel purges behind one draining purge and polls the single writer 8 times/second during drains",
+      "category": "concurrency-resource-lifecycle",
+      "location": "src/server/purge.rs:2565-2650 (run_job), src/server/purge.rs:2724-2768 (settle_jobs, worker)",
+      "evidence": "`purge::worker` (`src/server/purge.rs:2755-2768`) delegates to `settle_jobs` (`src/server/purge.rs:2724-2750`), which iterates `for job_id in jobs { run(job_id).await; }` sequentially. Inside `run_job` (`src/server/purge.rs:2565-2650`), when `step()` returns `PurgeStepAction::Drain { channel_id }` and either an active backup lease (`leases.0 > 0`, up to 6 hours) or an open download stream (`streams > 0`) exists, `run_job` stays inside its inner `loop` (calling `try_purge_drain_wait`, sleeping 250 ms at line 2613, and calling `try_purge_step` again) instead of returning to let `settle_jobs` advance other jobs. The same 250 ms inner loop occurs in `PurgeStepAction::DeleteFiles` (lines 2620-2638) when `held_backups > 0`. While waiting on a backup or download, each 250 ms tick submits two `BEGIN IMMEDIATE` transactions (`try_purge_step` and `try_purge_drain_wait`) to the single server writer thread and runs a blocking `read_dir` + JSON parse of `maintenance/lease-*.json` (`lease_state`), even when `(waiting_on, leases, streams)` has not changed.",
+      "reproduction": "1. Start a slow or large (up to 256 MiB) attachment download on archived Channel A (or hold a backup lease on the server). 2. Request a purge of Channel A so `purge::worker` enters `run_job(A)` and blocks in `PurgeStepAction::Drain`. 3. While Channel A's download stream is still open, request a purge of archived Channel B (which has zero open download streams). 4. Channel B's purge job remains stuck in `requested` (unable to revoke memberships, delete rows/files, or write its tombstone) until Channel A's download completes or times out. Meanwhile, `run_job(A)` sends 8 `BEGIN IMMEDIATE` requests per second to the single writer thread and scans `maintenance/` 4 times per second.",
+      "root_cause": "`run_job` drives a draining purge job in an indefinite inner polling loop rather than yielding back to `settle_jobs` on a drain wait, and unconditionally invokes `try_purge_step` and `try_purge_drain_wait` every 250 ms without change detection or backoff.",
+      "impact": "An open download stream on one purging channel stalls all subsequent purge jobs on unrelated channels until the stream drains or times out. During a backup (which can hold a lease for up to 6 hours), a waiting purge continuously generates 8 writer-queue transactions/sec and 4 blocking directory scans/sec on the server.",
+      "recommendation": "Have `run_job` return a `Waiting` / `Progressed` status (or yield immediately after recording a changed drain wait) so `settle_jobs` advances all other pending purge jobs in round-robin order before sleeping. Track the last recorded `(waiting_on, held_backups, latest, streams)` per job so `try_purge_drain_wait` is sent only when the state changes, and increase the poll interval during long waits (e.g., exponential backoff from 250 ms up to 2–5 s, waking immediately on `purge_notify`).",
+      "tradeoffs": "Slightly higher latency (up to the capped backoff, e.g., 1–2 s) before detecting that a long-running backup lease expired, which is negligible relative to backup durations and can remain short (250 ms) in tests or on the first few checks.",
+      "verification": "Add a unit/integration test with two purge jobs where Channel A has an open `DownloadGuard` on `state.downloads()` and Channel B has none, verifying that `purge::worker` completes Channel B's purge while Channel A remains in `draining`. Also assert that a steady drain wait does not issue repeated `try_purge_drain_wait` calls when counts are unchanged.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH36-003",
+      "title": "Client complete_upload uses streaming_agent with a 30 s read timeout, prematurely aborting slow 256 MiB completions and stacking detached server tasks",
+      "category": "performance-reliability",
+      "location": "src/client/http.rs:102-116 (streaming_agent, streaming_agent_with_idle), src/client/http.rs:1721-1738 (UreqRemoteApi::complete_upload), src/server/routes/uploads.rs:350-356 (complete_upload, settle)",
+      "evidence": "The server allows up to `COMPLETION_REQUEST_TIMEOUT = 600 s` (`src/server/http.rs:42`) for `POST /v1/uploads/{upload_id}/complete` because verifying/hashing a 256 MiB staged file, fsyncing, and renaming can exceed 30 s on slow storage. `UreqRemoteApi::complete_upload` (`src/client/http.rs:1721-1738`) explicitly states: \"the server allows 600 s, so the client must not impose a 30 s overall deadline\", and switches from `agent()` to `streaming_agent()`. However, `streaming_agent()` (`src/client/http.rs:102-116`) configures `.timeout_read(HTTP_TIMEOUT)` where `HTTP_TIMEOUT = 30 s` (`src/client/http.rs:12`). Because `POST /v1/uploads/{upload_id}/complete` sends no response bytes until hashing, fsync, rename, and DB commit all finish, `ureq`'s 30 s `timeout_read` still fires at 30 s. On each 30 s timeout, `PendingUpload::resume_after_break` (`src/service.rs:5445-5477`) increments `attempts`, checks `GET /v1/uploads/{id}` (still `uploading` while the first server `complete` holds `UploadLocks`), and re-sends `POST /v1/uploads/{id}/complete`, which spawns another detached `settle(complete(...))` task (`src/server/routes/uploads.rs:350-356`) waiting on `UploadLocks::lock(&upload_id)`.",
+      "reproduction": "1. Upload a 256 MiB attachment to a server whose disk takes >30 s to hash and fsync the staged file in `verify_and_rename`. 2. Client's `postquay-uploads-*` worker calls `UreqRemoteApi::complete_upload`. 3. After 30 s with no response bytes, `streaming_agent()` returns `ureq::Error::Transport` (read timeout) -> `ClientError::ServiceUnavailable`. 4. `PendingUpload` retries `UploadStatus` + `CompleteUpload` every ~30 s, burning retry attempts and piling up detached `settle(complete(...))` tasks on the server behind `UploadLocks` until the first completion finishes (or failing a non-queued send after `MAX_UPLOAD_ATTEMPTS` retries).",
+      "root_cause": "`streaming_agent()` removes `ureq`'s overall `.timeout()` in favor of a 30 s per-read idle timeout, which works for chunked streaming (`upload_chunk`, `download_attachment`) where bytes flow continuously, but acts as a hard 30 s total timeout on `complete_upload` where the server writes zero bytes during the entire hash/fsync/rename phase.",
+      "impact": "Contradicts the documented 600 s completion budget on slow pilot disks: causes unnecessary client retry storms, stacks detached `settle` tasks on the server waiting on `UploadLocks`, and can exhaust `MAX_UPLOAD_ATTEMPTS` on non-queued sends if server completion takes longer than the retry window.",
+      "recommendation": "Use a dedicated completion read timeout for `UreqRemoteApi::complete_upload` matching the server's `COMPLETION_REQUEST_TIMEOUT` (e.g., `COMPLETION_READ_TIMEOUT = Duration::from_secs(605)` via `streaming_agent_with_idle`, keeping `timeout_connect` and `timeout_write` at `HTTP_TIMEOUT`), while keeping `streaming_agent()` at 30 s idle timeout for `upload_chunk` and `download_attachment`. Because uploads already run on their own per-profile `postquay-uploads-*` thread (`src/workers.rs:1066-1089`), waiting on a slow completion does not block RPCs, heartbeats, or WebSocket hints.",
+      "tradeoffs": "If a server silently drops a TCP connection without FIN/RST during `complete_upload` (blackhole), the upload worker waits longer before retrying; however, `POST /v1/uploads/{id}/complete` runs on the dedicated upload thread and the server's own 600 s route timeout bounds normal failures.",
+      "verification": "Add a client HTTP unit test (matching `streaming_agent_with_idle` tests at `src/client/http.rs:2089-2140`) with a mock TCP server that delays response headers by >30 s (or scaled timeout) before answering 200 JSON, verifying `complete_upload` succeeds on the first attempt without timing out at `HTTP_TIMEOUT`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH36-004",
+      "title": "Web asset handler recomputes SHA-256 over the 406 KiB embedded JS bundle on a Tokio async thread on every request",
+      "category": "performance-efficiency",
+      "location": "src/server/web/mod.rs:33-38 (SCRIPT, STYLE, ICON, FONT, LICENCES), src/server/web/mod.rs:182-200 (asset)",
+      "evidence": "`src/server/web/mod.rs:182-187` computes `Sha256::digest(body)` inside `async fn asset(...)` on every HTTP request for embedded `&'static [u8]` assets (`SCRIPT` is 406 KiB, `LICENCES` is 59 KiB, `FONT` is 45 KiB). Because `asset` responds with `Cache-Control: no-cache`, browsers send conditional `If-None-Match` requests on every page load, executing a 406 KiB SHA-256 hash directly on a Tokio async worker thread even to return `304 Not Modified`.",
+      "reproduction": "1. Load any web app page repeatedly in a browser (or issue `GET /web/app.js` with `If-None-Match`). 2. Observe `asset()` calling `Sha256::digest(SCRIPT)` over all 415 KB on every single request on the Tokio runtime thread.",
+      "root_cause": "The ETag of immutable compile-time `include_bytes!` assets is computed dynamically inside the async handler instead of once at router construction or via `OnceLock`.",
+      "impact": "Unnecessary CPU work on Tokio async worker threads during every web page load and conditional revalidation; under concurrent web refreshes it adds avoidable latency to the async runtime.",
+      "recommendation": "Precompute the `HeaderValue` ETag once per static asset when building the router in `web::router` (or wrap each asset in a small `StaticAsset { body, kind, etag }` helper computed once via `OnceLock`), and pass the precomputed ETag into `asset()`.",
+      "tradeoffs": "Negligible (~24 bytes of static/router state per asset); zero behavioral change.",
+      "verification": "Existing web asset ETag / `304 Not Modified` tests continue to pass unchanged; verify the returned `ETag` header is byte-for-byte identical.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Clean process and thread isolation: both server and local daemon enforce a single SQLite writer with dedicated threads/pools for blocking file I/O (`FilePool`), host wake subprocesses (`WakeSupervisor`), legacy share I/O (`LegacyRuntime`), and per-profile remote workers split into four dedicated queues (`sender`, `downloads`, `uploads`, `histories`) so large transfers cannot head-of-line block RPCs or WebSocket hints.",
+    "Strong backpressure and resource bounds across IPC and HTTP boundaries: bounded `WRITER_QUEUE_CAPACITY` (64), bounded `MAX_PENDING_REMOTE` (64) with reserved command headroom (`MAX_BACKGROUND_REMOTE` 48, `MAX_PROFILE_BACKGROUND` 16), bounded `FilePool` queue (16) with import copy caps (`IMPORT_COPIES` 2), bounded `StreamHub` broadcasts (64) and per-account stream caps (`MAX_STREAMS_PER_ACCOUNT` 100), bounded `Limiter` tables (4096 keys preserving blocked entries), and Argon2id concurrency gating (`AT_ONCE` 2).",
+    "Well-indexed SQLite schemas for hot read paths (local `messages_by_recipient`, `messages_by_sender`, `events_by_message`, `outbox_by_operation`; server `events_by_thread`, `events_work_transferred`, `message_receipts_by_operation`, `uploads_by_blob`, `claim_effects_by_lease`, `access_tokens_by_expiry`) with bounded expiry pruning for ephemeral server auth/web tables.",
+    "Careful cancellation and shutdown engineering: `ARCH35-001`'s `LockReservation` RAII guard, `PQ-090`'s non-blocking `O_CLOEXEC` self-pipe `Waker`, `PQ-091`'s Dekker `SeqCst` signal bitmask, `Readers` connection pooling with `is_autocommit()` guard and clean shutdown draining, and almost zero unsafe `unwrap()`/`expect()` calls in production Rust code.",
+    "Web frontend avoids unnecessary polling and memory growth: `useLive` closes its `EventSource` when `document.hidden`, `Channels` coalesces burst hints (`coalesced`), bounds concurrent thread backfills (`THREADS_AT_ONCE = 4`), and enforces a 30 s read timeout."
+  ],
+  "coverage": [
+    {
+      "module": "ARCH35-001",
+      "depth": "full",
+      "note": "Verified fixed in `src/server/uploads.rs:1162-1255,3164-3186` and `src/server/routes/uploads.rs:362-364,497-499`. `LockReservation` drops its `Arc` and removes the map entry under lock when `Arc::strong_count == 1`, handling both cancelled `lock_owned().await` waiters (reverse local drop order) and normal `UploadLockGuard` release (`_guard` before `_reservation`) with no leak or duplicate-mutex race. `complete` and `cancel_upload` validate `Uuid::parse_str` before locking. Regression test `upload_locks_are_removed_when_a_contending_waiter_is_cancelled` directly exercises the cancelled-waiter path and would fail without `LockReservation`."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified fixed in `src/ipc/unix.rs:163-268` and `src/service.rs:1670-1812`. `Listener::waker` creates a non-blocking `O_CLOEXEC` self-pipe, `accept` polls `[listener, wake]` with `EINTR` handling and restores blocking mode on accepted sockets (for macOS), and `AcceptLoop::Drop` calls `stop_inner` so shutdown cannot deadlock even if the socket file was deleted."
+    },
+    {
+      "module": "PQ-091",
+      "depth": "full",
+      "note": "Verified fixed in `src/session.rs:756-845`. `mod signals` uses `PENDING` bitmask with `SeqCst` Dekker ordering (`fetch_or` before `CHILD.load`, `CHILD.store` before `swap(0)`), preventing lost or overwritten early `SIGTERM`/`SIGHUP` signals."
+    },
+    {
+      "module": "LC35C-01",
+      "depth": "full",
+      "note": "Verified fixed in `src/service.rs:6470-6490`. `start_hydration` computes `final_path` before cleanup and synchronously calls `std::fs::remove_file(&final_path)` when a corrupt row's `cache_path == final_path`, eliminating the async `FilePool::remove` race with `finalize_cache`."
+    },
+    {
+      "module": "LC35D-02",
+      "depth": "full",
+      "note": "Verified fixed in `src/service.rs:21699-21712`. `background_queue_reconcile` calls `sync_runtime.want_replay(channel_id)`, preserving existing purge backoffs and retirement state."
+    },
+    {
+      "module": "SC35-002",
+      "depth": "full",
+      "note": "Verified fixed in `src/sync.rs:2791-2830`. `follow_up_target` and `snapshot_targets_in_progress` permit active `sync_cursors.state = 'snapshot'` cursors to finish draining while still excluding manually stopped idle channels and purged/revoked/detached channels."
+    },
+    {
+      "module": "C35-OPS-001",
+      "depth": "partial",
+      "note": "Verified the self-deadlock fix in `src/self_update.rs:2419-2421`: `run_update` calls `service::pause()` only when `spawn_service && prior == \"running\"`, avoiding self-deadlocking on `service.lock` during startup recovery."
+    },
+    {
+      "module": "ARCH-01",
+      "depth": "skimmed",
+      "note": "Deferred finding checked: `src/service.rs` is now 37,105 lines (including unit tests). Deferral remains reasonable because splitting a working monolithic file is a high-churn refactor with no user-facing bug."
+    },
+    {
+      "module": "PQ-079",
+      "depth": "full",
+      "note": "Deferred finding checked in `deny.toml:15-27` and `Cargo.toml:34-41`. Deferral remains sound: `zbus` 6 requires `keyring` 5 (unreleased), and fresh per-call D-Bus connections limit impact."
+    },
+    {
+      "module": "ARCH3-001 / ARCH3-002 / ARCH3-004 / ARCH4-004",
+      "depth": "partial",
+      "note": "Checked documented rejections against `src/snapshot.rs:730-895`, `src/server/stream.rs:145-195,480-615`, `src/server/db.rs:505-580`, and `review-context/baseline.md`. Rejection rationales remain accurate."
+    },
+    {
+      "module": "src/main.rs, build.rs, Cargo.toml, deny.toml",
+      "depth": "full",
+      "note": "Reviewed entry point, broken-pipe print wrappers, build metadata script, crate feature flags, dev opt-levels, and advisory/license policy."
+    },
+    {
+      "module": ".github/workflows/preview.yml, .github/workflows/release.yml",
+      "depth": "full",
+      "note": "Reviewed CI matrix, pinned Rust 1.98.1 and Node 24, pinned action SHAs, cargo-deny verification, web dist freshness check, reproducible SOURCE_DATE_EPOCH builds, and release signing/verification pipeline."
+    },
+    {
+      "module": "docs/audit/bench.py, review-context/baseline.md, review-context/evidence.md, docs/system.md",
+      "depth": "partial",
+      "note": "Reviewed benchmark harness (synthetic data, per-thread wakeup counting, delivery latency verification), baseline measurements, audit evidence, and documented architecture/limits."
+    },
+    {
+      "module": "src/server/mod.rs, src/server/shutdown.rs, src/server/limiter.rs",
+      "depth": "full",
+      "note": "Reviewed server startup, readiness state machine, background JoinSet tasks, maintenance sweep loop, graceful shutdown ordering, signal handling, and bounded IP/key rate limiters."
+    },
+    {
+      "module": "src/server/http.rs, src/server/db.rs, src/server/auth/extractor.rs",
+      "depth": "partial",
+      "note": "Reviewed ROUTES table, per-route body limits and timeouts, unread-body drain middleware, Readers idle pool (cap 8), Writer thread lifecycle/shutdown, and blocking auth lookup isolation."
+    },
+    {
+      "module": "src/server/stream.rs, src/server/web/mod.rs, src/server/web/api.rs, src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Reviewed WebSocket hint hub and per-socket reauth/expiry loops, web router/CSP/ETag asset handler (finding ARCH36-004), SSE /web/api/live backpressure/hidden-channel cache, and Argon2id concurrency gate."
+    },
+    {
+      "module": "src/server/uploads.rs, src/server/routes/uploads.rs, src/server/schema/*.sql",
+      "depth": "partial",
+      "note": "Reviewed UploadLocks, upload reservation quota checks (finding ARCH36-001), hourly sweep_plan/apply_sweep, chunk/complete/cancel/download routes, settle task lifecycle, download stream recheck/backpressure, and all 18 server schema index definitions."
+    },
+    {
+      "module": "src/server/purge.rs, src/server/retention.rs, src/server/sync.rs, src/server/messages.rs, src/server/claims.rs, src/server/transitions.rs",
+      "depth": "partial",
+      "note": "Reviewed purge worker loop and drain polling (finding ARCH36-002), trim worker and policy scheduler, events/snapshot pagination queries, and server writer-thread SQL query plans."
+    },
+    {
+      "module": "src/service.rs, src/workers.rs, src/file_io.rs, src/sync.rs, src/journal.rs",
+      "depth": "partial",
+      "note": "Reviewed daemon_loop polling/tick/backpressure/shutdown, Attendants thread pools, AcceptLoop, Room capacity accounting, PendingUpload/PendingHydration/checksum paths, WorkerRegistry 4-thread-per-profile architecture, FilePool bounds and shutdown, SyncRuntime state maps, and local journal pragmas/migrations."
+    },
+    {
+      "module": "src/ipc/mod.rs, src/ipc/unix.rs, src/session.rs, src/wake.rs, src/legacy/adapter.rs, src/supervisor.rs",
+      "depth": "partial",
+      "note": "Reviewed Unix IPC timeouts/waker/peer checks, session signal forwarding and capability pruning, WakeSupervisor process-group lifecycle and parking, LegacyRuntime command/event deadlock avoidance, and login supervisor."
+    },
+    {
+      "module": "src/client/http.rs, src/client/ws.rs",
+      "depth": "partial",
+      "note": "Reviewed ureq agent caching, streaming_agent timeout mismatch on complete_upload (finding ARCH36-003), bounded download streaming, and blocking tungstenite WebSocket connect/handshake/poll timeouts."
+    },
+    {
+      "module": "src/messages.rs, src/snapshot.rs, src/work.rs, src/tui.rs, src/schema*.sql",
+      "depth": "partial",
+      "note": "Reviewed local inbox/outbox/waits_behind/snapshot queries against all 20 local schema indexes, TUI snapshot/action worker threads, and production unwrap/expect scan across src/."
+    },
+    {
+      "module": "web/src/lib/live.ts, web/src/lib/api.ts, web/src/lib/threads.ts, web/src/pages/channels.tsx, web/package.json, web/dist/",
+      "depth": "partial",
+      "note": "Reviewed SSE lifecycle and visibility pause, API 30 s read timeout and stale-session handling, thread merging/batching/coalescing, and built asset sizes (406 KiB JS, 16 KiB CSS, 45 KiB font)."
+    },
+    {
+      "module": "tests/ and src/tests.rs",
+      "depth": "not_read",
+      "note": "Per brief addendum, test suites are audited by the companion reviewer pass; only targeted inline unit tests for verified fixes (e.g., UploadLocks) were read."
+    }
+  ],
+  "checks_run": [
+    "Read-only static inspection and cross-module call/query tracing across /private/tmp/claude-501/s/619143845653/scratchpad/neon (no builds, tests, git, docker, or benchmarks executed per strict read-only audit rules).",
+    "Automated static scan of all SQL CREATE INDEX definitions across src/server/schema/*.sql and src/schema*.sql cross-checked against hot server and local SQL queries.",
+    "Automated static scan of non-test production Rust files in src/ for blocking I/O in async handlers, DELETE cleanup coverage on server tables, and unwrap()/expect() panic sites.",
+    "JSON schema validation of this report file against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Static read-only review only: could not build Postquay, execute cargo test / vitest / bench.py, run EXPLAIN QUERY PLAN in SQLite, or take live CPU/RSS/latency measurements on this commit.",
+    "Performance measurements in review-context/baseline.md are from cycle 7 (commit b79b482) and idle/remote measurements from cycle 5 (commit f987331); cycles 11-35 have not yet been re-benchmarked.",
+    "Windows IPC/runtime paths (src/ipc/windows.rs) were not audited in depth because Windows is not supported in this release."
+  ],
+  "release_blockers": []
+}

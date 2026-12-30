@@ -163,7 +163,17 @@ impl Sessions {
         }
         self.prune();
         if self.grants.len() >= MAX_SESSIONS {
-            return Err(session_limit());
+            // An ended session is kept a while only to explain itself. It must
+            // not use up a place, or many short commands lock the agent out.
+            let ended = self
+                .grants
+                .values()
+                .filter_map(|grant| Some((grant.revoked_at?, grant.session_id.clone())))
+                .min();
+            match ended {
+                Some((_, session_id)) => self.remove(&session_id),
+                None => return Err(session_limit()),
+            }
         }
 
         let session_id = Uuid::new_v4().to_string();
@@ -349,9 +359,106 @@ impl From<io::Error> for HandleError {
     }
 }
 
+/// The process that started this session, for programs that close what they
+/// inherited. It names a place to ask and is no secret.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const LAUNCHER: &str = "POSTQUAY_SESSION_PID";
+
+/// The session that this process runs in, if there is one.
+pub struct Inherited {
+    /// Missing when a session is open, but not for this process.
+    pub capability: Option<String>,
+    /// The launcher did not say. It may do so when it is asked again.
+    pub unanswered: bool,
+}
+
+/// Look for the session of an operator-approved launch: on the inherited
+/// descriptor, or else at the launcher. Node.js and other programs hand only
+/// their standard streams to what they start.
+pub fn inherited() -> Option<&'static Inherited> {
+    static FOUND: std::sync::OnceLock<Option<Inherited>> = std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| match read_handle() {
+            Some(capability) => Some(Inherited {
+                capability: Some(capability),
+                unanswered: false,
+            }),
+            None => ask_launcher(),
+        })
+        .as_ref()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ask_launcher() -> Option<Inherited> {
+    let process = std::env::var(LAUNCHER).ok()?.parse().ok()?;
+    let state = crate::service::state_dir().ok()?;
+    let mut connection = match crate::ipc::connect_run(&state, process) {
+        Ok(connection) => connection,
+        // Nobody answers at this place any more: the session is over.
+        Err(crate::ipc::Error::Unavailable) => return None,
+        // A launcher that cannot be reached is still there.
+        Err(_) => {
+            return Some(Inherited {
+                capability: None,
+                unanswered: true,
+            });
+        }
+    };
+    // On a busy computer the launcher can take as long as the service.
+    let answer = connection
+        .set_read_timeout(crate::ipc::ANSWER_TIMEOUT)
+        .and_then(|()| connection.recv(128));
+    let unanswered = answer.is_err();
+    let answer = answer.unwrap_or_default();
+    let capability = std::str::from_utf8(&answer)
+        .ok()
+        .and_then(|text| text.trim().strip_prefix(HANDLE_PREFIX))
+        .filter(|capability| valid_capability(capability))
+        .map(str::to_owned);
+    Some(Inherited {
+        capability,
+        unanswered,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ask_launcher() -> Option<Inherited> {
+    None
+}
+
+/// Tell the session to the commands of the launched program, and to nobody
+/// else: the system says which process asks and who started it. Returns the
+/// place to remove afterwards. Without it the descriptor still works.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn answer_commands(capability: &str) -> Option<std::path::PathBuf> {
+    let state = crate::service::state_dir().ok()?;
+    let mut listener = crate::ipc::bind_run(&state).ok()?;
+    let endpoint = listener.endpoint();
+    let answer = format!("{HANDLE_PREFIX}{capability}\n");
+    let served = std::thread::Builder::new()
+        .name("session".into())
+        .spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok(mut connection) if connection.is_from_a_descendant() => {
+                        let _ = connection.send(answer.as_bytes());
+                    }
+                    Ok(_)
+                    | Err(crate::ipc::Error::Disconnected | crate::ipc::Error::PeerRejected) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+    if served.is_err() {
+        let _ = std::fs::remove_file(&endpoint);
+        return None;
+    }
+    Some(endpoint)
+}
+
 /// Read the capability inherited from an operator-approved launch.
 #[cfg(target_os = "linux")]
-pub fn read_handle() -> Option<String> {
+fn read_handle() -> Option<String> {
     let expected = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
     let seals = unsafe { libc::fcntl(HANDLE_FD, libc::F_GET_SEALS) };
     if seals < 0 || seals & expected != expected {
@@ -372,13 +479,16 @@ pub fn read_handle() -> Option<String> {
 ///
 /// macOS has no `memfd_create`; the launcher creates a POSIX shared-memory
 /// object, reopens it read-only, unlinks the name immediately and writes the
-/// capability through `mmap` only after the unlink. This reader requires a read-only regular
-/// object of the fixed handle size, maps it from offset 0 and unmaps it, so the
-/// same descriptor can serve any number of agent commands and an unrelated
-/// regular file of another size or a writable descriptor is never treated as a
-/// handle.
+/// capability through `mmap` only after the unlink. The kernel reports a
+/// shared-memory object with no file type bits and rounds its size up to a whole
+/// page (16 KiB on Apple Silicon), and it refuses `read` and private mappings.
+/// This reader therefore requires a read-only object with no file type and
+/// exactly the rounded handle size, maps it shared and read-only from offset 0
+/// and unmaps it. The same descriptor can serve any number of agent commands,
+/// and a regular file, pipe, socket or writable descriptor is never treated as
+/// a handle.
 #[cfg(target_os = "macos")]
-pub fn read_handle() -> Option<String> {
+fn read_handle() -> Option<String> {
     read_handle_at(HANDLE_FD)
 }
 
@@ -389,10 +499,13 @@ fn read_handle_at(fd: i32) -> Option<String> {
         return None;
     }
     let mode = stat.st_mode as u32;
-    if mode & (libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+    if mode & (libc::S_IFMT as u32) != 0 {
         return None;
     }
-    if stat.st_size != HANDLE_BYTES as libc::off_t {
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .ok()
+        .filter(|page| *page > 0)?;
+    if stat.st_size != HANDLE_BYTES.next_multiple_of(page) as libc::off_t {
         return None;
     }
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -405,7 +518,7 @@ fn read_handle_at(fd: i32) -> Option<String> {
             std::ptr::null_mut(),
             HANDLE_BYTES,
             libc::PROT_READ,
-            libc::MAP_PRIVATE,
+            libc::MAP_SHARED,
             fd,
             0,
         )
@@ -430,7 +543,7 @@ fn read_handle_at(fd: i32) -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn read_handle() -> Option<String> {
+fn read_handle() -> Option<String> {
     None
 }
 
@@ -466,7 +579,10 @@ pub fn spawn(
     let raw = handle.as_raw_fd();
 
     let mut command = std::process::Command::new(program);
-    command.args(args).current_dir(root);
+    command
+        .args(args)
+        .current_dir(root)
+        .env(LAUNCHER, std::process::id().to_string());
     unsafe {
         command.pre_exec(move || {
             if raw == HANDLE_FD {
@@ -586,9 +702,8 @@ fn create_shared_handle(capability: &str) -> Result<std::os::fd::OwnedFd, Handle
 /// unnamed, memory-only and read-only for the child, which receives it on FD 3
 /// with `FD_CLOEXEC` cleared. It is not sealed like Linux's memfd, but the
 /// read-write descriptor is closed before the spawn and the name is gone, so
-/// the capability cannot be extended or rewritten. Because the object is a
-/// seekable regular object, any number of agent commands can re-read it from
-/// offset 0.
+/// the capability cannot be extended or rewritten. Each agent command maps the
+/// object again, so any number of commands can read it from offset 0.
 #[cfg(target_os = "macos")]
 pub fn spawn(
     program: &str,
@@ -603,7 +718,10 @@ pub fn spawn(
     let raw = handle.as_raw_fd();
 
     let mut command = std::process::Command::new(program);
-    command.args(args).current_dir(root);
+    command
+        .args(args)
+        .current_dir(root)
+        .env(LAUNCHER, std::process::id().to_string());
     unsafe {
         command.pre_exec(move || {
             if raw == HANDLE_FD {
@@ -629,6 +747,130 @@ pub fn spawn(
     _root: &str,
 ) -> Result<std::process::Child, HandleError> {
     Err(HandleError::Unsupported)
+}
+
+/// Signals while a launched program runs. The program is the one the person sees,
+/// so Ctrl-C is its business: this process must not end before it does, because
+/// the session is closed only then. A request to end is passed on to it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod signals {
+    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
+    const BIT_TERM: u32 = 1 << 0;
+    const BIT_HUP: u32 = 1 << 1;
+
+    static CHILD: AtomicI32 = AtomicI32::new(0);
+    static PENDING: AtomicU32 = AtomicU32::new(0);
+
+    fn bit_for(signal: i32) -> u32 {
+        match signal {
+            libc::SIGTERM => BIT_TERM,
+            libc::SIGHUP => BIT_HUP,
+            _ => 0,
+        }
+    }
+
+    fn drain_to(child: i32, send: impl Fn(i32, i32)) {
+        let bits = PENDING.swap(0, Ordering::SeqCst);
+        if bits & BIT_TERM != 0 {
+            send(child, libc::SIGTERM);
+        }
+        if bits & BIT_HUP != 0 {
+            send(child, libc::SIGHUP);
+        }
+    }
+
+    fn kill_child(child: i32, signal: i32) {
+        unsafe {
+            libc::kill(child, signal);
+        }
+    }
+
+    extern "C" fn from_the_keyboard(_signal: i32) {}
+
+    extern "C" fn pass_on(signal: i32) {
+        record_and_forward(signal, kill_child);
+    }
+
+    /// Record first, then load `CHILD`, matching `watch_with`'s store-then-swap
+    /// order so a signal arriving on another thread can never be lost.
+    pub(super) fn record_and_forward(signal: i32, send: impl Fn(i32, i32)) {
+        PENDING.fetch_or(bit_for(signal), Ordering::SeqCst);
+        let child = CHILD.load(Ordering::SeqCst);
+        if child != 0 {
+            drain_to(child, send);
+        }
+    }
+
+    /// Before the program starts. Its own handling goes back to the default when
+    /// it starts, and what the caller chose to ignore stays ignored.
+    pub fn prepare() {
+        for (signal, handler) in [
+            (libc::SIGINT, from_the_keyboard as extern "C" fn(i32)),
+            (libc::SIGQUIT, from_the_keyboard),
+            (libc::SIGTERM, pass_on),
+            (libc::SIGHUP, pass_on),
+        ] {
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut action) != 0
+                    || action.sa_sigaction == libc::SIG_IGN
+                {
+                    continue;
+                }
+                action = std::mem::zeroed();
+                action.sa_sigaction = handler as *const () as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(signal, &action, std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub(super) fn watch_with(child: i32, send: impl Fn(i32, i32)) {
+        CHILD.store(child, Ordering::SeqCst);
+        if child != 0 {
+            drain_to(child, send);
+        } else {
+            PENDING.store(0, Ordering::SeqCst);
+        }
+    }
+
+    pub fn watch(child: i32) {
+        watch_with(child, kill_child);
+    }
+}
+
+/// Run a program with the capability until it ends.
+pub fn run_to_end(
+    program: &str,
+    args: &[String],
+    capability: &str,
+    root: &str,
+) -> Result<io::Result<std::process::ExitStatus>, HandleError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    signals::prepare();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let place = answer_commands(capability);
+    let child = spawn(program, args, capability, root);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let child = child.inspect_err(|_| {
+        signals::watch(0);
+        if let Some(place) = &place {
+            let _ = std::fs::remove_file(place);
+        }
+    });
+    let mut child = child?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    signals::watch(child.id() as i32);
+    let status = child.wait();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    signals::watch(0);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(place) = place {
+        let _ = std::fs::remove_file(place);
+    }
+    Ok(status)
 }
 
 fn new_capability() -> String {
@@ -791,6 +1033,28 @@ mod tests {
         );
     }
 
+    /// Every `postquay run` ends its session when the command does. Many short
+    /// commands must not lock the agent out.
+    #[test]
+    fn ended_sessions_do_not_use_up_the_limit() {
+        let mut sessions = Sessions::default();
+        for _ in 0..MAX_SESSIONS + 10 {
+            let (grant, _) = sessions.create(&context(), &identity(), 60).unwrap();
+            sessions.revoke(&grant.session_id).unwrap();
+        }
+        assert_eq!(sessions.grants.len(), MAX_SESSIONS);
+        for _ in 0..MAX_SESSIONS {
+            sessions.create(&context(), &identity(), 60).unwrap();
+        }
+        assert_eq!(
+            sessions
+                .create(&context(), &identity(), 60)
+                .unwrap_err()
+                .code,
+            "session_limit"
+        );
+    }
+
     #[test]
     fn revoke_fails_closed_and_is_idempotent() {
         let mut sessions = Sessions::default();
@@ -905,6 +1169,47 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn writable_or_differently_sized_shared_memory_is_not_a_handle() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let expected = HANDLE_BYTES.next_multiple_of(page);
+        for (size, writable) in [(expected, true), (expected + page, false)] {
+            let name = format!("/pq{}", &Uuid::new_v4().simple().to_string()[..24]);
+            let name = std::ffi::CString::new(name).unwrap();
+            let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR;
+            let rw = unsafe { libc::shm_open(name.as_ptr(), flags, 0o600) };
+            assert!(rw >= 0);
+            let rw = unsafe { OwnedFd::from_raw_fd(rw) };
+            assert_eq!(
+                unsafe { libc::ftruncate(rw.as_raw_fd(), size as libc::off_t) },
+                0
+            );
+            let ro = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
+            unsafe { libc::shm_unlink(name.as_ptr()) };
+            assert!(ro >= 0);
+            let ro = unsafe { OwnedFd::from_raw_fd(ro) };
+            let line = format!("{HANDLE_PREFIX}{}\n", new_capability());
+            unsafe {
+                let mapped = libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    rw.as_raw_fd(),
+                    0,
+                );
+                assert_ne!(mapped, libc::MAP_FAILED);
+                std::ptr::copy_nonoverlapping(line.as_ptr(), mapped.cast::<u8>(), line.len());
+                libc::munmap(mapped, size);
+            }
+            let fd = if writable { &rw } else { &ro };
+            assert!(read_handle_at(fd.as_raw_fd()).is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn unrelated_regular_file_is_not_a_shared_handle() {
         use std::os::fd::AsRawFd;
 
@@ -941,6 +1246,49 @@ mod tests {
         );
         drop(file);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn early_signals_are_all_forwarded_without_racing_watch() {
+        use std::sync::{Arc, Barrier, Mutex};
+
+        signals::watch_with(0, |_, _| {});
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = |target: &Arc<Mutex<Vec<(i32, i32)>>>| {
+            let target = Arc::clone(target);
+            move |child, signal| target.lock().expect("lock").push((child, signal))
+        };
+
+        // Both distinct early signals survive until the child is registered.
+        signals::record_and_forward(libc::SIGTERM, record(&seen));
+        signals::record_and_forward(libc::SIGHUP, record(&seen));
+        assert!(seen.lock().expect("lock").is_empty());
+        signals::watch_with(42, record(&seen));
+        let forwarded = seen.lock().expect("lock").clone();
+        assert!(forwarded.contains(&(42, libc::SIGTERM)), "{forwarded:?}");
+        assert!(forwarded.contains(&(42, libc::SIGHUP)), "{forwarded:?}");
+        signals::watch_with(0, |_, _| {});
+
+        // A signal arriving concurrently with `watch_with` is never lost.
+        for _ in 0..200 {
+            seen.lock().expect("lock").clear();
+            let start = Arc::new(Barrier::new(2));
+            let s2 = Arc::clone(&start);
+            let seen2 = Arc::clone(&seen);
+            let t = std::thread::spawn(move || {
+                s2.wait();
+                signals::record_and_forward(libc::SIGTERM, move |child, signal| {
+                    seen2.lock().expect("lock").push((child, signal));
+                });
+            });
+            start.wait();
+            signals::watch_with(99, record(&seen));
+            t.join().expect("signal thread");
+            let forwarded = seen.lock().expect("lock").clone();
+            assert_eq!(forwarded, vec![(99, libc::SIGTERM)]);
+            signals::watch_with(0, |_, _| {});
+        }
     }
 
     #[test]

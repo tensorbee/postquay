@@ -1,0 +1,149 @@
+{
+  "summary": "Round 58 independent read-only audit of specialist pass 3-server-messaging against commit c039cc3 in /tmp/pq-audit/neon. All production code paths across server messaging, ordered sync/snapshots, live WebSocket streaming, sessions, agents, roster, claims/effects, coordination/leases, transitions/duties/account-leave, resumable uploads/downloads/sweep, single-writer/WAL-reader pooling, migrations/schemas (through v31), lifecycle, purge, retention/trim/policies, and HTTP route wiring were audited afresh, and every prior fix in the server-messaging area (Cycles 38-56; Cycle 57 had no server-messaging findings) was directly verified in code. Zero confirmed actionable defects and zero release blockers were found in the assigned area.",
+  "findings": [],
+  "strengths": [
+    "Single-writer SQLite discipline with bounded queue capacity (WRITER_QUEUE_CAPACITY), WAL-mode pooled read connections, and O(1) WriterEpochGuard (combining write_epoch + PRAGMA data_version) keeps all long filesystem, hashing, lease-check, and preview computations off the writer thread while catching both in-process and cross-process mutations.",
+    "Ordered event log and message durability are enforced at the database layer via STRICT tables, composite channel-scoped foreign keys, immutable update/delete triggers (narrowly scoped for purging and retiring/reclaiming trim jobs in schemas 012 and 014), contiguous sequence triggers, and per-(channel, sender_agent, operation_id) digest-checked idempotency receipts.",
+    "Live WebSocket hint delivery (stream.rs) is strictly content-free, enforces per-account and global socket caps, uses RAII OpenStream guards, applies bounded per-socket broadcast channels with explicit lagged-consumer catch-up signaling, and re-checks token expiry, device grants, org membership, and channel visibility periodically and per hint.",
+    "Resumable attachment transport (uploads.rs and routes/uploads.rs) serializes per-upload stage writes/resets/completions/cancellations via upload_locks + settle() cancellation-safe spawning, enforces 1 MiB chunk and declared size_bytes bounds before writing, acquires purge DownloadTracker guards before opening blobs, and keeps backup maintenance leases checked before disk reclamation.",
+    "Purge and retention pipelines (purge.rs, retention.rs, lifecycle.rs) use bounded keyset-paginated batch transactions, index-aligned queries (schemas 20-31), content-free tombstones/retirements/audit trails, restore-time reconciliation that supersedes conflicting active trim jobs, and coordination between purge cancellation and active trim jobs.",
+    "Coordination, claims, transitions, and account-leave (claims.rs, coordination.rs, transitions.rs, duties.rs, account_leave.rs) enforce optimistic revision checks, monotonic fencing counters, side-specific consent with expiring actor-bound previews, atomic transaction snapshots for multi-query coordination views, and bounded priority-tiered reads backed by partial indexes (schemas 28-31)."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/db.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2700); verified Writer thread loop, WRITER_QUEUE_CAPACITY backpressure, pooled WAL readers, Reader autocommit drop invariant, WriterEpochGuard combining write_epoch and PRAGMA data_version (ARCH40-002, 3SM41-001, 4SS41-001, ARCH41-001, 4SS42-001 at lines 584, 608-612, 1280-1325, 1465-1485, 1544)."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1046); verified AppState, AuthRuntime, DownloadTracker, UploadLocks, notify channels, startup/shutdown lifecycle, and worker wiring."
+    },
+    {
+      "module": "src/server/events.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-531); verified contiguous event append, attribution snapshot propagation, RFC3339 UTC formatting, and EventError mapping."
+    },
+    {
+      "module": "src/server/messages.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-925); verified message publishing, idempotency replay via message_receipts digest, thread/parent/recipient/kind validation, attachment and evidence validation, work_assignments creation, and retired-thread rejection."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-620); verified events_page and snapshot_page read transactions, visible_from_seq and retained_from_seq clamping, cursor_expired handling, MAX_PAGE_SERIALIZED_BYTES bounding, thread retrieval 410 on retired/inaccessible threads, and retired message markers."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-585); verified StreamHub caps, OpenStream RAII release, slow-consumer lag resync, periodic and per-hint recheck, and VISIBLE_CHANNELS_SQL using channel_memberships_active_by_account (ARCH46-001, 4SS47-001, ARCH48-001, ARCH48-002 at lines 265-272)."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-960); verified session creation, heartbeat, end, device/account revocation cleanup, channel-scoped coordinator lease extension/end (ARCH45-002 at lines 420-427), newest_open, and display_label sanitization."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-515); verified agent rename and reassignment, channel-scoped lease/claim cleanup (ARCH45-002 at lines 420-427), and bounded legacy replay lookup using schema 24 events_agent_ops (3SM44-002 at lines 475-490)."
+    },
+    {
+      "module": "src/server/roster.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-200); verified bounded roster_part (MAX_SESSIONS=1000), org/channel authorization, grant/membership liveness check, collision suffixing, and label sanitization."
+    },
+    {
+      "module": "src/server/claims.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1610); verified claim acquisition, renewal, release, monotonic claim_fencing_counters, external effect intent/started/uncertain/resolved state machine, work_assignments.reconcile_required enforcement (ARCH51-001, ARCH51-002 at lines 515-580, 725-740), and schema 31 partial-index usage (ARCH56-001, ARCH56-002 at lines 695-715)."
+    },
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2620); verified coordinator request/release/grant/policy/lease/acknowledge, move_role/clear_role, notice_receipts write_receipt_if_absent preserving counterparty receipts (3SM48-001 at lines 437-470), bounded priority-tiered coordination_view_with backed by schema 30/31 indexes (ARCH54-001 at lines 68-120, 1985-2190; ARCH56-001/ARCH56-002 at lines 1875-1885; ARCH51-002 at lines 2125-2135), and channel-scoped lease maintenance."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-4320); verified preview/apply/commit_transfer/override_proposal/read_state, counterparty receipt preservation on transfer commit (3SM48-001 at lines 1585-1610), schema 28/29 index hints and reconcile_required tracking (ARCH50-001/ARCH50-002 at lines 1810-1820, 2130-2145; ARCH51-001/ARCH51-002 at lines 1460-1475, 2570-2585, 4005-4025), and bounded proposal/duty reads."
+    },
+    {
+      "module": "src/server/duties.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-578); verified named duty creation, NFC+lowercase uniqueness, holder validation, and revision-checked transfer updates."
+    },
+    {
+      "module": "src/server/work.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-196); verified work_assignments queries, holder validation, and revision updates."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-480); verified voluntary account departure, last-channel-admin guard, coordinator/work/duty handover verification, WAL-reader leave_preview, and schema 28 work_assignments_by_holder usage (ARCH50-002, ARCH50-003 at lines 185-205, 255-275)."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1970); verified reservation idempotency/reset, per-message and channel in-flight quotas, chunk commit, completion, cancellation, download_record/parse_range, and sweep_plan/apply_sweep/reclaim_disk_blobs using uploads_in_flight, uploads_retired_pending, and pooled readers (3SM39-01 at lines 1414-1444; ARCH38-003, ARCH39-002 at lines 1374-1748)."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1360); verified WAL-reader prepare_preview (ARCH49-001 at lines 236-495), archive/restore/status, channel-scoped cleanup (ARCH45-002 at lines 820-835), and residual_from_report returning None for empty {} while preserving null (3SM39-02 at lines 1330-1356)."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3630); verified purge approval/request, trim_jobs cancellation and FK-safe DELETE_TABLES ordering (3SM50-001 at lines 640-650, 865-905, 1000-1015), chunked keyset-paginated insert_inventory_batch and DELETE_MESSAGES_THREAD_BATCH_SQL (ARCH42-002, ARCH43-001, ARCH43-002, 3SM43-001, 3SM43-002, 4SS43-001 at lines 1025-1850, 2405-2480), tombstone-first guards in step/verify and purge_jobs settling in reconcile_channel_purge (3SM51-001 at lines 1980-2025, 2070-2110, 2475-2510), RESTORED_RECLAIMABLE_BLOBS_SQL with BTreeSet dedup and supersede_restored_active_job (3SM44-001, ARCH44-001 at lines 2515-2650), and purge worker/drain_cache/settle_jobs."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5450); verified preview/trim/policy/retirements/worker/policy_scheduler, active_effects resolution IS NULL filter (3SM41-002 at lines 640-645), schema 24/31 index alignment (ARCH44-002 at lines 577-616; ARCH56-001/ARCH56-002 at lines 640-645, 750-758), ChannelStamp + earliest_open_expiry + writer_epoch validation (ARCH40-002, 3SM41-001, ARCH41-001, 4SS42-001 at lines 956-983, 1070-1240, 1820-2040, 5020-5230), channel_is_purging_or_missing/cancel_for_purge guards (3SM50-001 at lines 2260-2310, 2460-2470, 3260-3270, 3375-3385, 3465-3475, 3500-3510), RETIRE_BATCH_SQL/RECLAIMABLE_BLOBS_SQL/HAS_RECLAIMABLE_BLOBS_SQL (3SM39-01 at lines 2651-2690; ARCH40-001, ARCH41-002, ARCH43-003 at lines 2772-2860), and OPEN_OVERRIDES_SQL/split RETIREMENTS_FEED SQL (3SM45-001, ARCH45-001 at lines 124-152, 4120-4160)."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2000); verified channel creation/join/list/detail, invitation preview/redeem/list, resolve_channel purging gate, require_active_member/require_human_member, can_take_work, and LIST_CHANNELS_SQL using schema 26 index (ARCH48-001 at lines 1255-1265)."
+    },
+    {
+      "module": "src/server/invitations.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-171); verified 256-bit OS CSPRNG secrets, Zeroizing wrapper, SHA-256 hex hashing, and constant-time comparison."
+    },
+    {
+      "module": "src/server/migrate.rs and src/server/schema/*.sql",
+      "depth": "full",
+      "note": "Read all production migration code in migrate.rs (lines 1-915) and audited schema SQL definitions through SCHEMA_VERSION=31 (001, 004, 005, 006, 007, 008, 009, 010, 011, 012, 013, 014, 015, 018, 023, 024, 025, 026, 028, 030, 031) plus migration verification tables/indexes/triggers (lines 738-849)."
+    },
+    {
+      "module": "src/server/http.rs and src/server/error.rs",
+      "depth": "full",
+      "note": "Read all production routing, body-limit, per-route timeout, unread-body drain middleware, and AuthError status/code/payload serialization."
+    },
+    {
+      "module": "src/server/routes/{mod,messages,claims,coordination,transitions,sessions,channels,lifecycle,retention,uploads,invitations}.rs",
+      "depth": "full",
+      "note": "Read all production handlers in every messaging-related route module; verified DownloadTracker guard ordering (3SM38-01 at routes/uploads.rs:518-525), chunk EOF/size bounds (3SM38-02 at routes/uploads.rs:119-121, 169-174, 200-204, 240-255), strict string check on retention before (3SM38-03 at routes/retention.rs:43-47), WAL-reader prepare_preview wiring (ARCH49-001 at routes/lifecycle.rs:115-150; ARCH50-003 at routes/transitions.rs:175-190), and single-snapshot unchecked_transaction wrapping coordination_view_with (routes/coordination.rs:135-140)."
+    },
+    {
+      "module": "src/server/{auth,web,people,approvals,cli,config,limiter,tls}* and client/TUI/web frontend crates",
+      "depth": "not_read",
+      "note": "Outside pass 3-server-messaging assigned scope; covered by other specialist passes."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source inspection of /tmp/pq-audit/neon at commit c039cc3 (all production code in assigned server messaging, storage, sync, streaming, coordination, claims, transitions, uploads, lifecycle, purge, retention, migrations, schema SQL, HTTP router, and route handlers).",
+    "Direct code-level verification of all prior server-messaging findings from /tmp/pq-audit/neon/review-context/findings.md (Cycles 38-57) against exact file/line implementations in /tmp/pq-audit/neon.",
+    "Static SQL query-plan, foreign-key deletion order, trigger predicate, transaction boundary, concurrency lock, and error-mapping tracing across all assigned modules."
+  ],
+  "limitations": [
+    "Strictly read-only audit with no shell, compiler, test runner, sqlite3 EXPLAIN QUERY PLAN execution, benchmark harness, or network access; runtime verification, cargo test/clippy execution, live load/soak testing, and platform-specific checks were not performed and rely on static inspection plus the review-context evidence record.",
+    "Modules outside the 3-server-messaging assignment (auth/OIDC/passkeys, web UI/JS frontend, CLI/TUI, local journal/daemon/client sync, agent adapters, packaging) were not audited in this pass."
+  ],
+  "release_blockers": []
+}

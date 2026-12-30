@@ -1,0 +1,65 @@
+{
+  "summary": "Independent read-only Round 55 security audit (4-server-security) of /tmp/pq-audit/neon covering server identity, authentication, authorization, tenancy, rate limiting, browser web backend/frontend sign-in and message rendering, and channel lifecycle/purge/retention deletion paths. Cycle 54 introduced zero 4-server-security findings; all prior fixed-pending-review and Cycle 40-51 server-security fixes in scope were verified directly in source code. End-to-end adversarial path tracing found zero new proven defects and zero release blockers.",
+  "findings": [],
+  "strengths": [
+    "Fail-closed bearer authentication and refresh-token rotation: access and refresh tokens are 256-bit OsRng secrets stored only as SHA-256 hashes; authenticate() verifies token, grant, device, org membership, org, and account state on every call; refresh replay revokes the entire grant family and terminates active device sessions (src/server/auth/tokens.rs:235-254, 868-871).",
+    "Strict two-tier browser trust boundary and CSRF defense: postquay web one-time links create link-strength sessions (can_change=false) that cannot alter credentials or approve destructive actions; strong sessions require Argon2id password or WebAuthn passkey proof; mutating /web/api/* routes enforce Origin/Sec-Fetch-Site verification via require_origin, and session cookies use HttpOnly, SameSite=Strict, and __Host- prefix on HTTPS origins (src/server/web/mod.rs, src/server/web/api.rs, src/server/web/sessions.rs).",
+    "Bounded Argon2id verification and timing-safe credential handling: password checks use Argon2id (t=3, m=64 MiB, p=1) with Zeroizing buffers, a concurrency semaphore (MAX_SLOW_WORK=4) preventing CPU/memory exhaustion, and constant-work dummy verification for unknown handles (src/server/web/passwords.rs).",
+    "Uniform tenant isolation and last-admin protection: org_id is always derived from AuthContext rather than request parameters; cross-org object lookups return uniform 404 before receipts; last-human-admin guards protect org member patches/removals, channel role changes, and account_leave; routes/admin.rs::parse_patch_member rejects state='removed' so removal always runs full credential/session revocation.",
+    "Defense-in-depth destructive deletion controls: archive, trim, standing retention policy, and purge enforce confirmation phrases containing immutable channel IDs, human browser re-authentication bound to exact SHA-256 parameter digests (including exact approved expires_at writeback in retention::policy_change), dual-control purge approval, durable channel_tombstones, FK-ordered chunked deletion, indexed blob reclamation, and writer-epoch/PRAGMA data_version CAS verification.",
+    "Hardened HTTP/browser surface: fresh per-response CSP nonces (object-src 'none', frame-ancestors 'none', base-uri 'none'), strict attachment download headers with bidi-stripped and RFC 5987 filenames, zero dangerouslySetInnerHTML usage in web/src, fragment secret scrubbing via takeFragment(), strict /^\\/[a-z0-9]/ next-path validation, and consistent stripBidi() rendering of user-controlled names and labels."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/auth/{mod,config,extractor,tokens}.rs",
+      "depth": "full",
+      "note": "Audited bearer token extraction, SHA-256 storage/verification, refresh rotation and replay detection, grant revocation, and logout. Verified 4SS47-001 in src/server/auth/tokens.rs:235-254, 868-871 (end_device_sessions invoked on refresh reuse, logout, reconnect, and already-revoked grant)."
+    },
+    {
+      "module": "src/server/{context,error,config,limiter,fs,http,stream,mod}.rs",
+      "depth": "full",
+      "note": "Audited AuthContext construction, opaque AuthError mapping, trusted_proxies IP resolution, bounded LRU rate limiter buckets, Unix 0700/0600 atomic filesystem helpers, router middleware/body limits, and SSE/WS stream limits. Verified WT-02 (src/server/mod.rs:108-113), WT-06 (src/server/stream.rs:116 MAX_STREAMS_PER_ACCOUNT=100), and 4SS46-001/4SS48-001 hostname bidi rejection (src/server/http.rs:1066)."
+    },
+    {
+      "module": "src/server/{people,tenancy,membership,invitations,approvals,agents,sessions,account_leave}.rs",
+      "depth": "full",
+      "note": "Audited invite creation/redemption, org/channel membership mutations, last-admin guards, human-only constraints, cross-org 404 isolation, approval digest/expiry/ownership checks, session attribution, and human channel departure. Verified 4SS46-001 (src/server/people.rs:682) and 4SS47-001 has_credentials/revocation paths (src/server/tenancy.rs:614-621)."
+    },
+    {
+      "module": "src/server/web/{mod,api,sessions,passwords,passkeys}.rs",
+      "depth": "full",
+      "note": "Audited CSP nonce generation, static asset ETag handling, /join/{code} validation, Origin/Sec-Fetch-Site checks, cookie attributes, link vs strong session transitions, Argon2id concurrency limiting, WebAuthn P-256/Ed25519 verification, and /web/api/live SSE pooling. Verified PQ-074 (src/server/web/passwords.rs:607-637 deterministic mpsc concurrency test), WT-02 (src/server/web/api.rs:248 public_origin fallback), WT-06 (src/server/web/api.rs:1525-1615 pooled reader + per-account cap), and ARCH49-003 (src/server/web/api.rs:173-203; src/server/web/sessions.rs:306-322, 415-425, 550-578 single-tx session/challenge/registration)."
+    },
+    {
+      "module": "src/server/routes/{mod,admin,org,channels,invitations,claims,coordination,messages,sessions,transitions,lifecycle,retention,uploads}.rs",
+      "depth": "full",
+      "note": "Audited all HTTP route handlers, request size/payload validation, extractor usage, org/channel auth delegation, idempotent receipt handling, and download headers. Verified WT-12 (src/server/routes/uploads.rs:640-677 nosniff + bidi-stripped attachment Content-Disposition with RFC 5987 filename*) and ARCH40-002 (src/server/routes/retention.rs:70-115, 425-465 WAL-reader prepare + writer CAS commit)."
+    },
+    {
+      "module": "src/server/{lifecycle,purge,retention,uploads,db}.rs",
+      "depth": "full",
+      "note": "Audited archive/restore, dual-control purge, manual/policy retention trims, upload ownership/recheck, and writer dispatch/epoch tracking. Verified ARCH40-001 (src/server/retention.rs:3043-3125; src/server/purge.rs:2656-2776), ARCH40-002/4SS41-001/4SS42-001 (src/server/retention.rs:212-265, 1027-1305, 1785-2040, 4950-5390; src/server/db.rs:1245-1600), 4SS43-001 (src/server/purge.rs:2464-2476), ARCH49-001 (src/server/lifecycle.rs:344-490), 3SM50-001/3SM51-001 (purge/trim exclusion, DELETE_TABLES ordering, tombstone settlement), and PQ-031 (src/server/retention.rs:4696-4709 exact approved expires_at writeback)."
+    },
+    {
+      "module": "web/index.html and web/src/{main.tsx,lib/*,pages/*,components/*}",
+      "depth": "full",
+      "note": "Audited browser bootstrap, routing, API client, passkey client, SSE live client, thread/message rendering, approval UI, sign-in/setup/invite flows, password/copy components, and XSS/redirect/bidi defenses. Verified 4SS46-001/4SS48-001/WT47-001 stripBidi() usage across web/src/lib/utils.ts:38-41, main.tsx, layout.tsx, welcome.tsx, channels.tsx, people.tsx, computers.tsx, and settings.tsx; verified open-redirect guard /^\\/[a-z0-9]/ in web/src/pages/welcome.tsx:330."
+    },
+    {
+      "module": "Cargo.toml, deny.toml, web/package.json, docs/hld/17-keys-and-web-app.md, review-context/*",
+      "depth": "partial",
+      "note": "Reviewed dependency manifests, cargo-deny advisory ignores (RUSTSEC-2026-0370/0371/0372/0724 documented for keyring 3), documented security model and deliberate limits, and prior Cycle 1-54 findings/evidence ledgers."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source audit of /tmp/pq-audit/neon covering all server auth, tenancy, membership, invitations, approvals, limiter, HTTP/web, routes, lifecycle, purge, retention, uploads, and browser frontend modules.",
+    "Direct code-level verification of all fixed-pending-review and Cycle 40-54 server-security findings (PQ-031, PQ-074, WT-02, WT-06, WT-12, ARCH40-001, ARCH40-002, 4SS41-001, 4SS42-001, 4SS43-001, 4SS46-001, 4SS47-001, 4SS48-001, WT47-001, ARCH49-001, ARCH49-003, 3SM50-001, 3SM51-001) against /tmp/pq-audit/neon.",
+    "No builds, tests, git commands, shell commands, or network checks were executed (strictly read-only audit)."
+  ],
+  "limitations": [
+    "Read-only source audit only: no compilation, unit/integration test execution, fuzzing, dynamic penetration testing, or live browser testing was performed.",
+    "No live cargo-deny, cargo-audit, or npm audit database queries were executed against Cargo.lock or web/package-lock.json due to the offline, read-only audit rules.",
+    "Client-side CLI/TUI/local-journal internals outside the server security and browser web-app scope were not audited in full except where they intersect server security contracts."
+  ],
+  "release_blockers": []
+}

@@ -161,12 +161,12 @@ fn database_check(path: &Path) -> CheckItem {
     match fs::inspect_database(path) {
         Ok(DatabaseInspection::Missing) => CheckItem::passed(
             "database",
-            "absent; a schema-7 database is created on first start",
+            format!("absent; a schema-{SCHEMA_VERSION} database is created on first start"),
         ),
         Ok(DatabaseInspection::Empty) => CheckItem::passed(
             "database",
             format!(
-                "empty file; a schema-7 database is created on first start{}",
+                "empty file; a schema-{SCHEMA_VERSION} database is created on first start{}",
                 wal_note(wal_present)
             ),
         ),
@@ -218,7 +218,7 @@ fn database_check(path: &Path) -> CheckItem {
                 CheckItem::passed(
                     "database",
                     format!(
-                        "empty database; schema 7 is created on first start{}",
+                        "empty database; schema {SCHEMA_VERSION} is created on first start{}",
                         wal_note(wal_present)
                     ),
                 )
@@ -366,7 +366,7 @@ mod tests {
 
     fn config_text(data_dir: &Path) -> String {
         format!(
-            "[server]\nlisten = \"127.0.0.1:8787\"\ndata_dir = '{}'\n[auth]\nissuer = \"https://id.example.test\"\nclient_id = \"postquay-client\"\n",
+            "[server]\nlisten = \"127.0.0.1:8787\"\ndata_dir = '{}'\n[auth]\naccess_token_ttl_seconds = 900\n",
             data_dir.display()
         )
     }
@@ -554,7 +554,7 @@ mod wal_tests {
         std::fs::write(
             &config,
             format!(
-                "[server]\nlisten = \"127.0.0.1:8787\"\ndata_dir = '{}'\n[auth]\nissuer = \"https://id.example.test\"\nclient_id = \"postquay-client\"\n",
+                "[server]\nlisten = \"127.0.0.1:8787\"\ndata_dir = '{}'\n[auth]\naccess_token_ttl_seconds = 900\n",
                 directory.path().display()
             ),
         )

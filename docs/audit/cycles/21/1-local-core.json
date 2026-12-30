@@ -1,0 +1,216 @@
+{
+ "summary": "messages.rs was read in full and about half of the non-test code of service.rs. Two findings, no release blocker: a plain send in doubt after a restart can be recorded as failed (P3), and a discard does not say that the message may have arrived (P4). The earlier fixes that were checked hold, except that LC17-01 and PQ-064 leave these two cases. The unread part of service.rs is listed in coverage and still needs a reviewer.",
+ "findings": [
+  {
+   "id": "LC21-01",
+   "title": "A plain send that an earlier run may have delivered is recorded as failed when its repetition meets an outage",
+   "category": "messaging integrity",
+   "location": "src/messages.rs:1145-1172 mark_refused; src/service.rs:16712-16735 resolve_deferred, DeferredKind::Publish; src/service.rs:19112 deliver_staged",
+   "evidence": "At start messages::doubt_queued sets may_have_arrived=1 on every queued row and leaves state='queued'. mark_refused protects a send in doubt only when state='uncertain'; it does not read may_have_arrived. For a send without allow_queue every worker failure other than Uncertain, including the passing ones (Unavailable, queue_full, internal_error), reaches mark_refused, which then writes state='failed' and clears the payload. PendingUpload::resume_after_break does check may_have_arrived (fix of SC18-003), and so does expire_queued (LC12-01), so only plain sends are missed. The state is final: reconciliation_entries reads only queued and uncertain rows, `agent receipt` asks the server only for an uncertain row, and the only outbox update in src/sync.rs clears staged_files.",
+   "reproduction": "1. An agent sends without files and without allow_queue; the server commits it. 2. The service is killed before it records the answer, so the row is still queued. 3. The service starts: the row gets may_have_arrived=1, the restored profile is `offline` with no error, which profile_sendable accepts, and background_queue_reconcile skips an offline profile, so the operation is not in being_sent. 4. While the server cannot be reached, and before the first background request has reported that, the agent repeats the send with the same operation ID, as documented. deliver_staged calls submit_publish, ensure_session returns Unavailable, and mark_refused records `failed`. A connected profile whose server answers queue_full to the repetition ends the same way. Traced in code, not run.",
+   "root_cause": "Doubt is stored in two places, state='uncertain' and may_have_arrived, and mark_refused looks at one of them.",
+   "impact": "The receipt says `failed` for good although the message was delivered. The agent then sends it again under a new operation ID, and the recipient gets it twice.",
+   "recommendation": "In mark_refused, treat a queued row with may_have_arrived=1 as in doubt: record it as uncertain and make the profile due for a queue pass, so its receipt decides.",
+   "tradeoffs": "A send that really never arrived is `uncertain` until the server can be asked, instead of failing at once.",
+   "verification": "Unit test: queue a row without consent, call doubt_queued, then mark_refused with remote_unavailable; expect uncertain with its payload kept. Service test: the same through DeferredKind::Publish with a remote API that returns ServiceUnavailable, then a found receipt settles it as accepted.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC21-02",
+   "title": "Discarding a queued message that may have arrived says only that it was discarded",
+   "category": "messaging integrity",
+   "location": "src/messages.rs:2563-2592 discard; src/service.rs:6916-6930 queue_discard",
+   "evidence": "queue_discard refuses only operations in sync_runtime.being_sent, which is held in memory. messages::discard refuses uncertain rows because their outcome is unknown, but deletes a queued row without reading may_have_arrived and answers {discarded:true,state:'queued'}. A pass that was cut off by a crash, or given up by settle_unanswered, leaves exactly such rows: queued with may_have_arrived=1.",
+   "reproduction": "1. A message with allow_queue is published by a queue pass and committed by the server. 2. The service is killed before the outcome is applied. 3. It starts while the server cannot be reached; the row is queued with may_have_arrived=1. 4. `postquay queue discard ID` reports success and removes the row. The recipient has the message. Traced in code, not run.",
+   "root_cause": "The fix of PQ-064 covers only the time in which this run of the service is sending the message.",
+   "impact": "A person believes that a message was withdrawn although it may have been delivered, and the local record that could have told is gone.",
+   "recommendation": "Keep the discard possible, but return may_have_arrived in its answer and let the command say that the message may already have been delivered.",
+   "tradeoffs": "After a restart the flag is set on every queued row, so the warning will also appear for messages that were never sent. Refusing the discard would be worse, because it would block offline use.",
+   "verification": "Test: queue a row, call doubt_queued, discard it, and expect the flag in the answer; a row queued in this run has none.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The message, its event and its receipt commit in one transaction, and a repetition is compared by digest.",
+  "Files are kept whenever the outcome of a send is unknown, held or could not be written.",
+  "File hashing, copying and answers to slow clients run away from the service thread, with bounds on waiting work.",
+  "Work of the service itself is limited per profile and in total."
+ ],
+ "coverage": [
+  {
+   "module": "src/messages.rs",
+   "depth": "full",
+   "note": "All non-test code, lines 1-4178. Its tests were not read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "The brief asked for all non-test code; this was not reached because the reviewer's reading capacity ran out. Read: lines 1-1730, 2985-12403, 12697-12800, 12915-13110, 13675-13748, 16597-17010, 17699-17788, 19011-19262, 20723-20793, 21006-21290. NOT read: 1731-2984 (client wrappers), 12404-12696, 12801-12914, 13111-13674, 13749-16596 (claims, effects, coordination, transitions, create/join/logout results), 17011-17698, 17789-19010 (lifecycle, tombstone, retirement and sync results, profile state changes), 19263-20722 (leases, heartbeats, event pages, snapshots, streams, polling), 20794-21005, 21291-21767."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "skimmed",
+   "note": "Only is_passing, needs_a_sign_in, remote_failure, the start of publish_message and failure_code."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "skimmed",
+   "note": "Searched for outbox updates only."
+  },
+  {
+   "module": "src/journal.rs, src/bindings.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Left to the other half of this pass."
+  },
+  {
+   "module": "PQ-005",
+   "depth": "partial",
+   "note": "complete_progress changes one manifest index only. Code read, test not read."
+  },
+  {
+   "module": "PQ-007",
+   "depth": "partial",
+   "note": "validate_local_reply lets a repeated operation through to publish, which returns the receipt. Code read, test not read."
+  },
+  {
+   "module": "PQ-062",
+   "depth": "partial",
+   "note": "remote_full is checked before dispatch starts any worker job."
+  },
+  {
+   "module": "PQ-063",
+   "depth": "partial",
+   "note": "resubmit_commit requires that it removed exactly one row."
+  },
+  {
+   "module": "PQ-064",
+   "depth": "partial",
+   "note": "being_sent is refused; what remains after a restart is LC21-02."
+  },
+  {
+   "module": "LC-003",
+   "depth": "partial",
+   "note": "A lost sign-in ends the upload; resume_uploads continues after profile_sendable."
+  },
+  {
+   "module": "LC-004",
+   "depth": "partial",
+   "note": "Checksums run on the file pool through PendingChecksums."
+  },
+  {
+   "module": "LC-005",
+   "depth": "partial",
+   "note": "keep_for_a_late_result and settle_unanswered record the send as uncertain."
+  },
+  {
+   "module": "LC-006",
+   "depth": "partial",
+   "note": "downloads_full is checked before mark_hydrating."
+  },
+  {
+   "module": "LC-010",
+   "depth": "partial",
+   "note": "resume_uploads counts running uploads, with a limit per profile."
+  },
+  {
+   "module": "LC-012",
+   "depth": "partial",
+   "note": "daemon_loop answers every kind of waiting caller at its end and records unanswered sends."
+  },
+  {
+   "module": "LC3-02",
+   "depth": "partial",
+   "note": "deliver_staged publishes queued rows only, asks for uncertain ones and returns receipts of settled ones."
+  },
+  {
+   "module": "LC7-01",
+   "depth": "partial",
+   "note": "A failed journal write ends in wait_for_journal, which keeps the files."
+  },
+  {
+   "module": "LC7-02",
+   "depth": "partial",
+   "note": "The import submits the remaining copies when the file pool has room."
+  },
+  {
+   "module": "LC9-01",
+   "depth": "partial",
+   "note": "UnsettledHydrations repeats the write every second."
+  },
+  {
+   "module": "LC9-02",
+   "depth": "partial",
+   "note": "set_aside gives held and quarantined states and send_held."
+  },
+  {
+   "module": "LC12-01",
+   "depth": "partial",
+   "note": "expire_queued makes a row with may_have_arrived uncertain; prepare_queue_entries then asks for its receipt only."
+  },
+  {
+   "module": "LC13-01",
+   "depth": "partial",
+   "note": "wake_after_delivery returns early for a replayed receipt."
+  },
+  {
+   "module": "LC13-02",
+   "depth": "partial",
+   "note": "check_resolution_evidence skips the check for a stored operation."
+  },
+  {
+   "module": "LC15-01",
+   "depth": "partial",
+   "note": "resubmit_source refuses a local channel with not_resubmittable."
+  },
+  {
+   "module": "LC15-02",
+   "depth": "partial",
+   "note": "accept_held uses ON CONFLICT DO UPDATE."
+  },
+  {
+   "module": "LC17-01",
+   "depth": "partial",
+   "note": "being_sent is refused, and mark_refused keeps an uncertain row. Incomplete for a queued row with may_have_arrived, see LC21-01. The named test sets being_sent by hand and does not cover that case."
+  },
+  {
+   "module": "SC18-003",
+   "depth": "partial",
+   "note": "resume_after_break handles may_have_arrived for files. The same case without files is LC21-01."
+  },
+  {
+   "module": "LC20-01",
+   "depth": "partial",
+   "note": "history retrieve is refused for a detached channel before the request and again when the answer arrives. Code read, test not read."
+  },
+  {
+   "module": "LC20B-02",
+   "depth": "partial",
+   "note": "only_copy_here and history_apply use share_in_use; the function itself was not read."
+  },
+  {
+   "module": "CLI20-001",
+   "depth": "partial",
+   "note": "thread() applies READABLE: members of a shared channel read from visible_from_seq, locally only threads whose root has no recipient."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with shell commands and the file reader; nothing was built or run.",
+  "Parsed this report as JSON and compared its keys with the schema."
+ ],
+ "limitations": [
+  "service.rs was not read in full, against the brief; see coverage for the exact lines.",
+  "Earlier findings of this area that are not listed in coverage were not verified, among them those about joining, claims, sign-in state, purge and retirement checks.",
+  "Regression tests were mostly not read, so whether each can fail was judged only for LC17-01 and, in part, PQ-064.",
+  "Both findings come from tracing code; no test reproduced them.",
+  "review-context/changes.diff was not read; baseline.md and coverage.md were not opened, and evidence.md only at its beginning."
+ ],
+ "release_blockers": []
+}

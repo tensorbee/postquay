@@ -1,0 +1,330 @@
+{
+ "summary": "The earlier fixes of this area hold in the code, except that LC6-01 does not reach the upload state machine (LC7-01). Six findings need a change: three P2 (a message with files can be lost on one failed journal write; a legacy import with more than about 20 files per chunk never succeeds; a deleted channel keeps its name on a stopped computer and breaks joining and listing) and three P3. Nothing was executed.",
+ "findings": [
+  {
+   "id": "LC7-01",
+   "title": "A failed journal write during an upload ends the message and deletes its files, or repeats the request without a pause (LC6-01 is incomplete)",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "messaging integrity / recovery",
+   "location": "src/service.rs PendingUpload::handle_report 4735-4930, reset_expired/reset_publish_expired 5123-5185, fail 5219-5257, note_upload_end and resume_uploads 5284-5380",
+   "evidence": "When reserve_progress, advance_progress, complete_progress or reset_progress returns an error, the code calls self.fail(.., \"journal_error\"). fail() marks the outbox row failed (which clears its payload), releases the spool copies and clears the progress. It does not look at allow_queue. A server fault or a busy disk queue takes the resume_after_break path and waits; a local write error does not. If the writes in fail() fail too, the row stays queued, but the phase is Done and end is Settled, so note_upload_end removes the cooldown and resume_uploads starts the same upload again in the next pass of the loop. The same happens after MessagePublished when mark_accepted fails.",
+   "reproduction": "(a) Send with a file and --allow-queue. Let one progress write fail (SQLITE_BUSY after the 5 s timeout, SQLITE_FULL or an I/O error) while the next write works, for example when the disk is full for a moment. The message becomes failed/journal_error and its spool copy is removed, although the server and the files are fine. (b) Keep the journal unwritable: each pass asks the server for the upload status, fails to write, ends and starts again at once.",
+   "root_cause": "Local write errors in the upload state machine are treated as a verdict on the message. LC6-01 changed this for the answers in resolve_deferred, not for uploads.",
+   "impact": "Loss of a message and its files that the sender had agreed to queue; or a request loop against the server for as long as the disk is full.",
+   "recommendation": "Treat journal errors like a broken link: keep the row, the files and the progress, and end with UploadEnd::Waiting (cooldown), or use resume_after_break. Use a cooldown also when mark_accepted fails. Never release files unless the row was in fact marked failed.",
+   "tradeoffs": "A message can stay queued longer on a computer with a permanently damaged journal. That is visible in queue list and still ends at the 24 h expiry.",
+   "verification": "Traced in code only. A test can make the progress write fail once (for example a temporary trigger with RAISE(ABORT) on upload_progress) and assert that the row stays queued, that the spool file exists and that upload_retry_at is set.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC7-02",
+   "title": "A legacy import fails for ever when 50 messages carry more than about 20 files",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "functional correctness",
+   "location": "src/service.rs PendingImport::poll, ImportPhase::Reserve 9700-9745 and Copy 9785-9788; src/file_io.rs FILE_THREADS/FILE_QUEUE 18-19, FilePool::copy 549-572; src/legacy/import.rs CHUNK_MESSAGES 35",
+   "evidence": "One chunk holds up to 50 messages (16 files each at most). The Reserve phase submits the copy of every file of the chunk in one loop. FilePool::copy uses try_send on a queue of 16 with 4 threads, so roughly the 21st submission is refused; each copy reads the file twice and syncs it, while submitting takes microseconds. The first refusal sets submit_failed, and the Copy phase then fails the whole import with service_busy and marks the batch abandoned. Nothing of the chunk is committed, so the next run builds the same chunk and fails again. Live ingest has the same limit per message only and retries. The tests in tests/legacy_import.rs use at most two files.",
+   "reproduction": "Create a v1 share with 25 small messages that each have one file, a stopped local channel, and run `postquay legacy import`. It answers service_busy (retryable). Run it again: the same answer, with nothing imported. `legacy cutover import-delta` uses the same code.",
+   "root_cause": "The size of a chunk is bounded by messages and bytes, but not by what the file queue can take, and a full queue is treated as an error instead of a reason to wait.",
+   "impact": "History with ordinary numbers of attachments cannot be imported and the cutover cannot be finished. The message tells the operator to retry, which never helps.",
+   "recommendation": "Submit copies as the queue has room: keep the unsent ones in the Copy phase and submit more on each poll. A full queue should only delay.",
+   "tradeoffs": "The import takes a few more polls. Other users of the pool can still see a busy queue meanwhile, so leaving some room (for example at most 8 copies in flight) is better than filling it.",
+   "verification": "Traced in code only. Test: import 40 one-file messages with the production pool size and expect all of them in one run.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC7-03",
+   "title": "A channel deleted on the server keeps its name on a stopped computer, so a new channel with that name cannot be joined and `channel list` fails",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "functional correctness / recovery",
+   "location": "src/service.rs background_purge_checks 19913-19917, apply_reconcile 15530-15545, DeferredKind::ChannelList 15744-15747, complete_join 18198-18217; src/sync.rs target 2437-2463; src/bindings.rs adopt_remote_channel; src/schema_003.sql channels_scoped_name",
+   "evidence": "The name is freed only by bindings::apply_purged, which only apply_tombstone calls. The probe needs sync::target, which requires desired_state = 'running'. A channel must be archived before it can be deleted, and seeing the archive sets desired_state = 'stopped' (sync.rs 1624-1628, bindings::set_observed_lifecycle). background_purge_checks then marks the channel as checked without asking. The local row keeps the old name. For a new server channel with this name the listing has only one entry, so the ambiguity check does not apply, and adopt_remote_channel hits the unique index and returns channel_exists. apply_reconcile passes that on with `?`, so the ChannelList arm answers the whole command with the error and adopts nothing that follows.",
+   "reproduction": "1. A computer follows `pilot`. An administrator archives it; the computer sees this and stops the channel. 2. After the grace period it is deleted, and a new `pilot` is created. 3. On the computer, join the new channel: the server redeems the invitation, the local insert fails and the answer is local_record_failed with the advice to refresh the channel list. 4. `postquay channel list --all` answers channel_exists each time. tests/exit_s07.rs covers only a computer whose old channel was still running when it came back.",
+   "root_cause": "The proof of a deletion is sought only for running channels, although each deleted channel has been stopped first; and one channel that cannot be adopted ends the whole reconciliation.",
+   "impact": "The new channel cannot be used on that computer, the invitation is spent, and the list of channels fails for every profile. `channel start pilot` on the old row does trigger the probe and frees the name, but no message says so.",
+   "recommendation": "When a listed channel cannot be adopted because of its name, ask for the tombstone of the local row that holds the name (also when it is stopped) and adopt after it is confirmed. Skip a channel that cannot be adopted, record it on the profile and go on with the others. Give join the same path or an error that names the way out.",
+   "tradeoffs": "One more probe per name conflict. It must stay limited to a confirmed deletion, because a 403/404 proves nothing.",
+   "verification": "Traced in code only. Extend exit_s07 with a second computer that is online during the archive and has nothing queued, then create the new channel, and expect `channel list --all` to adopt it.",
+   "effort": "medium",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "LC7-04",
+   "title": "After a resubmit the original operation ID is free, so a repeated send delivers the message twice",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "messaging integrity",
+   "location": "src/messages.rs resubmit_commit 2596-2704 and the check for used operation IDs (OPERATION_IN_USE: outbox, held_drafts, sync_quarantine)",
+   "evidence": "For a message without files, resubmit_commit deletes the old row and inserts the message under a new operation ID. The old ID is then in none of the tables that are checked. docs/agents.md 180 promises that the same operation ID sent again returns its stored receipt and never sends a second message. The new ID is documented for the operator (docs/agents.md 48, 184), but not that the promise to the agent ends with it. Messages with files keep their ID, so they are not affected.",
+   "reproduction": "1. An agent sends with operation ID A and allow_queue; the message is held, for example after a new generation. 2. The operator runs `queue resubmit A`; it is queued as B and accepted. 3. The agent asks `agent receipt A` and gets unknown_receipt, then repeats its send with A as documented. A second message with a new message ID is published.",
+   "root_cause": "The change of ID leaves no trace of the old one.",
+   "impact": "The recipient gets the request twice and may act twice. It needs an operator's resubmit and a later retry by the agent.",
+   "recommendation": "Keep the operation ID for plain messages too (the server was asked just before and has no receipt for it), or store the old ID with a link to the new one, count it as used and answer its receipt from the new row.",
+   "tradeoffs": "Keeping the ID changes the documented output of queue resubmit. A link needs a column and a migration.",
+   "verification": "Traced in code only. Test: hold, resubmit, accept, then send again with the first ID and expect the stored receipt and one outbox row.",
+   "effort": "medium",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "LC7-05",
+   "title": "A wait whose caller has gone keeps one of the eight places for up to five minutes",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "resource lifecycle",
+   "location": "src/service.rs PendingWait::poll 4169-4232 and DeferredWait 1176-1185; src/contract.rs MAX_PENDING_WAITS 39, WAIT_MAX_SECONDS",
+   "evidence": "poll() looks at the session, the binding, the journal and the deadline, never at the connection. A closed connection is noticed only when the answer is written. The limit of eight waits applies to the whole service, not to each agent.",
+   "reproduction": "Start `postquay agent wait --timeout 300 --json` and kill it, eight times, as an agent host does when it cancels a tool call. Every further wait of every agent on this computer answers service_busy until the first five minutes are over.",
+   "root_cause": "A deferred answer holds its place without checking that somebody still waits for it.",
+   "impact": "Agents of all channels cannot wait for messages for minutes. No message is lost; the error is retryable.",
+   "recommendation": "On each 250 ms check, test the socket for a closed peer (a non-blocking peek or poll for hang-up) and drop the wait.",
+   "tradeoffs": "The check must accept a client that has only closed its writing side, if that is allowed by the protocol.",
+   "verification": "Traced in code only. Test: open eight waits, close the sockets, and expect a ninth wait to be accepted within a second.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC7-06",
+   "title": "A failed rollback export does not always say that the channel was stopped",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "reliability / operator information",
+   "location": "src/service.rs PendingCutover::poll, CutoverPhase::Scan error arm 10160-10168 and the end of CutoverPhase::Export 10418-10442",
+   "evidence": "RollbackExport stops the channel at the end of the Validate phase. A later error from build_export or write_bundle goes through channel_stopped_error, which adds channel_stopped and the way back. An error of the share scan, and an error of the final rollback transaction, are passed on unchanged. docs/legacy-protocol.md 278 says that a failure after validation leaves the channel stopped and that the error says so.",
+   "reproduction": "Run `postquay legacy cutover rollback-export` with a good target while the share cannot be read or has a damaged message. The target is accepted, the channel is stopped, then the scan fails. The answer names only the share.",
+   "root_cause": "The error wrapper is applied at two of the four places that can fail after the stop.",
+   "impact": "The operator believes that nothing changed, while the channel stays stopped and agents get channel_stopped.",
+   "recommendation": "For RollbackExport, wrap the scan error and the final transaction error with channel_stopped_error too; or finish the scan before the channel is stopped.",
+   "tradeoffs": "None of note.",
+   "verification": "Traced in code only. The cutover test in service.rs can send an error through the scan channel and assert details.channel_stopped.",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One thread owns the journal, and network and file work never hold it.",
+  "Unanswered publishes are kept as uncertain and settled by the server's receipt.",
+  "Files are removed only after the rows that name them were committed.",
+  "Purge and retirement checks gate each replay, and an inconclusive answer never counts as proof.",
+  "Waiting callers get an answer when the service stops."
+ ],
+ "coverage": [
+  {
+   "module": "LC4-04",
+   "depth": "full",
+   "note": "Cause gone: channel_detach cancels launchers only after bindings::detach succeeded. a_refused_detach_leaves_pending_wakes_alone checks both outcomes and can fail."
+  },
+  {
+   "module": "LC5-01",
+   "depth": "full",
+   "note": "Cause gone: finished local attachment sends call wake_after_delivery (service.rs 757-766)."
+  },
+  {
+   "module": "LC5-02",
+   "depth": "full",
+   "note": "Cause gone: a new record is removed with forget_effect when the worker takes no job. There is no test of this branch."
+  },
+  {
+   "module": "LC5-03",
+   "depth": "full",
+   "note": "Cause gone: worker_profile and remote_profile refuse a profile that is not signed in; a_signed_out_profile_takes_no_remote_work checks record, send and download and can fail."
+  },
+  {
+   "module": "LC5-04",
+   "depth": "full",
+   "note": "Cause gone: wakes are cancelled after set_channel_state succeeded and the launchers are stopped. The test covers a failed and a successful stop."
+  },
+  {
+   "module": "LC6-01",
+   "depth": "full",
+   "note": "Fixed for Sync, Tombstone, Retirements, QueueReconcile and Publish: the channel is freed first and a retry is noted. The test covers a failed pass, not a failed write. Not fixed for uploads: LC7-01."
+  },
+  {
+   "module": "LC6-02",
+   "depth": "full",
+   "note": "Cause gone: not_found settles a local record that is uncertain; other refusals do not. The test checks both."
+  },
+  {
+   "module": "LC6-03",
+   "depth": "full",
+   "note": "Cause gone in src/retention.rs 692 (and in the server queries). The test compares source text, so it finds a removed condition but not a wrong new query."
+  },
+  {
+   "module": "LC-001",
+   "depth": "full",
+   "note": "Cause gone: pause and resume skip purged, revoked, archived, detached and provisioning rows; the named test exists."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "Cause gone: cache files are deleted only with --remove-cache (bindings.rs 468-476)."
+  },
+  {
+   "module": "LC-003",
+   "depth": "full",
+   "note": "Cause gone: an upload without a sign-in ends and waits."
+  },
+  {
+   "module": "LC-004",
+   "depth": "full",
+   "note": "Cause gone: checksums run on the file pool."
+  },
+  {
+   "module": "LC-005",
+   "depth": "full",
+   "note": "Cause gone: a publish that timed out becomes uncertain and is looked up."
+  },
+  {
+   "module": "LC-006",
+   "depth": "full",
+   "note": "Cause gone: capacity is checked before a row changes. Read in code; no test of its own."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "Cause gone: the columns of bindings::roster are read in the order of the query."
+  },
+  {
+   "module": "LC-008",
+   "depth": "full",
+   "note": "Cause gone: the roster counts bindings by the local channel ID."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Cause gone: export and discard include sync_quarantine; unreferenced_staged knows it too."
+  },
+  {
+   "module": "LC-010",
+   "depth": "full",
+   "note": "Cause gone: resume_uploads counts running uploads."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "Cause gone: both socket folders are tried in the same order by client and service."
+  },
+  {
+   "module": "LC-012",
+   "depth": "full",
+   "note": "Cause gone: stopping answers waiting callers and drains with a limit."
+  },
+  {
+   "module": "SC6-002",
+   "depth": "full",
+   "note": "Cause gone for server faults: uploads back off and then wait."
+  },
+  {
+   "module": "SC6-003",
+   "depth": "full",
+   "note": "Cause gone: a busy server no longer ends a queued message."
+  },
+  {
+   "module": "SC6-004",
+   "depth": "full",
+   "note": "Cause gone: reconcile_later and note_queue_pass repeat the pass."
+  },
+  {
+   "module": "ARCH6-004",
+   "depth": "full",
+   "note": "Cause gone: a failed accept of one client no longer ends the listener; the named test exists."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Non-test code read: 227-1601, 2935-3134, 3470-13250, 13400-13783, 15285-17710, 17716-20806. Not read: 1602-2934 (client calls), 13784-15284 (coordination and transition commands) apart from their answers."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "All non-test code; the error constructors at the end in part."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "full",
+   "note": "All non-test code; of the migration files only schema_003.sql in part."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/ipc/",
+   "depth": "partial",
+   "note": "mod.rs and unix.rs in full; windows.rs not read, because Windows is not supported in this release."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "partial",
+   "note": "Lines 1-330; the rest is error constructors, seen by search only."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "SyncRuntime, target and running_targets; page application belongs to another pass."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "1060-1240, 2905-2960, reconcile 3070-3165, 4470-4860."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "Bounds and planning around 800-900."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "partial",
+   "note": "Pause and resume of channels."
+  },
+  {
+   "module": "src/claims.rs",
+   "depth": "skimmed",
+   "note": "Queries found by search."
+  }
+ ],
+ "checks_run": [
+  "Read the brief, the schema, review-context/evidence.md and searched review-context/findings.md",
+  "Read the source files listed under coverage with sed and grep",
+  "Searched for the named regression tests and read those of LC4-04, LC5-03, LC5-04, LC6-01, LC6-02 and LC6-03",
+  "Compared behaviour with docs/agents.md, docs/removal.md, docs/legacy-protocol.md and docs/implementation-notes.md",
+  "Checked that this report parses and has the fields of the schema"
+ ],
+ "limitations": [
+  "No build, test, run of the product, network, git or docker, as the brief requires. All findings come from reading the code; their reproductions were not carried out.",
+  "The coordination and transition commands and the Windows transport were not reviewed.",
+  "The number of files at which LC7-02 begins depends on timing; it is about the queue (16) plus the threads (4)."
+ ],
+ "release_blockers": []
+}

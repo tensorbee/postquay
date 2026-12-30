@@ -1,0 +1,30 @@
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│POSTQUAY HELP · ? or Esc closes                                                                   │
+│Global                                                                                            │
+│ ^ v channel   < > thread   PgUp/PgDn messages                                                    │
+│ Home/End   Tab pane   R re-read   Q detach                                                       │
+│ Ctrl-C restores the terminal and exits 0                                                         │
+│Keys                                                                                              │
+│ N new   B bind   S start   X stop   P pause   U resume                                           │
+│ C H T J V L Y Z W open a view   I roster   , Settings                                            │
+│View                                                                                              │
+│Channels: ^ v select   < > thread   Enter detail   Tab pane                                       │
+│Confirm                                                                                           │
+│ TRANSFER   JOIN   LEAVE   DETACH   DISABLE   UPDATE   ROLLBACK                                   │
+│ ARCHIVE <name> <id8>   RESTORE <name> <id8>                                                      │
+│ PURGE <name> <id8>   TRIM <name> <id8> <count>                                                   │
+│Forms: Tab field   Enter submit   Esc cancel                                                      │
+│ ? inside a form is typed literally                                                               │
+│No body, subject, path or token is shown.                                                         │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘

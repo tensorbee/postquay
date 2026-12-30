@@ -1,0 +1,259 @@
+{
+  "summary": "Independent read-only audit pass 6-cli-agents (cycle 38) covering src/cli.rs, src/cli/onboard.rs, src/cli/server_admin.rs, src/skills.rs, src/main.rs, skills/, prompts/, docs/agents.md, README.md, docs/guide/, and linked session/client/contract/update/doctor execution paths. Of the three cycle-37 CLI findings, CLI37-001 (schema 19 parity in deploy/pilot-check.sh and docs) is fully fixed and guarded by tests/deploy.rs, while CLI37-002 and CLI37-003 have sound production fixes in place but share a non-falsifiable regression test that never exercises self_update_command or channel_lifecycle_action (reported as CLI38-002). Fresh review identified one P3 CLI stdout/JSON contract defect in non-TTY self update and self rollback (CLI38-001) and one P4 flag-order parsing inconsistency in route_coordination (CLI38-003). No P0/P1/P2 defects or release blockers were found in the CLI and agent-integration surface.",
+  "findings": [
+    {
+      "id": "CLI38-001",
+      "title": "Non-TTY self update and self rollback print human preview lines to stdout before emitting a JSON confirmation_required envelope",
+      "category": "CLI and integration contracts",
+      "location": "src/cli.rs:4460-4475 (self_update_command); src/cli.rs:4551-4565 (self_rollback_command)",
+      "evidence": "In self_update_command (src/cli.rs:4460-4475), when !yes and !json and update_check reports an available non-current release, lines 4461-4470 execute println!(\"update preview: ...\") (and println!(\"warning: ...\") on downgrade) to stdout before line 4471 calls typed_confirmation(\"Type UPDATE to confirm: \", \"UPDATE\"). When stdin is not a terminal, typed_confirmation returns None (via may_ask() at src/cli.rs:5035-5037) and line 4472 returns failure(ErrorBody::confirmation_required()). Because stdout is also not a terminal, for_a_person() (src/cli.rs:4054-4058) returns false and print_failure writes the JSON error envelope to stdout right after the human preview line. The identical sequence occurs in self_rollback_command (src/cli.rs:4551-4564), which executes println!(\"rollback preview: ...\") whenever !json before checking !yes and typed_confirmation(...). By contrast, channel_join, channel_leave, channel_account_leave, channel_detach, channel_reattach, and wake_command print confirmation previews to stderr via eprintln!.",
+      "reproduction": "1. On a managed install with a newer release available (or a previous release available for rollback), run `postquay self update < /dev/null | cat` or `postquay self rollback < /dev/null | cat` without `--yes` and without `--json`.\n2. Observe exit code 2 (`confirmation_required`) and inspect stdout: line 1 is `update preview: ...` (or `rollback preview: ...`) and line 2 is `{\"version\":1,\"ok\":false,...,\"error\":{\"code\":\"confirmation_required\",...}}`.\n3. Attempt to parse stdout as a single JSON envelope (as non-TTY callers expect per src/cli.rs:4052 and docs/agents.md); parsing fails because of the leading non-JSON preview line.",
+      "root_cause": "Both self_update_command and self_rollback_command print interactive confirmation previews to stdout with println! before verifying that an interactive terminal is available (may_ask()), whereas failure() routes non-TTY error envelopes to stdout.",
+      "impact": "Breaks the documented CLI contract that non-TTY callers always receive a single valid JSON envelope on stdout with diagnostics/prompts separated to stderr. Automation wrappers invoking `postquay self update` or `postquay self rollback` without `--json` and capturing stdout cannot parse the structured `confirmation_required` refusal.",
+      "recommendation": "Check `!may_ask()` before printing interactive confirmation previews (returning `failure(ErrorBody::confirmation_required())` immediately when `!yes && !may_ask()`), and write interactive confirmation previews in `self_update_command` and `self_rollback_command` to stderr via `eprintln!` (consistent with `channel_join`, `channel_leave`, `channel_detach`, `channel_reattach`, and `wake_command`) when prompting on a terminal.",
+      "tradeoffs": "Interactive terminal users still see the exact same preview lines immediately above the `Type UPDATE/ROLLBACK to confirm:` prompt on stderr, while scripts piping stdout receive clean output. Any interactive test capturing stdout for the preview line would need to read stderr instead (no existing test asserts stdout preview text).",
+      "verification": "Add an integration test in tests/self_update.rs running `postquay self update` and `postquay self rollback` without `--yes` and without `--json` on non-TTY stdio, asserting exit code 2 and that stdout parses directly via `serde_json::from_slice` as a single `confirmation_required` envelope with no preceding prose.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "CLI38-002",
+      "title": "CLI37-002 and CLI37-003 regression test does not exercise self_update_command note sanitization or channel_lifecycle_action confirmation text",
+      "category": "Testing",
+      "location": "src/cli.rs:8211-8219 (tests::confirmation_required_descriptions_and_sanitized_notes); src/cli.rs:4421-4426 (self_update_command); src/cli.rs:5065-5071 (channel_lifecycle_action)",
+      "evidence": "The cycle-37 regression test `confirmation_required_descriptions_and_sanitized_notes` (src/cli.rs:8211-8219) checks only `ClientError::ConfirmationRequired.to_error_body()` and a direct standalone call to `crate::tui::sanitize_lines(\"ok\\rfake\\u{202e}notes\", usize::MAX).0`. It never calls `self_update_command` (or a formatting helper used by it) and never calls `channel_lifecycle_action`. Likewise, `tests/cli.rs:1810-1838` (`json_output_never_waits_for_somebody_at_a_terminal`) runs `channel archive --profile ops --channel c --ticket t --json` but asserts only `answer[\"error\"][\"code\"] == \"confirmation_required\"`, ignoring `error.description`, and no test in `tests/self_update.rs` or `tests/exit_s11.rs` tests `self update --check` with `\\r` or bidi controls in manifest notes. Consequently, reverting `src/cli.rs:4424` to print raw `&report.notes` (reintroducing CLI37-003) or reverting `src/cli.rs:5065-5071` to `ClientError::ConfirmationRequired.to_error_body()` (reintroducing the `--yes` misstatement in CLI37-002) leaves the entire test suite passing.",
+      "reproduction": "1. Revert `crate::tui::sanitize_lines(&report.notes, usize::MAX).0` at src/cli.rs:4424 to `report.notes`.\n2. Revert `need_phrase` in `channel_lifecycle_action` at src/cli.rs:5065-5071 to `ClientError::ConfirmationRequired.to_error_body()`.\n3. Observe that `src/cli.rs::tests::confirmation_required_descriptions_and_sanitized_notes` and `tests/cli.rs::json_output_never_waits_for_somebody_at_a_terminal` still pass without exercising either production call site.",
+      "root_cause": "The unit test asserted the underlying utility function (`tui::sanitize_lines`) and generic enum (`ClientError::ConfirmationRequired`) in isolation instead of testing the actual CLI formatting/handler functions changed by CLI37-002 and CLI37-003.",
+      "impact": "Future edits to `self_update_command` or `channel_lifecycle_action` can silently reintroduce terminal control/bidi injection via manifest notes or misleading `--yes` refusal text on phrase-only destructive commands without any test failing.",
+      "recommendation": "Extract or test the actual `self update --check` human-formatting helper (or run `postquay self update --check` against a fixture manifest with `\\r` and `\\u{202e}` in `notes` in `tests/self_update.rs`) and assert in `tests/cli.rs::json_output_never_waits_for_somebody_at_a_terminal` (or a dedicated `channel_lifecycle_action` test) that `channel archive`/`restore`/`purge` returns `error.description` mentioning `--confirm PHRASE` and not `--yes`.",
+      "tradeoffs": "Adds a few lines of test code with no production behavioral change.",
+      "verification": "Confirm that removing `sanitize_lines` at src/cli.rs:4424 causes the new `self update --check` test to fail, and reverting `need_phrase` at src/cli.rs:5065-5071 causes the `channel archive` description assertion to fail.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "CLI38-003",
+      "title": "coordination duty create and coordination override hardcode one exact flag order via positional slice matching",
+      "category": "CLI and integration contracts",
+      "location": "src/cli.rs:1417-1538 (route_coordination)",
+      "evidence": "Unlike sibling `coordination override-preview` (src/cli.rs:1364-1415, which uses `parse_command_args`) and every other operator command (`channel *`, `history *`, `wake *`, `skills *`, `legacy *`, `backup *`, `queue *`, `agent rename`/`assign`, `server *`, `self *`, `doctor`), `route_coordination` matches `duty create` (src/cli.rs:1420-1474) and `override` (src/cli.rs:1475-1536) with rigid slice patterns requiring `--profile` first, `--channel` second, `--name`/`--preview` third, etc., with `--holder` or `--reconcile-required` only in the single slot immediately before `--json`. Furthermore, omitting `--json` returns `unsupported_command` rather than `json_required`, and missing values are not checked against `--` prefixes via `parse_command_args`.",
+      "reproduction": "1. Run `postquay coordination duty create --channel cleanroom --profile engineering --name review --json` (swapping `--channel` and `--profile`), or `postquay coordination override --profile engineering --channel cleanroom --preview 00000000-0000-4000-8000-000000000001 --reconcile-required --reason r --confirm 'OVERRIDE cleanroom 00000000' --json`.\n2. `route_coordination` falls through to `_ => Route::Failure(ErrorBody::unsupported())` (exit 2, `unsupported_command`) even though all required flags and values are valid.",
+      "root_cause": "Early slice-matching code in `route_coordination` was not migrated to `parse_command_args` when `route_override_preview` and other operator subcommands were standardized.",
+      "impact": "Operators or scripts constructing `coordination duty create` or `coordination override` invocations with flags in any order other than the single hardcoded permutation receive a confusing `unsupported_command` refusal.",
+      "recommendation": "Parse `coordination duty create` and `coordination override` with `parse_command_args` (mirroring `route_override_preview`), requiring `--json` (returning `ErrorBody::json_required()` when absent) and validating UUIDs and required flags independently of flag order.",
+      "tradeoffs": "Minimal code simplification (~60 fewer lines in `route_coordination`); preserves exact compatibility for all existing flag orders while accepting any valid permutation.",
+      "verification": "Add unit tests in `src/cli.rs` verifying `coordination duty create` and `coordination override` succeed under permuted flag orders, reject duplicates/unknown flags, reject invalid UUIDs, return `json_required` when `--json` is omitted, and remain `operator_forbidden` inside an agent session.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict operator/agent trust boundary in src/cli.rs:771-815: every operator command (including serve, server, connect, here, run, web, skills, wake, legacy, history, coordination, doctor, self, uninstall, and agent rename/assign) is rejected with operator_forbidden before argument parsing or dispatch when a session is inherited.",
+    "Protected session capability passing in src/session.rs and src/ipc/unix.rs: sealed memfd on Linux and unlinked read-only POSIX shared-memory handle on macOS on FD 3, plus PID-ancestor-verified private Unix socket fallback for coding tools that close extra FDs, with race-free signal forwarding (SIGTERM/SIGHUP) and clean session teardown.",
+    "Project-local skill installer in src/skills.rs is thoroughly hardened: canonical project containment, per-component symlink/reparse-point refusal, advisory lock with bounded wait, atomic temp-file + sync_all + rename writes, owner-only 0600/0700 permissions, zero-write plan mode, and SHA-256 manifest ownership checks.",
+    "Strong terminal output sanitization across most CLI paths (printable() escaping control/bidi characters in JSON, shown() in explain() and approval_url, sanitize_lines() in server_admin.rs and self_update_command, and is_web_page() hardening in src/client/mod.rs).",
+    "Automated drift checks in tests/guide.rs verify all copyable commands in docs/guide/index.html, docs/guide/operator-reference.html, README.md, deploy docs, docs/*.md, and skills/*/SKILL.md against postquay --help, and tests/deploy.rs now enforces server schema parity between src/server/migrate.rs and deploy/pilot-check.sh."
+  ],
+  "coverage": [
+    {
+      "module": "CLI37-001",
+      "depth": "full",
+      "note": "Verified fixed (duplicate of C37-OPS-001): deploy/pilot-check.sh lines 30 and 52 default EXPECTED_SCHEMA to 19 matching src/server/migrate.rs:13 (SCHEMA_VERSION = 19); docs/system.md:65,89, docs/release/RELEASE_CANDIDATE.md:10, docs/release/RELEASE_DECISION.md:12, and docs/guide/operator-reference.html:956 all report server schema 19; tests/deploy.rs:284-303 enforces parity between src/server/migrate.rs and deploy/pilot-check.sh."
+    },
+    {
+      "module": "CLI37-002",
+      "depth": "full",
+      "note": "Production fix verified: ClientError::ConfirmationRequired in src/client/mod.rs:81-83 now states 'This action requires confirmation on a terminal or --yes.' (tested at src/cli.rs:8212-8214), and channel_lifecycle_action in src/cli.rs:5065-5071 returns 'This action requires confirmation on a terminal or --confirm PHRASE.' However, no test verifies channel_lifecycle_action's description; reported in CLI38-002."
+    },
+    {
+      "module": "CLI37-003",
+      "depth": "full",
+      "note": "Production fix verified: self_update_command in src/cli.rs:4421-4426 sanitizes report.notes with crate::tui::sanitize_lines(&report.notes, usize::MAX).0 (verified in src/tui.rs:2854-2862 to strip bidi controls and replace \\r with space). However, confirmation_required_descriptions_and_sanitized_notes (src/cli.rs:8211-8219) calls tui::sanitize_lines directly rather than exercising self_update_command, so removing the fix does not fail any test; reported in CLI38-002."
+    },
+    {
+      "module": "CLI36-001",
+      "depth": "full",
+      "note": "Spot-checked intact: client::is_web_page (src/client/mod.rs:157-170) rejects whitespace, userinfo, and tui::controls_the_screen; service.rs:16777 enforces is_web_page before returning web_link URLs; onboard::web (src/cli/onboard.rs:568) prints shown(&url)."
+    },
+    {
+      "module": "CLI36-002",
+      "depth": "full",
+      "note": "Spot-checked intact: src/cli.rs:5818 documents 'postquay web [--profile NAME] [--print]'."
+    },
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Read all 81 lines: verified BrokenPipe-safe print/eprint macros (CLI33-001 intact) and non-UTF-8 argument refusal via own_arguments()/refuse_arguments()."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Read all 8,220 lines including all route_* parsers, command handlers, help(), terminal/demo launchers, session launch, output sanitization, and unit tests. Identified CLI38-001, CLI38-002, and CLI38-003."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Read all 1,058 lines covering connect, here, web, run, ensure_service, link parsing, profile selection, and unit tests."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Read all 674 lines covering server setup, invite, reset, people, remove, key create/list/revoke, approve, database open/lock/migrate, and sanitized output."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Read all 1,496 lines covering plan, install, update, uninstall, path containment, manifest locking, atomic writes, diff bounding, and unit tests."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Read all 1,301 lines covering session grant lifecycle, Linux sealed memfd and macOS POSIX shm handles, POSTQUAY_SESSION_PID socket fallback, signal forwarding, and unit tests."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines verifying agent command capability block, limits, features, and stdin allowlists against CLI and skills."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read all 489 lines covering ClientError descriptions, profile/origin/web-page/invitation validation, browser opening, and hostname sanitization."
+    },
+    {
+      "module": "skills/postquay/SKILL.md",
+      "depth": "full",
+      "note": "Read in full (plus agents/openai.yaml) and verified every documented command, flag, and JSON stdin field against src/cli.rs and src/contract.rs."
+    },
+    {
+      "module": "skills/postquay-coordinator/SKILL.md",
+      "depth": "full",
+      "note": "Read in full (plus agents/openai.yaml) and verified every documented command, flag, and transition JSON field against src/cli.rs and src/contract.rs."
+    },
+    {
+      "module": "prompts/README.md",
+      "depth": "full",
+      "note": "Read all 75 lines and checked alignment with skills and CLI workflows."
+    },
+    {
+      "module": "README.md",
+      "depth": "full",
+      "note": "Read all 126 lines and verified commands, workflow descriptions, and platform support statements against code."
+    },
+    {
+      "module": "docs/agents.md",
+      "depth": "full",
+      "note": "Read all 217 lines (110 KB) and checked CLI spellings, exit codes, capability block, wake policy, skill installation, doctor, self-update, and legacy commands against implementation."
+    },
+    {
+      "module": "docs/guide/index.html",
+      "depth": "full",
+      "note": "Read all non-base64 HTML text and extracted all command blocks and inline CLI references against src/cli.rs."
+    },
+    {
+      "module": "docs/guide/operator-reference.html",
+      "depth": "full",
+      "note": "Read all 965 lines and verified server, client, TUI, coding-agent host, update, legacy, troubleshooting, and schema-version documentation against code."
+    },
+    {
+      "module": "docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Read all 121 lines including documented deliberate Limits."
+    },
+    {
+      "module": "docs/release/RELEASE_CANDIDATE.md",
+      "depth": "full",
+      "note": "Read lines 1-160 and verified schema-version note and release checklist."
+    },
+    {
+      "module": "docs/release/RELEASE_DECISION.md",
+      "depth": "full",
+      "note": "Read all 49 lines and verified schema-version note and external gaps."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "partial",
+      "note": "Read read_message, is_from_a_descendant, bind_run, connect_run, remove_ended_runs, and endpoint_path fallback logic invoked by src/session.rs."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "partial",
+      "note": "Read uninstall, update_check, update, rollback_preview, and rollback paths invoked by src/cli.rs."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "partial",
+      "note": "Read manifest parsing and character validation (lines 120-260) to confirm which fields in CheckReport/VerificationReport can carry non-ASCII or control characters."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "partial",
+      "note": "Read DoctorError, print_human, write_bundle, and run preamble (lines 1-140, 230-310)."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "partial",
+      "note": "Read sanitize, sanitize_lines, controls_the_screen, is_bidi_control, and UpdateCheckView::from_value (lines 2800-2900, 3090-3125)."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Read wake configure validation and confirmation_required detail construction (lines 420-520)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read create_channel and agent_folders (lines 30-115, 1100-1135) to trace onboard::here loop termination."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "partial",
+      "note": "Read create_key, find_people, and find_person (lines 665-720, 860-910) to verify server_admin.rs calls."
+    },
+    {
+      "module": "tests/guide.rs",
+      "depth": "full",
+      "note": "Read all 741 lines verifying guide/doc/skill command-drift test assertions."
+    },
+    {
+      "module": "tests/cli.rs",
+      "depth": "partial",
+      "note": "Read reserved_stdin_fields_are_rejected_before_dispatch and json_output_never_waits_for_somebody_at_a_terminal (lines 510-560, 1800-1855)."
+    },
+    {
+      "module": "tests/deploy.rs",
+      "depth": "partial",
+      "note": "Read lines 270-315 verifying deploy/pilot-check.sh schema-version parity assertion."
+    },
+    {
+      "module": "deploy/pilot-check.sh",
+      "depth": "partial",
+      "note": "Read lines 1-95 verifying CLI37-001 schema 19 default and usage text."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Read lines 1-45 verifying SCHEMA_VERSION = 19."
+    }
+  ],
+  "checks_run": [
+    "Static source and documentation audit across the read-only snapshot (/private/tmp/claude-501/s/619143845653/scratchpad/neon) using read_file and read-only grep/python3 inspection.",
+    "Cross-checked review-context/findings.md, review-context/evidence.md, review-context/baseline.md, and review-context/coverage.md against current snapshot source and tests.",
+    "Validated JSON output file against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Read-only audit by brief rules: did not build Postquay, run cargo test/clippy, execute the CLI binary, launch a local daemon or server, or exercise real coding hosts or terminal sessions.",
+    "Did not execute interactive PTY or browser workflows; dynamic test pass claims rely on review-context/evidence.md and static inspection of the test suites.",
+    "Windows is unsupported in this release (documented deliberate limit S11-O1) and was not audited for native execution."
+  ],
+  "release_blockers": []
+}

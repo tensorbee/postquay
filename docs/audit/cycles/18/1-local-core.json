@@ -1,0 +1,66 @@
+{
+  "summary": "Second look at the local core (src/messages.rs and the non-test code of src/service.rs) after cycle 17. The earlier fixes in this half hold: a send that is on its way is not repeated, discarded or detached; a refusal leaves a send in doubt alone; the places for background work and uploads are shared between profiles; late events of an old sign-in are ignored. One small defect is left: message, conversation and lease IDs in capital letters pass the check for a UUID but are not found, which LC13-03 and LC14-01 corrected for operation IDs only. No data is lost by it. Everything here rests on reading the code; nothing was built or run.",
+  "findings": [
+    {
+      "id": "LC18-01",
+      "title": "A message, conversation or lease ID in capital letters is accepted and then reported as not existing",
+      "category": "functional correctness",
+      "location": "src/service.rs: history_retrieve_command (12789-12792, used raw in the lookups at 12814-12865 and in the request), the `attachment` command (8963-8979), claim_command (13743), renew_lease_command (13829), release_lease_command (13903); src/attachments.rs: parse_evidence (303-320)",
+      "evidence": "Each of these places checks the ID with `Uuid::parse_str(..).is_err()` and then goes on with the text as it was typed. The journal and the server compare IDs as text: `WHERE channel_id = ?1 AND thread_id = ?2` in history_retrieve_command, `message_id = ?2` in attachments::load_attachment, `lease_id = ?1` in claims::find_lease. The server does the same for a conversation (src/server/sync.rs 226-245: `json_extract(e.payload, '$.thread_id') = ?3`, otherwise ContentUnavailable) and for a claim (src/server/claims.rs 766 ff.: `m.message_id = ?2`, otherwise NotFound); its `is_uuid` accepts capitals too. The CLI also only checks `parse_str` for `claim` and passes the text on. The neighbouring `messages::thread` (src/messages.rs 3214) turns the ID into its usual form first, and `standard_id` (src/service.rs 5768) does so for every operation ID.",
+      "reproduction": "By reading, not run. 1. A shared channel holds a conversation 4f3c...ab, which `history apply` removed from this computer while the server still has it. 2. `postquay history retrieve --channel C --thread 4F3C...AB --json`. 3. The local lookup finds nothing, so the read starts at the first event; the server compares the text, finds no event of that conversation and answers content_unavailable. The same ID in small letters brings the conversation back. Likewise the agent commands `attachment` (attachment_not_found), `claim`, `renew` and `release` (not_found) and `evidence` of a resolution (evidence_unverified), although `thread` with the same capitals works.",
+      "root_cause": "LC13-03 and LC14-01 brought operation IDs into their usual form at each command. The other IDs that a person or program passes in were left as typed.",
+      "impact": "Someone who types or pastes an ID in capitals is told that a conversation or file is gone or unknown although it is there. `content_unavailable` is documented as an absent or retired conversation, so it can be taken for a deletion. Nothing is stored wrongly and nothing is sent twice: the server refuses such a claim, so the local hold for an uncertain effect is not bypassed either. The program itself prints IDs in small letters, so this is rare.",
+      "recommendation": "Use `standard_id` for `thread` in history_retrieve_command, `message_id` in the attachment and claim commands and `lease_id` in renew, release and effect_record, and store the usual form in attachments::parse_evidence. Doing it in parse_evidence also makes its check for duplicates see the same file named twice in different letters.",
+      "tradeoffs": "Very small. The digest of a resolution that was stored earlier with evidence IDs in capitals should be looked at: if the digest covers the evidence text, repeating exactly that request would differ. Such a resolution was refused as evidence_unverified before it was stored, so none should exist.",
+      "verification": "Extend `a_message_on_its_way_cannot_be_discarded` or add one test that calls attachment, renew and history_retrieve with `to_uppercase()` IDs against a journal that holds them, and expects the same answer as for small letters.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "The state of a send is only ever settled from an answer about that send: a missing receipt leaves an uncertain row uncertain, a panic or a lost answer makes it uncertain, and a refusal of a later attempt does not touch a row in doubt.",
+    "Rows are read again from the journal just before they are held or settled (apply_queue_outcomes, resolve_deferred), so an outcome for a row that is gone changes nothing.",
+    "Nothing is replayed before the check for a purge and the list of removals have answered, and read errors keep a channel due instead of passing for an answer.",
+    "Pages that were under way during a detach, a repair or a removal on the server are discarded before anything is stored."
+  ],
+  "coverage": [
+    {"module": "src/messages.rs", "depth": "full", "note": "All non-test code (lines 1-4130) read. Of its tests only those named below."},
+    {"module": "src/service.rs", "depth": "full", "note": "All non-test code (lines 1-21490) read; the thin IPC client functions at 1760-2849 more quickly. Of its tests only those named below."},
+    {"module": "src/bindings.rs, src/sync.rs, src/workers.rs, src/claims.rs, src/attachments.rs, src/retention.rs, src/wake.rs, src/legacy/adapter.rs, src/cli.rs, src/server/claims.rs, src/server/sync.rs", "depth": "partial", "note": "Only the functions that calls from the two files lead to."},
+    {"module": "LC17-01", "depth": "full", "note": "deliver_staged refuses a queued row that is being sent with `being_sent`; mark_refused leaves uncertain rows alone and is what both refusal branches of a publish use. a_send_is_not_repeated_while_it_is_on_its_way and accepted_and_failed_rows_do_not_keep_a_replay_payload assert exactly this."},
+    {"module": "LC17B-01", "depth": "partial", "note": "Trim (src/retention.rs 1662) and server removal (src/sync.rs 1080) empty outbox.staged_files. The migration and the tests were not read in full."},
+    {"module": "LC17B-02", "depth": "full", "note": "local_policy_set writes the policy and its record in one transaction; the test makes the record fail with a trigger and expects the policy unchanged."},
+    {"module": "LC15-01", "depth": "full", "note": "resubmit_source answers not_resubmittable without a profile or remote channel; the test covers it."},
+    {"module": "LC15-02", "depth": "full", "note": "accept_held updates an existing outbox row on conflict; the test runs hold, resubmit and then the late receipt."},
+    {"module": "LC15B-001", "depth": "partial", "note": "bindings.rs refuses with channel_detached, and local_channels_and_already_detached_channels_fail_closed asserts it for `bind`. The switch-on when reattaching has no test, as findings.md says."},
+    {"module": "LC13-03", "depth": "full", "note": "standard_id is applied to operation IDs in every command that takes one. Other IDs are not covered: LC18-01."},
+    {"module": "LC14-01", "depth": "full", "note": "Claims, renewals, releases, effects and their receipts use the usual form of the operation ID. The lease and message IDs beside it do not: LC18-01."},
+    {"module": "LC16-01", "depth": "full", "note": "transition_operator_command does not list lease fields, so they are refused."},
+    {"module": "3SM15-02", "depth": "partial", "note": "transition_apply_command refuses lease fields as unknown. The server side was not read."},
+    {"module": "ARCH12-001", "depth": "full", "note": "follow_up_sync asks for a retry when the target cannot be read or the job cannot be submitted. The test exists; its body was not read."},
+    {"module": "ARCH13-001", "depth": "partial", "note": "Only the service side of the shared-folder adapter was read; the named tests in src/legacy/adapter.rs were not."},
+    {"module": "ARCH16-001", "depth": "full", "note": "At most 4 uploads per profile, applied both to a new send and to resumed ones; both tests assert the limit and the places of other profiles."},
+    {"module": "ARCH17-001", "depth": "full", "note": "Room limits background work to 48 in all and 16 per profile; catch-up, heartbeats, probes, removals and queue passes ask it, and keep what found no place. The three tests assert it."},
+    {"module": "ARCH17-002", "depth": "full", "note": "drain_worker_events ignores Stream and StreamAuth events when the worker has a newer sign-in; the test runs an old and a current sign-in."},
+    {"module": "SC16-001", "depth": "full", "note": "Same code and test as ARCH17-002."},
+    {"module": "SC17-001", "depth": "partial", "note": "The service side resumes an upload after session_closed; a_file_is_reserved_again_with_a_new_session covers the worker for a new session and for an archived channel."},
+    {"module": "SC17-002", "depth": "partial", "note": "The test shows that thread_retired bars nobody else, and the service holds only the one row. The worker loop was not read in full."},
+    {"module": "SC17-003", "depth": "full", "note": "poll_sync asks retry_ready, and retry_fetch does not shorten a wait that is already set; polling_waits_as_long_as_the_server_asked asserts it."},
+    {"module": "CLI17-002", "depth": "partial", "note": "The service side of `local` was read; the CLI and the end-to-end tests were not."},
+    {"module": "WT17-01", "depth": "partial", "note": "The answer to a leave carries still_member from has_another_agent. The terminal side was not read."}
+  ],
+  "checks_run": [
+    "Read and searched the files of the reviewed tree with shell commands and file reads only.",
+    "Checked that this report parses as JSON."
+  ],
+  "limitations": [
+    "Nothing was built or run, no test was executed, and the network, git and docker were not used, as the brief requires. The finding is confirmed by reading only.",
+    "Whether a regression test can fail was judged from its text, not by taking the fix out.",
+    "review-context/changes.diff, baseline.md and coverage.md were not read, and evidence.md only in part.",
+    "Older findings marked as independently verified were not all checked again."
+  ],
+  "release_blockers": []
+}

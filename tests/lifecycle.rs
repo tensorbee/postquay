@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -12,7 +15,7 @@ use uuid::Uuid;
 
 fn base() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-life-{}-{}", std::process::id(), &id[..8]))
+    scratch::dir(format!("pq-life-{}-{}", std::process::id(), &id[..8]))
 }
 
 fn home(base: &Path) -> PathBuf {
@@ -27,6 +30,7 @@ fn command_at(base: &Path, state: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
     command
         .args(args)
+        .env("HOME", base)
         .env("POSTQUAY_HOME", state)
         .env("XDG_CONFIG_HOME", config(base));
     command
@@ -66,6 +70,11 @@ fn run_stdin(base: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Output {
         .take()
         .expect("stdin")
         .write_all(input)
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait for postquay")
 }
@@ -231,7 +240,7 @@ fn start(base: &Path, args: &[&str]) -> Guard {
 }
 
 fn wait_ready_at(base: &Path, state: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run_at(base, state, &["service", "status"]);
         let value = envelope(&output);
@@ -250,7 +259,7 @@ fn wait_ready(base: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -346,7 +355,7 @@ fn start_clears_manual_stop_and_preserves_pause_and_stopped_channels() {
             .success()
     );
     assert!(
-        run(&base, &["channel", "stop", "cleanroom"])
+        run(&base, &["channel", "stop", "cleanroom", "--local"])
             .status
             .success()
     );
@@ -752,7 +761,7 @@ fn login_uses_the_pinned_state_path_with_dollars_and_percent_signs() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn login command");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             break;
@@ -950,5 +959,112 @@ fn lifecycle_admin_commands_refuse_a_local_channel() {
 
     assert!(run(&base, &["service", "stop"]).status.success());
     wait_exit(&mut child);
+    cleanup(&base);
+}
+
+/// Ctrl-C belongs to the program that was launched, and a request to end reaches
+/// it. The launcher stays until it is gone, because it closes the session.
+#[cfg(unix)]
+#[test]
+fn a_launcher_outlives_its_program() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+
+    /// Keeps the launcher and its launched shell in one process group so a test
+    /// failure or abnormal launcher exit cannot leave the trap shell behind.
+    struct GroupGuard {
+        child: Child,
+        pgid: i32,
+        reaped: bool,
+    }
+
+    impl GroupGuard {
+        fn wait_and_clean(mut self) -> std::process::ExitStatus {
+            // Wait without reaping so `pgid` cannot be recycled before any
+            // stray descendant in the group is killed.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            loop {
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        self.pgid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
+            }
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+            let status = self.child.wait().expect("wait");
+            self.reaped = true;
+            status
+        }
+    }
+
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            if !self.reaped {
+                unsafe {
+                    libc::kill(-self.pgid, libc::SIGKILL);
+                }
+                let _ = self.child.wait();
+                self.reaped = true;
+            }
+        }
+    }
+
+    let base = private_base();
+    let mut service = start(&base, &["service", "start"]);
+    wait_ready(&base);
+    let workspace = base.join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let created = run(
+        &base,
+        &["channel", "create", "synthetic", "--agent", "infra"],
+    );
+    assert!(created.status.success(), "{created:?}");
+    let binding = bind(&base, &workspace, "synthetic", "infra");
+    let script = "trap 'echo caught' INT; trap 'exit 7' TERM; echo ready; \
+                  while :; do sleep 0.05; done";
+    let mut launcher = command(
+        &base,
+        &[
+            "session",
+            "launch",
+            "--binding",
+            &binding,
+            "--",
+            "sh",
+            "-c",
+            script,
+        ],
+    );
+    launcher
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let child = launcher.spawn().expect("launch");
+    let pgid = child.id() as i32;
+    let mut launcher = GroupGuard {
+        child,
+        pgid,
+        reaped: false,
+    };
+    let mut shown = BufReader::new(launcher.child.stdout.take().expect("stdout")).lines();
+    assert_eq!(shown.next().expect("a line").expect("text"), "ready");
+    let signal = |signal| unsafe { libc::kill(pgid, signal) };
+    assert_eq!(signal(libc::SIGINT), 0);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(signal(libc::SIGTERM), 0);
+    let status = launcher.wait_and_clean();
+    assert_eq!(status.code(), Some(7), "{status:?}");
+    let _ = run(&base, &["service", "stop"]);
+    wait_exit(&mut service.child);
     cleanup(&base);
 }

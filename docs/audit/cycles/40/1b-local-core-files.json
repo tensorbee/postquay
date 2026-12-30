@@ -1,0 +1,126 @@
+{
+  "summary": "Independent Round 40 read-only audit of pass 1b-local-core-files (src/retention.rs, src/journal.rs, src/bindings.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, src/ipc/{mod,unix,windows}.rs, plus out-of-area execution paths in src/service.rs, src/sync.rs, src/attachments.rs, src/messages.rs, src/session.rs, and SQLite migrations). All prior fixed-pending-review findings in this area—including Cycle 39 fixes LC39B-001/ARCH39-001 and LC39B-002 as well as earlier findings LC-002, LC-007, LC-009/SYNC-011, LC-011, CONC-01, LC35D-04/LC36D-03, ARCH37-005/ARCH38-002, and LC35B..LC38B—were independently verified intact in the snapshot. One new confirmed P1 defect (LC40B-001) was identified by tracing bindings::detach --remove-cache and bindings::reattach through the daemon sync pipeline: neither channel_detach nor channel_reattach bumps SyncRuntime::epochs or clears in-memory sync follow-up state, allowing an in-flight FetchSnapshot or FetchEvents page to apply after reattach, permanently skipping wiped history (marking sync_cursors idle at the old snapshot_head) or clobbering the reset snapshot cursor state.",
+  "findings": [
+    {
+      "id": "LC40B-001",
+      "title": "channel_detach and channel_reattach omit SyncRuntime epoch bump and follow-up reset, allowing in-flight sync pages to silently skip wiped history or clobber the reset snapshot cursor",
+      "category": "Messaging integrity and durability",
+      "location": "src/service.rs:8509-8640 (handle_request \"channel_detach\" and \"channel_reattach\"), src/service.rs:19363-19448 (resolve_deferred DeferredKind::Sync), src/attachments.rs:515-579 (clear_channel_cache_rows), src/bindings.rs:429-480 (detach), src/bindings.rs:750-862 (reattach), src/sync.rs:1767-1840 (ingest_events_notifying), src/sync.rs:2081-2175 (ingest_snapshot), src/sync.rs:2820-2836 (follow_up_target)",
+      "evidence": "1) src/service.rs:21690-21725 (submit_sync) records epoch = sync_runtime.epoch(&target.channel_id) on DeferredKind::Sync so pages planned against a superseded cursor are discarded at src/service.rs:19381-19384 (as sync_repair does via sync_runtime.bump_epoch(id) at src/service.rs:8700-8703, and as apply_tombstone 404 / stop_departed_channel do at src/service.rs:21127, 22184). 2) When channel_detach runs with remove_cache: true, bindings::detach (src/bindings.rs:429-480) calls attachments::clear_channel_cache_rows (src/attachments.rs:515-579), which deletes all local messages, events, message_attachments, outbox, held_drafts, claim_leases, claim_effect_intents, upload_progress, and spool_files for the channel and resets sync_cursors to last_seq = MAX(visible_from_seq - 1, 0), snapshot_head = NULL, snapshot_generation = NULL, state = 'snapshot', last_error = NULL. 3) Neither \"channel_detach\" (src/service.rs:8509-8616) nor \"channel_reattach\" (src/service.rs:8617-8640) calls sync_runtime.bump_epoch(&channel_id), stop_follow_up, clear_gap, clear_refusal, take_hint, or take_ready; channel_detach also does not check sync_runtime.is_inflight(&channel_id) and leaves the profile worker running. 4) bindings::reattach (src/bindings.rs:835-846) clears channels.detached_at = NULL while setting desired_state = 'stopped', observed_state = 'stopped'. 5) When the pre-detach DeferredKind::Sync completes after reattach, epoch != sync_runtime.epoch(&channel_id) is false (src/service.rs:19381), and bindings::channel_detached is false (src/service.rs:21155, 21303; src/sync.rs:1775, 2092). 6) In sync::ingest_snapshot (src/sync.rs:2081-2175), snapshot_regression only checks snapshot_head < current.last_seq (false because current.last_seq was reset to 0) and server_generation < local_generation (false). It inserts only the stale page's tail messages and sets sync_cursors to (last_seq = page.snapshot_head, snapshot_head = NULL, state = 'idle') if !page.has_more (lines 2150-2172), or (last_seq = page.next_after_seq.max(0), snapshot_head = page.snapshot_head, state = 'snapshot') if page.has_more (lines 2144-2148). 7) In sync::ingest_events_notifying (src/sync.rs:1767-1840), an empty EventsPage executes mark_state(..., \"idle\", None, current.last_seq) (lines 1795-1805), overwriting state = 'snapshot' with 'idle' at last_seq = 0; a non-empty EventsPage starting at seq > 1 hits lines 1819-1834 and overwrites state = 'snapshot' with 'blocked' (last_error = 'sequence_gap'); and an HTTP error/worker failure hits mark_sync_blocked (src/service.rs:21417), also clobbering 'snapshot' to 'blocked'. 8) Furthermore, because sync::follow_up_target (src/sync.rs:2820-2836) admits desired_state = 'stopped' channels whenever sc.state IN ('snapshot', 'catching_up') AND c.detached_at IS NULL, any stale sync_runtime.more entry or continue_with call continues fetching pages on the stopped reattached channel.",
+      "reproduction": "Scenario A (permanent silent history loss): 1. Start a remote channel undergoing a multi-page snapshot rebuild (e.g. server head 250, page size 100); pages 1 (1..100) and 2 (101..200) commit so sync_cursors has last_seq = 200, state = 'snapshot', snapshot_head = 250, and page 3 (FetchSnapshot { snapshot_head: Some(250), after_seq: 200 }, epoch = 0) is in flight on the profile worker. 2. Run `channel detach --remove-cache` (wipes messages/events 1..200 and resets sync_cursors to last_seq = 0, snapshot_head = NULL, state = 'snapshot'). 3. Run `channel reattach` before page 3 returns (clears detached_at = NULL, channel stays desired_state = 'stopped'). 4. Page 3 returns (messages 201..250, has_more = false, snapshot_head = 250). DeferredKind::Sync accepts epoch 0, apply_snapshot_page sees channel_detached == false, and ingest_snapshot writes only 201..250 (silently dropping replies whose parent was in 1..200 unless addressed to an own agent) and commits sync_cursors.last_seq = 250, state = 'idle'. Messages 1..200 are permanently absent from the local journal with no error or gap. (If page 2 with has_more = true was in flight, last_seq jumps to 200, continue_with triggers follow_up_sync on the stopped channel to fetch page 3, and messages 1..100 are permanently skipped.) Scenario B (cursor clobber on EventsPage): 1. Channel is synced at last_seq = 10 with FetchEvents { after_seq: 10 } in flight (epoch = 0). 2. Run `channel detach --remove-cache` (resets cursor to state = 'snapshot', last_seq = 0) followed by `channel reattach`. 3. In-flight empty EventsPage returns; ingest_events_notifying overwrites sync_cursors.state from 'snapshot' to 'idle' at last_seq = 0 (or to 'blocked'/'sequence_gap' if seq 11+ arrived). Scenario C (mutation on stopped channel without --remove-cache): 1. Channel has FetchEvents in flight. 2. Run `channel detach` then `channel reattach` (documented to stay stopped until `channel start`). 3. The pre-detach page still commits events/messages/generation/wake delivery rows into the stopped channel and, if has_more is true, continues draining via follow_up_sync.",
+      "root_cause": "bindings::detach with --remove-cache resets the channel's sync cursor in SQLite (just like sync::repair does), and bindings::detach/reattach transition the channel out of and back into the attached lifecycle, but the service handler in src/service.rs relies solely on the SQLite detached_at check to fence in-flight sync pages instead of bumping SyncRuntime::epochs and clearing per-channel in-memory sync state (more, gap_attempts, refusals, retry_at, hint_heads, ready_due, heads). Once channel_reattach clears detached_at before the pre-detach worker request returns, the detached_at guard no longer fires and the stale page is applied against the freshly reset cursor. Additionally, DeferredKind::Sync unconditionally calls sync_runtime.continue_with(&channel_id) on an epoch mismatch (src/service.rs:19382), which would also re-trigger follow_up_sync on a stopped reattached channel in 'snapshot' state unless guarded.",
+      "impact": "Data integrity and durability defect: in-flight snapshot pages completing after detach --remove-cache + reattach permanently skip earlier message history (e.g. sequences 1..200) while marking sync_cursors idle at snapshot_head, silently breaking thread context (dropping replies whose parents were wiped) and giving the operator no error signal until manual `sync repair`. In-flight event pages clobber the required 'snapshot' rebuild state to 'idle' or 'blocked'/'sequence_gap', and pre-detach sync pages or leftover follow-up flags mutate and continue syncing a reattached channel that is contractually required to remain stopped until `channel start`.",
+      "recommendation": "1. In handle_request \"channel_detach\" (src/service.rs:8580-8609), immediately after bindings::detach commits, invalidate all in-memory sync state for resolved.channel_id: call sync_runtime.bump_epoch(&channel_id), sync_runtime.stop_follow_up(&channel_id), sync_runtime.clear_gap(&channel_id), sync_runtime.clear_refusal(&channel_id), sync_runtime.take_hint(&channel_id), sync_runtime.take_ready(&channel_id), and sync_runtime.heads.remove(&channel_id). 2. In handle_request \"channel_reattach\" (src/service.rs:8617-8640), also call sync_runtime.bump_epoch(&channel_id) and sync_runtime.stop_follow_up(&channel_id) as defense-in-depth so no pre-reattach sync page or queued follow-up can run before `channel start`. 3. In resolve_deferred DeferredKind::Sync (src/service.rs:19381-19384), when epoch != sync_runtime.epoch(&channel_id), only call sync_runtime.continue_with(&channel_id) if sync::target(journal.connection(), &channel_id).ok().flatten().is_some() (i.e. desired_state = 'running'), so discarding a pre-detach page does not schedule follow_up_sync on a detached or stopped-after-reattach channel. 4. As defense-in-depth in src/sync.rs:1795-1805 (ingest_events_notifying), do not overwrite current.state == \"snapshot\" to \"idle\" on an empty EventsPage.",
+      "tradeoffs": "Bumping the epoch on detach/reattach and guarding continue_with on desired_state = 'running' discards at most one stale in-flight page that was planned before detach, incurring one clean snapshot fetch when the operator runs `channel start` (the intended behavior). No schema, wire protocol, or CLI contract changes are required.",
+      "verification": "Add daemon unit/integration tests in src/service.rs using an injected RemoteApi that pauses a FetchSnapshot page (both mid-snapshot has_more = true and final page has_more = false) and a FetchEvents page in flight, executes `channel_detach --remove-cache` followed by `channel_reattach`, releases the paused worker response, and asserts: (a) the stale page is discarded without mutating messages/events or sync_cursors (state remains 'snapshot', last_seq remains MAX(visible_from_seq - 1, 0), snapshot_head remains NULL), (b) no follow-up fetch runs while the reattached channel is stopped, and (c) after `channel_start`, a clean snapshot rebuild from visible_from_seq restores all messages 1..250.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "SQLite journal migration and integrity validation (src/journal.rs): strict version gating (refusing unknown future versions, invalid negative versions, nonempty unversioned databases, and incomplete schemas), single-transaction per-migration upgrades with foreign_keys = ON and WAL + synchronous = FULL, and header-only diagnose() that never creates locks or WAL sidecars.",
+    "Transactional boundaries and fail-closed deletion ordering (src/bindings.rs, src/retention.rs, src/spool.rs): journal row deletions commit inside BEGIN IMMEDIATE transactions before any spool or cache file is unlinked, and deterministic attachment cache paths are unlinked synchronously after commit (LC37B-001) so async FilePool removals cannot race re-hydration.",
+    "Bounded, resilient local IPC (src/ipc/unix.rs, src/service.rs): SO_PEERCRED/getpeereid UID verification, private runtime directory fallback (LC-011), total-deadline non-resetting read budget on accepted connections (CONC-01), self-pipe waker to avoid hanging accept() if the socket path is unlinked, and bounded concurrency seats (MAX_CALLS, MAX_SLOW_CLIENTS, MAX_PENDING_WAITS).",
+    "Defensive attachment file I/O and spool accounting (src/file_io.rs, src/spool.rs): canonical symlink escape checks against workspace root, pre- and post-rename file identity/size/mtime/SHA-256 verification, 0600 private creation, hard link / special file rejection, quota enforcement across pending+staged spool rows, and sync_quarantine protection in unreferenced_staged.",
+    "Consistent local retention safety invariants (src/retention.rs): strict open-thread, active-lease, pending-outbox/held/quarantine, unresolved-effect, and unverified-evidence exclusions; chunked per-thread savepoint commits so partial failures preserve prior committed threads; and deterministic preview digests recomputed at apply time.",
+    "Single-source-of-truth agent capability contract (src/contract.rs) and unified exit code / protocol error mapping (src/domain.rs) with careful redaction of unsafe field names."
+  ],
+  "coverage": [
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all 2,939 lines. Verified prior fixes intact: LC39B-001/ARCH39-001 (PENDING_COUNTS_SQL uses WHERE +channel_id = ?1 on both outbox subqueries at lines 314-319, covered by pending_counts_uses_outbox_due_and_validate_session_preserves_journal_error at lines 2784-2938), LC39B-002 (validate_session_context preserves journal_error at lines 1264-1270, tested at lines 2898-2938), LC-002 (channel_cache_files unlinked only when cache_cleared at lines 470-477), LC-007/SYNC-012/CLI-002 (roster origin and binding_count column order fixed at lines 2086-2110), LC-009/SYNC-011 (pending_counts, export_pending, discard_pending_rows, and detach remove_cache guard include sync_quarantine at lines 301-334, 367-374, 506-530, 610-630), LC35D-04/LC36D-03 (set_observed_lifecycle preserves purged/detached/membership_revoked at lines 956-985), ARCH37-005/ARCH38-002 (+channel_id outbox index discipline verified), LC37B-001 (synchronous cache unlink on detach at lines 463-477), LC37B-002 (set_resolved_state checks channel_purged before detached_at at lines 236-243). Found LC40B-001 in detach/reattach interaction with service.rs sync runtime."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all 3,639 lines. Verified local_preview/local_preview_at eligibility rules, digest computation, HistoryPreviewStore bounds and TTL, apply_local_rows chunked savepoints and re-verification of shared cache paths, local_policy_due/pause/record_run, abandon_interrupted_trims, and prior fixes LC38B-001/LC38B-002/LC36B-001/LC36B-002/LC35B-001/LC35B-002/ARCH37-005/ARCH38-002 intact (lines 195-206, 286-315, 868-908, 1207-1365). No defects found."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read production code in full (lines 1-915) plus unit tests (lines 916-1600) and inspected embedded SQL migrations (schema.sql, schema_007, 008, 011-020). Verified open, PRAGMA settings, migration atomicity, validate() object checks against schemas 1-20, and header-only diagnose(). Remaining lines 1601-3935 are unit tests (skimmed/not read beyond 1600)."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all 1,165 lines. Verified Spool::open permissions, quota reservation accounting, stage_rows size/state guards, release commit-before-unlink ordering, sweep startup recovery, and LC-009/SYNC-011 fix intact in unreferenced_staged protecting sync_quarantine staged_files (lines 265-295). No defects found."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all 1,736 lines. Verified RealFs inspect/copy/copy_for_import/chunk/checksum/remove, symlink containment, private 0600 file creation, post-rename verification, FilePool bounded queue and worker shutdown, and prior fixes (including PQ-090 / LC37B/LC38B file_io invariants at lines 178-249, 369-400). Confirmed RealFs::copy error paths are cleaned up by PendingAttach::fail -> spool::release and startup spool::sweep."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1,998 lines. Verified Envelope, ErrorBody constructors, SERVER_ERRORS mapping, exit_code_for (lines 1495-1670), and protocol version constants. No proven contract defects found."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines. Verified capability_block, COMMANDS, field allowlists (SEND_FIELDS, REPLY_FIELDS, RESOLVE_FIELDS, TRANSITION_*_FIELDS, INBOX_FIELDS, WAIT_FIELDS), limits, and unknown_field sanitization against src/service.rs dispatch handlers. No defects found."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read all 203 lines. Verified shared IPC limits (REQUEST_LIMIT, RESPONSE_LIMIT, IO_TIMEOUT, ANSWER_TIMEOUT, DEFERRED_READ_TIMEOUT) and platform dispatch."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1,067 lines. Verified peer UID verification, lock acquisition, self-pipe Waker, bind_run/remove_ended_runs, and prior fixes intact: LC-011 (fallback_dirs to private_runtime_dir with verify_private_dir at lines 384-482) and CONC-01 (read_message total IO_TIMEOUT budget on accepted connections at lines 43-70, 121). No defects found."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read all 966 lines. Reviewed named pipe ACL/SID peer verification, overlapped bounded I/O, lockfile handling, and waker behavior. Windows is explicitly documented as unsupported in this release; no safety regressions noted in the shared IPC contract."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Followed all execution paths out of the assigned files: startup recovery and daemon_loop (lines 1-1850), client request_at/timeout handling (2800-3500), PendingAttach/PendingHydration/PendingWait/PendingUpload (4001-6000), channel_start/stop/detach/reattach/sync_repair/login/send/reply/resolve/attachment/inbox/wait/thread/receipt (8200-10000), history_preview/apply/policy/retrieve/run_local_policy_due_at (12480-13560), DeferredKind resolution (15801-16600, 19201-23200). Confirmed LC40B-001 at lines 8509-8640 and 19363-19448 and verified LC37B-001 synchronous startup orphan cache unlink at lines 374-380."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read SyncRuntime, parsing, apply_retirements, ingest_events_notifying, ingest_snapshot, rehydrate_thread, mark_state, require_snapshot, running_targets, follow_up_target, plan, status, and repair (lines 1-1200, 1720-3350) to trace detach/reattach and retention interactions end-to-end. Confirmed LC40B-001 impact paths in ingest_events_notifying (1767-1840), ingest_snapshot (2081-2175), and follow_up_target (2820-2836)."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1-900 covering VerificationState, mark_hydrating/verified/corrupt, reconcile_hydrations, reset_hydration, cache paths, orphan_cache_files, clear_channel_cache_rows, portable_name, and manifest/evidence digests."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3100 covering send/reply/resolve, outbox/held_drafts/sync_quarantine transitions, barrier_for, hold_draft, mark_membership_revoked, discard, and resubmit_source to verify membership_revoked invariants and outbox queries."
+    },
+    {
+      "module": "src/session.rs, src/server/retention.rs, src/server/sessions.rs, src/server/error.rs, src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Read relevant sections (lines 1-800 each) to verify cross-module contracts, session grant validation/revocation, server retention parity, and legacy attachment/local retention guards."
+    },
+    {
+      "module": "review-context/{baseline,coverage,evidence,findings,changes.diff} and docs/{agents,system}.md",
+      "depth": "partial",
+      "note": "Read review-context metadata and prior findings ledger (Cycles 1-2 and 31-39) to identify all prior fixed-pending-review items in this area and cross-check documented contracts and deliberate limits."
+    }
+  ],
+  "checks_run": [
+    "Static source-code audit and end-to-end execution path tracing across all 10 assigned files in /tmp/pq-audit/neon and their cross-module callers in src/service.rs, src/sync.rs, src/attachments.rs, src/messages.rs, src/session.rs, and SQLite schema migrations.",
+    "Direct line-by-line verification of all prior fixed-pending-review findings in this area (LC39B-001/ARCH39-001, LC39B-002, LC-002, LC-007/SYNC-012/CLI-002, LC-009/SYNC-011, LC-011, CONC-01, LC35D-04/LC36D-03, ARCH37-005/ARCH38-002, LC37B-001, LC37B-002, LC38B-001, LC38B-002, LC36B-001, LC36B-002, LC35B-001, LC35B-002, PQ-090).",
+    "No builds, test suites, linters, or runtime commands were executed because this audit environment is strictly read-only with no command runner."
+  ],
+  "limitations": [
+    "Read-only static audit only: could not compile the crate, run cargo test / clippy / EXPLAIN QUERY PLAN, or execute live concurrency/fault-injection reproductions against the snapshot.",
+    "Focused on specialist pass 1b-local-core-files and execution paths connected to it; web frontend, TUI, server HTTP routes beyond retention/sessions/error, installer/self-update, and full unit test bodies in src/journal.rs (lines 1601-3935) were not audited in full.",
+    "Windows IPC (src/ipc/windows.rs) was audited statically only; Windows is documented as unsupported in this release and could not be executed."
+  ],
+  "release_blockers": [
+    "LC40B-001 (P1): channel_detach and channel_reattach do not bump SyncRuntime::epochs or clear follow-up sync state, allowing an in-flight FetchSnapshot/FetchEvents reply to silently skip wiped local history (advancing sync_cursors to idle at snapshot_head) or clobber the reset 'snapshot' cursor and keep syncing a stopped reattached channel."
+  ]
+}

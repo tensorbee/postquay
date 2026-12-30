@@ -1,0 +1,30 @@
+  POSTQUAY LIVE    LOCAL DAEMON    live operator view
+● Live   1 channels   updated 0s ago   profile: acme · online · stream: connected
+ ╭ Y · LIFECYCLE ─────────────────────────────────────────────────────────────────────────────────╮
+ │ Y · LIFECYCLE   # checkout                                                                     │
+ │ Fresh · read 0s ago                                                                            │
+ │ Phase  open   Generation  1   Preview rev  0                                                   │
+ │ Archived  —   Restore deadline  —                                                              │
+ │ Coordinator  vacant   Revision  0                                                              │
+ │ Devices  2   Unconfirmed  0   Pending invitations  0                                           │
+ │   b1ed31de-10ac-447d-ba4f-9e03950febe3 · last seen 2026-12-27T11:40:42Z · confirmed            │
+ │   c7714fcf-6db1-42bb-bcb8-429d52f0cabd · last seen 2026-12-27T11:40:43Z · confirmed            │
+ │ Local  0 queued · 0 uncertain · 0 held · spool 0 B   barrier —                                 │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+  A Archive   O Reopen   P Purge   Enter Confirm   R Re-read   Esc Close
+  Every action needs the exact server phrase · no global purge shortcut
+  Lifecycle read for checkout.

@@ -1,0 +1,309 @@
+{
+ "summary": "Second half of the local core. The earlier fixes checked here hold in the current code. One small defect remains: `channel list` takes the first visible sequence from other people's memberships. No defect was found that loses, duplicates or misroutes messages.",
+ "findings": [
+  {
+   "id": "LC27B-01",
+   "title": "`channel list` reports that history is visible from sequence 1 as soon as another person's agent is known, although this person joined later",
+   "category": "functional correctness / CLI contract",
+   "location": "src/bindings.rs, channel_list(), the subquery `SELECT MIN(m.visible_from_seq) FROM memberships m WHERE m.channel_id = c.channel_id`",
+   "evidence": "The minimum is taken over every membership of the channel. src/sync.rs ensure_actor() stores each ingested peer with `visible_from_seq` 1 and origin `remote_peer`, a placeholder and not the person's own bound. sync::first_visible() and src/snapshot.rs both prefer `origin = 'remote_self'`; snapshot.rs says `As sync::first_visible: the person's own agents first` and has the test the_first_visible_message_is_that_of_the_own_agents. channel_list(), used by service.rs for the channel_list command (two call sites), kept the old form. docs/agents.md, docs/implementation-notes.md and docs/experience.md document the field as part of `channel list --all`.",
+   "reproduction": "Traced in code, not run. 1. Join a remote channel with history policy from_join at sequence 40; the own membership has visible_from_seq 40. 2. Start it and let it ingest one event of another person's agent; ensure_actor stores that peer with 1. 3. `postquay channel list --all --json` gives visible_from_seq 1 for the channel, while the service snapshot used by the terminal UI gives 40.",
+   "root_cause": "The rule for the first visible message exists in three SQL copies, and only two of them were changed to put the person's own agents first.",
+   "impact": "A documented machine-readable field is wrong for from_join channels, and two views of the same service disagree. A script would believe that the full history is readable. No message is exposed: synchronisation and cache removal use sync::first_visible.",
+   "recommendation": "Use the same expression as src/snapshot.rs in channel_list(): first the minimum over `origin = 'remote_self'`, then over all memberships, then 1.",
+   "tradeoffs": "None of note; one more indexed subquery for each channel.",
+   "verification": "In a unit test, take a remote channel whose own agent has visible_from_seq 40, add a remote_peer with 1, and assert that channel_list reports 40. It fails with the present query.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Retention protects a message without a confirmed server event, so messages that only this computer still has after a server restore are not trimmed.",
+  "Rows are committed before files are removed, and start-up sweeps remove what a crash leaves behind.",
+  "Each migration is one transaction, and schema objects are checked before and after opening.",
+  "The peer of a local connection is checked with the kernel, and requests have both a size and a total time limit.",
+  "The file pool is bounded, holds no journal connection and never drops a deletion."
+ ],
+ "coverage": [
+  {
+   "module": "src/retention.rs",
+   "depth": "full",
+   "note": "All non-test code; of the tests, those for stopped trims, group commits, attached shares (first part) and row clearing."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "full",
+   "note": "All non-test code, with schema 1, 3, 7, 8, 11-15, 17 and 20. Of the tests only the upgrade from 19 to 20 was read; the rest by name."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "Including its tests."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "All non-test code; tests by name only."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "All non-test code; tests by name only."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "full",
+   "note": "Error constructors, server error table, exit codes, envelope and tests, except a few lines of session error constructors that were cut from the output."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "All non-test code; tests not read."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Including tests."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Including tests."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "full",
+   "note": "Non-test code read; tests not read. Windows is not supported in this release."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only calls out of this area: start-up, history preview and apply, scheduled local trim, detach, reattach, remote create, reconcile, hydration settlement, import copies, queue list and discard."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "full",
+   "note": "Non-test code, as called by detach and purge."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Cache paths, start-up sweeps and cache removal."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "share_in_use, messages_on_share, has_pending_publication."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Membership storage, name release and first_visible."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "not_read",
+   "note": "Belongs to the other reviewer; only searched."
+  },
+  {
+   "module": "PQ-014",
+   "depth": "full",
+   "note": "local_only_history protects every thread with a message the current share does not hold. Test an_attached_share_only_frees_messages_it_holds read in part."
+  },
+  {
+   "module": "PQ-016",
+   "depth": "full",
+   "note": "read_message waits in slices of 100 ms and looks again until the whole budget is used. The scripted-reader test can fail."
+  },
+  {
+   "module": "PQ-066",
+   "depth": "full",
+   "note": "Waiting and held replies are found under reply_to in all three queries."
+  },
+  {
+   "module": "PQ-084",
+   "depth": "full",
+   "note": "unless_closed accepts only EINVAL on macOS; the test closes the other side before the time limit is set."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "Files under the channel's cache folder are removed only when cache_cleared is true. Still no test for a detach without --remove-cache that looks at the files."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "roster reads origin and binding_count in the order of the query; the test asserts both."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Quarantined sends are counted, exported and discarded; the test covers export and discard."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "The second, private folder is tried in the same order by service and client; the test occupies the first name."
+  },
+  {
+   "module": "LC2-07",
+   "depth": "full",
+   "note": "set_resolved_state keeps archived, provisioning and, when stopping, revoked and purged states."
+  },
+  {
+   "module": "LC3-05",
+   "depth": "full",
+   "note": "The answer uses RETURNING observed_state, and the test compares it with the row."
+  },
+  {
+   "module": "LC6-03",
+   "depth": "partial",
+   "note": "Only an uncertain effect without a resolution protects its thread. The test itself was not read."
+  },
+  {
+   "module": "LC7-02",
+   "depth": "full",
+   "note": "Import copies that find no place are submitted again on later polls; ImportPlace is given back on every path."
+  },
+  {
+   "module": "LC7-03",
+   "depth": "full",
+   "note": "free_the_name gives the earlier channel a tombstone name in the same transaction, and reconcile goes on after one that cannot be stored. Test read."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "full",
+   "note": "is_gone tells a half-closed client from one that left, and PendingWait uses it."
+  },
+  {
+   "module": "LC10-04",
+   "depth": "full",
+   "note": "Each exported file is flushed, then the folder, before the rows are deleted."
+  },
+  {
+   "module": "LC11-03",
+   "depth": "full",
+   "note": "The folders above a newly made export folder are flushed too."
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "partial",
+   "note": "The service refuses a relative export folder. The command side was not read."
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "full",
+   "note": "The start-up sweep releases every pending spool row, whatever its age."
+  },
+  {
+   "module": "LC12B-001",
+   "depth": "full",
+   "note": "The server error table agrees with the exit codes, and a test reads the server's own list of codes."
+  },
+  {
+   "module": "LC12B-002",
+   "depth": "full",
+   "note": "only_own_agent uses a single own agent and lists several."
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "full",
+   "note": "A stopped trim reports what was committed and its files; a file still named by a kept row is left alone. The test can fail."
+  },
+  {
+   "module": "LC13B-02",
+   "depth": "full",
+   "note": "A recorded agent name is used only while it is still an own agent."
+  },
+  {
+   "module": "LC14B-01",
+   "depth": "full",
+   "note": "Only a folder made by the export gets mode 0700; the test checks both cases."
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "full",
+   "note": "bind_resolved refuses a detached channel before it changes any binding."
+  },
+  {
+   "module": "LC16B-001",
+   "depth": "full",
+   "note": "adopt_remote_channel frees the agent name before it adds a new member; test read."
+  },
+  {
+   "module": "LC17B-01",
+   "depth": "full",
+   "note": "trim_thread clears staged_files of settled sends in the same savepoint, and schema 20 clears earlier ones; both tests read."
+  },
+  {
+   "module": "LC17B-02",
+   "depth": "full",
+   "note": "Policy set, run and pause each share one transaction with their audit row."
+  },
+  {
+   "module": "LC18B-02",
+   "depth": "full",
+   "note": "An operation_conflict keeps the provisioning row, and a later replay can complete it. Read in code."
+  },
+  {
+   "module": "LC19-01",
+   "depth": "full",
+   "note": "resolve_legacy_channel takes the local channel first."
+  },
+  {
+   "module": "LC19B-01",
+   "depth": "partial",
+   "note": "abandon_interrupted_trims runs at the start of the service. The call at an import was not followed."
+  },
+  {
+   "module": "LC20B-01",
+   "depth": "full",
+   "note": "detach accepts a detached channel when remove_cache is set, checked again inside the transaction."
+  },
+  {
+   "module": "LC20B-02",
+   "depth": "full",
+   "note": "share_in_use excludes retired shares; manual preview and apply refuse, and the scheduled policy pauses."
+  },
+  {
+   "module": "LC21B-01",
+   "depth": "full",
+   "note": "messages_on_share compares the share each message was read from or published to."
+  },
+  {
+   "module": "LC22B-01",
+   "depth": "full",
+   "note": "Detach keeps the purged state and its reason; reattach and start refuse."
+  },
+  {
+   "module": "LC22B-02",
+   "depth": "full",
+   "note": "The answer counts discarded messages that may have arrived, and each exported file carries the mark."
+  },
+  {
+   "module": "LC24B-01",
+   "depth": "full",
+   "note": "remote_pending names attachment and the override preview as reads; an unknown command counts as a change."
+  },
+  {
+   "module": "LC26B-01",
+   "depth": "full",
+   "note": "Up to 500 threads share a transaction, each in its own savepoint. A failed thread is rolled back alone, and a failed commit counts nothing of its group. The commit-count test would fail with one commit for each thread."
+  }
+ ],
+ "checks_run": [
+  "Read and searched source, schemas, tests and documents. No build, test or program was run.",
+  "Checked that this report parses and has the keys the schema requires."
+ ],
+ "limitations": [
+  "No test, build, measurement, crash or disk-full run was made; every conclusion comes from reading.",
+  "Test results and measurements in review-context were not reproduced.",
+  "Most tests of journal, spool and file_io were seen by name only.",
+  "Findings of the local core that lie in messages.rs or in other parts of service.rs were left to the other reviewers.",
+  "Windows code was read only; the platform is not supported in this release."
+ ],
+ "release_blockers": []
+}

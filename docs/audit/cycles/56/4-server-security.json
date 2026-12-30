@@ -1,0 +1,133 @@
+{
+  "summary": "Independent read-only Round 56 specialist audit of server identity, authentication, authorisation, web security, and data deletion (`4-server-security`) against `/tmp/pq-audit/neon`. All assigned Rust server modules (`auth/`, `web/`, `routes/`, `people`, `tenancy`, `membership`, `invitations`, `approvals`, `limiter`, `http`, `error`, `config`, `lifecycle`, `purge`, `retention`, plus cross-boundary checks in `fs`, `stream`, `agents`, `sessions`, `uploads`, `account_leave`, `mod`, `backup`) and the browser frontend (`web/src/`) were traced end-to-end. Prior `fixed pending review` items in this area (`PQ-074`, `WT-02`, `WT-06`, `WT-10`, `WT-11`, `WT-12`) and Cycle 43-55 security/deletion fixes (`4SS43-001`, `4SS46-001`, `4SS47-001`, `WT47-001`, `4SS48-001`, `ARCH49-001..003`, `3SM50-001`, `3SM51-001`) were verified directly in source code. Zero new actionable defects were found.",
+  "findings": [],
+  "strengths": [
+    "Uniform fail-closed tenant isolation: every `/v1` Tenant route is wrapped in `auth::extractor::require_session` from a single `ROUTES` table (`src/server/http.rs`), never accepts caller-supplied identity fields, scopes all SQL predicates by `org_id = context.org.org_id`, and returns uniform `404 not_found` for cross-organisation or non-member resources.",
+    "Strong browser session and CSRF/XSS architecture: `SameSite=Strict` + `HttpOnly` + `__Host-` HTTPS cookies, constant-time `x-postquay-csrf` header validation, strict `Origin` middleware on all non-GET `/web/api/*` endpoints, cross-tab identity pinning (`web/src/lib/session.ts`), strict nonce-based CSP (`default-src 'none'; script-src 'self'`), plain-text React rendering with `stripBidi` across user/org/device/key/file labels, and `Content-Disposition: attachment` + `nosniff` on attachment downloads.",
+    "Well-engineered password and passkey security: Argon2id (19 MiB, t=2, p=1) bounded by an owned 2-permit semaphore surviving client aborts, uniform timing/responses against account enumeration (`nobody()` hash), separate IP (`/64` for IPv6, loopback-only XFF), per-person, and per-name rate limiters with blocked-key eviction protection, and scoped single-use WebAuthn challenges verifying `UP|UV`, `rpIdHash`, `origin`, `!crossOrigin`, and monotonic `sign_count`.",
+    "Comprehensive revocation and deletion integrity: refresh-reuse, logout, invite reconnect, device revoke, and member disable/removal atomically end open `agent_sessions`, `coordinator_leases`, `claims`, `web_sessions`, and `web_links` inside `BEGIN IMMEDIATE` transactions; destructive lifecycle/retention actions enforce human-only admin standing, exact confirmation phrases, and out-of-band browser/server approvals; channel purge quiesces concurrent trim jobs, preserves `message_retirements` until `channel_tombstones` commits, and verifies zero live rows and files."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/mod.rs",
+      "depth": "full",
+      "note": "Verified startup hardening, single-writer lock, `reconcile_pending_deletions`, terminal-only setup link announcement, `AuthRuntime::public_origin` DB fallback (verifies WT-02 at lines 106-111), and background purge/trim/sweep task wiring."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "full",
+      "note": "Verified single `ROUTES` table (72 routes), `AuthClass::Tenant` wrapping with `require_session`, body/timeout bounds, bounded `drain_unread_body`, log redaction (`log_requests` logs only method/template/status/latency), reader pre-checks before writer, and `parse_exchange` `validate_hostname_label` enforcement (verifies 4SS46-001 at lines 1070-1071)."
+    },
+    {
+      "module": "src/server/auth/{mod,config,extractor,tokens}.rs",
+      "depth": "full",
+      "note": "Verified Bearer token parsing, SHA-256 secret hashing, zeroizing buffers, uncached per-request `lookup_context`, refresh rotation and 1-hour unused-successor repeat window, and atomic `tenancy::end_device_sessions` + open `agent_sessions` check in `has_credentials` (verifies 4SS47-001 at tokens.rs:235-237, 795-796)."
+    },
+    {
+      "module": "src/server/limiter.rs",
+      "depth": "full",
+      "note": "Verified bounded 4096-key map retaining blocked entries under eviction, separate higher limit for sign-in starts, IPv6 `/64` canonicalization, and loopback-only `X-Forwarded-For` parsing."
+    },
+    {
+      "module": "src/server/config.rs",
+      "depth": "full",
+      "note": "Verified `deny_unknown_fields` preventing inline secrets, loopback-only default listener, lifecycle min/max bounds, `public_origin` validation, and OpenID removal refusal."
+    },
+    {
+      "module": "src/server/error.rs",
+      "depth": "full",
+      "note": "Verified fixed non-echoing error descriptions, HTTP status mappings, and bounded `StaleRevisionItems` serialization."
+    },
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Verified router middleware layering (`limits`/`origin`/`session`/`map_response`), nonce-based CSP, `common_headers`, `Cache-Control: no-store`, `require_origin`, `require_session` CSRF + `strong` checks, `__Host-` cookie flags, and `/join/{code}` shell-safe origin/code validation."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Verified all open, session, and live web API routes, single-tx `begin_session` + `replace_in` (verifies ARCH49-003 at lines 183-219), `GET /web/api/state` `address_is_set` DB fallback (verifies WT-02 at line 265), `still_recent`/`goes_on` re-verification inside writer transactions, `KEY_OWNER_SQL` PK check, and `/web/api/live` per-account stream cap + pooled reader reuse + session/channel recheck (verifies WT-06 at lines 1525-1628)."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Verified `lookup_hash`, `goes_on` recursive replacement chain scoped to same `(account_id, org_id)`, `still_recent`, single-tx `new_challenge`/`start_registration`/`replace_in` (verifies ARCH49-003 at lines 318-336, 404-415, 513-544), `forget_ways_in`, `change_password`, `finish_registration_in`, `approve`/`approve_with_password`, `create_link`/`redeem_link_in`, and `remove_passkey`."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Verified NFKC normalization, weak-password checks, Argon2id parameters, owned 2-permit semaphore, enumeration-safe `Gate::check` with `nobody()` fallback and separate `people`/`names` limiters, and deterministic channel-controlled `hanging_up_does_not_start_more_slow_work_than_allowed` test (verifies PQ-074 at lines 582-620)."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Verified `Site::new`, `client_challenge` (`type`, `origin`, `!crossOrigin`), `sign_count` (`FLAG_PRESENT | FLAG_VERIFIED`, `rpIdHash`), ES256/RS256 SPKI parsing without trailing bytes, `register` attested credential ID match, and `Assertion::verify` counter monotonicity."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "full",
+      "note": "Verified setup single-use guard, `Returning` restore/new semantics, `may_make_link` admin impersonation guard, 15-min `SECOND_USE` invite window, `redeem_invite` script-device protection and old-credential clearing, `create_key` `validate_hostname_label` enforcement (verifies WT47-001 at line 631), and `list_active_keys`."
+    },
+    {
+      "module": "src/server/tenancy.rs",
+      "depth": "full",
+      "note": "Verified `bootstrap`, `list_members`, `add_member`, `patch_member_if`, `delete_member_if`, last active human admin guard, `require_admin_transaction` concurrent-demotion handling, `end_device_sessions`, `end_account_sessions`, `revoke_device_transaction` lingering-session cleanup on `Some(\"revoked\")` (verifies 4SS47-001 at lines 649-652), and `revoke_account`."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "full",
+      "note": "Verified channel creation/join/invitation lifecycle, `require_active_member`, `require_human_member`, `is_org_admin`, `resolve_channel` purging refusal, `channel_detail` cross-org 404 isolation, and `can_take_work` active org+channel check."
+    },
+    {
+      "module": "src/server/invitations.rs",
+      "depth": "full",
+      "note": "Verified 256-bit CSPRNG secret generation, zeroization, strict base64url shape check, SHA-256 hex storage, and constant-time comparison."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "full",
+      "note": "Verified `require` single-use spending bound to `(account_id, org_id, channel_id, action, digest)`, bounded `PRUNE_EXPIRED_APPROVALS_SQL` + single-tx `record`, and `approve_in` owner check + preview expiry extension."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "full",
+      "note": "Verified WAL-reader `prepare_preview` + writer `preview_with_prepared` (verifies ARCH49-001 at lines 409-540), `purge_jobs_by_channel` status queries (verifies ARCH49-002 at lines 1076-1190), archive/restore CAS, approval requirement on archive, and `computers` excluding web browsers."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Verified `approve` (human admin, different actor, approval required), `request` (legal hold, retention, second approver, approval required, trim job cancellation), `DELETE_TABLES` order (`trim_items`/`trim_jobs` before `events`, `channels` before `channel_lifecycle`, verifying 3SM50-001 at lines 649-656, 860-895, 1020-1027), `verify` tombstone-before-retirements and existing-tombstone guard (verifies 3SM51-001 at lines 1808-1816, 1874-1914), `reconcile_channel_purge` unconditional `RETIREMENTS` drain and pre-backup `purge_jobs` settlement (verifies 4SS43-001 and 3SM51-001 at lines 2453-2534), and `check_deletion`."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "full",
+      "note": "Verified `prepare_preview`/`preview_with_prepared` and `prepare_trim_request`/`trim_request_with_prepared` WAL-reader + `WriterEpochGuard`/`ChannelStamp` validation, `trim_cancel` outsider 404 isolation, `channel_is_purging_or_missing`/`cancel_for_purge` guards (verifies 3SM50-001 at lines 2317-2355, 2455-2457, 3260-3265, 3360-3365, 3449-3454, 3482-3486), `operator_qualifies` per-batch checks, `retirements_feed` bounds and `complete_through_revision`, and `policy_change` approval digest + fixed `expires_at`."
+    },
+    {
+      "module": "src/server/routes/{admin,org,channels,invitations,uploads,lifecycle,retention,sessions,messages,claims,coordination,transitions}.rs",
+      "depth": "full",
+      "note": "Verified every route parser rejects caller-supplied identity fields and unknown keys, rejects agent `session_id` on operator-only routes (`OperatorForbidden`), and enforces `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff` + bidi stripping on attachment downloads (verifies WT-12 at routes/uploads.rs:649-684)."
+    },
+    {
+      "module": "src/server/{fs,stream,agents,sessions,uploads,account_leave,db}.rs & src/backup.rs & src/client/mod.rs",
+      "depth": "partial",
+      "note": "Followed cross-module security boundaries: verified 0700/0600 symlink-safe server filesystem hardening (`fs.rs`), WebSocket stream reauth and per-account cap (`stream.rs`), org-admin rechecks in `agents.rs`, `validate_hostname_label`/`is_bidi_control` (`sessions.rs`), `download_record`/`recheck_stream` (`uploads.rs`), last-channel-admin guard (`account_leave.rs`), backup lease handling (`backup.rs`), and shell-safe `validate_origin` (`client/mod.rs`)."
+    },
+    {
+      "module": "web/src/{main.tsx,index.html,lib/*,pages/*,components/*}",
+      "depth": "full",
+      "note": "Verified CSP nonce propagation, cross-tab session pinning (`session.ts`), `isWithdrawn` clearing withdrawn channels/data (`api.ts`), plain-text message rendering without `dangerouslySetInnerHTML`, `stripBidi` on all displayed user/org/device/key/passkey/file names (verifies WT47-001 and 4SS48-001 across `main.tsx`, `layout.tsx`, `welcome.tsx`, `channels.tsx`, `people.tsx`, `computers.tsx`, `settings.tsx`), WebAuthn helpers (`passkeys.ts`), `useRecentSignIn` identity re-check, and `WT-10`/`WT-11` fixes (`welcome.tsx`, `people.tsx`, `computers.tsx`, `channels.tsx`, `live.ts`, `dialog.tsx`)."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code path tracing across all server authentication, authorisation, session, invitation, password, passkey, approval, lifecycle, purge, retention, and route handler modules in `/tmp/pq-audit/neon/src/server/`",
+    "Static security audit of browser sign-in, session management, CSRF/Origin handling, CSP, WebAuthn, and plain-text message/label rendering across `/tmp/pq-audit/neon/web/src/` and `web/index.html`",
+    "Direct source-level verification of prior `fixed pending review` items (`PQ-074`, `WT-02`, `WT-06`, `WT-10`, `WT-11`, `WT-12`) and Cycle 43-55 server-security/deletion fixes (`4SS43-001`, `4SS46-001`, `4SS47-001`, `WT47-001`, `4SS48-001`, `ARCH49-001..003`, `3SM50-001`, `3SM51-001`)"
+  ],
+  "limitations": [
+    "Strictly read-only static audit with no command execution, compilation, unit/integration test runs, live HTTP/WebSocket probing, headless browser execution, or `cargo audit`/`npm audit` vulnerability database queries.",
+    "Did not inspect compiled `web/dist` bundle parity against `web/src` (relies on CI / `scripts/verify.py` parity gate reported in `review-context/evidence.md`).",
+    "Windows, macOS arm64, Intel Mac, and live Droplet/Caddy TLS deployments were not executed in this read-only static pass."
+  ],
+  "release_blockers": []
+}

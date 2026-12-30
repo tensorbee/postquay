@@ -1,0 +1,487 @@
+{
+ "summary": "Five findings from reading the code; nothing was executed. The most important one: on macOS the program does not recognise its managed install when started through the command link that the installer creates, which also stops the release workflow. Two installer problems block a repeated install, and two earlier fixes (C7-OPS-001, C5-OPS-004) miss one path each. The other earlier fixes checked are present in the code.",
+ "findings": [
+  {
+   "id": "C8-OPS-001",
+   "title": "On macOS a managed install is not recognised when it is started through its own command link",
+   "category": "operations",
+   "location": "src/self_update.rs:128-168 (managed_install_root, install_root_for_exe); packaging/install.sh link_bin; .github/workflows/release.yml:140-143",
+   "evidence": "managed_install_root passes std::env::current_exe() unresolved to install_root_for_exe, which accepts only a parent named releases/<version> or current. The installer puts <bin_dir>/postquay -> <root>/current/postquay on PATH. On Linux current_exe reads /proc/self/exe, which is resolved. On macOS the standard library uses _NSGetExecutablePath, which returns the path as invoked, here ~/.local/bin/postquay; its parent is `bin`, so the result is None. A search of every current_exe use in self_update, supervisor, doctor and cli shows no canonicalisation before the root lookup (is_superseded resolves only after it). The Rust tests run <root>/current/postquay, and tests/test_pipe_install.py uses a stand-in program, so no test runs the real program through the link.",
+   "reproduction": "On macOS: install with packaging/install.sh, then run `~/.local/bin/postquay self update --check`. Expected from the code: invalid_request, `This executable is not a managed install`. `postquay uninstall --yes` is refused in the same way, and `--version --json` says managed:false. Not run here.",
+   "root_cause": "The lookup relies on the operating system resolving symbolic links in the executable path, which only Linux does.",
+   "impact": "With the normal command, macOS users cannot update, roll back or uninstall; doctor calls it a source install; `service start` from the link skips recovery of an interrupted update. The release workflow runs exactly these commands on macos-15 and macos-15-intel in the `try` job, which `publish` needs, so the first release would stop there.",
+   "recommendation": "When the direct path has no root, canonicalise the executable path and look again. Keep login_executable returning <root>/current/postquay, and give supervisor.rs and onboard.rs the same resolved root.",
+   "tradeoffs": "Canonicalising gives releases/<version>/postquay; code that needs the stable path must keep using `current`.",
+   "verification": "Add a unit test that calls install_root_for_exe through a bin link, and an installer test that runs `self update --check`, `--version --json` and `uninstall --yes` through <bin_dir>/postquay; run it on macOS.",
+   "severity": "P1",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C8-OPS-002",
+   "title": "After an uninstall the installer refuses to install again in the same folder",
+   "category": "operations",
+   "location": "src/self_update.rs:917-933 (remove_empty_directories) and acquire_update_lock; packaging/install.sh:419-428 (check_install_state), 1023-1028 (fallback_uninstall)",
+   "evidence": "Each managed `service start` calls recover_pending_before_start, which creates updates/update.lock; updates also write state.json and pending.json. None of these is in owned_files. Uninstall removes owned files, install.json and only empty directories, so <root>/updates/ remains. check_install_state then finds the root without install.json and fails with install_conflict (6), `not managed by Postquay; it is never overwritten`. --uninstall refuses too. docs/installation.md says update state is kept, but not that this blocks a new install or how to get past it.",
+   "reproduction": "Install; `current/postquay service start`; `current/postquay uninstall --yes`; run the installer again with the same directory. By the code it exits 6. The same happens with --purge-data and with the shell removal.",
+   "root_cause": "Uninstall keeps the updater's own files while the installer treats any root without install.json as foreign.",
+   "impact": "Anyone who used the service, uninstalls and wants the program back must find and delete a hidden folder by hand; the message suggests that it belongs to something else.",
+   "recommendation": "Remove the updater's known files (update.lock, state.json, pending.json, staging-*) on uninstall in both implementations, or let the installer accept a root that holds nothing but those files.",
+   "tradeoffs": "Removing state.json forgets the replay floor; accepting the leftover root keeps it.",
+   "verification": "Test install, service start, uninstall and install again, for both the Rust and the shell removal.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C8-OPS-003",
+   "title": "A first install that stops partway cannot be repeated or removed",
+   "category": "reliability",
+   "location": "packaging/install.sh:1335-1341 (main), 795-806 (link_bin), 419-428 (check_install_state)",
+   "evidence": "main runs extract_and_install, write_trust_store, swap_current, link_bin, apply_path and only then write_install_record. link_bin refuses an existing unmanaged file at <bin_dir>/postquay after the root has been filled. From then on check_install_state refuses the root because install.json is missing, and --uninstall needs that record as well.",
+   "reproduction": "Create a plain file ~/.local/bin/postquay and run the installer: install_conflict for the bin path. Remove the file and run it again: install_conflict for the install directory. Ctrl-C or a full disk between extraction and the record gives the same result.",
+   "root_cause": "The bin path is checked after writing, and the installer does not recognise or remove its own partial tree.",
+   "impact": "Following the first message leads to a second, misleading refusal; recovery needs manual deletion.",
+   "recommendation": "Check the bin path in check_install_state before anything is written, and on a failed first install remove what this run created (or mark the tree so that a rerun accepts it).",
+   "tradeoffs": "Cleanup must only touch what this run created.",
+   "verification": "Test the conflict at the bin path: the root must not exist afterwards, and a rerun after removing the file must succeed. Add a run interrupted after swap_current.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C8-OPS-004",
+   "title": "C7-OPS-001 is incomplete: a rollback cut off between its two records stays wrongly recorded",
+   "category": "recovery",
+   "location": "src/self_update.rs:1987-1999 (record_release), ~1917-1948 (finish_rollback), 1233-1252 (follow_installer), 1707 (update)",
+   "evidence": "record_release writes updates/state.json, then runs the program for its version, then writes install.json. If it stops between them, `current` and state.json name the old release and install.json the newer one. finish_rollback repairs only when active != state.current_version, which is now false; recover_pending_locked then deletes pending.json. follow_installer returns early because `current` does not end with the record's version. an_interrupted_rollback_is_recorded_at_the_next_start covers only the case where neither record was written.",
+   "reproduction": "In that test, also set current_version 0.1.0 and previous_version 0.1.1 in updates/state.json before starting the service. By the code, install.json keeps release_version 0.1.1.",
+   "root_cause": "Two records are written one after the other, and recovery compares only the first with the link.",
+   "impact": "The old program runs while `self update` answers `current` for the newer release and does not install it again; --version --json and doctor name the wrong release. This lasts until another release appears.",
+   "recommendation": "In finish_rollback also compare record.release_version with the active release and write install.json again when they differ.",
+   "tradeoffs": "None of note; the write is idempotent.",
+   "verification": "Add the case above to the test and assert release_version in install.json.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C8-OPS-005",
+   "title": "C5-OPS-004 is incomplete: a stop that times out leaves the service marked as stopped by the user",
+   "category": "recovery",
+   "location": "src/self_update.rs:3093-3111 (stop_service_and_hold), 3113-3131 (wait_until_stopped); src/service.rs:6742",
+   "evidence": "service::stop() makes the daemon store manual_stop=true. wait_until_stopped(...)? returns after the time limit, before the code that clears manual_stop. The callers only call resume(), which clears `paused`. service.rs:250 does not start from a login item while manual_stop is set.",
+   "reproduction": "Needs a service that answers `stop` but keeps its lock longer than STOP_TIMEOUT during `self update` or `self rollback`. The command reports service_still_running and `nothing was changed`; once the process ends, a login start is skipped. I did not establish how often a real service takes that long.",
+   "root_cause": "The flag is cleared only on the success path.",
+   "impact": "The service stays off after the next login although the user never stopped it, and the message says that nothing was changed.",
+   "recommendation": "Restore the flag on the timeout path too, or say in the message that the service is stopping and must be started again.",
+   "tradeoffs": "The daemon still owns lifecycle.json at that moment, so a write must not race with it; correcting the message is the simple option.",
+   "verification": "Test with a process that accepts `stop` and holds the lock past a short limit; assert manual_stop or the message.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "medium"
+  }
+ ],
+ "strengths": [
+  "Downloads are verified again from disk before anything is extracted or activated.",
+  "An update journal with explicit phases, and a service lock that is held while files are replaced.",
+  "A damaged journal copy is refused before the journal in use is touched.",
+  "Workflow actions and images are pinned by digest, and every lockfile entry has a checksum."
+ ],
+ "coverage": [
+  {
+   "module": "src/self_update.rs",
+   "depth": "full",
+   "note": "Non-test code and unit tests read."
+  },
+  {
+   "module": "src/backup.rs, src/doctor.rs, src/server/check.rs",
+   "depth": "full",
+   "note": "Non-test code read; tests not read in full."
+  },
+  {
+   "module": "src/lifecycle.rs, src/supervisor.rs, src/release.rs, build.rs, Cargo.toml",
+   "depth": "full",
+   "note": "Non-test code read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the start, stop and recovery parts."
+  },
+  {
+   "module": "src/legacy/",
+   "depth": "partial",
+   "note": "writer.rs and share.rs read. protocol.rs, adapter.rs and cutover.rs in part; import.rs and inventory.rs only by function list."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "deploy/, .github/workflows/release.yml and preview.yml, docs/publishing.md, docs/release/",
+   "depth": "full",
+   "note": "Read; long lines of the release candidate record were cut off. Workflows were not run."
+  },
+  {
+   "module": "scripts/",
+   "depth": "partial",
+   "note": "release.py and verify.py read. host_pilot.py, sprint_workflow.py and sync_agent_skills.py not read."
+  },
+  {
+   "module": "Cargo.lock, web/package-lock.json",
+   "depth": "skimmed",
+   "note": "Checked by script: 377 cargo entries, none from outside crates.io and none without a checksum; every npm entry comes from registry.npmjs.org with an integrity value. No advisory lookup."
+  },
+  {
+   "module": "tests/",
+   "depth": "partial",
+   "note": "Mainly tests/self_update.rs, tests/installer.rs and tests named by earlier findings."
+  },
+  {
+   "module": "OPS-01",
+   "depth": "partial",
+   "note": "Doctor reads the managed root and the pending phase. Fixed; through the macOS link see C8-OPS-001. Checked by reading only."
+  },
+  {
+   "module": "OPS-02",
+   "depth": "partial",
+   "note": "doctor_check_bounds requires protocol, schema key and non-empty checks. Fixed; its unit test covers bad reports. Checked by reading only."
+  },
+  {
+   "module": "OPS-03",
+   "depth": "partial",
+   "note": "Metadata is verified before `current` is returned. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS-04",
+   "depth": "partial",
+   "note": "The login item uses the current link. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS-05",
+   "depth": "partial",
+   "note": "peer_role maps both roles; adapter and cutover use it. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS-06",
+   "depth": "partial",
+   "note": "Either key order accepted, replay floor read from state.json, base URL characters limited. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS-07",
+   "depth": "partial",
+   "note": "Rollback reads the record again after recovery. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS-08",
+   "depth": "partial",
+   "note": "Busy limit, lease renewal and held snapshot are present. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS-09",
+   "depth": "partial",
+   "note": "check.rs uses the schema constant. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS-10",
+   "depth": "partial",
+   "note": "Actions and images pinned by digest, toolchain pinned. In place; CI not run. Checked by reading only."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "partial",
+   "note": "events_work_transferred is in the checked list (src/server/migrate.rs:711). Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS-12",
+   "depth": "partial",
+   "note": "Partial rejection accepted from the stated reason; the cargo tree claim was not re-run. Checked by reading only."
+  },
+  {
+   "module": "OPS2-01",
+   "depth": "partial",
+   "note": "Start continues as the current program after recovery. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS2-02",
+   "depth": "partial",
+   "note": "follow_installer, was_previous and the installer's order check are present. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS2-03",
+   "depth": "partial",
+   "note": "update_unfinished warning present. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS2-04",
+   "depth": "partial",
+   "note": "See OPS-07. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS2-05",
+   "depth": "partial",
+   "note": "See OPS-08. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS2-06",
+   "depth": "partial",
+   "note": "Snapshot checksum compared before the journal is replaced; unit test covers a damaged copy. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS2-07",
+   "depth": "partial",
+   "note": "Lock awaited and held through uninstall. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS2-08",
+   "depth": "partial",
+   "note": "build_export sends a message only after its parent and thread, else quarantines it. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS2-09",
+   "depth": "partial",
+   "note": "SOURCE_DATE_EPOCH, checksums and the cargo-deny job are present. In place; CI not run. Checked by reading only."
+  },
+  {
+   "module": "OPS3-01",
+   "depth": "partial",
+   "note": "Rotation applied only after the health check. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS3-02",
+   "depth": "partial",
+   "note": "Restore ends claims and coordinator leases. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS3-03",
+   "depth": "partial",
+   "note": "Consent is asked before removal; state in use is checked. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS3-04",
+   "depth": "partial",
+   "note": "Exact program path compared in Rust and shell. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS3-05",
+   "depth": "partial",
+   "note": "The pilot check names schema 18 as its default, the same as migrate.rs. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS4-01",
+   "depth": "partial",
+   "note": "Pause cleared before recovery. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS4-02",
+   "depth": "partial",
+   "note": "Export skips messages whose share evidence matches. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS4-03",
+   "depth": "partial",
+   "note": "Shell checks that the state is not in use before erasing it. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS4-04",
+   "depth": "partial",
+   "note": "expires_at updated with a new release. Fixed. Checked by reading only."
+  },
+  {
+   "module": "OPS4-05",
+   "depth": "partial",
+   "note": "Rotation files kept and a rerun with the same files succeeds. Fixed. Checked by reading only."
+  },
+  {
+   "module": "BUILD-01",
+   "depth": "partial",
+   "note": "Pinned toolchain and dependency checks present. In place; CI not run. Checked by reading only."
+  },
+  {
+   "module": "C5-OPS-001",
+   "depth": "partial",
+   "note": "Fingerprint compared again under the lock. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C5-OPS-002",
+   "depth": "partial",
+   "note": "The lock decides and is held while replacing. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C5-OPS-003",
+   "depth": "partial",
+   "note": "fail_pending keeps files once the program is replaced. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C5-OPS-004",
+   "depth": "partial",
+   "note": "Incomplete on the timeout path, see C8-OPS-005. Checked by reading only."
+  },
+  {
+   "module": "C5-OPS-005",
+   "depth": "partial",
+   "note": "See OPS-02. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C5-OPS-006",
+   "depth": "partial",
+   "note": "See OPS2-07. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C5-OPS-007",
+   "depth": "partial",
+   "note": "backup.lock held for the whole run. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C5-OPS-008",
+   "depth": "partial",
+   "note": "Candidate checked first; .previous kept. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C5-OPS-009",
+   "depth": "partial",
+   "note": "See OPS4-05. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C5-OPS-010",
+   "depth": "partial",
+   "note": "Invocation journal and exact number used. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C6-OPS-001",
+   "depth": "partial",
+   "note": "end_pending cleans staging only after the journal was written; unit test covers it. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C6-OPS-002",
+   "depth": "partial",
+   "note": "See OPS-08. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "partial",
+   "note": "safe.directory is set. Cannot be proven without CI. Checked by reading only."
+  },
+  {
+   "module": "C6-OPS-004",
+   "depth": "partial",
+   "note": "cannot_resume compares the active release and staged files; the accepted limit is reasonable. Fixed as described. Checked by reading only."
+  },
+  {
+   "module": "C6-OPS-005",
+   "depth": "partial",
+   "note": "PATH blocks removed from both files, links followed. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C6-OPS-006",
+   "depth": "partial",
+   "note": "TimeoutStopSec is 45 against 30. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C6-OPS-007",
+   "depth": "partial",
+   "note": "Rollback commands in the documents updated. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C6-OPS-008",
+   "depth": "partial",
+   "note": "Download timeouts and size limits present. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C6-OPS-009",
+   "depth": "partial",
+   "note": "A full disk is reported as such for the main copies. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C7-OPS-001",
+   "depth": "partial",
+   "note": "Incomplete between the two records, see C8-OPS-004. Checked by reading only."
+  },
+  {
+   "module": "C7-OPS-002",
+   "depth": "partial",
+   "note": "A newline is added before the block. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C7-OPS-003",
+   "depth": "partial",
+   "note": "An unverifiable update ends and the service starts; test present. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C7-OPS-004",
+   "depth": "partial",
+   "note": "The service is restarted on the described failure paths. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C7-OPS-005",
+   "depth": "partial",
+   "note": "See C6-OPS-005. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C7-OPS-006",
+   "depth": "partial",
+   "note": "Firewall persistence documented. Fixed. Checked by reading only."
+  },
+  {
+   "module": "C7-OPS-007",
+   "depth": "partial",
+   "note": "The default Caddy log drops URI and headers. Fixed. Checked by reading only."
+  },
+  {
+   "module": "PQ-013",
+   "depth": "partial",
+   "note": "run_deletions uses one snapshot. Fixed. Checked by reading only."
+  },
+  {
+   "module": "PQ-030",
+   "depth": "partial",
+   "note": "Disagreement about the owner is refused. Fixed. Checked by reading only."
+  },
+  {
+   "module": "PQ-032",
+   "depth": "partial",
+   "note": "Invites, approvals and tickets are ended on restore. Fixed. Checked by reading only."
+  },
+  {
+   "module": "PQ-078",
+   "depth": "partial",
+   "note": "See OPS2-02. Fixed. Checked by reading only."
+  },
+  {
+   "module": "L18",
+   "depth": "partial",
+   "note": "Covered by PQ-069: the restore commands in the documents name the deletion-history choice. Checked by reading only."
+  },
+  {
+   "module": "L21",
+   "depth": "partial",
+   "note": "Covered by PQ-071 and OPS2-01: the start continues as the current program. Checked by reading only."
+  }
+ ],
+ "checks_run": [
+  "Read and searched source, scripts, workflows and documents with sed, grep and cat.",
+  "Parsed Cargo.lock and web/package-lock.json with a short script for sources and checksums."
+ ],
+ "limitations": [
+  "The product, its tests, builds, git, docker, CI and the network were not used, as the brief requires. No finding was reproduced by running it.",
+  "C8-OPS-001 rests on the known behaviour of the Rust standard library on macOS; its source was not read and nothing was run on macOS.",
+  "Whether the regression tests can fail was judged by reading, and not for every earlier finding.",
+  "No advisory database was consulted for dependencies.",
+  "review-context/changes.diff, baseline.md and coverage.md were not read; see coverage for unread code."
+ ],
+ "release_blockers": [
+  "C8-OPS-001: update, rollback and uninstall fail through the normal command on macOS, and the release workflow's macOS try jobs would fail before publishing."
+ ]
+}

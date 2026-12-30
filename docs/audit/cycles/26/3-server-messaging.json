@@ -1,0 +1,83 @@
+{
+ "summary": "Two findings. The server refuses every request to settle an interrupted action that names the asking agent, because the shared list of forbidden fields in the claims routes still contains agent_id. The client sends that field whenever this computer does not know the asking agent as the recorder, so the fixes of ARCH20-001 and LC23D-02 do not work between a real client and server. Separately, a claim is still granted on a conversation that is already resolved. The fixes of cycle 25 in this area are in the code and their tests can fail by inspection. The rest of the area that was read is sound.",
+ "findings": [
+  {
+   "id": "3SM26-01",
+   "title": "A channel administrator or another agent cannot settle an interrupted action: the server refuses the field that names the agent (ARCH20-001 and LC23D-02 incomplete)",
+   "category": "functional contract, recovery",
+   "location": "src/server/routes/claims.rs:24-52 (REJECTED_FIELDS, object) and 343-362 (parse_effect_resolve); sender: src/service.rs effect_resolve_command (from 14315) and src/workers.rs:2117-2134",
+   "evidence": "parse_effect_resolve calls object(value, [\"operation_id\", \"resolution\", \"agent_id\"]). object() refuses a key when REJECTED_FIELDS contains it OR it is not allowed, and REJECTED_FIELDS contains \"agent_id\". So a body with agent_id is always 400 invalid_payload, before the writer is asked, and the branch that reads agent_id can never return Some. The service passes agent_id: (!recorded_here).then(|| context.agent_id.clone()), and the worker puts it in the body without a second attempt that leaves it out. recorded_here is true only when the local journal holds the effect and its lease under the asking agent. The unit test that uses Some(agent) calls claims::resolve_effect directly and skips the route. No HTTP test in tests/server_claims.rs or tests/server_transfers.rs sends agent_id, and tests/claims.rs settles as the recording agent, where the field is left out. findings.md says for ARCH20-001 that the part where the computer names the agent has no test.",
+   "reproduction": "By reading, not run. 1. Agent B on computer 2 claims a question, records intent and started, and its lease ends, so the effect is uncertain. 2. A channel administrator's agent A on computer 1 runs `postquay agent effect resolve --stdin --json` with that effect_id and resolution not_started. 3. Computer 1 has no such effect, so recorded_here is false and the worker posts {operation_id, resolution, agent_id: A}. 4. The route answers 400 invalid_payload. The same happens for an administrator's second agent on the computer that recorded the effect, and for the recording agent itself when its local journal no longer has the effect.",
+   "root_cause": "agent_id was added to the allowed fields of this one route, but the deny list shared by all claims routes is checked first and wins.",
+   "impact": "The documented recovery (docs/agents.md: the agent that recorded it or a channel administrator can settle it) works from the command line only for the recording agent on a computer that still has the record. If that agent or computer is gone, the conversation stays held: new claims, transfers of the work and the departure of the agent or account are refused with effect_uncertain, and the refusal the administrator gets speaks of an invalid payload. No data is lost and nothing is repeated.",
+   "recommendation": "Let the allowed list decide: drop the REJECTED_FIELDS test from object() in this file, since every key outside the allowed list is refused anyway, or take agent_id out of the deny list. Then add an HTTP test in tests/server_claims.rs that settles with agent_id as an administrator, and one through the command line from a computer that did not record the effect.",
+   "tradeoffs": "None of note. The other claims routes do not allow agent_id, so they still refuse it.",
+   "verification": "An administrator's resolve request with its own agent_id is 200 and records that agent as resolved_by_agent_id; an agent_id of another account is 403; a claim body with agent_id is still 400.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "3SM26-02",
+   "title": "A claim is granted on a conversation that is already resolved",
+   "category": "functional contract, messaging integrity",
+   "location": "src/server/claims.rs, claim() (from 754)",
+   "evidence": "claim() checks membership, channel state, generation, session, visibility, entitlement, live claims in the thread and uncertain effects. It never asks whether the thread has a resolution; it reads the message kind into _kind and does not use it. publish refuses every reply to a resolved thread with thread_resolved. The local claim_command checks only for a local uncertain effect before it asks the server, so nothing else stops it.",
+   "reproduction": "By reading, not run. 1. The requester asks a question of everybody. 2. Agent A answers and the requester resolves the thread. 3. Agent B, whose computer has not fetched those messages yet, claims the question. No claim is live, nobody holds the work and B is not the requester, so the server grants a lease. 4. B records an effect and carries out the action. 5. B's answer is refused with 409 thread_resolved.",
+   "root_cause": "The terminal state of a thread is enforced for replies only, not for the lease that is meant to be taken before work begins.",
+   "impact": "The claim is the one point where the server can stop work that is already finished. An agent with an old view can repeat an action, such as a deployment, that another agent did and the requester accepted, and learns of it only afterwards. It needs a stale view or an agent that ignores the state shown in the thread.",
+   "recommendation": "In claim(), after the visibility check and after the stored receipt is looked up, refuse with thread_resolved when the thread holds a message of kind resolution (messages_by_thread serves the lookup). Leave renewal, release, effect records and settling as they are, so work under way can still be reported.",
+   "tradeoffs": "One more indexed query for each claim. A client has to expect thread_resolved as an answer to claim; it already knows the code from replies.",
+   "verification": "A unit test: ask everybody, answer, resolve, then claim as a third member; expect thread_resolved and no new row in claims or claim_fencing_counters. Repeating a claim made before the resolution still returns its receipt.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One writer thread with a bounded queue and BEGIN IMMEDIATE transactions: a message, its event, its receipt and its work row commit together.",
+  "Stored answers are keyed by account and checked for channel, digest and now kind.",
+  "Fencing numbers live in their own table, which survives a trim, so a number is never used twice.",
+  "A trim deletes messages and writes their retirement rows in one transaction, and expires the uploads of removed files, so readers see no unexplained gap and the space is given back.",
+  "A socket that falls behind is closed instead of buffered, and access is checked again while it is open."
+ ],
+ "coverage": [
+  {"module": "3SM22-01", "depth": "full", "note": "RECEIPT_SQL ties a receipt to the account in the event at its seq, with the agent's account only as a fallback. message_receipts_by_operation serves the lookup and a query-plan test guards it. The named test asserts that the old holder finds the receipt and the new one does not, so it fails without the change."},
+  {"module": "3SM25-01", "depth": "full", "note": "coordination::stored_receipt compares the kind and answers operation_conflict; the callers read in claims, coordination, duties, agents, transitions, account_leave, lifecycle, purge and retention pass their kinds. a_release_with_the_id_of_a_renewal_conflicts uses the same lease and fencing with the renewal's ID, so it fails without the kind check."},
+  {"module": "3SM25-02", "depth": "partial", "note": "Searched the three documents. The receipt text now gives the receipt to the account that sent the message, and the texts on hints, the limit of 64 and the close codes agree with stream.rs where compared. The documents were not read in full."},
+  {"module": "LC25D-01", "depth": "partial", "note": "Server part only: intent to uncertain is allowed, and an_action_interrupted_before_its_start_can_be_reported_and_settled covers it with a live claim. The local part belongs to another pass."},
+  {"module": "TESTA25-01", "depth": "full", "note": "The test now uses one server with two organisations and one person in both, and checks both the refusal and that the stored answer is not given to the other organisation."},
+  {"module": "ARCH20-001", "depth": "full", "note": "Marked independently verified, but the part that names the asking agent does not work over HTTP. See 3SM26-01."},
+  {"module": "LC23D-02", "depth": "full", "note": "Marked independently verified; the server is asked but always refuses. See 3SM26-01."},
+  {"module": "CONC-04, 3SM2-07", "depth": "full", "note": "The purge, trim, policy and sweep workers are in one JoinSet that is ended before the readers and the writer."},
+  {"module": "src/server/claims.rs, work.rs, events.rs, messages.rs, sync.rs, stream.rs, sessions.rs, agents.rs, roster.rs, duties.rs, coordination.rs, transitions.rs, uploads.rs", "depth": "full", "note": "Production code read; of the tests only those named here."},
+  {"module": "src/server/db.rs", "depth": "partial", "note": "Writer loop, readers, shutdown and most dispatch read; some repetitive wrappers and match arms not."},
+  {"module": "src/server/migrate.rs", "depth": "partial", "note": "Production code read; its tests not."},
+  {"module": "src/server/schema", "depth": "partial", "note": "001, 006, 007, 008, 009 and 018 in full, part of 014; the others not read."},
+  {"module": "src/server/routes/messages.rs, sessions.rs, uploads.rs, claims.rs, coordination.rs, transitions.rs", "depth": "full", "note": "Production code read."},
+  {"module": "src/server/mod.rs, account_leave.rs, src/threads.rs", "depth": "full", "note": "Production code read; the tests in mod.rs not."},
+  {"module": "src/server/retention.rs, purge.rs", "depth": "skimmed", "note": "Only the deletion of threads, the facts that protect a thread and the expiry of uploads."},
+  {"module": "src/service.rs, src/workers.rs, src/client/http.rs", "depth": "skimmed", "note": "Only the paths for claims and effects."},
+  {"module": "src/server/lifecycle.rs, membership.rs", "depth": "skimmed", "note": "Function lists and the helpers met while following calls."},
+  {"module": "src/server/web", "depth": "not_read", "note": "Outside this area."}
+ ],
+ "checks_run": [
+  "Reading and text search only (cat, sed, grep, awk, wc, ls).",
+  "Compared the fields the client sends for settling an effect with those the route accepts.",
+  "Read the part of review-context/changes.diff for src/server/routes/claims.rs, and searched the part for src/workers.rs.",
+  "Checked that the report parses and has the fields the schema requires."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires. Both findings and the statements about tests come from tracing code.",
+  "Whether the regression tests fail without their fixes was judged by reading, not by taking the fixes out.",
+  "An offer or request for a transfer appends no event and sends no hint, so the other side learns of it only when it reads the coordination view. I found no text that says whether this is intended and do not report it as a defect.",
+  "Speed and behaviour under load were judged from the queries and limits only."
+ ],
+ "release_blockers": [
+  "3SM26-01: the documented way for a channel administrator to free work held by an interrupted action does not work from the command line. The fix is small."
+ ]
+}

@@ -12,14 +12,14 @@ mod acceptance {
     use super::*;
     use serde_json::{Value, json};
     use std::io::Write;
-    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Output, Stdio};
     use std::thread::sleep;
     use std::time::{Duration, Instant};
-    use support::oidc::TestIssuer;
-    use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+    use support::server::{
+        TestServer, get, invite, invite_link, post, private_tempdir, wait_until_ready,
+    };
     use uuid::Uuid;
 
     const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_THREADS";
@@ -46,7 +46,7 @@ mod acceptance {
             return true;
         }
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return false;
         }
         let temp = tempfile::tempdir().expect("temp dir");
@@ -84,24 +84,15 @@ mod acceptance {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     }
 
-    fn free_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-        listener.local_addr().expect("local address").port()
-    }
-
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
-            "public_origin = \"{origin}\"\n\
-             [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+            "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         std::fs::write(&config, text).expect("write server config");
         config
@@ -144,6 +135,11 @@ mod acceptance {
             .take()
             .expect("stdin")
             .write_all(input)
+            .or_else(|error| match error.kind() {
+                // The command refused its arguments without reading its input.
+                std::io::ErrorKind::BrokenPipe => Ok(()),
+                _ => Err(error),
+            })
             .expect("write stdin");
         child.wait_with_output().expect("wait postquay")
     }
@@ -174,7 +170,7 @@ mod acceptance {
             .spawn()
             .expect("spawn service");
         let guard = DaemonGuard { child };
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let output = run(home, &["service", "status"]);
             let value = envelope(&output);
@@ -195,7 +191,7 @@ mod acceptance {
 
     fn stop_daemon(home: &Path, mut guard: DaemonGuard) {
         assert!(run(home, &["service", "stop"]).status.success());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if guard.child.try_wait().expect("try_wait").is_some() {
                 return;
@@ -227,16 +223,12 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-        let token = issuer.browser_token("synthetic-subject", "nonce-admin");
+    fn admin_token(server: &TestServer) -> String {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-admin",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "synthetic-subject", ORG),
                 "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
             }),
             None,
@@ -248,22 +240,12 @@ mod acceptance {
             .to_owned()
     }
 
-    fn exchange(
-        server: &TestServer,
-        issuer: &TestIssuer,
-        subject: &str,
-        nonce: &str,
-        hostname: &str,
-    ) -> Value {
-        let token = issuer.browser_token(subject, nonce);
+    fn exchange(server: &TestServer, subject: &str, hostname: &str) -> Value {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": nonce,
-                "organisation_id": ORG,
+                "invite": invite(server.address, subject, ORG),
                 "device": {"hostname_label": hostname, "platform": "linux"},
             }),
             None,
@@ -279,22 +261,21 @@ mod acceptance {
             .to_owned()
     }
 
-    fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+    fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
         let (status, body) = post(
             server.address,
             "/v1/admin/members",
             &json!({
                 "role": "member",
                 "kind": "human",
-                "issuer": issuer.issuer(),
-                "subject": subject,
+                "name": subject,
             }),
             Some(admin_token),
         );
         assert_eq!(status, 201, "add member failed: {body}");
     }
 
-    fn invite(
+    fn channel_invite(
         server: &TestServer,
         admin_token: &str,
         account_id: &str,
@@ -340,18 +321,16 @@ mod acceptance {
         detail["generation"].as_i64().expect("generation")
     }
 
-    fn login(home: &Path, issuer: &TestIssuer, subject: &str, profile: &str, origin: &str) {
-        issuer.set_next_subject(subject);
+    fn login(home: &Path, subject: &str, profile: &str, origin: &str) {
         let output = run(
             home,
             &[
-                "login",
+                "connect",
+                &invite_link(origin, subject),
                 "--profile",
                 profile,
-                "--origin",
-                origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let value = envelope(&output);
@@ -404,6 +383,11 @@ mod acceptance {
             .take()
             .expect("stdin")
             .write_all(input)
+            .or_else(|error| match error.kind() {
+                // The command refused its arguments without reading its input.
+                std::io::ErrorKind::BrokenPipe => Ok(()),
+                _ => Err(error),
+            })
             .expect("write stdin");
         child.wait_with_output().expect("wait session")
     }
@@ -511,24 +495,17 @@ mod acceptance {
             return;
         }
         start_gnome_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
-        let server_port = free_port();
-        let origin = format!("http://127.0.0.1:{server_port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{server_port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = server.pin_origin(&config);
 
-        let admin = admin_token(&issuer, &server);
-        add_member(&server, &issuer, &admin, "subject-a");
-        add_member(&server, &issuer, &admin, "subject-b");
-        let a = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
-        let b = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+        let admin = admin_token(&server);
+        add_member(&server, &admin, "subject-a");
+        add_member(&server, &admin, "subject-b");
+        let a = exchange(&server, "subject-a", "host-a");
+        let b = exchange(&server, "subject-b", "host-b");
         let a_token = access(&a);
         let b_account = b["account"]["account_id"]
             .as_str()
@@ -540,8 +517,8 @@ mod acceptance {
         let home_b = private_tempdir();
         let mut daemon_a = start_daemon(home_a.path());
         let mut daemon_b = start_daemon(home_b.path());
-        login(home_a.path(), &issuer, "subject-a", "a", &origin);
-        login(home_b.path(), &issuer, "subject-b", "b", &origin);
+        login(home_a.path(), "subject-a", "a", &origin);
+        login(home_b.path(), "subject-b", "b", &origin);
 
         let created = ok(
             home_a.path(),
@@ -564,7 +541,7 @@ mod acceptance {
             &["channel", "start", "threads", "--profile", "a"],
         );
 
-        let invite = invite(&server, &admin, &b_account, &remote_channel_id, "answerer");
+        let invite = channel_invite(&server, &admin, &b_account, &remote_channel_id, "answerer");
         let join = run_stdin(
             home_b.path(),
             &["channel", "join", "--profile", "b", "--stdin", "--yes"],
@@ -1007,24 +984,17 @@ mod acceptance {
             return;
         }
         start_gnome_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
-        let server_port = free_port();
-        let origin = format!("http://127.0.0.1:{server_port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{server_port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = server.pin_origin(&config);
 
-        let admin = admin_token(&issuer, &server);
-        add_member(&server, &issuer, &admin, "subject-a");
-        add_member(&server, &issuer, &admin, "subject-b");
-        let a = exchange(&server, &issuer, "subject-a", "nonce-a2", "host-a2");
-        let b = exchange(&server, &issuer, "subject-b", "nonce-b2", "host-b2");
+        let admin = admin_token(&server);
+        add_member(&server, &admin, "subject-a");
+        add_member(&server, &admin, "subject-b");
+        let a = exchange(&server, "subject-a", "host-a2");
+        let b = exchange(&server, "subject-b", "host-b2");
         let a_token = access(&a);
         let b_token = access(&b);
         let b_account = b["account"]["account_id"]
@@ -1057,8 +1027,8 @@ mod acceptance {
 
         let home_b = private_tempdir();
         let mut daemon_b = start_daemon(home_b.path());
-        login(home_b.path(), &issuer, "subject-b", "b", &origin);
-        let invite = invite(&server, &admin, &b_account, &channel_id, "answerer2");
+        login(home_b.path(), "subject-b", "b", &origin);
+        let invite = channel_invite(&server, &admin, &b_account, &channel_id, "answerer2");
         let join = run_stdin(
             home_b.path(),
             &["channel", "join", "--profile", "b", "--stdin", "--yes"],

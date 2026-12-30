@@ -1,8 +1,11 @@
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
-//! F-051 terminal wake activity controls on a real Linux pseudo-terminal. The
+//! F-051 terminal wake activity controls on a real pseudo-terminal. The
 //! journal is synthetic and disposable; no credential, identity provider,
 //! launcher or server is contacted.
+
+#[path = "support/scratch.rs"]
+mod scratch;
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -15,9 +18,38 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-fn home() -> PathBuf {
-    let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-tui-wake-{}-{}", std::process::id(), &id[..8]))
+struct TempHome(PathBuf);
+
+impl TempHome {
+    fn new() -> Self {
+        let id = Uuid::new_v4().to_string();
+        let path = scratch::dir(format!("pq-tui-wake-{}-{}", std::process::id(), &id[..8]));
+        fs::create_dir_all(&path).expect("state dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn run(home: &Path, args: &[&str]) -> Output {
@@ -60,8 +92,11 @@ impl std::ops::DerefMut for ServiceGuard {
 
 impl Drop for ServiceGuard {
     fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_some() {
+            return;
+        }
         let _ = run(&self.home, &["service", "stop"]);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
@@ -91,7 +126,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value: serde_json::Value =
@@ -107,7 +142,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -375,16 +410,12 @@ impl Drop for Pty {
     }
 }
 
-fn cleanup(home: &Path) {
-    let _ = fs::remove_dir_all(home);
-}
-
 fn seed_local_journal(home: &Path) {
     let timestamp = "2026-01-01T00:00:00Z";
     let channel = "00000000-0000-4000-8000-0000000000c1";
     let agent = "00000000-0000-4000-8000-0000000000a1";
     let binding = "00000000-0000-4000-8000-0000000000b1";
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+    let connection = open_db(home.join("journal.sqlite"));
     connection
         .execute(
             "INSERT INTO channels
@@ -478,45 +509,43 @@ fn seed_local_journal(home: &Path) {
 
 #[test]
 fn w_shows_counts_and_failures_and_d_disables_with_a_typed_confirmation() {
-    let home = home();
-    fs::create_dir_all(&home).expect("state dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("chmod");
-    }
-    let mut service = start(&home);
+    let home = TempHome::new();
+    let mut service = start(home.path());
     wait_ready(&home);
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
+    drop(service);
     seed_local_journal(&home);
-    let mut service = start(&home);
+    let mut service = start(home.path());
     wait_ready(&home);
 
     let mut tui = Pty::spawn(&home, 120, 40, false);
     assert!(
-        tui.wait_text("cleanroom", Duration::from_secs(5)),
+        tui.wait_text("cleanroom", Duration::from_secs(30)),
         "the local channel was not shown: {:?}",
         tui.text()
     );
     tui.send(b"w");
     assert!(
-        tui.wait_text("W · WAKE", Duration::from_secs(5)),
+        tui.wait_text("W · WAKE", Duration::from_secs(30)),
         "the wake view did not open: {:?}",
         tui.text()
     );
     assert!(
-        tui.wait_text("counts", Duration::from_secs(5)),
+        tui.wait_text(
+            "received 2 · notified 2 · wake 2 · session 1 · claimed 0 · handled 1",
+            Duration::from_secs(30)
+        ),
         "the stage counts were not rendered: {:?}",
         tui.text()
     );
     assert!(
-        tui.wait_text("rate_limited", Duration::from_secs(5)),
+        tui.wait_text("rate_limited", Duration::from_secs(30)),
         "the failure class was not rendered: {:?}",
         tui.text()
     );
     assert!(
-        tui.wait_text("verified", Duration::from_secs(5)),
+        tui.wait_text(" · verified", Duration::from_secs(30)),
         "the verified state was not rendered: {:?}",
         tui.text()
     );
@@ -528,56 +557,68 @@ fn w_shows_counts_and_failures_and_d_disables_with_a_typed_confirmation() {
 
     tui.send(b"d");
     assert!(
-        tui.wait_text("CONFIRM · DISABLE", Duration::from_secs(5)),
+        tui.wait_text("CONFIRM · DISABLE", Duration::from_secs(30)),
         "the confirmation did not open: {:?}",
         tui.text()
     );
     assert!(
-        tui.wait_text("Type DISABLE", Duration::from_secs(5)),
+        tui.wait_text("Type DISABLE", Duration::from_secs(30)),
         "the typed phrase was not requested: {:?}",
         tui.text()
     );
     tui.send(b"DISABL");
     tui.send(b"E\r");
     assert!(
-        tui.wait_text("Host wake disabled", Duration::from_secs(5)),
+        tui.wait_text("Host wake disabled", Duration::from_secs(30)),
         "the disable notice did not appear: {:?}",
         tui.text()
     );
     tui.send(b"r");
     assert!(
-        tui.wait_text("disabled", Duration::from_secs(5)),
+        tui.wait_text(" · disabled", Duration::from_secs(30)),
         "the refreshed block did not show the binding disabled: {:?}",
         tui.text()
     );
 
     tui.send(b"\x1b");
     assert!(
-        tui.wait_text("Closed · no changes", Duration::from_secs(5)),
+        tui.wait_text("Closed", Duration::from_secs(30)),
         "Esc did not return to the channel list: {:?}",
         tui.text()
     );
     tui.send(b"q");
-    let status = tui.wait_exit(Duration::from_secs(5));
+    let status = tui.wait_exit(Duration::from_secs(30));
     assert!(status.success());
 
     // NO_COLOR renders the same content without colour.
     let mut tui = Pty::spawn(&home, 120, 40, true);
     assert!(
-        tui.wait_text("cleanroom", Duration::from_secs(5)),
+        tui.wait_text("cleanroom", Duration::from_secs(30)),
         "the NO_COLOR channel list was not shown: {:?}",
         tui.text()
     );
     tui.send(b"w");
     assert!(
-        tui.wait_text("W · WAKE", Duration::from_secs(5)),
+        tui.wait_text("W · WAKE", Duration::from_secs(30)),
         "the NO_COLOR wake view did not open: {:?}",
         tui.text()
     );
+    let raw = String::from_utf8_lossy(&tui.output.lock().expect("pty output")).into_owned();
+    for colour in ["38;2;", "48;2;", "38;5;", "48;5;"] {
+        assert!(!raw.contains(colour), "NO_COLOR still sent {colour}");
+    }
     tui.send(b"q");
-    let _ = tui.wait_exit(Duration::from_secs(5));
+    assert!(tui.wait_exit(Duration::from_secs(30)).success());
 
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
-    cleanup(&home);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

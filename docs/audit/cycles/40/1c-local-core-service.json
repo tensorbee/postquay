@@ -1,0 +1,143 @@
+{
+  "summary": "Completed Round 40 specialist audit 1c-local-core-service on src/service.rs lines 4335..13023 and followed execution paths across daemon_loop, resolve_deferred, messages.rs, attachments.rs, retention.rs, sync.rs, workers.rs, and server/messages.rs. Verified prior fixed-pending-review items in this area (LC-003, LC-004, LC-005, LC-006, LC-008, LC-010, LC-012, SYNC-009, SYNC-010, LC35-02, LC35C-01, LC36-01, LC36C-01, LC36C-02, LC37C-002, LC38C-01, LC39-01, LC39C-01, LC39C-02, LC39C-03, SC39-001, SC39-002). Found four confirmed defects (three P2, one P3) reopening or extending Cycle 39's revocation-epoch, upload-barrier, and being_sent protections: (1) PendingUpload::hold drops PendingUpload and its revocation_epoch on transient SQLite write errors, enabling S4-R3 post-revocation auto-replay via QueueReconcile or resume_uploads; (2) sync_runtime.being_sent is not refreshed after handle_request pushes Publish or pending_uploads enters Publish/MarkUncertain/MarkAccepted, letting hold_profile_drafts and expire_queued_excluding corrupt or expire in-flight sends before background_queue_reconcile; (3) PendingUpload::poll submits WorkerRequest::UploadChunk immediately when FilePool chunk reading completes, bypassing pause, revocation, discard, barrier, channel-stop, and replay-gate checks; and (4) settle_unanswered drops revocation_epoch on late-timed-out or shutdown Publish/QueueReconcile jobs without holding pre-revocation consented drafts.",
+  "findings": [
+    {
+      "id": "LC40C-001",
+      "title": "PendingUpload::hold drops revocation_epoch and being_sent on transient SQLite error, allowing post-revocation S4-R3 auto-replay",
+      "category": "messaging_integrity",
+      "location": "src/service.rs:5664-5676 (PendingUpload::commit_uncertain_with_revocation), src/service.rs:5841-5866 (PendingUpload::hold, PendingUpload::wait_for_journal), src/service.rs:4948-4952, 5025-5028, 5571-5572, 5603-5605, 5642-5652, 5667-5669, 6008-6015 (resume_uploads)",
+      "evidence": "In PendingUpload::commit_uncertain_with_revocation (src/service.rs:5664-5676), after commit_uncertain succeeds (setting outbox.state = 'uncertain' and self.phase = UploadPhase::Done), if self.is_revoked(journal, sync_runtime) is true it calls self.hold(journal, \"grant_revoked\", false) and unconditionally returns true. In PendingUpload::hold (src/service.rs:5841-5859), any transient SQLite error in messages::queue_entry or messages::hold_draft calls self.wait_for_journal(), which sets self.phase = UploadPhase::Done and self.end = UploadEnd::Waiting. Returning true causes daemon_loop (src/service.rs:922-925) to remove PendingUpload from pending_uploads, destroying its captured self.revocation_epoch and removing its operation_id from operations_being_sent. The same drop-on-error occurs in all other revocation hold call sites (lines 4950, 5026, 5571, 5603, 5642, 5650, 5667). By contrast, MarkUncertain (LC38C-01) and MarkAccepted (LC39C-03) keep PendingUpload alive in pending_uploads and retry in memory on WORKER_RETRY_BACKOFF.",
+      "reproduction": "1. Start a remote attachment send O (allow_queue = true) on signed-in profile P; PendingUpload captures revocation_epoch = 0 and enters UploadPhase::Publish (so O is in sync_runtime.being_sent). 2. Revoke P's grant and complete re-login via login_complete (src/service.rs:8897-8964): hold_profile_drafts skips O because it is in being_sent, workers.stop disconnects PendingUpload.receiver, profiles.observed_state becomes 'connected' with last_error = NULL, revocation_epoch bumps to 1, and P is added to reconcile_due. 3. Inject a transient SQLite lock/write failure on messages::hold_draft while commit_uncertain succeeds when PendingUpload::poll handles TryRecvError::Disconnected (src/service.rs:4944-4947). 4. commit_uncertain writes outbox.state = 'uncertain', hold() calls wait_for_journal(), and commit_uncertain_with_revocation returns true, removing PendingUpload and dropping revocation_epoch = 0. 5. On the same daemon_loop tick (src/service.rs:1066-1067), O leaves being_sent and background_queue_reconcile runs prepare_queue_entries: all upload_progress rows are 'complete', barrier_for returns Ok(None) because P is connected with last_error = NULL, so QueueReconcile runs, receives 404 on fetch_operation, and automatically re-publishes O under the new sign-in. Equivalently, if hold() fails on a queued upload before Publish, resume_uploads (src/service.rs:6012) recreates PendingUpload 60 s later with the new revocation_epoch = 1 and resumes uploading and publishing O automatically.",
+      "root_cause": "LC39C-01 relied on PendingUpload::hold() to transition pre-revocation uploads to held_drafts using the in-memory self.revocation_epoch, but PendingUpload::hold() falls back to wait_for_journal() -> UploadPhase::Done -> removal from pending_uploads on transient SQLite errors, discarding the in-memory revocation_epoch and being_sent protection while the profile row in SQLite has already been cleared by re-login.",
+      "impact": "Reopens LC39C-01 / SC39-001 (S4-R3 violation): a transient journal error during post-revocation holding causes pre-revocation consented attachment drafts to auto-replay under a post-revocation sign-in without operator consent, and causes allow_queue = false uncertain attachment drafts to be marked failed ('not_committed') with their payload and spool copies deleted instead of being held as grant_revoked.",
+      "recommendation": "Add an UploadPhase::MarkHeld { reason: &'static str, archived: bool } (or retain PendingUpload in pending_uploads with WORKER_RETRY_BACKOFF whenever hold() fails transiently, keeping it in operations_being_sent and stop_on_shutdown), mirroring UploadPhase::MarkUncertain and UploadPhase::MarkAccepted. In PendingUpload::poll, drive MarkHeld before paused/profile checks and keep self.revocation_epoch alive until hold_draft/hold_draft_archived succeeds or the row is absent.",
+      "tradeoffs": "Retains a PendingUpload slot until SQLite accepts the hold write (same bounded tradeoff already accepted for MarkUncertain and MarkAccepted).",
+      "verification": "Add a unit/service regression test in src/service.rs that revokes and re-logs in a profile while a PendingUpload is in Publish (or Reserve), injects a transient SQLite failure on the first hold_draft write after commit_uncertain succeeds, verifies PendingUpload remains in pending_uploads and operations_being_sent (blocking QueueReconcile and resume_uploads), and asserts that once the SQLite lock clears the row moves to held_drafts with reason = 'grant_revoked' and may_have_arrived = 1 without re-publishing.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC40C-002",
+      "title": "sync_runtime.being_sent is stale across the first half of daemon_loop, letting hold_profile_drafts and expire_queued_excluding corrupt or expire in-flight sends",
+      "category": "concurrency",
+      "location": "src/service.rs:865, 914-931, 951, 975, 1003, 1066, 1151, 1217 (daemon_loop), src/service.rs:5717 (PendingUpload::resume_after_break), src/service.rs:7040-7060 (operations_being_sent), src/service.rs:16824 (apply_worker_status), src/service.rs:19866 (reopen_profile), src/service.rs:19956 (set_profile_connected), src/service.rs:22481 (hold_after_revocation)",
+      "evidence": "daemon_loop computes sync_runtime.being_sent = operations_being_sent(pending, &pending_uploads) only at src/service.rs:1066 (before background_queue_reconcile) and src/service.rs:1151 (before handle_request). However: (1) handle_request at src/service.rs:1179 -> 1217 pushes newly submitted DeferredKind::Publish entries into pending without updating sync_runtime.being_sent; and (2) pending_uploads[i].poll() at src/service.rs:914 transitions uploads into UploadPhase::Publish (with receiver.is_some()), UploadPhase::MarkUncertain, or UploadPhase::MarkAccepted { seq } without updating sync_runtime.being_sent. Between lines 1217 and 1066 of the next tick, five paths read the stale sync_runtime.being_sent: drain_worker_events (line 865, StreamAuth -> apply_worker_status -> hold_profile_drafts), pending_uploads (line 914, resume_after_break -> expire_queued_excluding at line 5717; line 926, sign_in_lost -> hold_profile_drafts), pending_hydrations (line 951, sign_in_lost -> hold_profile_drafts), store_check.run (line 975, reopen_profile -> expire_queued_excluding), and the pending resolution loop (line 1003, resolve_deferred -> apply_worker_status_guarded -> hold_profile_drafts / set_profile_connected -> expire_queued_excluding, plus hold_after_revocation at line 22481).",
+      "reproduction": "1. Path A (hold_profile_drafts corrupts in-flight Publish): On tick N, handle_request (line 1179) handles a consented remote send O and pushes DeferredKind::Publish { operation_id: O } into pending (line 1217); sync_runtime.being_sent is still empty from line 1151. On tick N+1 line 865, drain_worker_events processes WorkerEvent::StreamAuth { error: \"grant_revoked\" } (or line 1003 resolves an earlier pending job returning grant_revoked), calling messages::hold_profile_drafts(conn, profile_id, &sync_runtime.being_sent). Because O is missing from being_sent, hold_profile_drafts moves O from outbox to held_drafts with may_have_arrived = 0 while PublishMessage is in flight. If the server commits O, mark_accepted updates 0 rows, receipt_for_owner fails with unknown_receipt, and O remains a ghost held_draft with may_have_arrived = 0; if O is Uncertain, mark_state updates 0 rows and may_have_arrived stays 0. 2. Path B (expire_queued_excluding wipes MarkUncertain/MarkAccepted/Publish): On tick N+1 line 914, pending_uploads[0] receives MessagePublished with a transient SQLite error and enters UploadPhase::MarkAccepted { seq } (or enters UploadPhase::MarkUncertain) whose expires_at <= now. In the same loop (line 914), pending_uploads[1] hits attempts > MAX_UPLOAD_ATTEMPTS in resume_after_break (line 5717) and calls messages::expire_queued_excluding(conn, &sync_runtime.being_sent) — or line 975 reopen_profile / line 1003 set_profile_connected calls expire_queued_excluding — while pending_uploads[0] is still absent from sync_runtime.being_sent. expire_queued_excluding marks pending_uploads[0] failed ('queue_expired') and wipes its payload/staged_files despite LC39C-02/LC39C-03.",
+      "root_cause": "sync_runtime.being_sent is maintained as a snapshot recomputed at only two points in daemon_loop rather than kept synchronized whenever pending or pending_uploads changes (at line 1217, inside/after the pending_uploads poll loop, and before drain_worker_events / resolve_deferred).",
+      "impact": "Reopens LC39C-02 / SC39-002 and undermines LC39C-03 / LC39D-01: in-flight Publish operations and MarkUncertain/MarkAccepted uploads can be erroneously moved to held_drafts with may_have_arrived = 0 (causing committed sends to return unknown_receipt and leave ghost held_drafts with deleted spool files) or expired as queue_expired with payload wiped before their commit/uncertain state is persisted.",
+      "recommendation": "Refresh sync_runtime.being_sent immediately whenever pending or pending_uploads changes: (a) right after pushing Deferred into pending at src/service.rs:1217 (or at the very top of daemon_loop before drain_worker_events), (b) immediately after each pending_uploads[upload_index].poll(...) step at src/service.rs:914 (before subsequent uploads in the loop or sign_in_lost handling run), and (c) keep the existing refreshes before background_queue_reconcile (line 1066) and handle_request (line 1151).",
+      "tradeoffs": "Minimal overhead: operations_being_sent iterates at most MAX_PENDING_REMOTE (64) + MAX_PENDING_ATTACHMENTS (16) in-memory items and only needs to run when pending/pending_uploads are non-empty or mutated.",
+      "verification": "Add two deterministic daemon_loop regression tests in src/service.rs: (1) push a DeferredKind::Publish via handle_request and deliver WorkerEvent::StreamAuth { error: \"grant_revoked\" } on the next tick, asserting O stays in outbox (not moved to held_drafts with may_have_arrived = 0) until its Publish report resolves; (2) transition pending_uploads[0] with expires_at <= now into MarkAccepted (via transient SQLite error) on the same tick pending_uploads[1] triggers resume_after_break > MAX_UPLOAD_ATTEMPTS, asserting pending_uploads[0] is excluded from expire_queued_excluding and commits as 'accepted'.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC40C-003",
+      "title": "PendingUpload::poll submits WorkerRequest::UploadChunk on chunk_receiver completion without rechecking pause, revocation, discard, barriers, channel stop, or replay gates",
+      "category": "functional_correctness",
+      "location": "src/service.rs:4957-5005 (PendingUpload::poll)",
+      "evidence": "In PendingUpload::poll (src/service.rs:4957-4988), when self.chunk_receiver.try_recv() returns Ok(Ok(chunk)), the code immediately constructs WorkerRequest::UploadChunk with up to CLIENT_CHUNK_BYTES (1 MiB) and calls workers.submit(&self.profile_id, request), transitioning to UploadPhase::Chunk and returning false. All pre-submission guards — lifecycle.preferences().paused (line 5016), self.is_revoked(journal, sync_runtime) (line 5025), profiles.by_id REAUTH_REQUIRED/LOCKED (line 5032), messages::waiting_upload (line 5039, detecting queue_discard), messages::barrier_for (line 5056, detecting detach/archive/revocation/stale_generation/logout), channel_running (line 5068, detecting channel_stop), and sync_runtime.may_replay (line 5078) — execute only AFTER line 5006, and are completely bypassed by the chunk_receiver branch. While chunk_receiver is active (UploadPhase::ReadChunk), operations_being_sent (src/service.rs:7049-7057) does not include the upload, so queue_discard, channel_detach, channel_stop, service pause, and revocation + login_complete all proceed concurrently.",
+      "reproduction": "1. Start a remote attachment upload O on profile P; PendingUpload enters UploadPhase::ReadChunk and submits files.chunk(...) to FilePool. 2. While FilePool reads the 1 MiB chunk from disk, perform any of: (a) revoke P's grant and re-log in via login_complete (which moves O to held_drafts as grant_revoked, bumps revocation_epoch, and starts a new worker for P with a fresh access token); (b) run queue_discard O (succeeds because ReadChunk is not in being_sent); (c) run channel_stop, channel_detach, or service pause. 3. On the next tick, chunk_receiver.try_recv() returns Ok(Ok(chunk)). 4. PendingUpload::poll (lines 4959-4988) skips all guards at lines 5016-5087 and immediately calls workers.submit(&self.profile_id, WorkerRequest::UploadChunk { ... }). In case (a), the new worker transmits up to 1 MiB of the held pre-revocation draft's attachment bytes under the new sign-in token and mutates upload_progress on ChunkAccepted; in cases (b)-(c), the worker transmits up to 1 MiB of discarded, stopped, detached, or paused data to the server.",
+      "root_cause": "The UploadChunk submission was placed directly inside the chunk_receiver polling branch at the top of PendingUpload::poll, above all invariant, barrier, lifecycle, and revocation checks.",
+      "impact": "Violates S4-R3 and S5-R2 ('The F-026 barriers are rechecked before every chunk'): up to 1 MiB of attachment bytes from a revoked/held, discarded, stopped, detached, or paused send can still be transmitted to the remote server and advance server/local upload offsets after the operator or administrator forbade transmission.",
+      "recommendation": "Do not call workers.submit(UploadChunk) directly inside the chunk_receiver branch. Either store the read bytes in a phase state (e.g. UploadPhase::SendChunk { bytes }) so execution falls through lines 5016-5087 (paused, is_revoked, profile status, waiting_upload, barrier_for, channel_running, may_replay) before submitting UploadChunk, or invoke a shared pre-submission guard helper before submitting UploadChunk. Also check self.is_revoked before calling resume_after_break/fail in the chunk_receiver error arms (lines 4989-5003).",
+      "tradeoffs": "At most one extra check of the lightweight in-memory/local-SQLite guards per 1 MiB chunk; negligible latency compared to network chunk upload.",
+      "verification": "Add a unit test in src/service.rs with a controlled/blocked FilePool chunk read where (1) revocation + login_complete occurs while ReadChunk is in flight, and (2) queue_discard / channel_stop / service pause occurs while ReadChunk is in flight; release the chunk read and assert zero WorkerRequest::UploadChunk requests are sent to the server and (in case 1) the draft stays held without advancing upload_progress.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC40C-004",
+      "title": "settle_unanswered drops revocation_epoch on late-timed-out or shutdown Publish/QueueReconcile jobs without holding pre-revocation drafts",
+      "category": "messaging_integrity",
+      "location": "src/service.rs:7015-7037 (settle_unanswered), src/service.rs:1383 (give_up), src/service.rs:1277 (daemon_loop shutdown)",
+      "evidence": "settle_unanswered (src/service.rs:7015-7037) takes journal: &Journal (immutable) and ignores the revocation_epoch carried on DeferredKind::QueueReconcile { profile_id, operation_ids, revocation_epoch } and DeferredKind::Publish { channel_id, agent_id, operation_id, allow_queue, revocation_epoch, .. }. When a PendingRemote exceeds LATE_RESULT_TIMEOUT (600 s) in daemon_loop (src/service.rs:1020) and give_up (src/service.rs:1383) calls settle_unanswered, it only executes messages::doubt_operation / messages::mark_unanswered and schedules sync_runtime.reconcile_soon / reconcile_due. Likewise, on daemon shutdown (src/service.rs:1277), settle_unanswered marks rows uncertain without holding pre-revocation consented drafts, whereas PendingUpload::stop_on_shutdown (src/service.rs:5693-5705) explicitly runs stop_unanswered_with_revocation.",
+      "reproduction": "1. Submit a consented DeferredKind::Publish O (allow_queue = true, revocation_epoch = 0) or DeferredKind::QueueReconcile containing O (revocation_epoch = 0) whose worker thread is stuck in a blocking HTTP call that outlives workers.stop (since Rust threads cannot be forcefully terminated mid-socket I/O). 2. After 75 s, keep_for_a_late_result extends deadline by LATE_RESULT_TIMEOUT (600 s) while keeping O in pending (and being_sent). 3. During those 600 s, the profile grant is revoked and the user re-logs in via login_complete: hold_profile_drafts skips O because O is in being_sent, profiles.observed_state becomes 'connected' with last_error = NULL, and revocation_epoch bumps to 1. 4. At 600 s (or on daemon shutdown), give_up -> settle_unanswered drops the PendingRemote along with revocation_epoch = 0, leaves O in outbox (state = 'uncertain', allow_queue = 1), and inserts the profile into reconcile_due / reconcile_soon. 5. The next QueueReconcile pass under the new sign-in (or after daemon restart) checks fetch_operation -> 404 -> sees allow_queue = 1 and no profile barrier -> auto-replays O without user consent.",
+      "root_cause": "LC39D-01 / SC39-001 wired revocation_epoch holding into resolve_deferred for Publish and QueueReconcile (and LC39C-01 wired it into PendingUpload::stop_on_shutdown), but omitted the timeout and shutdown finalizer settle_unanswered.",
+      "impact": "Parallel S4-R3 revocation-hold gap to LC39D-01 / SC39-001: a pre-revocation consented Publish or QueueReconcile that times out at LATE_RESULT_TIMEOUT or is cut off by shutdown after a concurrent revocation + re-login loses its revocation_epoch and can be auto-replayed by the next reconciliation pass under the new sign-in.",
+      "recommendation": "Change settle_unanswered (and give_up) to accept journal: &mut Journal. After marking QueueReconcile operation_ids with doubt_operation (or Publish with mark_unanswered), check revocation_epoch / profile revocation via hold_after_revocation (for QueueReconcile) and hold_publish_after_revocation (for Publish when allow_queue is true); only schedule reconcile_soon / reconcile_due when the row was not held.",
+      "tradeoffs": "Requires passing &mut Journal into give_up and settle_unanswered (both callers in daemon_loop already hold &mut Journal); minimal code change with high symmetry to resolve_deferred and PendingUpload::stop_on_shutdown.",
+      "verification": "Add a unit test in src/service.rs invoking give_up (and shutdown settle_unanswered) on a DeferredKind::Publish (allow_queue = true) and DeferredKind::QueueReconcile whose revocation_epoch lags sync_runtime.revocation_epoch(&profile_id) after re-login, asserting the rows move to held_drafts with reason = 'grant_revoked' and may_have_arrived = 1 rather than remaining replayable in outbox.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Explicit transaction boundaries and crash-safe state transitions across settle_hydration (IMMEDIATE transaction checking evicted_at IS NULL and !channel_detached), PendingUpload::commit_accepted (MarkAccepted retry phase without re-contacting the server), PendingImport chunk commit/release, and stop_legacy_share rollback-on-write-failure.",
+    "Deterministic cache file unlink race fixes (LC35C-01, LC36C-01, LC37B-001) are cleanly implemented in PendingHydration::apply (Verified/Ok(false)), start_hydration (quarantine fallback and corrupt retry), and finish_local_trim, while DownloadOutcome::Corrupt uses unique-nonce quarantine paths.",
+    "Pre-mutation capacity checks (remote_full, downloads_full, imports_full, attachments_full) prevent starting remote work or mutating hydrating rows before rejecting with service_busy (LC-006).",
+    "Strict IPC parameter validation across send/reply/resolve (allow_queue boolean enforcement in may_wait, LC38C-02), session_revoke (ended boolean, LC38C-03), legacy_operator_refusal (non-string profile fallthrough, LC38C-03), and history_preview/apply/policy commands.",
+    "Offloading file hashing (PendingChecksums), attachment staging (PendingAttach), legacy share scans (ShareScanning with cancellation token), and rollback bundle writes keeps the single-threaded daemon loop responsive."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:4335-13023 (assigned area: PendingHydration through history_policy_command)",
+      "depth": "full",
+      "note": "Read end-to-end and traced all state machines, command handlers, and helpers. Verified prior fixed-pending-review items: LC-003 (lines 5032-5036, 5363-5368, 5663-5670, 5989), LC-004/SYNC-008/CONC-02 (lines 6075-6306, 6476-6685, 9325-9339, 9455-9472), LC-005/SYNC-005 (lines 6972-7037), LC-006 (lines 6703-6721, 7174-7181), LC-010 (lines 5939-6025), SYNC-009 (line 6769), SYNC-010 (lines 4638-4673, 6703-6721), LC35C-01/LC36C-01 (lines 4413, 4449, 6659, 6757, 12995), LC36C-02/LC37C-002/LC38C-01 (lines 5047-5080, 5645-5662, 5868-5910), LC39C-03 (lines 4746, 5011, 5556-5562, 5622-5643, 5693-5705), LC35-02/LC36-01/LC36D-01/LC37-02/LC37C-001 (lines 8897-8964). Reopened/extended LC39C-01/SC39-001 (LC40C-001, LC40C-003), LC39C-02/SC39-002 (LC40C-002), and LC39D-01/SC39-001 (LC40C-004)."
+    },
+    {
+      "module": "src/service.rs:1-4334 and 13024-22800 (connected daemon_loop, PendingAttach, resolve_deferred, sync/queue/profile helpers)",
+      "depth": "partial",
+      "note": "Followed execution paths out of the assigned slice into run_daemon, daemon_loop (lines 740-1390), PendingAttach::poll (lines 3960-4334, verified LC39-01), resolve_deferred (lines 16900-18800, verified LC-008 at 16493/17165, LC-012 at 1265-1340), apply_worker_status, set_profile_connected, reopen_profile, drain_worker_events (verified SYNC-009 at 21506-21520, LC39D-03 at 21380-21500), background_queue_reconcile, prepare_queue_entries, hold_after_revocation, and hold_publish_after_revocation. Found stale sync_runtime.being_sent bug in daemon_loop (LC40C-002)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 801-4800 covering pending_upload_operations, upload_progress helpers, waiting_upload, mark_accepted, mark_state, mark_refused, mark_unanswered, expire_queued_excluding, doubt_queued, doubt_operation, barrier_for, hold_draft, hold_profile_drafts, discard, resubmit_source, resubmit_commit, accept_held, inbox, thread, and publish."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 covering load_attachment, mark_hydrating, mark_verified, mark_corrupt, reconcile_hydrations, reset_hydration, cache/quarantine/temp path construction, orphan_cache_files, and clear_channel_cache_rows."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1200 and 1401-1800 covering evaluate, local_preview_inner, HistoryPreviewStore, start_local_trim, local_policy_set/due/record_run/pause, apply_local_rows, and trim_thread."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 covering SyncRuntime, revocation_epochs, pending_stream_auth, being_sent, purge/retirement gating, and upload_behind helpers."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 1601-5400 covering run_job, call_with_token, publish_message, reconcile_publish, upload_chunk, upload_status, complete_upload, download_attachment (confirmed DownloadOutcome::Corrupt always uses unique-nonce quarantine_path), held_reason, and queue_pass."
+    },
+    {
+      "module": "src/server/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 to verify server-side message_receipts idempotency precedence relative to lifecycle/thread/upload checks during PendingUpload retries."
+    },
+    {
+      "module": "review-context/findings.md, evidence.md, baseline.md, coverage.md, changes.diff",
+      "depth": "partial",
+      "note": "Read full baseline.md, evidence.md, coverage.md, Cycle 1 and Cycles 32-39 of findings.md, and initial portion of changes.diff to map all fixed-pending-review claims."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection and end-to-end execution-path tracing across /tmp/pq-audit/neon (read-only sandbox; no builds, tests, or runtime commands executed)."
+  ],
+  "limitations": [
+    "Read-only audit environment without network, build, or test execution; all findings are proven via static control-flow and SQLite state-transition analysis rather than live execution.",
+    "Audit focused on src/service.rs lines 4335..13023 and its direct callees/callers; unit test bodies at the bottom of src/service.rs, server/web/TUI/CLI/installer modules, and Windows runtime behavior were not audited in this specialist pass."
+  ],
+  "release_blockers": [
+    "LC40C-001 (P2): Transient SQLite write error in PendingUpload::hold drops revocation_epoch and being_sent, allowing S4-R3 post-revocation auto-replay.",
+    "LC40C-002 (P2): Stale sync_runtime.being_sent in daemon_loop allows hold_profile_drafts and expire_queued_excluding to corrupt or expire in-flight Publish and MarkUncertain/MarkAccepted uploads.",
+    "LC40C-003 (P2): PendingUpload::poll submits UploadChunk on chunk_receiver completion without rechecking pause, revocation, discard, channel barriers, channel stop, or replay gates."
+  ]
+}

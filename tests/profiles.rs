@@ -5,7 +5,7 @@
 //! `HOME`, `XDG_*` and a `gnome-keyring-daemon` instance. When those tools are
 //! absent it prints `SKIPPED: no disposable Secret Service` and passes; it never
 //! silently passes. It drives the real `postquay` binary against the real
-//! `postquay serve` binary and the synthetic OIDC issuer. No real provider,
+//! `postquay serve` binary and one-use invites. No real provider,
 //! keyring, host or channel is involved.
 
 #![cfg(target_os = "linux")]
@@ -15,7 +15,6 @@ mod support;
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixStream;
@@ -24,8 +23,9 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
-use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+use support::server::{
+    TestServer, get, invite, invite_link, post, private_tempdir, wait_until_ready,
+};
 use uuid::Uuid;
 
 const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE";
@@ -56,7 +56,7 @@ fn private_dir(path: &Path) {
 fn profiles_and_channels_end_to_end() {
     if std::env::var_os(ENV_MARKER).is_none() {
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return;
         }
         let temp = tempfile::tempdir().expect("temp dir");
@@ -104,22 +104,15 @@ impl Drop for ServiceGuard {
     }
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
-}
-
-fn server_config(directory: &Path, issuer: &str, port: u16) -> String {
+fn server_config(directory: &Path) -> String {
     format!(
-        "public_origin = \"http://127.0.0.1:{port}\"\n\
-         [server]\nlisten = \"127.0.0.1:{port}\"\ndata_dir = '{}'\n\
-         [auth]\nissuer = \"{issuer}\"\nclient_id = \"postquay-client\"\n\
-         allow_loopback_issuer = true\ndevice_code = true\n\
+        "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n\
+         [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG_A}\"\nname = \"Engineering\"\n\
-         bootstrap_admin_issuer = \"{issuer}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n\
+         admin = \"synthetic-subject\"\n\
          [[organisations]]\nid = \"{ORG_B}\"\nname = \"Operations\"\n\
-         bootstrap_admin_issuer = \"{issuer}\"\nbootstrap_admin_subject = \"subject-b\"\n",
+         admin = \"subject-b\"\n",
         directory.display()
     )
 }
@@ -147,6 +140,11 @@ fn run_stdin(home: &Path, args: &[&str], input: &str) -> Output {
         .take()
         .expect("stdin")
         .write_all(input.as_bytes())
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait for postquay")
 }
@@ -192,6 +190,11 @@ fn session_run_stdin(
         .take()
         .expect("stdin")
         .write_all(input)
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait for session")
 }
@@ -222,7 +225,7 @@ fn start_daemon(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard { child };
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value = envelope(&output);
@@ -236,15 +239,12 @@ fn start_daemon(home: &Path) -> ServiceGuard {
     }
 }
 
-fn exchange_token(issuer: &TestIssuer, server: &TestServer, subject: &str, nonce: &str) -> String {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange_token(server: &TestServer, subject: &str) -> String {
     let (status, body) = post(
         server.address,
         "/v1/auth/exchange",
         &json!({
-            "id_token": token,
-            "flow": "browser",
-            "nonce": nonce,
+            "invite": invite(server.address, subject, None),
             "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
         }),
         None,
@@ -294,16 +294,11 @@ fn snapshot(home: &Path) -> Value {
     serde_json::from_slice(&buffer).expect("snapshot envelope")
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
-}
-
 struct PtyRun {
-    master: File,
+    master: Option<File>,
     output: Arc<Mutex<Vec<u8>>>,
     child: Child,
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PtyRun {
@@ -353,11 +348,12 @@ impl PtyRun {
             });
         }
         let child = command.spawn().expect("spawn pty command");
+        drop(command);
         drop(slave);
         let output = Arc::new(Mutex::new(Vec::new()));
         let reader = Arc::clone(&output);
         let mut reader_fd = master.try_clone().expect("pty reader");
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let mut buffer = [0u8; 8192];
             loop {
                 match reader_fd.read(&mut buffer) {
@@ -372,14 +368,15 @@ impl PtyRun {
             }
         });
         Self {
-            master,
+            master: Some(master),
             output,
             child,
+            reader: Some(handle),
         }
     }
 
     fn wait_for(&self, needle: &str) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let text =
                 String::from_utf8_lossy(&self.output.lock().expect("pty output")).into_owned();
@@ -394,10 +391,9 @@ impl PtyRun {
     }
 
     fn send(&mut self, bytes: &str) {
-        self.master
-            .write_all(bytes.as_bytes())
-            .expect("write to pty");
-        self.master.flush().expect("flush pty");
+        let master = self.master.as_mut().expect("pty master");
+        master.write_all(bytes.as_bytes()).expect("write to pty");
+        master.flush().expect("flush pty");
     }
 
     fn text(&self) -> String {
@@ -405,9 +401,47 @@ impl PtyRun {
     }
 
     fn finish(mut self) -> (std::process::ExitStatus, String) {
-        let status = self.child.wait().expect("wait for pty command");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().expect("poll pty command") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                self.master.take();
+                if let Some(handle) = self.reader.take() {
+                    let _ = handle.join();
+                }
+                panic!(
+                    "pty command timed out after 60s; captured output: {}",
+                    self.text()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // Close the master write handle and wait for the reader thread to
+        // drain all trailing PTY bytes before inspecting captured output
+        // (TESTB43-001).
+        self.master.take();
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
         let text = String::from_utf8_lossy(&self.output.lock().expect("pty output")).into_owned();
         (status, text)
+    }
+}
+
+impl Drop for PtyRun {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        self.master.take();
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -430,19 +464,12 @@ fn run_flow() {
     assert!(status.success(), "gnome-keyring-daemon failed to start");
     std::thread::sleep(Duration::from_millis(500));
 
-    let issuer = TestIssuer::start();
     let server_dir = private_tempdir();
-    let port = free_port();
     let config_path = server_dir.path().join("server.toml");
-    std::fs::write(
-        &config_path,
-        server_config(server_dir.path(), issuer.issuer(), port),
-    )
-    .expect("write server config");
+    std::fs::write(&config_path, server_config(server_dir.path())).expect("write server config");
     let server = TestServer::start(&config_path, server_dir);
     wait_until_ready(server.address);
-    let origin = format!("http://127.0.0.1:{port}");
-    assert_eq!(origin, format!("http://{}", server.address));
+    let origin = server.pin_origin(&config_path);
 
     let home = private_tempdir();
     let _daemon = start_daemon(home.path());
@@ -453,13 +480,12 @@ fn run_flow() {
     let eng_login = run(
         home.path(),
         &[
-            "login",
+            "connect",
+            &invite_link(&origin, "synthetic-subject"),
             "--profile",
             "eng",
-            "--origin",
-            &origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     let eng = envelope(&eng_login);
@@ -486,13 +512,12 @@ fn run_flow() {
     let ops_login = run(
         home.path(),
         &[
-            "login",
+            "connect",
+            &invite_link(&origin, "synthetic-subject"),
             "--profile",
             "ops",
-            "--origin",
-            &origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     let ops = envelope(&ops_login);
@@ -563,7 +588,7 @@ fn run_flow() {
     );
 
     // Invite ops to eng's private channel through the server admin route.
-    let admin_token = exchange_token(&issuer, &server, "synthetic-subject", "nonce-admin");
+    let admin_token = exchange_token(&server, "synthetic-subject");
     let (status, invitation) = post(
         server.address,
         &format!("/v1/channels/{eng_remote_id}/invitations"),
@@ -718,6 +743,17 @@ fn run_flow() {
         Some("ambiguous_channel")
     );
     assert_eq!(ambiguous.status.code(), Some(3));
+    // Two channels have the name here, and neither is only on this computer.
+    for command in ["start", "stop"] {
+        let local = run(home.path(), &["channel", command, "eng-remote", "--local"]);
+        assert_eq!(
+            envelope(&local)["error"]["code"].as_str(),
+            Some("unknown_channel")
+        );
+    }
+    let twice = ["eng-remote", "--local", "--profile", "ops"];
+    let refused = run(home.path(), &[&["channel", "stop"][..], &twice].concat());
+    assert_eq!(refused.status.code(), Some(2));
     ok(
         home.path(),
         &["channel", "stop", "eng-remote", "--profile", "ops"],
@@ -965,13 +1001,12 @@ fn run_flow() {
     let relogin = run(
         home.path(),
         &[
-            "login",
+            "connect",
+            &invite_link(&origin, "synthetic-subject"),
             "--profile",
             "eng",
-            "--origin",
-            &origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     let relogin_value = envelope(&relogin);
@@ -1002,22 +1037,17 @@ fn run_flow() {
             assert!(!text.contains(marker), "secret material leaked: {marker}");
         }
     }
-    let journal = std::fs::read(home.path().join("journal.sqlite")).expect("journal");
-    for marker in [
-        b"pqa_".as_slice(),
-        b"pqr_".as_slice(),
-        invite_secret.as_bytes(),
-        pty_secret.as_bytes(),
-    ] {
+    let journal = support::leak::stored(&home.path().join("journal.sqlite"));
+    for marker in ["pqa_", "pqr_", invite_secret.as_str(), pty_secret.as_str()] {
         assert!(
-            !contains(&journal, marker),
+            !journal.contains(marker),
             "journal contains secret material"
         );
     }
-    let database = std::fs::read(server.database()).expect("server database");
-    for marker in [invite_secret.as_bytes(), pty_secret.as_bytes()] {
+    let database = support::leak::stored(&server.database());
+    for marker in [invite_secret.as_str(), pty_secret.as_str()] {
         assert!(
-            !contains(&database, marker),
+            !database.contains(marker),
             "server database contains an invitation secret"
         );
     }

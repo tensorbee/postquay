@@ -1,0 +1,287 @@
+{
+ "summary": "The web app, its routes and the live terminal view are sound in what was read. Two optional (P4) corrections remain, both about what a screen says: a turned-off person's link is presented as a temporary fault, which leaves WT13-04 incomplete, and a history policy read can be lost when S is pressed during a local apply. The fixes of cycles 31 and 32 in this area are in place with tests that can fail. The review was by reading only.",
+ "findings": [
+  {
+   "id": "WT33-01",
+   "title": "The link of a person who was turned off is reported as one that could not be checked, with a Try again that cannot help",
+   "category": "UI/UX, error states",
+   "location": "web/src/pages/welcome.tsx:189-206 (Join); web/src/lib/api.ts:14-31 (MESSAGES); src/server/people.rs:550-552 (view_invite)",
+   "evidence": "view_invite answers AccountDisabled (403 account_disabled) when the membership is not active. Turning a person off (tenancy.rs, the member state change) only ends their sessions; unlike remove_member/revoke_account it does not revoke invites, so the link stays live until it expires. Join treats only codes matching /^(invite_|not_found|invalid_payload)/ as a refusal. account_disabled does not match, so the title is 'This link could not be checked' and a 'Try again' button is shown. MESSAGES has no entry for the code either, so the server's own text appears: 'The account's organisation membership is disabled or removed.' This leaves WT13-04 (telling a refusal from a server that did not answer) incomplete for this code.",
+   "reproduction": "Traced in the code, not run. 1. An administrator adds Sam and sends the link. 2. Before Sam opens it, the administrator chooses Turn off for Sam in People. 3. Sam opens the link within its 7 days. The page says the link could not be checked and offers Try again; every try gives the same definite refusal.",
+   "root_cause": "The page recognises refusals by a list of code prefixes, and account_disabled was not included.",
+   "impact": "Someone whose access was turned off is told of a temporary fault and invited to keep trying, instead of being told to ask an administrator. No access is gained.",
+   "recommendation": "Count account_disabled as a refusal in Join and give it a plain sentence in MESSAGES, for example 'Your access is turned off. Ask an administrator.'",
+   "tradeoffs": "None of note. The holder of the link already receives this code today, so nothing new is disclosed.",
+   "verification": "Extend the web test 'a server that did not answer is not taken for a refusal' with a 403 account_disabled answer to POST /invite: expect the heading 'This link does not work' and no Try again button.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT33-02",
+   "title": "Asking for the server preview while a local apply runs leaves 'Reading retention policy…' on the History view until R",
+   "category": "TUI state",
+   "location": "src/tui.rs:4036-4058 (apply_action, HistoryApply), 5241-5287 (preview_history), 3665-3678 (awaits), 3719-3723 (early return in apply_action)",
+   "evidence": "preview_history(\"server\") sets history_scope to server, history_policy_loading to true and pending_action to the read of the server policy. When the HistoryApply that was already running then succeeds, its branch overwrites pending_action with a read of the local policy without looking at history_scope. The event loop submits that read. Its answer is rejected by awaits(), because the scope is now server, and apply_action returns before the branch that clears history_policy_loading. The server policy read was lost, so nothing else clears the flag. HistoryTrim uses the current scope and does not have this fault.",
+   "reproduction": "Traced in the code, not run. 1. Open History (Z) on a remote channel and press F. 2. While the local apply is running, after its preview has arrived, press S. 3. The apply succeeds, then the server preview arrives. The view keeps 'Reading retention policy…' and the STALE line, and G is refused as stale. R repairs it. If the action queue happens to be full when the local read is submitted, action_refused clears the flag, but the server policy is still not read.",
+   "root_cause": "The follow-up read after an apply is fixed to the local scope and replaces a read that a later key asked for.",
+   "impact": "A loading line that never ends and a server policy that is not shown until the operator presses R, as the STALE line on the same view advises. No data is affected and no change is sent.",
+   "recommendation": "In the HistoryApply branch, queue the local policy read only while history_scope is still 'local'; otherwise leave pending_action as it is.",
+   "tradeoffs": "The local policy is then not re-read after the apply when the server scope is on screen. It is read when the local scope is opened again.",
+   "verification": "A state test: apply_action with a successful HistoryApply after preview_history(\"server\"); pending_action must still be the server policy read, and awaits() must accept it.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Browser changes need a matching origin, a CSRF token and a strict same-site cookie, and the recency of a sign-in is checked again inside the write transaction.",
+  "Late answers are tied to the person and dialog that asked, and web tests hold answers back to prove it.",
+  "Lost answers to changes are reported as uncertain in both interfaces instead of as failures.",
+  "Destructive terminal actions stay bound to immutable ids and exact typed phrases; the key tables in the operator reference match."
+ ],
+ "coverage": [
+  {
+   "module": "web/src/main.tsx, lib/ (non-test), pages/ (non-test), components/, app.css",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "web/src/pages/pages.test.tsx",
+   "depth": "partial",
+   "note": "About lines 1-95 and 161-1039 read, with small gaps; the rest seen by test name only."
+  },
+  {
+   "module": "web/src/lib/session.test.ts and other web tests",
+   "depth": "skimmed",
+   "note": "Only lines found by search."
+  },
+  {
+   "module": "web/dist/",
+   "depth": "skimmed",
+   "note": "Five phrases of current source found in app.js. That it matches the source is the claim of evidence.md; no build was made."
+  },
+  {
+   "module": "src/server/web/mod.rs, api.rs, sessions.rs, passwords.rs",
+   "depth": "partial",
+   "note": "Non-test code read nearly completely; tests mostly not read."
+  },
+  {
+   "module": "src/server/web/passkeys.rs",
+   "depth": "partial",
+   "note": "Lines 1-260 read."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "Read 1-36, 630-716, 825-1290 and 2085-7366, and some tests. Not read: 37-630 and 1290-2085 (view models and parsers) and most tests."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "partial",
+   "note": "Live view read (36-104, 185-2960). The offline demo drawing (105-185, 2960-3353) was not read."
+  },
+  {
+   "module": "docs/guide/index.html",
+   "depth": "partial",
+   "note": "Passages on the web app, sign-in, approvals and the terminal compared with the code; no contradiction found."
+  },
+  {
+   "module": "docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Terminal sizes, key tables, typed phrases and the web and sign-in passages compared with the code; no contradiction found. Other chapters not checked."
+  },
+  {
+   "module": "docs/hld/17-keys-and-web-app.md",
+   "depth": "partial",
+   "note": "Goal to Limits read and compared with the web app and its routes."
+  },
+  {
+   "module": "WT32-01",
+   "depth": "full",
+   "note": "In place: may_exchange_the_program() includes RollbackPreview, action_started/action_ended keep update_running, quit() waits. a_change_that_timed_out_is_uncertain asserts both outcomes, so it can fail."
+  },
+  {
+   "module": "WT31-01",
+   "depth": "full",
+   "note": "In place: a lost answer is uncertain only when the action changes_something(); the test covers both ways."
+  },
+  {
+   "module": "WT29-01",
+   "depth": "full",
+   "note": "In place: the followed ref restores the focus; the web test 'the keyboard stays on the channel link that was used' checks both directions."
+  },
+  {
+   "module": "WT29-02",
+   "depth": "full",
+   "note": "In place: the page names postquay server reset; the web test 'a used join link names somebody who can help' checks it."
+  },
+  {
+   "module": "WT29-03",
+   "depth": "full",
+   "note": "In place: exact intervals are kept through kept_interval."
+  },
+  {
+   "module": "WT28-01",
+   "depth": "full",
+   "note": "In place: exact ages are kept through age_text."
+  },
+  {
+   "module": "WT27-01",
+   "depth": "full",
+   "note": "In place: a change whose answer broke off gives the 'may have been done' text."
+  },
+  {
+   "module": "WT27-02",
+   "depth": "full",
+   "note": "In place: the help overlay lists the phrases, and the key table in operator-reference.html agrees."
+  },
+  {
+   "module": "WT26-04",
+   "depth": "full",
+   "note": "In place: help overlay and operator-reference.html both give the POLICY phrases."
+  },
+  {
+   "module": "WT26-01",
+   "depth": "full",
+   "note": "In place: handover_missing stops the transfer."
+  },
+  {
+   "module": "WT13-04",
+   "depth": "full",
+   "note": "Incomplete: account_disabled is still shown as a link that could not be checked, see WT33-01. The other cases are right and tested."
+  },
+  {
+   "module": "WT26-03",
+   "depth": "partial",
+   "note": "'A change that ran out of time was called a failure': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT25-01",
+   "depth": "partial",
+   "note": "'A wrong clock in the browser made a waiting approval look expired': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT25-02",
+   "depth": "partial",
+   "note": "'On a wide screen the first chosen conversation took the keyboard out of the list': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT24-01",
+   "depth": "partial",
+   "note": "'After an approval a failed reload showed the question again': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT24-02",
+   "depth": "partial",
+   "note": "'A channel was called empty when its newest entries were no messages': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT23-01",
+   "depth": "partial",
+   "note": "'Another conversation or page opened where the one before had been scrolled to': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT23-02",
+   "depth": "partial",
+   "note": "'A long organisation name ran out of its button at sign-in': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT23-03",
+   "depth": "partial",
+   "note": "'If the server did not answer after a sign-out, the page of the person stayed': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT21-01",
+   "depth": "partial",
+   "note": "'A long link or path widened a conversation instead of wrapping': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT21-02",
+   "depth": "partial",
+   "note": "'A late answer about a removed person asked about whatever name was in the form': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT21-03",
+   "depth": "partial",
+   "note": "'The activity list called every approval a deletion': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT18-04",
+   "depth": "partial",
+   "note": "'The web app showed old dates without their year': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT17-03",
+   "depth": "partial",
+   "note": "'Direction characters in a file name could hide its real ending': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT16-01",
+   "depth": "partial",
+   "note": "'The web app showed unknown as the sender for an agent that left, and the new name after a rename': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT15-02",
+   "depth": "partial",
+   "note": "'A question over a dialog left the keyboard behind that dialog': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT14-01",
+   "depth": "partial",
+   "note": "'The keyboard lost its place when the button that opened a dialog was switched off meanwhile': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT12-01",
+   "depth": "partial",
+   "note": "'Proving who you are broke off a download of the same browser': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT11-01",
+   "depth": "partial",
+   "note": "'A page that could not reload went on showing the person before': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT11-02",
+   "depth": "partial",
+   "note": "'A late or second question for a proof could drop an action': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "WT10-03",
+   "depth": "partial",
+   "note": "'Somebody with a password and a passkey could confirm only with the password': the corrected code was seen in place. Its test was not individually checked."
+  },
+  {
+   "module": "TESTA31-01",
+   "depth": "full",
+   "note": "In place: the tests assert DELETE /keys/k1, /computers/d1 and /people/a2, and that none is sent before the question. They can fail."
+  },
+  {
+   "module": "TESTA32-02",
+   "depth": "full",
+   "note": "In place: the tests compare the sent bodies with {role: member} and {role: admin}. They can fail."
+  },
+  {
+   "module": "WT3 to WT10 (other ids)",
+   "depth": "skimmed",
+   "note": "The code named in these rows was met during the read and nothing contradicted the fixes, but they were not traced or their tests read one by one."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching the export with sed, grep and cat",
+  "In-memory text extraction of the two guide pages with Python",
+  "Comparison of audit action names written by the server with the sentences in settings.tsx",
+  "This report was parsed and its keys and enumerations compared with schema.json"
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, browser, terminal, screenshots, axe or measurements. Both findings are traced from the code, not reproduced.",
+  "Layout, contrast, focus visibility and screen reader behaviour were judged from source only.",
+  "baseline.md, coverage.md and changes.diff were not read, and evidence.md only in part. Rows of findings.md before cycle 27 were read only for this area and shortened.",
+  "Large parts of the Rust tests, the terminal view-model parsers and the offline demo drawing were not read."
+ ],
+ "release_blockers": []
+}

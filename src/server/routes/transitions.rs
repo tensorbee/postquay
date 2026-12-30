@@ -11,6 +11,7 @@ use crate::server::context::AuthContext;
 use crate::server::duties::DutyInput;
 use crate::server::error::AuthError;
 use crate::server::http::writer_error_response;
+use crate::server::transitions;
 use crate::server::transitions::{ApplyInput, OverrideInput, PreviewInput};
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -125,8 +126,6 @@ fn parse_apply(value: &Value, channel_id: String) -> Result<ApplyInput, AuthErro
             "successor_agent_id",
             "work_ids",
             "duty_ids",
-            "lease_id",
-            "fencing",
         ],
     )?;
     Ok(ApplyInput {
@@ -136,11 +135,6 @@ fn parse_apply(value: &Value, channel_id: String) -> Result<ApplyInput, AuthErro
         action: text(object, "action")?,
         session_id: optional_text(object, "session_id")?,
         proposal_id: optional_text(object, "proposal_id")?,
-        lease_id: optional_text(object, "lease_id")?,
-        fencing: match object.get("fencing") {
-            None | Some(Value::Null) => None,
-            Some(value) => Some(value.as_i64().ok_or(AuthError::InvalidPayload)?),
-        },
         successor_agent_id: optional_text(object, "successor_agent_id")?,
         work_ids: uuid_list(object, "work_ids")?,
         duty_ids: uuid_list(object, "duty_ids")?,
@@ -206,6 +200,20 @@ pub async fn preview(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
+    if input.action == transitions::ACTION_LEAVE {
+        let readers = runtime.readers.clone();
+        let now = state.clock().now();
+        let result = tokio::task::spawn_blocking(move || {
+            let connection = readers.get().map_err(|_| AuthError::Internal)?;
+            transitions::leave_preview(&connection, &context, &input, now)
+        })
+        .await;
+        return match result {
+            Ok(Ok(outcome)) => Json(outcome).into_response(),
+            Ok(Err(error)) => error.into_response(),
+            Err(_) => AuthError::Internal.into_response(),
+        };
+    }
     let receiver = match runtime.writer.try_transition_preview(context, input) {
         Ok(receiver) => receiver,
         Err(error) => return writer_error_response(error),

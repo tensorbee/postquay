@@ -1,0 +1,200 @@
+{
+  "summary": "Repeat review of the web app, its server routes and the terminal interface. The four fixes of cycle 26 in this area were traced in the code. WT26-01 and WT26-02 are sound. WT26-03 leaves out one path: when the connection breaks after the success status of a change but within its answer, the page still says that the server did not answer, although the change was made. WT26-04 leaves the policy phrase out of the guide. Both are minor (P4). No other defect that needs a change was found by reading. Nothing was built or run.",
+  "findings": [
+    {
+      "id": "WT27-01",
+      "title": "A change whose successful answer breaks off is still reported as if the server never answered (WT26-03 is incomplete)",
+      "category": "UI, UX, usability and accessibility",
+      "location": "web/src/lib/api.ts, api(): `const value = await response.json().catch(() => null)` and `if (value === null) throw new ApiError('offline', OFFLINE)`",
+      "evidence": "WT26-03 gives UNKNOWN ('this may have been done. Reload the page and check before you try again.') when fetch itself rejects for a method other than GET, and for 408, 502 and 504 without an error code. The last branch of the same function does not look at the method. If response.ok is true and reading the body fails, json() rejects, the catch turns that into null, and the function throws OFFLINE ('The server did not answer. Check your connection.') for POST, PATCH and DELETE too. The code comment there says 'The connection broke within the answer.' On these routes a success status is sent only after the transaction was committed (write() and link_reply() in src/server/web/api.rs reply after writer.run returned Ok(Ok)). So in this branch the change is known to have been made. The test 'a change that was cut off is not called a failure' in web/src/lib/session.test.ts covers a rejected fetch and 408/502/504/500, but no successful status with an unreadable body. The committed web/dist/app.js is built from the same source.",
+      "reproduction": "By reading, not run. 1. An administrator submits Create key on the Computers page. 2. The server commits the key and sends status 200 with its headers. 3. The connection is lost before the JSON body is complete (a phone changes network, or a proxy resets the stream). 4. response.json() rejects, value is null, and the dialog shows 'The server did not answer. Check your connection.' 5. The person presses Create key again and a second key is made. The first stays active, and its secret was never shown. In a unit test: let fetch resolve to { ok: true, status: 200, json: () => Promise.reject(new TypeError()) } and call api('POST', '/keys', {}).",
+      "root_cause": "The distinction between a read and a change was added to the two other failure paths of api(), but not to the path for an unreadable successful answer.",
+      "impact": "Technical: only the message is wrong; stored data is consistent. User: they are told to check the connection, not that the change was made, and are likely to repeat it. A repeated POST /keys leaves an unused active script key; a repeated POST /people is refused with 'Someone here already has that name', and the link of the first one was never seen. Security: small, because the unseen key is listed and can be turned off, and nobody received its secret in full through the page. The window is short because these answers are small.",
+      "recommendation": "In that branch use the same choice as in the catch of fetch: `throw new ApiError('offline', method === 'GET' ? OFFLINE : UNKNOWN)`. Rebuild web/dist.",
+      "tradeoffs": "None of note. UNKNOWN says 'may have been done', which is slightly weaker than what is known here, but its advice to reload and check is right.",
+      "verification": "Extend 'a change that was cut off is not called a failure' with a status 200 whose json() rejects: POST must contain 'may have been done', GET must stay the OFFLINE text. The POST case fails on the present code. Then run the check that web/dist matches the source.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT27-02",
+      "title": "The guide still does not name the phrase that confirms a server retention policy (WT26-04 is incomplete)",
+      "category": "UI, UX, usability and accessibility",
+      "location": "docs/guide/operator-reference.html:524 (section 6.3, row Z History); src/ui.rs draw_help; src/tui.rs CoordForm::history_policy_phrase",
+      "evidence": "WT26-04 is recorded as 'Four typed words of the terminal were in no guide', fixed 'in the guide and the help'. The help overlay now lists ACCEPT, DECLINE, CANCEL and POLICY. The reference has the first three, but a search for POLICY in docs/guide/index.html and docs/guide/operator-reference.html finds nothing. The row for Z says 'G policy form; C cancel a job; confirm with TRIM <name> <id8> <count>'. For the server scope the form requires `POLICY <name> <id8> <days>` or `POLICY <name> <id8> REVOKE`. The help overlay shows the bare word POLICY, while it gives the full shape for ARCHIVE, RESTORE, PURGE and TRIM.",
+      "reproduction": "Open the operator reference, section 6.3, and look up how to confirm a server policy after Z, S, G. Only the TRIM phrase is given.",
+      "root_cause": "The guide was extended for the three answers to a proposal; the policy phrase was added only to the help overlay.",
+      "impact": "Small. The form itself shows the exact phrase once its fields are valid, so nobody is blocked. The reference is incomplete, and its row can be read as if TRIM confirmed the policy too. No security effect.",
+      "recommendation": "In the Z row write that G opens the policy form and that a server policy is confirmed with `POLICY <name> <id8> <days>` or `POLICY <name> <id8> REVOKE`, and that TRIM belongs to T. Give the same shape in the help overlay if it fits at 64x20.",
+      "tradeoffs": "Slightly longer table row; an added help line must still fit the smallest supported window.",
+      "verification": "Search the reference for POLICY and compare the shape with history_policy_phrase; if the help changes, view it at 64x20.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Changes made in the web app are checked again inside the write transaction (goes_on, still_recent, require_admin), so a sign-out or demotion that came first wins.",
+    "A page keeps the CSRF token of the sign-in it was loaded with, so it does not act for a person who signed in from another tab.",
+    "Message text, names and subjects are rendered as React text only; the page policy has no inline script and a fresh style nonce, and cookies are SameSite=Strict with __Host- under HTTPS.",
+    "The terminal matches every read and preview to the view it was asked from, and has one gate for changes that covers window size, a running action and an unsettled outcome.",
+    "The conversation states of the web app follow the same order of rules as derive_state in src/threads.rs."
+  ],
+  "coverage": [
+    {
+      "module": "WT26-01",
+      "depth": "full",
+      "note": "open_transfer_confirm drops the preview and the pending transfer and says 'Not offered' when the preview warns handover_missing. The server adds that warning for a new offer exactly when work or duties move without a valid reference, and acceptance then fails with handover_required (the exception needs an administrator override, which the terminal does not make). A role alone is still offered. The unit test asserts that no form opens; tests/tui_coordination.rs covers both cases. Tests read, not run."
+    },
+    {
+      "module": "WT26-02",
+      "depth": "full",
+      "note": "signedIn in main.tsx throws when refresh fails; every caller awaits it inside useAction.run, so the form shows it. The test looks for that text and would fail without the throw."
+    },
+    {
+      "module": "WT26-03",
+      "depth": "full",
+      "note": "Right for a rejected fetch and for 408, 502 and 504. Incomplete for a successful status with an unreadable body: WT27-01."
+    },
+    {
+      "module": "WT26-04",
+      "depth": "full",
+      "note": "The help overlay has all four words. The operator reference has ACCEPT, DECLINE and CANCEL, but POLICY is in neither guide file: WT27-02. The new sentence that only the coordinator role can be offered from the terminal matches the code."
+    },
+    {
+      "module": "WT25-01",
+      "depth": "full",
+      "note": "approval_json compares with the server clock and approve.tsx uses only `expired`."
+    },
+    {
+      "module": "WT25-02",
+      "depth": "full",
+      "note": "The focus effect in channels.tsx leaves the keyboard in the list while its button is visible."
+    },
+    {
+      "module": "WT24-01",
+      "depth": "full",
+      "note": "approve.tsx shows the answer of the approval through replace(), without a second request."
+    },
+    {
+      "module": "WT24-02",
+      "depth": "full",
+      "note": "The empty text depends on ready and hasEarlier."
+    },
+    {
+      "module": "WT23-01",
+      "depth": "full",
+      "note": "Layout effects reset the scroll position of the conversation and of the page."
+    },
+    {
+      "module": "WT23-03",
+      "depth": "full",
+      "note": "After SIGNED_OUT a failed refresh clears the state."
+    },
+    {
+      "module": "WT22-02",
+      "depth": "full",
+      "note": "CoordForm::step goes back for BackTab; the two-field form toggles."
+    },
+    {
+      "module": "WT21-02",
+      "depth": "full",
+      "note": "add() in people.tsx keeps the person it was called with."
+    },
+    {
+      "module": "web/src (application code)",
+      "depth": "full",
+      "note": "All files under lib, components and pages and main.tsx, except the drawing in logo.tsx."
+    },
+    {
+      "module": "web/src (tests)",
+      "depth": "partial",
+      "note": "session.test.ts in full, most of threads.test.ts, and selected tests of pages.test.tsx; the rest by name."
+    },
+    {
+      "module": "web/dist",
+      "depth": "skimmed",
+      "note": "Searched for the new texts and status codes of cycle 26, which are there. Not rebuilt or compared with the source."
+    },
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Routes, headers, page policy, origin and session checks, cookies, join script."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "All handlers and the live feed."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "partial",
+      "note": "Product code in full; its tests not read."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "partial",
+      "note": "Product code in full; its tests mostly not read."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "partial",
+      "note": "Product code in full; the test helper and tests not read."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "partial",
+      "note": "State, keys, forms, results, actions and main loop read. The parsers of service answers and most unit tests not read."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "partial",
+      "note": "Live drawing code read. The sample-data demo, and small parts of the header code, not read."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "partial",
+      "note": "Only the preview, accept and leave paths that decide about a handover message."
+    },
+    {
+      "module": "src/server/tenancy.rs",
+      "depth": "partial",
+      "note": "Only patch_member_if."
+    },
+    {
+      "module": "src/threads.rs",
+      "depth": "partial",
+      "note": "derive_state and derive_for, compared with web/src/lib/threads.ts."
+    },
+    {
+      "module": "docs/guide/index.html",
+      "depth": "partial",
+      "note": "Terminal, team, web app and command sections against the code; pictures not looked at."
+    },
+    {
+      "module": "docs/guide/operator-reference.html",
+      "depth": "partial",
+      "note": "Section 6 (terminal) and the lines about sign-in, browsers and handovers; the rest not checked."
+    }
+  ],
+  "checks_run": [
+    "Read and searched the source with sed, grep and small read-only Python scripts that print to the terminal",
+    "Followed WT26-01 from the key press through the service call to the server's preview and acceptance rules",
+    "Compared the three failure paths of api() with the test for WT26-03",
+    "Searched web/dist/app.js for the texts of the cycle 26 fixes",
+    "Checked that this report parses as JSON"
+  ],
+  "limitations": [
+    "Nothing was built or run: no Rust or web tests, browser, terminal session, axe, contrast or screen reader check. Statements about tests come from reading them.",
+    "WT27-01 was found and confirmed by reading; it was not reproduced in a browser.",
+    "Layout, contrast, zoom and narrow windows were judged from the code only.",
+    "That web/dist is the exact build of web/src was not verified; evidence.md claims it.",
+    "Windows was not considered."
+  ],
+  "release_blockers": []
+}

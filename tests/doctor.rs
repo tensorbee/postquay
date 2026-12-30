@@ -2,6 +2,9 @@
 //! disposable synthetic state. No credential, identity provider, server or real
 //! host is contacted. Every journal row is synthetic and disposable.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -33,8 +36,7 @@ struct TempHome {
 impl TempHome {
     fn new() -> Self {
         let id = Uuid::new_v4().to_string();
-        let path =
-            std::env::temp_dir().join(format!("pq-doctor-{}-{}", std::process::id(), &id[..8]));
+        let path = scratch::dir(format!("pq-doctor-{}-{}", std::process::id(), &id[..8]));
         Self { path }
     }
 }
@@ -115,7 +117,7 @@ impl ServiceGuard {
     }
 
     fn wait_ready(&self) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let output = run(&self.home, &["service", "status"]);
             if envelope(&output)["data"]["state"].as_str() == Some("running") {
@@ -130,7 +132,7 @@ impl ServiceGuard {
 
     fn stop(mut self) {
         let _ = run(&self.home, &["service", "stop"]);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
@@ -149,7 +151,7 @@ impl Drop for ServiceGuard {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = run(&self.home, &["service", "stop"]);
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 match self.child.try_wait() {
                     Ok(Some(_)) => return,
@@ -172,7 +174,7 @@ fn sha256_file(path: &Path) -> String {
 }
 
 fn user_version(path: &Path) -> i64 {
-    let connection = rusqlite::Connection::open(path).expect("journal");
+    let connection = open_db(path);
     connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version")
@@ -204,7 +206,7 @@ fn doctor_reports_a_healthy_install_without_writing() {
     let journal = home.join("journal.sqlite");
     let before_digest = sha256_file(&journal);
     let before_version = user_version(&journal);
-    let connection = rusqlite::Connection::open(&journal).expect("journal");
+    let connection = open_db(&journal);
     let before_profiles = count(&connection, "profiles");
     let before_channels = count(&connection, "channels");
     drop(connection);
@@ -221,7 +223,7 @@ fn doctor_reports_a_healthy_install_without_writing() {
     assert_eq!(value["data"]["ok"].as_bool(), Some(true));
     assert_eq!(value["data"]["status"].as_str(), Some("ok"));
     assert_eq!(value["data"]["version"].as_str(), Some("0.1.0"));
-    assert_eq!(value["data"]["schema_version"].as_i64(), Some(19));
+    assert_eq!(value["data"]["schema_version"].as_i64(), Some(22));
     assert_eq!(value["data"]["protocol_major"].as_u64(), Some(1));
     assert!(
         value["data"]["target"]
@@ -238,7 +240,7 @@ fn doctor_reports_a_healthy_install_without_writing() {
     assert!(
         check(&value, "journal")["detail"]
             .as_str()
-            .is_some_and(|detail| detail.contains("schema 19") && detail.contains("quick_check ok"))
+            .is_some_and(|detail| detail.contains("schema 22") && detail.contains("quick_check ok"))
     );
     assert_eq!(check(&value, "service")["status"].as_str(), Some("ok"));
     assert!(
@@ -259,7 +261,7 @@ fn doctor_reports_a_healthy_install_without_writing() {
     // Read-only proof: the journal bytes, version and row counts are unchanged.
     assert_eq!(sha256_file(&journal), before_digest);
     assert_eq!(user_version(&journal), before_version);
-    let connection = rusqlite::Connection::open(&journal).expect("journal");
+    let connection = open_db(&journal);
     assert_eq!(count(&connection, "profiles"), before_profiles);
     assert_eq!(count(&connection, "channels"), before_channels);
     drop(connection);
@@ -301,6 +303,34 @@ fn doctor_treats_a_missing_state_directory_as_a_fresh_install() {
         !home.exists(),
         "the doctor must not create the state directory"
     );
+}
+
+/// An update leaves its notes there before the service ever ran, and the next
+/// update asks the doctor whether the new release works.
+#[test]
+fn doctor_accepts_a_computer_that_was_only_updated() {
+    let home = home();
+    std::fs::create_dir_all(home.join("updates")).expect("updates");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(&home, private).expect("private");
+    }
+    std::fs::write(home.join("updates/health.json"), "{}").expect("health");
+    let output = run(&home, &["doctor", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    // Asked to pause before its first start.
+    for command in ["pause", "resume", "stop"] {
+        let _ = run(&home, &["service", command]);
+        let output = run(&home, &["doctor", "--json"]);
+        assert_eq!(output.status.code(), Some(0), "{command}: {output:?}");
+    }
+    assert!(home.join("lifecycle.json").exists());
+    // The service makes this folder, so its journal was lost.
+    std::fs::create_dir(home.join("spool")).expect("spool");
+    let output = run(&home, &["doctor", "--json"]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
 }
 
 #[test]
@@ -402,9 +432,9 @@ fn doctor_reports_older_and_newer_schemas_without_migrating() {
     let journal = home.join("journal.sqlite");
 
     {
-        let connection = rusqlite::Connection::open(&journal).expect("journal");
+        let connection = open_db(&journal);
         connection
-            .pragma_update(None, "user_version", 18)
+            .pragma_update(None, "user_version", 19)
             .expect("set user_version");
     }
     let older = run(&home, &["doctor", "--json"]);
@@ -420,12 +450,12 @@ fn doctor_reports_older_and_newer_schemas_without_migrating() {
         check(&value, "journal")["code"].as_str(),
         Some("unsupported_schema")
     );
-    assert_eq!(user_version(&journal), 18, "the doctor must never migrate");
+    assert_eq!(user_version(&journal), 19, "the doctor must never migrate");
 
     {
-        let connection = rusqlite::Connection::open(&journal).expect("journal");
+        let connection = open_db(&journal);
         connection
-            .pragma_update(None, "user_version", 20)
+            .pragma_update(None, "user_version", 23)
             .expect("set user_version");
     }
     let newer = run(&home, &["doctor", "--json"]);
@@ -434,7 +464,7 @@ fn doctor_reports_older_and_newer_schemas_without_migrating() {
         envelope(&newer)["error"]["code"].as_str(),
         Some("schema_newer")
     );
-    assert_eq!(user_version(&journal), 20);
+    assert_eq!(user_version(&journal), 23);
 }
 
 /// Seed a synthetic journal with unique markers in every place a diagnostic
@@ -769,4 +799,13 @@ fn doctor_reports_stopped_service_as_informational() {
             .as_str()
             .is_some_and(|detail| detail.contains("stopped") && detail.contains("informational"))
     );
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

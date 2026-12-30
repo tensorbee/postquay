@@ -1,16 +1,15 @@
 //! Integration tests for F-021 private invitations and team-open membership
 //! against the real `postquay serve` binary. Two synthetic organisations are
-//! bootstrapped from configuration and accounts sign in through the in-process
-//! OIDC issuer. No real provider, keyring, invitation or identity is used.
+//! bootstrapped from configuration and accounts sign in through one-use
+//! invites. No real provider, keyring, invitation or identity is used.
 
 mod support;
 
 use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, get, invite, post, private_tempdir, wait_until_ready,
 };
 
 const ORG_A: &str = "11111111-1111-4111-8111-111111111111";
@@ -19,24 +18,24 @@ const NAME_A: &str = "Synthetic A";
 const NAME_B: &str = "Synthetic B";
 const ORIGIN: &str = "https://comms.example.test";
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [
         OrganisationSeed {
             id: ORG_A,
             name: NAME_A,
-            bootstrap_subject: "subject-a",
+            admin: "subject-a",
         },
         OrganisationSeed {
             id: ORG_B,
             name: NAME_B,
-            bootstrap_subject: "subject-b",
+            admin: "subject-b",
         },
     ];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -46,34 +45,24 @@ fn start(issuer: &TestIssuer) -> TestServer {
 
 fn exchange(
     server: &TestServer,
-    issuer: &TestIssuer,
     subject: &str,
-    nonce: &str,
     organisation_id: Option<&str>,
     hostname: &str,
 ) -> (u16, Value) {
-    let token = issuer.browser_token(subject, nonce);
-    let mut body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
+    let body = json!({
+        "invite": invite(server.address, subject, organisation_id),
         "device": {"hostname_label": hostname, "platform": "linux"},
     });
-    if let Some(organisation_id) = organisation_id {
-        body["organisation_id"] = json!(organisation_id);
-    }
     post(server.address, "/v1/auth/exchange", &body, None)
 }
 
 fn exchange_ok(
     server: &TestServer,
-    issuer: &TestIssuer,
     subject: &str,
-    nonce: &str,
     organisation_id: Option<&str>,
     hostname: &str,
 ) -> Value {
-    let (status, body) = exchange(server, issuer, subject, nonce, organisation_id, hostname);
+    let (status, body) = exchange(server, subject, organisation_id, hostname);
     assert_eq!(status, 200, "exchange failed: {body}");
     body
 }
@@ -93,21 +82,14 @@ fn account(body: &Value) -> String {
 }
 
 /// An org A administrator adds a person by verified identity.
-fn add_member(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    admin_token: &str,
-    subject: &str,
-    role: &str,
-) -> String {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str, role: &str) -> String {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
         &json!({
             "role": role,
             "kind": "human",
-            "issuer": issuer.issuer(),
-            "subject": subject,
+            "name": subject,
         }),
         Some(admin_token),
     );
@@ -164,7 +146,7 @@ fn split_invite(invite: &str) -> (String, String) {
 }
 
 fn head(database: &std::path::Path, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(database).expect("open database");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT head_seq FROM channels WHERE channel_id = ?1",
@@ -175,7 +157,7 @@ fn head(database: &std::path::Path, channel_id: &str) -> i64 {
 }
 
 fn max_seq(database: &std::path::Path, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(database).expect("open database");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = ?1",
@@ -189,7 +171,7 @@ fn invitation_row(
     database: &std::path::Path,
     invite_id: &str,
 ) -> (String, String, Option<String>, Option<String>) {
-    let connection = rusqlite::Connection::open(database).expect("open database");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT state, secret_hash, consumed_by_account_id, consumed_agent_id
@@ -201,7 +183,7 @@ fn invitation_row(
 }
 
 fn agent_names(database: &std::path::Path, channel_id: &str) -> Vec<(String, Option<String>)> {
-    let connection = rusqlite::Connection::open(database).expect("open database");
+    let connection = support::server::open_db(database);
     let mut statement = connection
         .prepare(
             "SELECT name, retired_at FROM channel_agent_names WHERE channel_id = ?1 ORDER BY name",
@@ -217,7 +199,7 @@ fn agent_names(database: &std::path::Path, channel_id: &str) -> Vec<(String, Opt
 /// A's channel and B's membership: the sprint exit setup (R11).
 struct ExitSetup {
     server: TestServer,
-    issuer: TestIssuer,
+    a_account: String,
     a_token: String,
     b_token: String,
     channel_id: String,
@@ -227,12 +209,11 @@ struct ExitSetup {
 }
 
 fn exit_setup() -> ExitSetup {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b2", "member");
-    let b = exchange_ok(&server, &issuer, "subject-b2", "nonce-b2", None, "host-b");
+    add_member(&server, &a_token, "subject-b2", "member");
+    let b = exchange_ok(&server, "subject-b2", None, "host-b");
     let b_token = access(&b);
     let b_account = account(&b);
 
@@ -259,7 +240,7 @@ fn exit_setup() -> ExitSetup {
 
     ExitSetup {
         server,
-        issuer,
+        a_account: account(&a),
         a_token,
         b_token,
         channel_id,
@@ -299,6 +280,14 @@ fn private_channel_invitation_preview_redeem_and_reads() {
     assert_eq!(preview_body["channel_name"].as_str(), Some("pilot"));
     assert_eq!(preview_body["offered_agent"].as_str(), Some("builder"));
     assert_eq!(preview_body["history_policy"].as_str(), Some("from_join"));
+    let stored: String = support::server::open_db(server.database())
+        .query_row(
+            "SELECT expires_at FROM invitations WHERE invite_id = ?1",
+            [&setup.invite_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(preview_body["expires_at"].as_str(), Some(stored.as_str()));
     // channel_created seq 1, invitation_created seq 2, so the join is seq 3.
     assert_eq!(preview_body["visible_from_seq"].as_u64(), Some(3));
     assert_eq!(head(&server.database(), &setup.channel_id), 2);
@@ -414,15 +403,8 @@ fn private_channel_invitation_preview_redeem_and_reads() {
     );
 
     // Another account cannot reuse the invite.
-    add_member(server, &setup.issuer, &setup.a_token, "subject-c", "member");
-    let c = exchange_ok(
-        server,
-        &setup.issuer,
-        "subject-c",
-        "nonce-c",
-        None,
-        "host-c",
-    );
+    add_member(server, &setup.a_token, "subject-c", "member");
+    let c = exchange_ok(server, "subject-c", None, "host-c");
     let c_token = access(&c);
     let (status, body) = redeem(server, &c_token, &setup.invite_id, &setup.secret);
     assert_eq!(status, 410, "{body}");
@@ -444,14 +426,13 @@ fn private_channel_invitation_preview_redeem_and_reads() {
 
 #[test]
 fn a_wrong_account_is_refused_without_consuming_the_invite() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b2", "member");
-    add_member(&server, &issuer, &a_token, "subject-c", "member");
-    let b = exchange_ok(&server, &issuer, "subject-b2", "nonce-b2", None, "host-b");
-    let c = exchange_ok(&server, &issuer, "subject-c", "nonce-c", None, "host-c");
+    add_member(&server, &a_token, "subject-b2", "member");
+    add_member(&server, &a_token, "subject-c", "member");
+    let b = exchange_ok(&server, "subject-b2", None, "host-b");
+    let c = exchange_ok(&server, "subject-c", None, "host-c");
     let b_token = access(&b);
     let c_token = access(&c);
     let b_account = account(&b);
@@ -497,14 +478,13 @@ fn a_wrong_account_is_refused_without_consuming_the_invite() {
 
 #[test]
 fn team_open_join_is_idempotent_and_private_channels_refuse() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b2", "member");
-    add_member(&server, &issuer, &a_token, "subject-c", "member");
-    let b = exchange_ok(&server, &issuer, "subject-b2", "nonce-b2", None, "host-b");
-    let c = exchange_ok(&server, &issuer, "subject-c", "nonce-c", None, "host-c");
+    add_member(&server, &a_token, "subject-b2", "member");
+    add_member(&server, &a_token, "subject-c", "member");
+    let b = exchange_ok(&server, "subject-b2", None, "host-b");
+    let c = exchange_ok(&server, "subject-c", None, "host-c");
     let b_token = access(&b);
     let c_token = access(&c);
 
@@ -583,22 +563,24 @@ fn team_open_join_is_idempotent_and_private_channels_refuse() {
 
 #[test]
 fn duplicate_names_have_exactly_one_winner() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b2", "member");
-    add_member(&server, &issuer, &a_token, "subject-c", "member");
-    let b = exchange_ok(&server, &issuer, "subject-b2", "nonce-b2", None, "host-b");
-    let c = exchange_ok(&server, &issuer, "subject-c", "nonce-c", None, "host-c");
+    add_member(&server, &a_token, "subject-b2", "member");
+    add_member(&server, &a_token, "subject-c", "member");
+    let b = exchange_ok(&server, "subject-b2", None, "host-b");
+    let c = exchange_ok(&server, "subject-c", None, "host-c");
     let b_token = access(&b);
     let c_token = access(&c);
     let address = server.address;
 
     // Two concurrent channel creations with the same (org, name).
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let first = {
         let token = a_token.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
         std::thread::spawn(move || {
+            barrier.wait();
             post(
                 address,
                 "/v1/channels",
@@ -609,7 +591,9 @@ fn duplicate_names_have_exactly_one_winner() {
     };
     let second = {
         let token = b_token.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
         std::thread::spawn(move || {
+            barrier.wait();
             post(
                 address,
                 "/v1/channels",
@@ -633,10 +617,13 @@ fn duplicate_names_have_exactly_one_winner() {
         &json!({"name": "open-race", "agent": "infra", "visibility": "team_open"}),
     );
     let open_id = open["channel_id"].as_str().expect("channel id").to_owned();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let first = {
         let token = b_token.clone();
         let path = format!("/v1/channels/{open_id}/join");
+        let barrier = std::sync::Arc::clone(&barrier);
         std::thread::spawn(move || {
+            barrier.wait();
             post(
                 address,
                 &path,
@@ -648,7 +635,9 @@ fn duplicate_names_have_exactly_one_winner() {
     let second = {
         let token = c_token.clone();
         let path = format!("/v1/channels/{open_id}/join");
+        let barrier = std::sync::Arc::clone(&barrier);
         std::thread::spawn(move || {
+            barrier.wait();
             post(
                 address,
                 &path,
@@ -677,11 +666,14 @@ fn duplicate_names_have_exactly_one_winner() {
         .to_owned();
     let b_account = account(&b);
     let c_account = account(&c);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let first = {
         let token = a_token.clone();
         let path = format!("/v1/channels/{private_id}/invitations");
         let intended = b_account.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
         std::thread::spawn(move || {
+            barrier.wait();
             post(
                 address,
                 &path,
@@ -694,7 +686,9 @@ fn duplicate_names_have_exactly_one_winner() {
         let token = a_token.clone();
         let path = format!("/v1/channels/{private_id}/invitations");
         let intended = c_account.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
         std::thread::spawn(move || {
+            barrier.wait();
             post(
                 address,
                 &path,
@@ -734,14 +728,7 @@ fn cross_tenant_lookups_are_uniform_404_and_the_exit_scenario_holds() {
     }
 
     // An account in the other organisation gets the same 404 as a random ID.
-    let d = exchange_ok(
-        server,
-        &setup.issuer,
-        "subject-b",
-        "nonce-d",
-        None,
-        "host-d",
-    );
+    let d = exchange_ok(server, "subject-b", None, "host-d");
     let d_token = access(&d);
     let random = "00000000-0000-4000-8000-0000000000aa";
     for (real, missing) in [
@@ -800,20 +787,12 @@ fn cross_tenant_lookups_are_uniform_404_and_the_exit_scenario_holds() {
         &json!({
             "role": "member",
             "kind": "human",
-            "issuer": setup.issuer.issuer(),
-            "subject": "subject-a",
+            "account_id": setup.a_account,
         }),
         Some(&d_token),
     );
     assert_eq!(status, 201, "add A's account to B: {added}");
-    let a_in_b = exchange_ok(
-        server,
-        &setup.issuer,
-        "subject-a",
-        "nonce-a-b",
-        Some(ORG_B),
-        "host-a-b",
-    );
+    let a_in_b = exchange_ok(server, "subject-a", Some(ORG_B), "host-a-b");
     let a_in_b_token = access(&a_in_b);
     for path in [
         format!("/v1/channels/{}", setup.channel_id),
@@ -832,23 +811,14 @@ fn cross_tenant_lookups_are_uniform_404_and_the_exit_scenario_holds() {
         "B lists none of A's channels for the same account"
     );
 
-    // No file endpoint exists in S03, so a different organisation can reach no
-    // file: the route is simply absent.
-    let (status, _) = get(
-        server.address,
-        &format!("/v1/channels/{}/files", setup.channel_id),
-        Some(&d_token),
-    );
-    assert_eq!(status, 404, "no file endpoint exists in S03");
-
+    // Files: see `another_organisation_reaches_no_file` in server_uploads.rs.
     let _ = setup.server.stop_gracefully();
 }
 
 #[test]
 fn operation_ids_replay_and_conflict() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
 
     let body = json!({"name": "idempotent", "agent": "infra", "operation_id": "create-1"});
@@ -874,12 +844,11 @@ fn operation_ids_replay_and_conflict() {
 
 #[test]
 fn channels_and_retired_names_survive_a_restart() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b2", "member");
-    let b = exchange_ok(&server, &issuer, "subject-b2", "nonce-b2", None, "host-b");
+    add_member(&server, &a_token, "subject-b2", "member");
+    let b = exchange_ok(&server, "subject-b2", None, "host-b");
     let b_token = access(&b);
     let b_account = account(&b);
 
@@ -911,8 +880,7 @@ fn channels_and_retired_names_survive_a_restart() {
         let _ = (status, stderr);
     }
     {
-        let connection =
-            rusqlite::Connection::open(directory.path().join("server.sqlite3")).expect("open");
+        let connection = support::server::open_db(directory.path().join("server.sqlite3"));
         connection
             .execute(
                 "UPDATE channel_agent_names SET retired_at = '2026-01-01T00:00:00Z'
@@ -935,8 +903,8 @@ fn channels_and_retired_names_survive_a_restart() {
     assert_eq!(head(&server.database(), &channel_id), 3);
 
     // A retired name cannot be reserved again.
-    add_member(&server, &issuer, &a_token, "subject-c", "member");
-    let c = exchange_ok(&server, &issuer, "subject-c", "nonce-c", None, "host-c");
+    add_member(&server, &a_token, "subject-c", "member");
+    let c = exchange_ok(&server, "subject-c", None, "host-c");
     let c_account = account(&c);
     let (status, body) = create_invitation(&server, &a_token, &channel_id, &c_account, "builder");
     assert_eq!(status, 409, "{body}");
@@ -974,6 +942,14 @@ fn invitation_secrets_never_appear_in_logs_or_the_database() {
     assert!(listed["invitations"][0].get("secret").is_none());
     assert!(listed["invitations"][0].get("secret_hash").is_none());
 
+    // The two requests that carry it, by the wrong person and by the right one.
+    for ask in [preview, redeem] {
+        let (status, body) = ask(&server, &setup.a_token, &setup.invite_id, &secret);
+        assert_eq!(status, 403, "{body}");
+        let (status, body) = ask(&server, &setup.b_token, &setup.invite_id, &secret);
+        assert_eq!(status, 200, "{body}");
+    }
+
     let (status, stderr, directory) = server.stop_keep_directory();
     #[cfg(unix)]
     {
@@ -984,6 +960,7 @@ fn invitation_secrets_never_appear_in_logs_or_the_database() {
     {
         let _ = status;
     }
+    assert!(!stderr.is_empty(), "there is a log to look at");
     assert!(
         !stderr.contains(&secret),
         "logs never carry the invite secret"
@@ -1004,7 +981,7 @@ fn invitation_secrets_never_appear_in_logs_or_the_database() {
     );
     assert!(!wal_text.contains(&secret), "the WAL stores only the hash");
 
-    let connection = rusqlite::Connection::open(&database).expect("open database");
+    let connection = support::server::open_db(&database);
     let payloads: String = connection
         .query_row(
             "SELECT group_concat(payload) FROM events WHERE channel_id = ?1",

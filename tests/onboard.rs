@@ -1,0 +1,811 @@
+//! The commands a new person types: `connect`, `here`, `run` and `web`.
+//!
+//! The test runs the real client and server inside a disposable Secret Service
+//! and home, so it is Linux-only; no real keyring, browser or agent is used.
+
+#![cfg(target_os = "linux")]
+
+mod support;
+#[path = "support/terminal.rs"]
+mod terminal;
+
+use serde_json::Value;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use support::server::{
+    OrganisationSeed, TestServer, config_text, invite_link, operator, private_tempdir,
+    wait_until_ready,
+};
+
+const MARKER: &str = "POSTQUAY_ONBOARD_INNER";
+const ORG: &str = "00000000-0000-4000-8000-0000000000a1";
+
+/// Run the named test again inside a private keyring. True means we are inside.
+fn inside_disposable_keyring(test: &str) -> bool {
+    if std::env::var_os(MARKER).is_some() {
+        return true;
+    }
+    let present = |tool: &str| {
+        Command::new(tool)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    };
+    if !present("dbus-run-session") || !present("gnome-keyring-daemon") {
+        crate::support::skip::no_secret_service();
+        return false;
+    }
+    let temp = private_tempdir();
+    let folder = |name: &str| {
+        let path = temp.path().join(name);
+        fs::create_dir(&path).expect("folder");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
+        path
+    };
+    let status = Command::new("dbus-run-session")
+        .arg("--")
+        .arg(std::env::current_exe().expect("test binary"))
+        .args([test, "--exact", "--nocapture"])
+        .env(MARKER, "1")
+        .env("HOME", temp.path())
+        .env("XDG_RUNTIME_DIR", folder("run"))
+        .env("XDG_DATA_HOME", folder("data"))
+        .env("XDG_CONFIG_HOME", folder("config"))
+        .env("XDG_CACHE_HOME", folder("cache"))
+        .env_remove("POSTQUAY_HOME")
+        .status()
+        .expect("run dbus-run-session");
+    assert!(status.success(), "the inner test failed");
+    false
+}
+
+fn unlock_keyring() {
+    let mut keyring = Command::new("gnome-keyring-daemon")
+        .args(["--unlock", "--components=secrets"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the keyring");
+    keyring
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"synthetic-unlock\n")
+        .expect("unlock");
+    assert!(keyring.wait().expect("keyring").success());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+}
+
+fn start_server() -> (TestServer, String) {
+    start_server_for(&[OrganisationSeed {
+        id: ORG,
+        name: "Acme Tools",
+        admin: "sam",
+    }])
+}
+
+fn start_server_for(seeds: &[OrganisationSeed]) -> (TestServer, String) {
+    let directory = private_tempdir();
+    let config = directory.path().join("server.toml");
+    fs::write(&config, config_text(directory.path(), "127.0.0.1:0", seeds)).expect("config");
+    let server = TestServer::start(&config, directory);
+    wait_until_ready(server.address);
+    let origin = format!("http://{}", server.address);
+    (server, origin)
+}
+
+struct Computer {
+    home: tempfile::TempDir,
+    folder: tempfile::TempDir,
+}
+
+impl Computer {
+    fn new() -> Self {
+        Self {
+            home: private_tempdir(),
+            folder: private_tempdir(),
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_in(self.folder.path(), args, "")
+    }
+
+    fn run_in(&self, folder: &Path, args: &[&str], input: &str) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(args)
+            .current_dir(folder)
+            .env("POSTQUAY_HOME", self.home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run postquay");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .or_else(|error| match error.kind() {
+                // The command refused its arguments without reading its input.
+                std::io::ErrorKind::BrokenPipe => Ok(()),
+                _ => Err(error),
+            })
+            .expect("write stdin");
+        child.wait_with_output().expect("wait")
+    }
+}
+
+impl Computer {
+    /// Run one agent command as the agent set up in this folder.
+    fn agent(&self, args: &[&str], input: &str) -> Value {
+        let mut full = vec!["run", env!("CARGO_BIN_EXE_postquay"), "agent"];
+        full.extend(args);
+        full.push("--json");
+        let output = text(&self.run_in(self.folder.path(), &full, input));
+        serde_json::from_str::<Value>(&output).expect("an envelope")["data"].clone()
+    }
+}
+
+fn profiles(computer: &Computer) -> Vec<Value> {
+    let listed = text(&computer.run(&["profile", "list", "--all", "--json"]));
+    let listed: Value = serde_json::from_str(&listed).expect("profiles");
+    listed["data"]["profiles"]
+        .as_array()
+        .expect("profiles")
+        .clone()
+}
+
+impl Drop for Computer {
+    fn drop(&mut self) {
+        let lock_path = self.home.path().join("service.lock");
+        let lock_free = || {
+            if !lock_path.exists() {
+                return true;
+            }
+            let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            else {
+                return true;
+            };
+            file.try_lock().is_ok()
+        };
+        let _ = Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["service", "stop"])
+            .env("POSTQUAY_HOME", self.home.path())
+            .output();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !lock_free() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+}
+
+fn text(output: &Output) -> String {
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text
+}
+
+fn error_code(output: &Output) -> String {
+    let value: Value = serde_json::from_slice(&output.stdout).expect("an error envelope");
+    value["error"]["code"].as_str().expect("code").to_owned()
+}
+
+#[test]
+fn a_new_person_needs_one_link_and_two_commands() {
+    if !inside_disposable_keyring("a_new_person_needs_one_link_and_two_commands") {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+
+    // One link connects the computer, with no service or profile set up first.
+    let sam = Computer::new();
+    let link = invite_link(&origin, "sam");
+    let connected = text(&sam.run(&["connect", &link, "--yes"]));
+    assert!(connected.contains("Acme Tools"), "{connected}");
+    let used = sam.run(&["connect", &link, "--yes", "--json"]);
+    assert_eq!(error_code(&used), "invite_consumed");
+
+    // One command sets up a folder, and running it again changes nothing.
+    let ready = text(&sam.run(&["here", "--channel", "checkout", "--agent", "web", "--yes"]));
+    assert!(
+        ready.contains("Ready: agent web in channel checkout."),
+        "{ready}"
+    );
+    let again = text(&sam.run(&["here", "--yes"]));
+    assert!(again.contains("already set up"), "{again}");
+    assert!(again.contains("postquay run claude"), "{again}");
+    text(&sam.run(&["channel", "stop", "checkout"]));
+    let stopped = text(&sam.run(&["here", "--yes"]));
+    let start = stopped
+        .split_once("Start it with: postquay ")
+        .expect("how to start it")
+        .1;
+    assert!(!stopped.contains("postquay run claude"), "{stopped}");
+    text(&sam.run(&start.split_whitespace().collect::<Vec<_>>()));
+    let again = text(&sam.run(&["here", "--yes"]));
+    assert!(again.contains("postquay run claude"), "{again}");
+
+    // The agent starts with its own identity and its output is left alone.
+    let echoed = text(&sam.run(&["run", "sh", "-c", "echo started"]));
+    assert_eq!(echoed.trim(), "started");
+    let context = text(&sam.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "context",
+        "--json",
+    ]));
+    assert!(context.contains("\"checkout\""), "{context}");
+
+    let missing = sam.run(&["run", "no-such-program", "--json"]);
+    assert_eq!(error_code(&missing), "session_launch_failed");
+    let told = String::from_utf8_lossy(&missing.stdout);
+    assert!(
+        told.contains("no-such-program could not be found"),
+        "{told}"
+    );
+
+    // It starts where the person is, not at the top of the project.
+    let inner = sam.folder.path().join("inner");
+    fs::create_dir(&inner).expect("folder");
+    let place = text(&sam.run_in(&inner, &["run", "pwd"], ""));
+    assert!(place.trim().ends_with("/inner"), "{place}");
+
+    // A second person joins the same channel by name.
+    let maya = Computer::new();
+    text(&maya.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    text(&maya.run(&["here", "--channel", "checkout", "--agent", "api", "--yes"]));
+    // One person has one agent per shared channel, and the refusal says so.
+    let other = private_tempdir();
+    let refused = maya.run_in(
+        other.path(),
+        &["here", "--channel", "checkout", "--agent", "docs", "--yes"],
+        "",
+    );
+    assert_eq!(error_code(&refused), "one_agent_per_channel");
+    // An agent name someone else has is made unique instead of failing.
+    let lee = Computer::new();
+    text(&lee.run(&["connect", &invite_link(&origin, "lee"), "--yes"]));
+    let ready = text(&lee.run(&["here", "--channel", "checkout", "--agent", "web", "--yes"]));
+    assert!(ready.contains("agent web-"), "{ready}");
+
+    // The browser link carries its code after `#`, so no server log sees it.
+    let web = text(&sam.run(&["web", "--print"]));
+    // It points at the address people use, from the server's settings.
+    assert!(
+        web.starts_with("https://comms.example.test/sign-in#"),
+        "{web}"
+    );
+
+    // The same name can be a channel only on this computer.
+    let local = private_tempdir();
+    let set_up = [
+        "here",
+        "--local",
+        "--channel",
+        "checkout",
+        "--agent",
+        "notes",
+        "--yes",
+    ];
+    text(&sam.run_in(local.path(), &set_up, ""));
+    let shown = text(&sam.run_in(local.path(), &["here", "--yes"], ""));
+    assert!(shown.contains("only on this computer"), "{shown}");
+    // Another agent there does not bring the channel to the server.
+    let renamed = ["here", "--agent", "drafts", "--yes"];
+    let ready = text(&sam.run_in(local.path(), &renamed, ""));
+    assert!(
+        ready.contains("agent drafts in channel checkout"),
+        "{ready}"
+    );
+    assert!(ready.contains("only on this computer"), "{ready}");
+
+    // Naming another channel moves the folder instead of giving it two.
+    text(&sam.run(&["here", "--channel", "billing", "--agent", "web", "--yes"]));
+    let folder = text(&sam.run(&["here", "--yes"]));
+    assert!(folder.contains("in channel billing."), "{folder}");
+    text(&sam.run(&["here", "--channel", "checkout", "--agent", "web", "--yes"]));
+    let folder = text(&sam.run(&["here", "--yes"]));
+    assert!(folder.contains("in channel checkout."), "{folder}");
+
+    // A folder inside one that is set up can be a project of its own.
+    let inside = sam.folder.path().join("inside");
+    fs::create_dir(&inside).expect("folder");
+    let ready = text(&sam.run_in(&inside, &["here", "--yes"], ""));
+    assert!(ready.contains("in channel inside."), "{ready}");
+
+    // A folder whose name is not text is refused. It must not pass for the one
+    // that has the replacement character there.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let twin = sam.folder.path().join("caf\u{fffd}");
+        fs::create_dir(&twin).expect("folder");
+        text(&sam.run_in(&twin, &["here", "--yes"], ""));
+        let odd = std::ffi::OsStr::from_bytes(b"caf\xff");
+        let odd = sam.folder.path().join(odd);
+        fs::create_dir(&odd).expect("folder");
+        for command in [&["run", "pwd"][..], &["here", "--yes"]] {
+            let refused = sam.run_in(&odd, command, "");
+            assert_eq!(error_code(&refused), "invalid_path", "{command:?}");
+        }
+    }
+
+    // A computer the server disconnected says so, and a new link brings the
+    // same profile and folders back.
+    let before = profiles(&maya);
+    let come_back = || {
+        let link = operator(server.address, &["invite", "maya", "--restore"]);
+        let code = link["link"]
+            .as_str()
+            .and_then(|link| link.rsplit('/').next())
+            .expect("code");
+        text(&maya.run(&["connect", &format!("{origin}/join/{code}"), "--yes"]));
+    };
+    // Removed and brought back before the computer noticed.
+    operator(server.address, &["remove", "maya"]);
+    come_back();
+    assert_eq!(profiles(&maya).len(), 1);
+    operator(server.address, &["remove", "maya"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while profiles(&maya)[0]["observed_state"] != "reauth_required" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            profiles(&maya)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    for folder in [other.path(), maya.folder.path()] {
+        let refused = maya.run_in(folder, &["here", "--yes"], "");
+        assert_eq!(error_code(&refused), "reauth_required");
+    }
+    assert_eq!(
+        error_code(&maya.run(&["web", "--print"])),
+        "reauth_required"
+    );
+    come_back();
+    let after = profiles(&maya);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["profile_id"], before[0]["profile_id"]);
+    assert_eq!(after[0]["observed_state"], "connected");
+    let folder = text(&maya.run(&["here", "--yes"]));
+    assert!(folder.contains("in channel checkout."), "{folder}");
+
+    // A script signs in with a key on standard input, never on the command line.
+    let key = operator(
+        server.address,
+        &["key", "create", "--user", "sam", "--label", "nightly"],
+    );
+    let script = Computer::new();
+    let output = script.run_in(
+        script.folder.path(),
+        &["connect", "--key-stdin", "--origin", &origin, "--yes"],
+        key["key"].as_str().expect("key"),
+    );
+    text(&output);
+
+    // A private channel is made first, and then a folder is connected to it.
+    text(&sam.run(&[
+        "channel",
+        "create",
+        "secrets",
+        "--profile",
+        after[0]["name"].as_str().expect("profile"),
+        "--agent",
+        "api",
+    ]));
+    let private = private_tempdir();
+    let connect = ["here", "--channel", "secrets", "--agent", "api", "--yes"];
+    let ready = text(&sam.run_in(private.path(), &connect, ""));
+    assert!(ready.contains("agent api in channel secrets"), "{ready}");
+    text(&sam.run_in(private.path(), &["run", "true"], ""));
+
+    // A folder nobody set up says what to do.
+    let empty = private_tempdir();
+    let refused = sam.run_in(empty.path(), &["run", "true"], "");
+    assert!(!refused.status.success());
+    let shown = String::from_utf8_lossy(&refused.stdout).into_owned()
+        + &String::from_utf8_lossy(&refused.stderr);
+    assert!(shown.contains("postquay here"), "{shown}");
+}
+
+/// Files travel with a message to another person's computer: both people see
+/// the list, and the bytes arrive when the agent asks for them.
+#[test]
+fn files_sent_to_another_computer_arrive() {
+    if !inside_disposable_keyring("files_sent_to_another_computer_arrive") {
+        return;
+    }
+    unlock_keyring();
+    let (_server, origin) = start_server();
+    let sam = Computer::new();
+    let maya = Computer::new();
+    for (computer, person, agent) in [(&sam, "sam", "web"), (&maya, "maya", "api")] {
+        text(&computer.run(&["connect", &invite_link(&origin, person), "--yes"]));
+        text(&computer.run(&["here", "--channel", "checkout", "--agent", agent, "--yes"]));
+    }
+
+    let files = [
+        ("notes.txt", "synthetic notes"),
+        ("table.csv", "a,b\n1,2\n"),
+    ];
+    for (name, content) in files {
+        fs::write(sam.folder.path().join(name), content).expect("file");
+    }
+    let question = serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "to": "api",
+        "kind": "question",
+        "subject": "synthetic",
+        "body": "synthetic question",
+    });
+    let sent = sam.agent(
+        &[
+            "send",
+            "--stdin",
+            "--attach",
+            "notes.txt",
+            "--attach",
+            "table.csv",
+        ],
+        &question.to_string(),
+    );
+    let id = sent["message_id"].as_str().expect("message id");
+    let operation = question["operation_id"].as_str().expect("operation");
+    // The send returns while the files are still uploading.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let receipt = sam.agent(&["receipt", operation], "");
+        if receipt["state"] == "accepted" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{receipt}");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+
+    for computer in [&sam, &maya] {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let listed = loop {
+            let output = computer.run(&[
+                "run",
+                env!("CARGO_BIN_EXE_postquay"),
+                "agent",
+                "thread",
+                id,
+                "--json",
+            ]);
+            let thread: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+            if let Some(message) = thread["data"]["messages"].get(0) {
+                break message["attachments"].clone();
+            }
+            assert!(std::time::Instant::now() < deadline, "{thread}");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
+        let names: Vec<_> = listed
+            .as_array()
+            .expect("a file list")
+            .iter()
+            .map(|file| file["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, ["notes.txt", "table.csv"], "{listed}");
+    }
+
+    for (index, (_, content)) in files.iter().enumerate() {
+        let file = (index + 1).to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let path = loop {
+            let file = maya.agent(&["attachment", id, &file], "");
+            if file["state"] == "verified" {
+                break file["path"].as_str().expect("path").to_owned();
+            }
+            assert!(std::time::Instant::now() < deadline, "{file}");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
+        assert_eq!(&fs::read_to_string(path).expect("the file"), content);
+    }
+}
+
+/// Leaving a channel is not for ever, and the folder is set up as before.
+#[test]
+fn a_person_who_left_a_channel_can_join_it_again() {
+    if !inside_disposable_keyring("a_person_who_left_a_channel_can_join_it_again") {
+        return;
+    }
+    unlock_keyring();
+    let (_server, origin) = start_server();
+    let [sam, maya] = ["sam", "maya"].map(|name| {
+        let computer = Computer::new();
+        text(&computer.run(&["connect", &invite_link(&origin, name), "--yes"]));
+        computer
+    });
+    text(&sam.run(&["here", "--channel", "checkout", "--agent", "web", "--yes"]));
+    let set_up = ["here", "--channel", "checkout", "--agent", "api", "--yes"];
+    text(&maya.run(&set_up));
+    let profile = profiles(&maya)[0]["name"]
+        .as_str()
+        .expect("profile")
+        .to_owned();
+    let leave = ["channel", "account-leave", "--profile", &profile];
+    text(&maya.run(&[&leave[..], &["--channel", "checkout", "--yes"]].concat()));
+    let left = text(&maya.run(&["here", "--yes"]));
+    assert!(left.contains("no longer in that channel"), "{left}");
+    assert!(left.contains("postquay here --channel checkout"), "{left}");
+
+    // The name of the agent that left stays taken, so this is another agent.
+    let ready = text(&maya.run(&set_up));
+    assert!(ready.contains("Ready: agent api-"), "{ready}");
+    let context = maya.agent(&["context"], "");
+    let sent = serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "to": "web",
+        "kind": "question",
+        "subject": "back",
+        "body": "synthetic",
+    });
+    let sent = maya.agent(&["send", "--stdin"], &sent.to_string());
+    assert!(sent["message_id"].is_string(), "{context} {sent}");
+
+    // Whoever runs the channel finds out what an override would move, and
+    // confirms it with the phrase from the answer.
+    let profile = profiles(&sam)[0]["name"].clone();
+    let place = [
+        "--profile",
+        profile.as_str().expect("profile"),
+        "--channel",
+        "checkout",
+    ];
+    let ask = |command: &[&str], more: &[&str]| -> Value {
+        let output = sam.run(&[command, &place, more, &["--json"]].concat());
+        let answer: Value = serde_json::from_slice(&output.stdout).expect("an envelope");
+        assert_eq!(answer["ok"], true, "{answer}");
+        answer["data"].clone()
+    };
+    let roster = ask(&["roster"], &[]);
+    let named = |agent: &&Value| {
+        agent["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("api-"))
+    };
+    let api = roster["agents"]
+        .as_array()
+        .and_then(|agents| agents.iter().find(named))
+        .map(|agent| agent["agent_id"].clone())
+        .unwrap_or_else(|| panic!("{roster}"));
+    let duty = ask(
+        &["coordination", "duty", "create"],
+        &["--name", "Night watch"],
+    );
+    let duty = duty["duty_id"].as_str().expect("duty");
+    let target = ["--target", api.as_str().expect("agent")];
+    let moved = [&target[..], &["--duty", duty, "--reconcile-required"]].concat();
+    let shown = ask(&["coordination", "override-preview"], &moved);
+    let confirm = [
+        "--preview",
+        shown["preview_id"].as_str().expect("preview"),
+        "--reason",
+        "nobody holds it",
+        "--confirm",
+        shown["confirm"].as_str().expect("phrase"),
+        "--reconcile-required",
+    ];
+    let made = ask(&["coordination", "override"], &confirm);
+    assert_eq!(made["state"], "approved", "{made}");
+
+    // This computer recorded that somebody archived the channel. A folder there
+    // is not ready, and the way back is told.
+    text(&sam.run(&["service", "stop"]));
+    support::server::open_db(sam.home.path().join("journal.sqlite"))
+        .execute(
+            "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'",
+            [],
+        )
+        .expect("archived");
+    // The service that was stopped may still answer for a moment.
+    let named = sam.run(&["here", "--channel", "checkout", "--yes"]);
+    let told = format!(
+        "{}{}",
+        String::from_utf8_lossy(&named.stdout),
+        String::from_utf8_lossy(&named.stderr)
+    );
+    assert!(!named.status.success(), "{told}");
+    assert!(told.contains("is archived"), "{told}");
+    assert!(!told.contains("Ready"), "{told}");
+    let again = text(&sam.run(&["here", "--yes"]));
+    let start = format!(
+        "postquay channel start checkout --profile {}",
+        profile.as_str().expect("profile")
+    );
+    assert!(again.contains(&start), "{again}");
+}
+
+/// Two organisations share one server. A key does not say which one it is for,
+/// and connecting to one must not stand in the way of the other.
+#[test]
+fn a_key_connects_to_its_own_organisation() {
+    if !inside_disposable_keyring("a_key_connects_to_its_own_organisation") {
+        return;
+    }
+    unlock_keyring();
+    let seeds = [
+        OrganisationSeed {
+            id: ORG,
+            name: "Acme Tools",
+            admin: "sam",
+        },
+        OrganisationSeed {
+            id: "99999999-9999-4999-8999-999999999999",
+            name: "Second Works",
+            admin: "nora",
+        },
+    ];
+    let (server, origin) = start_server_for(&seeds);
+    let script = Computer::new();
+    let key = |user: &str, organisation: &str| {
+        let args = [
+            "key",
+            "create",
+            "--user",
+            user,
+            "--label",
+            "nightly",
+            "--organisation",
+            organisation,
+        ];
+        operator(server.address, &args)["key"]
+            .as_str()
+            .expect("key")
+            .to_owned()
+    };
+    let connect = |key: &str| {
+        let args = ["connect", "--key-stdin", "--origin", &origin, "--yes"];
+        script.run_in(script.folder.path(), &args, key)
+    };
+    let first = key("sam", "Acme Tools");
+    text(&connect(&first));
+    text(&connect(&key("nora", "Second Works")));
+    // The first key again is refused, and what it connected before still works.
+    assert_eq!(error_code(&connect(&first)), "profile_exists");
+    let mut connected: Vec<_> = profiles(&script)
+        .iter()
+        .map(|profile| {
+            let part = |key: &str| profile[key].as_str().unwrap_or_default().to_owned();
+            (part("name"), part("observed_state"))
+        })
+        .collect();
+    connected.sort();
+    let expected = ["acme-tools", "second-works"].map(|name| (name.into(), "connected".into()));
+    assert_eq!(connected, expected);
+
+    // Which of them to use does not matter to a folder that uses none.
+    text(&script.run(&["here", "--local", "--channel", "notes", "--yes"]));
+    let again = text(&script.run(&["here", "--yes"]));
+    assert!(again.contains("Start your agent with"), "{again}");
+}
+
+/// Connecting this computer says nothing about the folder it is done in.
+#[test]
+fn connecting_another_server_asks_before_it_moves_the_folder() {
+    if !inside_disposable_keyring("connecting_another_server_asks_before_it_moves_the_folder") {
+        return;
+    }
+    unlock_keyring();
+    let (_first, first) = start_server();
+    let second_organisation = [OrganisationSeed {
+        id: "99999999-9999-4999-8999-999999999999",
+        name: "Second Works",
+        admin: "nora",
+    }];
+    let (_second, second) = start_server_for(&second_organisation);
+    let sam = Computer::new();
+    text(&sam.run(&["connect", &invite_link(&first, "sam"), "--yes"]));
+    let connect = |folder: &Path, user: &str, keys: &str| {
+        let link = invite_link(&second, user);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
+        command
+            .args(["connect", &link])
+            .current_dir(folder)
+            .env("PATH", "/nowhere")
+            .env("POSTQUAY_HOME", sam.home.path());
+        text(&terminal::typing(&mut command, keys))
+    };
+    let place = |folder: &Path| text(&sam.run_in(folder, &["here", "--yes"], ""));
+
+    let project = sam.folder.path();
+    text(&sam.run(&["here", "--channel", "checkout", "--agent", "web", "--yes"]));
+    let told = connect(project, "sam", "n\n");
+    assert!(
+        told.contains("agent web in channel checkout on another server (acme-tools)"),
+        "{told}"
+    );
+    assert!(told.contains("stays as it is"), "{told}");
+    assert!(!told.contains("Ready"), "{told}");
+    assert!(place(project).contains("in channel checkout"));
+
+    // A channel that is only on this computer is asked about as well.
+    text(&sam.run(&["profile", "logout", "--profile", "second-works"]));
+    let local = private_tempdir();
+    text(&sam.run_in(
+        local.path(),
+        &["here", "--local", "--channel", "notes", "--yes"],
+        "",
+    ));
+    let told = connect(local.path(), "sam", "n\n");
+    assert!(told.contains("already set up"), "{told}");
+    assert!(!told.contains("Ready"), "{told}");
+
+    // With a yes it goes on as before.
+    text(&sam.run(&["profile", "logout", "--profile", "second-works"]));
+    let told = connect(project, "sam", "y\n\n\n");
+    assert!(
+        told.contains("Ready: agent web in channel checkout"),
+        "{told}"
+    );
+}
+
+/// Many projects have a folder with the same name.
+#[test]
+fn two_folders_with_one_name_are_two_agents() {
+    if !inside_disposable_keyring("two_folders_with_one_name_are_two_agents") {
+        return;
+    }
+    unlock_keyring();
+    let computer = Computer::new();
+    let place = private_tempdir();
+    let folder = |parent: &str| {
+        let path = place.path().join(parent).join("api");
+        fs::create_dir_all(&path).expect("folder");
+        path
+    };
+    let set_up = |path: &Path, more: &[&str]| {
+        text(&computer.run_in(path, &[&["here", "--yes"], more].concat(), ""))
+    };
+    let first = set_up(&folder("one"), &[]);
+    assert!(
+        first.contains("Ready: agent api in channel api."),
+        "{first}"
+    );
+    let second = set_up(&folder("two"), &[]);
+    assert!(second.contains("Ready: agent api-2 in"), "{second}");
+    let third = set_up(&folder("three"), &[]);
+    assert!(third.contains("Ready: agent api-3 in"), "{third}");
+    // Whoever names the agent means it, and is told what that does.
+    let same = set_up(&folder("four"), &["--agent", "api"]);
+    assert!(same.contains("Ready: agent api in"), "{same}");
+    assert!(same.contains("Both folders share its messages"), "{same}");
+    // A folder that was moved goes on as the agent it was.
+    fs::remove_dir_all(folder("four")).expect("gone");
+    fs::rename(folder("one"), place.path().join("one/old")).expect("move");
+    let moved = set_up(&folder("five"), &[]);
+    assert!(moved.contains("Ready: agent api in"), "{moved}");
+    let next = set_up(&folder("six"), &[]);
+    assert!(next.contains("Ready: agent api-4 in"), "{next}");
+
+    // Two agents in one folder: only a channel says which of them is meant.
+    let both = folder("both");
+    let path = both.to_str().expect("path");
+    for (channel, agent) in [("left", "x"), ("right", "y")] {
+        text(&computer.run(&["channel", "create", channel, "--agent", agent]));
+        text(&computer.run(&["bind", path, "--channel", channel, "--agent", agent]));
+    }
+    let unclear = computer.run_in(&both, &["here", "--agent", "x", "--yes"], "");
+    assert_eq!(error_code(&unclear), "ambiguous_binding");
+    let settled = set_up(&both, &["--channel", "left", "--agent", "x"]);
+    assert!(
+        settled.contains("Ready: agent x in channel left."),
+        "{settled}"
+    );
+}

@@ -1,0 +1,65 @@
+{
+  "summary": "Completed a full Round 48 read-only audit of src/service.rs lines 13832..25003 (fn history_policy_command through #[cfg(test)] mod tests) and all directly connected execution paths across src/service.rs, src/sync.rs, src/profiles.rs, src/workers.rs, src/retention.rs, and src/legacy/adapter.rs. Independently verified all Cycle 47 fixes in this area (LC47D-001, LC47D-002, SC47-001, CLI47-001) as well as all earlier fixed-pending-review items touching this surface. No actionable functional, messaging-integrity, reliability, or concurrency defects remain.",
+  "findings": [],
+  "strengths": [
+    "Cycle 47 LC47D-002 logout fault barriers are complete and cohesive: workers::logout clears TokenCache and SharedToken on server confirmation, DeferredKind::Logout immediately bumps revocation_epoch and stops the profile worker, and any transient failure in hold_profile_drafts_with_reason, store.delete, or profiles::set_observed_and_pause_channels queues sync::PendingLogout with per-step completion flags (drafts_held, secret_deleted), cancels wakes, pauses stream tracking, and marks ProfileRuntime LOGGED_OUT without respawning workers on retry.",
+    "Cycle 47 LC47D-001 auth-loss worker/stream teardown is enforced uniformly: stop_auth_lost_worker runs from apply_worker_status_guarded on every ReauthRequired and Locked transition (including HTTP jobs, StreamAuth, PendingUpload, PendingHydration, and StoreCheck CredentialError::NotFound), and start_streams checks profile_auth_stopped before opening hint sockets.",
+    "Cycle 47 SC47-001 and CLI47-001 close the remaining status/overlay gaps: fetch_tombstone and fetch_retirements explicitly route 429/5xx to Unavailable (preserving S7-R6 offline status) and 403 revocations through remote_failure (enforcing S4-R3), while profiles::profile_values overlays in-memory LOGGED_OUT and auth-loss states consistently.",
+    "S4-R1 delivery-doubt preservation and S4-R3 revocation/logout barriers hold end-to-end across transient SQLite failures, timeouts (keep_for_a_late_result/give_up/settle_unanswered), daemon shutdown, and multi-table draft reconciliation (pending_accepted, pending_uncertain, pending_revoked_holds, operation_targets, and monotonic auth-loss ranking).",
+    "All IPC handlers in lines 13832..25003 enforce strict reject_fields allowlists, strict optional parameter typing, bounded queues/capacity checks prior to worker submission, and channel/epoch fencing against stale in-flight Sync, Tombstone, and Retirements replies."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:13832-25003",
+      "depth": "full",
+      "note": "Read every line from fn history_policy_command to #[cfg(test)] mod tests. Verified Cycle 47 fixes: LC47D-001 (stop_auth_lost_worker at 17583-17607, apply_worker_status_guarded at 17615-17696, StoreCheck::run at 21319-21377, start_streams at 23175-23196); LC47D-002 (profile_logout_command at 15037-15112, DeferredKind::Logout at 18389-18555). Verified earlier fixed-pending-review items: LC-008 (roster_remote_command 17307-17354 and DeferredKind::Roster 18248-18310 using local_channel_id), SYNC-009 (WorkerEvent::DownloadProgress at 23152-23168 matching local channel_id), SYNC-013 (DeferredKind::HistoryRetrieve 20130-20200 revision check), SYNC-014 (DeferredKind::Tombstone 20751-20810 and Retirements 20811-20884 30s retry on parse/protocol errors), PQ-089/LC31D-02 (DeferredKind::Publish 18785-18845 scheduling reconcile_due/pending_revoked_holds on mark_refused error), LC35-02/LC36-01/LC36D-01 (collect_purge_checks/apply_purge_checks 23565-23608 called before mutations in set_profile_connected 21540-21580 and reopen_profile 21379-21445), LC35D-04/LC36D-03 (DeferredKind::LifecycleAction 20384-20416 and apply_tombstone 22580-22685), LC35D-05/LC36D-05 (all mutating vs read-only WorkerOutcome::Panicked arms across resolve_deferred 17838-21065), LC36D-04 (stop_departed_channel 23612-23646 called from AccountLeave 20029 and last-agent TransitionApply 20534), LC38D-01/LC39D-01/LC40-002/LC40C-001/LC40C-004/LC40D-001/LC40D-003/SC39-001/SC40-001/SC40-002 (profile_barrier_reason 24115-24148, preserve_failed_queue_outcomes 24155-24235, record_pending_revoked_holds 24240-24262, hold_after_revocation 24270-24319, hold_publish_after_revocation 24328-24349, DeferredKind::Publish 18556-18915, QueueReconcile 18978-19129, Resubmit 19130-19272), LC40B-001 (epoch fencing in Tombstone 20767, Retirements 20831, Sync 20905 with sync::target guard)."
+    },
+    {
+      "module": "src/service.rs:800-10400,13200-13831,45003-45802",
+      "depth": "partial",
+      "note": "Traced all callers and daemon-loop collaborators for our area: daemon_loop and shutdown (800-1599, verifying LC-012 shutdown drain/reply path, LC47D-001 start_streams call at 1337, and LC47D-002 drain_pending_logout), PendingAttach/PendingHydration/PendingWait/PendingUpload (3900-6400), keep_for_a_late_result/record_unanswered/settle_unanswered/refresh_being_sent (7180-7375, verifying LC-005/SYNC-005/LC40-002/SC40-001), queue_pending_auth_loss/drain_pending_logout/drain_pending_stream_auth/settle_pending_auth_loss/apply_or_queue_sign_in_lost/drain_pending_revoked_holds (7380-7690, verifying LC47D-001/LC47D-002/LC40C-001/SC40-002), dispatch_async/login_preflight/login_complete (7695-10400, verifying LC36-01/LC40D-003/LC46-001), history_preview_command/history_apply_command/finish_local_trim (13200-13831), and Cycle 46/47 regression tests (45003-45802). Lines 1-799, 10401-13199, and 25004-45002 were not read."
+    },
+    {
+      "module": "src/sync.rs:1-1600",
+      "depth": "partial",
+      "note": "Read SyncRuntime, PendingLogout (285-296, verifying LC47D-002 fields), PendingRevokedHold, PendingAccepted, reset_channel (733-759, verifying LC40B-001), allows_relogin, has_pending_auth_loss, pending_logout_reason, purge/retirement/backoff helpers, and apply_retirements. Remaining lines 1601-7091 were not read."
+    },
+    {
+      "module": "src/profiles.rs:1-1245",
+      "depth": "full",
+      "note": "Read entire file. Verified CLI47-001 in profile_values (582-645), atomic set_observed_and_pause_channels/set_observed_and_reopen_channels (263-315), upsert_signed_in_replacing (172-246), and Cycle 47 unit test cycle47_profile_values_overlays_runtime_logout_and_auth_loss."
+    },
+    {
+      "module": "src/workers.rs:1-5600",
+      "depth": "partial",
+      "note": "Read worker lifecycle, WorkerRegistry (stop/stop_current/has_newer), run_worker, run_job, fetch_events/fetch_snapshot/fetch_tombstone/fetch_retirements (3013-3108, verifying SC47-001), call_with_token/refresh, reconcile, queue_pass/Blocked/status_rank, publish_message/reconcile_publish (verifying SYNC-004/SYNC-006/SYNC-007/SYNC-013), download_attachment, and logout (5425-5453, verifying LC47D-002 TokenCache/SharedToken clearing). Unit tests at lines 5601-10844 were not read."
+    },
+    {
+      "module": "src/retention.rs:1-1600",
+      "depth": "partial",
+      "note": "Read pure retention engine, local_preview_inner, local_policy_set/status/due/record_run/pause, and apply_local_rows to verify run_local_policy_due_at and legacy local_only_history protection. Lines 1601-3717 were not read."
+    },
+    {
+      "module": "src/legacy/adapter.rs:1-2100",
+      "depth": "partial",
+      "note": "Read LegacyRuntime, share_in_use, messages_on_share (1660-1677), and enqueue_publication to verify local_only_history protection for unpublished legacy_publish rows under run_local_policy_due_at. Lines 2101-3877 were not read."
+    },
+    {
+      "module": "review-context/{findings.md,evidence.md,baseline.md,coverage.md,changes.diff}",
+      "depth": "partial",
+      "note": "Read full findings.md (1-800 and 1100-1705 including Cycles 28-47), full evidence.md, full baseline.md, full coverage.md, and changes.diff header (1-800)."
+    }
+  ],
+  "checks_run": [
+    "Read-only line-by-line static code audit of src/service.rs:13832-25003 and connected callers/callees in src/service.rs, src/sync.rs, src/profiles.rs, src/workers.rs, src/retention.rs, and src/legacy/adapter.rs",
+    "End-to-end state-machine and fault-injection tracing for Logout, ReauthRequired/Locked, StoreCheck, Tombstone/Retirements probes, Publish/QueueReconcile/Resubmit S4-R1/S4-R3 barriers, local retention scheduling, and daemon shutdown",
+    "Direct verification of Cycle 47 fixed-pending-review findings (LC47D-001, LC47D-002, SC47-001, CLI47-001) and prior fixed-pending-review findings in this area against snapshot commit 883e9bf",
+    "No builds, test suites, CLI commands, git commands, or network calls were executed (strictly read-only audit)"
+  ],
+  "limitations": [
+    "Strictly read-only static inspection: could not run cargo build, cargo test, cargo clippy, scripts/verify.py, or dynamic fault-injection tests against /tmp/pq-audit/neon",
+    "Could not execute macOS, Windows, or live OS credential-store (Keychain / Secret Service) runtime flows",
+    "src/service.rs lines 1-799, 10401-13199, and 25004-45002 belong to other specialist passes and were not read in full beyond the directly connected call sites traced from lines 13832-25003"
+  ],
+  "release_blockers": []
+}

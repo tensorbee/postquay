@@ -1,38 +1,37 @@
 //! F-064 integration tests against the real `postquay serve` binary.
 //!
-//! Synthetic accounts, devices and labels only. The in-process OIDC issuer
+//! Synthetic accounts, devices and labels only. The one-use invites
 //! provides tokens; no real identity provider, keyring or host data is used.
 
 mod support;
 
 use serde_json::{Value, json};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, delete, get, patch, post, private_tempdir,
+    OrganisationSeed, TestServer, config_text, delete, get, invite, patch, post, private_tempdir,
     wait_until_ready,
 };
 
 const ORG_A: &str = "11111111-1111-4111-8111-111111111111";
 const ORG_B: &str = "22222222-2222-4222-8222-222222222222";
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [
         OrganisationSeed {
             id: ORG_A,
             name: "Synthetic A",
-            bootstrap_subject: "subject-a",
+            admin: "subject-a",
         },
         OrganisationSeed {
             id: ORG_B,
             name: "Synthetic B",
-            bootstrap_subject: "subject-b",
+            admin: "subject-b",
         },
     ];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -42,22 +41,14 @@ fn start(issuer: &TestIssuer) -> TestServer {
 
 fn exchange_ok(
     server: &TestServer,
-    issuer: &TestIssuer,
     subject: &str,
-    nonce: &str,
     organisation_id: Option<&str>,
     hostname: &str,
 ) -> Value {
-    let token = issuer.browser_token(subject, nonce);
-    let mut body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
+    let body = json!({
+        "invite": invite(server.address, subject, organisation_id),
         "device": {"hostname_label": hostname, "platform": "linux"},
     });
-    if let Some(organisation_id) = organisation_id {
-        body["organisation_id"] = json!(organisation_id);
-    }
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
     value
@@ -77,21 +68,14 @@ fn account(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    admin_token: &str,
-    subject: &str,
-    role: &str,
-) -> Value {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str, role: &str) -> Value {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
         &json!({
             "role": role,
             "kind": "human",
-            "issuer": issuer.issuer(),
-            "subject": subject,
+            "name": subject,
         }),
         Some(admin_token),
     );
@@ -126,27 +110,12 @@ fn create_session(
 
 #[test]
 fn two_people_on_one_host_and_one_person_on_two_hosts() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(
-        &server,
-        &issuer,
-        "subject-a",
-        "nonce-a",
-        Some(ORG_A),
-        "shared-host",
-    );
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", Some(ORG_A), "shared-host");
     let a_token = access(&a);
     let a_account = account(&a);
-    add_member(&server, &issuer, &a_token, "subject-b", "member");
-    let b = exchange_ok(
-        &server,
-        &issuer,
-        "subject-b",
-        "nonce-b",
-        Some(ORG_A),
-        "shared-host",
-    );
+    add_member(&server, &a_token, "subject-c", "member");
+    let b = exchange_ok(&server, "subject-c", Some(ORG_A), "shared-host");
     let b_token = access(&b);
     let b_account = account(&b);
 
@@ -205,14 +174,7 @@ fn two_people_on_one_host_and_one_person_on_two_hosts() {
 
     // One person on two hosts: the same account and agent with a second
     // enrolled device. Agent names stay unique per channel.
-    let a_two = exchange_ok(
-        &server,
-        &issuer,
-        "subject-a",
-        "nonce-a2",
-        Some(ORG_A),
-        "second-host",
-    );
+    let a_two = exchange_ok(&server, "subject-a", Some(ORG_A), "second-host");
     let a_two_token = access(&a_two);
     assert_eq!(
         create_session(&server, &a_two_token, channel_id, a_agent, None).0,
@@ -246,16 +208,8 @@ fn two_people_on_one_host_and_one_person_on_two_hosts() {
 
 #[test]
 fn session_lifecycle_and_offline_after_a_restart() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(
-        &server,
-        &issuer,
-        "subject-a",
-        "nonce-a",
-        Some(ORG_A),
-        "host-a",
-    );
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", Some(ORG_A), "host-a");
     let token = access(&a);
     let channel = create_channel(&server, &token, "infra");
     let channel_id = channel["channel_id"].as_str().expect("channel id");
@@ -299,7 +253,7 @@ fn session_lifecycle_and_offline_after_a_restart() {
     let second_id = second["session_id"].as_str().expect("session id");
     let database = server.database();
     {
-        let connection = rusqlite::Connection::open(&database).expect("database");
+        let connection = support::server::open_db(&database);
         connection
             .execute(
                 "UPDATE agent_sessions SET last_seen = '2020-01-01T00:00:00Z' WHERE session_id = ?1",
@@ -325,16 +279,8 @@ fn session_lifecycle_and_offline_after_a_restart() {
 
 #[test]
 fn caller_identity_fields_are_rejected_and_labels_are_edited() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(
-        &server,
-        &issuer,
-        "subject-a",
-        "nonce-a",
-        Some(ORG_A),
-        "host-a",
-    );
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", Some(ORG_A), "host-a");
     let token = access(&a);
     let device_id = a["device"]["device_id"].as_str().expect("device id");
     let channel = create_channel(&server, &token, "infra");
@@ -383,6 +329,16 @@ fn caller_identity_fields_are_rejected_and_labels_are_edited() {
         assert_eq!(value["error"]["code"].as_str(), Some("invalid_payload"));
     }
 
+    // Create a session before renaming the device so we can verify its stored
+    // snapshot keeps `host-a` after the rename.
+    let (status, before_session) = create_session(&server, &token, channel_id, agent_id, None);
+    assert_eq!(status, 201, "{before_session}");
+    assert_eq!(before_session["hostname"].as_str(), Some("host-a"));
+    let before_session_id = before_session["session_id"]
+        .as_str()
+        .expect("before session id")
+        .to_owned();
+
     let (status, patched) = patch(
         server.address,
         &format!("/v1/devices/{device_id}"),
@@ -401,34 +357,28 @@ fn caller_identity_fields_are_rejected_and_labels_are_edited() {
     assert_eq!(status, 400, "{refused}");
     assert_eq!(refused["error"]["code"].as_str(), Some("invalid_payload"));
 
-    // A new session copies the edited alias; an existing snapshot is untouched.
+    // A new session copies the edited alias; the pre-rename session snapshot is untouched.
     let (status, session) = create_session(&server, &token, channel_id, agent_id, None);
     assert_eq!(status, 201, "{session}");
     assert_eq!(session["hostname"].as_str(), Some("renamed-host"));
+    let db = support::server::open_db(server.database());
+    let preserved: String = db
+        .query_row(
+            "SELECT hostname_label FROM agent_sessions WHERE session_id = ?1",
+            rusqlite::params![&before_session_id],
+            |row| row.get(0),
+        )
+        .expect("pre-rename session row");
+    assert_eq!(preserved, "host-a");
 }
 
 #[test]
 fn rename_and_assign_preserve_old_snapshots_and_are_idempotent() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(
-        &server,
-        &issuer,
-        "subject-a",
-        "nonce-a",
-        Some(ORG_A),
-        "host-a",
-    );
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", Some(ORG_A), "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b", "member");
-    let b = exchange_ok(
-        &server,
-        &issuer,
-        "subject-b",
-        "nonce-b",
-        Some(ORG_A),
-        "host-b",
-    );
+    add_member(&server, &a_token, "subject-c", "member");
+    let b = exchange_ok(&server, "subject-c", Some(ORG_A), "host-b");
     let b_token = access(&b);
     let b_account = account(&b);
 
@@ -528,20 +478,12 @@ fn rename_and_assign_preserve_old_snapshots_and_are_idempotent() {
 
 #[test]
 fn assign_requires_an_active_device_grant_for_the_target_account() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(
-        &server,
-        &issuer,
-        "subject-a",
-        "nonce-a",
-        Some(ORG_A),
-        "host-a",
-    );
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", Some(ORG_A), "host-a");
     let a_token = access(&a);
     // Pre-provision B before first sign-in: the account exists but has no
     // enrolled device or organisation grant yet.
-    let b_member = add_member(&server, &issuer, &a_token, "subject-b", "member");
+    let b_member = add_member(&server, &a_token, "subject-c", "member");
     let b_account = b_member["account_id"].as_str().expect("account id");
 
     let channel = create_channel(&server, &a_token, "infra");
@@ -566,14 +508,7 @@ fn assign_requires_an_active_device_grant_for_the_target_account() {
 
     // The same assign succeeds once B signs in and its device is granted for
     // this organisation.
-    let b = exchange_ok(
-        &server,
-        &issuer,
-        "subject-b",
-        "nonce-b",
-        Some(ORG_A),
-        "host-b",
-    );
+    let b = exchange_ok(&server, "subject-c", Some(ORG_A), "host-b");
     let b_token = access(&b);
     let b_device = b["device"]["device_id"].as_str().expect("device id");
     let (status, assigned) = post(
@@ -633,7 +568,7 @@ fn join_as_invited_member(
 }
 
 fn session_revoked_at(database: &std::path::Path, session_id: &str) -> Option<String> {
-    let connection = rusqlite::Connection::open(database).expect("database");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT revoked_at FROM agent_sessions WHERE session_id = ?1",
@@ -645,27 +580,12 @@ fn session_revoked_at(database: &std::path::Path, session_id: &str) -> Option<St
 
 #[test]
 fn revoking_a_device_through_the_admin_route_ends_its_session_and_the_roster_drops_it() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(
-        &server,
-        &issuer,
-        "subject-a",
-        "nonce-a",
-        Some(ORG_A),
-        "host-a",
-    );
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", Some(ORG_A), "host-a");
     let a_token = access(&a);
     let a_account = account(&a);
-    add_member(&server, &issuer, &a_token, "subject-b", "member");
-    let b = exchange_ok(
-        &server,
-        &issuer,
-        "subject-b",
-        "nonce-b",
-        Some(ORG_A),
-        "host-b",
-    );
+    add_member(&server, &a_token, "subject-c", "member");
+    let b = exchange_ok(&server, "subject-c", Some(ORG_A), "host-b");
     let b_token = access(&b);
     let b_account = account(&b);
     let b_device = b["device"]["device_id"]
@@ -755,26 +675,11 @@ fn revoking_a_device_through_the_admin_route_ends_its_session_and_the_roster_dro
 
 #[test]
 fn disabling_or_removing_a_member_ends_its_sessions_and_the_roster_drops_them() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(
-        &server,
-        &issuer,
-        "subject-a",
-        "nonce-a",
-        Some(ORG_A),
-        "host-a",
-    );
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", Some(ORG_A), "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b", "member");
-    let b = exchange_ok(
-        &server,
-        &issuer,
-        "subject-b",
-        "nonce-b",
-        Some(ORG_A),
-        "host-b",
-    );
+    add_member(&server, &a_token, "subject-c", "member");
+    let b = exchange_ok(&server, "subject-c", Some(ORG_A), "host-b");
     let b_token = access(&b);
     let b_account = account(&b);
 
@@ -872,16 +777,8 @@ fn disabling_or_removing_a_member_ends_its_sessions_and_the_roster_drops_them() 
 
 #[test]
 fn labels_appear_only_in_authorised_json_not_in_server_logs() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(
-        &server,
-        &issuer,
-        "subject-a",
-        "nonce-a",
-        Some(ORG_A),
-        "host-a",
-    );
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", Some(ORG_A), "host-a");
     let token = access(&a);
     let channel = create_channel(&server, &token, "infra");
     let channel_id = channel["channel_id"].as_str().expect("channel id");
@@ -896,12 +793,12 @@ fn labels_appear_only_in_authorised_json_not_in_server_logs() {
     );
     assert_eq!(status, 200, "{roster}");
     let row = &roster["agents"].as_array().expect("agents")[0];
-    assert_eq!(row["username"].as_str(), Some("synthetic-user"));
+    assert_eq!(row["username"].as_str(), Some("subject-a"));
     assert_eq!(row["hostname"].as_str(), Some("host-a"));
 
     let (exit, stderr) = server.stop_gracefully();
     assert!(exit.is_some_and(|status| status.success()), "{exit:?}");
-    for label in ["synthetic-user", "host-a", "codex", "infra"] {
+    for label in ["subject-a", "host-a", "codex", "infra"] {
         assert!(
             !stderr.contains(label),
             "server logs must not contain {label}: {stderr:?}"
@@ -911,25 +808,10 @@ fn labels_appear_only_in_authorised_json_not_in_server_logs() {
 
 #[test]
 fn cross_tenant_and_null_attribution_are_uniform() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(
-        &server,
-        &issuer,
-        "subject-a",
-        "nonce-a",
-        Some(ORG_A),
-        "host-a",
-    );
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", Some(ORG_A), "host-a");
     let a_token = access(&a);
-    let b = exchange_ok(
-        &server,
-        &issuer,
-        "subject-b",
-        "nonce-b",
-        Some(ORG_B),
-        "host-b",
-    );
+    let b = exchange_ok(&server, "subject-b", Some(ORG_B), "host-b");
     let b_token = access(&b);
     let channel = create_channel(&server, &a_token, "infra");
     let channel_id = channel["channel_id"].as_str().expect("channel id");
@@ -958,7 +840,7 @@ fn cross_tenant_and_null_attribution_are_uniform() {
     // through the JSON attribution rather than exposing null.
     let database = server.database();
     {
-        let connection = rusqlite::Connection::open(&database).expect("database");
+        let connection = support::server::open_db(&database);
         let head: i64 = connection
             .query_row(
                 "SELECT head_seq FROM channels WHERE channel_id = ?1",

@@ -1,0 +1,57 @@
+{
+ "summary": "The command line, agent sessions, skills and their documents are sound as far as reading shows. The three open fixes of the last two cycles (CLI28-002, CLI29-001, CLI29-002) are in place. One small documentation fault remains: the handover part of the worked example in the operator reference is always refused when it is followed. Nothing was built or run.",
+ "findings": [
+  {
+   "id": "CLI30-001",
+   "title": "The handover in the operator reference's worked example is always refused",
+   "category": "documentation",
+   "location": "docs/guide/operator-reference.html:728-741 (section 7.9); src/server/transitions.rs load_coordinator (about 639), preview (about 3095-3103); src/server/work.rs insert_root_question",
+   "evidence": "Section 7.9 has machine A (agent infra) create the channel, ask agent owner a question and resolve it. Its handover then has an `offer` to REPLACE_WITH_OWNER_AGENT_ID with one work_id and `include_coordinator: true`. No earlier step takes the coordinator role, and a new channel has none, so select_items -> load_coordinator returns CoordinatorVacant. The only work in the example is the question, whose first holder is its recipient (owner). Even with the role held by infra, the ACTION_OFFER branch requires every item to be held by the actor and returns Forbidden. The vacant-role commands are named only after the example. The coordinator skill says both things correctly (CLI28-001); this document was not changed with it.",
+   "reproduction": "By reading, not run. 1. Follow section 7.9 up to the resolved question. 2. In infra's session send the shown preview.json with the owner's agent ID, the question's ID as work_id and a status message as handover_ref. The answer is `coordinator_vacant`. 3. Run `postquay agent transition request --json` and preview again. The answer is `forbidden`, because owner holds the work. 4. If owner sends the same offer instead, target and actor are the same agent, which is `invalid_payload`.",
+   "root_cause": "The JSON was written as a template of all fields and does not fit the channel and the roles that the example around it sets up. The guide tests check command spelling, not whether the steps lead to each other.",
+   "impact": "Somebody who learns handovers from the only worked example of the reference cannot complete it and gets two different refusals. Nothing is changed or lost.",
+   "recommendation": "Let machine A first run `postquay agent transition request --json`, and offer the role alone: empty work_ids and duty_ids, include_coordinator true, no handover_ref. Then say in one sentence that work can be offered only by the agent that holds it, and needs the ID of a committed status message as handover_ref. Showing the short offer.json (preview_id and action) and accept.json (also proposal_id) would complete it.",
+   "tradeoffs": "The example then shows a transfer of the role only; moving work needs a third agent or a second question, or stays a sentence.",
+   "verification": "Follow the changed steps with two agents on a disposable server, or have a test send the example's JSON after the example's earlier steps and expect a preview.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One table gives every error code its exit code, and the documents agree with it.",
+  "Commands of a person are refused inside an agent session, and arguments without effect are refused rather than ignored.",
+  "The field lists in the skills match the request contract in the code, and tests check the commands in the guides, skills and documents.",
+  "The skill installer records digests and does not overwrite or remove edited files unless it is forced to."
+ ],
+ "coverage": [
+  {"module": "CLI29-001", "depth": "full", "note": "request_at_with turns an empty answer into an Io error, and service_answers counts Io, Unavailable and service_unavailable as not running. The test a_line_closed_without_an_answer_is_a_broken_one expects Io and would get a protocol error without the check. Read, not run."},
+  {"module": "CLI29-002", "depth": "full", "note": "Section 2.3 of the operator reference shows runuser for setup and says that every server command needs it; sections 2.4 and 2.5 also name the user. Text only, no test."},
+  {"module": "CLI28-002", "depth": "full", "note": "ensure_service starts the service and waits for it past the stop time; lock_after_a_stop waits for one that is ending. No remaining gap seen by reading."},
+  {"module": "CLI28-001", "depth": "full", "note": "The coordinator skill has the section on taking and giving up the role, and skills_name_only_commands_that_exist asks for both commands. The worked example of the operator reference still has the same gap: CLI30-001."},
+  {"module": "CLI28-003", "depth": "partial", "note": "documents_show_only_commands_that_work reads the console and sh blocks of README and docs/*.md and requires at least 20 commands. Its helper command_paths was not read."},
+  {"module": "Earlier CLI findings, cycles 1 to 27", "depth": "partial", "note": "The current code of most of them was seen in place while reading cli.rs, onboard.rs, session.rs and skills.rs. Their regression tests in cli.rs were mostly not read."},
+  {"module": "src/cli.rs", "depth": "partial", "note": "All code outside the tests was read; of the tests only a few."},
+  {"module": "src/cli/onboard.rs, src/cli/server_admin.rs, src/skills.rs, src/session.rs, src/main.rs", "depth": "full", "note": "Read with their tests."},
+  {"module": "src/contract.rs", "depth": "full", "note": "Compared with the field lists in the skills."},
+  {"module": "skills/, prompts/README.md, docs/agents.md, README.md", "depth": "full", "note": "Checked against the parser, the service and the server's transition rules."},
+  {"module": "docs/guide/operator-reference.html", "depth": "partial", "note": "Text read except a cut of unknown, small size in section 6.3 (key tables). Installer, update, legacy and deployment statements were not checked against their code."},
+  {"module": "docs/guide/index.html", "depth": "partial", "note": "Most of the text was read; some short lines were left out by the filter used."},
+  {"module": "src/service.rs, src/bindings.rs, src/wake.rs, src/server/transitions.rs", "depth": "partial", "note": "Only the parts that the commands and documents of this area depend on."}
+ ],
+ "checks_run": [
+  "Compared the exit codes named in the documents, guides and help text with domain::exit_code_for by a read-only script; no mismatch.",
+  "Compared the skills' field lists with src/contract.rs and the transition commands in src/service.rs.",
+  "Compared the version and the two schema numbers in the operator reference (0.1.0, 18 and 20) with Cargo.toml, src/server/migrate.rs and src/journal.rs.",
+  "Traced the worked example in section 7.9 through the server's preview checks.",
+  "Checked that this report parses as JSON and has the fields the schema requires."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires; every conclusion comes from reading.",
+  "Most tests in src/cli.rs, the file changes.diff and most of src/service.rs were not read.",
+  "Behaviour with real coding tools, terminals, credential stores and a live server was not seen."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,30 @@
+  POSTQUAY LIVE    LOCAL DAEMON    live operator view
+● Live   1 channels   updated 0s ago   profile: acme · online · stream: connected
+ ╭ T · TRANSFER ──────────────────────────────────────────────────────────────────────────────────╮
+ │ Channel  checkout   Holder  vacant                                                             │
+ │ Revision  0   Lease  none   Self-request  allowed                                              │
+ │ Select items to transfer                                                                       │
+ │ › [ ] bd0017b0-1ed1-48dc-92d4-b756b031087e  rev 1  holder e9aaaddf-5411-488b-b3d4-25bb2fca1a76 │
+ │   [ ] coordinator role                                                                         │
+ │ Target  @web (e9aaaddf-5411-488b-b3d4-25bb2fca1a76)   1 of 1 · T cycles                        │
+ │ Fresh · read 0s ago                                                                            │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+  ↑↓ Item   Space Select   T Target   Enter Preview   R Re-read   Esc Close
+  Exact items, revisions and approvals are shown before TRANSFER
+  Read coordination for checkout.

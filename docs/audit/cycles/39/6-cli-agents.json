@@ -1,0 +1,198 @@
+{
+  "summary": "Independent read-only audit of Postquay CLI and agent integration (domains 4, 11, and CLI portion of 14) on snapshot commit 3495a74. All 17 earlier CLI/agent findings across cycles 1-38 were verified against the current code and tests: CLI38-001, CLI38-002, CLI37-002, CLI37-003, CLI-001 through CLI-008, and CLI-010 through CLI-012 are fully resolved, while CLI38-003 and CLI-009 left one unfixed sibling in coordination argument parsing. Fresh end-to-end review across src/cli.rs, src/cli/, src/skills.rs, src/session.rs, src/contract.rs, src/domain.rs, src/client/mod.rs, src/doctor.rs, skills/, prompts/, docs/, and outgoing service/IPC/binding/wake paths identified 1 confirmed P3 defect (CLI39-001) and 0 release blockers.",
+  "findings": [
+    {
+      "id": "CLI39-001",
+      "title": "coordination override-preview pre-pass allows flag-value smuggling and returns unsupported_command instead of json_required when --json is omitted (incomplete sibling parity with CLI38-003 and CLI-009)",
+      "category": "CLI argument parsing and error contract (Domain 11)",
+      "location": "src/cli.rs:1308-1363 (route_override_preview), dispatched from src/cli.rs:1367 (route_coordination)",
+      "evidence": "In src/cli.rs:1312-1325, route_override_preview iterates over raw args to strip --work <UUID> and --duty <UUID> into lists before calling parse_command_args(&others, &flags, &switches) at line 1329. Because that pre-pass does not track whether the preceding token is a value-taking flag (--profile, --channel, --target, --handover-ref), removing --work <UUID> or --duty <UUID> stitches a preceding value-taking flag to whatever unrelated token follows the UUID, bypassing parse_command_args and flags_are_clear (src/cli.rs:1576-1620). Separately, lines 1330-1340 fold switches.contains(\"json\") into the single else { return Route::Failure(ErrorBody::unsupported()); } branch, returning unsupported_command instead of json_required when --json is omitted, unlike its sibling subcommands coordination duty create (src/cli.rs:1381-1383) and coordination override (src/cli.rs:1414-1416) fixed in CLI38-003. In addition, line 1323 returns invalid_payload during the pre-pass if --work/--duty has a non-UUID or missing argument even when --json is omitted or unknown flags are present.",
+      "reproduction": "1) Flag-value smuggling: invoke `postquay coordination override-preview --profile --work 00000000-0000-4000-8000-000000000001 prod --channel ops --target 00000000-0000-4000-8000-000000000002 --json`. The pre-pass removes `--work 00000000-0000-4000-8000-000000000001`, producing `others = [\"--profile\", \"prod\", \"--channel\", \"ops\", \"--target\", \"00000000-0000-4000-8000-000000000002\", \"--json\"]`. `parse_command_args` succeeds and routes `Route::CoordinationOverridePreview` with `profile = \"prod\"`, `channel = \"ops\"`, and `work = [\"00000000-0000-4000-8000-000000000001\"]` instead of rejecting `--profile` with a missing value (or stray positional `prod`). 2) Wrong error code on omitted `--json`: invoke `postquay coordination override-preview --profile ops --channel cleanroom --target 00000000-0000-4000-8000-000000000002 --include-coordinator`. `route_override_preview` returns `unsupported_command` (exit 2) instead of `json_required` (exit 2), whereas `coordination duty create` and `coordination override` without `--json` return `json_required`.",
+      "root_cause": "route_override_preview strips repeatable --work/--duty flags in a context-free pre-pass outside parse_command_args, and the CLI38-003 fix updated duty create and override inside route_coordination without updating route_override_preview.",
+      "impact": "Violates the fail-closed CLI parsing invariant established in CLI-009 (a flag must never be silently consumed as a value or allow stray tokens to bind to an earlier option): an operator or script that omits the value after --profile, --channel, --target, or --handover-ref immediately before --work/--duty can silently target a different profile/channel/target from a trailing token. Also breaks error-code consistency across postquay coordination subcommands for automation expecting json_required when --json is omitted. Blast radius is limited because override-preview is a read-only preview operation and returns the resolved targets in its response.",
+      "recommendation": "Replace the two-pass pre-filter in route_override_preview with a single left-to-right parser (or extend parse_command_args with a repeatable-flags list) that rejects any `--`-prefixed token as a flag value for all single-value and repeatable flags, rejects duplicate single-value flags and duplicate switches, rejects unexpected positional arguments with ErrorBody::unsupported(), explicitly checks `!switches.contains(\"json\")` to return ErrorBody::json_required(), and validates UUID syntax for --target, --handover-ref, --work, and --duty only after syntax and --json checks succeed.",
+      "tradeoffs": "Minimal code change (~30 lines in src/cli.rs or a small repeatable-flag helper alongside parse_command_args) with zero behavioral change for valid invocations and strictly safer fail-closed parsing.",
+      "verification": "Extend route_coordination_accepts_permuted_flags_and_requires_json in src/cli.rs (lines 8203-8283) with unit tests asserting: (1) `coordination override-preview --profile --work <UUID> prod --channel ops --target <UUID> --json` fails with unsupported_command, (2) `coordination override-preview --profile ops --channel cleanroom --target <UUID> --include-coordinator` without --json fails with json_required, (3) `--work --json` and duplicate single-value flags fail closed, and (4) valid permuted invocations with repeated --work and --duty continue to route identically.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong machine-output and confirmation discipline: self update, self rollback, server admin flows, and channel lifecycle commands enforce non-TTY/JSON confirmation refusal before printing interactive previews, and interactive prompts route to stderr so --json stdout remains clean.",
+    "Robust session identity handover in src/session.rs and src/ipc/unix.rs: sealed memfd/shm descriptor (FD 3) primary path with a UID-verified, process-tree-descendant-checked, 0600-permissioned run socket fallback and socket path length safety.",
+    "Defense-in-depth terminal sanitization: external release notes, server-provided names/origins/messages, and operator-facing output are consistently sanitized via crate::tui::sanitize / sanitize_lines against control characters, carriage-return spoofing, and bidi override sequences.",
+    "Well-engineered skill installation lifecycle in src/skills.rs: manifest locking with wait/timeout, symlink and project-root escape refusal, scoped update/uninstall to manifest-registered roots when --host is omitted, and crash-safe manifest write ordering.",
+    "Strictly read-only, content-free diagnostics in src/doctor.rs with explicit field allowlist validation and refusal to overwrite existing files or symlinks for --bundle.",
+    "Clean daemon detachment in src/service.rs::background_start (stdin/stdout/stderr redirected to Stdio::null() and separate process group) preventing background service startup from polluting CLI --json stdout, and strict client::is_web_page origin validation before opening a browser."
+  ],
+  "coverage": [
+    {
+      "module": "CLI38-001",
+      "depth": "full",
+      "note": "Verified fixed in src/cli.rs:4437-4452 (self_update_command) and src/cli.rs:4540-4556 (self_rollback_command): non-TTY and --json checks run before printing interactive previews, and interactive previews print to stderr. End-to-end binary regression test verified in tests/self_update.rs:1525-1586."
+    },
+    {
+      "module": "CLI38-002",
+      "depth": "full",
+      "note": "Verified fixed: real binary tests added in tests/self_update.rs:1554-1565 (verifying self update --check strips CR and U+202E from release notes) and tests/cli.rs:1840-1850 (verifying channel archive non-TTY confirmation_required names --confirm and not --yes)."
+    },
+    {
+      "module": "CLI38-003",
+      "depth": "full",
+      "note": "Verified fixed for coordination duty create and coordination override in src/cli.rs:1365-1445 with permuted-flag and json_required unit tests in src/cli.rs:8203-8283. Sibling route_override_preview (src/cli.rs:1308-1363) was missed and is reported as CLI39-001."
+    },
+    {
+      "module": "CLI37-002",
+      "depth": "full",
+      "note": "Verified fixed: src/client/mod.rs:76-78 generalizes ClientError::ConfirmationRequired to require terminal or --yes, while src/cli.rs:4976-4981 (channel_lifecycle_action) explicitly requires terminal or --confirm PHRASE. Verified by src/cli.rs:8192-8200 and tests/cli.rs:1840-1850."
+    },
+    {
+      "module": "CLI37-003",
+      "depth": "full",
+      "note": "Verified fixed: src/cli.rs:4401-4406 sanitizes report.notes via crate::tui::sanitize_lines(&report.notes, usize::MAX).0, and src/release.rs validates all other Manifest fields as strict ASCII. Verified in tests/self_update.rs:1554-1565."
+    },
+    {
+      "module": "CLI-001",
+      "depth": "full",
+      "note": "Verified fixed: src/cli.rs:760-799 blocks device commands and src/cli.rs:806-810 blocks agent rename/agent assign when a session is active; covered by unit test src/cli.rs:8141-8154."
+    },
+    {
+      "module": "CLI-002",
+      "depth": "full",
+      "note": "Verified fixed: src/bindings.rs:1959-2030 (roster) counts bindings per (channel_id, agent_id) and exposes origin; covered by unit test src/bindings.rs:2681-2690."
+    },
+    {
+      "module": "CLI-003",
+      "depth": "full",
+      "note": "Verified fixed: skills/postquay-coordinator/SKILL.md directs joining via postquay here and names only real CLI commands, enforced by tests/guide.rs (skills_name_only_commands_that_exist)."
+    },
+    {
+      "module": "CLI-004",
+      "depth": "full",
+      "note": "Verified fixed: src/skills.rs:583-599 (managed_roots) scopes update/uninstall without --host to manifest-registered roots; verified by tests/skills.rs:1087-1114."
+    },
+    {
+      "module": "CLI-005",
+      "depth": "full",
+      "note": "Verified fixed: src/cli.rs:4437 and 4541 refuse self update and self rollback without --yes when json or !may_ask()."
+    },
+    {
+      "module": "CLI-006",
+      "depth": "full",
+      "note": "Verified fixed: src/cli.rs:5565 delegates service_exit_code directly to domain::exit_code_for(code); verified by src/cli.rs:8165-8178."
+    },
+    {
+      "module": "CLI-007",
+      "depth": "full",
+      "note": "Verified fixed: src/cli/onboard.rs:967-976 (run_agent) passes canonical folder path to session_launch; verified by tests/onboard.rs:274-278."
+    },
+    {
+      "module": "CLI-008",
+      "depth": "full",
+      "note": "Verified fixed: src/cli.rs:2447, 2483, and 2701 validate UUID arguments for history status, history cancel, and job status, returning invalid_payload on malformed IDs."
+    },
+    {
+      "module": "CLI-009",
+      "depth": "full",
+      "note": "Verified fixed across parse_command_args (src/cli.rs:1592-1620), flags_are_clear (1576-1590), and wants_json (4011-4014) excluding run child arguments; exception in route_override_preview pre-pass reported as CLI39-001."
+    },
+    {
+      "module": "CLI-010",
+      "depth": "full",
+      "note": "Verified fixed: src/cli/onboard.rs:384-404 (checked_profiles) only polls when web_link returns a revocation code, and free_profile (421-434) matches organisation_id alongside origin."
+    },
+    {
+      "module": "CLI-011",
+      "depth": "full",
+      "note": "Verified fixed: src/cli.rs:4660-4690 (read_masked_line) flags non-whitespace overflow past MAX_INVITATION and maps it to input_too_large."
+    },
+    {
+      "module": "CLI-012",
+      "depth": "full",
+      "note": "Verified fixed: docs/agents.md, README.md, src/cli.rs::help(), and src/cli/server_admin.rs:441-452 (Approve link parsing) match the implemented commands and behavior."
+    },
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Read completely (lines 1-81); verified top-level entry point, exit code propagation, and clean stdout/stderr handling."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Read completely (lines 1-8284); audited all command routers, argument parsing, confirmation gates, output sanitization, help text, exit code mapping, and unit tests. Found CLI39-001 in route_override_preview."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Read completely (lines 1-1058); audited connect, here, web, run, ensure_service, checked_profiles, free_profile, and choose_profile."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Read completely (lines 1-674); audited server setup, approve, invite, reset, people, remove, and key create/list/revoke including sanitization and non-TTY/JSON prompt refusal."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Read completely (lines 1-1496); audited plan, install, update, uninstall, manifest locking, symlink/containment checks, and crash recovery."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Read completely (lines 1-1301); audited FD 3 sealed memfd/shm grant handover, descendant-socket fallback, child process lifecycle, signal handling, and session revocation."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read completely (lines 1-469); audited capability block, COMMANDS registry, payload allowlists, and wait/inbox bounds."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read completely (lines 1-1998); audited ErrorBody codes, exit_code_for, Envelope structure, and AGENT_OPERATIONS."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read completely (lines 1-489); audited ClientError, validate_origin, validate_profile_name, is_web_page, and open_browser."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read completely (lines 1-1507); audited all 10 read-only checks, allowlist validators, bundle write safety, and exit codes."
+    },
+    {
+      "module": "skills/ and prompts/",
+      "depth": "full",
+      "note": "Read skills/postquay/SKILL.md, skills/postquay/agents/openai.yaml, skills/postquay-coordinator/SKILL.md, skills/postquay-coordinator/agents/openai.yaml, and prompts/README.md completely and checked against CLI commands and flags."
+    },
+    {
+      "module": "README.md, docs/agents.md, docs/guide/, docs/hld/17-keys-and-web-app.md, docs/release/, docs/system.md",
+      "depth": "partial",
+      "note": "Read README.md, docs/agents.md, docs/guide/operator-reference.html, docs/hld/17-keys-and-web-app.md, docs/release/RELEASE_DECISION.md, and docs/release/RELEASE_CANDIDATE.md in full; read prose sections of docs/guide/index.html (skipping embedded base64 WebP/SVG data) and architecture/contract sections of docs/system.md."
+    },
+    {
+      "module": "src/service.rs, src/ipc/unix.rs, src/bindings.rs, src/wake.rs, src/self_update.rs, src/release.rs, src/server/people.rs, src/tui.rs",
+      "depth": "partial",
+      "note": "Followed outgoing execution paths from CLI and agent integration: background_start stdio isolation, DeferredKind::WebLink validation, context_with_session, dispatch_async guards, session_launch/revoke, coordination_override_preview, Unix socket peer/descendant verification, binding roster/folder resolution, wake supervision, self-update install record/uninstall guards, manifest field validation, server admin people/key handlers, and TUI sanitization."
+    },
+    {
+      "module": "tests/cli.rs, tests/guide.rs, tests/skills.rs, tests/self_update.rs, tests/onboard.rs",
+      "depth": "partial",
+      "note": "Read tests/cli.rs, tests/guide.rs, and tests/skills.rs completely; read targeted regression tests in tests/self_update.rs (lines 1350-1586) and tests/onboard.rs (lines 1-800) to verify oracle quality and coverage of earlier fixes."
+    }
+  ],
+  "checks_run": [
+    "Static read-only source, test, skill, prompt, and documentation audit inside /private/tmp/claude-501/s/619143845653/scratchpad/neon (commit 3495a74); no builds, binaries, test suites, or shell commands were executed per audit boundary rules."
+  ],
+  "limitations": [
+    "Static code audit only: could not compile Postquay, execute cargo test, run live CLI/TUI/PTY sessions, test real coding-agent hosts, or measure runtime latency/memory/CPU.",
+    "Non-CLI domains (HTTP server internals, SQLite migration internals, web frontend JS/CSS, full TUI rendering loop) were only inspected along execution paths invoked from the CLI and agent integration layers.",
+    "Embedded base64 image/SVG blocks in docs/guide/index.html were skipped; visual layout and browser accessibility were not exercised dynamically.",
+    "Windows is explicitly unsupported in this release and was not reviewed."
+  ],
+  "release_blockers": []
+}

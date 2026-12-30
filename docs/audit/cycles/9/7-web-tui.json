@@ -1,0 +1,282 @@
+{
+ "summary": "The web app is sound in the code read: sign-in changes between tabs, withdrawn access, deletions during paging and late answers are handled, and no new finding remains there. The fixes of cycle 8 in this area hold. Four P3 findings remain, all in the terminal: a refused read leaves its view loading, a confirmed change still shows the request to confirm it, and the policy form has a scope field that cannot work and a time limit that loses what was typed.",
+ "findings": [
+  {
+   "id": "WT9-01",
+   "title": "A read that finds no room leaves its view loading for ever, and an invitation without a field",
+   "category": "UI state / terminal (WT7-02 and WT8-02 incomplete)",
+   "location": "src/tui.rs:6374-6383 submit_action, 4270 action_busy, 4432-4613 open_view, 4694-4713 (U and B in Updates), 4795-4805 (F in History), 5811-5816 (JoinPreview), 6476-6497 ActionWorker",
+   "evidence": "open_view, preview_history, preview_lifecycle and the U/B keys set coord_loading, lifecycle_loading, history_loading or update_loading before they return Submit. ActionWorker has one running action and a queue of one. When try_send is refused, submit_action only calls action_busy(), which sets a notice. Nothing resets the loading flag, and no result will ever come for that request. For JoinPreview the form was already closed and pending_join set, so the Join view stays without a field; handle_view_key ignores every letter there and join_again runs only for a result.",
+   "reproduction": "With a server that answers slowly: press C, Esc, Y, Esc, then the comma key. The coordination read runs, the lifecycle read is queued, and UpdateStatus is refused. Updates shows \"Reading local update state…\" and \"Working…\" and stays so after the two older reads end; U and B answer \"An update read is still running.\" until R is pressed. With Z in place of the comma key, F only arms the removal and waits for a preview that was never sent. With J and a pasted invitation in place of it, the view says \"Paste an invitation\" but has no field, also after the older reads end; only Esc and J again help.",
+   "root_cause": "Loading is recorded when a request is wished for, not when it was accepted, and a refused submission has no path back into the state.",
+   "impact": "The screen claims that work is running although nothing was asked. In Updates two keys are refused for a false reason. In Join the pasted invitation is lost. No data is changed. R, or Esc and opening the view again, recovers.",
+   "recommendation": "On a refused submission, hand the action back to the state: clear the loading flag of its view, and for JoinPreview or Join call join_again with the reason. A read could instead be kept as pending_action, so that it starts when the running one ends.",
+   "tradeoffs": "Keeping the read is friendlier, but pending_action has one place and may already hold a follow-up. Clearing the flag is the smaller change.",
+   "verification": "A unit test with a full ActionWorker queue for each view: after submit_action is refused no loading flag stays set, and the Join form is open again with its error.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT9-02",
+   "title": "After a typed confirmation the terminal still asks for it while the change runs",
+   "category": "UX / status of a running change",
+   "location": "src/tui.rs:3167-3173 action_started, 5899-5914 (Join), 5853-5863 (Transfer), 5961-5967 (Trim), 6202-6209 (Lifecycle), 6847-6884 and 6943-6946 success_message; src/ui.rs:1100-1125 view_join",
+   "evidence": "The result of a preview sets action_notice to a request such as \"Invitation preview ready · type JOIN to confirm.\", \"Preview ready · type TRANSFER to confirm offer.\" or \"purge preview ready · type the exact phrase to confirm.\". Opening the trim form sets \"Type … exactly to trim server history.\". Submitting the form closes it and calls action_started, which does not touch the notice. action_pending is not drawn anywhere in ui.rs. view_join also goes on showing \"Enter opened the confirmation · type JOIN there\", because join_preview is kept until the result.",
+   "reproduction": "Preview an invitation on a server that takes some seconds to answer, type JOIN and press Enter. Until the answer comes the window has no form, the notice still says to type JOIN, and typed letters are ignored. The same notice stays after TRANSFER, an archive or purge phrase, and TRIM.",
+   "root_cause": "Starting a change does not replace the notice that asked for it, and a running change has no indicator of its own.",
+   "impact": "For the time of a remote call the person is told to do what they just did, and cannot tell whether it was accepted. This is worst for a purge or a trim. A second change is blocked, so nothing runs twice.",
+   "recommendation": "Let action_started replace the notice for a change with something like \"Sent · waiting for the result\", and do not draw the line about typing JOIN when no form is open.",
+   "tradeoffs": "One more notice, shown for a moment, for fast local changes.",
+   "verification": "In a test, confirm a join and a purge, call action_started, and render: the screen must not contain \"type JOIN\" or \"type the exact phrase\", and must say that the change is running.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT9-03",
+   "title": "The scope field of the policy form cannot be changed, and the advice it gives does not help",
+   "category": "UX / terminal form",
+   "location": "src/tui.rs:5229-5234 (field \"Scope (local/server)\"), 5975-5987 (submit), 4334-4338 history_policy_scope_is_stale, 4733-4748 (R in History); hint at src/ui.rs:1735-1738",
+   "evidence": "The first field of the G form is an editable scope. On Enter the typed scope is checked with history_policy_scope_is_stale(&scope), which is true whenever the policy that was read has another scope. History holds one policy, that of history_scope, so any other typed scope is always refused with \"The server policy read is stale · press R to re-read before changing.\". R re-reads history_scope, which is still the old one. Only S or L changes it.",
+   "reproduction": "Press Z (it opens with the local scope), wait for the policy, press G, type \"server\" in the scope field and fill in the rest, press Enter: refused with the advice to press R. Press Esc, R, G: the form says \"local\" again. Repeating this never gets further.",
+   "root_cause": "The form offers a choice that belongs to the view, and the message names the key that repeats the current scope.",
+   "impact": "Somebody who wants to set or revoke the policy of the server is led in a circle and loses what they typed each time. The hint in the view, \"G edits the local or server standing policy\", points into it. The way that works, S and then G, is not mentioned.",
+   "recommendation": "Show the scope as a fixed line in the form, or name the right key in the message: S for the server, L for this computer.",
+   "tradeoffs": "A fixed scope removes a field that never worked, and changes the field numbers used in the code and tests.",
+   "verification": "Open the form with a fresh local policy, type \"server\", press Enter, and check that the message names S. Then follow S and G to a submitted server policy.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT9-04",
+   "title": "The policy form must be finished within 30 seconds of a read made before it opened, or everything typed is lost",
+   "category": "UX / terminal form",
+   "location": "src/tui.rs:5969-5974 and 5981 (submit), 4365-4373 history_policy_mutation_block, 4334-4338, 5715-5728 (Esc), 5163-5272 open_history_policy_form",
+   "evidence": "Submitting the form is refused when the policy read is older than COORDINATION_STALE_AFTER, 30 seconds by the guide. The clock starts with the read, before G is pressed, and nothing reads the policy again while the form is open. The form has seven fields, edited only by Backspace and typing, and for a server it needs a phrase such as \"POLICY pilot 00000000 90\". The refusal says \"press R\", but in the form R types a letter. Esc drops the form, and G builds a new one from the saved policy.",
+   "reproduction": "Press Z, S and G. Change the age and the number of threads, read and type the phrase, and press Enter more than 30 seconds after the policy was read: \"Policy is STALE · press R to re-read before changing.\". Pressing R adds an r to the field. After Esc, R and G all changes have to be typed again, within the next 30 seconds.",
+   "root_cause": "The limit made for one-key actions is applied to a long form, without a way to read again and keep the form.",
+   "impact": "A careful or slow person, or one using a screen reader, may never get a policy saved in the terminal. The command line still works. The limit itself is documented and protects a newer grant, but the form gives no way to meet it.",
+   "recommendation": "On a stale submit, keep the form and read the policy again by itself. If it is the same as the one the form was filled from, let Enter go on; if it changed, say so and ask again. This keeps the protection.",
+   "tradeoffs": "The form has to remember the policy it started from. Raising the limit would be simpler but weaker.",
+   "verification": "Open the form, set fetched_at back by 31 seconds and press Enter: the typed values stay, a read is submitted, and after an equal answer Enter submits the change. After a different answer it must be refused.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium"
+  }
+ ],
+ "strengths": [
+  "A page sends only the token of the sign-in it was loaded with, and the server refuses it for anybody else.",
+  "Message text is rendered as text only, under a strict content policy, in the web app; the terminal removes control and direction characters.",
+  "Pages of messages from before and after a deletion are never mixed.",
+  "Terminal confirmations are pinned to a channel ID and to their own preview, and one gate covers every change.",
+  "An uncertain outcome blocks further changes until a newer snapshot has arrived."
+ ],
+ "coverage": [
+  {
+   "module": "web/src/main.tsx, app.css, lib/*.ts",
+   "depth": "full",
+   "note": "Read, including session, live feed, paging and thread rules. The thread states match derive_state in src/threads.rs. Of the lib tests only session.test.ts was read."
+  },
+  {
+   "module": "web/src/pages/*.tsx and components",
+   "depth": "full",
+   "note": "All pages, dialogs, layout and pages.test.tsx read."
+  },
+  {
+   "module": "web/dist",
+   "depth": "skimmed",
+   "note": "Only searched for texts of the newest changes, which are there. That it matches the source is taken from evidence.md."
+  },
+  {
+   "module": "src/server/web/mod.rs, api.rs",
+   "depth": "full",
+   "note": "Routes, headers, cookies, origin and token checks, live feed."
+  },
+  {
+   "module": "src/server/web/sessions.rs",
+   "depth": "partial",
+   "note": "All product code; two of its tests."
+  },
+  {
+   "module": "src/server/web/passwords.rs",
+   "depth": "partial",
+   "note": "Lines 1 to 330."
+  },
+  {
+   "module": "src/server/web/passkeys.rs",
+   "depth": "not_read",
+   "note": "Left to the pass on server security."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "State machine, workers, forms and main loop (2740 to 7090) read in full; actions and form types read; parsers of the views mostly not; tests only for the fixes below."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "partial",
+   "note": "Everything for the live terminal read; the drawing of the demo from line 2880 on not read."
+  },
+  {
+   "module": "docs/guide/index.html, operator-reference.html",
+   "depth": "skimmed",
+   "note": "Searched for the web app and the terminal; the sections on keys, stale states and limits of the terminal read."
+  },
+  {
+   "module": "WT-01",
+   "depth": "full",
+   "note": "block_for covers every change, also those started by an earlier result. The test covers HistoryApply, WakeDisable and both program exchanges, and can fail."
+  },
+  {
+   "module": "WT-02",
+   "depth": "full",
+   "note": "address_is_set reads the saved address; the test over HTTP changes from false to true."
+  },
+  {
+   "module": "WT-03",
+   "depth": "full",
+   "note": "Start, stop and bind carry the profile of the channel; the test compares it."
+  },
+  {
+   "module": "WT-05",
+   "depth": "full",
+   "note": "A conversation is read by thread_id when its first message is missing, and following reads only what is new. tests/web.rs checks the filter."
+  },
+  {
+   "module": "WT-07",
+   "depth": "full",
+   "note": "The roster takes every key before the view; the test presses X, Z, Q and Esc."
+  },
+  {
+   "module": "WT-08",
+   "depth": "partial",
+   "note": "Two rows per channel are kept in view by the calculation of the first row. No test was looked for."
+  },
+  {
+   "module": "WT-09",
+   "depth": "full",
+   "note": "Windows take their height from the wrapped text; the test counts all words of a long error."
+  },
+  {
+   "module": "WT-10",
+   "depth": "full",
+   "note": "goTo and clear drop old errors; the test of the setup page covers it."
+  },
+  {
+   "module": "WT-11",
+   "depth": "full",
+   "note": "Live is said only after onopen; headings are on every state of the channels page; the dialog leaves out an empty description."
+  },
+  {
+   "module": "WT-12",
+   "depth": "partial",
+   "note": "Both headers are set, and a unit test covers unsafe names. The rest of the download route was not read."
+  },
+  {
+   "module": "WT-13",
+   "depth": "full",
+   "note": "The key bar says what F and T do, and Enter opens the detail pane."
+  },
+  {
+   "module": "WT6-01",
+   "depth": "partial",
+   "note": "may_have_happened makes an outcome uncertain; both named tests read, and they can fail. The list of commands in service.rs was not read."
+  },
+  {
+   "module": "WT6-10",
+   "depth": "full",
+   "note": "Join answers with local_channel_id and the terminal uses it; hidden channels are shown again. The test fails with the ID of the server."
+  },
+  {
+   "module": "WT6-14",
+   "depth": "full",
+   "note": "Keys, passkeys and browsers are asked for first; the test checks that nothing was sent before."
+  },
+  {
+   "module": "WT7-02",
+   "depth": "full",
+   "note": "A failed join opens the field again. Incomplete where the request was never accepted by the worker: WT9-01."
+  },
+  {
+   "module": "WT7-03",
+   "depth": "full",
+   "note": "A read leaves the notice of a change until a key; the test covers a good and a failed read."
+  },
+  {
+   "module": "WT8-01",
+   "depth": "full",
+   "note": "asked_from holds the view and channel, and a change that ends elsewhere returns before it moves anything. The test covers policy, stop, leave and join."
+  },
+  {
+   "module": "WT8-02",
+   "depth": "full",
+   "note": "Letters are ignored in the Join view without a form, so pasting no longer quits. The view can still be left without a field: WT9-01."
+  },
+  {
+   "module": "WT8-03",
+   "depth": "full",
+   "note": "change_told also guards against a failed read; the test asserts text and both flags."
+  },
+  {
+   "module": "WT8-04",
+   "depth": "full",
+   "note": "Esc drops the departure preview and the list is drawn again; the test renders it."
+  },
+  {
+   "module": "WT8-05",
+   "depth": "partial",
+   "note": "Both lists have a height limit and scroll; the class is in the built CSS. The height itself could not be checked without a browser."
+  },
+  {
+   "module": "WT8-06",
+   "depth": "full",
+   "note": "The person is asked first, and the page asks again who they are; the test checks both."
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "partial",
+   "note": "change_password ends unused computer links; the start of the test, which makes such a link, was read."
+  },
+  {
+   "module": "4SS8-001",
+   "depth": "full",
+   "note": "Removing a passkey and ending the browser entry both end the links; the test counts them after each."
+  },
+  {
+   "module": "WT-04",
+   "depth": "partial",
+   "note": "The list of successors is read, leaves out the own agent and keeps one numbering. Of tests/tui_coordination.rs only the list of functions and one matching line were seen."
+  },
+  {
+   "module": "WT-06",
+   "depth": "partial",
+   "note": "The feed reuses readers, asks once about hidden channels, and has a limit for each account. The unit test for readers was read, the limit itself was not."
+  },
+  {
+   "module": "Findings of the web and terminal area marked independently verified",
+   "depth": "partial",
+   "note": "WT2 to WT7: looked at only where they lie on the paths read. No return of an old fault was seen. Not verified one by one."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source, tests, guide and review context. No product code or test was run.",
+  "Searched the built web files for texts of the newest changes.",
+  "Parsed this report as JSON and compared its fields and values with the schema."
+ ],
+ "limitations": [
+  "No build, test, browser or terminal was run, as the brief requires. The findings come from tracing the code; layout, contrast, focus and screen reader behaviour were not seen.",
+  "No regression test was seen to fail; whether one can fail was judged by reading it.",
+  "No measurements were made."
+ ],
+ "release_blockers": []
+}

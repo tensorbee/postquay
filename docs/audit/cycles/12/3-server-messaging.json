@@ -1,0 +1,204 @@
+{
+ "summary": "The server's messaging was reviewed again by reading. The three fixes of this area that awaited review hold. Two small things still need a change: the index fix for trims misses the lookups that SQLite makes for foreign keys, with a test that cannot notice, and a reused effect ID hides a different action. No way to lose, duplicate or misroute a message was found.",
+ "findings": [
+  {
+   "id": "3SM12-01",
+   "title": "ARCH4-003 is incomplete: removing a file or a claim in a trim still reads all uploads or all actions, and the test cannot see it",
+   "category": "performance / scalability",
+   "location": "src/server/retention.rs:2488 (trim_files_done), src/server/retention.rs:1893 (retire_thread), src/server/purge.rs:2016, 2134 and DELETE_TABLES 'blobs' (advance_deleting); src/server/schema/007_uploads.sql:41, 008_claims.sql:94, 018_transfer_index.sql:15-16; test src/server/retention.rs:4664-4672",
+   "evidence": "The writer runs with foreign_keys=ON (db.rs open_plain). uploads.blob_id REFERENCES blobs(blob_id), but no index on uploads starts with blob_id: the ones there are the primary key, UNIQUE(channel_id, sender_agent_id, operation_id, manifest_index), (channel_id, state), (state, expires_at) and uploads_by_blob (channel_id, blob_id). Migration 018 made uploads_by_blob for the explicit UPDATE ... WHERE channel_id AND blob_id. SQLite's own check on each deleted blobs row asks only for blob_id = ?, so it cannot seek in that index and reads linearly over the uploads of every channel and organisation; no ANALYZE is ever run, so a skip-scan is not available either. In the same way claim_effects references claims(channel_id, lease_id) and has no index with lease_id, so each deleted claim reads all actions of the channel. The regression test a_batch_of_a_trim_reads_only_its_own_threads measures trim_files_done with 50 random UUIDs that match no blob (let gone = ... Uuid::new_v4()), so DELETE FROM blobs removes no row and the foreign key check never runs. Its only claim belongs to a thread that is not retired, so no claim is deleted either. The published figure of 49,200 steps for 50 removed files therefore does not include removing a file.",
+   "reproduction": "By reading, not executed: 1) a server with N completed uploads still in use, in any channels; 2) trim a channel with old attachments; 3) trim_files_done deletes up to TRIM_BATCH_BLOBS (100) blobs rows in one IMMEDIATE transaction, and each makes SQLite visit the N upload entries. A purge deletes up to 500 blobs per transaction against the uploads of all other channels. In the test, using the blob IDs that the fixture inserted instead of new UUIDs makes the cost visible.",
+   "root_cause": "The index was chosen for the statement written in the code. The implicit lookup of the foreign key, which has another leading column, was not considered, and the test uses IDs that do not exist.",
+   "impact": "Work grows with files removed times files kept on the whole server, on the single writer thread, so sends, heartbeats and lease renewals of all organisations wait behind each batch. Nothing is lost and small servers will not notice. How long it takes was not measured.",
+   "recommendation": "Add indexes that serve the foreign keys, uploads(blob_id) and claim_effects(channel_id, lease_id), in migration 018 if it has not been released, otherwise in 019, and add them to the schema check. Let the test remove blobs that exist while many other uploads stay, and retire threads that have claims among many actions.",
+   "tradeoffs": "Two more small indexes to maintain for each upload and each recorded action.",
+   "verification": "Count steps with the existing progress handler for 50 existing blobs among 500 and among 2,000 other uploads: the count should hardly change. The same for claims. The corrected test must fail without the indexes.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "3SM12-02",
+   "title": "A reused effect ID with another effect_ref is accepted, and the new action is never recorded",
+   "category": "functional correctness",
+   "location": "src/server/claims.rs:1345-1372 (record_effect); src/service.rs effect_record handler (about 13833-13860)",
+   "evidence": "record_effect looks up an existing effect by (channel_id, effect_id) and compares only lease_id and phase. If the phase is the same or may follow, it answers with success; effect_ref is neither compared nor updated, although it is part of the request digest. The local service checks only the lease of an existing effect as well. The agent supplies effect_id and effect_ref itself.",
+   "reproduction": "Under one lease, with a new operation_id each time: record effect X, phase intent, effect_ref 'deploy a'; then effect X, phase intent (or started), effect_ref 'deploy b'. The second call succeeds with 201. The stored row, and later the effect_uncertain refusal, still name 'deploy a'.",
+   "root_cause": "The effect ID acts as an idempotency key, but its content is not compared as it is for operation IDs.",
+   "impact": "After a crash, whoever settles the uncertain action is told about the wrong one, and the action really under way has no record. It takes a mistake by the calling agent, which is not told about it.",
+   "recommendation": "Select effect_ref too and refuse a different one with the existing invalid_effect_state error, on the server and in the local service.",
+   "tradeoffs": "A client that changes the text between phases of one action would now be refused; the contract may say that the reference stays the same.",
+   "verification": "Unit test: intent with one reference, then intent and started with another are refused and leave the row unchanged; the same reference still goes through all phases.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One writer with a bounded queue and immediate transactions; membership, session and channel state are checked again inside the transaction.",
+  "Receipts make retries safe, and long results are rebuilt from the immutable events instead of being cut.",
+  "Hints carry no content; a slow or stalled consumer is ended within a bounded time and reads again through the normal checks.",
+  "The end of a lease or session leaves unfinished actions uncertain instead of forgetting them."
+ ],
+ "coverage": [
+  {
+   "module": "3SM11-01",
+   "depth": "full",
+   "note": "Fix holds. A task of its own owns the file and the purge guard; hand_over waits four intervals of 30 s, checks access after each, then ends, and an early end reaches the reader as an error. The test covers lost access, no reader, a slow reader and a closed one, and can fail. It tests hand_over, not a real socket."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "full",
+   "note": "Fix holds. sessions::newest_open takes the session heard from last on any computer that is not revoked; the eligible members, the role lease of a grant and the transfer check use it. Remaining lookups by started_at are for one named session or one device, where at most one is open. The test can fail."
+  },
+  {
+   "module": "ARCH9-002",
+   "depth": "full",
+   "note": "Fix holds. message_receipts_by_operation exists and is in the schema check; the test asks for the query plan of the same SQL constant that production uses."
+  },
+  {
+   "module": "ARCH4-003",
+   "depth": "full",
+   "note": "Incomplete, see 3SM12-01. The explicit statements use the new indexes; the foreign key checks of the deletions do not, and the test deletes nothing."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "full",
+   "note": "Fix holds. events_work_transferred is in the list, and every_index_belongs_to_the_schema_check drops each index in turn."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "full",
+   "note": "finish_writes flushes and then syncs; the test is present."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "full",
+   "note": "All indexes are covered by the test that drops each one."
+  },
+  {
+   "module": "3SM8-01, 3SM8-02",
+   "depth": "partial",
+   "note": "reply_recipient handles returned work and an author that left; read in threads.rs and at its caller. Read in the code; the tests were not run."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "partial",
+   "note": "places_taken counts active agents and open invitations, with a limit for all there ever were. Read in the code; the tests were not run."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "partial",
+   "note": "serve_async selects on writer.ended() and ends with writer_down. Read in the code; the tests were not run."
+  },
+  {
+   "module": "3SM7-03, 3SM7-04",
+   "depth": "partial",
+   "note": "Regression test for returned follow-ups is present; the one for the order of items was located, not studied. Read in the code; the tests were not run."
+  },
+  {
+   "module": "3SM6-01, 3SM5-03",
+   "depth": "partial",
+   "note": "validate_reply and reply_recipient use the current holder; tests are in threads.rs. Read in the code; the tests were not run."
+  },
+  {
+   "module": "3SM6-02, 3SM6-03, 3SM6-04",
+   "depth": "partial",
+   "note": "Closing after a vacant role, order of items and MAX_NAMED_ITEMS are present in transitions.rs. Read in the code; the tests were not run."
+  },
+  {
+   "module": "3SM5-01, 3SM4-05",
+   "depth": "partial",
+   "note": "The upload lock is kept until the writer answered; the channel is checked before bytes are written. Read in the code; the tests were not run."
+  },
+  {
+   "module": "3SM5-04, 3SM5-05, 3SM5-06, 3SM5-07",
+   "depth": "partial",
+   "note": "Bounded view with counts, whole_result for long lists, truncated in the roster and the largest cursor are handled. Read in the code; the tests were not run."
+  },
+  {
+   "module": "3SM4-01, 3SM4-02, 3SM4-03",
+   "depth": "partial",
+   "note": "Returned work, abandoned actions and require_heard are present on the claim, publish and coordination paths. Read in the code; the tests were not run."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "partial",
+   "note": "One hint queue per organisation; a page that fell behind has its session checked before it is told to reload. Read in the code; the tests were not run."
+  },
+  {
+   "module": "3SM3-02 to 3SM3-07, 3SM2-01 to 3SM2-09",
+   "depth": "partial",
+   "note": "Guards seen in agents, sessions, claims, coordination, transitions, uploads and in the shutdown order of mod.rs. Read in the code; the tests were not run."
+  },
+  {
+   "module": "PQ-009, PQ-010, PQ-015, PQ-041 to PQ-057",
+   "depth": "partial",
+   "note": "The guards that belong to this area were seen in the current code: upload quota and restore, stream recheck, receipt scope, acting agent, thread-wide claim checks, closing of proposals, consent checks, bounded views and send timeouts. Read in the code; the tests were not run."
+  },
+  {
+   "module": "src/server/{messages,sync,sessions,agents,claims,coordination,transitions,duties,uploads,roster}.rs",
+   "depth": "full",
+   "note": "All production code. Test modules only where an earlier fix was checked."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Writer, readers, pragmas, shutdown and dispatch; the repetitive try_* wrappers were not read one by one."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "Production code and the index test."
+  },
+  {
+   "module": "src/server/schema/*.sql",
+   "depth": "partial",
+   "note": "001 to 010, 012, 014 and 018, except the end of 012. Of the others only their references and indexes were searched."
+  },
+  {
+   "module": "src/server/{events,stream,work,shutdown,mod,account_leave}.rs, src/threads.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/server/routes/{messages,uploads,sessions,claims,transitions,coordination,channels}.rs",
+   "depth": "partial",
+   "note": "All handlers of the area; the first 150 lines of channels.rs were not read."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "Channel page, messages and the live feed only."
+  },
+  {
+   "module": "src/server/lifecycle.rs, retention.rs, purge.rs, http.rs",
+   "depth": "partial",
+   "note": "Archive and restore, trim deletion, purge deletion, routes with their timeouts. The rest belongs to other passes."
+  },
+  {
+   "module": "tests/server_*.rs",
+   "depth": "not_read",
+   "note": "Names listed only."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search in the checkout only: production code, schemas, the regression tests named above, review-context/findings.md in part and evidence.md.",
+  "The report was parsed as JSON and its keys and values were compared with the schema."
+ ],
+ "limitations": [
+  "Nothing was built, run, tested or measured, as the brief requires. Both findings are confirmed by reading; the cost in 3SM12-01 follows from the schema and SQLite's documented behaviour without an index on the child key, and has no measured time.",
+  "The integration tests were not read, and changes.diff was only searched.",
+  "The coordination view reads its lists without one common read transaction, so counts may come from neighbouring commits; no harmful effect was found and it is not reported."
+ ],
+ "release_blockers": []
+}

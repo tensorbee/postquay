@@ -1,0 +1,75 @@
+{
+ "summary": "Structure and performance half of pass 8, cycle 30, by reading only. The ordering fix ARCH29-001/SC28-001/SC29-001 holds on each sending path that was traced: direct sends, replies and resolutions, the queue pass and uploads. The hand-over to old shares (ARCH28-001, LC29C-04) and the start/stop fixes (PQ-087, LC29-01, C29-OPS-001, CLI29-001) hold too. One small new inefficiency came with the ordering fix: an upload that rests after a long failure has the whole queue of its channel read and parsed on every round of the service loop. No release blocker was found in this half.",
+ "findings": [
+  {
+   "id": "ARCH30-001",
+   "title": "An upload that rests for a minute has its channel's whole queue read and parsed on every service round (side effect of ARCH29-001)",
+   "category": "performance",
+   "location": "src/service.rs:5686-5693 resume_uploads; src/sync.rs:479-502 SyncRuntime::is_behind; src/messages.rs:1499-1526 waits_behind",
+   "evidence": "resume_uploads runs on every round of daemon_loop. For each pending upload it calls sync_runtime.is_behind (line 5687) before it looks at upload_retry_at (lines 5690-5693). is_behind remembers only a positive answer, for one second; a negative one is not kept. waits_behind then calls channel_queue_entries, which selects every queued or uncertain row of the channel with its full payload, and name_threads parses each payload as JSON and may look up its parent. An upload in its cooldown that is not behind another message therefore costs one such read per round, although the next statement skips it. The doc comment of is_behind says that the queue is read once a second at most, which is not true in this case.",
+   "reproduction": "Not run. By the code: (1) a signed-in, connected profile has N messages with files, sent with allow_queue, in one channel. (2) Uploads fail with a passing error (for example 502 or 504 from a proxy, or a write timeout on a slow line) while small requests still work, so heartbeats and sync keep the profile connected and profile_sendable stays true. (3) After 12 retries each upload ends as UploadEnd::Waiting and gets a 60 second entry in upload_retry_at. (4) With nothing pending the loop still runs about every 100 ms (IDLE_POLL), and every 10 ms while other work is pending. Each round does N reads of a queue of at least N rows. When the cooldown is over, each upload is tried once and rests again, so this goes on until the messages expire.",
+   "root_cause": "The new, more expensive check was put before the cheap cooldown check, and only positive answers are cached.",
+   "impact": "Needless database reads and JSON parsing on the one thread that answers all local commands. The cost grows with the square of the number of waiting file messages in a channel. It is negligible for a few messages and could be noticed with hundreds or with large bodies. No message is lost or reordered. If the profile is known to be offline the loop skips the upload earlier, so an ordinary full outage does not trigger it.",
+   "recommendation": "Look at upload_retry_at before calling is_behind. Optionally also remember a negative answer for uploads that do not start, or work out the waiting conversations of a channel once per round.",
+   "tradeoffs": "Moving the check changes no result: an upload starts only when both checks allow it. Caching negative answers would need care, because an older message can be put back into the queue; moving the check is enough.",
+   "verification": "In a_waiting_upload_rests_between_attempts_after_a_long_outage, count the statements or steps of resume_uploads during the cooldown, or make the outbox payload unreadable and check that is_behind is not reached (upload_behind stays empty). Measure idle processor use with about 200 resting uploads before and after.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The ordering rule for a conversation is one function (messages::waits_behind) used by direct replies, resolutions and uploads; the queue pass applies the same rule to its own list, both when it is prepared and in the worker.",
+  "Only the service thread writes the journal. Network, file, share and launcher work run on their own threads, and most hand-overs are bounded or limited per profile.",
+  "Background work leaves places for commands and for other profiles (Room, MAX_PROFILE_BACKGROUND, MAX_PROFILE_UPLOADS).",
+  "The server bounds its write queue, idle readers, hint queues, live connections per account and the time for one frame, and stops background work, sockets, readers and writer in that order.",
+  "The wake supervisor and the old-share thread sleep when they have nothing to do."
+ ],
+ "coverage": [
+  {"module": "ARCH29-001", "depth": "full", "note": "Traced deliver_staged, reply_refusal, prepare_queue_entries, background_queue_reconcile, queue_pass, resume_uploads and the hand-over after staging. No way to overtake an older queued message or upload was found. The named tests set up the condition and assert the order. Its side effect is ARCH30-001."},
+  {"module": "SC28-001", "depth": "full", "note": "All three queue readings and pending_upload_operations in src/messages.rs order by outbox rowid; pending_publish_jobs orders by the rowid of legacy_publish. No statement that replaces an outbox row and so changes its rowid was found."},
+  {"module": "SC29-001", "depth": "full", "note": "Same code as ARCH29-001."},
+  {"module": "LC29D-01", "depth": "full", "note": "Same code as ARCH29-001, for files and direct sends."},
+  {"module": "ARCH28-001", "depth": "full", "note": "legacy_publish_after_commit hands over only the new message; everything pending is handed over at service start, after a freeze ends and after a failed read. The test checks the selection of one message, not the caller."},
+  {"module": "LC29C-04", "depth": "full", "note": "A failed read asks for incoming messages again and marks the channel for a later hand-over. The test makes the table unreadable and sees both."},
+  {"module": "LC29C-01", "depth": "partial", "note": "import_in_progress abandons a running batch only when this service has no active import for the channel. The set is filled when an import or cutover is accepted and emptied when it ends. Not every caller was read."},
+  {"module": "LC29-01", "depth": "full", "note": "change_lifecycle repeats until the service answers or its lock is free, up to a limit; the test holds the lock."},
+  {"module": "C29-OPS-001", "depth": "full", "note": "The program is looked for before and after the lock is taken; the test removes it while the start waits."},
+  {"module": "PQ-087", "depth": "partial", "note": "Only an explicit start waits, and only when manual_stop is set. The integration test was located, not read."},
+  {"module": "CLI29-001", "depth": "full", "note": "An empty answer becomes an I/O error; the test drops a call without an answer."},
+  {"module": "ARCH-01", "depth": "partial", "note": "Deferred. The size of src/service.rs is a maintenance cost, now 35,888 lines with its tests. The reason for the deferral is still reasonable."},
+  {"module": "PERF-02", "depth": "partial", "note": "The agents for ordinary and streaming requests are kept and reused for a short pause."},
+  {"module": "PERF-03", "depth": "partial", "note": "Reads borrow from a pool with at most 8 idle readers; live /v1/events sockets keep none. The web stream was not read."},
+  {"module": "PERF-04", "depth": "full", "note": "The per-round target query is a cached statement read once, and the old-share thread sleeps without a folder."},
+  {"module": "CONC-01", "depth": "full", "note": "Requests are read and answers written on other threads, with limits on both and on open commands."},
+  {"module": "CONC-04", "depth": "partial", "note": "Background tasks are in a JoinSet that is shut down before the readers and the writer. The purge and trim workers themselves were not read."},
+  {"module": "src/service.rs", "depth": "partial", "note": "Read: start, daemon_loop, IPC threads, client requests, waits, most of the upload state machine, checksums, message commands, old-share events and ingest, local policy, queue, sync, lease, effect and heartbeat scheduling, and selected tests. Not read: most remote command handlers, most of resolve_deferred, most of import and cutover, and most tests."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "Registry, worker loop, queue pass, upload chunk, start of downloads, failure classes and four queue tests."},
+  {"module": "src/messages.rs", "depth": "partial", "note": "Staging, queue readings, ordering rule, expiry, wait queries and their tests. Inbox and thread queries were not read again."},
+  {"module": "src/sync.rs", "depth": "partial", "note": "SyncRuntime and target queries. Ingest was not read."},
+  {"module": "src/legacy/adapter.rs", "depth": "partial", "note": "Runtime, commands, scan, message check, publishing and pending jobs."},
+  {"module": "src/file_io.rs", "depth": "partial", "note": "Up to the submit functions: operations, pool threads, limits and stopping."},
+  {"module": "src/wake.rs", "depth": "skimmed", "note": "Main part of the supervisor loop only."},
+  {"module": "src/server/mod.rs", "depth": "full", "note": "All but its tests: state, start, background work and shutdown."},
+  {"module": "src/server/stream.rs", "depth": "full", "note": "All but its tests."},
+  {"module": "src/server/db.rs", "depth": "skimmed", "note": "Readers, writer handle, shutdown and queueing. The write requests were not read."},
+  {"module": "src/server/limiter.rs", "depth": "full", "note": "All but its tests."},
+  {"module": "docs/audit/bench.py", "depth": "full", "note": "Read, not run. Arrivals are matched by message ID and late ones are counted apart."},
+  {"module": ".github/workflows", "depth": "full", "note": "Both files read in full."},
+  {"module": "src/tui.rs", "depth": "skimmed", "note": "Timers only."},
+  {"module": "tests/", "depth": "not_read", "note": "Left to the other reviewer of this area, except for finding one test by name."},
+  {"module": "other server modules, web/, src/cli.rs, src/backup.rs, src/self_update.rs, src/retention.rs", "depth": "not_read", "note": "Not reached in this pass, apart from single lines found by search."}
+ ],
+ "checks_run": [
+  "Reading and searching files with cat, sed, grep, head and wc",
+  "Parsing this report as JSON"
+ ],
+ "limitations": [
+  "Nothing was built, run or measured, as the brief requires. The cost in ARCH30-001 follows from the code and is not a measurement.",
+  "The project's own numbers were last taken after cycle 10 and only as an indication on a busy computer; the last reliable ones are from cycle 7. The fixes since then have no before and after measurement.",
+  "Large parts of the program were not read in this pass; see coverage. Earlier findings that are not listed there were not verified again."
+ ],
+ "release_blockers": []
+}

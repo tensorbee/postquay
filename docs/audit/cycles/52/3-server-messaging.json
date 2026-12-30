@@ -1,0 +1,88 @@
+{
+  "summary": "Round 52 read-only server messaging audit of commit a289ad6 (server schema 29, local journal schema 21). Audited the full server messaging, coordination, transition, upload, sync, streaming, retention, lifecycle, purge, single-writer/WAL-reader, migration, and route surfaces. All three Cycle 51 fixed-pending-review items in this area (3SM51-001, ARCH51-001, ARCH51-002) were directly verified against production code, migrations, and regression tests. Zero new confirmed defects or release blockers were found in server messaging.",
+  "findings": [],
+  "strengths": [
+    "Single-writer SQLite discipline (src/server/db.rs) with bounded SyncSender queue, monotonic write_epoch + PRAGMA data_version cross-process CAS (WriterEpochGuard) for WAL-reader retention preparations, and WAL truncation on bounded shutdown.",
+    "Strict idempotency and atomicity across messaging, uploads, claims, coordination, transitions, account departure, lifecycle, retention, and purge: immutable events/messages/blobs/attachments triggers scoped narrowly to purging/retiring/reclaiming phases, with durable receipts surviving retirement.",
+    "Strong live-stream security and backpressure in src/server/stream.rs: per-org bounded broadcast queues (HINT_CAPACITY=64), content-free hints, per-account stream caps (MAX_STREAMS_PER_ACCOUNT=100), send timeouts (10s), header-only bearer re-verification on connect/30s tick/per-hint, and distinct 4001 vs 1008 close codes.",
+    "Verified Cycle 51 fixes cleanly close their respective failure modes: purge::reconcile_channel_purge atomically settles pre-backup non-completed purge_jobs with defense-in-depth guards in purge::step and purge::verify (3SM51-001); thread-scoped claim/effect queries drive deterministically from messages_by_thread without cross-table OR predicates (ARCH51-001); schema 29 persists and backfills work_assignments.reconcile_required for O(1) lookups in commit_leave and coordination_view_with (ARCH51-002)."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/purge.rs (3SM51-001 verification)",
+      "depth": "full",
+      "note": "Verified 3SM51-001 fixed: reconcile_channel_purge (lines 2504-2538) atomically settles all non-completed purge_jobs for channel_id inside the same BEGIN IMMEDIATE transaction that writes channel_tombstones; purge::step (lines 1901-1940) checks channel_tombstones ahead of legal_hold to settle stale jobs without duplicating tombstones/audit rows; purge::verify (lines 1817-1878) guards tombstone/audit insertion with existing_audit_id.is_none() && !existing_tombstone; regression test cycle51_reconcile_channel_purge_settles_pre_backup_purge_jobs (lines 6602-6760). Also verified 3SM50-001 DELETE_TABLES ordering (trim_items/trim_jobs before events, channels before channel_lifecycle) and revoke_all/reconcile_message_retired/worker."
+    },
+    {
+      "module": "src/server/claims.rs (ARCH51-001 verification)",
+      "depth": "full",
+      "note": "Verified ARCH51-001 fixed: promote_abandoned_effects_sql (lines 574-594) splits whole_thread to probe messages_by_thread or direct message_id; SUPERSEDE_CLAIMS_FOR_WORK_SQL (lines 626-631) and UNRECONCILED_EFFECT_FOR_WORK_SQL (lines 740-747) drive from messages m INDEXED BY messages_by_thread CROSS JOIN claims/claim_effects; verified by cycle51_work_claim_and_effect_queries_use_messages_by_thread (lines 3608-3738). Also audited claim, renew, release, record_effect, resolve_effect, and mutation_receipt."
+    },
+    {
+      "module": "src/server/schema/029_work_reconcile_required.sql, src/server/transitions.rs, src/server/coordination.rs, src/server/migrate.rs (ARCH51-002 verification)",
+      "depth": "full",
+      "note": "Verified ARCH51-002 fixed: 029_work_reconcile_required.sql (lines 1-31) adds work_assignments.reconcile_required (CHECK 0/1) and backfills from latest work_transferred event; migrate.rs (lines 13, 44, 832-834) enforces SCHEMA_VERSION=29 and column validation; transitions::commit_transfer (lines 1421-1434) and commit_leave (lines 2594-2607) maintain reconcile_required while unassign paths preserve it; reconcile_required_for_work (lines 4076-4091) uses O(1) PK lookup and coordination::coordination_view_with (lines 1898-1934) reads the column directly; verified by cycle51_reconcile_required_column_backfill_and_o1_lookup (lines 7143-7268). Also verified 3SM48-001 (write_receipt_if_absent), ARCH50-002, and ARCH50-003."
+    },
+    {
+      "module": "src/server/messages.rs & src/server/routes/messages.rs",
+      "depth": "full",
+      "note": "Audited publish_with_hints, validate_input, LOAD_THREAD_SQL, reply/claim fencing enforcement, evidence validation, attachment insertion, message_receipts replay/conflict handling, and receipt lookup."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "full",
+      "note": "Audited events_page and snapshot_page: visibility clamping (visible_from_seq), retained floor (cursor_expired), thread_id filter and retired-thread 410 handling, serialized page byte budgets, retired message placeholder construction, and own_agents/retention_revision."
+    },
+    {
+      "module": "src/server/uploads.rs & src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Audited reserve, quota accounting, commit_chunk, complete (including 0-byte uploads and stage restore), cancel, discard, insert_published_attachments, parse_attachments, download streaming/recheck, and sweep_plan/apply_sweep with maintenance lease rechecks and UploadLocks."
+    },
+    {
+      "module": "src/server/retention.rs & src/server/routes/retention.rs",
+      "depth": "full",
+      "note": "Audited load_input, ChannelStamp, WriterEpochGuard/prepared_matches, prepare_preview/preview_with_prepared, prepare_trim_request/trim_request_with_prepared, trim_cancel, trim_step/retire_batch/reclaim_batch/verify_trim/trim_files_done/trim_scan_done/trim_fail, retirements_feed keyset pagination, and policy_change/policy_status/prepare_policy_run/policy_run_with_prepared/policy_tick."
+    },
+    {
+      "module": "src/server/lifecycle.rs & src/server/routes/lifecycle.rs",
+      "depth": "full",
+      "note": "Audited prepare_preview/preview_with_prepared (ARCH49-001), archive, restore, status/purged_status (ARCH49-002), and purge route wiring."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "full",
+      "note": "Audited StreamHub per-org broadcast channels, open-stream limits, ready_frames chunking, token_expiry timer, 30s reauth interval, members_changed refresh, per-hint recheck, lag/restart close codes, and send timeouts."
+    },
+    {
+      "module": "src/server/db.rs & src/server/mod.rs",
+      "depth": "full",
+      "note": "Audited Writer thread dispatch loop, write_epoch increments, shutdown WAL checkpoint, WriterClient methods, Readers pool, AppState wiring, and background worker lifecycle."
+    },
+    {
+      "module": "src/server/sessions.rs, src/server/agents.rs, src/server/roster.rs, src/server/duties.rs, src/server/work.rs, src/server/account_leave.rs, src/server/events.rs",
+      "depth": "full",
+      "note": "Audited session lifecycle/heartbeat/end/device labels, agent rename/assign and replay lookups, session-backed roster, duty creation/folding, work assignment helpers, account_leave atomic departure/admin transfer/work return, and contiguous append-only events."
+    },
+    {
+      "module": "src/server/membership.rs, src/server/invitations.rs, src/server/routes/{channels,sessions,claims,coordination,transitions,invitations,mod}.rs, src/server/http.rs",
+      "depth": "full",
+      "note": "Audited channel creation/join/redeem/preview/listing, invite secret hashing/constant-time verification, resolve_channel purging refusal, all messaging HTTP route parsers/handlers, body limits, route timeouts, and unread-body drain middleware."
+    },
+    {
+      "module": "src/server/schema/001..029*.sql & src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Read migration table and validation logic in migrate.rs (v1-v29) and inspected key messaging/retention/purge/index migrations (006, 007, 008, 009, 010, 011, 012, 013, 014, 015, 018, 023, 024, 026, 027, 028, 029); older auth/web-only schema files (001-005, 016-017, 019-022, 025) verified via migrate.rs object/trigger validators."
+    }
+  ],
+  "checks_run": [
+    "Static read-only inspection of server messaging, coordination, transition, upload, sync, streaming, retention, lifecycle, purge, database writer/reader, migration, and HTTP route source files in /tmp/pq-audit/neon (commit a289ad6).",
+    "Cross-checked SQLite schema CHECK constraints, foreign keys, triggers, and indexes across migrations 006-029 against Rust query and mutation code paths.",
+    "Verified Cycle 51 fixed-pending-review findings 3SM51-001, ARCH51-001, and ARCH51-002 directly against production code, migration 029, and unit regression tests in purge.rs, claims.rs, and transitions.rs."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no builds, cargo tests, EXPLAIN QUERY PLAN executions, fuzzers, or live server/network runs were executed.",
+    "Runtime SQLite query-plan verification for queries without explicit INDEXED BY or CROSS JOIN constraints relies on static index/predicate inspection rather than live EXPLAIN QUERY PLAN execution.",
+    "Per review-context/evidence.md, macOS/Windows native platforms, live OIDC providers, and live deployment infrastructure remain outside local test execution evidence."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,309 @@
+{
+  "summary": "Independent read-only audit of client/local/operations/TUI/CLI/Python integration tests in tests/ (excluding server*.rs owned by 8b), tests/support/, scripts/, and .github/workflows/ at commit b439a02. All earlier Cycle 37 (and earlier pending) findings in scope (TESTB37-001 through TESTB37-006, TESTA37-01, TESTA37-02, TESTB36-003, TESTA36-02, TESTA36-03, PQ-092, C37-OPS-001, TESTB33-001, TESTB35-001, TEST-01/BUILD-01/OPS-10) were verified in code and hold up, with Windows-only CI assertions remaining unproven until a GitHub CI run. A fresh audit across the client test suites, scripts, and workflows found one confirmed timing race (TESTB38-001, P3): three History-screen PTY assertions in tests/tui_retention.rs and tests/tui.rs poll the current VT100 grid for transient notices ('local retention preview ready' / 'Reading retention preview') that are overwritten ~100 ms later by the chained HistoryPolicyStatus pending action.",
+  "findings": [
+    {
+      "id": "TESTB38-001",
+      "title": "TUI History tests race a 100 ms transient notice bar window overwritten by chained HistoryPolicyStatus",
+      "category": "testing",
+      "location": "tests/tui_retention.rs:501-505,544-551 (z_g_c_and_r_are_history_scoped_and_never_render_content); tests/tui.rs:2134-2139 (history_f_previews_and_applies_a_local_trim_without_rendering_content); interacting with src/tui.rs:27,643-671,3746-3757,4718-4731,4913-4926,7189-7231,7341-7354",
+      "evidence": "Pressing 'z' to open LiveView::History (src/tui.rs:4718-4731) and pressing 'r' inside LiveView::History (src/tui.rs:4913-4926) both submit OperatorAction::HistoryPreview and unconditionally set self.pending_action = Some(OperatorAction::HistoryPolicyStatus { ... }). Neither HistoryPreview nor HistoryPolicyStatus is a mutation (changes_something() returns false at src/tui.rs:643-671), so self.change_told remains false in apply_action (src/tui.rs:3746-3757). When HistoryPreview finishes (~1 ms on local Unix IPC), src/tui.rs:7341-7354 sets action_notice to 'local retention preview ready for pilot.' (src/tui.rs:7190), immediately submits pending_action (HistoryPolicyStatus), draws one frame, and sleeps POLL_INTERVAL (100 ms, src/tui.rs:27). On the very next 100 ms tick, HistoryPolicyStatus (already completed on local IPC) overwrites action_notice with 'local retention policy read.' (src/tui.rs:7230) and redraws the notice bar. Both tests/tui_retention.rs:416-429 and tests/tui.rs:662-686 implement Pty::text() via render_screen(&bytes, cols, rows), which emulates only the current VT100 grid (overwriting cells in place rather than retaining prior frames). Despite this, tests/tui_retention.rs:501-505 waits on tui.wait_text(\"local retention preview ready\", Duration::from_secs(30)) after 'z' (right before line 507 waits on \"local retention policy read.\"), tests/tui_retention.rs:544-551 sends 'r' and waits on tui.wait_text(\"local retention preview ready\", 30s) || tui.wait_text(\"Reading retention preview\", 1s), and tests/tui.rs:2134-2139 sends 'z' and waits on tui.wait_text(\"local retention preview ready\", 30s) before sending 'f'.",
+      "reproduction": "Run cargo test --test tui_retention or cargo test --test tui under CPU contention (e.g., parallel full-suite execution on a busy CI runner). Any >100 ms scheduling pause in the test thread between sending 'z' (or 'r') and polling tui.text() allows both HistoryPreview and its chained HistoryPolicyStatus to draw before wait_text inspects the VT100 grid. Once 'local retention policy read.' overwrites 'local retention preview ready' (and 'Reading retention preview') in the notice bar, the transient string never reappears and wait_text spins for 30 s and panics even though both IPC calls succeeded.",
+      "root_cause": "The tests assert on a transient notice-bar string emitted by the first action in a two-step read chain (HistoryPreview -> pending_action HistoryPolicyStatus) against a VT100 screen emulator that only reflects the latest rendered frame, creating a 100 ms (one POLL_INTERVAL) race window.",
+      "impact": "Intermittent 30-second test timeouts and CI flakiness in tests/tui_retention.rs and tests/tui.rs under parallel test load; in tests/tui.rs:2141 it also sends 'f' while the chained HistoryPolicyStatus read is still in flight if the 100 ms window is caught.",
+      "recommendation": "In tests/tui_retention.rs:501-510 and tests/tui.rs:2134-2142, wait for the settled terminal notice 'local retention policy read.' after 'z' and assert on persistent rendered preview fields on the History screen (such as eligible thread/message/byte counts or scope labels) that remain visible after the notice bar updates. In tests/tui_retention.rs:544-551 (after 'c' overwrote the notice bar with 'No trim job to cancel'), wait for 'local retention policy read.' after sending 'r' and assert the rendered preview content remains intact.",
+      "tradeoffs": "Waiting for the settled post-chain notice no longer asserts the exact phrasing of the intermediate 'local retention preview ready' notice in PTY tests, though that string is already unit-tested directly in src/tui.rs and the preview outcome itself is verified more strongly via the persistent History panel fields.",
+      "verification": "Run cargo test --locked --test tui_retention --test tui repeatedly under parallel load (and optionally inject a 200 ms sleep before the wait_text calls in a scratch check to verify the updated assertions pass deterministically while the old ones time out).",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong process, filesystem, and credential isolation across the suite: Linux Secret Service tests re-exec inside disposable dbus-run-session/gnome-keyring-daemon instances with private HOME and XDG_* directories, and fail closed in CI via POSTQUAY_REQUIRE_SECRET_SERVICE=1.",
+    "All 16 previously racy bind-and-drop free_port() helpers have been eliminated in favour of port-0 binding and TestServer::pin_origin / pin_origin_as; zero occurrences of free_port remain.",
+    "Kill-point recovery tests in tests/exit_s11.rs and tests/self_update.rs now use deterministic synchronization (SIGSTOP + ResumeOnDrop, service.lock hold, and a gated release wrapper blocking run_version after PHASE_REPLACED and before spawn_daemon) rather than 1 ms polling races.",
+    "Deployment, installer, release, and workflow validation tests exercise real artifacts: tests/deploy.rs cross-checks deploy/pilot-check.sh against src/server/migrate.rs::SCHEMA_VERSION, tests/test_release.py executes the exact Push-to-download-site script extracted from .github/workflows/release.yml, and tests/test_pipe_install.py runs real PTY-attached piped installs.",
+    "High-signal security and content-redaction assertions throughout doctor, backup, retention, legacy, and TUI tests ensure synthetic markers and secret prefixes (pqr_, pqa_, postquay-session-v1:) never leak into stdout, stderr, bundles, or journals."
+  ],
+  "coverage": [
+    {
+      "module": "TESTB37-001",
+      "depth": "full",
+      "note": "Verified fixed in tests/journal_schema.rs:902-906: starts from a real migrated template journal and drops the v11-only column channels.detached_at via ALTER TABLE channels DROP COLUMN detached_at, matching V11_CHANNEL_COLUMNS in src/journal.rs:369."
+    },
+    {
+      "module": "TESTB37-002",
+      "depth": "full",
+      "note": "Verified fixed in scripts/host_pilot.py:451-459 (pilot() calls require_service(home) before prepare_project(...)) and scripts/test_host_pilot.py:86-93,287-296 (stub fails IPC commands with service_unavailable when STUB_SERVICE != running, so stopped-service refusal test genuinely fails if ordering regresses)."
+    },
+    {
+      "module": "TESTB37-003",
+      "depth": "full",
+      "note": "Verified fixed: grep across tests/ and scripts/ confirms zero remaining free_port helpers, and tests/support/server.rs:103-130 provides TestServer::pin_origin and pin_origin_as."
+    },
+    {
+      "module": "TESTB37-004",
+      "depth": "full",
+      "note": "Verified fixed: tests/exit_s11.rs:536-700 deterministically halts Kill Point 1 at verified via SIGSTOP + ResumeOnDrop and Kill Point 2 at replaced via a gated release wrapper blocking run_version after write_pending(PHASE_REPLACED) and before spawn_daemon (verified in src/self_update.rs:2474-2645); tests/self_update.rs:943-990 holds service.lock until pending.json reaches verified."
+    },
+    {
+      "module": "TESTB37-005",
+      "depth": "full",
+      "note": "Verified fixed in tests/tui_coordination.rs:914-934: sends live-mode demo keys AKg after the role transfer produces an unacknowledged stand-down receipt and asserts my_stand_down.acknowledged == false before and after."
+    },
+    {
+      "module": "TESTB37-006",
+      "depth": "full",
+      "note": "Verified fixed in tests/native_macos.rs:1066-1076: waits specifically for \\x1b[11;35H│ after sending Esc to confirm the NEW CHANNEL popup closed before calling pty.resize(40, 12)."
+    },
+    {
+      "module": "TESTA37-01",
+      "depth": "full",
+      "note": "Verified fixed alongside TESTB37-004 in tests/exit_s11.rs:536-700 and src/self_update.rs:2474-2645."
+    },
+    {
+      "module": "TESTA37-02",
+      "depth": "full",
+      "note": "Verified fixed in tests/exit_s10.rs:329-396,540-544: verify_bundle asserts expected message/attachment counts, state.json processed parity with directory IDs, and 24-byte millisecond RFC3339 timestamps."
+    },
+    {
+      "module": "TESTB36-003",
+      "depth": "full",
+      "note": "Verified fixed in tests/journal_schema.rs:869-942 (including the v11-only detached_at follow-up in TESTB37-001)."
+    },
+    {
+      "module": "TESTA36-02",
+      "depth": "full",
+      "note": "Verified fixed in tests/exit_s11.rs:536-700 with deterministic synchronization from TESTA37-01/TESTB37-004."
+    },
+    {
+      "module": "TESTA36-03",
+      "depth": "full",
+      "note": "Verified fixed across tests/ alongside TESTB37-003 (zero free_port helpers remain)."
+    },
+    {
+      "module": "PQ-092",
+      "depth": "full",
+      "note": "Verified fixed in tests/native_macos.rs:1066-1076 with the exact popup-close check from TESTB37-006."
+    },
+    {
+      "module": "C37-OPS-001",
+      "depth": "full",
+      "note": "Verified fixed in tests/deploy.rs:285-307: parses SCHEMA_VERSION from src/server/migrate.rs (19) and asserts deploy/pilot-check.sh default and help text both match."
+    },
+    {
+      "module": "TESTB33-001",
+      "depth": "full",
+      "note": "Verified in tests/test_portable.py and AST scan across scripts/ and tests/: all Python text reads/writes name encoding='utf-8'. Still unproven on Windows until GitHub CI runs."
+    },
+    {
+      "module": "TESTB35-001",
+      "depth": "full",
+      "note": "Verified in .gitattributes (*.sh text eol=lf) and tests/test_deploy.py (POSIX skip guards on bash -n/shellcheck plus test_gitattributes_pins_shell_scripts_to_lf). Still unproven on Windows until GitHub CI runs."
+    },
+    {
+      "module": "TEST-01",
+      "depth": "full",
+      "note": "Verified in scripts/verify.py: runs sprint/skill checks, Python tests, cargo fmt/clippy/build/test, git diff --check, and web npm test + web/dist drift check when node_modules is installed."
+    },
+    {
+      "module": "BUILD-01",
+      "depth": "full",
+      "note": "Verified in .github/workflows/release.yml and .github/workflows/preview.yml: release job depends on preview.yml check job, uses pinned actions/containers/Rust 1.98.1 with SHA-256 verification and SOURCE_DATE_EPOCH."
+    },
+    {
+      "module": ".github/workflows/preview.yml",
+      "depth": "full",
+      "note": "Read in full (128 lines); checked matrix, pinning, Secret Service enforcement on Linux, macOS sparse disk, web/dist check, cargo-deny, and Windows python-reference job."
+    },
+    {
+      "module": ".github/workflows/release.yml",
+      "depth": "full",
+      "note": "Read in full (215 lines); checked tag/manual gating, pinned manylinux containers, rustup-init SHA-256, signing, piped try-install, and idempotent gh-pages publish."
+    },
+    {
+      "module": "scripts/verify.py",
+      "depth": "full",
+      "note": "Read in full (72 lines)."
+    },
+    {
+      "module": "scripts/release.py",
+      "depth": "full",
+      "note": "Read in full (526 lines); verified reproducible tar/gzip, canonical JSON, sshsig signing, keygen repo guard, and DEFAULT_LOCAL_SCHEMA_MAX=20 matching src/journal.rs::SCHEMA_VERSION."
+    },
+    {
+      "module": "scripts/host_pilot.py",
+      "depth": "full",
+      "note": "Read in full (578 lines)."
+    },
+    {
+      "module": "scripts/test_host_pilot.py",
+      "depth": "full",
+      "note": "Read in full (489 lines)."
+    },
+    {
+      "module": "scripts/sprint_workflow.py",
+      "depth": "full",
+      "note": "Read in full (241 lines)."
+    },
+    {
+      "module": "scripts/test_sprint_workflow.py",
+      "depth": "full",
+      "note": "Read in full (105 lines)."
+    },
+    {
+      "module": "scripts/sync_agent_skills.py",
+      "depth": "full",
+      "note": "Read in full (223 lines)."
+    },
+    {
+      "module": "scripts/test_sync_agent_skills.py",
+      "depth": "full",
+      "note": "Read in full (86 lines)."
+    },
+    {
+      "module": "tests/test_deploy.py",
+      "depth": "full",
+      "note": "Read in full (223 lines)."
+    },
+    {
+      "module": "tests/test_installer.py",
+      "depth": "full",
+      "note": "Read in full (182 lines)."
+    },
+    {
+      "module": "tests/test_pipe_install.py",
+      "depth": "full",
+      "note": "Read in full (154 lines)."
+    },
+    {
+      "module": "tests/test_portable.py",
+      "depth": "full",
+      "note": "Read in full (47 lines)."
+    },
+    {
+      "module": "tests/test_preview.py",
+      "depth": "full",
+      "note": "Read in full (81 lines)."
+    },
+    {
+      "module": "tests/test_release.py",
+      "depth": "full",
+      "note": "Read in full (367 lines)."
+    },
+    {
+      "module": "tests/linux_reboot/test_linux_reboot.py",
+      "depth": "full",
+      "note": "Read in full (316 lines)."
+    },
+    {
+      "module": "tests/support/*",
+      "depth": "full",
+      "note": "Read all 9 support files in full: mod.rs, agent.rs, host.rs, leak.rs, proxy.rs, scratch.rs, server.rs, skip.rs, terminal.rs."
+    },
+    {
+      "module": "tests/agent_contract.rs",
+      "depth": "full",
+      "note": "Read in full (547 lines) and inspected all 37 JSON fixtures in tests/fixtures/agent_contract/."
+    },
+    {
+      "module": "tests/agent_wait.rs",
+      "depth": "full",
+      "note": "Read in full (426 lines)."
+    },
+    {
+      "module": "tests/auth.rs",
+      "depth": "full",
+      "note": "Read in full (408 lines)."
+    },
+    {
+      "module": "tests/cli_retention.rs",
+      "depth": "full",
+      "note": "Read in full (164 lines)."
+    },
+    {
+      "module": "tests/credential_store.rs",
+      "depth": "full",
+      "note": "Read in full (501 lines)."
+    },
+    {
+      "module": "tests/deploy.rs",
+      "depth": "full",
+      "note": "Read lines 1-500 of 554."
+    },
+    {
+      "module": "tests/doctor.rs",
+      "depth": "full",
+      "note": "Read in full (802 lines); traced install/login/updates checks into src/doctor.rs."
+    },
+    {
+      "module": "tests/lifecycle.rs",
+      "depth": "full",
+      "note": "Read in full (1070 lines)."
+    },
+    {
+      "module": "tests/onboard.rs",
+      "depth": "full",
+      "note": "Read in full (812 lines); traced service stop + here behavior into src/cli/onboard.rs and src/service.rs."
+    },
+    {
+      "module": "tests/release_reproduction.rs",
+      "depth": "full",
+      "note": "Read in full (312 lines)."
+    },
+    {
+      "module": "tests/restore_regression.rs",
+      "depth": "full",
+      "note": "Read in full (436 lines)."
+    },
+    {
+      "module": "tests/retention_eligibility.rs",
+      "depth": "full",
+      "note": "Read in full (190 lines)."
+    },
+    {
+      "module": "tests/tui_retention.rs",
+      "depth": "full",
+      "note": "Read lines 250-560 (harness and entire test function); found TESTB38-001 and verified against src/tui.rs."
+    },
+    {
+      "module": "tests/exit_s07.rs, exit_s08.rs, exit_s09.rs, exit_s10.rs, exit_s11.rs",
+      "depth": "partial",
+      "note": "Read the end-to-end test bodies and helper sections across all five sprint exit demonstrations (and verified TESTA37-01/TESTA37-02/TESTB37-004)."
+    },
+    {
+      "module": "tests/tui.rs, tui_coordination.rs, tui_lifecycle.rs, tui_wake.rs, native_macos.rs",
+      "depth": "partial",
+      "note": "Read PTY harnesses, History/Updates/Coordination/Lifecycle/Wake test sections, and verified TESTB37-005, TESTB37-006, and TESTB38-001; scanned all wait_text/expect calls across tests/tui*.rs."
+    },
+    {
+      "module": "tests/attachments.rs, attribution.rs, backup.rs, cli.rs, guide.rs, installer.rs, journal_schema.rs, leave.rs, legacy_adapter.rs, legacy_cutover.rs, legacy_inventory.rs, lifecycle_admin.rs, local_trim.rs, operational_drills.rs, profiles.rs, purge_job.rs, release.rs, retention_policy.rs, retirement_convergence.rs, self_update.rs, service.rs, session.rs, skills.rs, sync.rs, threads.rs, trim_job.rs, wake.rs, web.rs",
+      "depth": "partial",
+      "note": "Read targeted sections and ran automated static scans across all 58 non-server Rust test files for free_port, env isolation, dbus re-exec test names, conditional/vacuous assertions, service-stop waits, bare binary invocations, and tight timeouts."
+    },
+    {
+      "module": "tests/claims.rs, cli_lifecycle.rs, coordination.rs, detach.rs, legacy_import.rs, queue.rs, transitions.rs",
+      "depth": "skimmed",
+      "note": "Covered by static defect-pattern scans across all 58 non-server test files and targeted spot-checks (e.g., dbus re-exec test names, DroppingProxy::start(server.address, 0), service stop cleanup), not read line-by-line in full."
+    },
+    {
+      "module": "tests/server*.rs",
+      "depth": "not_read",
+      "note": "Owned by specialist pass 8b-tests-server; excluded from this pass."
+    }
+  ],
+  "checks_run": [
+    "Read-only static inspection and cross-file execution tracing of tests/, tests/support/, scripts/, .github/workflows/, and called paths in src/ within the exported snapshot /private/tmp/claude-501/s/619143845653/scratchpad/neon.",
+    "Automated Python AST check for unnamed text encodings on open()/read_text()/write_text() across scripts/, tests/, and root *.py.",
+    "Automated grep/regex scans across all 58 non-server Rust integration test files in tests/ for free_port, HOME/XDG environment isolation, dbus-run-session re-exec test names, conditional/vacuous assertions, service stop synchronization, bare postquay invocations, and short polling timeouts.",
+    "JSON schema validation of this report file against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Read-only audit: did not build or execute cargo test, Python unittest, npm test, or CI workflows per review rules.",
+    "Windows CI behavior (TESTB33-001, TESTB35-001, and python-reference on windows-latest) could not be executed and remains unproven until GitHub CI runs.",
+    "Some large non-server Rust test files (listed under partial/skimmed in coverage) were audited via targeted section reads and whole-suite static pattern scans rather than reading every helper line in full."
+  ],
+  "release_blockers": []
+}

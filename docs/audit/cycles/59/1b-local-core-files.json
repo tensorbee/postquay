@@ -1,0 +1,114 @@
+{
+  "summary": "Static review of local file handling and lifecycle state at 8971433 found three defects. Cache cleanup can report completion when files remain, a failed hydration submission can leave a permanent in-progress state until restart, and a partial lease-ending write can strand the local effect state. The direct Cycle 58 archive preservation and new claim indexes are present.",
+  "findings": [
+    {
+      "id": "LC59B-001",
+      "title": "Local cache cleanup reports success when filesystem removal fails",
+      "category": "Retention and local cleanup",
+      "location": "src/bindings.rs:497 detach; src/bindings.rs:523 cache_cleared_at; src/bindings.rs:550-575 post-commit cleanup; src/attachments.rs:445-453 channel_cache_files; src/attachments.rs:492-503 collect_files; src/service.rs:14114-14153 finish_local_trim",
+      "evidence": "Detach commits cache_cleared_at and deletes cache references before enumerating and unlinking files. Enumeration skips directory and entry errors and both unlink loops discard results. The successful reply includes cache_cleared=true. Local trim computes files and bytes from candidate paths, ignores all unlink results and marks the trim completed. Both explicit and scheduled trim use the same helper at src/service.rs:14075 and :14636.",
+      "reproduction": "Use a synthetic channel with a cached remote attachment. Have a local filesystem fixture return a permission or transient I/O error on removal after the journal commit. Observe that detach still reports cache_cleared, or that a local trim reports completion and reclaimed bytes while the attachment still exists.",
+      "root_cause": "Cleanup records and results use committed row changes and attempted removals as evidence of successful file deletion.",
+      "impact": "An operator can believe cached material was removed from this machine while the bytes remain. Retention reports overstate reclaimed storage. The startup sweep at src/service.rs:398-404 attempts orphan removal after a restart and also discards unlink errors.",
+      "recommendation": "Keep row changes committed before deleting files. Report successful removals from unlink results, treat missing files as idempotent, and durably retain unfinished cleanup so a retry can finish after the filesystem recovers. Record cache_cleared_at only after the known cleanup completes.",
+      "tradeoffs": "The command needs to distinguish committed row eviction from pending file removal. Retry records must preserve current deterministic cache-path handling so queued cleanup cannot remove a newly hydrated file.",
+      "verification": "Add a fault-injected detach and local trim test using synthetic attachments. Assert residual files and partial status on failure, then retry and assert actual file removal and accurate counts.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "LC59B-002",
+      "title": "A refused hydration submission can leave an attachment stuck in progress",
+      "category": "Attachment recovery",
+      "location": "src/service.rs:7119-7133 and :7162-7263 start_hydration; src/service.rs:1005-1023 completed hydration handling; src/service.rs:4875-4911 UnsettledHydrations; src/workers.rs:1391-1412 submit",
+      "evidence": "start_hydration writes hydrating before submitting the worker request. If a dead worker cannot be replaced or the replacement cannot take the request, submit returns None. That branch ignores any SQLite failure from reset_hydration and returns a synchronous error. The retry tracker is only populated when a PendingHydration is removed from the pending list. A subsequent request returns the saved hydrating state before attempting another download.",
+      "reproduction": "In a service fixture, make the worker submission fail after mark_hydrating commits and make the subsequent reset fail once. Restore worker and journal availability, then request the same attachment again. The row still reports hydrating and no request is submitted.",
+      "root_cause": "The failed-submission branch has no pending entry and bypasses the retry mechanism used when a started worker finishes during a journal write failure.",
+      "impact": "The attachment remains unavailable after the transient failures clear. Startup reconcile_hydrations at src/service.rs:393 resets the row on restart.",
+      "recommendation": "Register the attachment key in the existing unsettled-hydration recovery when resetting a refused submission fails. Preserve the current protection for rows that have already settled.",
+      "tradeoffs": "The retry must target the original in-progress row so it cannot reset a newer hydration after an attachment is removed and reinserted.",
+      "verification": "Inject worker submission refusal and a single failure of reset_hydration. Assert the daemon resets the row after journal recovery and a later attachment request succeeds without restart.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC59B-003",
+      "title": "An interrupted lease-ending write can strand the local effect phase",
+      "category": "Journal atomicity",
+      "location": "src/claims.rs:162-208 set_state and end_lapsed; src/service.rs:1190-1193 heartbeat; src/service.rs:19990-20017 release result",
+      "evidence": "set_state commits a terminal lease state in one statement and then promotes unresolved effects in a second statement. If the second write fails, the lease is already terminal. Periodic end_lapsed only enumerates active leases, so it will never pick the row up after recovery. Startup mark_interrupted_uncertain at src/service.rs:431 and src/claims.rs:399 performs the broad repair.",
+      "reproduction": "Build a synthetic expired local lease with one open effect. Inject a journal error into the effect update after the lease write succeeds. Remove the error and run the ordinary periodic lapse processing again. The lease stays terminal and the effect stays open.",
+      "root_cause": "Two dependent journal mutations commit independently and ongoing lapse recovery only queries active leases.",
+      "impact": "The local coordination projection retains an intent or started effect under an already-ended lease and misses the uncertain-effect state until another explicit settlement or restart. The local claim preflight checks uncertain effects at src/service.rs:15782-15790. The server separately promotes effects in its release transaction at src/server/claims.rs:1259-1266, which limits impact for effects it already knows.",
+      "recommendation": "Update lease and effect state in the same savepoint or transaction so the periodic lapse path can retry both after a failure. Keep startup recovery for projections written by older builds.",
+      "tradeoffs": "The savepoint adds one short transactional boundary and should be tested inside any caller-owned transaction.",
+      "verification": "Inject an effect-update failure while ending a lapsed lease. Assert both writes roll back and the next lapse pass commits both state changes together.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Spool quota reservations and staging guards preserve size and ownership, and spool deletion follows a committed journal savepoint.",
+    "The daemon serializes channel detach row changes and synchronous deterministic cache unlinks, and invalidates in-flight sync epochs on detach and reattach.",
+    "Unix IPC bounds accepted reads and verifies peer ownership before request dispatch."
+  ],
+  "coverage": [
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Traced detach, reattach, binding and session resolution, membership adoption, observed lifecycle writes, and selected regressions. LC-002/LC31B-02 at :497-508 and :552-576 gate file removal on the explicit option. LC37B-001 uses synchronous deterministic path removal at :562-575 and src/service.rs:398-404. LC37B-002 checks purge ahead of detach at :270-277. LC39B-001/ARCH39-001 use +channel_id at :391-396. LC39B-002 preserves SQLite errors at :1434-1440. LC42B-001 validates the remote agent and updates the membership name at :1977-2005. LC48B-001 shares one savepoint at :285-320. LC57-001 generation guards in this module are at :1070-1085. LC58B-001 saves the marker at :531-538, restores archived phase from it at :895-906, and stores or clears it on lifecycle writes at :1096-1103. The normal archive-reattach test is tests/detach.rs:1096 and the detached archive/restore test is at :2544."
+    },
+    {
+      "module": "src/journal.rs, src/schema_022.sql and src/claims.rs",
+      "depth": "partial",
+      "note": "Reviewed journal open, diagnosis, migration and schema 22 validation, plus claim queries and expiry. ARCH58-001 is present at src/journal.rs:39, :63, :524-528 and :847-853. The three partial indexes in src/schema_022.sql:5-12 match active leases, open effects by lease and unresolved uncertain effects. src/claims.rs:711-746 contains four query-plan checks. Earlier migration fixture coverage was sampled."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Traced eligibility, local adapter, policy writes and trim row/file accounting. LC36B-001 uses a blocked status marker at :186-198 and :616-618. LC36B-002 uses fractional UTC comparison at :343-378. LC42B-003 collects quarantined reply parents at :789-794. LC13B-01/LC26B-01 report committed groups, keep references belonging to unprocessed threads and use 500-thread groups at :1574-1663. LC35B-001 limits attachment-only previews to verified remote cache at :884-919."
+    },
+    {
+      "module": "src/file_io.rs and src/spool.rs",
+      "depth": "partial",
+      "note": "Traced attachment inspection and copy, pool admission and shutdown, spool reservation, staging, recovery and release. LC38B-002 pins an opened regular file against its pre-open identity at src/file_io.rs:389-425. LC11B-02 startup pending spool sweep is src/spool.rs:301-310 and :365-415. The post-commit spool release savepoint is at :318-343."
+    },
+    {
+      "module": "src/service.rs, src/sync.rs, src/messages.rs and src/attachments.rs call paths",
+      "depth": "partial",
+      "note": "Reviewed dispatch, background cleanup, lifecycle, claim and hydration paths used by findings. LC35C-01/LC36C-01 remove deterministic cache paths synchronously at src/service.rs:4634-4641, :7197-7214 and :14141-14145. LC31B-01/LC31C-01 distinguish unreadable from missing data at src/service.rs:6692-6699 and :7048-7054. LC40B-001 detach and reattach reset local epoch and follow-up at src/service.rs:9610-9616 and :9685-9687. LC58D-001 archive epoch uses the local ID returned by hold_refused at src/service.rs:25159-25174 and consumed at :19531-19535."
+    },
+    {
+      "module": "src/domain.rs and src/contract.rs",
+      "depth": "partial",
+      "note": "Reviewed command capability and stdin allowlist tables, error envelope and exit mappings. LC35B-002 mappings are in src/domain.rs:1531-1567."
+    },
+    {
+      "module": "src/ipc/mod.rs and src/ipc/unix.rs",
+      "depth": "partial",
+      "note": "Reviewed shared request and response limits, Unix reading and accepting, socket shutdown signalling, state directories and lock setup."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "skimmed",
+      "note": "Sampled named-pipe framing, connection lifetime, listener and state-lock setup. Windows is outside supported release platforms."
+    }
+  ],
+  "checks_run": [
+    "Read-only source and regression-fixture inspection. Traced SQL, Rust control flow, journal/file ordering, and relevant callers with line references."
+  ],
+  "limitations": [
+    "No product execution, test execution, shell-based fault injection, builds, CI, runtime platform verification, network use or measurements in this pass. Review evidence supplied with the snapshot is implementer evidence.",
+    "Coverage is partial. Historical fixtures were sampled and prior findings outside the traced paths were not independently verified."
+  ],
+  "release_blockers": []
+}

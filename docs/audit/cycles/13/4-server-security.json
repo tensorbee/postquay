@@ -1,0 +1,455 @@
+{
+ "summary": "The area is sound. The earlier fixes checked are in the code. One is incomplete: secrets that are over were kept away from the single writer for refresh and logout, but not for invites and script keys (4SS13-001, P3). No way was found to cross an organisation, gain a role, delete without a person's approval or get deleted text back. This was a reading review; nothing was built or run.",
+ "findings": [
+  {
+   "id": "4SS13-001",
+   "title": "Used or expired invites and ended script keys still reach the single writer, without any limit",
+   "category": "security",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/http.rs:841-856 (exchange); src/server/people.rs:575-587 (redeem_invite), 746-796 (exchange_key); src/server/web/api.rs:173-183 (Guard::note), join_start, join_finish",
+   "evidence": "exchange() hands every well-formed invite or key to runtime.writer.run. redeem_invite and exchange_key open BEGIN IMMEDIATE before they look the secret up. Only InviteNotFound and InvalidToken are counted by the limiter. A secret that is over gives InviteConsumed, InviteExpired, AccountDisabled, DeviceRevoked or TokenExpired, and none of these is counted. Guard::note in the web app leaves out the same errors, so /web/api/join/start and /web/api/join have the same gap. join_start with a link that is still valid also writes a challenge each time and has no limit, unlike sign_in_start. The writer queue holds 64 requests (WRITER_QUEUE_CAPACITY) and answers queue_full beyond that. Refresh and logout were repaired for exactly this in 4SS2-003 and 4SS3-002: settled_refresh answers on a reader. The two tests for it call only refresh and logout.",
+   "reproduction": "Traced by reading, not run. 1. Take a join link that has already connected a computer, or the script key of a person who was removed. 2. Send POST /v1/auth/exchange with it from many connections at once, without any sign-in. 3. Each request passes is_blocked, takes a place in the writer queue and a write transaction, and is refused without being counted, so it never stops. A direct test: hold BEGIN IMMEDIATE on the database as a_secret_that_is_over_never_reaches_the_writer does, then post a used invite and a revoked key. Both wait for the lock instead of being refused at once.",
+   "root_cause": "The repair of 4SS2-003 and 4SS3-002 was made for the two refresh-secret routes. The other route that takes a secret without a sign-in kept the writer as the place where a settled secret is refused, and the limiter counts only secrets that never existed.",
+   "impact": "Somebody who no longer has access, or who found an old link, can compete with the agents for the 64 places of the only writer. When it is full, messages, claims and heartbeats get a retryable 503. No data is exposed or changed. How many requests are needed was not measured.",
+   "recommendation": "Before the writer is asked, answer settled secrets on a reader: view_invite plus the connects or adds_passkey check for invites, and the same query as exchange_key for keys. join_password already does this. Keep the check inside the write transaction for the race. Give join_start the sign_in_starts limit.",
+   "tradeoffs": "One more short read for each exchange. Counting these errors in the limiter instead would be smaller, but a script that keeps trying an expired key could then block other people behind the same address.",
+   "verification": "Extend a_secret_that_is_over_never_reaches_the_writer with a used invite, an expired or revoked invite and a revoked script key on /v1/auth/exchange, and a used link on /web/api/join/start, while another connection holds the write lock. Each must be refused at once with its present error code."
+  }
+ ],
+ "strengths": [
+  "Authorisation is checked again inside the write transaction, and the organisation always comes from the token.",
+  "Approvals are bound to person, channel, action and content, and are used once.",
+  "A purge finishes only after rows and files were counted as zero, and restores apply the separate deletion log before serving.",
+  "Open downloads and live connections check access again while they run and end when it is lost.",
+  "The web app shows messages as text only, holds on to one sign-in per page and sends its token with every change."
+ ],
+ "coverage": [
+  {
+   "module": "4SS12-001",
+   "depth": "full",
+   "note": "sweep_plan selects blobs of an archived channel only when every upload naming them belongs to a retired message, never while purging, never when an attachment row still names them; names and checksums are cleared in the same transaction. The test covers three kinds of file in three channel states and would fail without the condition. Verified by reading."
+  },
+  {
+   "module": "4SS12-002",
+   "depth": "full",
+   "note": "The test the_documents_name_only_routes_that_exist compares three documents with ROUTES and can fail. Verified by reading."
+  },
+  {
+   "module": "WT12-01",
+   "depth": "full",
+   "note": "replace() records replaced_by only for the same person, goes_on() follows the chain for open downloads only, lookup() still refuses the old session. The test covers sign-out and another person. Verified by reading."
+  },
+  {
+   "module": "4SS11-001",
+   "depth": "full",
+   "note": "remove_expired treats script-key secrets as well. Verified by reading."
+  },
+  {
+   "module": "4SS11-002",
+   "depth": "full",
+   "note": "list_keys takes revoked_at from key, device and grant. Verified by reading."
+  },
+  {
+   "module": "4SS11-003",
+   "depth": "full",
+   "note": "begin_session ends the replaced session in the same write. Verified by reading."
+  },
+  {
+   "module": "4SS11-004",
+   "depth": "full",
+   "note": "Stated under Security rules in document 17. Verified by reading."
+  },
+  {
+   "module": "4SS11-005",
+   "depth": "full",
+   "note": "Covered by the route test of 4SS12-002. Verified by reading."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "full",
+   "note": "hand_over waits at most four times 30 s and rechecks access each time; the guard is released with the task. Verified by reading."
+  },
+  {
+   "module": "4SS10-001",
+   "depth": "full",
+   "note": "change_person and add_person ask for a recent sign-in when they give rights; the page asks through recently(). Verified by reading."
+  },
+  {
+   "module": "4SS10-002",
+   "depth": "full",
+   "note": "Expired rows are removed in bounded numbers with a renewal. Verified by reading."
+  },
+  {
+   "module": "4SS10-003",
+   "depth": "full",
+   "note": "join_with_password ends browsers and computer links. Verified by reading."
+  },
+  {
+   "module": "4SS9-001",
+   "depth": "full",
+   "note": "Incoming messages are limited to 4 KiB, data closes the socket, 100 connections per account. Verified by reading."
+  },
+  {
+   "module": "4SS9-002",
+   "depth": "full",
+   "note": "require_recent guards links, keys and passkey registration. Verified by reading."
+  },
+  {
+   "module": "4SS9-003",
+   "depth": "full",
+   "note": "Purge preview, approval and request require a human member. Verified by reading."
+  },
+  {
+   "module": "4SS9-004",
+   "depth": "full",
+   "note": "The renewal text in document 17 matches tokens.rs. Verified by reading."
+  },
+  {
+   "module": "4SS8-001",
+   "depth": "full",
+   "note": "Removing a passkey or computer ends the computer links it could have made. Verified by reading."
+  },
+  {
+   "module": "4SS8-002",
+   "depth": "full",
+   "note": "retire_batch checks the policy again, its expiry included. Verified by reading."
+  },
+  {
+   "module": "4SS8-003",
+   "depth": "full",
+   "note": "The grant check is an EXISTS on device_org_grants. Verified by reading."
+  },
+  {
+   "module": "4SS7-001",
+   "depth": "full",
+   "note": "The pause reason is kept. Verified by reading."
+  },
+  {
+   "module": "4SS7-002",
+   "depth": "full",
+   "note": "A policy whose minimum age became longer stops a running trim. Verified by reading."
+  },
+  {
+   "module": "4SS7-003",
+   "depth": "full",
+   "note": "The sweep clears name and checksum of uploads of retired messages. Verified by reading."
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "full",
+   "note": "A password change ends other browsers and links. Verified by reading."
+  },
+  {
+   "module": "4SS6-001",
+   "depth": "full",
+   "note": "Fix present in the current code. Verified by reading."
+  },
+  {
+   "module": "4SS6-002",
+   "depth": "full",
+   "note": "The restore pauses every enabled policy and skips pending trim items. Verified by reading."
+  },
+  {
+   "module": "4SS6-003",
+   "depth": "full",
+   "note": "Invented names have their own limiter and a full table keeps blocked entries. Verified by reading."
+  },
+  {
+   "module": "4SS6-004",
+   "depth": "full",
+   "note": "One constant for the default age is used in all four places. Verified by reading."
+  },
+  {
+   "module": "4SS6-005",
+   "depth": "full",
+   "note": "trim_files_done clears name and checksum for removed and deferred files; schema 018 clears old rows. Verified by reading."
+  },
+  {
+   "module": "4SS6-006",
+   "depth": "full",
+   "note": "A replayed membership must still be active. Verified by reading."
+  },
+  {
+   "module": "4SS3-001",
+   "depth": "full",
+   "note": "approvals is in the list of tables a purge deletes from. Verified by reading."
+  },
+  {
+   "module": "4SS3-002",
+   "depth": "full",
+   "note": "Fixed for refresh and logout through settled_refresh and tested. Invites and script keys that are over still reach the writer: 4SS13-001. Verified by reading."
+  },
+  {
+   "module": "4SS3-003",
+   "depth": "full",
+   "note": "The administrator role is chosen first. Verified by reading."
+  },
+  {
+   "module": "4SS2-001",
+   "depth": "full",
+   "note": "passwords::find returns every person the name can mean. Verified by reading."
+  },
+  {
+   "module": "4SS2-002",
+   "depth": "full",
+   "note": "An early end of a trim announces what was deleted. Verified by reading."
+  },
+  {
+   "module": "4SS2-003",
+   "depth": "full",
+   "note": "Fixed for refresh and logout. The invite and key exchange counts made-up codes, but not used ones: 4SS13-001. Verified by reading."
+  },
+  {
+   "module": "4SS2-004",
+   "depth": "full",
+   "note": "Fix present in the current code. Verified by reading."
+  },
+  {
+   "module": "PQ-012",
+   "depth": "full",
+   "note": "complete_through_revision stays below a running trim. Verified by reading."
+  },
+  {
+   "module": "PQ-013",
+   "depth": "full",
+   "note": "Retirements stay until the tombstone is written. Verified by reading."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "full",
+   "note": "recheck_stream asks for the browser session. Verified by reading."
+  },
+  {
+   "module": "PQ-025",
+   "depth": "full",
+   "note": "Guesses are counted before the work and refunded when right. Verified by reading."
+  },
+  {
+   "module": "PQ-026",
+   "depth": "full",
+   "note": "unless_absent is in place. Verified by reading."
+  },
+  {
+   "module": "PQ-027",
+   "depth": "full",
+   "note": "The registrant is checked again and the challenge is bound to its subject. Verified by reading."
+  },
+  {
+   "module": "PQ-029",
+   "depth": "full",
+   "note": "Fix present in the current code. Verified by reading."
+  },
+  {
+   "module": "PQ-031",
+   "depth": "full",
+   "note": "An approval has its own shorter expiry once given. Verified by reading."
+  },
+  {
+   "module": "PQ-032",
+   "depth": "full",
+   "note": "The restore deletes browsers, links, challenges and approvals and revokes invites, invitations and tickets. Verified by reading."
+  },
+  {
+   "module": "PQ-033",
+   "depth": "full",
+   "note": "session.ts holds the token of the sign-in the page was loaded with; api() refuses when it changed. Verified by reading."
+  },
+  {
+   "module": "PQ-034",
+   "depth": "full",
+   "note": "The membership ordering is in place. Verified by reading."
+  },
+  {
+   "module": "PQ-035",
+   "depth": "full",
+   "note": "Pending reservations count as places taken. Verified by reading."
+  },
+  {
+   "module": "PQ-036",
+   "depth": "full",
+   "note": "useData and useMessages clear withdrawn data; the channel list takes the page away. Verified by reading."
+  },
+  {
+   "module": "PQ-037",
+   "depth": "full",
+   "note": "Fix present in the current code. Verified by reading."
+  },
+  {
+   "module": "PQ-038",
+   "depth": "full",
+   "note": "Fix present in the current code. Verified by reading."
+  },
+  {
+   "module": "PQ-039",
+   "depth": "full",
+   "note": "sign_in_start has its own limit of 60 a minute per address. join_start has none: see 4SS13-001. Verified by reading."
+  },
+  {
+   "module": "PQ-040",
+   "depth": "full",
+   "note": "Cancelling a trim answers with the job status. Verified by reading."
+  },
+  {
+   "module": "WT2-01",
+   "depth": "full",
+   "note": "Only a 204 answer to this page's own change replaces the held token. Verified by reading."
+  },
+  {
+   "module": "WT2-06",
+   "depth": "full",
+   "note": "The __Host- cookie is preferred. Verified by reading."
+  },
+  {
+   "module": "WT10-03",
+   "depth": "full",
+   "note": "The question offers a passkey where the person has one. Verified by reading."
+  },
+  {
+   "module": "WT11-01",
+   "depth": "full",
+   "note": "A failed reload clears the page state. Verified by reading."
+  },
+  {
+   "module": "WT11-02",
+   "depth": "full",
+   "note": "Two actions share one question and a late answer closes only its own. Verified by reading."
+  },
+  {
+   "module": "src/server/auth/",
+   "depth": "full",
+   "note": "Everything but the tests of tokens.rs."
+  },
+  {
+   "module": "src/server/web/",
+   "depth": "full",
+   "note": "All non-test code; tests in part."
+  },
+  {
+   "module": "src/server/people.rs",
+   "depth": "partial",
+   "note": "Up to about line 1010 of the non-test code; the rest and its tests not read in full."
+  },
+  {
+   "module": "src/server/{tenancy,membership,invitations,approvals,limiter,error}.rs",
+   "depth": "partial",
+   "note": "Non-test code; of error.rs the first 120 lines only."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "partial",
+   "note": "Lines 1 to 1470 and selected tests."
+  },
+  {
+   "module": "src/server/config.rs",
+   "depth": "partial",
+   "note": "Lines 1 to 330."
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "partial",
+   "note": "Lines 1 to about 1370."
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "partial",
+   "note": "Nearly all non-test code; some structures and constants and the tests not read."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "partial",
+   "note": "Download authorisation, stream recheck, leases and sweep read; reservation and publication not read in this pass."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "partial",
+   "note": "Nearly all non-test code."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "partial",
+   "note": "Lines 1 to about 320."
+  },
+  {
+   "module": "src/server/routes/",
+   "depth": "partial",
+   "note": "admin, org, lifecycle and messages essentially whole; uploads to line 900; invitations, channels, retention and sessions in part."
+  },
+  {
+   "module": "src/server/routes/{claims,coordination,transitions}.rs",
+   "depth": "skimmed",
+   "note": "Only the list of handlers."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "The part of the restore that ends access, approvals and policies."
+  },
+  {
+   "module": "Server schemas 012 to 015 and 018",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "web/src",
+   "depth": "partial",
+   "note": "main.tsx, the pages, and the sign-in, session, api, passkey, live, router, approval, thread and clipboard code read; UI primitives and layout not read."
+  },
+  {
+   "module": "docs/hld/17-keys-and-web-app.md",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "docs/removal.md, docs/retention.md",
+   "depth": "partial",
+   "note": "First part of each."
+  },
+  {
+   "module": "deploy/",
+   "depth": "partial",
+   "note": "Caddy, server, systemd and firewall templates read; provision.sh and the guides not read."
+  },
+  {
+   "module": "deny.toml",
+   "depth": "full",
+   "note": "Read. The advisories themselves could not be looked up."
+  },
+  {
+   "module": "docs/system.md, docs/release/, .github/workflows/",
+   "depth": "not_read",
+   "note": "Not read."
+  },
+  {
+   "module": "review-context/changes.diff, baseline.md, coverage.md",
+   "depth": "not_read",
+   "note": "Not read."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with sed, grep, cat and similar tools.",
+  "Checked by search that the Rust tests named with the earlier findings of this area exist; read only some of them.",
+  "Checked that this report parses as JSON and has the fields of the schema."
+ ],
+ "limitations": [
+  "The brief allowed no build, test, network, git or docker, so no test was run and the results in evidence.md are not confirmed.",
+  "The effect of 4SS13-001 under load was not measured.",
+  "Dependency advisories could not be looked up.",
+  "Some files were read in part or not at all; see coverage.",
+  "For some older findings only the presence of the fix was checked, not every regression test."
+ ],
+ "release_blockers": []
+}

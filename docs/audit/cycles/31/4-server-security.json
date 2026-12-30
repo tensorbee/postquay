@@ -1,0 +1,477 @@
+{
+ "summary": "No defect that still needs a change was found in server identity, authorisation, data deletion or the browser sign-in and message code. Every earlier 4SS fix was looked up in the current code or document and is in place. About 20 of the regression tests were read and assert the behaviour that was repaired; no test was run. The coordination, claim and transition modules were read only for their authority checks.",
+ "findings": [],
+ "strengths": [
+  "Changes check the caller again inside the immediate write transaction: member, device, grant, web session and, for giving rights, a recent sign-in.",
+  "Deletion checks its authority for each batch, and legal holds, ended policies, lost rights and restored channels stop what is still pending.",
+  "Agent sessions are bound to account, device, organisation and channel, and names and authors come from the server, not from the request.",
+  "The web app shows message text as plain text under a content security policy with a nonce, and removes secrets from the address bar.",
+  "A restore brings back no browser session, link, approval, invite or unused ticket, and deletion policies wait for an administrator.",
+  "The proxy template keeps addresses and headers, and so join codes, out of its logs."
+ ],
+ "coverage": [
+  {
+   "module": "4SS2-001",
+   "depth": "partial",
+   "note": "Name lookup answers for the names that were meant and the web join and sign-in use the same folding; a_name_in_any_alphabet_signs_in_in_any_capitals covers capitals and a second person of a name. Test body read; not run."
+  },
+  {
+   "module": "4SS2-002",
+   "depth": "partial",
+   "note": "announce_early_end publishes what a cancelled or failed trim already deleted; a_trim_that_resumes_after_another_uses_a_new_revision asserts the hint and the feed. Test body read; not run."
+  },
+  {
+   "module": "4SS2-003",
+   "depth": "partial",
+   "note": "Readers answer first and the writer is used only for a real change. Test not read or run."
+  },
+  {
+   "module": "4SS2-004",
+   "depth": "partial",
+   "note": "no-store and the security headers are set on the web answers. Test not read or run."
+  },
+  {
+   "module": "4SS3-001",
+   "depth": "partial",
+   "note": "Approvals of a channel are deleted by the purge. Test not read or run."
+  },
+  {
+   "module": "4SS3-002",
+   "depth": "partial",
+   "note": "As 4SS2-003. Test not read or run."
+  },
+  {
+   "module": "4SS3-003",
+   "depth": "partial",
+   "note": "operator_qualifies puts an admin row first. Test not read or run."
+  },
+  {
+   "module": "4SS6-001",
+   "depth": "partial",
+   "note": "retire_batch rechecks the policy for each batch; a_job_removes_nothing_more_once_its_policy_has_ended tries five ways for it to end. Test body read; not run."
+  },
+  {
+   "module": "4SS6-002",
+   "depth": "partial",
+   "note": "backup.rs sets pause_reason 'restored' on every enabled policy and skips pending trim items. Test not read or run."
+  },
+  {
+   "module": "4SS6-003",
+   "depth": "partial",
+   "note": "Name-keyed limiter as described at 4SS17-001. Test not read or run."
+  },
+  {
+   "module": "4SS6-004",
+   "depth": "partial",
+   "note": "Default age is 7,776,000 s, 90 days. Test not read or run."
+  },
+  {
+   "module": "4SS6-005",
+   "depth": "partial",
+   "note": "trim_files_done and the sweep overwrite name and checksum; a_removed_file_leaves_neither_its_name_nor_its_checksum checks both columns for the trim path. Test body read; not run."
+  },
+  {
+   "module": "4SS6-006",
+   "depth": "partial",
+   "note": "A replayed membership change goes through replay_membership. Test not read or run."
+  },
+  {
+   "module": "4SS7-001",
+   "depth": "partial",
+   "note": "record_policy_job_outcome keeps an existing pause_reason; asserted at the end of a_job_removes_nothing_more_once_its_policy_has_ended. Test body read; not run."
+  },
+  {
+   "module": "4SS7-002",
+   "depth": "partial",
+   "note": "A failed trim can be cancelled, except restore_superseded; a_failed_trim_can_be_cancelled_before_it_is_tried_again checks both. Test body read; not run."
+  },
+  {
+   "module": "4SS7-003",
+   "depth": "partial",
+   "note": "As 4SS6-005; the restore path in purge.rs overwrites name and checksum too. Test body read; not run."
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "partial",
+   "note": "A new password ends open computer links (end_computer_links). Test not read or run."
+  },
+  {
+   "module": "4SS7-005",
+   "depth": "partial",
+   "note": "places_taken counts active agents and open invitations, with a separate limit of 10,000 for all there ever were. Test not read or run."
+  },
+  {
+   "module": "4SS8-001",
+   "depth": "partial",
+   "note": "end_computer_links is called on passkey removal and browser sign-out. Test not read or run."
+  },
+  {
+   "module": "4SS8-002",
+   "depth": "partial",
+   "note": "As 4SS6-001, including a longer minimum age and an expired policy. Test body read; not run."
+  },
+  {
+   "module": "4SS8-003",
+   "depth": "partial",
+   "note": "lifecycle::computers leaves out platform 'web'. Test not read or run."
+  },
+  {
+   "module": "4SS9-001",
+   "depth": "partial",
+   "note": "stream.rs limits incoming messages and frames to 4 KiB, ends the socket on any data frame, and has a stream limit per account and a send timeout. Test not read or run."
+  },
+  {
+   "module": "4SS9-002",
+   "depth": "partial",
+   "note": "require_recent uses 10 minutes; a_sign_in_that_ended_while_a_request_waited_gives_nothing ages the session and expects passkey_required on five routes. Test body read; not run."
+  },
+  {
+   "module": "4SS9-003",
+   "depth": "partial",
+   "note": "purge uses require_human_member. Test not read or run."
+  },
+  {
+   "module": "4SS9-004",
+   "depth": "partial",
+   "note": "docs/digitalocean.md describes renewal, including the one-hour repeat of a lost answer. Document read, no test."
+  },
+  {
+   "module": "4SS10-001",
+   "depth": "partial",
+   "note": "remove_expired covers key rows. Test not read or run."
+  },
+  {
+   "module": "4SS10-002",
+   "depth": "partial",
+   "note": "Revocations keep the first revocation time (COALESCE). Test not read or run."
+  },
+  {
+   "module": "4SS10-003",
+   "depth": "partial",
+   "note": "replace ends the old web session; a_download_outlives_a_new_proof_but_not_the_end_of_the_session looks up each replaced session and expects a refusal (first part of the body read, not run)."
+  },
+  {
+   "module": "4SS11-001",
+   "depth": "partial",
+   "note": "Fix present in the web session and link code. Test not read or run."
+  },
+  {
+   "module": "4SS11-002",
+   "depth": "partial",
+   "note": "Giving rights needs a recent sign-in (gives). Test not read or run."
+  },
+  {
+   "module": "4SS11-003",
+   "depth": "partial",
+   "note": "end_computer_links ends open links together with the sign-in that made them. Test not read or run."
+  },
+  {
+   "module": "4SS11-004",
+   "depth": "partial",
+   "note": "docs/hld/17-keys-and-web-app.md, Limits, now says that an administrator who knows the channel can invite people to it, themselves included. Document read."
+  },
+  {
+   "module": "4SS11-005",
+   "depth": "partial",
+   "note": "Covered since by the route check of 4SS12-002; documents outside that test were not compared."
+  },
+  {
+   "module": "4SS12-001",
+   "depth": "partial",
+   "note": "The sweep removes from an archive only files of retired messages. Test not read or run."
+  },
+  {
+   "module": "4SS12-002",
+   "depth": "partial",
+   "note": "the_documents_name_only_routes_that_exist compares every /v1/ path in three documents with ROUTES. Test body read; not run."
+  },
+  {
+   "module": "4SS13-001",
+   "depth": "partial",
+   "note": "Readers answer first. Test not read or run."
+  },
+  {
+   "module": "4SS14-001",
+   "depth": "partial",
+   "note": "Mapped IPv4 addresses are made canonical; one_ipv6_network_counts_as_one_source checks a mapped peer and a mapped loopback proxy. Test body read; not run."
+  },
+  {
+   "module": "4SS15-001",
+   "depth": "partial",
+   "note": "goes_on runs inside the write transaction; the two web tests that hold the database lock show it for eleven requests. Test body read; not run."
+  },
+  {
+   "module": "4SS15-002",
+   "depth": "partial",
+   "note": "As 4SS17-001. Test not read or run."
+  },
+  {
+   "module": "4SS16-001",
+   "depth": "partial",
+   "note": "Stated under Limits in docs/hld/17-keys-and-web-app.md. Document read."
+  },
+  {
+   "module": "4SS16-002",
+   "depth": "partial",
+   "note": "The refusal depends only on the typed name. Test not read or run."
+  },
+  {
+   "module": "4SS17-001",
+   "depth": "partial",
+   "note": "Blocked entries stay in a full table; a_full_table_does_not_let_go_of_who_is_blocked. Test body read; not run."
+  },
+  {
+   "module": "4SS17-002",
+   "depth": "partial",
+   "note": "An attempt is counted before the slow work and refunded if it was no guess. Test not read or run."
+  },
+  {
+   "module": "4SS18-001",
+   "depth": "partial",
+   "note": "forget_device_credentials ends the old credential; a_computer_that_connects_again_ends_its_old_credential. Test body read; not run."
+  },
+  {
+   "module": "4SS18-002",
+   "depth": "partial",
+   "note": "add_member reads kind and created_at again in its transaction. Test not read or run."
+  },
+  {
+   "module": "4SS19-001",
+   "depth": "partial",
+   "note": "operator_revoked marks pending items as skipped; a_job_removes_nothing_more_once_its_grantor_lost_their_rights checks policy and operator jobs. Test body read; not run."
+  },
+  {
+   "module": "4SS20-001",
+   "depth": "partial",
+   "note": "An outcome changes a policy only for the matching job and an older grant; the same test puts a newer grant in place and expects no pause. Test body read; not run."
+  },
+  {
+   "module": "4SS20-002",
+   "depth": "partial",
+   "note": "require_active_member also checks the device and its grant. Test not read or run."
+  },
+  {
+   "module": "4SS21-001",
+   "depth": "partial",
+   "note": "As 4SS15-001. Test body read; not run."
+  },
+  {
+   "module": "4SS22-001",
+   "depth": "partial",
+   "note": "As 4SS15-001; a_change_that_waited_behind_the_sign_out_is_not_made expects 401 on six routes. Test body read; not run."
+  },
+  {
+   "module": "4SS23-001",
+   "depth": "partial",
+   "note": "step returns Held and pending_jobs leaves held jobs out; a_legal_hold_stops_a_purge_that_was_already_requested covers six states, including the last scan, which goes on. Test body read; not run."
+  },
+  {
+   "module": "4SS23-002",
+   "depth": "partial",
+   "note": "config.rs caps the restore window and retention at 3,153,600,000 s. Test not read or run."
+  },
+  {
+   "module": "4SS24-001",
+   "depth": "partial",
+   "note": "The sweep leaves files of a channel with an unfinished purge alone; a_file_without_a_record_is_reclaimed_after_the_grace_period_only checks deleting, failed and completed, for stage files and blobs. Test body read; not run."
+  },
+  {
+   "module": "4SS25-001",
+   "depth": "partial",
+   "note": "lifecycle::computers needs a grant row in the organisation. Test not read or run."
+  },
+  {
+   "module": "4SS26-001",
+   "depth": "partial",
+   "note": "parse_exchange refuses platform 'web' and resolve_device keeps browsers apart. Test not read or run."
+  },
+  {
+   "module": "4SS27-001",
+   "depth": "partial",
+   "note": "join checks the form of the code and the origin before it writes the script. Test not read or run."
+  },
+  {
+   "module": "4SS28-001",
+   "depth": "partial",
+   "note": "The target device query in agents.rs leaves out platform 'web'; the module's tests set a device to 'web' (only that line seen). Not run."
+  },
+  {
+   "module": "4SS28-002",
+   "depth": "partial",
+   "note": "Last line and last entry of X-Forwarded-For, only for a loopback peer; only_a_local_proxy_can_name_the_source includes two header lines. Test body read; not run."
+  },
+  {
+   "module": "4SS29-001",
+   "depth": "partial",
+   "note": "create_link checks the access token in its write transaction; a_link_from_the_command_line_opens_a_view_only_session_once checks an expired token and a sign-out. Test body read; not run."
+  },
+  {
+   "module": "PQ-012",
+   "depth": "partial",
+   "note": "complete_through_revision never passes the published revision; a_running_trim_is_never_reported_complete. Test body read; not run."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "partial",
+   "note": "The download recheck calls web::sessions::goes_on. Test not read or run."
+  },
+  {
+   "module": "PQ-029",
+   "depth": "partial",
+   "note": "A resumed trim takes a new revision and never reuses one; tested with cancel, failure and restore. Test body read; not run."
+  },
+  {
+   "module": "PQ-031",
+   "depth": "partial",
+   "note": "The stored end date is the one shown; an_approval_covers_only_the_end_date_that_was_shown. Test body read; not run."
+  },
+  {
+   "module": "PQ-032",
+   "depth": "partial",
+   "note": "backup.rs: sessions, links, approvals, invites, invitations and unused tickets do not come back; policies wait and pending trim items are skipped. Test not read or run."
+  },
+  {
+   "module": "PQ-033",
+   "depth": "partial",
+   "note": "session.ts ties requests to the loaded sign-in. Test not read or run."
+  },
+  {
+   "module": "PQ-036",
+   "depth": "partial",
+   "note": "Withdrawn channels and their messages leave the web app. Test not read or run."
+  },
+  {
+   "module": "PQ-039",
+   "depth": "partial",
+   "note": "IPv6 addresses count per /64; one_ipv6_network_counts_as_one_source. Test body read; not run."
+  },
+  {
+   "module": "PQ-040",
+   "depth": "partial",
+   "note": "Unknown trim jobs get the uniform 404. Test not read or run."
+  },
+  {
+   "module": "PQ-013, PQ-026, PQ-027, PQ-028, PQ-030, PQ-034, PQ-035, PQ-037, PQ-038",
+   "depth": "partial",
+   "note": "Fixes seen in the code. Test not read or run."
+  },
+  {
+   "module": "3SM30-01",
+   "depth": "partial",
+   "note": "Unknown lease counts are reported as unknown in the drain, file, preview and trim paths. Test not read or run."
+  },
+  {
+   "module": "src/server/web/{mod,sessions,passwords,passkeys,api}.rs",
+   "depth": "full",
+   "note": "All non-test code read."
+  },
+  {
+   "module": "src/server/auth/{mod,extractor,tokens,config}.rs",
+   "depth": "full",
+   "note": "All non-test code read."
+  },
+  {
+   "module": "src/server/{people,tenancy,membership,invitations,approvals,limiter,http}.rs",
+   "depth": "full",
+   "note": "All non-test code read."
+  },
+  {
+   "module": "src/server/{lifecycle,purge,retention}.rs",
+   "depth": "full",
+   "note": "All non-test code read."
+  },
+  {
+   "module": "src/server/{config,mod,stream,sync,agents,uploads}.rs",
+   "depth": "full",
+   "note": "All non-test code read."
+  },
+  {
+   "module": "src/server/routes/{admin,invitations,lifecycle,retention,channels,org,sessions,messages}.rs",
+   "depth": "full",
+   "note": "All non-test code read."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "partial",
+   "note": "Codes, statuses, descriptions and responses read; the enum itself not."
+  },
+  {
+   "module": "src/server/routes/uploads.rs",
+   "depth": "partial",
+   "note": "Read up to the recheck in the download stream."
+  },
+  {
+   "module": "src/server/{messages,account_leave}.rs",
+   "depth": "partial",
+   "note": "Nearly all read; the digest, evidence and receipt helpers at the end of messages.rs not."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "partial",
+   "note": "Create, heartbeat, end, attribution and device label read."
+  },
+  {
+   "module": "src/server/{claims,coordination,transitions,duties}.rs",
+   "depth": "partial",
+   "note": "Only the authority checks: open_session variants, claim (start), resolve_effect, grant, policy, preview and apply (start), override (start), create duty."
+  },
+  {
+   "module": "src/server/routes/{claims,coordination,transitions}.rs",
+   "depth": "skimmed",
+   "note": "Searched for accepted fields and refusals."
+  },
+  {
+   "module": "src/server/{roster,db,fs,check,migrate}.rs",
+   "depth": "not_read",
+   "note": "Outside the paths that were followed."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "Only what a restore revokes, pauses and ends."
+  },
+  {
+   "module": "web/src (main, lib, pages, password, recent-sign-in, link)",
+   "depth": "full",
+   "note": "Sign-in, approval and message display code read."
+  },
+  {
+   "module": "web/src/components (copy, confirm, layout, ui)",
+   "depth": "not_read",
+   "note": "Display parts."
+  },
+  {
+   "module": "deploy/Caddyfile.template, deny.toml, web/package.json, web/vite.config, .github/workflows",
+   "depth": "partial",
+   "note": "Template, rules and check workflow read; the end of the release workflow not."
+  },
+  {
+   "module": "src/server/schema/*.sql",
+   "depth": "skimmed",
+   "note": "Searched for channel references and cascades."
+  },
+  {
+   "module": "docs/hld/17-keys-and-web-app.md",
+   "depth": "full",
+   "note": "Compared with the code."
+  },
+  {
+   "module": "tests",
+   "depth": "partial",
+   "note": "About 20 regression tests read, as noted at each id. The rest not read."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching the exported source with cat, sed, grep, head, awk and the Read tool",
+  "Comparison of the 4SS ids in review-context/findings.md with this coverage list: all are present",
+  "JSON parse and schema field check of this report"
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, server, browser, cargo deny or npm audit. All conclusions come from reading.",
+  "Most regression tests were not read. The note of each id says which were.",
+  "One early 'git log' was run in the export directory, against the brief. It printed nothing and git was not used again.",
+  "The dependency versions and ignored advisories were not checked against an advisory database.",
+  "The report-only fallbacks to 0 after a failed task in purge.rs and retention.rs were seen and judged harmless; that was not tested."
+ ],
+ "release_blockers": []
+}

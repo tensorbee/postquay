@@ -1,0 +1,431 @@
+{
+ "summary": "The command line and session code is sound where traced, and I found no earlier fix undone. Three things still need a change: wake as documented starts a tool without a session (confirmed), help and documents still describe a sign-in rule that approvals replaced (confirmed), and the session handle may not survive Node.js programs (suspected, needs one run).",
+ "findings": [
+  {
+   "id": "CLI9-001",
+   "title": "The documented wake launcher starts the coding tool without a session, so a woken agent cannot read its message",
+   "category": "agent integration",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "docs/guide/operator-reference.html 7.3-7.8 (lines 600, 613, 621, 629, 637, 645); docs/agents.md:36; docs/guide/index.html (wake configure row); src/cli.rs:5897-5915 (help); src/wake.rs:1123 (spawn), 1399 (LaunchRequest)",
+   "evidence": "Every host section shows `wake configure ... --launcher /absolute/path/to/codex` (claude, opencode, omp, antigravity likewise). wake.rs builds the request from the configured program, the configured arguments and the binding's folder only, and `spawn` starts it with null standard streams and no session handle. `agent` commands without the handle on descriptor 3 end in `session_required` (cli.rs:4901 and following). No guide, help text or agents.md passage says that the launcher itself has to run `postquay session launch`. The project's own test does know it: tests/wake.rs `a_session_launched_by_the_fixed_launcher_verifies_the_wake` uses a wrapper script with `exec postquay session launch --binding ... -- ...`.",
+   "reproduction": "By reading, not run: follow 7.4 of the operator reference with --launcher set to codex; send the bound agent a message. The service starts `codex` with no arguments, no terminal, stdin from /dev/null and no session. Any `postquay agent inbox` it runs answers session_required, `session_started` is never recorded and `verified` stays false.",
+   "root_cause": "The launcher was documented as the path of the host. The implementation expects an operator wrapper that creates the session.",
+   "impact": "Opt-in wake, set up exactly as documented, cannot work for any of the five hosts. It may start a tool up to 6 times an hour for nothing. Because the child has no session it is also not covered by the refusal of operator commands inside a session.",
+   "recommendation": "In all these places show a launcher that opens the session, for example `--launcher /absolute/path/to/postquay --launcher-arg session --launcher-arg launch --launcher-arg --binding --launcher-arg UUID --launcher-arg -- --launcher-arg codex` followed by the host's own non-interactive arguments, or a small wrapper script as in the test. Say that there is no terminal, and that the host needs a fixed prompt. Alternatively let the service build the session launch itself.",
+   "tradeoffs": "The text fix is small. Creating the session in the service is easier for people but is a design change.",
+   "verification": "Add a check to tests/guide.rs that documented wake launchers go through `session launch`; keep the existing wake test, and run its launcher through `--launcher-arg` as documented."
+  },
+  {
+   "id": "CLI9-002",
+   "title": "The session handle is probably lost when the coding tool, or its launcher, is a Node.js program",
+   "category": "agent integration",
+   "severity": "P2",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "medium",
+   "regression_risk": "medium",
+   "location": "src/session.rs:49, 364-446, 484-500, 623-635; src/cli.rs:710 (route, has_session); docs/guide/index.html:1147",
+   "evidence": "The capability reaches agent commands only as inherited descriptor 3; there is no other path. From general knowledge, not checked here: Node.js calls libuv's uv_disable_stdio_inheritance at start, which sets close-on-exec on the inherited descriptors, and its child processes get only the streams named in `stdio`. Descriptor 3 would then not reach a shell command run by a Node-hosted tool, nor a native binary started by an npm launcher script. The tests use shell drivers only, and a search of docs, README and the findings register found no mention of this. The guide does say that runs with real coding tools are not recorded.",
+   "reproduction": "Not run (the brief forbids running programs). To check: `postquay session launch --binding UUID -- node -e \"require('child_process').spawnSync('postquay',['agent','context','--json'],{stdio:'inherit'})\"`. Expected if the suspicion is right: session_required, while `-- sh -c 'postquay agent context --json'` succeeds.",
+   "root_cause": "Inheriting a descriptor needs the cooperation of every process between the launcher and the agent command.",
+   "impact": "If confirmed, `postquay run TOOL` starts the tool but every agent command fails with session_required for such installations. Operator commands are then not refused either, since `route` recognises a session only by the handle.",
+   "recommendation": "Run the check above on Linux and macOS before promising the listed hosts. If it fails, add a second path that survives, such as a private per-session socket or a service check that the caller descends from the launched process, or document which kinds of installation work. Do not put the capability in the environment without a security review.",
+   "tradeoffs": "Any second path widens who can use the session; ancestry checks differ between Linux and macOS.",
+   "verification": "A test, skipped where Node.js is missing, that launches a session through a Node.js parent and reads the context."
+  },
+  {
+   "id": "CLI9-003",
+   "title": "Help and documents still promise a fresh sign-in and `reauth_required` where the server now asks for an approval",
+   "category": "CLI contracts",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/cli.rs:5778-5780 (help of channel purge); docs/agents.md:74 and 186; docs/removal.md:18, 23, 29, 31; docs/retention.md:43-47; docs/system.md:160; src/server/purge.rs:4",
+   "evidence": "docs/agents.md:186 gives exit 5 `reauth_required` for an admin action with no sign-in inside the last ten minutes, and line 74 says that a server trim and a server policy need a fresh sign-in within 600 seconds. A search of src/server finds no `reauth_required` and no sign-in age check. Instead lifecycle.rs:712, purge.rs:435 and 592, and retention.rs:1368 and 3730 call `approvals::require`, which answers 403 `approval_required` with a link. The same line 74 also says so further on, and so does the rest of the help, so the texts contradict each other. Revoking a policy needs neither (comment before retention.rs:3730).",
+   "reproduction": "Read `postquay channel --help` for purge, then follow src/server/purge.rs from the purge request to approvals::require.",
+   "root_cause": "The texts were not all changed when the approval replaced the recent sign-in.",
+   "impact": "A person or script connects the computer again to satisfy a rule that no longer exists, or handles `reauth_required` and not `approval_required`. `reauth_required` now means only that the computer must connect again.",
+   "recommendation": "Replace the sign-in wording with the approval in the help and in the listed documents, name `approval_required` and its `approval_url`, and say that revoking a policy needs no approval.",
+   "tradeoffs": "None.",
+   "verification": "Search for `fresh sign-in`, `ten minutes` and `600 seconds` in src/cli.rs and docs; the guide test could refuse the first in the help."
+  }
+ ],
+ "strengths": [
+  "Agent sessions are refused every operator command in one place, before parsing.",
+  "The capability never appears in arguments, environment or files, and the service keeps only its hash.",
+  "One table maps error codes to exit codes.",
+  "The skills installer repeats its conflict checks under a lock and records its intent first, so an interrupted run can be repeated.",
+  "Skill commands are tested against the real help."
+ ],
+ "coverage": [
+  {
+   "module": "CLI-001",
+   "depth": "full",
+   "note": "route refuses device, agent rename and agent assign in a session; an_agent_session_cannot_change_computers_or_owners would fail without it."
+  },
+  {
+   "module": "CLI-003",
+   "depth": "full",
+   "note": "No join-preview in the skill; skills_name_only_commands_that_exist compares the commands with the help."
+  },
+  {
+   "module": "CLI-004",
+   "depth": "full",
+   "note": "managed_roots takes its roots from the manifest."
+  },
+  {
+   "module": "CLI-005",
+   "depth": "full",
+   "note": "self update --json answers confirmation_required before it prints anything."
+  },
+  {
+   "module": "CLI-006",
+   "depth": "full",
+   "note": "One table, domain::exit_code_for; the test in cli.rs was seen."
+  },
+  {
+   "module": "CLI-007",
+   "depth": "full",
+   "note": "run_agent passes the current folder on."
+  },
+  {
+   "module": "CLI-008",
+   "depth": "full",
+   "note": "Bad IDs are invalid_payload; test seen."
+  },
+  {
+   "module": "CLI-009",
+   "depth": "full",
+   "note": "parse_command_args refuses repeats and flags taken as values; a_flag_is_given_once_and_never_swallows_the_next_one would fail without it."
+  },
+  {
+   "module": "CLI-010",
+   "depth": "full",
+   "note": "The organisation comes from the key's credentials; see checked_profiles."
+  },
+  {
+   "module": "CLI-011",
+   "depth": "full",
+   "note": "A long line is refused and raw mode is restored by a Drop guard."
+  },
+  {
+   "module": "CLI2-001",
+   "depth": "full",
+   "note": "Checks are repeated under the lock."
+  },
+  {
+   "module": "CLI2-002",
+   "depth": "full",
+   "note": "checked_profiles waits only on a refusal."
+  },
+  {
+   "module": "CLI2-003",
+   "depth": "full",
+   "note": "may_ask decides in one place."
+  },
+  {
+   "module": "CLI2-004",
+   "depth": "full",
+   "note": "asked_for_help looks at up to three words, own_words leaves out the program's own; tests seen."
+  },
+  {
+   "module": "CLI2-005",
+   "depth": "full",
+   "note": "session::signals passes signals on; a_launcher_outlives_its_program drives a real process."
+  },
+  {
+   "module": "CLI2-006",
+   "depth": "full",
+   "note": "flags_are_clear and parse_command_args."
+  },
+  {
+   "module": "CLI2-007",
+   "depth": "full",
+   "note": "Drop guard and too_long. No automatic test, as the register says."
+  },
+  {
+   "module": "CLI2-009",
+   "depth": "full",
+   "note": "legacy_cutover_activate and the other cutover commands are in client_read_timeout with the long limit."
+  },
+  {
+   "module": "CLI3-001",
+   "depth": "full",
+   "note": "may_ask is false with --json."
+  },
+  {
+   "module": "CLI3-002",
+   "depth": "full",
+   "note": "Refusals and their test seen."
+  },
+  {
+   "module": "CLI3-003",
+   "depth": "full",
+   "note": "Refusal and the same test seen."
+  },
+  {
+   "module": "CLI3-004",
+   "depth": "full",
+   "note": "next_name and with_suffix; test seen."
+  },
+  {
+   "module": "CLI3-005",
+   "depth": "partial",
+   "note": "No old schema version in the guide; the operator reference names server schema 18 and local 20. I did not compare those numbers with the code."
+  },
+  {
+   "module": "CLI4-001",
+   "depth": "full",
+   "note": "wake configure works without --json and does not ask with it. The documented launcher is a separate problem, CLI9-001."
+  },
+  {
+   "module": "CLI4-002",
+   "depth": "full",
+   "note": "Test seen."
+  },
+  {
+   "module": "CLI4-003",
+   "depth": "full",
+   "note": "Test seen."
+  },
+  {
+   "module": "CLI5-001",
+   "depth": "full",
+   "note": "current_folder refuses a name that is not UTF-8."
+  },
+  {
+   "module": "CLI5-002",
+   "depth": "full",
+   "note": "own_words handles --launcher-arg, also when its value is --; tests seen."
+  },
+  {
+   "module": "CLI5-003",
+   "depth": "full",
+   "note": "Section 7.9 connects both machines before the first question."
+  },
+  {
+   "module": "CLI5-004",
+   "depth": "full",
+   "note": "Only roots of the manifest are visited."
+  },
+  {
+   "module": "CLI5-005",
+   "depth": "full",
+   "note": "The intended manifest is saved before the files."
+  },
+  {
+   "module": "CLI5-006",
+   "depth": "full",
+   "note": "wait_for_opener reports a failed opener."
+  },
+  {
+   "module": "CLI5-007",
+   "depth": "partial",
+   "note": "Help read in full. Not every flag was compared with its parser."
+  },
+  {
+   "module": "CLI5-008",
+   "depth": "full",
+   "note": "unsupported_argument and stdin_required are separate; test seen."
+  },
+  {
+   "module": "CLI6-001",
+   "depth": "full",
+   "note": "--update is routed; test seen."
+  },
+  {
+   "module": "CLI6-002",
+   "depth": "full",
+   "note": "Test seen."
+  },
+  {
+   "module": "CLI6-003",
+   "depth": "partial",
+   "note": "unknown_channel gives 3 in exit_code_for; tests/service.rs not opened."
+  },
+  {
+   "module": "CLI6-004",
+   "depth": "full",
+   "note": "The skill claims only when context.features.claims is true."
+  },
+  {
+   "module": "CLI6-005",
+   "depth": "full",
+   "note": "own_arguments and refuse_arguments."
+  },
+  {
+   "module": "CLI6-006",
+   "depth": "full",
+   "note": "explain and shown; test seen."
+  },
+  {
+   "module": "CLI6-008",
+   "depth": "full",
+   "note": "Same test as CLI6-001."
+  },
+  {
+   "module": "CLI7-001",
+   "depth": "full",
+   "note": "only_a_web_page_is_opened covers file, smb, plain http and control characters."
+  },
+  {
+   "module": "CLI7-002",
+   "depth": "full",
+   "note": "channel_leave uses shown; an_approval_address_is_built_here proves that the server's own address is not used."
+  },
+  {
+   "module": "CLI7-003",
+   "depth": "full",
+   "note": "Test seen."
+  },
+  {
+   "module": "CLI7-004",
+   "depth": "full",
+   "note": "The phrase and what NAME, ID and DAYS mean are in the help."
+  },
+  {
+   "module": "CLI7-005",
+   "depth": "full",
+   "note": "server setup refuses a conflicting address."
+  },
+  {
+   "module": "CLI8-001",
+   "depth": "full",
+   "note": "Help and docs/agents.md say the same operation ID. The operator reference makes no contrary claim."
+  },
+  {
+   "module": "CLI8-002",
+   "depth": "full",
+   "note": "printable escapes C1, DEL and bidi characters and keeps the JSON equal; test seen. It covers answers of the service, not the output of `server` commands on the server's own machine."
+  },
+  {
+   "module": "CLI-002",
+   "depth": "partial",
+   "note": "Only partly traced: the client request path of roster was read, not each field of the local answer."
+  },
+  {
+   "module": "CLI-012",
+   "depth": "partial",
+   "note": "The texts named were read; CLI9-003 is remaining drift of the same kind."
+  },
+  {
+   "module": "CLI2-008",
+   "depth": "partial",
+   "note": "Skill texts read against the exit code table; not every name was compared."
+  },
+  {
+   "module": "CLI6-007",
+   "depth": "partial",
+   "note": "docs/agents.md read in full; its command names were not all compared with the parser."
+  },
+  {
+   "module": "CLI6-009",
+   "depth": "not_read",
+   "note": "Belongs to 4SS6-004, outside this area."
+  },
+  {
+   "module": "PQ-003",
+   "depth": "full",
+   "note": "The 30 s lock wait and its message are in src/skills.rs; the test was not opened."
+  },
+  {
+   "module": "PQ-058",
+   "depth": "partial",
+   "note": "for_a_person and command help read; tests not opened."
+  },
+  {
+   "module": "PQ-059",
+   "depth": "full",
+   "note": "The guide describes passwords and passkeys."
+  },
+  {
+   "module": "src/cli.rs",
+   "depth": "full",
+   "note": "All 7,843 lines, in parts, including the help and most of the unit tests."
+  },
+  {
+   "module": "src/cli/onboard.rs, src/cli/server_admin.rs, src/session.rs, src/skills.rs, src/main.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "partial",
+   "note": "First 330 lines."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Client functions, timeouts, web link, transitions and wait only."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "Launch request, supervisor and its tests."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "partial",
+   "note": "Exit code table and envelope."
+  },
+  {
+   "module": "src/server",
+   "depth": "partial",
+   "note": "approvals::require, its call sites, and name rules in people.rs; searched for sign-in age checks."
+  },
+  {
+   "module": "src/client/mod.rs, src/tui.rs, src/workers.rs",
+   "depth": "partial",
+   "note": "Only the helpers and tests that commands of this area use."
+  },
+  {
+   "module": "skills/, prompts/, README.md, docs/agents.md, docs/host-pilot.md",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "docs/guide/index.html, docs/guide/operator-reference.html",
+   "depth": "full",
+   "note": "Text read in full; images and styles not reviewed."
+  },
+  {
+   "module": "docs/removal.md, docs/retention.md, docs/system.md",
+   "depth": "partial",
+   "note": "Only passages about sign-in and approval."
+  },
+  {
+   "module": "docs/hld/17-keys-and-web-app.md, docs/release/",
+   "depth": "skimmed",
+   "note": "Searched for named topics, not read through."
+  },
+  {
+   "module": "tests/",
+   "depth": "partial",
+   "note": "The named tests seen in tests/guide.rs, tests/wake.rs and tests/lifecycle.rs. tests/skills.rs, tests/onboard.rs, tests/session.rs and tests/service.rs not read."
+  },
+  {
+   "module": "review-context/changes.diff, review-context/baseline.md",
+   "depth": "not_read",
+   "note": "Reviewed the present code instead."
+  }
+ ],
+ "checks_run": [
+  "Static reading and searching only (cat, sed, grep, a small Python script that extracts text from the HTML guides).",
+  "Listed error codes built in src and compared them with exit_code_for; the ones not in the table fall to exit 2.",
+  "Traced the wake launch from configuration to process start, and the approval calls from the routes.",
+  "Parsed this report and checked it against the required fields and values of the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run: no product, tests, network, git or docker. That a test can fail was judged by reading.",
+  "CLI9-002 rests on general knowledge of Node.js and was not reproduced.",
+  "No real coding tool was observed.",
+  "Several fixes were confirmed in the code without opening their integration tests, as the coverage notes say."
+ ],
+ "release_blockers": []
+}

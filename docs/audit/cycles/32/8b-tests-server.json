@@ -1,0 +1,219 @@
+{
+ "summary": "All test files of this part were reviewed and the earlier test findings checked in the current code; they hold. Two P4 gaps remain: no test reaches the refusal of a purge request under a legal hold although a test is named for it, and no web test looks at the role that a role change sends. No product defect was proven.",
+ "findings": [
+  {
+   "id": "TESTA32-01",
+   "title": "No test reaches the refusal of a purge request under a legal hold",
+   "category": "tests",
+   "location": "tests/server_purge.rs:678-691; src/server/purge.rs:555-560",
+   "evidence": "`legal_hold_and_second_approver_refuse_the_request_without_writing` asks only for the preview when the hold is set, and the preview has its own check (src/server/lifecycle.rs:417). It never sends the request, so the check in the request (src/server/purge.rs:555) is not run, and the test compares no stored rows. The other uses of the hold in purge tests (tests/server_purge.rs:1302-1310 and `a_legal_hold_stops_a_purge_that_was_already_requested`, src/server/purge.rs:3821) concern a job that already exists. For the history trim, tests/server_trim.rs:686 does send the request.",
+   "reproduction": "By reading: delete lines 555-560 of src/server/purge.rs. No test in tests/ or in the test modules of src/server names a purge request with the hold set, so all still pass. The case is real: get a purge preview (valid for 300 seconds and stored in the database), restart the server with `legal_hold = true`, then send the purge request with that ticket.",
+   "root_cause": "The preview refuses first, so the test stops there and does not set the hold between the preview and the request.",
+   "impact": "If this check were lost, a request made with an earlier ticket would move the channel from archived to purging under a hold, which ends the possibility to restore it. The worker would still wait before it deletes content. The present code is right; only the promise in docs/removal.md (steps 5 to 7) is without a test at this place.",
+   "recommendation": "In the test, take the preview without a hold after the deadline, restart with `legal_hold = true`, send the request with the ticket and phrase, expect 409 `purge_blocked` with reason `legal_hold`, and check that the phase is still `archived` and that `purge_jobs` is empty.",
+   "tradeoffs": "One more server restart in the suite.",
+   "verification": "Remove the check in src/server/purge.rs once and see the new test fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTA32-02",
+   "title": "The web tests of a role change never look at the role that is sent",
+   "category": "tests",
+   "location": "web/src/pages/pages.test.tsx:607-642, 835-856, 878-923; web/src/pages/people.tsx:141-143, 260",
+   "evidence": "The three tests check that `PATCH /people/...` was asked, or what the page shows after it. The stand-in server ignores the body: in the first test its answer sets `admin = false` whatever was sent, in the others it refuses or returns nothing. `sent` holds the bodies, but only the last test of the file reads it, for POST /people.",
+   "reproduction": "By reading: change line 142 of web/src/pages/people.tsx to `role: person.role`, or line 260 to `role: 'admin'`. The menu labels and the requested paths stay the same, so every web test still passes, while neither button would change anything.",
+   "root_cause": "The tests were written for the question before the change and for the fresh proof, not for the change. The same kind of gap as TESTA31-01, which was closed for the DELETE requests.",
+   "impact": "A mistake in the body, which decides who is an administrator, would not be noticed by a test. The present code is right, and the server checks the rights of the caller itself.",
+   "recommendation": "Expect `sent` to contain `{\"role\":\"member\"}` after 'Make me a member' and `{\"role\":\"admin\"}` after 'Make an administrator'.",
+   "tradeoffs": "None worth naming.",
+   "verification": "Swap the two roles in people.tsx once and see the tests fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The suites run the real binary against disposable servers, homes and, on Linux, a disposable Secret Service; HOME and the XDG folders are replaced there.",
+  "Races accept only the allowed outcomes and check the stored rows afterwards.",
+  "Checks for secrets use the secret first and require a log that is not empty.",
+  "The update drill writes the login unit into a disposable HOME and the product never calls launchctl or systemctl itself."
+ ],
+ "coverage": [
+  {
+   "module": "tests/server_account_leave.rs, server_claims.rs, server_leave.rs, server_lifecycle.rs, server_messages.rs, server_deletions.rs, web.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_trim.rs",
+   "depth": "full",
+   "note": "Nearly every line read; a few lines at the start of the first test were not shown."
+  },
+  {
+   "module": "tests/server.rs, server_coordination.rs, server_membership.rs, server_purge.rs, server_retention.rs, server_stream.rs, server_sync.rs, server_tenancy.rs, server_uploads.rs",
+   "depth": "partial",
+   "note": "All tests read; the helper functions at the start of the files were not read in full, and the last lines of server_coordination.rs and server_purge.rs were cut off."
+  },
+  {
+   "module": "tests/server_transfers.rs, server_transitions.rs",
+   "depth": "partial",
+   "note": "All tests read; helpers (lines 1-939 and 1-409) not read in full."
+  },
+  {
+   "module": "tests/exit_s07.rs, exit_s08.rs, exit_s09.rs, exit_s11.rs",
+   "depth": "partial",
+   "note": "The tests read in full; of the helpers at the start, partly only the signatures and assertions."
+  },
+  {
+   "module": "tests/exit_s10.rs, operational_drills.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/sync.rs",
+   "depth": "partial",
+   "note": "All tests read; helpers 293-639 only by signatures and assertions."
+  },
+  {
+   "module": "tests/backup.rs",
+   "depth": "partial",
+   "note": "All tests read; helpers 1-339 only by signatures and assertions."
+  },
+  {
+   "module": "tests/support/",
+   "depth": "full",
+   "note": "All nine files read, except two or three lines at the start of host.rs."
+  },
+  {
+   "module": "web/src/**/*.test.*",
+   "depth": "full",
+   "note": "All six files read. No skipped or exclusive test."
+  },
+  {
+   "module": "TESTA22-01",
+   "depth": "full",
+   "note": "Fixed: the races in claims, coordination, leave and purge start behind a barrier."
+  },
+  {
+   "module": "TESTA22-02",
+   "depth": "full",
+   "note": "Fixed: server_sync.rs compares the count before duplicates are removed."
+  },
+  {
+   "module": "TESTA22-03",
+   "depth": "full",
+   "note": "Fixed: a text frame before the close fails the stream tests."
+  },
+  {
+   "module": "TESTA22-04",
+   "depth": "full",
+   "note": "Fixed: the secrets are used and the log must not be empty."
+  },
+  {
+   "module": "TESTA22-05",
+   "depth": "full",
+   "note": "Fixed: a real file and upload, which the owner can read."
+  },
+  {
+   "module": "TESTA23-01",
+   "depth": "partial",
+   "note": "Fixed in tests/sync.rs: the synthetic profile is signed out. The other suites of that finding are outside this part."
+  },
+  {
+   "module": "TESTA24-01",
+   "depth": "full",
+   "note": "Fixed: a sample counts only when the transfer has not been published, and one is required."
+  },
+  {
+   "module": "TESTA24-02",
+   "depth": "partial",
+   "note": "Fixed: tests/support/scratch.rs removes the folders; seen in use in sync.rs and exit_s10.rs."
+  },
+  {
+   "module": "TESTA25-01",
+   "depth": "full",
+   "note": "Fixed: one member of both organisations on one server, also for the stored answer."
+  },
+  {
+   "module": "TESTA25-02",
+   "depth": "partial",
+   "note": "Fixed in server_membership.rs; tests/auth.rs is outside this part."
+  },
+  {
+   "module": "TESTA26-01",
+   "depth": "full",
+   "note": "Fixed: the question is claimed first and the count of active claims goes from 1 to 0."
+  },
+  {
+   "module": "TESTA26-02",
+   "depth": "full",
+   "note": "Fixed: key and tokens are used first and there must be a log."
+  },
+  {
+   "module": "TESTA27-01",
+   "depth": "full",
+   "note": "Fixed: request, grant, release and lease are each refused with an old revision, and the number of leases is compared."
+  },
+  {
+   "module": "TESTA27-02",
+   "depth": "full",
+   "note": "Fixed: time, reference and number of the proofs are compared after a restart more than a second later."
+  },
+  {
+   "module": "TESTA28-01",
+   "depth": "full",
+   "note": "Fixed: the reservation is refused at 14 of 100 free and writes no row; the drill compares the text of the check."
+  },
+  {
+   "module": "TESTA28-02",
+   "depth": "full",
+   "note": "Fixed: a channel with retired agents up to the limit refuses to be joined."
+  },
+  {
+   "module": "TESTA31-01",
+   "depth": "full",
+   "note": "Fixed: the three DELETE requests are expected after the confirmation and absent before it. The role change has the same gap, see TESTA32-02."
+  },
+  {
+   "module": "TESTB22-001",
+   "depth": "full",
+   "note": "Fixed: tests/support/leak.rs reads the write-ahead log too."
+  },
+  {
+   "module": "TESTB22-002",
+   "depth": "full",
+   "note": "Fixed: a missing Secret Service fails where POSTQUAY_REQUIRE_SECRET_SERVICE is set, as in the Linux workflow."
+  },
+  {
+   "module": "SC28-002",
+   "depth": "full",
+   "note": "Fixed: the unit test covers same and newer generation on both kinds of page; tests/sync.rs expects the stop and starts the channel itself."
+  },
+  {
+   "module": "3SM26-01",
+   "depth": "full",
+   "note": "The race test in server_claims.rs covers it."
+  },
+  {
+   "module": "4SS25-001",
+   "depth": "full",
+   "note": "Fixed: the preview test adds a web browser and expects it not to be counted."
+  }
+ ],
+ "checks_run": [
+  "Only reading and searching with shell commands in the clean checkout.",
+  "The report was parsed and compared with the names in the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, so no test was seen to pass or fail; that the two gaps let a wrong change through was concluded from the code.",
+  "Most suites were read in a shortened form that joins lines and leaves out the texts of expect calls.",
+  "Weaker points were looked at and not reported because no wrong result was proven, for example fixed waits of 200 and 700 ms in server_trim.rs and web.rs, after which a test could pass without having met the moment it aims at."
+ ],
+ "release_blockers": []
+}

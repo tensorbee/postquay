@@ -6,6 +6,7 @@
 //! timeout are set on every connection; the writer uses `synchronous=FULL`.
 
 use crate::server::agents::{self, AssignAgentInput, AssignResult, RenameAgentInput, RenameResult};
+use crate::server::approvals;
 use crate::server::auth::tokens::{self, IssuedCredentials};
 use crate::server::claims::{
     self, ClaimInput, ClaimOutcome, EffectRecordInput, EffectRecordOutcome, EffectResolveInput,
@@ -36,17 +37,20 @@ use crate::server::uploads::{
     self, Cancelled, CompleteResult, Headroom, ReservationInput, ReservationResult,
 };
 use rusqlite::{Connection, OpenFlags};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 pub const WRITER_QUEUE_CAPACITY: usize = 64;
 pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+
+/// A write that needs only the connection and the current time.
+pub type WriteJob = Box<dyn FnOnce(&mut Connection, SystemTime) + Send>;
 
 #[allow(clippy::large_enum_variant)] // Short-lived requests on a bounded channel; boxing adds no value.
 pub enum WriteRequest {
@@ -58,9 +62,10 @@ pub enum WriteRequest {
         attribution: Option<AttributionSnapshot>,
         reply: oneshot::Sender<Result<AppendedEvent, EventError>>,
     },
-    Exchange {
-        input: tokens::ExchangeInput,
-        reply: oneshot::Sender<Result<IssuedCredentials, AuthError>>,
+    /// One self-contained transaction, run in turn on the writer thread. The
+    /// caller's closure owns its own reply.
+    Run {
+        job: WriteJob,
     },
     Refresh {
         refresh_secret: Zeroizing<String>,
@@ -183,9 +188,10 @@ pub enum WriteRequest {
         upload_id: String,
         reply: oneshot::Sender<Result<Cancelled, AuthError>>,
     },
-    FailUpload {
+    DiscardUpload {
         context: AuthContext,
         upload_id: String,
+        reason: uploads::Discard,
         reply: oneshot::Sender<Result<(), AuthError>>,
     },
     /// One maintenance sweep: expire due reservations, remove unreferenced
@@ -285,12 +291,14 @@ pub enum WriteRequest {
     LifecyclePreview {
         context: AuthContext,
         input: crate::server::lifecycle::PreviewInput,
+        prepared: Option<crate::server::lifecycle::PreparedLifecyclePreview>,
         reply: oneshot::Sender<Result<crate::server::lifecycle::PreviewOutcome, AuthError>>,
     },
     /// Mint one retention preview ticket (F-044).
     RetentionPreview {
         context: AuthContext,
         input: crate::server::retention::HistoryPreviewInput,
+        prepared: Option<crate::server::retention::PreparedPreview>,
         reply: oneshot::Sender<Result<serde_json::Value, AuthError>>,
     },
     /// Grant, update or revoke one standing server policy (F-048).
@@ -302,6 +310,7 @@ pub enum WriteRequest {
     /// Run one due standing policy inside the writer (F-048).
     PolicyRun {
         channel_id: String,
+        prepared: Option<crate::server::retention::PreparedPolicyRun>,
         reply: oneshot::Sender<Result<crate::server::retention::PolicyRunOutcome, AuthError>>,
     },
     /// Archive one channel (F-040).
@@ -370,6 +379,7 @@ pub enum WriteRequest {
     TrimRequest {
         context: AuthContext,
         input: crate::server::retention::TrimRequest,
+        prepared: Option<crate::server::retention::PreparedTrim>,
         reply: oneshot::Sender<Result<crate::server::retention::TrimOutcome, AuthError>>,
     },
     /// Cancel one trim job (F-046).
@@ -418,7 +428,7 @@ pub enum WriteRequest {
     MarkNoticesDelivered {
         context: AuthContext,
         channel_id: String,
-        up_to_seq: i64,
+        event_ids: Vec<String>,
         reply: oneshot::Sender<Result<u64, AuthError>>,
     },
     Shutdown,
@@ -478,10 +488,9 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-/// Open a read-only connection for one request. WAL is a persistent property
+/// Open a read-only connection. Requests take theirs from [`Readers`]. WAL is a persistent property
 /// of the database file, set by the writer; a read-only connection cannot
 /// change it.
-#[allow(dead_code)] // Read routes arrive in F-019 onward; unit tests exercise readers.
 pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open_with_flags(
         path,
@@ -497,12 +506,99 @@ pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
+/// Idle read-only connections kept for the next request. Opening one makes
+/// SQLite read the whole schema, which costs far more than most reads.
+const IDLE_READERS: usize = 8;
+
+/// The shared readers of one database.
+#[derive(Clone)]
+pub struct Readers(Arc<ReadersInner>);
+
+struct ReadersInner {
+    database: PathBuf,
+    /// `None` once the server is stopping: then nothing is kept.
+    idle: std::sync::Mutex<Option<Vec<Connection>>>,
+}
+
+impl Readers {
+    pub fn new(database: impl Into<PathBuf>) -> Self {
+        Self(Arc::new(ReadersInner {
+            database: database.into(),
+            idle: std::sync::Mutex::new(Some(Vec::new())),
+        }))
+    }
+
+    /// An idle reader, or a new one when all are busy.
+    pub fn get(&self) -> rusqlite::Result<Reader> {
+        let idle = self.idle().as_mut().and_then(Vec::pop);
+        let connection = match idle {
+            Some(connection) => connection,
+            None => open_reader(&self.0.database)?,
+        };
+        Ok(Reader {
+            connection: Some(connection),
+            readers: self.clone(),
+        })
+    }
+
+    /// Close what is idle and keep nothing from now on, so the writer is the
+    /// last to close the database.
+    pub fn close(&self) {
+        *self.idle() = None;
+    }
+
+    fn idle(&self) -> std::sync::MutexGuard<'_, Option<Vec<Connection>>> {
+        self.0
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// One borrowed reader. It goes back when it is dropped.
+pub struct Reader {
+    connection: Option<Connection>,
+    readers: Readers,
+}
+
+impl std::ops::Deref for Reader {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.connection
+            .as_ref()
+            .expect("a reader until it is dropped")
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let Some(connection) = self.connection.take() else {
+            return;
+        };
+        // An open transaction would show the next request an old state.
+        if !connection.is_autocommit() {
+            return;
+        }
+        if let Some(idle) = self.readers.idle().as_mut()
+            && idle.len() < IDLE_READERS
+        {
+            idle.push(connection);
+        }
+    }
+}
+
 /// Handle to the dedicated writer thread.
 pub struct Writer {
     sender: SyncSender<WriteRequest>,
     done: std::sync::Mutex<Receiver<()>>,
     #[allow(dead_code)] // Read by `is_up`; append routes arrive in F-019 onward.
     up: Arc<AtomicBool>,
+    /// Monotonic counter incremented after every committed write request so
+    /// WAL-reader retention preparations can verify zero intervening writes
+    /// in O(1) without lossy aggregate stamps (4SS41-001 / 3SM41-001 / ARCH41-001).
+    write_epoch: Arc<std::sync::atomic::AtomicU64>,
+    gone: Arc<tokio::sync::Notify>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -522,12 +618,19 @@ impl Writer {
         let (done_tx, done) = std::sync::mpsc::channel::<()>();
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let thread_up = Arc::clone(&up);
+        let write_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let thread_write_epoch = Arc::clone(&write_epoch);
+        let gone = Arc::new(tokio::sync::Notify::new());
+        let thread_gone = Arc::clone(&gone);
 
         let join = thread::Builder::new()
             .name("postquay-server-writer".to_owned())
             .spawn(move || {
-                let _guard = WriterGuard(Arc::clone(&thread_up));
+                let _guard = WriterGuard(Arc::clone(&thread_up), thread_gone);
                 let mut connection = connection;
+                let mut last_data_version: i64 = connection
+                    .pragma_query_value(None, "data_version", |row| row.get(0))
+                    .unwrap_or(0);
                 thread_up.store(true, Ordering::SeqCst);
                 let _ = started_tx.send(());
                 while let Ok(request) = receiver.recv() {
@@ -549,10 +652,7 @@ impl Writer {
                             );
                             let _ = reply.send(result);
                         }
-                        WriteRequest::Exchange { input, reply } => {
-                            let result = tokens::exchange(&mut connection, &input);
-                            let _ = reply.send(result);
-                        }
+                        WriteRequest::Run { job } => job(&mut connection, clock.now()),
                         WriteRequest::Refresh {
                             refresh_secret,
                             access_ttl,
@@ -639,6 +739,15 @@ impl Writer {
                                 &input,
                                 clock.now(),
                             );
+                            if let (Ok(joined), Some(hints)) = (&result, &hints)
+                                && !joined.replayed
+                            {
+                                hints.publish_members_changed(
+                                    &connection,
+                                    &context.org.org_id,
+                                    &joined.channel.channel_id,
+                                );
+                            }
                             let _ = reply.send(result);
                         }
                         WriteRequest::CreateInvitation {
@@ -671,6 +780,15 @@ impl Writer {
                                 &input,
                                 clock.now(),
                             );
+                            if let (Ok(joined), Some(hints)) = (&result, &hints)
+                                && !joined.replayed
+                            {
+                                hints.publish_members_changed(
+                                    &connection,
+                                    &context.org.org_id,
+                                    &joined.channel.channel_id,
+                                );
+                            }
                             let _ = reply.send(result);
                         }
                         WriteRequest::RedeemInvitation {
@@ -686,6 +804,15 @@ impl Writer {
                                 &secret,
                                 clock.now(),
                             );
+                            if let (Ok(joined), Some(hints)) = (&result, &hints)
+                                && !joined.replayed
+                            {
+                                hints.publish_members_changed(
+                                    &connection,
+                                    &context.org.org_id,
+                                    &joined.channel.channel_id,
+                                );
+                            }
                             let _ = reply.send(result);
                         }
                         WriteRequest::CreateSession {
@@ -757,6 +884,16 @@ impl Writer {
                                 &input,
                                 clock.now(),
                             );
+                            // Everybody shows the name and sends to it.
+                            if let (Ok(renamed), Some(hints)) = (&result, &hints)
+                                && !renamed.replayed
+                            {
+                                hints.publish_members_changed(
+                                    &connection,
+                                    &context.org.org_id,
+                                    &channel_id,
+                                );
+                            }
                             let _ = reply.send(result);
                         }
                         WriteRequest::AssignAgent {
@@ -774,6 +911,15 @@ impl Writer {
                                 &input,
                                 clock.now(),
                             );
+                            if let (Ok(joined), Some(hints)) = (&result, &hints)
+                                && !joined.replayed
+                            {
+                                hints.publish_members_changed(
+                                    &connection,
+                                    &context.org.org_id,
+                                    &channel_id,
+                                );
+                            }
                             let _ = reply.send(result);
                         }
                         WriteRequest::PublishMessage {
@@ -848,13 +994,14 @@ impl Writer {
                                 uploads::cancel(&mut connection, &context, &upload_id, clock.now());
                             let _ = reply.send(result);
                         }
-                        WriteRequest::FailUpload {
+                        WriteRequest::DiscardUpload {
                             context,
                             upload_id,
+                            reason,
                             reply,
                         } => {
                             let result =
-                                uploads::mark_failed(&mut connection, &context, &upload_id);
+                                uploads::discard(&mut connection, &context, &upload_id, reason);
                             let _ = reply.send(result);
                         }
                         WriteRequest::SweepUploads {
@@ -1047,28 +1194,36 @@ impl Writer {
                         WriteRequest::LifecyclePreview {
                             context,
                             input,
+                            prepared,
                             reply,
                         } => {
-                            let result = crate::server::lifecycle::preview(
+                            let result = crate::server::lifecycle::preview_with_prepared(
                                 &mut connection,
                                 &context,
                                 &input,
                                 clock.now(),
                                 &lifecycle,
+                                prepared,
                             );
                             let _ = reply.send(result);
                         }
                         WriteRequest::RetentionPreview {
                             context,
                             input,
+                            prepared,
                             reply,
                         } => {
-                            let result = crate::server::retention::preview(
+                            let result = crate::server::retention::preview_with_prepared(
                                 &mut connection,
                                 &context,
                                 &input,
                                 clock.now(),
                                 &lifecycle,
+                                prepared,
+                                Some(crate::server::retention::WriterEpochGuard {
+                                    epoch: &thread_write_epoch,
+                                    last_data_version: &mut last_data_version,
+                                }),
                             );
                             let _ = reply.send(result);
                         }
@@ -1084,15 +1239,25 @@ impl Writer {
                                 clock.now(),
                                 &lifecycle,
                             );
+                            let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);
                         }
-                        WriteRequest::PolicyRun { channel_id, reply } => {
-                            let result = crate::server::retention::policy_run(
+                        WriteRequest::PolicyRun {
+                            channel_id,
+                            prepared,
+                            reply,
+                        } => {
+                            let result = crate::server::retention::policy_run_with_prepared(
                                 &mut connection,
                                 &channel_id,
                                 clock.now(),
                                 &lifecycle,
                                 hints.as_deref(),
+                                prepared,
+                                Some(crate::server::retention::WriterEpochGuard {
+                                    epoch: &thread_write_epoch,
+                                    last_data_version: &mut last_data_version,
+                                }),
                             );
                             let _ = reply.send(result);
                         }
@@ -1109,6 +1274,7 @@ impl Writer {
                                 &lifecycle,
                                 hints.as_deref(),
                             );
+                            let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);
                         }
                         WriteRequest::LifecycleRestore {
@@ -1136,6 +1302,7 @@ impl Writer {
                                 &input,
                                 clock.now(),
                             );
+                            let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);
                         }
                         WriteRequest::PurgeRequest {
@@ -1151,11 +1318,16 @@ impl Writer {
                                 &lifecycle,
                                 hints.as_deref(),
                             );
+                            let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);
                         }
                         WriteRequest::PurgeStep { job_id, reply } => {
-                            let result =
-                                crate::server::purge::step(&mut connection, &job_id, clock.now());
+                            let result = crate::server::purge::step(
+                                &mut connection,
+                                &job_id,
+                                clock.now(),
+                                lifecycle.legal_hold,
+                            );
                             let _ = reply.send(result);
                         }
                         WriteRequest::PurgeDrainClear { job_id, reply } => {
@@ -1229,16 +1401,23 @@ impl Writer {
                         WriteRequest::TrimRequest {
                             context,
                             input,
+                            prepared,
                             reply,
                         } => {
-                            let result = crate::server::retention::trim_request(
+                            let result = crate::server::retention::trim_request_with_prepared(
                                 &mut connection,
                                 &context,
                                 &input,
                                 clock.now(),
                                 &lifecycle,
                                 hints.as_deref(),
+                                prepared,
+                                Some(crate::server::retention::WriterEpochGuard {
+                                    epoch: &thread_write_epoch,
+                                    last_data_version: &mut last_data_version,
+                                }),
                             );
+                            let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);
                         }
                         WriteRequest::TrimCancel {
@@ -1251,6 +1430,7 @@ impl Writer {
                                 &context,
                                 &input,
                                 clock.now(),
+                                hints.as_deref(),
                             );
                             let _ = reply.send(result);
                         }
@@ -1302,6 +1482,7 @@ impl Writer {
                                 &error_class,
                                 &report,
                                 clock.now(),
+                                hints.as_deref(),
                             );
                             let _ = reply.send(result);
                         }
@@ -1331,20 +1512,21 @@ impl Writer {
                         WriteRequest::MarkNoticesDelivered {
                             context,
                             channel_id,
-                            up_to_seq,
+                            event_ids,
                             reply,
                         } => {
                             let result = coordination::mark_notices_delivered(
                                 &mut connection,
                                 &context,
                                 &channel_id,
-                                up_to_seq,
+                                &event_ids,
                                 clock.now(),
                             );
                             let _ = reply.send(result);
                         }
                         WriteRequest::Shutdown => break,
                     }
+                    thread_write_epoch.fetch_add(1, Ordering::Release);
                 }
                 // Bound the shutdown: checkpoint the WAL and truncate it.
                 if let Err(error) = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)") {
@@ -1362,6 +1544,8 @@ impl Writer {
             sender,
             done: std::sync::Mutex::new(done),
             up,
+            write_epoch,
+            gone,
             join: Some(join),
         })
     }
@@ -1371,12 +1555,18 @@ impl Writer {
         self.up.load(Ordering::SeqCst)
     }
 
+    /// Ends when the thread did, also when it did so by itself.
+    pub async fn ended(&self) {
+        self.gone.notified().await;
+    }
+
     /// A cloneable client for the request handlers. The owning `Writer` keeps
     /// the join handle for a bounded shutdown.
     pub fn client(&self) -> WriterClient {
         WriterClient {
             sender: self.sender.clone(),
             up: Arc::clone(&self.up),
+            write_epoch: Arc::clone(&self.write_epoch),
         }
     }
 
@@ -1425,11 +1615,12 @@ impl Writer {
     }
 }
 
-struct WriterGuard(Arc<AtomicBool>);
+struct WriterGuard(Arc<AtomicBool>, Arc<tokio::sync::Notify>);
 
 impl Drop for WriterGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+        self.1.notify_one();
     }
 }
 
@@ -1439,6 +1630,7 @@ impl Drop for WriterGuard {
 pub struct WriterClient {
     sender: SyncSender<WriteRequest>,
     up: Arc<AtomicBool>,
+    write_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl WriterClient {
@@ -1450,23 +1642,35 @@ impl WriterClient {
         Self {
             sender,
             up: Arc::new(AtomicBool::new(true)),
+            write_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Monotonic write generation observed before opening a WAL reader
+    /// snapshot (4SS41-001 / 3SM41-001 / ARCH41-001).
+    pub fn write_epoch(&self) -> u64 {
+        self.write_epoch.load(Ordering::Acquire)
     }
 
     pub fn is_up(&self) -> bool {
         self.up.load(Ordering::SeqCst)
     }
 
-    pub fn try_exchange(
+    /// Run one self-contained write on the writer thread and wait for its
+    /// result. The closure opens its own transaction.
+    pub async fn run<T: Send + 'static>(
         &self,
-        input: tokens::ExchangeInput,
-    ) -> Result<oneshot::Receiver<Result<IssuedCredentials, AuthError>>, WriterError> {
+        work: impl FnOnce(&mut Connection, SystemTime) -> Result<T, AuthError> + Send + 'static,
+    ) -> Result<Result<T, AuthError>, WriterError> {
         if !self.is_up() {
             return Err(WriterError::WriterDown);
         }
         let (reply, receiver) = oneshot::channel();
-        send_request(&self.sender, WriteRequest::Exchange { input, reply })?;
-        Ok(receiver)
+        let job: WriteJob = Box::new(move |connection, now| {
+            let _ = reply.send(work(connection, now));
+        });
+        send_request(&self.sender, WriteRequest::Run { job })?;
+        receiver.await.map_err(|_| WriterError::WriterDown)
     }
 
     pub fn try_refresh(
@@ -1947,10 +2151,11 @@ impl WriterClient {
         Ok(receiver)
     }
 
-    pub fn try_fail_upload(
+    pub fn try_discard_upload(
         &self,
         context: AuthContext,
         upload_id: String,
+        reason: uploads::Discard,
     ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
         if !self.is_up() {
             return Err(WriterError::WriterDown);
@@ -1958,9 +2163,10 @@ impl WriterClient {
         let (reply, receiver) = oneshot::channel();
         send_request(
             &self.sender,
-            WriteRequest::FailUpload {
+            WriteRequest::DiscardUpload {
                 context,
                 upload_id,
+                reason,
                 reply,
             },
         )?;
@@ -2297,6 +2503,7 @@ impl WriterClient {
         &self,
         context: AuthContext,
         input: crate::server::lifecycle::PreviewInput,
+        prepared: Option<crate::server::lifecycle::PreparedLifecyclePreview>,
     ) -> Result<
         oneshot::Receiver<Result<crate::server::lifecycle::PreviewOutcome, AuthError>>,
         WriterError,
@@ -2310,6 +2517,7 @@ impl WriterClient {
             WriteRequest::LifecyclePreview {
                 context,
                 input,
+                prepared,
                 reply,
             },
         )?;
@@ -2320,6 +2528,7 @@ impl WriterClient {
         &self,
         context: AuthContext,
         input: crate::server::retention::HistoryPreviewInput,
+        prepared: Option<crate::server::retention::PreparedPreview>,
     ) -> Result<oneshot::Receiver<Result<serde_json::Value, AuthError>>, WriterError> {
         if !self.is_up() {
             return Err(WriterError::WriterDown);
@@ -2330,6 +2539,7 @@ impl WriterClient {
             WriteRequest::RetentionPreview {
                 context,
                 input,
+                prepared,
                 reply,
             },
         )?;
@@ -2362,6 +2572,7 @@ impl WriterClient {
     pub fn try_policy_run(
         &self,
         channel_id: String,
+        prepared: Option<crate::server::retention::PreparedPolicyRun>,
     ) -> Result<
         oneshot::Receiver<Result<crate::server::retention::PolicyRunOutcome, AuthError>>,
         WriterError,
@@ -2370,7 +2581,14 @@ impl WriterClient {
             return Err(WriterError::WriterDown);
         }
         let (reply, receiver) = oneshot::channel();
-        send_request(&self.sender, WriteRequest::PolicyRun { channel_id, reply })?;
+        send_request(
+            &self.sender,
+            WriteRequest::PolicyRun {
+                channel_id,
+                prepared,
+                reply,
+            },
+        )?;
         Ok(receiver)
     }
 
@@ -2588,6 +2806,7 @@ impl WriterClient {
         &self,
         context: AuthContext,
         input: crate::server::retention::TrimRequest,
+        prepared: Option<crate::server::retention::PreparedTrim>,
     ) -> Result<
         oneshot::Receiver<Result<crate::server::retention::TrimOutcome, AuthError>>,
         WriterError,
@@ -2601,6 +2820,7 @@ impl WriterClient {
             WriteRequest::TrimRequest {
                 context,
                 input,
+                prepared,
                 reply,
             },
         )?;
@@ -2731,7 +2951,7 @@ impl WriterClient {
         &self,
         context: AuthContext,
         channel_id: String,
-        up_to_seq: i64,
+        event_ids: Vec<String>,
     ) -> Result<oneshot::Receiver<Result<u64, AuthError>>, WriterError> {
         if !self.is_up() {
             return Err(WriterError::WriterDown);
@@ -2742,7 +2962,7 @@ impl WriterClient {
             WriteRequest::MarkNoticesDelivered {
                 context,
                 channel_id,
-                up_to_seq,
+                event_ids,
                 reply,
             },
         )?;
@@ -2956,5 +3176,47 @@ mod tests {
         let connection = open_writer(&path).expect("reopen");
         assert_eq!(test_support::event_count(&connection, &channel), 3);
         assert_eq!(test_support::head(&connection, &channel), 3);
+    }
+
+    #[test]
+    fn a_reader_is_used_again_until_the_server_stops() {
+        let (_directory, path, _connection) = test_support::temp_database();
+        let readers = Readers::new(&path);
+        let kept = |readers: &Readers| readers.idle().as_ref().map(Vec::len);
+        {
+            let first = readers.get().expect("reader");
+            let _second = readers.get().expect("a second one meanwhile");
+            assert!(first.execute("CREATE TABLE nope (id INTEGER)", []).is_err());
+        }
+        assert_eq!(kept(&readers), Some(2));
+        let borrowed = readers.get().expect("reader");
+        assert_eq!(kept(&readers), Some(1), "an idle one was taken");
+        readers.close();
+        drop(borrowed);
+        assert_eq!(kept(&readers), None, "nothing stays open");
+    }
+
+    /// A fault in one job ends the thread. The server hears of it and ends too.
+    #[tokio::test]
+    async fn a_writer_that_ends_by_itself_is_noticed() {
+        let (_directory, _path, connection) = test_support::temp_database();
+        let up = Arc::new(AtomicBool::new(false));
+        let writer = Writer::start(
+            connection,
+            WRITER_QUEUE_CAPACITY,
+            Arc::clone(&up),
+            Arc::new(test_support::FixedClock::at(0)),
+            crate::server::config::LifecycleConfig::default(),
+            None,
+        )
+        .expect("writer");
+        let wait = Duration::from_millis(50);
+        assert!(tokio::time::timeout(wait, writer.ended()).await.is_err());
+        let client = writer.client();
+        let job = client.run(|_, _| -> Result<(), AuthError> { panic!("synthetic") });
+        assert!(matches!(job.await, Err(WriterError::WriterDown)));
+        tokio::time::timeout(Duration::from_secs(5), writer.ended())
+            .await
+            .expect("it is told");
     }
 }

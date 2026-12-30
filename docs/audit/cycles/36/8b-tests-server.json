@@ -1,0 +1,510 @@
+{
+  "summary": "Independent read-only audit of all 42 assigned test files (27 Rust server, exit, web, sync, operational, and backup integration suites; 9 tests/support helpers; and 6 web/src Vitest suites) in snapshot 5603338. All cycle 35 and earlier test-scope fixes were re-verified directly in code: TESTA35-01, WT35-04, PQ-074, PQ-090, and prior TESTA34/33/32/31/24 fixes hold. Six actionable minor/optional defects remain (3 P3, 3 P4): an incomplete regression test for WT35-01 where the disabled fixture already fails the join-link predicate without checking person.state, racy 1 ms polling and missing post-kill phase/branch assertions in exit_s11's update crash-recovery tests, six suites still reserving ports via bind-and-drop TCP listeners, incomplete spy cleanup in pages.test.tsx afterEach (follow-up to TESTA35-02), a potentially vacuous .iter().all(...) receipt assertion in server_messages.rs, and an overly permissive 401-or-404 status assertion on a revoked-device download in server_uploads.rs. No release blockers were found in this pass.",
+  "findings": [
+    {
+      "id": "TESTA36-01",
+      "title": "WT35-01 regression test never exercises the disabled-account guard on \"Make a new join link\"",
+      "category": "testing",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/web/src/pages/pages.test.tsx:1051-1086 (test 'disabled people are not offered join or reset links and concurrent disable names them'); product code web/src/pages/people.tsx:133-141",
+      "evidence": "In web/src/pages/people.tsx:133-138, the menu item 'Make a new join link' is gated by `person.state === 'active' && (person.workload || !(person.has_computer || person.can_sign_in))`. In web/src/pages/pages.test.tsx:1053-1062, the only disabled person fixture (`Maya`, account_id `a-off`) has `state: 'disabled', has_computer: false, can_sign_in: true, workload: false`. Because `!(false || true)` evaluates to `false` independently of `person.state`, removing `person.state === 'active' &&` from people.tsx:133 still produces no 'Make a new join link' menu item for Maya, and line 1079 (`expect(screen.queryByRole('menuitem', { name: 'Make a new join link' })).toBeNull()`) still passes.",
+      "reproduction": "1. Open web/src/pages/people.tsx:133 and temporarily remove `person.state === 'active' &&` from the 'Make a new join link' guard while keeping it on 'Reset sign-in' at line 139.\n2. Run the Vitest suite `web/src/pages/pages.test.tsx`.\n3. Observe that 'disabled people are not offered join or reset links and concurrent disable names them' still passes because Maya has `can_sign_in: true` and `workload: false`, so the second half of the guard already hides 'Make a new join link'.",
+      "root_cause": "The WT35-01 regression fixture reused a single disabled person record (`can_sign_in: true, has_computer: false, workload: false`) that qualifies for 'Reset sign-in' but not for 'Make a new join link', leaving the join-link branch of the disabled-state fix untested.",
+      "impact": "A future regression that drops `person.state === 'active'` from the 'Make a new join link' menu condition (for an unenrolled disabled person or a disabled workload account) would go undetected by CI, reintroducing the WT35-01 UX defect where admins are offered a join-link action that the server rejects with 403 `account_disabled`.",
+      "recommendation": "Add a second disabled person to the fixture in web/src/pages/pages.test.tsx:1051-1086 who would otherwise qualify for 'Make a new join link' (for example `state: 'disabled', has_computer: false, can_sign_in: false, workload: false`, and/or a disabled workload account with `workload: true`), open their menu, and assert that 'Make a new join link' is absent while 'Turn on' is present.",
+      "tradeoffs": "Adds ~10 lines and one menu interaction to a fast unit test; negligible runtime cost with zero production code impact.",
+      "verification": "Run `npm test -- pages.test.tsx`; confirm the test passes with `people.tsx:133` intact and fails when `person.state === 'active' &&` is removed from `people.tsx:133`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA36-02",
+      "title": "exit_s11 kill-point recovery tests race pending.json via 1 ms polling and do not assert the post-kill phase or recovery branch",
+      "category": "testing",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/tests/exit_s11.rs:228-249 (wait_phase) and 515-608 (verified_update_preserves_queue_and_stopped_channels_and_rolls_back); product code src/self_update.rs:2052-2124 (recover_pending_steps)",
+      "evidence": "In tests/exit_s11.rs:228-249, `wait_phase` polls `updates/pending.json` every 1 ms while the child updater runs unsynchronized against a local `file://` mirror, and lines 530-532 and 578-580 then send `child.kill()` and `child.wait()`. Neither kill-point test reads `pending.json[\"phase\"]` after `child.wait()`:\n1. For the `staged` kill-point (lines 515-558), if the child advances from `staged` to `replaced`, `service_started`, or `health_checked` before SIGKILL takes effect, the staging directory still exists on disk (line 542 passes), `recover_pending_steps` (src/self_update.rs:2089-2124) takes the `PHASE_REPLACED | ...` branch returning `\"completed an interrupted update to 0.1.2\"` instead of `PHASE_STAGED`'s `\"resumed an interrupted update to 0.1.2\"` (lines 2052-2088), and line 552 only checks `value[\"data\"][\"recovered\"].is_string()`, which accepts both messages as well as `\"previous update phase committed\"`.\n2. For the `replaced` kill-point (lines 570-608), if the child advances from `replaced` to `committed` before SIGKILL lands, `current` already points to `releases/0.1.3` (line 586) and `pending.json[\"phase\"]` is already `\"committed\"` before `start_service(&home)` is called, so line 590 passes without `service start` exercising `PHASE_REPLACED` recovery.\n3. Conversely, if the child transitions past `staged` or `replaced` between 1 ms poll ticks on a fast or heavily loaded host, `wait_phase` misses the phase, sees child exit, returns `None`, and fails the test.",
+      "reproduction": "1. Run `cargo test --test exit_s11` under CPU contention or scheduling jitter (where the test thread is preempted for a few milliseconds between reading `pending.json` and calling `child.kill()`, or between 1 ms `sleep` ticks).\n2. Observe either: (a) `wait_phase` misses `\"staged\"` / `\"replaced\"` and panics with `the updater must be killed after the staged/replaced write`, or (b) the child advances past `\"staged\"` to `\"replaced\"` (or past `\"replaced\"` to `\"committed\"`) before SIGKILL lands, yet all assertions at lines 540-558 or 585-608 still pass without exercising the intended recovery arm in `src/self_update.rs:2052-2124`.",
+      "root_cause": "Crash-point injection relies on external wall-clock polling of `pending.json` rather than a deterministic test-only synchronization point or post-kill phase/output verification, and assertions check only `recovered.is_string()` rather than the exact post-kill journal phase and recovery message.",
+      "impact": "Introduces timing flakiness into the S11 release exit test and allows false-positive passes where `PHASE_STAGED` or `PHASE_REPLACED` crash-recovery paths in `src/self_update.rs` are silently skipped.",
+      "recommendation": "Assert `pending.json[\"phase\"]` immediately after `child.wait()` (confirming it is still in `{staged, verified, snapshot_taken}` before the `staged` resume, and in `{replaced, service_started, health_checked}` before the `replaced` resume) and assert the exact `data.recovered` prefix (`\"resumed an interrupted update to 0.1.2\"` for the staged path). To eliminate the underlying race, either construct the interrupted `pending.json` + staging state deterministically in a companion test or gate a test-only failpoint/pause-at-phase mechanism (for example behind a debug/test-only hook or controlled mirror/FIFO) so SIGKILL always lands in the exact phase.",
+      "tradeoffs": "Adding strict post-kill assertions alone will immediately surface races that currently pass silently; pairing them with a deterministic pause/failpoint (or testing the `file://` pause at the mirror/binary level) avoids flakiness while keeping production binaries free of test hooks.",
+      "verification": "Run `cargo test --test exit_s11` repeatedly (e.g., 20 iterations under load) and confirm both `staged` and `replaced` recovery tests deterministically stop in the exact intended phase and fail if the corresponding arm in `recover_pending_steps` is broken.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA36-03",
+      "title": "Six integration test suites still reserve TCP ports via a racy bind-and-drop pattern",
+      "category": "testing",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/tests/server_messages.rs:1173-1176,1413-1414; tests/server_transfers.rs:752-755,1006; tests/exit_s07.rs:140-143,441; tests/exit_s08.rs:150-153,708; tests/exit_s09.rs:202-205,727; tests/operational_drills.rs:686-689,703",
+      "evidence": "Each of these six suites binds `TcpListener::bind(\"127.0.0.1:0\")`, reads `.local_addr().port()`, and immediately drops the listener before spawning `TestServer` or `DroppingProxy`:\n- `tests/server_messages.rs:1413-1414` calls `free_port()` twice consecutively (`server_port`, `proxy_port`), risking both external collision and self-collision on OS ephemeral port reuse.\n- `tests/server_transfers.rs:1006` calls `DroppingProxy::start(server.address, free_port())` even though `DroppingProxy::start(server.address, 0)` already binds an ephemeral port directly without dropping it (as `tests/server_uploads.rs:1110` already does).\n- `tests/exit_s07.rs:441` and `tests/exit_s08.rs:708` pre-reserve a port for `public_origin` and `listen`, even though neither test passes a server-minted `postquay://` invitation to `channel join` (their approvals and connections use the bound server address directly).\n- `tests/operational_drills.rs:703` explicitly acknowledges the race with `assert_eq!(server.address.port(), port, \"the reserved port was taken\")`.\nBy contrast, `tests/sync.rs:1102-1109` already demonstrates the race-free pattern using `TestServer` on `127.0.0.1:0` fronted by a held `TcpListener` passed to `DroppingProxy::from_listener` (defined in `tests/support/proxy.rs:56-59`).",
+      "reproduction": "Run the integration test suite in parallel (`cargo test`) on a host with concurrent test binaries or active loopback traffic. Between dropping the temporary `TcpListener` and `postquay-server` (or `DroppingProxy`) calling `bind`, another test process can claim the ephemeral port, causing startup failure or the `the reserved port was taken` panic.",
+      "root_cause": "Legacy bind-and-drop `free_port()` helpers were copied across suites before `DroppingProxy::from_listener` and `DroppingProxy::start(..., 0)` existed and were only cleaned up in `tests/sync.rs` and `tests/server_uploads.rs`.",
+      "impact": "Intermittent CI and local test failures under parallel `cargo test` execution due to loopback port collisions.",
+      "recommendation": "Remove `free_port()` from all six suites: use `DroppingProxy::start(server.address, 0)` in `tests/server_transfers.rs:1006`; bind `TestServer` to `127.0.0.1:0` and pass a held listener to `DroppingProxy::from_listener` in `tests/server_messages.rs:1413-1414`; bind `TestServer` to `127.0.0.1:0` directly in `tests/exit_s07.rs:441` and `tests/exit_s08.rs:708`; and for `tests/exit_s09.rs:727` and `tests/operational_drills.rs:686-703` (which require `public_origin` to match the listening loopback port for server-minted invites), front an ephemeral `:0` `TestServer` with a held `DroppingProxy::from_listener` (setting `public_origin` to the held listener's port) so no port is ever released before rebinding.",
+      "tradeoffs": "Fronting `exit_s09` and `operational_drills` with a pass-through `DroppingProxy::from_listener` adds one local loopback hop in test setup, which is negligible and already proven in `tests/sync.rs:1102-1109`.",
+      "verification": "Grep `tests/` to confirm no bind-and-drop `free_port` pattern remains, then run `cargo test --tests` concurrently.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA36-04",
+      "title": "pages.test.tsx afterEach (TESTA35-02) does not restore vi.spyOn spies on HTMLElement.prototype and document",
+      "category": "testing",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/web/src/pages/pages.test.tsx:79-83,436-454,721-727",
+      "evidence": "The TESTA35-02 fix added `cleanup()`, `vi.unstubAllGlobals()`, and `history.replaceState(null, '', '/')` to `afterEach` at lines 79-83. However, Vitest's `vi.unstubAllGlobals()` only reverses `vi.stubGlobal(...)` calls; it does not restore `vi.spyOn(...)` mocks. Two tests install spies on shared globals and restore them only on the final line of the test body:\n- lines 436-454: `const shown = vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockImplementation(...)` restored at line 454 (`shown.mockRestore()`).\n- lines 721-727: `const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)` restored at line 727 (`hidden.mockRestore()`).\nIf any assertion between lines 439-453 or 722-726 throws, `.mockRestore()` never runs and the mocked getter persists across every subsequent test in `pages.test.tsx`.",
+      "reproduction": "1. Cause an assertion failure at line 453 (`expect(document.activeElement).toBe(...)`) or line 723 (`expect(closed).toHaveBeenCalled()`) in `web/src/pages/pages.test.tsx`.\n2. Run `npm test -- pages.test.tsx`.\n3. Observe that `HTMLElement.prototype.offsetParent` or `document.hidden` remains permanently overridden for all subsequent tests in the file, producing cascading unrelated failures.",
+      "root_cause": "Incomplete teardown in `afterEach`: `vi.unstubAllGlobals()` was added for TESTA35-02 without `vi.restoreAllMocks()`.",
+      "impact": "When either test fails, leaked prototype/document spies corrupt subsequent tests in `pages.test.tsx`, obscuring the real failure during debugging.",
+      "recommendation": "Add `vi.restoreAllMocks()` to `afterEach` at `web/src/pages/pages.test.tsx:79-83` (in addition to `vi.unstubAllGlobals()`).",
+      "tradeoffs": "None; `beforeEach` re-installs `fetch`, `EventSource`, and `matchMedia` stubs freshly for every test, so restoring all spies in `afterEach` is strictly safer.",
+      "verification": "Run `npm test -- pages.test.tsx` normally, and verify with a deliberately failing assertion inside the `offsetParent` or `document.hidden` test that downstream tests still pass cleanly.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA36-05",
+      "title": "an_events_page_marks_only_the_callers_notices_delivered asserts only .iter().all(...) without checking non-empty receipt counts",
+      "category": "testing",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/tests/server_messages.rs:868-971 (an_events_page_marks_only_the_callers_notices_delivered)",
+      "evidence": "Lines 939-970 query `delivered_at` from `notice_receipts` for `b_agent` and `a_agent` and assert only:\n- `member_before.iter().all(Option::is_some)` (line 940)\n- `admin_before.iter().all(Option::is_none)` (line 945)\n- `assert_eq!(receipts(&b_agent), member_before)` and `assert_eq!(receipts(a_agent), admin_before)` (lines 957-958)\n- `receipts(a_agent).iter().all(Option::is_some)` (line 966)\nNowhere does the test assert `!member_before.is_empty()` or `assert_eq!(member_before.len(), 1)` / `assert_eq!(admin_before.len(), 1)`. In Rust, `[].iter().all(predicate)` evaluates to `true` for every predicate.",
+      "reproduction": "1. Suppose a regression stops `/v1/channels/{id}/coordination/request` from inserting `notice_receipts` rows.\n2. Run `cargo test --test server_messages an_events_page_marks_only_the_callers_notices_delivered`.\n3. Both `receipts(&b_agent)` and `receipts(a_agent)` return `vec![]`, and all `.iter().all(...)` and `assert_eq!` assertions pass vacuously.",
+      "root_cause": "Universal quantifier `.iter().all(...)` used on a query result vector without first asserting the expected cardinality.",
+      "impact": "The test would fail to detect a regression that stops creating `notice_receipts` rows for coordination requests, leaving the S6-R7 per-recipient notice-delivery invariant unguarded.",
+      "recommendation": "Assert exact expected receipt counts immediately after querying (`assert_eq!(member_before.len(), 1)` and `assert_eq!(admin_before.len(), 1)`) before checking `Option::is_some` / `Option::is_none`.",
+      "tradeoffs": "None; tightening cardinality makes the assertion exact.",
+      "verification": "Run `cargo test --test server_messages an_events_page_marks_only_the_callers_notices_delivered` and verify the count assertions pass with the current server.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA36-06",
+      "title": "Revoked-device download test accepts HTTP 404 as equivalent to HTTP 401 and ignores error code",
+      "category": "testing",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/tests/server_uploads.rs:1175-1181 (a_150_mib_upload_resumes_over_a_broken_link_and_a_revoked_download_stops)",
+      "evidence": "After revoking the admin device at line 1165, lines 1179-1180 execute a fresh download request with the revoked token and assert:\n`let (status, _) = download(server.address, &admin_token, &channel_id, &message_id, 1);`\n`assert!(status == 401 || status == 404, \"status {status}\");`\nThe response body is discarded. By contrast, `tests/server_tenancy.rs:344-345` verifies that a revoked device token is rejected at the auth layer with HTTP `401` and `error.code == \"device_revoked\"`.",
+      "reproduction": "1. If a routing or auth-layer change caused `/v1/channels/{id}/messages/{mid}/attachments/{n}` to return 404 (e.g., wrong path or falling through auth into a missing-resource lookup) for a revoked token, line 1180 would still pass.",
+      "root_cause": "Overly permissive disjunctive status check left over from test drafting that ignores the JSON error envelope.",
+      "impact": "Weakens regression detection on attachment-download authentication: an auth-layer bypass or misrouted handler returning 404 would pass this assertion without error.",
+      "recommendation": "Assert `assert_eq!(status, 401, ...)` and parse the JSON response body to assert `error.code == \"device_revoked\"` (matching `tests/server_tenancy.rs:344-345`).",
+      "tradeoffs": "None; aligns the upload/download revocation assertion with the documented and tested auth contract.",
+      "verification": "Run `cargo test --test server_uploads a_150_mib_upload_resumes_over_a_broken_link_and_a_revoked_download_stops` and confirm the revoked download returns 401 with `error.code == \"device_revoked\"`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong security and authorization test coverage across server and web suites: tests/web.rs exercises all admin write endpoints as a member with full SQLite table-snapshot diffing (TESTA34-01), CSRF origin checks, cookie flags, passkey/password lockout, and session fixation; tests/server_tenancy.rs verifies cross-org/cross-channel isolation and revoked-device rejection with exact error codes.",
+    "High-rigor persistence and concurrency tests: server_purge.rs, server_lifecycle.rs, server_trim.rs, server_transfers.rs, and server_uploads.rs test mid-flow role demotion between preview and apply/cancel, legal-hold races, self-approval rejection, interrupted 150 MiB uploads/downloads over DroppingProxy, and direct SQLite state verification.",
+    "Effective secret-leak and process-cleanup discipline across test harnesses: tests/support/leak.rs and exit_s09.rs check stdout, stderr, journals, and server SQLite for invite secrets; tests/support/scratch.rs uses a thread-local Drop guard for temp directories; and exit_s11.rs now cleanly stops detached replacement daemons in both TempHome::drop and ServiceGuard::drop (PQ-090).",
+    "Cycle 35 fixes in our scope were implemented cleanly: TESTA35-01 (non-empty target tested before corrupt/incomplete set in backup.rs), WT35-04 (Settings insecure-context warning test in pages.test.tsx), and PQ-074 (deterministic channel synchronization replacing timing-based Argon2 concurrency test in src/server/web/passwords.rs)."
+  ],
+  "coverage": [
+    {
+      "module": "TESTA35-01",
+      "depth": "full",
+      "note": "Verified fixed in tests/backup.rs:706-768. restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target now tests backup_target_not_empty first against the intact backup set (lines 713-726), verifying exit code 2, error.code == 'backup_target_not_empty', and keep.txt preserved, before removing the non-empty target and testing backup_set_corrupt and backup_set_incomplete."
+    },
+    {
+      "module": "TESTA35-02",
+      "depth": "full",
+      "note": "Verified fixed for reported scope in web/src/pages/pages.test.tsx:57-83. beforeEach resets history.replaceState to '/' and afterEach runs cleanup(), vi.unstubAllGlobals(), and history.replaceState to '/', eliminating PublicKeyCredential/isSecureContext/history leaks. Follow-up minor gap for vi.spyOn cleanup logged as TESTA36-04."
+    },
+    {
+      "module": "WT35-01",
+      "depth": "full",
+      "note": "Product fix verified in web/src/pages/people.tsx:79-81,133-141 (both 'Make a new join link' and 'Reset sign-in' require person.state === 'active', and concurrent account_disabled maps to a named message). However, the regression test in web/src/pages/pages.test.tsx:1051-1086 does not exercise the join-link guard because its only disabled fixture has can_sign_in: true and workload: false; reported as TESTA36-01."
+    },
+    {
+      "module": "WT35-04",
+      "depth": "full",
+      "note": "Verified fixed in web/src/pages/settings.tsx:280, web/src/components/password.tsx:69-77, and web/src/pages/pages.test.tsx:1088-1096. Test stubs isSecureContext = false, opens 'Change password' in Settings, and asserts '/This address is not encrypted/'."
+    },
+    {
+      "module": "PQ-074",
+      "depth": "full",
+      "note": "Verified fixed in src/server/web/passwords.rs:605-640. hanging_up_does_not_start_more_slow_work_than_allowed now coordinates worker slots with a deterministic mpsc::channel released by drop(finish) instead of wall-clock Argon2 timing."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified fixed in tests/exit_s11.rs:50-55,344-391. Both TempHome::drop and ServiceGuard::drop call stop_any_service(&self.home), which stops detached replacement daemons and waits for service.lock to be released before removing the temp home."
+    },
+    {
+      "module": "TESTA34-01",
+      "depth": "full",
+      "note": "Verified still intact in tests/web.rs:582-655. a_member_has_no_rights_of_an_administrator exercises all 9 admin write routes plus admin creating a key for another account, asserting 403 'forbidden' and identical SQLite database snapshot before and after."
+    },
+    {
+      "module": "TESTA34-02",
+      "depth": "full",
+      "note": "Verified still intact in tests/server_purge.rs:737-810. legal_hold_and_second_approver_refuse_the_request_without_writing checks self-approval refusal, an injected self-approval row ignored during apply, and a demoted second approver refused."
+    },
+    {
+      "module": "TESTA34-03",
+      "depth": "full",
+      "note": "Verified still intact in tests/server_lifecycle.rs:1443-1486, tests/server_purge.rs:814-846, and tests/server_trim.rs:963-986. Role demotion between preview and apply/cancel returns 403 'forbidden' without mutating server state."
+    },
+    {
+      "module": "TESTA33-01",
+      "depth": "full",
+      "note": "Verified still intact in tests/exit_s09.rs:782-784,1814-1834. Invite secret and code are verified absent from join stdout/stderr, both requester and handler local journals, and server SQLite."
+    },
+    {
+      "module": "TESTA32-01",
+      "depth": "full",
+      "note": "Verified still intact in tests/server_purge.rs:693-717. Legal hold enabled after preview causes purge apply to fail with 409 'legal_hold' without deleting rows."
+    },
+    {
+      "module": "TESTA32-02",
+      "depth": "full",
+      "note": "Verified still intact in web/src/pages/pages.test.tsx:652,855. Role-change tests assert the exact JSON request payloads ([{ role: 'member' }] and [{ role: 'admin' }])."
+    },
+    {
+      "module": "TESTA31-01",
+      "depth": "full",
+      "note": "Verified still intact in web/src/pages/pages.test.tsx:605-619,675-679. Key disable, computer sign-out, and person removal tests assert no request is sent before confirmation and the expected request is sent only after confirmation."
+    },
+    {
+      "module": "TESTA24-02",
+      "depth": "full",
+      "note": "Verified still intact in tests/support/scratch.rs:1-30. Thread-local Drop guard cleans up scratch directories on thread exit."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "Read all 1383 lines. Verified TESTA35-01 fix and restore/retention/manifest integrity/symlink/orphan cleanup assertions; no new defects found."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "full",
+      "note": "Read all 1061 lines. Found bind-and-drop free_port() TOCTOU race at lines 140-143, 441 (TESTA36-03)."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "full",
+      "note": "Read all 1209 lines. Found bind-and-drop free_port() TOCTOU race at lines 150-153, 708 (TESTA36-03)."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "full",
+      "note": "Read all 1871 lines. Verified TESTA33-01 secret-leak checks; found bind-and-drop free_port() TOCTOU race at lines 202-205, 727 (TESTA36-03)."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read all 528 lines. Verified end-to-end backup, export, retention, and recovery exit checks; no defects found."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read all 712 lines. Verified PQ-090 service cleanup and HOME isolation in run_install/run_installed_with_home; found racy 1 ms wait_phase polling and missing post-kill phase/branch assertions at lines 228-249, 515-608 (TESTA36-02)."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "Read all 1329 lines. Found bind-and-drop port reservation TOCTOU race at lines 686-689, 703 (TESTA36-03)."
+    },
+    {
+      "module": "tests/server.rs",
+      "depth": "full",
+      "note": "Read all 905 lines. Checked server startup, auth, bootstrap, health, and config error tests; no defects found."
+    },
+    {
+      "module": "tests/server_account_leave.rs",
+      "depth": "full",
+      "note": "Read all 968 lines. Checked account-level leave, token revocation, and membership transitions; no defects found."
+    },
+    {
+      "module": "tests/server_claims.rs",
+      "depth": "full",
+      "note": "Read all 1035 lines. Checked claim acquisition, handoff, expiry, and conflict tests; no defects found."
+    },
+    {
+      "module": "tests/server_coordination.rs",
+      "depth": "full",
+      "note": "Read all 1126 lines. Checked coordination request, approval, denial, and revision conflict tests; no defects found."
+    },
+    {
+      "module": "tests/server_deletions.rs",
+      "depth": "full",
+      "note": "Read all 736 lines. Checked message deletion, tombstones, and attachment cleanup tests; no defects found."
+    },
+    {
+      "module": "tests/server_leave.rs",
+      "depth": "full",
+      "note": "Read all 1617 lines. Checked channel leave, last-admin rules, and session revocation tests; no defects found."
+    },
+    {
+      "module": "tests/server_lifecycle.rs",
+      "depth": "full",
+      "note": "Read all 1812 lines. Verified TESTA34-03 demotion checks and channel/account lifecycle state transitions; no defects found."
+    },
+    {
+      "module": "tests/server_membership.rs",
+      "depth": "full",
+      "note": "Read all 972 lines. Checked invitation mint/redeem/expiry/replay and membership authorization tests; no defects found."
+    },
+    {
+      "module": "tests/server_messages.rs",
+      "depth": "full",
+      "note": "Read all 1690 lines. Found vacuous .iter().all(...) receipt assertions without non-empty check at lines 939-970 (TESTA36-05) and consecutive free_port() TOCTOU race at lines 1173-1176, 1413-1414 (TESTA36-03)."
+    },
+    {
+      "module": "tests/server_purge.rs",
+      "depth": "full",
+      "note": "Read all 2093 lines. Verified TESTA32-01, TESTA34-02, and TESTA34-03 regression coverage; no new defects found."
+    },
+    {
+      "module": "tests/server_retention.rs",
+      "depth": "full",
+      "note": "Read all 737 lines. Checked retention sweep, legal hold interaction, and visibility floor tests; no defects found."
+    },
+    {
+      "module": "tests/server_stream.rs",
+      "depth": "full",
+      "note": "Read all 415 lines. Checked SSE stream replay, reconnection, and revocation tests; no defects found."
+    },
+    {
+      "module": "tests/server_sync.rs",
+      "depth": "full",
+      "note": "Read all 415 lines. Checked server-side sync pagination and revision tests; no defects found."
+    },
+    {
+      "module": "tests/server_tenancy.rs",
+      "depth": "full",
+      "note": "Read all 766 lines. Checked multi-org/channel isolation and device_revoked 401 contract; no defects found."
+    },
+    {
+      "module": "tests/server_transfers.rs",
+      "depth": "full",
+      "note": "Read all 2807 lines. Found unnecessary bind-and-drop free_port() passed to DroppingProxy::start at lines 752-755, 1006 (TESTA36-03)."
+    },
+    {
+      "module": "tests/server_transitions.rs",
+      "depth": "full",
+      "note": "Read all 1373 lines. Checked state transition matrix and invalid-transition rejection tests; no defects found."
+    },
+    {
+      "module": "tests/server_trim.rs",
+      "depth": "full",
+      "note": "Read all 989 lines. Verified TESTA34-03 demotion check and trim preview/apply/cancel invariants; no defects found."
+    },
+    {
+      "module": "tests/server_uploads.rs",
+      "depth": "full",
+      "note": "Read all 1557 lines. Found overly permissive `status == 401 || status == 404` assertion without error.code check on revoked-device download at lines 1179-1180 (TESTA36-06)."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "full",
+      "note": "Read all 1472 lines. Verified race-free DroppingProxy::from_listener pattern (lines 1102-1109) and offline queue/reconnect/replay coverage; no defects found."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read all 1245 lines. Verified TESTA34-01 admin boundary tests, CSRF, cookie attributes, and passkey/password session flows; no defects found."
+    },
+    {
+      "module": "tests/support/mod.rs",
+      "depth": "full",
+      "note": "Read all 11 lines. Module exports for test support helpers."
+    },
+    {
+      "module": "tests/support/agent.rs",
+      "depth": "full",
+      "note": "Read all 220 lines. Verified synthetic agent harness and isolated environment handling; no defects found."
+    },
+    {
+      "module": "tests/support/host.rs",
+      "depth": "full",
+      "note": "Read all 191 lines. Verified host/service test helper and isolated POSTQUAY_HOME setup; no defects found."
+    },
+    {
+      "module": "tests/support/leak.rs",
+      "depth": "full",
+      "note": "Read all 14 lines. Verified secret-leak assertion helper; no defects found."
+    },
+    {
+      "module": "tests/support/proxy.rs",
+      "depth": "full",
+      "note": "Read all 443 lines. Verified DroppingProxy::start(..., 0) and DroppingProxy::from_listener fault-injection proxy helpers; no defects found."
+    },
+    {
+      "module": "tests/support/scratch.rs",
+      "depth": "full",
+      "note": "Read all 30 lines. Verified TESTA24-02 thread-local Drop cleanup; no defects found."
+    },
+    {
+      "module": "tests/support/server.rs",
+      "depth": "full",
+      "note": "Read all 480 lines. Verified TestServer startup, ready-file port discovery, and graceful shutdown/drop cleanup; no defects found."
+    },
+    {
+      "module": "tests/support/skip.rs",
+      "depth": "full",
+      "note": "Read all 15 lines. Verified skip helper."
+    },
+    {
+      "module": "tests/support/terminal.rs",
+      "depth": "full",
+      "note": "Read all 54 lines. Verified PTY terminal helper."
+    },
+    {
+      "module": "web/src/lib/approvals.test.ts",
+      "depth": "full",
+      "note": "Read all 33 lines. Checked approval formatting and link validation tests; no defects found."
+    },
+    {
+      "module": "web/src/lib/clipboard.test.ts",
+      "depth": "full",
+      "note": "Read all 17 lines. Checked clipboard copy fallback test; no defects found."
+    },
+    {
+      "module": "web/src/lib/session.test.ts",
+      "depth": "full",
+      "note": "Read all 156 lines. Checked session fetch, CSRF header, and error handling tests; no defects found."
+    },
+    {
+      "module": "web/src/lib/threads.test.ts",
+      "depth": "full",
+      "note": "Read all 85 lines. Checked thread grouping and ordering tests; no defects found."
+    },
+    {
+      "module": "web/src/lib/utils.test.ts",
+      "depth": "full",
+      "note": "Read all 13 lines. Checked utility helper tests; no defects found."
+    },
+    {
+      "module": "web/src/pages/pages.test.tsx",
+      "depth": "full",
+      "note": "Read all 1096 lines. Verified TESTA31-01, TESTA32-02, TESTA35-02, and WT35-04. Found incomplete WT35-01 join-link regression fixture (TESTA36-01) and missing vi.restoreAllMocks() in afterEach for vi.spyOn spies (TESTA36-04)."
+    },
+    {
+      "module": "web/src/pages/people.tsx",
+      "depth": "partial",
+      "note": "Inspected lines 1-250 to verify WT35-01 menu guards and concurrent account_disabled handling."
+    },
+    {
+      "module": "web/src/pages/settings.tsx",
+      "depth": "partial",
+      "note": "Inspected lines 1-120 and line 280 to verify WT35-04 PasswordSection wiring."
+    },
+    {
+      "module": "web/src/components/password.tsx",
+      "depth": "partial",
+      "note": "Inspected lines 65-90 to verify NotPrivate banner rendering on insecure contexts."
+    },
+    {
+      "module": "web/src/lib/approvals.ts",
+      "depth": "full",
+      "note": "Read all 60 lines to cross-check approvals.test.ts."
+    },
+    {
+      "module": "web/src/lib/utils.ts",
+      "depth": "full",
+      "note": "Read all 49 lines to cross-check utils.test.ts."
+    },
+    {
+      "module": "web/vite.config.ts",
+      "depth": "full",
+      "note": "Read all 45 lines to inspect Vitest test environment configuration."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "partial",
+      "note": "Inspected lines 1640-1760 and 2000-2180 to trace recover_pending_steps, PHASE_STAGED, and PHASE_REPLACED behavior for tests/exit_s11.rs."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "partial",
+      "note": "Inspected lines 600-652 to verify PQ-074 deterministic channel synchronization fix."
+    },
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "partial",
+      "note": "Inspected lines 1-360 to trace web route handlers tested by tests/web.rs."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "partial",
+      "note": "Inspected lines 1-92 and searched admin handlers to verify tests/web.rs route coverage."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "partial",
+      "note": "Inspected lines 160-310 and 515-670 to verify login unit path resolution in exit_s11.rs."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "partial",
+      "note": "Searched restore cleanup queries to cross-check tests/backup.rs assertions."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "partial",
+      "note": "Searched HOME/XDG_/POSTQUAY_ environment variables to verify exit_s11.rs isolation."
+    },
+    {
+      "module": "review-context/findings.md",
+      "depth": "partial",
+      "note": "Searched for all Cycle 35, TESTA*, PQ-074, PQ-090, WT35-*, fixed-pending-review, rejected, and deferred items relevant to this pass."
+    },
+    {
+      "module": "review-context/evidence.md",
+      "depth": "full",
+      "note": "Read in full to review recorded test runs and measurements."
+    },
+    {
+      "module": "docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Read in full to verify documented limits and web/key contracts."
+    },
+    {
+      "module": "docs/release/RELEASE_DECISION.md",
+      "depth": "full",
+      "note": "Read in full to check documented release scope and platform matrix."
+    },
+    {
+      "module": "tests/ (other files outside server*, exit_*, web, sync, operational*, backup*)",
+      "depth": "not_read",
+      "note": "Assigned to sibling audit passes per brief."
+    },
+    {
+      "module": "docs/audit/bench.py, .github/workflows/, and src/ unit tests outside inspected paths",
+      "depth": "not_read",
+      "note": "Assigned to sibling audit passes per brief."
+    }
+  ],
+  "checks_run": [
+    "Full static read and line-by-line assertion/isolation audit of all 27 assigned Rust integration test files in tests/{server*,exit_*,web,sync,operational_drills,backup}.rs",
+    "Full static read of all 9 test harness helpers in tests/support/*.rs",
+    "Full static read of all 6 frontend test files in web/src/**/*.test.*",
+    "Targeted cross-file read and grep tracing into src/self_update.rs, src/server/web/passwords.rs, src/server/web/{mod,api}.rs, src/supervisor.rs, src/backup.rs, packaging/install.sh, web/src/pages/{people,settings}.tsx, web/src/components/password.tsx, web/src/lib/{approvals,utils}.ts, and web/vite.config.ts",
+    "Read-only grep checks across assigned test files for bind-and-drop free_port() patterns, HOME/XDG environment variable isolation, and prior finding verification against review-context/findings.md and review-context/evidence.md",
+    "Python3 JSON parsing and strict schema validation of /private/tmp/claude-501/s/619143845653/scratchpad/rev/claude/c36-8b-tests-server.json against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json"
+  ],
+  "limitations": [
+    "Per audit rules, Postquay was not built and neither Rust tests (`cargo test`) nor Vitest tests (`npm test`) were executed in this pass; all findings are substantiated by static code and execution-path analysis of snapshot 5603338 plus review-context/evidence.md.",
+    "Non-assigned test files (remaining tests/*.rs, src/ unit test modules outside inspected fixes, docs/audit/bench.py, and .github/workflows/) were not read as they belong to sibling passes.",
+    "Windows is unsupported in this release and untested."
+  ],
+  "release_blockers": []
+}

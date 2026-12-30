@@ -1,0 +1,289 @@
+{
+  "summary": "Audited server messaging, single-writer/pooled-reader database architecture, live event streams (/v1/events WebSocket and /web/api/live SSE), attachment uploads/sweeps, coordination/transitions/claims, and retention/purge/lifecycle interactions on the read-only snapshot. Verified all four Cycle 38 fixes in this area marked 'fixed pending review': 3SM38-01, 3SM38-02, and 3SM38-03 are completely fixed with sound regression tests, while ARCH38-003 introduced a P2 regression (3SM39-01) that prevents the hourly upload sweep from reclaiming on-disk blobs or redacting upload metadata (filename and SHA-256) for published messages retired by cancelled, failed, or archived trims. A fresh end-to-end audit also uncovered a P3 reporting contract defect (3SM39-02) in lifecycle::status and lifecycle::purged_status where unobserved null/absent purge residual fields are coerced to 0, contradicting purge::failure_report's 'unknown is not zero' contract.",
+  "findings": [
+    {
+      "id": "3SM39-01",
+      "title": "ARCH38-003 regression: hourly upload sweep skips published-then-retired uploads, leaking disk blobs and unredacted upload metadata after cancelled, failed, or archived trims",
+      "category": "Retention, storage reclamation and privacy (ARCH38-003 regression)",
+      "location": "src/server/uploads.rs:1381-1452 (sweep_plan), src/server/uploads.rs:1686-1706 (reclaim_disk_blobs), src/server/uploads.rs:930-934 (insert_published_attachments), src/server/schema/019_upload_published.sql:6-35, src/server/retention.rs:1886-2025 (retire_thread) and 1632-1720 (trim_cancel)",
+      "evidence": "1. On publish, uploads::insert_published_attachments (src/server/uploads.rs:930-934) executes `UPDATE uploads SET published_at = ?1 WHERE upload_id = ?2`, leaving `state = 'complete'` and `blob_id = <blob_id>`. Migration src/server/schema/019_upload_published.sql:6-29 likewise backfills `published_at` for all existing `state = 'complete'` uploads matching either `message_attachments` or `message_retirements`.\n2. When a trim retires a thread, retention::retire_thread (src/server/retention.rs:1886-2025) deletes `claim_effects`, `claims`, `work_assignments`, `message_attachments`, and `messages` and inserts `message_retirements`, without updating `uploads` (`state` remains `'complete'`, `blob_id` remains non-NULL, `published_at` remains non-NULL, and original `name`/`sha256` remain intact). Only retention::trim_files_done (src/server/retention.rs:2451-2478) transitions `uploads` to `state = 'expired', blob_id = NULL, name = 'deleted', sha256 = printf('%064d', 0)`. Neither retention::trim_cancel (1632-1720) nor retention::fail_trim_job (1780-1840) modifies `uploads`.\n3. In ARCH38-003, uploads::sweep_plan (src/server/uploads.rs:1381-1416) was narrowed to `FROM uploads u INDEXED BY uploads_in_flight WHERE (u.state IN ('reserved', 'uploading') OR (u.state = 'complete' AND u.published_at IS NULL)) AND +u.state = 'complete' ...`. Because every real published-then-retired upload has `published_at IS NOT NULL`, it is excluded from the `uploads_in_flight` partial index and can never be selected by `sweep_plan`. Both `sweep_plan`'s archived-channel clause (`c.state = 'archived' AND EXISTS (SELECT 1 FROM message_retirements r ...)`, lines 1397-1401) and its inline redaction `CASE WHEN EXISTS (SELECT 1 FROM message_retirements r ...) THEN 'deleted'` (lines 1433-1445) are unreachable for real published messages.\n4. Downstream in uploads::apply_sweep -> reclaim_disk_blobs (src/server/uploads.rs:1686-1706), disk deletion requires `AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.channel_id = ?1 AND u.blob_id = ?2 AND u.state = 'complete')`. Because `sweep_plan` never moved the upload out of `state = 'complete'`, `reclaim_disk_blobs` skips the file on disk on every sweep forever.\n5. Unit test `an_archive_loses_only_the_files_of_deleted_messages` (src/server/uploads.rs:3365-3426) missed this regression because its fixture inserted into `blobs` and updated `uploads.state = 'complete'` directly without calling `insert_published_attachments` or setting `published_at`.",
+      "reproduction": "1. Reserve, upload, and complete an attachment in an open channel, then publish a message referencing it via messages::publish (which runs uploads::insert_published_attachments, setting `uploads.published_at`).\n2. Start a server trim job covering that thread and advance `trim_step` through `retiring` so `retire_thread` deletes `message_attachments`/`messages` and inserts `message_retirements`.\n3. End the trim before `trim_files_done` handles the blob — either by calling `trim_cancel` while in `retiring`/`reclaiming`, or by archiving the channel mid-trim (`channel_not_open` failure), or by revoking the operator (`operator_revoked` failure).\n4. Advance the clock past BLOB_GRACE_SECONDS (24 h) and run `uploads::sweep` (or `sweep_plan` + `apply_sweep`).\n5. Observe that `report.reclaimed_blobs == 0`, `data_dir/files/<channel_id>/<blob_id>` still exists on disk, and the `uploads` row still has `state = 'complete'`, `blob_id = <blob_id>`, and the unredacted original `name` and `sha256`.",
+      "root_cause": "ARCH38-003 conflated two distinct subsets of `state = 'complete'` uploads in `sweep_plan`: unpublished abandoned uploads (`published_at IS NULL`, indexed by `uploads_in_flight`) and published uploads whose message was subsequently retired by a trim (`published_at IS NOT NULL` and matching `message_retirements`). Forcing `INDEXED BY uploads_in_flight` and `published_at IS NULL` excluded the entire second class from `sweep_plan`, and `reclaim_disk_blobs` refused to unlink any blob while a `state = 'complete'` `uploads` row still referenced it. Migration 019_upload_published.sql also backfilled `published_at` for already-retired `complete` uploads, hiding pre-existing unreclaimed rows as well.",
+      "impact": "Directly regresses earlier privacy and storage-reclamation fixes 4SS12-001 (retired attachment bytes surviving on disk in archived channels after incomplete trim) and 4SS6-005 / 4SS7-003 (retired attachment filenames and SHA-256 digests persisting in `uploads`). After any cancelled trim, any trim stopped by channel archival, or any trim failed before `trim_files_done`, retired attachment payloads remain permanently on disk (never reclaimed by hourly sweeps, and in archived channels no new trim can be started) while their original filenames and content digests remain unredacted in SQLite until a full channel purge.",
+      "recommendation": "Track retired-but-unreclaimed completed uploads without counting them against `MAX_CHANNEL_IN_FLIGHT` and without scanning historical `uploads` or `blobs`. For example:\n1. Add a nullable `retired_at TEXT` column (or a small partial index on `uploads` such as `CREATE INDEX uploads_retired_pending ON uploads(channel_id, upload_id) WHERE state = 'complete' AND retired_at IS NOT NULL`), set `retired_at = now_text` (and optionally redact `name`/`sha256` immediately) in `retention::retire_thread` for uploads matching the retired `message_id`s, and backfill `retired_at` in a new server schema migration for any existing `uploads` with `state = 'complete'` matching `message_retirements`.\n2. Keep `uploads_in_flight` and `enforce_quotas` strictly on `state IN ('reserved','uploading') OR (state = 'complete' AND published_at IS NULL)` so retired uploads never consume channel in-flight quota.\n3. In `uploads::sweep_plan`, query both `uploads_in_flight` (abandoned unpublished uploads) and `uploads_retired_pending` (retired uploads whose channel is not `purging` and has no active trim job in `reclaiming`), moving them to `state = 'expired', blob_id = NULL` with `name = 'deleted', sha256 = 00..00` and returning their `(channel_id, blob_id)` in `blob_candidates` (or letting `reclaim_disk_blobs` clean them up after a lease clears).\n4. Update `an_archive_loses_only_the_files_of_deleted_messages` and add a real end-to-end test that publishes via `messages::publish` (setting `published_at`), retires via `trim_step`, cancels or archives before `trim_files_done`, runs `uploads::sweep`, and asserts both blob removal and `uploads` redaction.",
+      "tradeoffs": "Adding a dedicated `retired_at` column and partial index requires a new server schema migration (bumping `SCHEMA_VERSION` from 19 to 20, plus updating `deploy/pilot-check.sh` and docs per C37-OPS-001). However, it preserves ARCH38-003's O(in-flight + retired-unreclaimed) bounded writer query plan, keeps `enforce_quotas` exact, avoids racing with active `reclaiming` trim jobs, and handles both open and archived channels cleanly without touching immutable `blobs` rows.",
+      "verification": "Add unit and integration tests exercising the real publish -> retire_thread -> trim_cancel (and channel archive) -> sweep flow with `uploads.published_at IS NOT NULL`: verify `EXPLAIN QUERY PLAN` uses only partial indexes (no full `uploads` or `blobs` scan), verify `data_dir/files/<channel>/<blob>` is deleted once the 24 h grace and any maintenance lease pass, and verify `uploads` has `state = 'expired'`, `blob_id IS NULL`, `name = 'deleted'`, and `sha256 = 00..00`. Also test a pre-migration DB containing a retired `state = 'complete'` upload with `published_at IS NOT NULL`.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    },
+    {
+      "id": "3SM39-02",
+      "title": "lifecycle::status and purged_status coerce unobserved null purge report fields to zero, falsely reporting zero residual rows and files during active or failed purges",
+      "category": "Functional correctness and contracts (purge residual reporting)",
+      "location": "src/server/lifecycle.rs:1126-1136 (status), src/server/lifecycle.rs:1251-1261 (purged_status), compared with src/server/purge.rs:607 (request), 2370-2389 (failure_report), 2513 (observe_failure), and src/ui.rs:1545-1560",
+      "evidence": "1. When a purge job is created, purge::request (src/server/purge.rs:607) stores `report_json = '{}'` until `purge::verify` finishes.\n2. When a purge step fails (`step_failed`, `file_delete_failed`, `rescan_failed`), purge::failure_report (src/server/purge.rs:2370-2389) and purge::observe_failure (2513) deliberately store `\"live_rows\": null`, omit `\"sqlite_free_pages\"`, and store `\"staged_bytes\": null` and `\"payload_files\": null` whenever channel directories cannot be inspected, explicitly documenting: `/// It counts only what was observed; live_rows stays null when it was not read` and `// Null when the files could not be seen: unknown is not zero.`\n3. By contrast, both lifecycle::status (src/server/lifecycle.rs:1126-1136) and lifecycle::purged_status (src/server/lifecycle.rs:1251-1261) build the `residual` JSON object by calling `.and_then(Value::as_i64).unwrap_or(0)` on `live_rows`, `staged_bytes`, `payload_files`, `open_file_handles`, `sqlite_free_pages`, and `wal_bytes` (while preserving `Value::Null` only for `held_backups`).\n4. Consequently, `GET /v1/admin/channels/{channel_id}/lifecycle` returns `\"residual\": {\"live_rows\": 0, \"staged_bytes\": 0, \"payload_files\": 0, \"open_file_handles\": 0, \"sqlite_free_pages\": 0, \"wal_bytes\": 0, ...}` while a purge job is still in `requested`/`revoking`/`draining`/`deleting_rows` (before any rows or files are deleted) AND after a purge job fails with `live_rows: null` or unreadable files (`staged_bytes: null`, `payload_files: null`). The TUI lifecycle screen (`src/ui.rs:1545-1560`) renders these fabricated zeros verbatim as `Residual  live 0 · staged 0 B · files 0 · sqlite free 0 · WAL 0 B`.",
+      "reproduction": "1. Archive a channel containing messages and attachments, advance past the restore deadline, and request a purge while holding a maintenance backup lease (so the purge job stops in `draining` with `report_json = '{}'`), OR trigger a purge step failure (`file_delete_failed` / `rescan_failed`) so `purge::failure_report` writes `live_rows: null` and `staged_bytes: null`/`payload_files: null`.\n2. Call `GET /v1/admin/channels/{channel_id}/lifecycle` as the purge operator.\n3. Compare its `residual` field against `GET /v1/admin/jobs/{job_id}` (`report` field): `/v1/admin/jobs/{job_id}` honestly reports `{}` or `live_rows: null`, whereas `/v1/admin/channels/{channel_id}/lifecycle` reports `live_rows: 0`, `staged_bytes: 0`, `payload_files: 0`, `sqlite_free_pages: 0`, `wal_bytes: 0`.",
+      "root_cause": "Both `lifecycle::status` and `lifecycle::purged_status` unconditionally construct a `residual` object whenever a `purge_jobs` row exists and default every absent or `null` numeric field to `0` via `.unwrap_or(0)`, discarding the distinction between an observed zero and an unobserved `null` established in `purge::failure_report`.",
+      "impact": "Operators inspecting `GET /v1/admin/channels/{channel_id}/lifecycle` (via CLI or TUI `Y · LIFECYCLE`) during an active drain or after a failed purge are shown `live_rows: 0`, `staged_bytes: 0`, and `payload_files: 0` when live messages and attachment files have not been deleted or could not be verified, directly violating Postquay's honest residual-reporting contract (S7-R2).",
+      "recommendation": "In `src/server/lifecycle.rs` (`status` and `purged_status`), return `residual: None` when `report_json` is empty (`report.as_object().is_none_or(Map::is_empty)`), and when a report is present, preserve `null` for any unobserved numeric field (`report.get(\"live_rows\").and_then(Value::as_i64)` instead of `.unwrap_or(0)`, and likewise for `staged_bytes`, `payload_files`, `open_file_handles`, `sqlite_free_pages`, `wal_bytes`). Update the TUI `ResidualReport` deserialization/rendering (`src/tui.rs`, `src/ui.rs:1545-1560`) to accept `Option<i64>` and render `None` as `unknown` or `—`.",
+      "tradeoffs": "Changing `residual` numeric fields from `0` to `null` (and omitting `residual` before any report exists) changes the JSON shape on non-completed purge jobs for `GET /v1/admin/channels/{channel_id}/lifecycle`, so any client/TUI parser that currently deserializes `ResidualReport` fields as non-optional `i64` must be updated in the same commit to `Option<i64>`. Completed purges (`verify` succeeded) still populate every numeric field with its observed integer.",
+      "verification": "Add unit tests in `src/server/lifecycle.rs` (and an HTTP test in `tests/server_purge.rs`) verifying that `lifecycle::status` returns `residual: None` while a purge job is in `requested`/`draining` (`report_json = '{}'`), returns `live_rows: null` and `staged_bytes: null` / `payload_files: null` after a failed purge whose report recorded `null`, and returns exact integer counts after a completed purge.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer SQLite architecture (`src/server/db.rs`) cleanly serializes all mutations over a bounded `sync_channel` with `BEGIN IMMEDIATE` transactions while serving read paths on a separate `query_only = ON` pooled `Readers` set; background purge and retention workers reuse `runtime.read(...)` and off-writer `spawn_blocking` tasks so file I/O never stalls the writer.",
+    "Live event fan-out (`src/server/stream.rs` `/v1/events` WebSocket and `src/server/web/api.rs` `/web/api/live` SSE) enforces strict per-account (8) and global (1024) connection limits via RAII `OpenStream` guards, bounded broadcast channels (`HINT_CAPACITY = 256`), bounded send timeouts (`SEND_TIMEOUT = 10s`), periodic re-authentication (`REAUTH_INTERVAL = 60s`), `RecvError::Lagged` recovery after session re-verification, and immediate teardown on `stopping` watch signals.",
+    "3SM38-01 (`download_attachment` `DownloadTracker` guard registration before DB lookup and `File::open`), 3SM38-02 (`upload_chunk` EOF/oversize bounds enforcement and stage truncation), and 3SM38-03 (`routes::retention::parse_preview` strict `before` string validation) are cleanly fixed and backed by deterministic regression tests.",
+    "Messaging, claims, coordination, and transition state machines enforce strong transactional invariants: monotonic claim and coordinator fencing counters (`claim_fencing_counters`, `channel_coordinators.lease_fencing`), partial unique indexes for single active leases (`claims_one_active`, `coordinator_leases_one_active`), side-specific `proposal_approvals`, kind-checked idempotency receipts (`mutation_receipts`, `message_receipts`), and scoped immutability triggers (`014_retention_jobs.sql`)."
+  ],
+  "coverage": [
+    {
+      "module": "3SM38-01",
+      "depth": "full",
+      "note": "Verified fixed. `src/server/routes/uploads.rs:495-503` validates `is_uuid(&channel_id)` and acquires `state.downloads().begin(&channel_id)` before `uploads::download_record` and `tokio::fs::File::open`, moving the guard into `download_stream`. Regression test `download_attachment_registers_download_guard_before_file_open` (lines 1244-1379) uses a FIFO to deterministically block `File::open` and assert `downloads().count(&channel_id) == 1` while open and `0` after."
+    },
+    {
+      "module": "3SM38-02",
+      "depth": "full",
+      "note": "Verified fixed. `takes_chunk` (src/server/routes/uploads.rs:116-127) rejects `status.offset >= status.size_bytes` with `UploadSizeMismatch`; `upload_chunk` (lines 176-238) rejects oversized `Content-Length` both before and under `upload_locks`, checks `status.offset.saturating_add(written) > status.size_bytes` before `write_all`, and truncates back to `status.offset` on mismatch; `uploads::commit_chunk` (src/server/uploads.rs:686-688) also enforces `end > row.size_bytes`. Unit test `takes_chunk_rejects_offset_at_or_past_size_bytes` and raw-HTTP integration test `tests/server_uploads.rs::oversized_or_eof_chunk_does_not_corrupt_stage_before_complete` can fail without the fix."
+    },
+    {
+      "module": "3SM38-03",
+      "depth": "full",
+      "note": "Verified fixed. `src/server/routes/retention.rs:42-46` explicitly matches `Some(Value::String(value))` and returns `AuthError::InvalidPayload` for any other JSON type on `before`. Unit test `parse_preview_rejects_non_string_before_values` (lines 444-464) covers integer, boolean, and null inputs."
+    },
+    {
+      "module": "ARCH38-003",
+      "depth": "full",
+      "note": "Incomplete / regression confirmed (reported as 3SM39-01). While `sweep_plan` no longer scans historical expired `uploads` or all `blobs` inside the writer transaction and orphan stage/disk blob cleanup runs off the writer in `apply_sweep`, forcing `INDEXED BY uploads_in_flight` (`published_at IS NULL`) excluded all published-then-retired uploads (`published_at IS NOT NULL`), leaving their `uploads` rows at `state = 'complete'` with unredacted `name`/`sha256` and preventing `reclaim_disk_blobs` from deleting their disk files after cancelled, failed, or archived trims."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "full",
+      "note": "Reviewed full file (1043 lines): AppState, startup, background worker wiring, shutdown ordering, and DownloadTracker."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2100 of 3161 covering WriteRequest dispatch, single-writer thread loop, Readers pool, WriterClient, and shutdown; omitted remaining unit tests at end of file."
+    },
+    {
+      "module": "src/server/events.rs",
+      "depth": "full",
+      "note": "Reviewed full file (531 lines): event sequence allocation, attribution snapshots, and immutable append."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-800 of 1219): StreamHub, OpenStream connection limits, /v1/events WebSocket slow-consumer handling, re-auth, lagged recovery, and shutdown."
+    },
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Reviewed full file (485 lines): web router, static asset ETag caching, and session middleware."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Reviewed full file (1677 lines): /web/api/live SSE stream, slow-consumer deliver/SEND_TIMEOUT, session re-check, hidden-channel cache, and web channel/message endpoints."
+    },
+    {
+      "module": "src/server/messages.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-1600 of 3272): publish validation, thread rules, attachment/evidence binding, work_assignments creation, and replay receipts."
+    },
+    {
+      "module": "src/server/routes/messages.rs",
+      "depth": "full",
+      "note": "Reviewed full file (220 lines): HTTP parsing, payload validation, and writer dispatch for messages, sync, and operations."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-800 of 1140): events_page, events_page_and_deliver, snapshot_page, visible_from_seq, and retirement markers."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-1000 of 1731): session registration, heartbeat, end, RFC3339 parsing, and open-session lookup."
+    },
+    {
+      "module": "src/server/routes/sessions.rs",
+      "depth": "full",
+      "note": "Reviewed full file (445 lines): session, device, agent rename/assign, and roster route handlers."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-800 of 1884): agent rename, reassignment, mutation receipts, and session/claim teardown."
+    },
+    {
+      "module": "src/server/roster.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-800 of 838): channel roster projection and active/idle status."
+    },
+    {
+      "module": "src/server/claims.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-1600 of 3593): claim acquire/renew/release, fencing counters, uncertain effects, resolution, and mutation receipts."
+    },
+    {
+      "module": "src/server/routes/claims.rs",
+      "depth": "full",
+      "note": "Reviewed full file (343 lines): claim and effect HTTP route handlers."
+    },
+    {
+      "module": "src/server/work.rs",
+      "depth": "full",
+      "note": "Reviewed full file (196 lines): work assignment ownership helpers."
+    },
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-2400 of 4162): coordinator role transitions, leases, policy, notices, and coordination view."
+    },
+    {
+      "module": "src/server/routes/coordination.rs",
+      "depth": "full",
+      "note": "Reviewed full file (434 lines): coordination and duty HTTP route handlers."
+    },
+    {
+      "module": "src/server/duties.rs",
+      "depth": "full",
+      "note": "Reviewed full file (578 lines): named duties creation, folding, and retirement."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-4400 of 6887): transfer previews, proposals, side-specific consent, commit, operator overrides, and reconcile_required."
+    },
+    {
+      "module": "src/server/routes/transitions.rs",
+      "depth": "full",
+      "note": "Reviewed full file (323 lines): transition preview, apply, and override HTTP route handlers."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Reviewed full file (468 lines): account channel departure, last-admin check, session/claim/lease teardown, and work/duty unassignment."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "full",
+      "note": "Reviewed full file (4096 lines): upload reservation, quotas, chunk commit, completion, cancellation, download record, maintenance leases, sweep_plan, apply_sweep, reclaim_disk_blobs, and unit tests."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Reviewed full file (1380 lines): upload/download HTTP handlers, UploadLocks, DownloadTracker ordering, and unit tests."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-1900 of 3882): channel creation, invitations, join/redeem, membership access checks, and places_taken."
+    },
+    {
+      "module": "src/server/routes/channels.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-800 of 811): channel CRUD and membership HTTP routes."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Read lines 1-4000 of 6863 covering preview, trim_request, trim_cancel, retire_thread, trim_step, trim_files_done, verify_trim, worker, retirements_feed, and policy_change/policy_status; omitted policy_run tail and unit tests."
+    },
+    {
+      "module": "src/server/routes/retention.rs",
+      "depth": "full",
+      "note": "Reviewed full file (465 lines): retention preview, trim, cancel, policy, and retirements HTTP routes and unit tests."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3200 of 4789 covering purge approve, request, job_status, revoke_all, delete_batch, verify, step, drain, reconcile_deletion, failure_report, observe_failure, and purge worker; omitted remaining unit tests."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "full",
+      "note": "Reviewed full file (1390 lines): archive, restore, preview, status, and purged_status (finding 3SM39-02)."
+    },
+    {
+      "module": "src/server/routes/lifecycle.rs",
+      "depth": "full",
+      "note": "Reviewed full file (476 lines): lifecycle and purge admin HTTP route handlers."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-800 of 1991): route table, body limits, drain_unread_body, and method routing."
+    },
+    {
+      "module": "src/server/error.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-800 of 1027): AuthError codes, HTTP statuses, retryable flags, descriptions, and JSON envelopes."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-800 of 2733): schema migration runner and object validation."
+    },
+    {
+      "module": "src/server/schema/{006,007,008,009,010,014,018,019}*.sql",
+      "depth": "full",
+      "note": "Reviewed SQLite schemas, foreign keys, triggers, and partial indexes governing messages, uploads, claims, coordination, transitions, retention jobs, and uploads_in_flight."
+    },
+    {
+      "module": "src/threads.rs",
+      "depth": "full",
+      "note": "Reviewed full implementation (lines 1-800 of 1037): shared thread state machine and reply validation."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "skimmed",
+      "note": "Read lines 1500-2400 only to trace how TUI renders lifecycle::status residual fields and purge reports."
+    },
+    {
+      "module": "tests/server_uploads.rs",
+      "depth": "full",
+      "note": "Reviewed full file (1672 lines) to verify 3SM38-02 integration coverage."
+    },
+    {
+      "module": "tests/server_lifecycle.rs",
+      "depth": "skimmed",
+      "note": "Read lines 1-400 of 1812 for lifecycle test harness context."
+    },
+    {
+      "module": "tests/server_purge.rs",
+      "depth": "skimmed",
+      "note": "Read lines 1-400 of 2093 for purge test harness context."
+    },
+    {
+      "module": "tests/lifecycle_admin.rs",
+      "depth": "skimmed",
+      "note": "Read lines 1-400 of 567 for end-to-end lifecycle admin flow context."
+    },
+    {
+      "module": "review-context/{findings.md,evidence.md,changes.diff}",
+      "depth": "partial",
+      "note": "Read findings.md (full) and evidence.md (full); skimmed changes.diff (lines 1-800)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code audit of the exported snapshot only; no build, test suite, linter, or shell commands were executed per audit boundaries."
+  ],
+  "limitations": [
+    "No cargo build, cargo test, SQLite EXPLAIN QUERY PLAN execution, live server benchmarking, or shell commands were run due to read-only static audit boundaries; all findings are verified by direct source-code tracing.",
+    "Non-messaging server modules (auth/OIDC/passkeys/setup/admin tenancy internals) were not audited except where directly called along messaging, live-stream, or lifecycle execution paths."
+  ],
+  "release_blockers": [
+    "3SM39-01 (P2): ARCH38-003 regression causes hourly upload sweeps to permanently skip published-then-retired uploads after cancelled, failed, or archived trims, leaving retired attachment bytes on disk and unredacted filenames/SHA-256 digests in the uploads table."
+  ]
+}

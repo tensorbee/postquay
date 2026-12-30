@@ -1,0 +1,92 @@
+{
+  "summary": "Independent read-only Round 42 specialist audit of server messaging (`src/server/{messages,sync,sessions,agents,claims,coordination,transitions,duties,uploads,roster,work,membership,account_leave,lifecycle,purge,retention,events,stream,db,migrate,mod,http,error,routes/*,web/*,schema/*}` and shared `src/threads.rs`, `src/retention.rs`) at commit d69beae. All prior fixed-pending-review items in scope (`3SM41-001`, `3SM41-002`, `4SS41-001`, `ARCH41-001`, `ARCH41-002`, `ARCH40-001`, `ARCH40-002`, `ARCH38-003`, `OPS-11`, `CONC-04`, `PERF-03`, `WT-06`) were verified directly in source and confirmed complete. No new actionable defects were proven.",
+  "findings": [],
+  "strengths": [
+    "Single-writer SQLite discipline with monotonic `write_epoch: Arc<AtomicU64>` (`src/server/db.rs:703-707,1551,1630-1632`) provides O(1) zero-query CAS validation for WAL-reader prepared retention evaluations (`preview`, `trim`, `policy_run`), backed by `earliest_open_expiry` boundary checks, a lossless sorted-row SHA-256 `ChannelStamp` fallback for direct-Connection callers, fresh writer-transaction device presence queries, and per-thread re-evaluation inside `retire_batch`.",
+    "Pooled read-only SQLite connections (`db::Readers`, `query_only = ON`, `is_autocommit()` hygiene on return, clean `close()` on shutdown) keep high-frequency sync, coordination, roster, attachment downloads, WebSocket reauth, web SSE reauth, and upload sweep file reclamation off the writer thread.",
+    "Schema migrations through v22 (`018`..`022`) and `migrate::validate_objects` maintain indexed access paths for transfer reconciliation (`events_work_transferred`), trim reclamation (`uploads_retired_pending`, `message_retirements_by_job`), restore reconciliation (`uploads_by_channel_message`), and upload sweeps (`uploads_in_flight`), preventing full-channel table scans as history grows.",
+    "End-to-end thread state, claim/effect protection, work-transfer consent/fencing, channel-generation fencing, and lifecycle purge/trim immutability triggers enforce strict domain invariants atomically inside `BEGIN IMMEDIATE` transactions with uniform cross-organisation 404 isolation.",
+    "Live fan-out (`src/server/stream.rs` and `src/server/web/api.rs::live`) isolates org broadcasts, bounds per-account connections (`MAX_STREAMS_PER_ACCOUNT = 100`), caps per-send stalls (`SEND_TIMEOUT = 10s`), rechecks revoked credentials/memberships on every hint and periodic reauth tick, and exits promptly on shutdown."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/db.rs",
+      "depth": "full",
+      "note": "Verified Writer thread queue, WAL mode/PRAGMAs, Readers pool (`IDLE_READERS = 8`, `query_only = ON`, `is_autocommit()` check, `close()`), and monotonic `write_epoch` (`Release` increment at line 1551, `Acquire` read at lines 1630-1632). Independently verified CONC-04, PERF-03, and the write_epoch side of 3SM41-001/4SS41-001/ARCH41-001."
+    },
+    {
+      "module": "src/server/retention.rs & src/server/routes/retention.rs",
+      "depth": "full",
+      "note": "Verified `load_input` (`by_receipt` join at lines 141-175), `counts()` `active_effects` `AND resolution IS NULL` (lines 455-462), `earliest_open_expiry` (lines 557-586), lossless `ChannelStamp::load` (lines 597-907), `prepared_matches` (lines 909-930), `preview_with_prepared` (fresh `devices()` at line 1191, `prepared.cutoff == cutoff` guard at line 1173), `trim_request_with_prepared`, `policy_run_with_prepared`, `policy_tick` (lines 5198-5215), `retire_thread`, `reclaimable_blobs` (`INDEXED BY uploads_retired_pending` at line 2846), `trim_live_rows`, `trim_files_done` (probe `limit = 1` at line 3266), and route `write_epoch` capture before reader checkout (`src/server/routes/retention.rs:84-100,396-416`). Independently verified 3SM41-001, 3SM41-002, 4SS41-001, ARCH41-001, ARCH40-001, ARCH40-002."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Verified resumable purge state machine, download drain integration, inventory/tombstone ordering, `restored_reclaimable_blobs` (`INDEXED BY uploads_retired_pending` at lines 1931-1956), and `reconcile_message_retired` stamping `uploads.retired_at` and redacting `name`/`sha256` with `WHERE channel_id = ?1 AND message_id = ?2 AND state = 'complete' AND retired_at IS NULL AND message_id IS NOT NULL` (lines 2084-2104) matching partial index `uploads_by_channel_message`. Independently verified ARCH40-001 and ARCH41-002."
+    },
+    {
+      "module": "src/server/migrate.rs & src/server/schema/*.sql",
+      "depth": "full",
+      "note": "Verified `SCHEMA_VERSION = 22`, migrations `004`..`022`, immutability/scoped-delete triggers (`006`, `007`, `012`, `014`), foreign-key relationships, and `validate_objects` coverage of v18 `events_work_transferred` (lines 568-583), v19 `uploads_in_flight`, v20 `uploads_retired_pending`, v21 `message_retirements_by_job` (lines 600-602), and v22 `uploads_by_channel_message` (lines 603-605). Independently verified OPS-11, ARCH40-001, and ARCH41-002."
+    },
+    {
+      "module": "src/server/uploads.rs & src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Verified reservation/chunk/complete/cancel/download flows, `DownloadTracker` registration before DB/file open, `UploadLocks`, `sweep_plan` (`INDEXED BY uploads_in_flight` and `INDEXED BY uploads_retired_pending` with inline redaction at lines 1388-1565), and `apply_sweep` off-writer `remove_expired_stage_files` and `reclaim_disk_blobs` sharing one pooled `db::Readers` connection (lines 1567-1745). Independently verified ARCH38-003."
+    },
+    {
+      "module": "src/server/mod.rs & src/server/http.rs & src/server/error.rs",
+      "depth": "full",
+      "note": "Verified startup reconciliation (`reconcile_pending_deletions`), `DownloadTracker`, `AppState`, `AuthRuntime::read`, background purge/trim/policy/sweep workers in `JoinSet`, ordered shutdown (`stream().stop()`, `readers.close()`, `writer.shutdown()`), route body limits/timeouts, and error status/code mappings. Independently verified CONC-04 and PERF-03."
+    },
+    {
+      "module": "src/server/stream.rs & src/server/web/{mod,api}.rs",
+      "depth": "full",
+      "note": "Verified `/v1/events` WebSocket and `/web/api/live` SSE fan-out, `MAX_STREAMS_PER_ACCOUNT = 100`, org-scoped broadcast channels, `SEND_TIMEOUT = 10s`, slow-consumer eviction, `Lagged` recovery, periodic `REAUTH_INTERVAL` checks on pooled readers, and prompt shutdown exit. Independently verified WT-06, PERF-03, and CONC-04."
+    },
+    {
+      "module": "src/server/messages.rs & src/server/routes/messages.rs & src/threads.rs",
+      "depth": "full",
+      "note": "Verified message publishing, operation_id/message_id replay receipts, attribution snapshots, thread reply/state rules, evidence validation, claim/effect checks, and `/v1/receipts/{operation_id}` scoping."
+    },
+    {
+      "module": "src/server/sync.rs & src/server/events.rs",
+      "depth": "full",
+      "note": "Verified `events_page`, `snapshot_page`, visibility floor (`visible_from_seq`), `cursor_expired`, retirement feed, notice delivery marking, and atomic `events::append` head sequencing."
+    },
+    {
+      "module": "src/server/sessions.rs & src/server/routes/sessions.rs & src/server/agents.rs & src/server/roster.rs",
+      "depth": "full",
+      "note": "Verified agent session registration/heartbeat/end/revoke, `active_session_id`, rename/reassign authority and receipts, and bounded roster/channel-list serialization."
+    },
+    {
+      "module": "src/server/claims.rs & src/server/routes/claims.rs & src/server/work.rs",
+      "depth": "full",
+      "note": "Verified claim acquire/renew/release fencing, external effect intent/started/succeeded/failed/uncertain/resolve lifecycle, thread-root locking, and work assignment queries."
+    },
+    {
+      "module": "src/server/coordination.rs & src/server/routes/coordination.rs & src/server/duties.rs",
+      "depth": "full",
+      "note": "Verified coordinator role request/grant/revoke/lease/policy, notice receipts, bounded coordination view snapshot transaction, and named duty CRUD/transfer invariants."
+    },
+    {
+      "module": "src/server/transitions.rs & src/server/routes/transitions.rs & src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Verified transfer previews/proposals/consent/apply, operator overrides, leave previews/commits, work-answerability and org/channel membership checks, and account-wide leave orchestration."
+    },
+    {
+      "module": "src/server/membership.rs & src/server/lifecycle.rs & src/server/routes/{mod,channels,invitations,lifecycle}.rs & src/retention.rs",
+      "depth": "full",
+      "note": "Verified channel create/join/invitations, `can_take_work`, admin guards, archive/restore/purge lifecycle tickets/approvals, `residual_from_report`, `computers`, and shared pure retention evaluator (`src/retention.rs`)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source audit of /tmp/pq-audit/neon across all server messaging modules, route handlers, SQL schemas, migrations, and shared thread/retention engines.",
+    "Line-by-line verification of all prior fixed-pending-review findings in scope (3SM41-001, 3SM41-002, 4SS41-001, ARCH41-001, ARCH41-002, ARCH40-001, ARCH40-002, ARCH38-003, OPS-11, CONC-04, PERF-03, WT-06) directly against /tmp/pq-audit/neon."
+  ],
+  "limitations": [
+    "Read-only code inspection only: no builds, cargo tests, SQLite EXPLAIN QUERY PLAN runtime executions, benchmarks, or network calls were executed.",
+    "Assessment of non-server-messaging areas (local daemon core, sync client, operations/packaging, CLI, web frontend/TUI) was outside this specialist pass's scope except where shared modules (`src/threads.rs`, `src/retention.rs`, `src/server/web/api.rs`) intersect server messaging."
+  ],
+  "release_blockers": []
+}

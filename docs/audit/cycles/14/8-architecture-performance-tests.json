@@ -1,0 +1,55 @@
+{
+  "summary": "Repeat review of architecture, performance, concurrency and tests, by reading only. The fixes of cycle 13 in this area (ARCH13-001 to ARCH13-003) remove their causes, and the earlier fixes that were checked are still in place. The fresh pass over the parts listed under coverage found no defect that still needs a change. Large parts of the program were read only in part or not at all, so this is not a statement about the whole program. Nothing was built, run or measured.",
+  "findings": [],
+  "strengths": [
+    "One journal writer in the local service and one writer thread with a bounded queue on the server; reads go to separate pooled connections.",
+    "Queues, open calls, reader and answer threads, file workers and live streams that were read all have fixed limits.",
+    "A send whose outcome is unknown is kept as uncertain and settled by asking for its receipt, also after an unreadable answer or a pass that broke off.",
+    "Live updates are hints only; a client or page that falls behind reads again, so a missed hint loses nothing.",
+    "The terminal reads its snapshot off the input thread through queues of one place, and snapshot queries are limited per channel and in total size.",
+    "Most regression tests that were read set up the failing condition itself (locked database, unreadable table, full event line) and can fail."
+  ],
+  "coverage": [
+    {"module": "ARCH13-001", "depth": "partial", "note": "Fixed. LegacyRuntime::ask reads events while it waits, scan and process_publishes make room for a waiting command, and a Stop that was given up is skipped. Test limits, not reported as findings: a_stop_that_was_given_up_stops_nothing_later checks only that the flag is set, not that handle_command honours it, and long_work_makes_room_for_a_command covers process_publishes but not scan."},
+    {"module": "ARCH13-002", "depth": "partial", "note": "Fixed. Calls not begun are answered at the end of the loop and again after accepting stops. A call still being read at that moment is not waited for; judged negligible. The fix has no test of its own."},
+    {"module": "ARCH13-003", "depth": "partial", "note": "Fixed. An unreadable answer to a publish gives an uncertain outcome in the direct and the queue path, and a pass that panicked or was dropped marks its messages as doubtful. The two tests read can fail."},
+    {"module": "ARCH12-001", "depth": "partial", "note": "Fixed. follow_up_sync asks again later when the target cannot be read or the worker takes no job; a_failed_read_does_not_pass_for_a_check_or_end_a_catch_up covers the unreadable target."},
+    {"module": "ARCH9-001", "depth": "partial", "note": "Fixed. A row whose upload rows cannot be read is left out and looked at again; reconciliation_waits_until_every_attachment_entry_is_complete covers it."},
+    {"module": "LC12-01, C12-OPS-002, CLI12-002, CLI13-001, LC13-01, LC13B-01", "depth": "partial", "note": "The code seen matches the recorded fixes. Tests read for the expired doubtful message, the turns of two bindings in one folder, and the adapter shutdown."},
+    {"module": "4SS13-001", "depth": "partial", "note": "settled_refresh and settled_logout decide on a reader and pass to the writer only when something would change. The test holds a write lock, so it can fail."},
+    {"module": "PERF-02, PERF-03, PERF-04, CONC-04", "depth": "partial", "note": "Agent kept for a short pause (test read), pool of read connections, idle round of 100 ms with targets read once, background tasks in a JoinSet: all in place. Not measured."},
+    {"module": "TEST-01, ARCH2-008, ARCH5-005, OPS2-09", "depth": "partial", "note": "verify.py and the workflow run the web tests and the dist check; bench.py checks stored counts and the exact message; the compiler is pinned."},
+    {"module": "ARCH3-002, ARCH3-004, ARCH5-001, ARCH5-003, ARCH5-004, ARCH6-004, ARCH7-001, ARCH8-001", "depth": "partial", "note": "The code read is consistent with the recorded fixes."},
+    {"module": "ARCH11-001", "depth": "skimmed", "note": "Only the OncePerSecond type and its test progress_is_told_at_most_once_a_second were read, not every caller."},
+    {"module": "ARCH4-004", "depth": "partial", "note": "Rejection accepted. The snapshot is limited to 100 messages per channel and a total size, and its queries have matching indexes. The recorded measurement was not repeated."},
+    {"module": "ARCH-01, PQ-079, ARCH3-001", "depth": "skimmed", "note": "Recorded reasons read; none looked wrong. Not checked independently."},
+    {"module": "src/service.rs", "depth": "partial", "note": "Service loop, accept and answer threads, queue preparation and outcomes, sync follow-up, shutdown and the related tests; most of the 33,000 lines were only seen in the outline."},
+    {"module": "src/workers.rs", "depth": "partial", "note": "Worker threads, publish, queue pass, transfers, token renewal and call_with_token; the rest in outline."},
+    {"module": "src/legacy/adapter.rs, src/legacy/cutover.rs", "depth": "partial", "note": "Adapter runtime and its four regression tests; in cutover.rs only reconcile_startup."},
+    {"module": "src/wake.rs", "depth": "partial", "note": "Lines 1-700 and 760-1660 and one test."},
+    {"module": "src/sync.rs, src/retention.rs, src/messages.rs, src/file_io.rs, src/client/http.rs", "depth": "partial", "note": "The parts for scheduling, local trim, queue rows, the file pool and the connection handling."},
+    {"module": "src/snapshot.rs", "depth": "partial", "note": "Main query, threads, bodies, totals and queue summary; wire budget and roster not read."},
+    {"module": "src/ipc/mod.rs, src/ipc/unix.rs", "depth": "partial", "note": "mod.rs in full, unix.rs lines 1-420; windows.rs not read."},
+    {"module": "src/tui.rs", "depth": "skimmed", "note": "Only the refresh and action threads and the event loop."},
+    {"module": "src/server/mod.rs, db.rs, stream.rs, shutdown.rs, limiter.rs", "depth": "partial", "note": "Start, background tasks, stop, writer, readers and live streams; not every line."},
+    {"module": "src/server/web/api.rs, src/server/auth/tokens.rs", "depth": "partial", "note": "The live feed, and the refresh and sign-out decisions; other handlers only by name."},
+    {"module": "src/schema.sql, schema_018.sql, schema_019.sql, schema_020.sql", "depth": "partial", "note": "018 to 020 in full; in schema.sql the events and messages tables and the indexes."},
+    {"module": "web/src", "depth": "partial", "note": "lib/live.ts, lib/api.ts, lib/threads.ts and pages/channels.tsx lines 1-330; other pages not read."},
+    {"module": "docs/audit/bench.py, scripts/verify.py, .github/workflows/preview.yml, .github/workflows/release.yml, Cargo.toml, build.rs", "depth": "full", "note": "Read in full, not run."},
+    {"module": "tests/", "depth": "skimmed", "note": "File list, function outline of tests/support, tests/web.rs lines 891-973, and a search for ignored tests and fixed ports in tests and src that showed no problem. Most test files were not read."},
+    {"module": "src/ui.rs, src/cli.rs, src/backup.rs, src/self_update.rs, src/journal.rs", "depth": "not_read", "note": "At most single lines from searches."},
+    {"module": "src/server/retention.rs, purge.rs, uploads.rs, http.rs, transitions.rs, coordination.rs", "depth": "not_read", "note": "Only their calls from server/mod.rs were seen."}
+  ],
+  "checks_run": [
+    "Reading and searching the checkout with cat, sed, grep, find, ls and wc",
+    "Parsing this report and comparing its keys with the schema"
+  ],
+  "limitations": [
+    "Nothing was built or run: no tests, benchmark, server, client, network, git or docker. Whether a test can fail was judged by reading it.",
+    "Performance was not measured. The review evidence says that this commit has no measurement of its own; the last reliable figures are from after cycle 7.",
+    "The evidence says that CI has not run on this branch and that Windows is only compiled.",
+    "Two long outputs were saved by the reviewing tool in its own folder in the home directory. They were not opened; the same sections were read again from the checkout.",
+    "Large parts of the area were read only in part or not at all; see coverage."
+  ],
+  "release_blockers": []
+}

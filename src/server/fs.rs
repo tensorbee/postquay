@@ -161,8 +161,11 @@ pub struct DataDirLock {
 
 impl DataDirLock {
     pub fn acquire(data_dir: &Path) -> Result<Self, FsError> {
-        let path = data_dir.join(LOCK_FILE);
-        match std::fs::symlink_metadata(&path) {
+        Self::acquire_file(&data_dir.join(LOCK_FILE))
+    }
+
+    pub(crate) fn acquire_file(path: &Path) -> Result<Self, FsError> {
+        match std::fs::symlink_metadata(path) {
             Ok(metadata) => {
                 if is_symlink_or_reparse(&metadata) {
                     return Err(FsError::Insecure(
@@ -190,7 +193,7 @@ impl DataDirLock {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(LOCK_FILE_MODE).custom_flags(libc::O_NOFOLLOW);
         }
-        let file = options.open(&path).map_err(|_| {
+        let file = options.open(path).map_err(|_| {
             FsError::Insecure("The server data directory lock file could not be opened.")
         })?;
 

@@ -1,0 +1,368 @@
+{
+ "summary": "The client side is in good order. SC27-001 and SC28-002 hold in the code. SC28-001 is incomplete: the queue is read in the right order, but the service then moves unanswered sends behind all later ones and handles messages with files separately, so a dependent message can still arrive first, be refused and lose its text. No other defect was proven in the area.",
+ "findings": [
+  {
+   "id": "SC29-001",
+   "title": "SC28-001 is incomplete: a queued message still overtakes the earlier one it depends on when that one got no answer or carries files, is refused, and its text is deleted",
+   "category": "messaging integrity and durability",
+   "location": "src/service.rs:21457 (background_queue_reconcile, sort by `unanswered`); src/service.rs:21088 (prepare_queue_entries skips queued rows with files); src/service.rs:5608 (resume_uploads); src/workers.rs:5015-5023 (queue_pass, Failed); src/messages.rs:1120 (mark_state)",
+   "evidence": "reconciliation_entries now returns rows by insertion, but background_queue_reconcile then runs `checked.sort_by_key(|entry| sync_runtime.unanswered.get(&entry.operation_id).copied())`. None sorts before Some, so every send that got no answer goes behind all later sends of the profile, whatever their thread. Separately, prepare_queue_entries leaves out each queued row that has upload progress, so plain messages queued later are published by the queue pass while the earlier one is still reserving and uploading its files. queue_pass turns a definite refusal without a held reason (invalid_parent, thread_resolved) into QueueOutcome::Failed, and mark_state sets payload to NULL and staged_files to '[]' for `failed`; PendingUpload::fail also releases the spool copies. stage_remote does not check that the parent, or an earlier row of the same thread, is still waiting. The server refuses a reply whose parent has no row with InvalidParent (src/server/messages.rs, publish) and any reply to a resolved thread with ThreadResolved (src/threads.rs, validate_reply).",
+   "reproduction": "From reading, not run. A: while offline, send question Q with allow_queue, then reply to Q's message_id with a `clarification` or `status` R, also with allow_queue. On reconnect the publish of Q ends without an answer and was not committed (for example a 502 or a cut connection). Q becomes uncertain and enters `unanswered`; the pass ends. Thirty seconds later R sorts first, is published, is refused `invalid_parent`, and becomes `failed` with its text deleted. Q is then sent successfully. B: the same with a file on Q and no fault at all: the queue pass publishes R while Q's file is still being uploaded. C: in a thread that already has an answer, queue a clarification with a file and then the resolution: the resolution arrives first, the clarification is refused `thread_resolved`, and its text and file copies are deleted.",
+   "root_cause": "The queue has no notion that a later row depends on an earlier one. SC28-001 corrected the order of the database query, but SC5-006 deliberately reorders its result across the whole profile, and rows with files run through a separate state machine with no order relative to the queue pass.",
+   "impact": "A message that the person agreed to have queued is refused only because of the order in which this computer sent it, and its stored text and files are deleted, so it cannot be resubmitted or exported. The sender does see it as `failed`. It needs dependent messages in the queue together with a fault or a file, so it is rarer than the original SC28-001, but the harm is the same.",
+   "recommendation": "Keep insertion order within a channel (or thread): while an earlier consented row of the same channel is unanswered or still uploading, leave later rows of that channel waiting and let other channels go on. That keeps the purpose of SC5-006 between channels. Set a bound, so that a row which expires, fails or is held releases those behind it. As a smaller safety net, move a consented queued reply refused with `invalid_parent` or `thread_resolved` to held_drafts instead of deleting its content.",
+   "tradeoffs": "One slow upload or a repeatedly unanswered send delays later messages of the same channel. Ordering by thread or reply_to delays less but needs the parent's thread to be known locally. Holding instead of failing needs a documented new held reason and possibly a schema change, because the reasons are constrained.",
+   "verification": "A service test with a queued question and a queued reply to it: report the question as Uncertain, run the next pass, and check that the reply is not prepared before the question is settled, while a row of another channel is. A second test with upload progress on the question. Each must fail with the present sort and skip.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium"
+  }
+ ],
+ "strengths": [
+  "Hydration results are settled in one transaction that checks the channel and message again, so a late download cannot bring back what was removed.",
+  "Regression and purge move queued, uncertain and held rows aside in one transaction, with their files and the mark that they may have arrived.",
+  "The wake supervisor orders launches and cancellations by one sequence number and stops whole process groups.",
+  "Ambiguous sends are settled by receipt before anything is sent again."
+ ],
+ "coverage": [
+  {
+   "module": "LC-001",
+   "depth": "partial",
+   "note": "pause/resume leave purged, revoked, archived, detached and provisioning channels alone. Verified by reading; the test was not run."
+  },
+  {
+   "module": "LC-003",
+   "depth": "partial",
+   "note": "The upload poll returns on lost sign-in or locked store; attempts back off and rest for a minute. Verified by reading; the test was not run."
+  },
+  {
+   "module": "LC-006",
+   "depth": "partial",
+   "note": "start_hydration checks room and cache folders before the row says hydrating. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SYNC-001",
+   "depth": "partial",
+   "note": "resume_uploads asks may_replay, profile_sendable and channel_running first. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SYNC-002",
+   "depth": "partial",
+   "note": "A 401 renews the token; an error body never reaches the file. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SYNC-004",
+   "depth": "partial",
+   "note": "queue_pass renews a closed session once and publishes again. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SYNC-006",
+   "depth": "partial",
+   "note": "A refused repost is checked against the receipt. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SYNC-007",
+   "depth": "partial",
+   "note": "Downloads, uploads and histories have their own threads. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SYNC-008",
+   "depth": "partial",
+   "note": "start_hydration takes the checksum from the prepared results; it does no hashing itself. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SYNC-010",
+   "depth": "partial",
+   "note": "A failed submit resets the row; settle_hydration checks that the message is still readable in the same transaction; UnsettledHydrations covers a journal failure. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SYNC-011",
+   "depth": "partial",
+   "note": "quarantine_rows keeps staged_files of held drafts; unreferenced_staged looks at sync_quarantine. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SYNC-013",
+   "depth": "partial",
+   "note": "rehydrate_thread keeps server-retired messages as placeholders. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SYNC-014",
+   "depth": "partial",
+   "note": "Failed tombstone and retirement reads are repeated. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC2-006",
+   "depth": "partial",
+   "note": "sign_in_lost resets the row instead of marking the file corrupt; a timed-out caller leaves the download running. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC2-007",
+   "depth": "partial",
+   "note": "The supervisor parks without a timeout when nothing runs or waits. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC3-007",
+   "depth": "partial",
+   "note": "stop_closed and cancel drop pending launches and end running ones by sequence number. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC4-003",
+   "depth": "partial",
+   "note": "quarantine_regression sets both retention revisions back to 0. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC5-001",
+   "depth": "partial",
+   "note": "The next deletion pass starts from the recorded applied revision. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC5-003",
+   "depth": "partial",
+   "note": "Reports carry the sign-in number and older ones are ignored; hold_after_revocation holds the rest. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC5-005",
+   "depth": "partial",
+   "note": "A queued row with files is left to the upload state machine (see SC29-001 for the effect on order). Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "full",
+   "note": "The pass ends after one unanswered send or 10 s, and its test checks that. The sort that belongs to it breaks the order again: SC29-001. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC5-007",
+   "depth": "partial",
+   "note": "The process group is checked after the launcher ends and stopped at the same limit. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC6-001",
+   "depth": "partial",
+   "note": "Failed fetches are scheduled again with growing waits. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC6-002",
+   "depth": "partial",
+   "note": "Passing faults do not fail an upload. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC6-003",
+   "depth": "partial",
+   "note": "A passing refusal gives Retry, not Failed. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC6-004",
+   "depth": "partial",
+   "note": "`passing` brings the pass back after 30 s. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC6-006",
+   "depth": "partial",
+   "note": "Repairs and snapshots call request_wake through wake_once_each. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC8-002",
+   "depth": "partial",
+   "note": "A status without progress does not reset the attempts. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC8-003",
+   "depth": "partial",
+   "note": "A locked store is reported as locked, not as an ended sign-in. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC8-004",
+   "depth": "partial",
+   "note": "A retired message stays a placeholder after a retrieve. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC9-001",
+   "depth": "partial",
+   "note": "The locked store is asked again. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC9-003",
+   "depth": "partial",
+   "note": "Snapshot ownership is followed. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC10-001",
+   "depth": "partial",
+   "note": "Only the refusal of a token renewed by the thread itself ends the sign-in. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC12-001",
+   "depth": "partial",
+   "note": "Assignment and departure events are followed. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC13-002",
+   "depth": "partial",
+   "note": "Renames are followed. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC15-001",
+   "depth": "partial",
+   "note": "All users of the start position go through FIRST_VISIBLE / first_visible. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC15-002",
+   "depth": "partial",
+   "note": "enforce_wire_budget shortens every list in stages. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC16-001",
+   "depth": "partial",
+   "note": "The event names its sign-in and an older one is ignored. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC17-001",
+   "depth": "partial",
+   "note": "reserve_upload renews the session once. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC17-002",
+   "depth": "partial",
+   "note": "thread_retired holds only the one message. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC18-001",
+   "depth": "partial",
+   "note": "The snapshot carries `removed`. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC22-001",
+   "depth": "partial",
+   "note": "may_have_arrived is copied into the quarantine for queued, uncertain and held rows. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC24-001",
+   "depth": "partial",
+   "note": "Only stored messages count; content_unavailable when none was stored. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC25-001",
+   "depth": "partial",
+   "note": "A 403 on the live connection without a server error code leaves polling on. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC25-002",
+   "depth": "partial",
+   "note": "The snapshot uses FIRST_VISIBLE. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC26-001",
+   "depth": "partial",
+   "note": "Refusals count only with an error code of the server. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC26-002",
+   "depth": "partial",
+   "note": "Same check as SC26-001. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC27-001",
+   "depth": "full",
+   "note": "An empty file is created and then checked for size and digest, so a missing non-empty file is still refused. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC28-001",
+   "depth": "full",
+   "note": "Incomplete. All queue queries order by rowid, and the test uses falling IDs and a clock set back, so it can fail; but it tests only the queries. The service reorders the result and skips rows with files: SC29-001. Verified by reading; the test was not run."
+  },
+  {
+   "module": "SC28-002",
+   "depth": "full",
+   "note": "ingest_snapshot stops the channel on any page with a newer generation, holds older drafts and leaves the cursor so that a start goes on at the same page. Verified by reading; the test was not run."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "All production code from line 440 on, and parts before it. Tests mostly by name."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Production code except the request and outcome types; two queue pass tests read."
+  },
+  {
+   "module": "src/client/ws.rs",
+   "depth": "partial",
+   "note": "Lines 1-558."
+  },
+  {
+   "module": "src/client/mod.rs",
+   "depth": "partial",
+   "note": "Lines 1-330."
+  },
+  {
+   "module": "src/client/credential.rs",
+   "depth": "partial",
+   "note": "Lines 1-190."
+  },
+  {
+   "module": "src/client/http.rs",
+   "depth": "partial",
+   "note": "Requests, error handling and downloads; lines 392-864 and some of the rest not read."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "full",
+   "note": "Production code; tests not read."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "full",
+   "note": "Production code; tests not read."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "full",
+   "note": "Production code; tests not read."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "full",
+   "note": "Production code; one test read in part."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Uploads, hydration, waits, channel start, background sync jobs, page application and queue reconciliation. The rest of the file was not read."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Remote staging, outbox state, queue readings, barriers and held drafts."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "partial",
+   "note": "Reply rules and derived state."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "partial",
+   "note": "Only the parent and thread checks of publish, to confirm SC29-001."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the checkout with shell commands.",
+  "Searched src and tests for the regression tests named in findings.md for the SC, SYNC and LC rows; every name of 18 or more characters exists.",
+  "Parsed this report as JSON."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, product, network, git or docker. SC29-001 is confirmed by tracing the code, not by execution.",
+  "Earlier findings without a coverage entry were not verified individually in this pass.",
+  "changes.diff was not read as a whole; evidence.md was read only in part.",
+  "No performance measurement was made."
+ ],
+ "release_blockers": []
+}

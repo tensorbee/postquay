@@ -6,17 +6,18 @@
 //! Every operation below is one `BEGIN IMMEDIATE` transaction. Replay refusal
 //! and credential issue share the exchange transaction; refresh rotation is one
 //! transaction; reuse detection revokes the device's credentials before it
-//! returns. A lost refresh response is not retryable: retrying the consumed
-//! secret is treated as reuse.
+//! returns. The answer to a refresh can be lost, so for an hour the consumed
+//! secret works again while nobody has used what the answer carried. After that,
+//! or once somebody has, it is treated as reuse.
 
-use crate::server::auth::config::MAX_CLOCK_SKEW_SECONDS;
 use crate::server::context::{AuthContext, OrgContext, OrgKind, OrgRole};
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
-use crate::server::tenancy;
+use crate::server::people::Lifetimes;
 use base64::Engine;
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
@@ -27,21 +28,9 @@ pub const REFRESH_TOKEN_PREFIX: &str = "pqr_";
 pub const TOKEN_RANDOM_BYTES: usize = 32;
 pub const MAX_TOKEN_LENGTH: usize = 128;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExchangeInput {
-    pub issuer: String,
-    pub subject: String,
-    pub username: Option<String>,
-    pub id_token_hash: [u8; 32],
-    pub id_token_expires_at: i64,
-    pub requested_device_id: Option<String>,
-    pub hostname_label: String,
-    pub platform: Option<String>,
-    pub organisation_id: Option<String>,
-    pub now: SystemTime,
-    pub access_ttl: Duration,
-    pub refresh_ttl: Duration,
-}
+const REVOKE_REPEAT_ACCESS_TOKENS_SQL: &str = "UPDATE access_tokens SET revoked_at = ?1
+ WHERE device_id = ?2 AND org_id = ?3 AND revoked_at IS NULL AND grant_id =
+     (SELECT replaced_by FROM refresh_credentials WHERE grant_id = ?4)";
 
 pub struct IssuedCredentials {
     pub account_id: String,
@@ -86,7 +75,7 @@ pub fn new_secret(prefix: &str) -> Zeroizing<String> {
 
 /// SHA-256 of the presented token. Only this value is persisted.
 pub fn hash_secret(secret: &str) -> [u8; 32] {
-    crate::server::auth::oidc::hash_bytes(secret.as_bytes())
+    Sha256::digest(secret.as_bytes()).into()
 }
 
 pub fn is_well_formed(secret: &str, prefix: &str) -> bool {
@@ -98,122 +87,219 @@ pub fn is_well_formed(secret: &str, prefix: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-/// Issue the account, device, refresh credential and access token for a
-/// verified identity token. Replay refusal shares this transaction, so a
-/// duplicate ID token writes nothing.
-pub fn exchange(
-    connection: &mut Connection,
-    input: &ExchangeInput,
-) -> Result<IssuedCredentials, AuthError> {
-    let now_text = rfc3339_utc(input.now);
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| AuthError::Internal)?;
-
-    // Drop replay rows only once no accepted clock skew could still validate
-    // the token. Deleting at `exp` alone would reopen a replay window for a
-    // token presented inside the configured skew.
-    let replay_floor = input
-        .now
-        .checked_sub(Duration::from_secs(MAX_CLOCK_SKEW_SECONDS))
-        .unwrap_or(std::time::UNIX_EPOCH);
-    transaction
-        .execute(
-            "DELETE FROM exchanged_id_tokens WHERE expires_at < ?1",
-            params![rfc3339_utc(replay_floor)],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    let replayed: bool = transaction
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM exchanged_id_tokens WHERE token_hash = ?1)",
-            params![input.id_token_hash.as_slice()],
-            |row| row.get(0),
-        )
-        .map_err(|_| AuthError::Internal)?;
-    if replayed {
-        return Err(AuthError::IdTokenReplayed);
-    }
-    transaction
-        .execute(
-            "INSERT INTO exchanged_id_tokens (token_hash, expires_at) VALUES (?1, ?2)",
-            params![
-                input.id_token_hash.as_slice(),
-                rfc3339_utc(unix_to_system(input.id_token_expires_at))
-            ],
-        )
-        .map_err(|_| AuthError::Internal)?;
-
-    let account_id = upsert_account(
-        &transaction,
-        &input.issuer,
-        &input.subject,
-        input.username.as_deref(),
-        &now_text,
-    )?;
-
-    let device_id = resolve_device(
-        &transaction,
-        &account_id,
-        input.requested_device_id.as_deref(),
-        &input.hostname_label,
-        input.platform.as_deref(),
-        &now_text,
-    )?;
-
-    // F-020: the exchange pins exactly one organisation. No membership is
-    // `org_membership_required`; several without a selection is
-    // `organisation_required`. The grant and credentials are issued in the
-    // same transaction as replay refusal.
-    let org = tenancy::resolve_exchange_org(
-        &transaction,
-        &account_id,
-        input.organisation_id.as_deref(),
-        &input.issuer,
-        &input.subject,
-    )?;
-    tenancy::ensure_device_grant(&transaction, &device_id, &account_id, &org, &now_text)?;
-
-    let credentials = issue_credentials(
-        &transaction,
-        &account_id,
-        &input.issuer,
-        &input.subject,
-        input.username.clone(),
-        &device_id,
-        &input.hostname_label,
-        &org,
-        input.now,
-        input.access_ttl,
-        input.refresh_ttl,
-        &now_text,
-    )?;
-
-    transaction.commit().map_err(|_| AuthError::Internal)?;
-    Ok(credentials)
+/// Why a refresh secret gives no new token, and what has to be revoked first.
+struct Refusal {
+    error: AuthError,
+    revokes: bool,
+    revokes_grant: bool,
 }
 
-/// Rotate a refresh secret. A consumed or revoked secret revokes every active
-/// credential and access token for the device before returning an error.
-pub fn refresh(
-    connection: &mut Connection,
+/// How long a secret that was just used may be sent again.
+const REPEAT_WINDOW: Duration = Duration::from_secs(3600);
+
+/// The credentials that a request came with since this server started. Whoever
+/// uses the new access token has received the answer that brought it.
+static ARRIVED: std::sync::Mutex<Option<Arrived>> = std::sync::Mutex::new(None);
+
+struct Arrived {
+    since: std::time::Instant,
+    now: std::collections::HashSet<String>,
+    /// Those of the window before, so that each is known for a whole one.
+    before: std::collections::HashSet<String>,
+}
+
+fn arrived() -> std::sync::MutexGuard<'static, Option<Arrived>> {
+    ARRIVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn note_arrival(grant_id: &str) {
+    let mut guard = arrived();
+    let arrived = guard.get_or_insert_with(|| Arrived {
+        since: std::time::Instant::now(),
+        now: Default::default(),
+        before: Default::default(),
+    });
+    if arrived.since.elapsed() > REPEAT_WINDOW {
+        arrived.since = std::time::Instant::now();
+        arrived.before = std::mem::take(&mut arrived.now);
+    }
+    if !arrived.now.contains(grant_id) {
+        arrived.now.insert(grant_id.to_owned());
+    }
+}
+
+/// The answer to a renewal can be lost, and then the computer has only the used
+/// secret to ask with. That is no theft while nobody has used what the answer
+/// brought. Its successor ends then, so whoever has it is found out as before.
+fn is_repeat(
+    connection: &Connection,
+    row: &RefreshRow,
+    now: SystemTime,
+) -> Result<bool, AuthError> {
+    let Some(consumed_at) = &row.consumed_at else {
+        return Ok(false);
+    };
+    let earliest = rfc3339_utc(
+        now.checked_sub(REPEAT_WINDOW)
+            .unwrap_or(SystemTime::UNIX_EPOCH),
+    );
+    if row.revoked_at.is_some() || *consumed_at < earliest {
+        return Ok(false);
+    }
+    let unused: Option<String> = connection
+        .query_row(
+            "SELECT n.grant_id FROM refresh_credentials r
+             JOIN refresh_credentials n ON n.grant_id = r.replaced_by
+             WHERE r.grant_id = ?1 AND n.consumed_at IS NULL AND n.revoked_at IS NULL",
+            params![row.grant_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let guard = arrived();
+    let used = |grant_id: &String| {
+        guard.as_ref().is_some_and(|arrived| {
+            arrived.now.contains(grant_id) || arrived.before.contains(grant_id)
+        })
+    };
+    Ok(unused.is_some_and(|grant_id| !used(&grant_id)))
+}
+
+fn refusal(row: &RefreshRow, now_text: &str) -> Option<Refusal> {
+    let only = |error| {
+        Some(Refusal {
+            error,
+            revokes: false,
+            revokes_grant: false,
+        })
+    };
+    let revoking = |error, revokes_grant| {
+        Some(Refusal {
+            error,
+            revokes: true,
+            revokes_grant,
+        })
+    };
+    // Removal also revokes every grant, so report the account's state first.
+    if row.membership_state.as_deref() != Some("active") {
+        return only(AuthError::AccountDisabled);
+    }
+    // A revoked organisation grant never mints a token. An administrator
+    // revocation is `device_revoked`; a grant revoked by reuse detection keeps
+    // F-019's `grant_revoked` contract.
+    if row.grant_state.as_deref() != Some("active") {
+        return revoking(
+            if row.grant_revoked_by.is_some() {
+                AuthError::DeviceRevoked
+            } else {
+                AuthError::GrantRevoked
+            },
+            false,
+        );
+    }
+    if row.consumed_at.is_some() {
+        return revoking(AuthError::RefreshReuse, true);
+    }
+    if row.revoked_at.is_some() || row.device_revoked_at.is_some() {
+        return revoking(AuthError::GrantRevoked, false);
+    }
+    if row.key_revoked_at.is_some() {
+        return only(AuthError::DeviceRevoked);
+    }
+    let over = |expires_at: &String| expires_at.as_str() <= now_text;
+    if over(&row.expires_at) || row.key_expires_at.as_ref().is_some_and(over) {
+        return only(AuthError::TokenExpired);
+    }
+    None
+}
+
+/// The answer to a refresh that changes nothing, or `None` when the writer is
+/// needed. Anybody can send a secret, made up or long revoked, so this is asked
+/// on a reader before the single writer is given the request.
+pub fn settled_refresh(
+    connection: &Connection,
     refresh_secret: &str,
     now: SystemTime,
-    access_ttl: Duration,
-    refresh_ttl: Duration,
-) -> Result<IssuedCredentials, AuthError> {
-    let now_text = rfc3339_utc(now);
-    let hash = hash_secret(refresh_secret);
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| AuthError::Internal)?;
+) -> Result<Option<AuthError>, AuthError> {
+    let Some(mut row) = refresh_row(connection, refresh_secret)? else {
+        return Ok(Some(AuthError::InvalidToken));
+    };
+    if is_repeat(connection, &row, now)? {
+        row.consumed_at = None;
+    }
+    let Some(refusal) = refusal(&row, &rfc3339_utc(now)) else {
+        return Ok(None);
+    };
+    let writes = refusal.revokes_grant
+        || (refusal.revokes && has_credentials(connection, &row.device_id, &row.org_id)?);
+    Ok((!writes).then_some(refusal.error))
+}
 
-    let row = transaction
+/// The same for a sign-out: one with nothing left to revoke has succeeded.
+pub fn settled_logout(
+    connection: &Connection,
+    refresh_secret: &str,
+    _now: SystemTime,
+) -> Result<Option<Result<(), AuthError>>, AuthError> {
+    let Some((device_id, org_id)) = secret_owner(connection, refresh_secret)? else {
+        return Ok(Some(Err(AuthError::InvalidToken)));
+    };
+    Ok((!has_credentials(connection, &device_id, &org_id)?).then_some(Ok(())))
+}
+
+fn secret_owner(
+    connection: &Connection,
+    refresh_secret: &str,
+) -> Result<Option<(String, String)>, AuthError> {
+    connection
+        .query_row(
+            "SELECT device_id, org_id FROM refresh_credentials WHERE refresh_hash = ?1",
+            params![hash_secret(refresh_secret).as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)
+}
+
+/// Whether `revoke_device_credentials` would still change something.
+fn has_credentials(
+    connection: &Connection,
+    device_id: &str,
+    org_id: &str,
+) -> Result<bool, AuthError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM refresh_credentials
+                           WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM access_tokens
+                           WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM web_sessions
+                           WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM web_links WHERE device_id = ?1 AND org_id = ?2)
+                 OR EXISTS(SELECT 1 FROM agent_sessions
+                           WHERE org_id = ?2 AND device_id = ?1
+                             AND ended_at IS NULL AND revoked_at IS NULL)",
+            params![device_id, org_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)
+}
+
+fn refresh_row(
+    connection: &Connection,
+    refresh_secret: &str,
+) -> Result<Option<RefreshRow>, AuthError> {
+    connection
         .query_row(
             "SELECT r.grant_id, r.device_id, r.account_id, r.org_id, r.consumed_at,
                     r.revoked_at, r.expires_at, r.authenticated_at, a.username, a.issuer, a.subject,
                     d.hostname_label, d.revoked_at, o.name, g.state,
-                    g.revoked_by_account_id, m.role, m.kind, m.state
+                    g.revoked_by_account_id, m.role, m.kind, m.state,
+                    r.key_id, k.expires_at, k.revoked_at
              FROM refresh_credentials r
+             LEFT JOIN script_keys k ON k.key_id = r.key_id
              JOIN accounts a ON a.account_id = r.account_id
              JOIN devices d ON d.device_id = r.device_id
              JOIN organisations o ON o.org_id = r.org_id
@@ -222,7 +308,7 @@ pub fn refresh(
              LEFT JOIN org_memberships m
                  ON m.org_id = r.org_id AND m.account_id = r.account_id
              WHERE r.refresh_hash = ?1",
-            params![hash.as_slice()],
+            params![hash_secret(refresh_secret).as_slice()],
             |row| {
                 Ok(RefreshRow {
                     grant_id: row.get(0)?,
@@ -244,51 +330,69 @@ pub fn refresh(
                     membership_role: row.get(16)?,
                     membership_kind: row.get(17)?,
                     membership_state: row.get(18)?,
+                    key_id: row.get(19)?,
+                    key_expires_at: row.get(20)?,
+                    key_revoked_at: row.get(21)?,
                 })
             },
         )
         .optional()
-        .map_err(|_| AuthError::Internal)?
-        .ok_or(AuthError::InvalidToken)?;
+        .map_err(|_| AuthError::Internal)
+}
 
-    // A revoked organisation grant never mints a token. An administrator
-    // revocation is `device_revoked`; a grant revoked by reuse detection keeps
-    // F-019's `grant_revoked` contract.
-    if row.grant_state.as_deref() != Some("active") {
-        revoke_device_credentials(&transaction, &row.device_id, &row.org_id, &now_text)?;
-        transaction.commit().map_err(|_| AuthError::Internal)?;
-        return Err(if row.grant_revoked_by.is_some() {
-            AuthError::DeviceRevoked
-        } else {
-            AuthError::GrantRevoked
-        });
+/// Rotate a refresh secret. A consumed or revoked secret revokes every active
+/// credential and access token for the device before returning an error, unless
+/// it only repeats a request whose answer was lost.
+pub fn refresh(
+    connection: &mut Connection,
+    refresh_secret: &str,
+    now: SystemTime,
+    access_ttl: Duration,
+    refresh_ttl: Duration,
+) -> Result<IssuedCredentials, AuthError> {
+    let now_text = rfc3339_utc(now);
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+
+    let mut row = refresh_row(&transaction, refresh_secret)?.ok_or(AuthError::InvalidToken)?;
+    let repeat = is_repeat(&transaction, &row, now)?;
+    if repeat {
+        row.consumed_at = None;
+    }
+    if let Some(refusal) = refusal(&row, &now_text) {
+        if refusal.revokes_grant {
+            revoke_grant(&transaction, &row.device_id, &row.org_id, &now_text)?;
+        }
+        if refusal.revokes {
+            revoke_device_credentials(&transaction, &row.device_id, &row.org_id, &now_text)?;
+            transaction.commit().map_err(|_| AuthError::Internal)?;
+        }
+        return Err(refusal.error);
     }
 
-    if row.consumed_at.is_some() {
-        revoke_grant(&transaction, &row.device_id, &row.org_id, &now_text)?;
-        revoke_device_credentials(&transaction, &row.device_id, &row.org_id, &now_text)?;
-        transaction.commit().map_err(|_| AuthError::Internal)?;
-        return Err(AuthError::RefreshReuse);
+    if repeat {
+        transaction
+            .execute(
+                REVOKE_REPEAT_ACCESS_TOKENS_SQL,
+                params![now_text, row.device_id, row.org_id, row.grant_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        transaction
+            .execute(
+                "UPDATE refresh_credentials SET revoked_at = ?1
+                 WHERE revoked_at IS NULL AND grant_id =
+                     (SELECT replaced_by FROM refresh_credentials WHERE grant_id = ?2)",
+                params![now_text, row.grant_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
     }
-    if row.revoked_at.is_some() || row.device_revoked_at.is_some() {
-        revoke_device_credentials(&transaction, &row.device_id, &row.org_id, &now_text)?;
-        transaction.commit().map_err(|_| AuthError::Internal)?;
-        return Err(AuthError::GrantRevoked);
-    }
-    if row.expires_at <= now_text {
-        return Err(AuthError::TokenExpired);
-    }
-    if row.membership_state.as_deref() != Some("active") {
-        return Err(AuthError::AccountDisabled);
-    }
-
-    let new_grant_id = Uuid::new_v4().to_string();
     let updated = transaction
         .execute(
             "UPDATE refresh_credentials
-             SET consumed_at = ?1, replaced_by = ?2
-             WHERE grant_id = ?3 AND consumed_at IS NULL",
-            params![now_text, new_grant_id, row.grant_id],
+             SET consumed_at = COALESCE(consumed_at, ?1)
+             WHERE grant_id = ?2 AND (consumed_at IS NULL OR ?3)",
+            params![now_text, row.grant_id, repeat],
         )
         .map_err(|_| AuthError::Internal)?;
     if updated == 0 {
@@ -336,7 +440,14 @@ pub fn refresh(
         access_ttl,
         refresh_ttl,
         &row.authenticated_at,
+        row.key_id.as_deref().zip(row.key_expires_at.as_deref()),
     )?;
+    transaction
+        .execute(
+            "UPDATE refresh_credentials SET replaced_by = ?1 WHERE grant_id = ?2",
+            params![credentials.grant_id, row.grant_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(credentials)
 }
@@ -349,20 +460,12 @@ pub fn logout(
     now: SystemTime,
 ) -> Result<(), AuthError> {
     let now_text = rfc3339_utc(now);
-    let hash = hash_secret(refresh_secret);
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
 
-    let row: Option<(String, String)> = transaction
-        .query_row(
-            "SELECT device_id, org_id FROM refresh_credentials WHERE refresh_hash = ?1",
-            params![hash.as_slice()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| AuthError::Internal)?;
-    let (device_id, org_id) = row.ok_or(AuthError::InvalidToken)?;
+    let (device_id, org_id) =
+        secret_owner(&transaction, refresh_secret)?.ok_or(AuthError::InvalidToken)?;
 
     // Logout revokes the device's credentials for the pinned organisation
     // only. The membership and its grant are unaffected, so another
@@ -420,6 +523,9 @@ pub fn lookup_context(
     let Some(row) = row else {
         return Ok(None);
     };
+    if row.membership_state.as_deref() != Some("active") {
+        return Err(AuthError::AccountDisabled);
+    }
     if row.device_revoked_at.is_some() {
         return Err(AuthError::DeviceRevoked);
     }
@@ -441,9 +547,6 @@ pub fn lookup_context(
     if row.expires_at <= now_text {
         return Err(AuthError::TokenExpired);
     }
-    if row.membership_state.as_deref() != Some("active") {
-        return Err(AuthError::AccountDisabled);
-    }
     let role = row
         .role
         .as_deref()
@@ -454,6 +557,7 @@ pub fn lookup_context(
         .as_deref()
         .and_then(OrgKind::parse)
         .ok_or(AuthError::Internal)?;
+    note_arrival(&row.credential_id);
     Ok(Some(AuthContext {
         account_id: row.account_id,
         device_id: row.device_id,
@@ -512,7 +616,7 @@ pub(crate) fn upsert_account(
     }
 }
 
-fn resolve_device(
+pub(crate) fn resolve_device(
     transaction: &rusqlite::Transaction<'_>,
     account_id: &str,
     requested_device_id: Option<&str>,
@@ -523,9 +627,11 @@ fn resolve_device(
     if let Some(requested) = requested_device_id {
         let owned: Option<String> = transaction
             .query_row(
+                // A computer never takes the place of a browser.
                 "SELECT device_id FROM devices
-                 WHERE device_id = ?1 AND account_id = ?2 AND revoked_at IS NULL",
-                params![requested, account_id],
+                 WHERE device_id = ?1 AND account_id = ?2 AND revoked_at IS NULL
+                   AND (COALESCE(platform, '') = 'web') = (COALESCE(?3, '') = 'web')",
+                params![requested, account_id, platform],
                 |row| row.get(0),
             )
             .optional()
@@ -556,6 +662,43 @@ fn resolve_device(
     Ok(device_id)
 }
 
+/// Issue the first credential for one connected device. `key` carries the
+/// script key's ID and expiry, which every credential from it inherits.
+#[allow(clippy::too_many_arguments)] // Explicit inputs keep the single credential transaction readable.
+pub(crate) fn issue_for_account(
+    transaction: &rusqlite::Transaction<'_>,
+    account_id: &str,
+    device_id: &str,
+    hostname_label: &str,
+    org: &OrgContext,
+    key: Option<(&str, &str)>,
+    lifetimes: Lifetimes,
+    now: SystemTime,
+) -> Result<IssuedCredentials, AuthError> {
+    let (issuer, subject, username): (String, String, Option<String>) = transaction
+        .query_row(
+            "SELECT issuer, subject, username FROM accounts WHERE account_id = ?1",
+            params![account_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    issue_credentials(
+        transaction,
+        account_id,
+        &issuer,
+        &subject,
+        username,
+        device_id,
+        hostname_label,
+        org,
+        now,
+        lifetimes.access,
+        lifetimes.refresh,
+        &rfc3339_utc(now),
+        key,
+    )
+}
+
 #[allow(clippy::too_many_arguments)] // Explicit inputs keep the single credential transaction readable.
 fn issue_credentials(
     transaction: &rusqlite::Transaction<'_>,
@@ -570,10 +713,16 @@ fn issue_credentials(
     access_ttl: Duration,
     refresh_ttl: Duration,
     authenticated_at: &str,
+    key: Option<(&str, &str)>,
 ) -> Result<IssuedCredentials, AuthError> {
     let now_text = rfc3339_utc(now);
-    let access_expires_at = rfc3339_utc(now + access_ttl);
-    let refresh_expires_at = rfc3339_utc(now + refresh_ttl);
+    // RFC 3339 UTC text in one fixed format sorts in time order.
+    let within_key = |expires_at: String| match key {
+        Some((_, key_expires_at)) => expires_at.min(key_expires_at.to_owned()),
+        None => expires_at,
+    };
+    let access_expires_at = within_key(rfc3339_utc(now + access_ttl));
+    let refresh_expires_at = within_key(rfc3339_utc(now + refresh_ttl));
 
     let grant_id = Uuid::new_v4().to_string();
     let refresh_secret = new_secret(REFRESH_TOKEN_PREFIX);
@@ -582,8 +731,8 @@ fn issue_credentials(
         .execute(
             "INSERT INTO refresh_credentials
              (grant_id, device_id, account_id, org_id, refresh_hash, issued_at, expires_at,
-              authenticated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+              authenticated_at, key_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 grant_id,
                 device_id,
@@ -592,10 +741,13 @@ fn issue_credentials(
                 refresh_hash.as_slice(),
                 now_text,
                 refresh_expires_at,
-                authenticated_at
+                authenticated_at,
+                key.map(|(key_id, _)| key_id)
             ],
         )
         .map_err(|_| AuthError::Internal)?;
+
+    remove_expired(transaction, now)?;
 
     let access_token = new_secret(ACCESS_TOKEN_PREFIX);
     let access_hash = hash_secret(&access_token);
@@ -633,6 +785,62 @@ fn issue_credentials(
     })
 }
 
+/// How long a token is still known after it ran out.
+const KEEP_EXPIRED: Duration = Duration::from_secs(24 * 60 * 60);
+/// More than one renewal adds, so that an older server catches up as well.
+const REMOVE_AT_ONCE: usize = 100;
+
+/// Remove access tokens and used secrets that ran out long ago. The last secret
+/// of each computer stays: it still says why a sign-in ended. A script gets a
+/// new one with each use of its key, and the key itself says that.
+fn remove_expired(
+    transaction: &rusqlite::Transaction<'_>,
+    now: SystemTime,
+) -> Result<(), AuthError> {
+    let before = rfc3339_utc(
+        now.checked_sub(KEEP_EXPIRED)
+            .unwrap_or(SystemTime::UNIX_EPOCH),
+    );
+    for (table, which) in [
+        ("access_tokens", ""),
+        (
+            "refresh_credentials",
+            "(consumed_at IS NOT NULL OR key_id IS NOT NULL) AND ",
+        ),
+    ] {
+        transaction
+            .execute(
+                &format!(
+                    "DELETE FROM {table} WHERE rowid IN
+                         (SELECT rowid FROM {table} WHERE {which}expires_at < ?1
+                          ORDER BY expires_at LIMIT {REMOVE_AT_ONCE})"
+                ),
+                params![before],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    }
+    Ok(())
+}
+
+/// A computer connects again. Whoever still has an old credential of it is not
+/// that computer. The old ones are removed, because a revoked one that is shown
+/// again would end the new sign-in as well.
+pub(crate) fn forget_device_credentials(
+    transaction: &rusqlite::Transaction<'_>,
+    device_id: &str,
+    org_id: &str,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    revoke_device_credentials(transaction, device_id, org_id, now_text)?;
+    transaction
+        .execute(
+            "DELETE FROM refresh_credentials WHERE device_id = ?1 AND org_id = ?2",
+            params![device_id, org_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(())
+}
+
 fn revoke_device_credentials(
     transaction: &rusqlite::Transaction<'_>,
     device_id: &str,
@@ -646,14 +854,43 @@ fn revoke_device_credentials(
             params![now_text, device_id, org_id],
         )
         .map_err(|_| AuthError::Internal)?;
+    // A browser opened from this computer ends with it.
+    for table in ["access_tokens", "web_sessions"] {
+        transaction
+            .execute(
+                &format!(
+                    "UPDATE {table} SET revoked_at = ?1
+                     WHERE device_id = ?2 AND org_id = ?3 AND revoked_at IS NULL"
+                ),
+                params![now_text, device_id, org_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    }
     transaction
         .execute(
-            "UPDATE access_tokens SET revoked_at = ?1
-             WHERE device_id = ?2 AND org_id = ?3 AND revoked_at IS NULL",
-            params![now_text, device_id, org_id],
+            "DELETE FROM web_links WHERE device_id = ?1 AND org_id = ?2",
+            params![device_id, org_id],
         )
         .map_err(|_| AuthError::Internal)?;
+    // Ending device credentials (refresh reuse, logout, or invite reconnect)
+    // must also end open agent sessions, coordinator leases, and work claims
+    // in the same IMMEDIATE transaction (4SS47-001).
+    crate::server::tenancy::end_device_sessions(transaction, org_id, device_id, now_text)?;
     Ok(())
+}
+
+/// True for the device entry behind a script key.
+pub(crate) fn is_script_device(
+    connection: &Connection,
+    device_id: &str,
+) -> Result<bool, AuthError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM script_keys WHERE device_id = ?1)",
+            params![device_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)
 }
 
 /// Reuse detection revokes the device's organisation grant. `revoked_by` stays
@@ -676,14 +913,6 @@ fn revoke_grant(
     Ok(())
 }
 
-fn unix_to_system(seconds: i64) -> SystemTime {
-    if seconds >= 0 {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds as u64)
-    } else {
-        SystemTime::UNIX_EPOCH - Duration::from_secs(seconds.unsigned_abs())
-    }
-}
-
 struct RefreshRow {
     grant_id: String,
     device_id: String,
@@ -704,6 +933,9 @@ struct RefreshRow {
     membership_role: Option<String>,
     membership_kind: Option<String>,
     membership_state: Option<String>,
+    key_id: Option<String>,
+    key_expires_at: Option<String>,
+    key_revoked_at: Option<String>,
 }
 
 struct SessionRow {
@@ -726,7 +958,7 @@ struct SessionRow {
 mod tests {
     use super::*;
     use crate::server::Clock;
-    use crate::server::test_support::{FixedClock, migrated_connection};
+    use crate::server::test_support::{self, FixedClock, migrated_connection};
     use rusqlite::params;
 
     const ISSUER: &str = "https://id.example.test";
@@ -784,21 +1016,33 @@ mod tests {
         org_id
     }
 
-    fn input(now: u64, device_id: Option<String>) -> ExchangeInput {
-        ExchangeInput {
-            issuer: ISSUER.to_owned(),
-            subject: "subject-1".to_owned(),
-            username: Some("synthetic-user".to_owned()),
-            id_token_hash: [7u8; 32],
-            id_token_expires_at: (now + 600) as i64,
-            requested_device_id: device_id,
-            hostname_label: "synthetic-host".to_owned(),
-            platform: Some("linux".to_owned()),
-            organisation_id: None,
-            now: std::time::UNIX_EPOCH + Duration::from_secs(now),
-            access_ttl: Duration::from_secs(900),
-            refresh_ttl: Duration::from_secs(2_592_000),
-        }
+    /// Connect subject-1 to the only organisation it belongs to.
+    fn connect(
+        connection: &mut Connection,
+        now: u64,
+        device_id: Option<String>,
+    ) -> Result<IssuedCredentials, AuthError> {
+        let (org_id, account_id): (String, String) = connection
+            .query_row(
+                "SELECT m.org_id, m.account_id FROM org_memberships m
+                 JOIN accounts a ON a.account_id = m.account_id
+                 WHERE a.subject = 'subject-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("one membership");
+        connect_as(connection, &org_id, &account_id, now, device_id)
+    }
+
+    fn connect_as(
+        connection: &mut Connection,
+        org_id: &str,
+        account_id: &str,
+        now: u64,
+        device_id: Option<String>,
+    ) -> Result<IssuedCredentials, AuthError> {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(now);
+        test_support::connect(connection, org_id, account_id, device_id, now)
     }
 
     #[test]
@@ -836,15 +1080,14 @@ mod tests {
     }
 
     #[test]
-    fn exchange_creates_account_device_and_hashed_credentials_for_the_resolved_org() {
+    fn connecting_creates_a_device_and_hashed_credentials_for_the_resolved_org() {
         let mut connection = migrated_connection();
         let org_id = seed(&connection);
         let clock = FixedClock::at(1_000);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
 
         assert!(issued.access_token.starts_with(ACCESS_TOKEN_PREFIX));
         assert!(issued.refresh_secret.starts_with(REFRESH_TOKEN_PREFIX));
-        assert_eq!(issued.username.as_deref(), Some("synthetic-user"));
         assert_eq!(issued.subject, "subject-1");
         assert_eq!(issued.issuer, ISSUER);
         assert_eq!(issued.organisation_id.as_deref(), Some(org_id.as_str()));
@@ -898,153 +1141,22 @@ mod tests {
     }
 
     #[test]
-    fn exchange_resolves_none_one_and_several_memberships() {
-        let mut connection = migrated_connection();
-        let first = seed_org(&connection);
-        let second = seed_org(&connection);
-        let account_id = seed_membership(&connection, &first, "subject-1");
-
-        // One membership resolves automatically.
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("one membership");
-        assert_eq!(issued.organisation_id.as_deref(), Some(first.as_str()));
-
-        // A second membership makes an explicit selection mandatory.
-        seed_membership(&connection, &second, "subject-1");
-        let error = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [8u8; 32],
-                ..input(1_100, None)
-            },
-        )
-        .expect_err("several memberships");
-        match error {
-            AuthError::OrganisationRequired { organisations } => {
-                assert_eq!(organisations.len(), 2);
-                let ids: Vec<&str> = organisations
-                    .iter()
-                    .map(|(org_id, _)| org_id.as_str())
-                    .collect();
-                assert!(ids.contains(&first.as_str()));
-                assert!(ids.contains(&second.as_str()));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-
-        // A selection that is not an active membership is refused like none.
-        let error = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [9u8; 32],
-                organisation_id: Some(Uuid::new_v4().to_string()),
-                ..input(1_200, None)
-            },
-        )
-        .expect_err("foreign selection");
-        assert!(matches!(error, AuthError::OrgMembershipRequired { .. }));
-
-        // An explicit selection pins that organisation.
-        let issued = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [10u8; 32],
-                organisation_id: Some(second.clone()),
-                ..input(1_300, None)
-            },
-        )
-        .expect("selected membership");
-        assert_eq!(issued.organisation_id.as_deref(), Some(second.as_str()));
-
-        // No membership at all carries the verified issuer and subject.
-        let error = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [11u8; 32],
-                subject: "subject-unprovisioned".to_owned(),
-                ..input(1_400, None)
-            },
-        )
-        .expect_err("no membership");
-        assert_eq!(
-            error,
-            AuthError::OrgMembershipRequired {
-                issuer: ISSUER.to_owned(),
-                subject: "subject-unprovisioned".to_owned(),
-            }
-        );
-        assert!(!account_id.is_empty());
-    }
-
-    #[test]
-    fn refuses_a_replay_inside_the_clock_skew_window() {
-        let mut connection = migrated_connection();
-        seed(&connection);
-        let mut first = input(1_000, None);
-        first.id_token_expires_at = 1_000;
-        exchange(&mut connection, &first).expect("first");
-
-        // The token is still accepted by the validator at exp + skew, so its
-        // replay row must survive the cleanup and refuse the second exchange.
-        let mut replay = input(1_030, None);
-        replay.id_token_expires_at = 1_000;
-        assert_eq!(
-            exchange(&mut connection, &replay).unwrap_err(),
-            AuthError::IdTokenReplayed
-        );
-    }
-
-    #[test]
-    fn refuses_a_replayed_id_token_before_writing_credentials() {
-        let mut connection = migrated_connection();
-        seed(&connection);
-        exchange(&mut connection, &input(1_000, None)).expect("first");
-        let error = exchange(&mut connection, &input(1_000, None)).expect_err("replay");
-        assert_eq!(error, AuthError::IdTokenReplayed);
-
-        let refresh_count: i64 = connection
-            .query_row("SELECT count(*) FROM refresh_credentials", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(refresh_count, 1);
-        let account_count: i64 = connection
-            .query_row("SELECT count(*) FROM accounts", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(account_count, 1);
-        let audit_count: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM org_audit WHERE action = 'device_grant'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(audit_count, 1);
-    }
-
-    #[test]
     fn reuses_a_presented_device_only_for_the_same_account_and_not_when_revoked() {
         let mut connection = migrated_connection();
         let org_id = seed(&connection);
-        seed_membership(&connection, &org_id, "subject-2");
-        let first = exchange(&mut connection, &input(1_000, None)).expect("first");
+        let other_account = seed_membership(&connection, &org_id, "subject-2");
+        let first = connect(&mut connection, 1_000, None).expect("first");
 
-        let second = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [8u8; 32],
-                ..input(1_100, Some(first.device_id.clone()))
-            },
-        )
-        .expect("second");
+        let second =
+            connect(&mut connection, 1_100, Some(first.device_id.clone())).expect("second");
         assert_eq!(second.device_id, first.device_id, "same account reuses");
 
-        let other = exchange(
+        let other = connect_as(
             &mut connection,
-            &ExchangeInput {
-                id_token_hash: [9u8; 32],
-                subject: "subject-2".to_owned(),
-                ..input(1_200, Some(first.device_id.clone()))
-            },
+            &org_id,
+            &other_account,
+            1_200,
+            Some(first.device_id.clone()),
         )
         .expect("other account");
         assert_ne!(
@@ -1058,14 +1170,7 @@ mod tests {
                 params![first.device_id],
             )
             .unwrap();
-        let third = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [10u8; 32],
-                ..input(1_300, Some(first.device_id.clone()))
-            },
-        )
-        .expect("third");
+        let third = connect(&mut connection, 1_300, Some(first.device_id.clone())).expect("third");
         assert_ne!(
             third.device_id, first.device_id,
             "revoked device is replaced"
@@ -1076,7 +1181,7 @@ mod tests {
     fn refresh_rotates_and_preserves_the_pinned_organisation() {
         let mut connection = migrated_connection();
         let org_id = seed(&connection);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         let now = std::time::UNIX_EPOCH + Duration::from_secs(1_100);
 
         let rotated = refresh(
@@ -1159,6 +1264,105 @@ mod tests {
     }
 
     #[test]
+    fn a_renewal_whose_answer_was_lost_can_be_repeated() {
+        let mut connection = migrated_connection();
+        seed(&connection);
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
+        let at = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+        let ttl = Duration::from_secs(900);
+        let mut renew = |secret: &str, seconds| {
+            let settled = settled_refresh(&connection, secret, at(seconds)).expect("reader");
+            let result = refresh(&mut connection, secret, at(seconds), ttl, ttl * 9_999);
+            assert_eq!(settled.is_none(), result.is_ok() || settled.is_none());
+            result
+        };
+        let lost = renew(&issued.refresh_secret, 1_100).expect("renewal");
+        let second = renew(&issued.refresh_secret, 1_130).expect("repeated");
+        // The chain goes on from the answer that arrived.
+        let third = renew(&second.refresh_secret, 2_000).expect("next");
+        // Used again after that, it was copied.
+        assert_eq!(
+            renew(&issued.refresh_secret, 2_010).unwrap_err(),
+            AuthError::RefreshReuse
+        );
+        assert!(renew(&third.refresh_secret, 2_020).is_err());
+
+        // Whoever got the answer that seemed lost is found out by using it.
+        let issued = connect(&mut connection, 3_000, None).expect("exchange");
+        let mut renew =
+            |secret: &str, seconds| refresh(&mut connection, secret, at(seconds), ttl, ttl * 9_999);
+        let taken = renew(&issued.refresh_secret, 3_100).expect("renewal");
+        let kept = renew(&issued.refresh_secret, 3_110).expect("repeated");
+        assert!(renew(&taken.refresh_secret, 3_120).is_err());
+        assert!(renew(&kept.refresh_secret, 3_130).is_err());
+
+        // And after an hour it is too late.
+        let issued = connect(&mut connection, 5_000, None).expect("exchange");
+        let mut renew =
+            |secret: &str, seconds| refresh(&mut connection, secret, at(seconds), ttl, ttl * 9_999);
+        renew(&issued.refresh_secret, 5_100).expect("renewal");
+        assert_eq!(
+            renew(&issued.refresh_secret, 8_701).unwrap_err(),
+            AuthError::RefreshReuse
+        );
+        drop(lost);
+    }
+
+    #[test]
+    fn what_ran_out_long_ago_is_removed() {
+        let mut connection = migrated_connection();
+        seed(&connection);
+        let at = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+        let day = 86_400;
+        let (access, refresh_ttl) = (Duration::from_secs(900), Duration::from_secs(3 * day));
+        // This one is never used again. Its secret still says why it ended.
+        connect(&mut connection, 1_000, None).expect("another computer");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
+        let mut secret = issued.refresh_secret.to_string();
+        for renewal in 1..=80 {
+            let next = refresh(
+                &mut connection,
+                &secret,
+                at(1_000 + renewal * day),
+                access,
+                refresh_ttl,
+            )
+            .expect("renewal");
+            secret = next.refresh_secret.to_string();
+        }
+        let count = |sql: &str| -> i64 {
+            connection
+                .query_row(sql, [], |row| row.get(0))
+                .expect("count")
+        };
+        assert!(count("SELECT count(*) FROM access_tokens") <= 3);
+        assert!(count("SELECT count(*) FROM refresh_credentials") <= 7);
+        assert_eq!(
+            count("SELECT count(*) FROM refresh_credentials WHERE consumed_at IS NULL"),
+            2
+        );
+        for (table, which) in [
+            ("access_tokens", ""),
+            (
+                "refresh_credentials",
+                "(consumed_at IS NOT NULL OR key_id IS NOT NULL) AND ",
+            ),
+        ] {
+            let plan: String = connection
+                .query_row(
+                    &format!(
+                        "EXPLAIN QUERY PLAN SELECT rowid FROM {table}
+                         WHERE {which}expires_at < '2026' ORDER BY expires_at"
+                    ),
+                    [],
+                    |row| row.get(3),
+                )
+                .expect("plan");
+            assert!(plan.contains("_by_expiry"), "{plan}");
+        }
+    }
+
+    #[test]
     fn refresh_preserves_the_membership_role_and_kind() {
         let mut connection = migrated_connection();
         let org_id = seed(&connection);
@@ -1169,7 +1373,7 @@ mod tests {
                 params![org_id],
             )
             .unwrap();
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         let now = std::time::UNIX_EPOCH + Duration::from_secs(1_100);
         let rotated = refresh(
             &mut connection,
@@ -1191,7 +1395,7 @@ mod tests {
     fn refresh_rejects_an_expired_grant() {
         let mut connection = migrated_connection();
         seed(&connection);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         let later = std::time::UNIX_EPOCH + Duration::from_secs(1_000 + 2_592_000 + 1);
         let error = refresh(
             &mut connection,
@@ -1209,23 +1413,16 @@ mod tests {
         let mut connection = migrated_connection();
         let first = seed_org(&connection);
         let second = seed_org(&connection);
-        seed_membership(&connection, &first, "subject-1");
+        let account_id = seed_membership(&connection, &first, "subject-1");
         seed_membership(&connection, &second, "subject-1");
-        let issued = exchange(
+        let issued =
+            connect_as(&mut connection, &first, &account_id, 1_000, None).expect("first org");
+        let other = connect_as(
             &mut connection,
-            &ExchangeInput {
-                organisation_id: Some(first.clone()),
-                ..input(1_000, None)
-            },
-        )
-        .expect("exchange");
-        let other = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [8u8; 32],
-                organisation_id: Some(second.clone()),
-                ..input(1_000, None)
-            },
+            &second,
+            &account_id,
+            1_000,
+            Some(issued.device_id.clone()),
         )
         .expect("second org");
 
@@ -1266,7 +1463,7 @@ mod tests {
     fn an_administrator_device_revocation_fails_the_next_request_and_refresh() {
         let mut connection = migrated_connection();
         let org_id = seed(&connection);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         let now = std::time::UNIX_EPOCH + Duration::from_secs(1_100);
         connection
             .execute(
@@ -1300,7 +1497,7 @@ mod tests {
     fn a_disabled_or_removed_membership_is_account_disabled() {
         let mut connection = migrated_connection();
         let org_id = seed(&connection);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         connection
             .execute(
                 "UPDATE org_memberships SET state = 'disabled' WHERE org_id = ?1 AND account_id = ?2",
@@ -1333,7 +1530,7 @@ mod tests {
     fn lookup_reports_unknown_and_expired_access_tokens() {
         let mut connection = migrated_connection();
         seed(&connection);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         let hash = hash_secret(&issued.access_token);
 
         assert!(
@@ -1353,7 +1550,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_exchange_leaves_no_partial_state() {
+    fn a_failed_connection_leaves_no_partial_state() {
         let mut connection = migrated_connection();
         seed(&connection);
         connection
@@ -1362,16 +1559,14 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
             )
             .unwrap();
-        let error = exchange(&mut connection, &input(1_000, None)).expect_err("failed");
+        let error = connect(&mut connection, 1_000, None).expect_err("failed");
         assert_eq!(error, AuthError::Internal);
         for table in [
             "accounts",
             "devices",
             "refresh_credentials",
             "access_tokens",
-            "exchanged_id_tokens",
             "device_org_grants",
-            "org_audit",
         ] {
             let count: i64 = connection
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
@@ -1381,16 +1576,373 @@ mod tests {
             let expected = if table == "accounts" { 1 } else { 0 };
             assert_eq!(count, expected, "{table} after rollback");
         }
+        let unused: bool = connection
+            .query_row("SELECT connected_at IS NULL FROM invites", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(unused, "the link still works after a failure");
     }
 
     #[test]
     fn debug_output_redacts_tokens() {
         let mut connection = migrated_connection();
         seed(&connection);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         let debug = format!("{issued:?}");
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains(&*issued.access_token));
         assert!(!debug.contains(&*issued.refresh_secret));
+    }
+
+    #[test]
+    fn cycle46_repeat_refresh_access_revocation_uses_device_index() {
+        let connection = migrated_connection();
+        let mut stmt = connection
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {REVOKE_REPEAT_ACCESS_TOKENS_SQL}"
+            ))
+            .expect("prepare");
+        let plan = stmt
+            .query_map(
+                params!["2026-01-01T00:00:00Z", "dev-1", "org-1", "grant-1"],
+                |row| row.get::<_, String>(3),
+            )
+            .expect("query plan")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("access_by_device (device_id=? AND org_id=?)")
+                && !plan.contains("SCAN access_tokens"),
+            "REVOKE_REPEAT_ACCESS_TOKENS_SQL must probe access_by_device, got:\n{plan}"
+        );
+    }
+
+    #[test]
+    fn cycle47_reuse_logout_reconnect_and_revoke_end_sessions_leases_and_claims() {
+        let mut connection = migrated_connection();
+        seed(&connection);
+        let now_text = "2026-01-01T00:00:00Z";
+        let expires_text = "2026-01-01T00:05:00Z";
+        let channel_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let msg_id = Uuid::new_v4().to_string();
+        let event_id = Uuid::new_v4().to_string();
+
+        let issued = connect(&mut connection, 1_767_225_600, None).expect("exchange");
+        let org_id = issued.organisation_id.clone().unwrap();
+        connection
+            .execute(
+                "INSERT INTO channels (channel_id, org_id, name, state, head_seq, created_at)
+                 VALUES (?1, ?2, 'ops', 'open', 0, ?3)",
+                params![&channel_id, &org_id, now_text],
+            )
+            .expect("channel");
+        connection
+            .execute(
+                "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4)",
+                params![&agent_id, &channel_id, &issued.account_id, now_text],
+            )
+            .expect("agent");
+        connection
+            .execute(
+                "INSERT INTO events (event_id, channel_id, seq, kind, created_at, payload)
+                 VALUES (?1, ?2, 1, 'message_published', ?3, '{}')",
+                params![&event_id, &channel_id, now_text],
+            )
+            .expect("event");
+        connection
+            .execute(
+                "UPDATE channels SET head_seq = 1 WHERE channel_id = ?1",
+                params![&channel_id],
+            )
+            .expect("head_seq");
+        connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, ?3, 'question', 1, 'subj', 'hi', ?4)",
+                params![&channel_id, &msg_id, &agent_id, now_text],
+            )
+            .expect("msg");
+
+        let seed_open = |conn: &Connection, device_id: &str| -> (String, String, String, String) {
+            let sid = Uuid::new_v4().to_string();
+            let lid = Uuid::new_v4().to_string();
+            let cid = Uuid::new_v4().to_string();
+            let eid = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO agent_sessions
+                 (session_id, org_id, channel_id, account_id, agent_id, device_id,
+                  hostname_label, tool_label, started_at, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'dev-host', 'cli', ?7, ?7)",
+                params![
+                    &sid,
+                    &org_id,
+                    &channel_id,
+                    &issued.account_id,
+                    &agent_id,
+                    device_id,
+                    now_text
+                ],
+            )
+            .expect("session");
+            conn.execute(
+                "INSERT INTO coordinator_leases
+                 (channel_id, lease_id, holder_agent_id, session_id, device_id,
+                  fencing, granted_at, expires_at, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, 'active')",
+                params![
+                    &channel_id,
+                    &lid,
+                    &agent_id,
+                    &sid,
+                    device_id,
+                    now_text,
+                    expires_text
+                ],
+            )
+            .expect("lease");
+            conn.execute(
+                "INSERT INTO claims
+                 (channel_id, message_id, lease_id, holder_agent_id, session_id, device_id,
+                  fencing, state, granted_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'active', ?7, ?8)",
+                params![
+                    &channel_id,
+                    &msg_id,
+                    &cid,
+                    &agent_id,
+                    &sid,
+                    device_id,
+                    now_text,
+                    expires_text
+                ],
+            )
+            .expect("claim");
+            conn.execute(
+                "INSERT INTO claim_effects
+                 (channel_id, effect_id, message_id, lease_id, fencing, holder_agent_id,
+                  effect_ref, phase, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, 'ext-1', 'started', ?6, ?6)",
+                params![&channel_id, &eid, &msg_id, &cid, &agent_id, now_text],
+            )
+            .expect("effect");
+            (sid, lid, cid, eid)
+        };
+        let assert_all_ended =
+            |conn: &Connection, sid: &str, lid: &str, cid: &str, eid: &str, label: &str| {
+                let revoked: Option<String> = conn
+                    .query_row(
+                        "SELECT revoked_at FROM agent_sessions WHERE session_id = ?1",
+                        params![sid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(revoked.is_some(), "{label}: agent_session must be revoked");
+                let lease_state: String = conn
+                    .query_row(
+                        "SELECT state FROM coordinator_leases WHERE lease_id = ?1",
+                        params![lid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_ne!(lease_state, "active", "{label}: coordinator_lease must end");
+                let claim_state: String = conn
+                    .query_row(
+                        "SELECT state FROM claims WHERE lease_id = ?1",
+                        params![cid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_ne!(claim_state, "active", "{label}: claim must end");
+                let effect_phase: String = conn
+                    .query_row(
+                        "SELECT phase FROM claim_effects WHERE effect_id = ?1",
+                        params![eid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    effect_phase, "uncertain",
+                    "{label}: started effect must become uncertain"
+                );
+            };
+
+        // 1. Refresh-token reuse revokes open session, lease, claim, and promotes effect.
+        let at_sec = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let access_ttl = Duration::from_secs(900);
+        let refresh_ttl = Duration::from_secs(86_400);
+        let rotated = refresh(
+            &mut connection,
+            &issued.refresh_secret,
+            at_sec(1_767_225_610),
+            access_ttl,
+            refresh_ttl,
+        )
+        .expect("rotate");
+        // Mark the replacement credential arrived so replay is treated as reuse, not lost-response repeat.
+        let _ = lookup_context(
+            &connection,
+            &hash_secret(&rotated.access_token),
+            at_sec(1_767_225_615),
+        )
+        .expect("lookup");
+        let (sid, lid, cid, eid) = seed_open(&connection, &issued.device_id);
+        let reuse = refresh(
+            &mut connection,
+            &issued.refresh_secret,
+            at_sec(1_767_225_620),
+            access_ttl,
+            refresh_ttl,
+        );
+        assert_eq!(reuse.err(), Some(AuthError::RefreshReuse));
+        assert_all_ended(&connection, &sid, &lid, &cid, &eid, "refresh_reuse");
+
+        // 2. revoke_device_transaction even on an already-revoked grant ends lingering sessions.
+        let (sid2, lid2, cid2, eid2) = seed_open(&connection, &issued.device_id);
+        {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            crate::server::tenancy::revoke_device_transaction(
+                &tx,
+                &org_id,
+                &issued.device_id,
+                Some(&issued.account_id),
+                "2026-01-01T00:01:00Z",
+            )
+            .expect("idempotent revoke");
+            tx.commit().unwrap();
+        }
+        assert_all_ended(
+            &connection,
+            &sid2,
+            &lid2,
+            &cid2,
+            &eid2,
+            "already_revoked_device",
+        );
+
+        // 3. logout ends open session/lease/claim, and settled_logout does not
+        //    short-circuit while an open agent session remains.
+        let reconnected = connect(
+            &mut connection,
+            1_767_225_700,
+            Some(issued.device_id.clone()),
+        )
+        .expect("reconnect");
+        let (sid3, lid3, cid3, eid3) = seed_open(&connection, &reconnected.device_id);
+        // Simulate credentials already revoked while an open agent session remains.
+        connection
+            .execute(
+                "UPDATE refresh_credentials SET revoked_at = ?1 WHERE device_id = ?2",
+                params!["2026-01-01T00:02:00Z", &reconnected.device_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE access_tokens SET revoked_at = ?1 WHERE device_id = ?2",
+                params!["2026-01-01T00:02:00Z", &reconnected.device_id],
+            )
+            .unwrap();
+        assert!(
+            settled_logout(
+                &connection,
+                &reconnected.refresh_secret,
+                at_sec(1_767_225_710)
+            )
+            .expect("settled_logout")
+            .is_none(),
+            "settled_logout must not short-circuit while an open agent session remains"
+        );
+        logout(
+            &mut connection,
+            &reconnected.refresh_secret,
+            at_sec(1_767_225_710),
+        )
+        .expect("logout");
+        assert_all_ended(&connection, &sid3, &lid3, &cid3, &eid3, "logout");
+
+        // 4. forget_device_credentials (invite reconnect) ends open session/lease/claim.
+        let (sid4, lid4, cid4, eid4) = seed_open(&connection, &reconnected.device_id);
+        {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            forget_device_credentials(&tx, &reconnected.device_id, &org_id, "2026-01-01T00:03:00Z")
+                .expect("forget");
+            tx.commit().unwrap();
+        }
+        assert_all_ended(
+            &connection,
+            &sid4,
+            &lid4,
+            &cid4,
+            &eid4,
+            "forget_device_credentials",
+        );
+    }
+
+    #[test]
+    fn cycle47_device_org_grants_and_has_credentials_plans() {
+        let connection = migrated_connection();
+        let plan_for = |sql: &str, params_vec: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare");
+            stmt.query_map(
+                rusqlite::params_from_iter(params_vec.iter().copied()),
+                |row| row.get::<_, String>(3),
+            )
+            .expect("plan")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+
+        let hash = [0u8; 32];
+        let hash_slice = hash.as_slice();
+        let lookup_plan = plan_for(
+            "SELECT t.account_id, g.state
+             FROM access_tokens t
+             JOIN devices d ON d.device_id = t.device_id
+             JOIN organisations o ON o.org_id = t.org_id
+             LEFT JOIN org_memberships m ON m.org_id = t.org_id AND m.account_id = t.account_id
+             LEFT JOIN device_org_grants g ON g.device_id = t.device_id AND g.org_id = t.org_id
+             WHERE t.token_hash = ?1",
+            &[&hash_slice],
+        );
+        assert!(
+            lookup_plan.contains("device_org_grants_by_device")
+                && !lookup_plan.contains("device_org_grants_by_org"),
+            "lookup_context must probe device_org_grants_by_device:\n{lookup_plan}"
+        );
+
+        let dev = "dev-1";
+        let org = "org-1";
+        let creds_plan = plan_for(
+            "SELECT EXISTS(SELECT 1 FROM refresh_credentials
+                           WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM access_tokens
+                           WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM web_sessions
+                           WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM web_links WHERE device_id = ?1 AND org_id = ?2)
+                 OR EXISTS(SELECT 1 FROM agent_sessions
+                           WHERE org_id = ?2 AND device_id = ?1
+                             AND ended_at IS NULL AND revoked_at IS NULL)",
+            &[&dev, &org],
+        );
+        assert!(
+            creds_plan.contains("web_links_by_device")
+                && creds_plan.contains("agent_sessions_open_by_device")
+                && !creds_plan.contains("SCAN web_links")
+                && !creds_plan.contains("SCAN agent_sessions"),
+            "has_credentials must use schema 25 indexes:\n{creds_plan}"
+        );
     }
 }

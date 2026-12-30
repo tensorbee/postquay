@@ -1,0 +1,360 @@
+{
+ "checks_run": [
+  "Static code review only; no commands, builds, unit tests, browser tests, or interactive TUI sessions could be executed because the review sandbox is read-only with no shell or network access. Reviewed recorded check outputs in review-context/evidence.md."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "web/src/main.tsx",
+   "note": "Read in full; verified routing, CSP nonce setup, cross-tab identity switching (SIGNED_OUT/IDENTITY_CHANGED/focus/visibility), view-only banner, and /sign-in link handling."
+  },
+  {
+   "depth": "full",
+   "module": "web/src/lib/ (api.ts, session.ts, live.ts, threads.ts, router.ts, approvals.ts, passkeys.ts, utils.ts, clipboard.ts, and *.test.ts)",
+   "note": "Read all library files and unit tests in full; verified CSRF cookie precedence, tracked() status-204 guard, SSE lifecycle and reconnect status, thread grouping/subject derivation, and clipboard fallback."
+  },
+  {
+   "depth": "full",
+   "module": "web/src/pages/ (channels.tsx, welcome.tsx, people.tsx, computers.tsx, settings.tsx, approve.tsx, pages.test.tsx)",
+   "note": "Read all pages and jsdom/axe-core page tests in full; found missing h1 on Channels initial load-error branch (WT3-05)."
+  },
+  {
+   "depth": "full",
+   "module": "web/src/components/ (layout.tsx, link.tsx, copy.tsx, password.tsx, logo.tsx, ui/button.tsx, ui/dialog.tsx, ui/field.tsx, ui/menu.tsx)",
+   "note": "Read all shared and UI primitive components in full; verified focus trapping, aria-describedby handling, keyboard menu behavior, and styling tokens in web/src/app.css."
+  },
+  {
+   "depth": "full",
+   "module": "web/package.json, web/vite.config.ts, web/index.html, web/dist/index.html",
+   "note": "Read in full; verified fontLicence apply:'build' and embedded asset wiring. Did not inspect minified JS/CSS bundle bodies in web/dist/assets/."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/web/ (mod.rs, api.rs, sessions.rs, passwords.rs, passkeys.rs)",
+   "note": "Read all five modules and inline tests in full; verified headers/CSP/Cache-Control middleware, session cookies, Argon2/lockout/timing protections, passkey origin checks, SSE/live stream, and web API routes."
+  },
+  {
+   "depth": "full",
+   "module": "src/tui.rs",
+   "note": "Read all 9,346 lines in full including unit tests; found WT3-01 (HistoryPolicy local vs remote channel_id phrase mismatch), WT3-02 (Esc during in-flight History F preview still runs HistoryApply), and WT3-03 (UpdateApply/RollbackApply bypass too_small gate)."
+  },
+  {
+   "depth": "full",
+   "module": "src/ui.rs",
+   "note": "Read all 2,936 lines in full; verified responsive layouts, popup/summary line-count sizing, help overlay fit at 64x20, plain/no-color rendering, and found WT3-04 (Detach view falsely says no journal write)."
+  },
+  {
+   "depth": "full",
+   "module": "src/terminal.rs and src/model.rs",
+   "note": "Read both files in full; verified raw-mode/alternate-screen teardown, signal handling, and demo sandbox isolation."
+  },
+  {
+   "depth": "partial",
+   "module": "docs/guide/ (index.html, operator-reference.html) and tests/guide.rs",
+   "note": "Read operator-reference.html and tests/guide.rs in full, and text sections of index.html skipping large inline SVG/base64 image payloads; verified schema numbers (local 20, server 18), password docs, and CLI drift checks."
+  },
+  {
+   "depth": "partial",
+   "module": "Cross-module paths (src/server/routes/uploads.rs, uploads.rs, stream.rs, http.rs, db.rs, people.rs, tenancy.rs, retention.rs, src/bindings.rs, src/retention.rs, src/snapshot.rs, tests/web.rs, tests/tui_coordination.rs, docs/hld/17-keys-and-web-app.md, docs/release/*)",
+   "note": "Read targeted execution paths and tests in full where referenced by web/TUI flows; did not read unrelated server/CLI/daemon modules outside the 7-web-tui area."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-015",
+   "note": "Verified fixed: download_attachment passes WebSession::session_hash to download_stream -> uploads::recheck_stream -> sessions::lookup_hash every 16 MiB or 30 s."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-020",
+   "note": "Verified fixed: per-page useTitle, clipboard HTTP fallback with clipboard.test.ts, mobile focus management in channels.tsx, keyboard-scrollable Conversation region (tabIndex={0}), and --color-quiet contrast #696264."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-023",
+   "note": "Verified fixed: web/vite.config.ts fontLicence plugin sets apply: 'build'."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-025",
+   "note": "Verified fixed: src/server/web/passwords.rs bounds Argon2 hashing/verification concurrency via semaphore and runs in spawn_blocking."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-027",
+   "note": "Verified fixed: src/server/web/passwords.rs performs dummy hash verification on unknown accounts and keys lockouts safely."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-033",
+   "note": "Verified fixed: session.ts tracks held CSRF token per tab, api.ts sends it and rejects stale-identity requests, and main.tsx resets state on IDENTITY_CHANGED."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-036",
+   "note": "Verified fixed: api.ts isWithdrawn clears cached data on not_found/forbidden; Channels removes withdrawn channels and ChannelView notifies parent via onListChanged on withdrawn detail."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-037",
+   "note": "Verified fixed: sessions.rs/passwords.rs invalidate other browser sessions on password change/reset and revoke sessions on disable/removal."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-038",
+   "note": "Verified fixed: sessions.rs enforces fresh strong auth and CSRF checks for sensitive web mutations."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-059",
+   "note": "Verified fixed: docs/guide/index.html documents passwords and passkeys accurately."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-060",
+   "note": "Verified fixed: web/src/lib/threads.ts picks subject from non-status or root message (message.kind !== 'status' || message.message_id === id), tested in threads.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "WT-01",
+   "note": "Partially fixed: is_mutation() covers HistoryApply, HistoryCancel, WakeDisable, Detach and submit_action() calls block_for(). However, UpdateApply and RollbackApply still bypass self.too_small (< 60x16); reported as WT3-03."
+  },
+  {
+   "depth": "full",
+   "module": "WT-02",
+   "note": "Verified fixed: GET /web/api/state reads runtime.public_origin().await from DB server_settings; covered by tests/web.rs::the_web_app_knows_an_address_that_was_set_later."
+  },
+  {
+   "depth": "full",
+   "module": "WT-03",
+   "note": "Verified fixed: TUI StartChannel, StopChannel, and Bind include profile: Option<String> from selected_channel(); tested by channel_actions_name_the_profile_of_the_selected_channel."
+  },
+  {
+   "depth": "full",
+   "module": "WT-04",
+   "note": "Verified fixed: LiveView::Departure triggers CoordinationRead, renders 'No successor' followed by transfer_targets(), and indexes selected_successor() via selection.checked_sub(1); tested in src/tui.rs and tests/tui_coordination.rs."
+  },
+  {
+   "depth": "full",
+   "module": "WT-05",
+   "note": "Verified fixed: /web/api/channels/{id}/messages supports thread_id and returns retention_revision; channels.tsx fetches missing thread roots via threadsWithoutStart and reloads full window only when retention_revision changes."
+  },
+  {
+   "depth": "full",
+   "module": "WT-06",
+   "note": "Verified fixed: src/server/db.rs Readers pool reuses read-only connections and closes on shutdown (tested by a_reader_is_used_again_until_the_server_stops); StreamHub caps streams per account at MAX_STREAMS_PER_ACCOUNT = 100 (tested by one_account_cannot_hold_every_connection)."
+  },
+  {
+   "depth": "full",
+   "module": "WT-07",
+   "note": "Verified fixed: show_roster intercepts all keys in LiveState::handle_key before other bindings; tested by the_open_roster_takes_every_key."
+  },
+  {
+   "depth": "full",
+   "module": "WT-08",
+   "note": "Verified fixed: live_sidebar in src/ui.rs uses full inner height and keeps both rows of the selected channel visible."
+  },
+  {
+   "depth": "full",
+   "module": "WT-09",
+   "note": "Verified fixed: draw_popup sizes popups from wrapped Paragraph::line_count(inside.width); tested by windows_and_the_channel_summary_make_room_for_wrapped_lines."
+  },
+  {
+   "depth": "full",
+   "module": "WT-10",
+   "note": "Verified fixed: Setup returns to step -1 on invite_not_found and clears stale errors on transitions."
+  },
+  {
+   "depth": "full",
+   "module": "WT-11",
+   "note": "Mostly fixed: live.ts starts in 'Connecting', dialog.tsx omits aria-describedby when absent, and ChannelView/empty/withdrawn states render h1 headings. One gap remains on the Channels list.error branch (WT3-05)."
+  },
+  {
+   "depth": "full",
+   "module": "WT-12",
+   "note": "Verified fixed: routes/uploads.rs::download_attachment sets Content-Disposition: attachment (with sanitized filename and filename*=UTF-8''...) and X-Content-Type-Options: nosniff; tested in routes/uploads.rs and tests/server_uploads.rs."
+  },
+  {
+   "depth": "full",
+   "module": "WT-13",
+   "note": "Verified fixed: History view footer distinguishes local F from server T, and Enter in Channels switches pane to Pane::Detail."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-01",
+   "note": "Verified fixed: session.ts::tracked() updates held only when answer.status === 204, and open_link returns 200 { signed_in: false } when retaining an existing strong session; tested in session.test.ts and tests/web.rs."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-02",
+   "note": "Verified fixed: draw_popup wraps and sizes roster, form, and coord_form dynamically via Paragraph::line_count(inside.width); tested in src/tui.rs."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-03",
+   "note": "Verified fixed: live_detail computes summary_height from wrapped live_summary.line_count(inside.width) and places truncation notices before bindings; tested in src/tui.rs."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-04",
+   "note": "Verified fixed: OperatorAction::Leave hides the channel and schedules no re-read; tested by a_channel_that_was_left_goes_and_the_notice_stays."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-05",
+   "note": "Verified fixed: src/server/web/mod.rs layers common_headers and Cache-Control: no-store across all web API/live routes and sets no-store/no-cache on HTML/assets; tested by no_cache_keeps_what_the_web_app_was_told."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-06",
+   "note": "Verified fixed: session.ts::current() checks __Host-postquay-csrf before postquay-csrf; tested in session.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-07",
+   "note": "Verified fixed: People, Computers, and Settings clear useAction errors when opening/closing dialogs; tested in pages.test.tsx."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-08",
+   "note": "Verified fixed: channels.tsx tracks loaded ref so follow() retries load(id) from from.current after initial load failure; tested in pages.test.tsx."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-09",
+   "note": "Verified fixed: docs/guide/index.html and docs/guide/operator-reference.html consistently report local schema 20 and server schema 18."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-08",
+   "note": "Verified fixed: StreamHub::open bounds per-account connections (MAX_STREAMS_PER_ACCOUNT = 100), live() caches hidden channel IDs and sleeps until REAUTH_INTERVAL (30 s), and slow readers are bounded by mpsc::channel(4) + SEND_TIMEOUT."
+  },
+  {
+   "depth": "full",
+   "module": "4SS2-001",
+   "note": "Verified fixed: src/server/web/passwords.rs lockout/hash handling and unit tests verified."
+  },
+  {
+   "depth": "full",
+   "module": "4SS2-004",
+   "note": "Verified fixed alongside WT2-05 via the web router map_response header layer in src/server/web/mod.rs."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-006",
+   "note": "Verified fixed alongside WT-06 via Readers connection pool in src/server/db.rs."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-009",
+   "note": "Verified fixed: web/src/pages/pages.test.tsx renders pages in jsdom with axe-core checks, and scripts/verify.py runs npm test and checks web/dist drift."
+  }
+ ],
+ "findings": [
+  {
+   "category": "Functional correctness / UI-UX",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/bindings.rs:1392-1400 (pending_remote_channel) and 1595-1607 (adopt_remote_channel), each remote channel on a client gets a fresh local UUIDv4 in channels.channel_id while the server's channel UUID is stored in channels.remote_channel_id. In src/tui.rs:4202-4204, open_view(LiveView::History) stores selected.id (the local channel_id) in history_target.0. In src/tui.rs:4729-4825, open_history_policy_form sets CoordForm.channel_id to that local channel_id and stores only server_channel (name) in CoordFormKind::HistoryPolicy, ignoring both selected.remote_channel_id and the server channel_id returned by server::retention::policy_status (src/server/retention.rs:3846). CoordForm::history_policy_phrase (src/tui.rs:2079-2100) then computes `POLICY {server_channel} {self.channel_id[..8]} {days|REVOKE}` using the local ID, src/ui.rs:1998-2002 displays it, and submit_coord_form (src/tui.rs:5545-5552) refuses submission unless the operator types that local-ID phrase. When submitted, server::retention::policy_change (src/server/retention.rs:3284-3294, 3473-3476, 3521-3524, 3558-3561) compares input.confirm against `policy_phrase(&channel.name, &channel.channel_id, ...)` using the server's UUID (remote_channel_id[..8]) and rejects it with confirmation_required. The unit test a_server_policy_form_shows_the_exact_phrase_and_updates_an_existing_grant (src/tui.rs:7830-7838) masked this bug by overwriting channel.id to match remote_channel_id.",
+   "id": "WT3-01",
+   "impact": "Operators cannot grant, update, or revoke a standing server retention policy from the TUI (Z -> S -> G) on any real remote channel: typing the displayed local-ID phrase is rejected by the server with confirmation_required, and typing the real server-ID phrase is rejected locally by the TUI form.",
+   "location": "src/tui.rs:2079-2100 (CoordForm::history_policy_phrase), src/tui.rs:4202-4204 (LiveState::open_view), src/tui.rs:4729-4825 (LiveState::open_history_policy_form), src/tui.rs:5545-5552 (LiveState::submit_coord_form)",
+   "recommendation": "Carry the server channel ID (from HistoryPolicyView's `channel_id` returned by `policy_status`, falling back to `selected_channel().remote_channel_id`) inside `CoordFormKind::HistoryPolicy { server_channel, server_channel_id }` while keeping `CoordForm.channel_id` as the local ID for `pinned_channel_error`. Compute `history_policy_phrase()` from `server_channel_id.get(..8)`. Update the unit test to use distinct local `channel.id` and `remote_channel_id` values and assert the phrase uses `remote_channel_id[..8]`.",
+   "regression_risk": "low",
+   "reproduction": "1. Create or join a remote channel so local channels.channel_id differs from channels.remote_channel_id (always true in production). 2. Open `postquay tui`, select the remote channel, press `Z` (History), then `S` (server), then `G` (Policy). 3. Observe the displayed phrase `POLICY <name> <local_id8> 90`. 4. Type that phrase and press Enter: the server rejects the request with `confirmation_required`. 5. Attempt instead to type `POLICY <name> <remote_id8> 90`: the TUI form rejects it locally with `Type POLICY <name> <local_id8> 90 exactly to confirm.`.",
+   "root_cause": "CoordForm.channel_id holds the local journal UUID for snapshot pinning, and history_policy_phrase() reused it instead of the server's remote_channel_id.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "TUI server retention policy form builds and enforces confirmation phrase using local channel_id instead of server remote_channel_id",
+   "tradeoffs": "Minimal struct field addition; preserves local-ID channel pinning while aligning the typed confirmation phrase with the server's authoritative S8-R3 check.",
+   "verification": "Add a unit test in src/tui.rs with distinct channel.id and remote_channel_id (and a HistoryPolicyStatus response with the server channel_id) verifying history_policy_phrase() matches server::retention::policy_phrase(), plus an end-to-end test in tests/tui_coordination.rs or retention tests granting/updating/revoking a server policy via the TUI phrase."
+  },
+  {
+   "category": "UI/UX / Safety / State machine",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "Pressing `F` in LiveView::History (src/tui.rs:4377-4399) sets `self.history_apply_after_preview = true` and submits `OperatorAction::HistoryPreview { scope: \"local\", .. }` to ActionWorker. Pressing `Esc` while that preview is in flight runs `LiveState::handle_view_key` (src/tui.rs:4274-4299), which sets `self.view = LiveView::Channels`, clears `history` and `history_target`, and displays `\"Closed \u00b7 no changes\"`, but does NOT clear `history_apply_after_preview`, `history_trim_after_preview`, `history_loading`, or `lifecycle_loading`. When ActionWorker delivers the completed `HistoryPreview`, `apply_action` (src/tui.rs:3525-3565) never checks `self.view == LiveView::History`; seeing `history_apply_after_preview == true` and `preview.scope == \"local\"`, it queues `self.pending_action = Some(OperatorAction::HistoryApply { preview_id })`, and `run()` (src/tui.rs:6370-6381) immediately executes it via `submit_action`. Similarly, `JoinPreview` (src/tui.rs:3442-3459), `LifecyclePreview` (src/tui.rs:3491-3510), `UpdateCheck` (src/tui.rs:3769-3798), and `RollbackPreview` (src/tui.rs:3808-3829) do not check `self.view` before opening confirmation dialogs (whereas `TransitionPreview` and `LeavePreview` at src/tui.rs:3403-3410 explicitly check `self.view == LiveView::Departure` / `LiveView::Transfer`).",
+   "id": "WT3-02",
+   "impact": "Cancelling the History screen with `Esc` after pressing `F` tells the operator `\"Closed \u00b7 no changes\"` while silently proceeding to evict local message bodies and cached attachments once the in-flight preview finishes. For the other preview actions, cancelling with `Esc` still pops up stale confirmation modals on top of the main Channels screen.",
+   "location": "src/tui.rs:4274-4299 (LiveState::handle_view_key KeyCode::Esc), src/tui.rs:3525-3565 (LiveState::apply_action OperatorAction::HistoryPreview), src/tui.rs:3442-3459, 3491-3510, 3769-3829",
+   "recommendation": "In `handle_view_key(KeyCode::Esc)`, reset `history_apply_after_preview = false`, `history_trim_after_preview = false`, `history_loading = false`, and `lifecycle_loading = false`, and clear `pending_action = None`. In `apply_action`, guard `HistoryPreview`, `LifecyclePreview`, `JoinPreview`, `UpdateCheck`, and `RollbackPreview` so late responses arriving after the operator left that view (or switched target/scope) are ignored without queuing follow-up mutations or opening confirmation dialogs.",
+   "regression_risk": "low",
+   "reproduction": "1. Open `postquay tui` on a remote channel with eligible local history. 2. Press `Z` (History), wait for the initial preview, then press `F` (starts a fresh local `HistoryPreview` with `history_apply_after_preview = true`). 3. Before the daemon responds to `HistoryPreview`, press `Esc`. The TUI returns to `LiveView::Channels` and shows `\"Closed \u00b7 no changes\"`. 4. When `HistoryPreview` completes, `apply_action` queues `OperatorAction::HistoryApply { preview_id }` and `run()` immediately executes it, evicting local history despite cancellation.",
+   "root_cause": "Cancellation via `Esc` omitted resetting the deferred-apply flags (`history_apply_after_preview`, `history_trim_after_preview`) and `apply_action` did not verify that the view that initiated an asynchronous preview is still active when the reply arrives.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Pressing Esc in TUI History view during an in-flight local preview (F) still deletes local history when the preview completes",
+   "tradeoffs": "No UX downside; if the user intentionally closes a view, in-flight previews should never mutate state or reopen popups.",
+   "verification": "Add unit tests in src/tui.rs simulating `F` -> `Esc` -> `apply_action(HistoryPreview, ok)` asserting `pending_action.is_none()` and `coord_form.is_none()`, and similarly for `LifecyclePreview`, `JoinPreview`, `UpdateCheck`, and `RollbackPreview` arriving after `Esc`."
+  },
+  {
+   "category": "UI/UX / Safety (incomplete WT-01 fix)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/tui.rs:3126-3137, `LiveState::block_for` gates `OperatorAction::UpdateApply` and `OperatorAction::RollbackApply` using only `self.settling_block()` (omitting `self.too_small`), and `submit_coord_form` for `CoordFormKind::UpdateConfirm` (src/tui.rs:5624) and `CoordFormKind::RollbackConfirm` (src/tui.rs:5652) likewise checks only `self.settling_block()`. Meanwhile `ui::draw_live` (src/ui.rs:199-227) hides the entire live UI and confirmation dialog whenever width < 64 or height < 20 and displays `\"Mutations stay blocked below 60x16.\"`. Because `too_small` is not checked for these two actions, shrinking the terminal below 60\u00d716 while `UpdateConfirm` or `RollbackConfirm` is open still allows typing `UPDATE` or `ROLLBACK` and pressing Enter to trigger binary replacement/rollback blindly.",
+   "id": "WT3-03",
+   "impact": "Violates the documented and on-screen `< 60\u00d716` mutation safety gate (S11-R5) for self-update and rollback, allowing blind destructive binary changes when the confirmation prompt and details are not rendered.",
+   "location": "src/tui.rs:3126-3137 (LiveState::block_for), src/tui.rs:5606-5660 (LiveState::submit_coord_form), src/ui.rs:199-227 (draw_live)",
+   "recommendation": "Check `if self.too_small { return Some(\"Resize to 60\u00d716+ before changing local state.\"); }` inside `block_for` (and in `submit_coord_form` for `UpdateConfirm` and `RollbackConfirm`) while still allowing `UpdateApply`/`RollbackApply` when `!self.connected` or `overflow_reason.is_some()` so offline rollback continues to work.",
+   "regression_risk": "low",
+   "reproduction": "1. Open `postquay tui` in a >= 64\u00d720 terminal, press `,` (Updates), press `U` or `B` so `UpdateConfirm` or `RollbackConfirm` opens. 2. Resize the terminal below 60\u00d716 (`state.too_small = true`); `draw_live` hides the modal and displays `\"Mutations stay blocked below 60x16.\"`. 3. Type `UPDATE` (or `ROLLBACK`) and press Enter: `submit_coord_form` and `block_for` both pass and submit `OperatorAction::UpdateApply` (or `RollbackApply`).",
+   "root_cause": "WT-01 carved out `UpdateApply` and `RollbackApply` from `mutation_block()` so rollback can run while the local service is down, but routing them directly to `settling_block()` also dropped the `too_small` check.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "TUI UpdateApply and RollbackApply bypass the < 60x16 too_small mutation gate (incomplete WT-01 fix)",
+   "tradeoffs": "Preserves offline rollback while restoring the `< 60\u00d716` mutation safety invariant uniformly across all TUI mutations.",
+   "verification": "Extend `every_change_waits_for_a_settled_view` in src/tui.rs to assert `state.too_small = true` blocks both `UpdateApply` and `RollbackApply` in `block_for` and `submit_coord_form`, while `!state.connected` still permits `RollbackApply` at >= 60\u00d716."
+  },
+  {
+   "category": "UI/UX / Contract accuracy",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/ui.rs:519-522 (`view_keys` for `LiveView::Detach`) and src/ui.rs:1098-1100 (`view_detach`), the TUI tells the operator `\"Local only \u00b7 no server call and no journal write\"` and `\"Type DETACH in the confirmation \u00b7 no server call and no journal write.\"`. However, confirming `DETACH` dispatches `OperatorAction::Detach` (src/tui.rs:6178-6182) -> `service::channel_detach` -> `bindings::detach` (src/bindings.rs:372-463), which executes a `BEGIN IMMEDIATE` SQLite transaction deleting all rows from `bindings` for the channel and updating `channels` (`desired_state = 'stopped'`, `observed_state = 'detached'`, `detached_at = now`). Only opening the `L` preview screen avoids a journal write (as noted on `DetachView` at src/tui.rs:1244).",
+   "id": "WT3-04",
+   "impact": "Misleads operators into believing confirming `DETACH` makes no persistent local journal changes, when it actually deletes all local workspace bindings for the channel and marks it durably detached.",
+   "location": "src/ui.rs:519-522 (view_keys), src/ui.rs:1098-1100 (view_detach)",
+   "recommendation": "Update the `LiveView::Detach` footer and card copy to accurately describe the action (e.g., `\"Local only \u00b7 no server call \u00b7 removes local bindings and marks channel detached\"`).",
+   "regression_risk": "low",
+   "reproduction": "Open `postquay tui`, select a remote channel, and press `L` to open the Detach view. Both the card body and footer claim `\"no server call and no journal write\"` for typing `DETACH`, which contradicts `bindings::detach`.",
+   "root_cause": "The preview-only guarantee from `DetachView` was carried over verbatim into the confirmation instructions after `L` was wired to durable `OperatorAction::Detach`.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "TUI Detach view (L) falsely claims 'no journal write' even though confirming DETACH mutates the local SQLite journal",
+   "tradeoffs": "Copy-only change; check any UI text assertions in src/tui.rs or tests/tui_coordination.rs if they match the old string.",
+   "verification": "Render `LiveView::Detach` in a unit test and verify the copy states local-only / no server call without claiming no journal write."
+  },
+  {
+   "category": "Accessibility / WCAG 2.2 AA (partial WT-11 gap)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In web/src/pages/channels.tsx:183-189, when `list.error && !channels` is true, `Channels` returns `<div className=\"p-5 md:p-10\"><Problem>{list.error}</Problem></div>` with no `<h1>`. `Frame` (web/src/components/layout.tsx) renders `<header>` and `<main>` without a page `<h1>`, delegating the top-level heading to each page. While WT-11 added `<h1 className=\"sr-only\">` to `ChannelView` (line 271) and `<h1>` to the empty (line 194) and withdrawn (line 206) branches, the list-error branch was missed.",
+   "id": "WT3-05",
+   "impact": "When loading `/channels` fails, the rendered document inside `<main>` has no `<h1>` heading, degrading screen-reader landmark/heading navigation and failing the axe `page-has-heading-one` expectation on that error state.",
+   "location": "web/src/pages/channels.tsx:183-189 (Channels)",
+   "recommendation": "Render `<Page title=\"Channels\"><Problem>{list.error}</Problem></Page>` (or include an `<h1>` heading above `<Problem>`) in the `list.error && !channels` branch of `Channels`.",
+   "regression_risk": "low",
+   "reproduction": "Sign in to the web app, navigate to `/` while `GET /web/api/channels` returns 500 or fails due to network error, and inspect the DOM: `<main>` contains only `<p role=\"alert\">` with no `<h1>`.",
+   "root_cause": "The error branch of `Channels` was skipped when adding `<h1>` headings to the other three return branches in WT-11, and `pages.test.tsx` does not exercise the `/channels` list-error branch with axe-core.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "Web Channels initial load-error state omits an h1 heading (partial WT-11 gap)",
+   "tradeoffs": "None; aligns the error branch with the other `Channels` states and `Page` views.",
+   "verification": "Add a test case in web/src/pages/pages.test.tsx where `/channels` fails and assert both an `<h1>` heading is rendered and `axe` reports zero violations."
+  }
+ ],
+ "limitations": [
+  "The review sandbox is strictly read-only with no shell, build, network, browser, or PTY execution. I could not run cargo test, npm test, axe-core, live browser workflows, or interactive terminal sessions; all findings and fix verifications are based on full static code inspection and review of recorded test/evidence files.",
+  "Minified compiled bundle files inside web/dist/assets/ were not inspected line-by-line; verification of frontend behavior was performed against web/src/ and scripts/verify.py's dist drift check.",
+  "Non-7-web-tui modules (such as full daemon/service/CLI/sync internals) were inspected only along execution paths traced out of web/ and TUI/UI."
+ ],
+ "release_blockers": [
+  "WT3-01 (P1): TUI server retention policy form computes and enforces the confirmation phrase using local channel_id[..8] instead of server remote_channel_id[..8], making server retention policy changes impossible from the TUI on real remote channels.",
+  "WT3-02 (P1): Pressing Esc in the TUI History view while a local preview started by F is in flight displays 'Closed \u00b7 no changes' but still executes HistoryApply and deletes local message history when the preview completes."
+ ],
+ "strengths": [
+  "Cycle 1 and Cycle 2 fixes across the web app, web server routes, and TUI were thorough and well-tested: 34 of 36 earlier findings verified in this pass are cleanly resolved with meaningful regression tests (including jsdom + axe-core coverage in web/src/pages/pages.test.tsx, CSRF/cookie precedence tests in session.test.ts, stream/reader bounds in stream.rs/db.rs, and wrapped-popup/summary rendering tests in src/tui.rs).",
+  "Browser session and transport security boundaries in src/server/web/ and web/src/lib/ are cleanly engineered: strict CSP with per-request nonces, no-store/no-cache response header layering across all web endpoints, __Host- CSRF cookie precedence, cross-tab identity-change protection, Argon2 concurrency/timing protections, and periodic session re-validation during large attachment downloads.",
+  "TUI rendering and input handling enforce strong untrusted-text sanitization (stripping ANSI/control/bidi characters and bounding field lengths), secret masking for invitations, immutable ID pinning for selections and confirmations, and responsive plain/no-color/narrow-pane layouts down to 64x20.",
+  "Offline documentation (docs/guide/index.html and operator-reference.html) is self-contained, free of external resources or scripts, up to date on schema versions (local 20, server 18), and backed by automated CLI command/flag drift checks in tests/guide.rs."
+ ],
+ "summary": "Completed repeat specialist review pass 7-web-tui (review cycle 3) covering web/src/, src/server/web/, src/tui.rs, src/ui.rs, docs/guide/, and cross-module execution paths. Verified 36 earlier findings from cycles 0\u20132: 34 are cleanly fixed with solid regression coverage, while 2 have remaining gaps (WT-01's too_small check omitted for UpdateApply/RollbackApply, and WT-11's missing h1 on Channels load error). Fresh end-to-end tracing uncovered 2 P1 defects in src/tui.rs (server retention policy confirmation phrase uses local channel_id instead of remote_channel_id, completely breaking server policy edits from the TUI; and pressing Esc during an in-flight History F preview still executes HistoryApply and deletes local history after saying 'Closed \u00b7 no changes'), 1 P2 safety-gate gap (WT3-03), and 2 P3 UX/a11y defects (WT3-04 misleading 'no journal write' copy on Detach; WT3-05 missing h1 on Channels error state)."
+}

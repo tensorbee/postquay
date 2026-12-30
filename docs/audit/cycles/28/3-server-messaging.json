@@ -1,0 +1,509 @@
+{
+ "summary": "No finding. The earlier fixes of this area are in the current code, and nothing was found that they broke. The fresh review of messages, paging, live events, sessions, claims, coordination, transfers, uploads, the writer and the migrations found nothing that still needs a change. This rests on reading alone: nothing was built or run.",
+ "findings": [],
+ "strengths": [
+  "One writer thread with a limited queue makes every change in one immediate transaction, and rights are read again inside it.",
+  "A message, its event, its receipt and its files are committed together, and triggers keep the sequence without gaps.",
+  "Live hints carry no content. A lost hint costs only a delay, because clients read pages from their own position.",
+  "Uncertain cases keep data: an unknown upload state, an unreadable lease or an unfinished purge stops a deletion.",
+  "Closing a session ends its claims and keeps unfinished actions as uncertain in every path that was followed."
+ ],
+ "coverage": [
+  {
+   "module": "3SM-01",
+   "depth": "partial",
+   "note": "RECEIPT_SQL in messages.rs finds a receipt by channel, sender and operation, not by its number. The regression test exists by name; the client side (workers.rs, service.rs) was not read."
+  },
+  {
+   "module": "3SM-02",
+   "depth": "full",
+   "note": "The sender comes from the named session (attribution_as, active_session_id); the test exists by name."
+  },
+  {
+   "module": "3SM-03",
+   "depth": "full",
+   "note": "unreconciled_effect_for_work and the active-claim query in claim() cover the whole thread."
+  },
+  {
+   "module": "3SM-04",
+   "depth": "full",
+   "note": "is_org_admin and require_active_member read the role, the membership and the device again inside the write transaction."
+  },
+  {
+   "module": "3SM-05",
+   "depth": "full",
+   "note": "agents.rs stores a receipt also for a rename or assignment that changes nothing."
+  },
+  {
+   "module": "3SM-06",
+   "depth": "full",
+   "note": "lifecycle.rs calls close_open_proposals in the archive transaction, and the generation goes up."
+  },
+  {
+   "module": "3SM-07",
+   "depth": "full",
+   "note": "can_take_work requires an active organisation membership; approvals are counted through approved_sides."
+  },
+  {
+   "module": "3SM-08",
+   "depth": "full",
+   "note": "transitions.rs refuses a new holder that could not answer the thread; the test exists by name."
+  },
+  {
+   "module": "3SM-09",
+   "depth": "full",
+   "note": "Receipts of a large departure refer to events, and whole_result builds the full answer again. The test covers 0, the limit, one more, and more than one event."
+  },
+  {
+   "module": "3SM-10",
+   "depth": "full",
+   "note": "The coordination view has limits and counts what it leaves out; index events_work_transferred exists and is in the schema check."
+  },
+  {
+   "module": "3SM-11",
+   "depth": "full",
+   "note": "The events route marks only the event IDs of the page, after has_undelivered_notice found one."
+  },
+  {
+   "module": "3SM-12",
+   "depth": "full",
+   "note": "attachments_for_message returns its error in both page functions."
+  },
+  {
+   "module": "3SM-13",
+   "depth": "full",
+   "note": "apply_sweep takes the upload lock and asks stage_is_over again before it deletes. The test starts the upload again between plan and deletion, so it can fail."
+  },
+  {
+   "module": "3SM-14",
+   "depth": "full",
+   "note": "remove_unrecorded_blobs runs after the grace period, skips channels with an unfinished purge, and keeps a file when the database cannot be read."
+  },
+  {
+   "module": "3SM-15",
+   "depth": "full",
+   "note": "Every send in stream.rs has SEND_TIMEOUT."
+  },
+  {
+   "module": "3SM-16",
+   "depth": "full",
+   "note": "stream.rs tells a fault of the server from a refused sign-in."
+  },
+  {
+   "module": "3SM-17",
+   "depth": "full",
+   "note": "The roster has a limit and says truncated. The test sends 700 KiB through the client functions."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "full",
+   "note": "The receipt key is derived from the operation ID; any accepted one can be stored."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "full",
+   "note": "require_open_channel and the membership check run in the writer for chunks and completion."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "full",
+   "note": "read_growing and takes_chunk look at the state again under the upload lock. Still without a test of the race, as the register says."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "full",
+   "note": "end_claims_of_closed_sessions is called by ending, assigning, disconnecting a device, disabling a member, archiving and restoring a backup. The test closes a session in four ways."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "full",
+   "note": "coordination_view_with counts every part towards its limit."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "full",
+   "note": "The departure of a person with many agents names the event in its receipt (agents_event)."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "full",
+   "note": "mod.rs stops the background tasks, then waits for sockets, closes the readers and stops the writer last."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "full",
+   "note": "admits_hint and the send timeout are in place."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "full",
+   "note": "Completing too early is refused before the stage file is touched."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "full",
+   "note": "mutation_receipts requires 36 characters; the key is derived, so any accepted ID fits."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "full",
+   "note": "A retired agent is refused with membership_revoked."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "full",
+   "note": "caller_channel_agents is used for the view and for settling."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "full",
+   "note": "Archiving ends sessions and claims in its own transaction; later changes are refused."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "full",
+   "note": "create_session ends an offline session and starts a new one."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "full",
+   "note": "unreconciled_effect_of_agent is asked in leave and account_leave."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "full",
+   "note": "Events of a departure are split into parts of limited size."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "full",
+   "note": "The stop waits at most 500 ms for sockets to say goodbye."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "full",
+   "note": "claim() and the reply rules open returned work to every active agent but the requester."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "full",
+   "note": "abandoned_effect is used in the view and when settling."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "full",
+   "note": "require_heard is called for every action that names a session."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "full",
+   "note": "The stream hub keeps one queue per organisation."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "full",
+   "note": "The state is read under the lock before bytes are written. The test covers archived, expired and restored channels."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "full",
+   "note": "settle keeps the lock guard until the writer answers. The test drops the handler and expects the lock to be held."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "full",
+   "note": "reply_recipient and validate_reply use the current holder."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "full",
+   "note": "Abandoned actions are listed first, up to 100, and the rest is counted."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "full",
+   "note": "Lists end at MAX_LISTED_ITEMS with exact counts; the test compares both."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "full",
+   "note": "roster_part returns truncated and the route passes it on."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "full",
+   "note": "Page functions use saturating_add."
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "full",
+   "note": "reply_recipient: a clarification of the requester goes to the holder, also on an older answer."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "full",
+   "note": "A proposal with the coordinator role can be closed while the role is vacant."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "full",
+   "note": "Item lists are sorted before the digest is made."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "full",
+   "note": "Refusals name at most MAX_NAMED_ITEMS."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "full",
+   "note": "places_taken counts active agents and open invitations, with a separate limit for all agents ever."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "full",
+   "note": "serve_async waits for writer.ended() and returns writer_down. The test lets the writer panic."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "full",
+   "note": "work::is_open_to_others is used by claim() and publish."
+  },
+  {
+   "module": "3SM7-04",
+   "depth": "partial",
+   "note": "The corrected test exists by name; its body was not read."
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "full",
+   "note": "reply_recipient: author_left separates the two cases."
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "full",
+   "note": "reply_recipient: an ACK or ANSWER to a message addressed to the requester goes to the requester."
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "full",
+   "note": "is_uuid is used before IDs reach a query in the paths read."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "full",
+   "note": "newest_open is the one rule. The test uses two computers of one agent."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "full",
+   "note": "finish_writes flushes before the file is synced."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "full",
+   "note": "validate_objects names every index of migration 018, and a test drops each index."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "full",
+   "note": "hand_over checks access after each idle interval and gives up after PATIENCE. The test covers lost access, a reader that stands still and a slow one."
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "full",
+   "note": "Indexes uploads_by_blob and claim_effects_by_lease exist and are in the schema check."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "full",
+   "note": "record_effect refuses a known ID with another lease or reference."
+  },
+  {
+   "module": "3SM13-01",
+   "depth": "full",
+   "note": "routes/coordination.rs opens one read transaction for the whole view. No test, as the register says."
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "full",
+   "note": "commit_leave writes separate events for unchecked and checked work. The test compares one of each. account_leave writes no transfer event, so the mark stays."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "full",
+   "note": "routes/transitions.rs refuses the two fields as unknown."
+  },
+  {
+   "module": "3SM16-01",
+   "depth": "partial",
+   "note": "Server side as 3SM15-02; the operator command was not read."
+  },
+  {
+   "module": "3SM18-02",
+   "depth": "full",
+   "note": "proposal_holders is used for the notices of a commit and of an expiry."
+  },
+  {
+   "module": "3SM20-01",
+   "depth": "full",
+   "note": "read_state puts what waits for the caller first and lists an expired proposal for one day. The test adds 51 others."
+  },
+  {
+   "module": "3SM21-01",
+   "depth": "full",
+   "note": "The writer publishes a member change after a rename."
+  },
+  {
+   "module": "3SM22-01",
+   "depth": "full",
+   "note": "RECEIPT_SQL uses the account in the event and only then the current holder."
+  },
+  {
+   "module": "3SM22-02",
+   "depth": "full",
+   "note": "The view keeps room for the receipt asked for by name."
+  },
+  {
+   "module": "3SM25-01",
+   "depth": "full",
+   "note": "stored_receipt checks the kind in every caller. The test uses the ID of a renewal for a release."
+  },
+  {
+   "module": "3SM26-01",
+   "depth": "full",
+   "note": "parse_effect_resolve accepts agent_id. The HTTP test sends the field."
+  },
+  {
+   "module": "3SM26-02",
+   "depth": "full",
+   "note": "claim() returns thread_resolved. The HTTP test asks for it after a resolution."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "partial",
+   "note": "Client fix in src/sync.rs. Only its test was read; it covers the empty stand-in and its replacement."
+  },
+  {
+   "module": "3SM18-01",
+   "depth": "partial",
+   "note": "Server preview for an override was read. Of the command only the parser test was read."
+  },
+  {
+   "module": "3SM19-01",
+   "depth": "partial",
+   "note": "Client fix. Only the test of changes_coordination was read; it covers all four event kinds."
+  },
+  {
+   "module": "3SM20-02",
+   "depth": "partial",
+   "note": "The server publishes a member change after an assignment. Of the client only the test was read."
+  },
+  {
+   "module": "3SM25-02",
+   "depth": "partial",
+   "note": "The passages about receipts and the live connection were found by search, not compared sentence by sentence."
+  },
+  {
+   "module": "CONC-04",
+   "depth": "partial",
+   "note": "Both workers list jobs, check leases and delete files in spawn_blocking, and settle_jobs tries again after a full writer queue. Shutdown as 3SM2-07. Fixed as far as this area goes; retention_policy work was only searched."
+  },
+  {
+   "module": "4SS25-001",
+   "depth": "partial",
+   "note": "lifecycle::computers leaves out platform web. The two other lists were not read."
+  },
+  {
+   "module": "4SS26-001",
+   "depth": "partial",
+   "note": "The HTTP test was read and covers two spellings; the check itself was not."
+  },
+  {
+   "module": "src/server/messages.rs, sync.rs, stream.rs, events.rs, work.rs, shutdown.rs",
+   "depth": "full",
+   "note": "Non-test code read. Tests: a sample."
+  },
+  {
+   "module": "src/server/sessions.rs, agents.rs, roster.rs, duties.rs",
+   "depth": "full",
+   "note": "Non-test code read."
+  },
+  {
+   "module": "src/server/claims.rs, coordination.rs, transitions.rs",
+   "depth": "full",
+   "note": "Non-test code read, and the tests named in the entries above where a note says so."
+  },
+  {
+   "module": "src/server/uploads.rs, routes/uploads.rs",
+   "depth": "full",
+   "note": "Non-test code read, with the sweep and the clean-up of files without a record."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Writer loop, readers, shutdown and helper functions read. The try_* methods from about line 1800 to 2560 repeat one pattern and were not read one by one."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "Non-test code read."
+  },
+  {
+   "module": "src/server/routes/messages.rs, routes/sessions.rs, routes/claims.rs, routes/coordination.rs, routes/transitions.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/server/account_leave.rs, src/threads.rs",
+   "depth": "full",
+   "note": "Non-test code read, except the first lines of account_leave.rs."
+  },
+  {
+   "module": "src/server/schema/",
+   "depth": "partial",
+   "note": "001, 005 to 010, 013 and 018 read, and the second half of 014. Of the others only the list of indexes and triggers."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Creating and joining a channel, lists and all shared checks read. Invitations were not."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "Start, background tasks, stop and the download tracker read."
+  },
+  {
+   "module": "src/server/routes/channels.rs",
+   "depth": "partial",
+   "note": "Read up to the roster answer; the parsers were not."
+  },
+  {
+   "module": "src/server/lifecycle.rs, purge.rs, retention.rs, tenancy.rs, src/backup.rs",
+   "depth": "partial",
+   "note": "Only the places that close sessions, claims and proposals, the workers and the lists of jobs."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "not_read",
+   "note": "The current code was read instead."
+  },
+  {
+   "module": "Tests of the area",
+   "depth": "partial",
+   "note": "Every regression test named in the register for this area exists. About 20 were read; the others were only found by name."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching with cat, sed, grep, ls, wc and head in the checkout, the brief and the report schema.",
+  "A search by name for each regression test that the register gives for this area: all exist.",
+  "This report was parsed as JSON, and its keys and values were compared with the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, load, crash or fault injection, by the rules of the brief. That a regression test fails without its fix was judged from its text, and only for the tests that were read.",
+  "Query plans were judged from the SQL and the indexes, not measured.",
+  "Client code was read only where a note says so."
+ ],
+ "release_blockers": []
+}

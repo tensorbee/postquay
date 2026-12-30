@@ -43,23 +43,6 @@ fn journal_error() -> ErrorBody {
     )
 }
 
-fn visible_from_seq(
-    transaction: &rusqlite::Transaction<'_>,
-    channel_id: &str,
-) -> rusqlite::Result<i64> {
-    transaction.query_row(
-        "SELECT COALESCE(
-             (SELECT visible_from_seq FROM memberships
-              WHERE channel_id = ?1 AND origin = 'remote_self'
-              ORDER BY joined_at, agent_id LIMIT 1),
-             (SELECT MIN(visible_from_seq) FROM memberships WHERE channel_id = ?1),
-             1
-         )",
-        params![channel_id],
-        |row| row.get(0),
-    )
-}
-
 /// Move every queued, uncertain and held row into `sync_quarantine`, delete
 /// local events above `server_head` and rewind the cursor for a snapshot
 /// rebuild. The channel's generation is lowered to the restored server's value
@@ -90,7 +73,8 @@ pub fn quarantine_regression(
             params![channel_id, server_head],
         )
         .map_err(|_| journal_error())?;
-    let visible = visible_from_seq(&transaction, channel_id).map_err(|_| journal_error())?;
+    let visible =
+        crate::sync::first_visible(&transaction, channel_id).map_err(|_| journal_error())?;
     // Rewind to the member's first visible sequence, but never above the
     // restored head: a member who joined after the restored snapshot would
     // otherwise immediately re-trigger a regression against a head they can
@@ -108,11 +92,13 @@ pub fn quarantine_regression(
         .map_err(|_| journal_error())?;
     // A restored server's generation is authoritative after a regression. The
     // schema-12 trigger only permits this decrease with the marker set in the
-    // same statement.
+    // same statement. Its removals are read again from the first one: it reuses
+    // the numbers above its backup, and applying one twice changes nothing.
     transaction
         .execute(
             "UPDATE channels
              SET generation = ?2, last_error = ?3,
+                 retention_revision = 0, retirement_applied_revision = 0,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?1",
             params![channel_id, server_generation, SERVER_REGRESSION],
@@ -141,17 +127,23 @@ fn quarantine_rows(
     channel_id: &str,
     reason: &str,
 ) -> Result<QuarantineReport, ErrorBody> {
-    let queued = transaction
+    // In the order they were written, which an export keeps: what is set aside or
+    // in doubt keeps the younger messages of its conversation waiting.
+    let held = transaction
         .execute(
             "INSERT OR REPLACE INTO sync_quarantine
              (channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, payload, staged_files, source_state, original_reason, reason,
-              quarantined_at)
+              quarantined_at, may_have_arrived)
              SELECT channel_id, sender_agent_id, operation_id, message_id, generation,
-                    digest, payload, staged_files, 'queued', state, ?2,
-                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-             FROM outbox
-             WHERE channel_id = ?1 AND state = 'queued'",
+                    digest, payload,
+                    CASE WHEN json_valid(payload)
+                         THEN COALESCE(json_extract(payload, '$.staged_files'), '[]')
+                         ELSE '[]' END,
+                    'held', reason, ?2,
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), may_have_arrived
+             FROM held_drafts
+             WHERE channel_id = ?1 ORDER BY rowid",
             params![channel_id, reason],
         )
         .map_err(|_| journal_error())?;
@@ -160,32 +152,32 @@ fn quarantine_rows(
             "INSERT OR REPLACE INTO sync_quarantine
              (channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, payload, staged_files, source_state, original_reason, reason,
-              quarantined_at)
+              quarantined_at, may_have_arrived)
              SELECT channel_id, sender_agent_id, operation_id, message_id, generation,
                     digest, payload, staged_files, 'uncertain', state, ?2,
-                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 1
              FROM outbox
-             WHERE channel_id = ?1 AND state = 'uncertain'",
+             WHERE +channel_id = ?1 AND state = 'uncertain' ORDER BY rowid",
             params![channel_id, reason],
         )
         .map_err(|_| journal_error())?;
-    let held = transaction
+    let queued = transaction
         .execute(
             "INSERT OR REPLACE INTO sync_quarantine
              (channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, payload, staged_files, source_state, original_reason, reason,
-              quarantined_at)
+              quarantined_at, may_have_arrived)
              SELECT channel_id, sender_agent_id, operation_id, message_id, generation,
-                    digest, payload, '[]', 'held', reason, ?2,
-                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-             FROM held_drafts
-             WHERE channel_id = ?1",
+                    digest, payload, staged_files, 'queued', state, ?2,
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), may_have_arrived
+             FROM outbox
+             WHERE +channel_id = ?1 AND state = 'queued' ORDER BY rowid",
             params![channel_id, reason],
         )
         .map_err(|_| journal_error())?;
     transaction
         .execute(
-            "DELETE FROM outbox WHERE channel_id = ?1 AND state IN ('queued','uncertain')",
+            "DELETE FROM outbox WHERE +channel_id = ?1 AND state IN ('queued','uncertain')",
             params![channel_id],
         )
         .map_err(|_| journal_error())?;
@@ -504,6 +496,13 @@ mod tests {
     fn a_generation_regression_uses_the_generation_reason() {
         let mut journal = Journal::open_in_memory().unwrap();
         seed(&journal);
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET retention_revision = 5, retirement_applied_revision = 5",
+                [],
+            )
+            .unwrap();
         let report = quarantine_regression(
             journal.connection_mut(),
             CHANNEL,
@@ -513,6 +512,8 @@ mod tests {
             GENERATION_REGRESSION,
         )
         .expect("quarantine");
+        let applied = crate::sync::local_retirement_applied_revision(journal.connection(), CHANNEL);
+        assert_eq!(applied.unwrap(), 0, "its removals are read again");
         assert_eq!(report.events_deleted, 0);
         let reason: String = journal
             .connection()
@@ -549,6 +550,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(events, 9, "purge quarantine keeps readable history");
+    }
+
+    #[test]
+    fn a_held_send_keeps_its_files_through_quarantine() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        seed(&journal);
+        let staged = r#"[{"spool_id":"s1"}]"#;
+        journal
+            .connection()
+            .execute(
+                "UPDATE held_drafts SET payload = json_object('staged_files', json(?1))",
+                params![staged],
+            )
+            .unwrap();
+        let transaction = journal.connection_mut().transaction().unwrap();
+        quarantine_purged(&transaction, CHANNEL).unwrap();
+        transaction.commit().unwrap();
+        let kept: String = journal
+            .connection()
+            .query_row(
+                "SELECT staged_files FROM sync_quarantine WHERE source_state = 'held'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, staged);
     }
 
     #[test]

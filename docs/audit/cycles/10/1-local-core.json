@@ -1,0 +1,365 @@
+{
+ "summary": "The local service and storage code is in good order. Of the earlier fixes checked, three leave a gap: a dropped overdue background read can be taken for a lost sign-in, agent commands on a locked keychain give the wrong advice and do not trigger the new check, and one journal read before the publish still ends an attachment send. One further small durability gap concerns the detach export. No P0, P1 or P2 finding.",
+ "findings": [
+  {
+   "id": "LC10-01",
+   "title": "A dropped overdue background read can be taken for a lost sign-in (incomplete ARCH8-001)",
+   "category": "reliability/recovery",
+   "location": "src/workers.rs:1049 and 1313-1315; src/service.rs:905 (poll before deadline), 3529-3537; src/profiles.rs:120-126",
+   "evidence": "The worker discards an overdue heartbeat, events, snapshot, tombstone or retirement read with `continue`, which drops its reply sender without an answer. DeferredRemote::poll turns TryRecvError::Disconnected into WorkerStatus::ReauthRequired{error:\"worker_unavailable\"}. The branches of resolve_deferred pass that status to apply_worker_status, which calls mark_profile_reauth and pause_profile_channels. The age is measured from WorkerJob::new; the service's own deadline of the same 75 s is computed later, after submit, and the loop calls poll() before it looks at the deadline. So a job dropped just after 75 s is seen as a disconnect, not as a timeout. Background jobs skip a reauth_required profile, and ended_by_server excludes credential_not_found, credential_store_unavailable and worker_panic but not worker_unavailable, so a restart keeps the state too. Stream events do not reset it. Only another report of the same profile that arrives afterwards does.",
+   "reproduction": "1. A server accepts connections and does not answer, so jobs of one profile wait behind 30 s HTTP timeouts. 2. A background read reaches the front of the queue when it is 75 s old, before the service's next pass over `pending` (normally about 10 ms, longer while the loop is busy with the journal). 3. The worker drops it; the next pass finds the channel disconnected before it checks the deadline. 4. If no other report of that profile follows, it stays reauth_required, also after a restart. The window is narrow and I have not reproduced it; a unit test can force it by ageing a job.",
+   "root_cause": "Dropping a job is used as a silent cancel, while the receiving side treats a closed reply channel as proof that the worker and the sign-in are gone.",
+   "impact": "Rare, but the result is out of proportion: a sign-in that is still valid is reported as lost, sync and queued sends of all its channels stop, and the person is told to ask for a new link.",
+   "recommendation": "Answer an overdue job with a passing failure (WorkerFailure unavailable, status Offline), or map Disconnected to such a status in DeferredRemote::poll and resolve_deferred. Also add worker_unavailable to the exclusions of ended_by_server, since it never comes from the server.",
+   "tradeoffs": "An Offline status for a worker that really died means the next job starts a new one, which WorkerRegistry already supports.",
+   "verification": "Test: give a running worker a heartbeat aged 76 s, resolve the deferred command, and expect the profile not to be reauth_required. Second test: restore a row with last_error worker_unavailable and expect it to be tried again. The present test only_a_background_read_becomes_overdue checks the age rule alone.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC10-02",
+   "title": "Agent commands on a locked keychain ask for a new link and do not make the service look again (incomplete SC9-001)",
+   "category": "functional correctness",
+   "location": "src/service.rs:18564-18590 (remote_profile), 18609-18632 (worker_profile), 18503-18530 (profile_access), 18253",
+   "evidence": "The fix of SC9-001 calls look_for_open_store() in profile_access and in login_preflight only. All agent commands that need the server go through remote_profile (send 8458, reply 8582, resolve 8700, and every ready_profile caller: attachment, claim, renew, release, effect, coordination, transition). It treats LOCKED like REAUTH_REQUIRED and returns ErrorBody::reauth_required(), whose text is `This computer must connect again ... ask for a new link, then run postquay connect LINK`. ready_profile calls remote_profile first, so the correct locked answer in worker_profile is never reached from there. worker_profile, used by queue resubmit and others, returns credential_store_unavailable, whose text promises to look `at once when a command needs it`, but does not request the look either.",
+   "reproduction": "1. Sign in, start a remote channel and launch an agent session. 2. Lock the credential store so that the profile becomes `locked`. 3. Unlock it. 4. Run `postquay agent send`. validate_session_context passes, because the channel is still desired running; remote_profile answers reauth_required and nothing asks the store. Repeating the command does not help until the periodic check, which backs off from 60 s to 15 min.",
+   "root_cause": "The look was added to one of three functions that make the same decision, and remote_profile merges a locked store with a lost sign-in.",
+   "impact": "An agent is told that the sign-in is gone and a new invite link is needed when unlocking the keychain is enough, and it can wait up to 15 minutes although it is asking for the service all the time.",
+   "recommendation": "In remote_profile and worker_profile handle LOCKED as profile_access does: call look_for_open_store() and return credential_store_unavailable(). Keep reauth_required for a signed-out or ended sign-in. One shared helper would keep the three alike.",
+   "tradeoffs": "The error code an agent sees for a locked store changes from reauth_required to credential_store_unavailable; both have exit code 5.",
+   "verification": "Extend the locked-store test: with the profile locked, dispatch an agent send and a queue resubmit; expect credential_store_unavailable and take_look_for_open_store() to be true.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC10-03",
+   "title": "A failed journal read before the publish still ends an attachment send and deletes its files (same class as LC7-01 and ARCH9-001)",
+   "category": "messaging durability",
+   "location": "src/service.rs PendingUpload::poll, publish phase, `messages::queue_entry(..).ok().flatten()` (about 4660); fail() at 5337",
+   "evidence": "The checks just before (waiting_upload, barrier_for) wait when the journal cannot be read. The publish step does not: it turns a read error into None, takes it for a missing payload and calls fail(\"invalid_payload\"). fail() marks the row failed and releases the spool copies if its own read and write succeed.",
+   "reproduction": "1. Send with an attachment; all chunks are uploaded. 2. The query of queue_entry fails once (for example a passing I/O error) after the two earlier reads succeeded. 3. The following read and write in fail() succeed. The message is `failed` with invalid_payload and its staged files are deleted. Needs a fault between adjacent statements; read in code, not reproduced.",
+   "root_cause": "An error and an absent row are merged by .ok().flatten().",
+   "impact": "A consented send that was completely uploaded is lost to a passing local fault and reported as an invalid payload. Very unlikely.",
+   "recommendation": "Match the result: on Err return false and try again, as the checks above do; only Ok(None) or an unreadable payload ends the send.",
+   "tradeoffs": "None of note.",
+   "verification": "Extend an_upload_waits_for_a_journal_that_cannot_be_written with a failure of this one read.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC10-04",
+   "title": "Exported pending messages are not flushed to disk before the originals are deleted",
+   "category": "messaging durability",
+   "location": "src/bindings.rs export_pending (write at the end of the loop) and detach",
+   "evidence": "detach calls export_pending first and then, with --discard-pending, deletes the queued, uncertain, held and quarantined rows and their spool files. export_pending ends with write_all; neither the files nor the folder are synced. The other places that write a file and then depend on it (file_io copy, backup, lifecycle, supervisor, self_update) call sync_all.",
+   "reproduction": "1. Have a queued message in a remote channel. 2. `postquay channel detach` with --export DIR and --discard-pending. 3. Lose power shortly after the command answers. The journal commit can be on disk while the exported file is empty or missing. Follows from the code; not reproduced.",
+   "root_cause": "The export is treated as a convenience copy although with --discard-pending it becomes the only copy.",
+   "impact": "The only remaining copy of unsent messages can be lost in a power cut within seconds of the command.",
+   "recommendation": "Call sync_all on each exported file and sync the folder on Unix before the transaction starts; report export_failed when that fails.",
+   "tradeoffs": "A few milliseconds per pending message.",
+   "verification": "Read in code; a test can only check that a failed sync refuses the detach, through an injected writer.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Repeats, changed content and operation IDs in use are decided inside the publish transaction, across outbox, held drafts and quarantine.",
+  "Files are removed only after the rows commit, and startup sweeps cover spool and cache leftovers.",
+  "An uncertain send is settled only by its receipt, also after timeouts and at stop.",
+  "A purge is proven only by a tombstone; every other answer keeps replay closed.",
+  "Journal migrations are one transaction each, with a check of the required objects before and after."
+ ],
+ "coverage": [
+  {
+   "module": "LC-001",
+   "depth": "full",
+   "note": "Pause, resume and reopen skip purged, revoked, archived, detached and provisioning channels (profiles.rs)."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "Channel-wide cache files are removed only when cache_cleared is set; the other removals follow deleted rows."
+  },
+  {
+   "module": "LC-003",
+   "depth": "full",
+   "note": "An upload ends its job on reauth_required or locked and is resumed later; no 250 ms loop."
+  },
+  {
+   "module": "LC-004",
+   "depth": "full",
+   "note": "Evidence and attachment checksums run as PendingChecksums on the file pool."
+  },
+  {
+   "module": "LC-005",
+   "depth": "full",
+   "note": "A publish past its deadline is kept for a late result, then becomes uncertain and is reconciled."
+  },
+  {
+   "module": "LC-006",
+   "depth": "full",
+   "note": "Capacity is checked before the row changes to hydrating."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "Column order and tuple order agree in bindings::roster."
+  },
+  {
+   "module": "LC-008",
+   "depth": "full",
+   "note": "The roster job carries the local channel ID for the binding count."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Quarantined sends are counted, exported and discarded. The test calls export_pending and discard_pending_rows and can fail. See LC10-04 for a remaining durability gap."
+  },
+  {
+   "module": "LC-010",
+   "depth": "full",
+   "note": "The resume limit counts running uploads."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "Both sides try the same two folders in the same order; the private one is not read from the environment."
+  },
+  {
+   "module": "LC-012",
+   "depth": "full",
+   "note": "Waiting callers are answered at stop and unanswered sends become uncertain."
+  },
+  {
+   "module": "LC7-01",
+   "depth": "partial",
+   "note": "The waiting paths are right; one read in the publish step still ends the send: LC10-03."
+  },
+  {
+   "module": "LC7-02",
+   "depth": "full",
+   "note": "Import copies are submitted when the pool has room."
+  },
+  {
+   "module": "LC7-03",
+   "depth": "full",
+   "note": "free_the_name renames the old row; the test adopts two remote IDs with one name and can fail."
+  },
+  {
+   "module": "LC7-04",
+   "depth": "full",
+   "note": "Resubmit keeps the operation ID."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "full",
+   "note": "is_gone uses a zero-length send and the wait gives its place back."
+  },
+  {
+   "module": "LC7-06",
+   "depth": "full",
+   "note": "Scan, export and rollback errors go through channel_stopped_error."
+  },
+  {
+   "module": "LC8-01",
+   "depth": "full",
+   "note": "A resting channel is probed for a tombstone; purge_target has no running condition, and apply_purged frees the name, also for a detached channel."
+  },
+  {
+   "module": "LC8-02",
+   "depth": "full",
+   "note": "A failed hold leaves the upload waiting."
+  },
+  {
+   "module": "LC8-03",
+   "depth": "full",
+   "note": "read_chunk reports Changed only for a missing or short copy; other errors are retried."
+  },
+  {
+   "module": "LC8-04",
+   "depth": "partial",
+   "note": "The test follows an agent to another account and back over two events and can fail; sync.rs itself was read only around it."
+  },
+  {
+   "module": "LC8-05",
+   "depth": "full",
+   "note": "stopped_error records the attachment as idle and the channel as stopped."
+  },
+  {
+   "module": "LC9-01",
+   "depth": "full",
+   "note": "UnsettledHydrations repeats the reset each second."
+  },
+  {
+   "module": "LC9-02",
+   "depth": "full",
+   "note": "receipt() falls back to set_aside; the test covers held, repeat and changed content and can fail."
+  },
+  {
+   "module": "LC9-03",
+   "depth": "full",
+   "note": "resting_remote_channel covers every channel that does not run; the test covers archived and stopped, up to the queued question."
+  },
+  {
+   "module": "SC9-001",
+   "depth": "full",
+   "note": "The periodic check and reopening are right. The faster check is missing for agent commands and resubmit, and their message is wrong: LC10-02."
+  },
+  {
+   "module": "SC9-002",
+   "depth": "partial",
+   "note": "remote_ids leaves out channels without an own agent, so their roster is asked for again; the worker side was read in part."
+  },
+  {
+   "module": "SC9-003",
+   "depth": "partial",
+   "note": "Adoption turns a remote_peer row into remote_self; the snapshot code was not read again."
+  },
+  {
+   "module": "SC9-004",
+   "depth": "not_read",
+   "note": "The event code in sync.rs belongs to another pass."
+  },
+  {
+   "module": "ARCH8-001",
+   "depth": "full",
+   "note": "The age rule is right; how the service reads a dropped job is not: LC10-01."
+  },
+  {
+   "module": "ARCH9-001",
+   "depth": "full",
+   "note": "The publish stops when an entry has no upload_id and compares the staged file count."
+  },
+  {
+   "module": "ARCH9-002",
+   "depth": "full",
+   "note": "outbox_by_operation exists in schema 20 and is required by validate; the test body was not read."
+  },
+  {
+   "module": "SYNC-010",
+   "depth": "full",
+   "note": "settle_hydration checks message, eviction and detach in one transaction."
+  },
+  {
+   "module": "SYNC-011",
+   "depth": "full",
+   "note": "quarantine_rows copies staged_files of held drafts and unreferenced_staged looks at the quarantine."
+  },
+  {
+   "module": "C6-OPS-001",
+   "depth": "not_read",
+   "note": "Update code; belongs to the operations pass."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Non-test code read except 1640-3180 (client wrappers) and about 15060-15400 (end of transition apply, duty, override, rename and assign commands). A few chunks were cut at the output limit by some lines."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "full",
+   "note": "All non-test code; the SQL files were only searched for keys and indexes."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "not_read",
+   "note": "Windows is not supported in this release."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "partial",
+   "note": "Envelope, error type and exit codes; not every error constructor."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "skimmed",
+   "note": "First 120 lines: limits and command table."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Queue, job loop, overdue rule, publish and reconcile paths."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "partial",
+   "note": "State changes, restore and channel pause/resume."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Target selection and one test only."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Cache file lists and the startup sweep only."
+  }
+ ],
+ "checks_run": [
+  "Read-only inspection with sed, grep, awk, cat, wc and ls in the exported checkout",
+  "Traced each finding through its callers and looked for guards elsewhere",
+  "Read the bodies of the regression tests for LC-009, LC7-03, LC8-04, LC9-02, LC9-03 and ARCH8-001",
+  "Checked that this report parses as JSON and has the fields of the schema"
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, product, network, git or docker, as the brief requires. All findings come from reading code.",
+  "The timing window of LC10-01 and the faults of LC10-03 and LC10-04 were not reproduced or measured.",
+  "For ids whose test is not named under checks_run, the fix was checked in code but the test body was not judged.",
+  "Parts of service.rs, workers.rs, sync.rs, attachments.rs, domain.rs and contract.rs were not read; see coverage.",
+  "baseline.md and changes.diff were not read. Windows code was not reviewed."
+ ],
+ "release_blockers": []
+}

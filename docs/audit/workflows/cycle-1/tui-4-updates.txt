@@ -1,0 +1,30 @@
+  POSTQUAY LIVE    LOCAL DAEMON    live operator view
+● Live   1 channels   updated 0s ago   profile: acme · online · stream: connected
+ ╭ Updates ───────────────────────────────────────────────────────────────────────────────────────╮
+ │ SETTINGS · UPDATES                                                                             │
+ │ Unmanaged source build · install with packaging/install.sh first                               │
+ │ Pending phase: none · last outcome: none                                                       │
+ │ Queued 0 · held 0 · schema 20                                                                  │
+ │ No release host is contacted unless you press U.                                               │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+  U Check and update   B Rollback   R Re-read   Esc Close   Q Detach
+  Operator-initiated only · no background check · typed phrases confirm
+  Update state read.

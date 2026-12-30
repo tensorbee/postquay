@@ -1,0 +1,547 @@
+{
+ "summary": "Two findings. The operator override, the documented way to move work from an unavailable holder, cannot be used with the shipped program because no command creates the preview it needs (P2). An override over items of several holders tells none of them (P3). No earlier fix whose code was read was found wrong or incomplete; several were checked only in part, as the coverage says. Sending, receipts, pagination, claims, uploads and the live streams showed no further defect in the code read. Nothing was run.",
+ "findings": [
+  {
+   "id": "3SM18-01",
+   "title": "The operator override cannot be used: no shipped command can create the preview it requires",
+   "category": "1 Functional correctness and contracts",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "location": "src/service.rs:14226-14241 operator_transition_action; src/service.rs:14979-14994 agent_transition_action; src/service.rs:15334 coordination_override_command; src/workers.rs:3526 transition_preview; src/server/transitions.rs:377-381 validate_preview_input and 3874 override_proposal",
+   "evidence": "`postquay coordination override` needs `--preview PREVIEW_ID`. The server accepts only a stored preview whose action is `override` (override_proposal: `if preview.action != ACTION_OVERRIDE { return Err(InvalidPayload) }`). The client has two ways to ask for a preview, the agent command and the operator IPC command `transition_preview` (used by the TUI), and both refuse the action `override` with `operator_forbidden`. The operator refusal says 'The operator override has its own confirmed command', but that command only consumes a preview. Even if the action were let through, the worker's `transition_preview` always adds `session_id`, which the server refuses for an override. A search of src and web/src for the preview route and for the action found no other caller. The server tests (tests/server_transitions.rs, server_transfers.rs, server_purge.rs) make the preview by a raw HTTP POST, and the client tests cover only refusals, so nothing shows the gap.",
+   "reproduction": "From the code, not run: 1. An agent that holds work or the coordinator role crashes on a remote channel. 2. An admin outside an agent session wants to run the documented `postquay coordination override ... --preview PREVIEW_ID ...`. 3. `postquay agent transition-preview` with action `override` is refused with `operator_forbidden`; the operator preview command refuses it too. 4. The ID of any preview that can be made (offer, request, accept and so on) is refused by the override route with `invalid_payload`. The only way left is to call the HTTP API by hand with an access token.",
+   "root_cause": "The override was split into preview and confirm on the server, but the client got only the confirm step. The guard that keeps agents from overriding was copied to the operator preview.",
+   "impact": "The documented recovery for an unavailable holder (docs/coordination.md step 2, docs/agents.md, the CLI help) does not work with the shipped program. Work, duties or the coordinator role of a crashed or absent agent stay with it unless its own account acts or its membership is ended. No data is lost.",
+   "recommendation": "Add an operator-only override preview, for example `postquay coordination override-preview --profile --channel --target ... [--work ID]... [--duty ID]... [--include-coordinator] [--handover-ref ID] [--reconcile-required] --json`, sent without `session_id` and still refused inside an agent session. Document it beside the override command.",
+   "tradeoffs": "One more operator command and worker request. The alternative, documenting the override as an HTTP-only feature and removing the CLI command, is smaller but leaves operators without the recovery.",
+   "verification": "An end-to-end test through the CLI and the local service against a real test server: preview, override with the phrase, accept by the successor, and a check of the new holder. Keep the tests that an agent session is refused.",
+   "effort": "medium",
+   "regression_risk": "low"
+  },
+  {
+   "id": "3SM18-02",
+   "title": "An override that takes items from several holders tells none of them",
+   "category": "2 Messaging integrity and durability",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "location": "src/server/transitions.rs:1006-1036 proposal_outgoing; 1485 and 1564 in commit_transfer; 1627 in mark_expired",
+   "evidence": "A preview with action `override` takes its items from select_items and never calls unique_outgoing, which only `request` uses; `offer` requires that the actor holds everything. An override may therefore name items of different holders. proposal_outgoing returns `Ok(None)` as soon as two recorded holders differ. commit_transfer uses `if let Some(outgoing) = proposal_outgoing(...)` both for the `work_changed` notices and for the account receipts, so with two holders only the successor and the askers are told and only the successor's account gets the transfer receipt. mark_expired has the same gap for the notice that a proposal closed. docs/coordination.md steps 4 and 5 promise a receipt and a notice to the outgoing holder. Checked for another guard: neither override_proposal nor commit_transfer refuses several holders. A displaced coordinator still gets `stand_down` through append_role_change.",
+   "reproduction": "From the code, not run: 1. Agents A and B each hold one open question asked by C. 2. An admin posts an override preview with both work IDs, target D and `reconcile_required: true`, then the override with the phrase. 3. D accepts. 4. Both assignments move to D and the active claims of A and B are superseded, but notice_receipts has `work_changed` rows for C and D only, and mutation_receipts has a `transfer` row only for D's account. With a single holder that holder gets both. Today step 2 needs the HTTP API, because of 3SM18-01.",
+   "root_cause": "proposal_outgoing answers two questions with one value: who may consent as the single outgoing party, and who loses something. For a mixed bundle the first is rightly nobody, but the second is everybody recorded.",
+   "impact": "A former holder that is still running gets no notice that its work was taken and cannot look the transfer up by its operation ID. It finds out only when a renewal or reply is refused or when it reads the coordination view. Fencing still prevents double work.",
+   "recommendation": "Add a function that returns the distinct recorded holders of a proposal and use it for the notices in commit_transfer and mark_expired and for the account receipts. Keep proposal_outgoing for consent. Refusing mixed overrides at the preview would also close the gap.",
+   "tradeoffs": "A few more notice and receipt rows for a mixed bundle, at most one per named item. Refusing mixed bundles is simpler but makes an admin repeat the override for each holder.",
+   "verification": "A test that overrides one question each of two holders and checks a `work_changed` notice for both and a `transfer` receipt for each account; it fails on the present code. A second one for the expiry of such a proposal.",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Message, event and receipt are committed in one transaction by a single writer, and repeated operation IDs answer from the stored receipt.",
+  "A transfer checks every revision and recorded holder again inside the transaction that records the consent.",
+  "Live hints carry no content, slow readers are bounded in time, and falling behind leads to a fresh read instead of a loss.",
+  "Each migration sets its version inside its own transaction, and a test drops every index to prove that the schema check notices."
+ ],
+ "coverage": [
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "all non-test code; test modules not read through"
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "all non-test code; test modules not read through"
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "all non-test code: hub, slow consumers, sign-in checks, shutdown; test modules not read through"
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "all non-test code; test modules not read through"
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "all non-test code; test modules not read through"
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "all non-test code; test modules not read through"
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "all non-test code; test modules not read through"
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "all non-test code; test modules not read through"
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "all non-test code; test modules not read through"
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "all non-test code; test modules not read through"
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "all non-test code; test modules not read through"
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "partial",
+   "note": "from the validation of input to the end of the override; its tests only in excerpts"
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "partial",
+   "note": "lines 60-550"
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "partial",
+   "note": "lines 60-467"
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "writer, readers, shutdown and dispatch; part of the repetitive submit functions not read"
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "partial",
+   "note": "version checks, run, apply_one, validate and the index test; not the older migration tests or all of validate_objects"
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "006, 007, 008, 010 and 018 read; 001-005, 009 and 011-017 not read"
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "serve, shutdown and the sweep loop"
+  },
+  {
+   "module": "src/server/routes/uploads.rs",
+   "depth": "partial",
+   "note": "upload and download handlers, most of the file"
+  },
+  {
+   "module": "src/server/routes/messages.rs",
+   "depth": "partial",
+   "note": "lines 1-220"
+  },
+  {
+   "module": "src/server/routes/channels.rs",
+   "depth": "partial",
+   "note": "events and part of the snapshot route"
+  },
+  {
+   "module": "src/server/routes/transitions.rs",
+   "depth": "partial",
+   "note": "parsing of preview and apply"
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "partial",
+   "note": "router, limits, timeouts and draining of bodies"
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "the live feed; the rest belongs to other passes"
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "excerpts: channel lookup, membership checks, who can take work"
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "partial",
+   "note": "the rules, lines 1-420"
+  },
+  {
+   "module": "src/service.rs, src/workers.rs, src/cli.rs, src/tui.rs",
+   "depth": "partial",
+   "note": "only the preview, transition and override paths, for 3SM18-01"
+  },
+  {
+   "module": "src/server/routes/sessions.rs, claims.rs, coordination.rs",
+   "depth": "not_read",
+   "note": "only the functions they call were read"
+  },
+  {
+   "module": "src/server/lifecycle.rs, retention.rs, purge.rs",
+   "depth": "not_read",
+   "note": "only single lines found by searching"
+  },
+  {
+   "module": "PQ-028",
+   "depth": "partial",
+   "note": "the right to make the change is checked again inside the writer; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "server side: receipts are found by channel and sender. The client side in workers.rs was not read; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-042",
+   "depth": "partial",
+   "note": "the sender comes from the session of the request; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-043",
+   "depth": "partial",
+   "note": "claims and unsettled effects are looked up for the whole thread; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-044",
+   "depth": "partial",
+   "note": "a change without effect also leaves a receipt; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-045",
+   "depth": "partial",
+   "note": "close_open_proposals expires open proposals and uses up previews. Its callers in lifecycle.rs were not read; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-046",
+   "depth": "partial",
+   "note": "an approval counts only while its account and agent are active; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-047",
+   "depth": "partial",
+   "note": "require_can_answer runs at the preview, the override and the commit; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-048",
+   "depth": "partial",
+   "note": "departures are split into bounded events and receipts; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-049",
+   "depth": "partial",
+   "note": "the view is bounded and counts what it leaves out; index 018 is there; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-050",
+   "depth": "partial",
+   "note": "delivery is marked only for events of the page returned; an empty page submits no write; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-051",
+   "depth": "partial",
+   "note": "a failed read of attachments fails the page; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-052",
+   "depth": "partial",
+   "note": "the sweep checks the row again under the lock of the upload; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-053",
+   "depth": "partial",
+   "note": "files without a record are removed after the grace period; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-054",
+   "depth": "partial",
+   "note": "sends have a time limit; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-055",
+   "depth": "partial",
+   "note": "server faults close with a code that does not ask for a sign-in; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "PQ-056",
+   "depth": "partial",
+   "note": "roster side only; the client limits were not read; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "CONC-04",
+   "depth": "partial",
+   "note": "purge and trim workers were not read; the shutdown order in mod.rs was, see 3SM2-07"
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "partial",
+   "note": "the receipt key is derived from the operation ID; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "partial",
+   "note": "completion and chunks check the channel and the member in the writer; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "partial",
+   "note": "the state is read again under the lock. As recorded, the race has no test"
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "partial",
+   "note": "ending a session ends its claims and marks its effects uncertain; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "partial",
+   "note": "every part of the view counts towards the size limit; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "partial",
+   "note": "see PQ-048; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "partial",
+   "note": "workers stop first, sockets are closed, the writer stops last; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "partial",
+   "note": "each send has a time limit and hidden channels are remembered until membership changes. The missing test for slow readers is recorded"
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "partial",
+   "note": "an early completion is refused and keeps the bytes; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "partial",
+   "note": "see 3SM2-01; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "partial",
+   "note": "an agent that left is refused before the rename; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "partial",
+   "note": "the view and the settling of effects cover every agent of the account; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "partial",
+   "note": "session and claim changes require an open channel. The archive code in lifecycle.rs was not read; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "partial",
+   "note": "a silent session is ended and replaced; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "partial",
+   "note": "leaving refuses unsettled effects of the agent; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "partial",
+   "note": "at most 500 items for each event; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "full",
+   "note": "deliver ends when the server stops; the test was read and would fail without that branch"
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "partial",
+   "note": "any active member who can answer may take returned work; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "partial",
+   "note": "abandoned effects are found without having been marked; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "partial",
+   "note": "one check on the last heartbeat for every action; the renewal in the client was not read; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "partial",
+   "note": "a lagging page has its session read before `reload` is sent, and each organisation has its own queue; the start of the test was read"
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "partial",
+   "note": "the channel is checked before bytes are written; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "partial",
+   "note": "the upload lock is kept until the writer answers; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "skimmed",
+   "note": "the fix is in the client's src/sync.rs, which was not read; only the test name was found"
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "partial",
+   "note": "rules in threads.rs read; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "partial",
+   "note": "abandoned effects come first and the rest is counted; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "partial",
+   "note": "lists end after 500 with exact counts; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "partial",
+   "note": "`truncated` is returned by the roster route; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "partial",
+   "note": "a cursor past the end gives an empty page without overflow; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "partial",
+   "note": "reply rules in threads.rs read"
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "partial",
+   "note": "decline and cancel load items through item_to_close, which allows a vacant role; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "partial",
+   "note": "items are compared without regard to order; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "partial",
+   "note": "MAX_NAMED_ITEMS limits the refusal"
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "skimmed",
+   "note": "the test was found by name; the counting in membership.rs was not read"
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "partial",
+   "note": "the server ends when the writer ends; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "partial",
+   "note": "rule in claims.rs and threads.rs read; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM7-04",
+   "depth": "skimmed",
+   "note": "the test exists; that it names the items in both orders was not checked"
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "partial",
+   "note": "reply_recipient in threads.rs read; its test was not"
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "partial",
+   "note": "reply_recipient in threads.rs read; its test was not"
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "partial",
+   "note": "IDs are accepted only in the stored spelling; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "partial",
+   "note": "the same rule for a live session is used in the view and the roster; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "partial",
+   "note": "the chunk is flushed and synced before it counts; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "full",
+   "note": "the test was read: it drops each index in turn and requires a refusal, so it can fail"
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "partial",
+   "note": "hand_over ends after four intervals without a reader or when access is lost, and a shortened download ends with an error; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "skimmed",
+   "note": "the code of the trim was not read; the test exists"
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "partial",
+   "note": "an effect ID used again for another action is refused; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM13-01",
+   "depth": "partial",
+   "note": "the view is read in one transaction; as recorded, no test"
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "partial",
+   "note": "departures carry the mark into the transfer event; the regression test exists by name; its body was not read"
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "partial",
+   "note": "the fix holds on the server: parse_apply lists the allowed fields and refuses `lease_id` and `fencing`, and ApplyInput no longer has them. The refusal in the local service was not checked; no test of its own, as recorded"
+  },
+  {
+   "module": "3SM16-01",
+   "depth": "not_read",
+   "note": "recorded as the same as LC16-01, which belongs to another pass"
+  }
+ ],
+ "checks_run": [
+  "Read and searched the sources with sed, grep and cat",
+  "Searched src and tests for each regression test named for this area in findings.md: every name was found",
+  "Traced every caller of the transition preview route in the CLI, TUI, local service and workers",
+  "Checked that this report parses as JSON"
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires: no tests, no fault injection, no measurements. Both findings are confirmed by reading only.",
+  "Most regression tests were checked for existence, not read; that they can fail is therefore mostly not verified.",
+  "The results in review-context/evidence.md are the implementer's and were not repeated.",
+  "Several modules were read in part or not at all; see coverage."
+ ],
+ "release_blockers": []
+}

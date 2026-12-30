@@ -1,0 +1,89 @@
+{
+ "summary": "The command line, sessions, skills and guides are sound on reading. Two of the wake fixes of cycle 11 are incomplete. Archiving, restoring or purging a channel, and freezing it for a cutover, stop the channel but not the coding tool that a wake started there (CLI11-002). Stopping the service still kills woken tools at once, although the documentation says that they are asked first (CLI11-003). Nothing was built or run.",
+ "findings": [
+  {
+   "id": "CLI12-001",
+   "title": "Archiving or freezing a channel stops it but not its woken coding tool (CLI11-002 incomplete)",
+   "category": "agent integration",
+   "location": "src/service.rs:7353-7362 (legacy_cutover_freeze), src/service.rs:17600-17665 (LifecycleAction), src/bindings.rs:880 (set_observed_lifecycle), src/sync.rs:1743-1775 and 1898-1920, src/messages.rs:1804 (mark_archived_in_transaction)",
+   "evidence": "The supervisor stops a launcher only through WakeSupervisor::cancel. A search of src finds these callers in src/service.rs: wake disable, session revoke, channel stop, detach, the rollback export, profile logout, revoked grant, purge tombstone and revoked membership. Freeze calls only wake::cancel_channel, which changes journal rows; the rollback export (10308-10317) does both. Archive, restore and purge requests set desired_state to 'stopped' through set_observed_lifecycle, and an archive that another computer made does the same in sync.rs and messages.rs. None of these paths cancels the wake records or calls the supervisor. The supervisor does not read the journal, so a launch that waits behind a running one still starts afterwards. docs/agents.md (Wake policy) says that stopping a channel cancels pending wakes and stops an in-flight launcher, and the operator reference says that a stopped channel's pending wake is never launched.",
+   "reproduction": "By reading, not run. 1. Enable wake for a binding on a shared channel with --max-runtime 3600. 2. Send it a message; the tool starts and reads its inbox. 3. Send a second message; its launch waits for the first. 4. Archive the channel, here or on another computer that this one syncs with. The channel shows as archived, the first tool works on until its limit, and the second is started when the first ends. For the old-folder case, do the same on an attached channel and run `postquay legacy cutover freeze --channel NAME --json`.",
+   "root_cause": "Stopping the launcher is a separate step that each caller must remember. The paths that stop a channel without `channel stop` were not included.",
+   "impact": "A coding tool that nobody watches keeps changing files, up to the configured maximum runtime of one hour, for a channel that the person closed. A waiting launch can start another one. After an archive the record of a wake that has not begun is also not marked as cancelled.",
+   "recommendation": "Put the three steps (read bindings_of_channel, cancel_channel, supervisor.cancel) in one helper. Call it from the freeze and after a successful archive, restore or purge request, and after an ingest, snapshot page or queue result that moved the channel from running to stopped.",
+   "tradeoffs": "The sync paths must report that they stopped the channel, because the supervisor may be told only after their transaction is committed.",
+   "verification": "Extend an_agent_at_work_is_neither_doubled_nor_forgotten, or add a service test with a real supervisor: start a launcher, queue a second, then apply an archive event and, separately, a freeze. Expect the first process to end and the second never to start.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI12-002",
+   "title": "Stopping the service still kills a woken tool at once, without asking it to end (CLI11-003 incomplete)",
+   "category": "agent integration",
+   "location": "src/wake.rs, supervise(): the loop after shutdown (`for mut entry in running`) and the `entry.ended` branch at the runtime limit; docs/agents.md, Wake policy",
+   "evidence": "On shutdown the supervisor leaves its loop and calls kill_tree, which is SIGKILL to the process group, for every running entry. RunningChild::end, which sends SIGTERM and allows TIME_TO_END, is used only for cancellations and for the runtime limit of a launcher that still runs. Programs left behind by an ended launcher also get SIGKILL directly at the limit. docs/agents.md says that the child is asked to end with SIGTERM and killed two seconds later 'at the runtime bound and on service shutdown', and that this includes programs left behind. The regression test a_launcher_is_asked_to_end_before_it_is_killed calls cancel() and waits for the trap before it calls stop(), so it does not cover shutdown.",
+   "reproduction": "By reading, not run. 1. Let a wake start a launcher that traps TERM and writes a file. 2. Run `postquay service stop` while it runs. The process group gets SIGKILL and the file is never written. `self update` stops the service in the same way.",
+   "root_cause": "The fix added the polite end to the supervisor's loop only. The code after the loop was left as it was.",
+   "impact": "A coding tool may be cut off in the middle of writing a file or before it saves its own state, on every service stop or update. The launcher also leaves its private socket behind until the next session starts. The documentation promises otherwise.",
+   "recommendation": "After the loop call end() on every entry, poll until all groups are gone or TIME_TO_END has passed, then kill what remains. Use end() for left-behind programs at the limit too.",
+   "tradeoffs": "A service stop can take up to two seconds longer when a woken tool ignores the request. The updater waits up to 30 seconds for the service to stop, so this fits.",
+   "verification": "Repeat a_launcher_is_asked_to_end_before_it_is_killed with supervisor.stop() in place of cancel(), and check that a program that ignores TERM is gone when stop() returns.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Session access is checked by the system's record of who started a process, not by a secret in the environment.",
+  "Launcher arguments are kept strictly apart from the command's own flags, with parser tests.",
+  "The supervisor orders launches and cancellations by one sequence number, so a cancellation cannot stop a later launch.",
+  "The guides are tested against the real command help, and their wake examples start `postquay session launch`."
+ ],
+ "coverage": [
+  {"module": "CLI9-001", "depth": "full", "note": "Fixed. Help, agents.md, the guide and all host examples of the operator reference start postquay session launch."},
+  {"module": "CLI9-003", "depth": "full", "note": "Fixed. Help and guides speak of an approval link."},
+  {"module": "CLI10-001", "depth": "full", "note": "Fixed. session_revoke with ended=true cancels nothing."},
+  {"module": "CLI10-002", "depth": "full", "note": "Fixed. A launcher error before anything was read is launch_failed and counts towards the limit; the test checks the outcome with and without a started session."},
+  {"module": "CLI10-003", "depth": "full", "note": "Fixed. Examples use whole paths and give the reason."},
+  {"module": "CLI10-004", "depth": "full", "note": "Fixed. An unreachable launcher leads to operator_forbidden; the session test covers it with an unreadable socket."},
+  {"module": "CLI10-005", "depth": "full", "note": "Fixed in the help, agents.md and both guides."},
+  {"module": "CLI10-006", "depth": "full", "note": "Fixed. The guide has the private channel steps."},
+  {"module": "CLI11-001", "depth": "full", "note": "Fixed. A launch waits for a running one of the same binding; unit and process tests can fail."},
+  {"module": "CLI11-002", "depth": "full", "note": "Incomplete. Channel stop, detach, logout, revocation and purge tombstone reach the launcher; archive, restore, purge request and cutover freeze do not. See CLI12-001."},
+  {"module": "CLI11-003", "depth": "full", "note": "Incomplete. Correct for cancellations and the runtime limit of a running launcher, not for service shutdown. See CLI12-002."},
+  {"module": "CLI11-004", "depth": "full", "note": "Fixed. Help and agents.md say that turning a policy off needs no approval."},
+  {"module": "ARCH11-002", "depth": "full", "note": "Fixed. The launcher gets ANSWER_TIMEOUT; the session test stops it for three seconds."},
+  {"module": "LC11B-01", "depth": "partial", "note": "The command makes both export paths absolute, and tests/detach.rs sends a relative one to the service. The service side was not read in full."},
+  {"module": "src/cli.rs", "depth": "partial", "note": "Lines 310-6458 read; the first 310 lines in part, tests mostly by name."},
+  {"module": "src/cli/", "depth": "full", "note": "onboard.rs and server_admin.rs read."},
+  {"module": "src/skills.rs", "depth": "full", "note": "Read, with no finding."},
+  {"module": "src/main.rs", "depth": "full", "note": "Read, with no finding."},
+  {"module": "src/session.rs", "depth": "full", "note": "Read, with no finding."},
+  {"module": "src/contract.rs", "depth": "full", "note": "Read, with no finding."},
+  {"module": "src/wake.rs", "depth": "full", "note": "Production code read; most tests read."},
+  {"module": "src/ipc/unix.rs", "depth": "partial", "note": "Connection, listener, run socket and parent check read."},
+  {"module": "src/service.rs", "depth": "partial", "note": "Only the wake, session, pause, stop, cutover, lifecycle and transition paths that leave this area."},
+  {"module": "skills/", "depth": "full", "note": "Compared with the commands and with the service's checks on transitions."},
+  {"module": "prompts/", "depth": "partial", "note": "README read."},
+  {"module": "docs/agents.md", "depth": "full", "note": "Compared with the code; the differences are in the two findings."},
+  {"module": "README.md", "depth": "full", "note": "Read, with no finding."},
+  {"module": "docs/guide/", "depth": "partial", "note": "Text of index.html read; operator reference read except part of section 6. Markup and pictures were not reviewed."}
+ ],
+ "checks_run": [
+  "Read source, tests and documents, and searched them for every caller of the wake cancellation functions and every place that stops a channel.",
+  "Compared the documented commands and wake policy with the code by reading.",
+  "Checked that this report parses as JSON and has the fields the schema requires."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires. Both findings and all fixes were checked by reading only.",
+  "No coding tool was started, and Linux and macOS behaviour was not observed.",
+  "Earlier findings on this area from cycles 1 to 8 were read in the ledger, but were not each checked again one by one.",
+  "changes.diff, baseline.md and coverage.md of the review context were not read."
+ ],
+ "release_blockers": []
+}

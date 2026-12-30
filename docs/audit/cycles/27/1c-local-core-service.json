@@ -1,0 +1,85 @@
+{
+ "summary": "Lines 4103-12930 of src/service.rs were read in full, with the calls they make into the legacy adapter, the journal, the file pool and the workers followed where a decision depended on them. The upload, hydration, wait, checksum, import, cutover and local-retention state machines hold together. Two defects remain, both in the handling of old shares. The repair of LC26C-01 is incomplete: a refused `channel start` records the channel as stopped while the adapter goes on trying in the background, later opens the share, takes the role lock and reads messages that the service then drops, and the next `channel start` does not bring them back. The scan limit added for ARCH26-002 can refuse a cutover freeze after the adapter was already stopped. Nothing was built or run.",
+ "findings": [
+  {
+   "id": "LC27C-01",
+   "title": "After a refused start, a share that comes back is opened for a stopped channel, and its new messages are dropped until the next stop or restart (LC26C-01 is incomplete)",
+   "category": "messaging integrity / state transitions",
+   "location": "src/legacy/adapter.rs handle_command (Command::Start, about lines 631-638), run (about 590-608), start_adapter (early Ok for a running adapter); src/service.rs dispatch_async \"channel_start\" (lines 7897-7980), apply_legacy_events Event::Resumed (about 9632-9655), PendingIngest::poll (about 9795-9803)",
+   "evidence": "At service start a missing share puts its StartRequest into `later` (start_when_ready). `Command::Start` removes that entry only `if result.is_ok()`. When the start fails, the service calls `set_resolved_state(..., \"stopped\")` and changes only `last_error` on the attachment, whose state stays 'frozen'. The entry in `later` survives, so within five seconds of the share's return `start_adapter` takes the role lock and sends Event::Resumed. Its UPDATE checks only `state = 'frozen'` and the cutover reason, not channels.desired_state, so the attachment says 'running' while the channel is stopped. The adapter scans at once, puts each verified message into `adapter.seen` and sends Ingested. preflight_ingest does not look at the channel state. PendingIngest::poll then finds `channel_running` false, releases the reservation and returns true without `legacy.retry`; its comment relies on a re-scan at the next start. The next `channel start` does not re-scan: start_adapter returns Ok(()) for an adapter that runs and is not frozen, and ignores the fresh `known` list. The messages stay in `seen` and are never offered again by that adapter. The test a_share_that_was_missing_at_the_start_is_opened_when_it_comes performs exactly the refused start and then asserts that the attachment becomes 'running'; it never looks at the channel's own state or at a delivered message.",
+   "reproduction": "1. Attach a share, start the channel, stop the service. 2. Make the share unavailable and start the service: the attachment is frozen with missing_mount. 3. Run `channel start`: it is refused with legacy_share_unavailable, and the channel is now recorded as stopped. 4. Let the peer have a new message on the share, make the share available and wait more than five seconds: the attachment says running, the role lock is held, the channel is stopped. 5. Run `channel start`: it succeeds. 6. The message does not appear in the inbox. It appears only after `channel stop` and `channel start`, or after a restart of the service. Derived from the code; not run.",
+   "root_cause": "The service treats a refused start as a stopped channel, but the adapter thread keeps the standing request to open it. Two owners disagree on whether the channel should run, and the early return for a running adapter keeps the `seen` set of the time when its messages were dropped.",
+   "impact": "The natural recovery (start is refused, mount the drive, start again) silently withholds the peer's messages that were on the share. Nothing is destroyed: they stay on the share. Meanwhile the status contradicts itself, a channel shown as stopped holds the role lock against another computer and writes its pending publications to the share, and an import into the channel ends early because its attachment is 'running'.",
+   "recommendation": "Make one decision hold on both sides. Either drop the entry in `later` when an explicit start fails, so that stopped means stopped, or keep the channel's desired state 'running' and the attachment frozen when a waiting request exists, and say in the refusal that it is tried again. In both cases let Event::Resumed take effect only when the channel should run, and stop the adapter otherwise. A message released because the channel does not run should also leave `seen`, or a start should begin from the fresh `known` list.",
+   "tradeoffs": "Dropping the entry is the smaller change, but a person then has to start the channel again after the drive is mounted. Keeping the channel running matches the present test name and needs a clear message, because the command reports an error although the wish is kept.",
+   "verification": "Extend a_share_that_was_missing_at_the_start_is_opened_when_it_comes: put a peer message on the share before it is moved back, assert that the channel state and the attachment state agree after the refused start and after the share returns, then start the channel and wait for the message in the inbox. It must fail on the present code.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC27C-02",
+   "title": "A cutover freeze refused because eight shares are being read leaves the adapter stopped while the channel is shown as running",
+   "category": "reliability / error handling",
+   "location": "src/service.rs dispatch_async \"legacy_cutover_freeze\" (lines 7520-7565) and start_scan (about 9883-9912)",
+   "evidence": "The freeze first calls `runtime.stop_channel(&resolved.channel_id)?` and cancels the wakes, and only then `start_scan(row.share_root.clone())?`. Since ARCH26-002, start_scan answers service_busy when SHARE_SCANS (8) scans are running, which includes scans whose command is gone and whose drive does not answer. That error leaves the closure and is sent as a plain `failure(request_id, error)`. PendingCutover::stopped_error, which records the channel as stopped and tells the caller, is reached only once a PendingCutover exists. So channels.desired_state and legacy_attachments.state both stay 'running' with no adapter behind them. The general limit does not prevent this: imports_full compares the pending imports and cutovers with 16, and scans of ended commands are no longer in those lists.",
+   "reproduction": "1. Have eight share scans in progress, for example repeated and interrupted imports or parity checks of a share on a drive that does not answer. 2. On another attached, running channel with a planned cutover, run `legacy cutover freeze`. 3. It answers service_busy, 'Too many remote operations are in flight; retry shortly'. 4. The channel is still shown as running, but peer messages are no longer read and local messages are no longer published until it is started again or the service restarts. Derived from the code; not run.",
+   "root_cause": "The step with a side effect comes before the step that can be refused, and the early return goes round the code that reports a stopped channel.",
+   "impact": "Delivery to and from the share stops without a word if the person gives up the freeze after the refusal. Repeating the freeze successfully, `channel start` or a restart repairs it. No message is lost. It needs eight scans at once, so it is rare.",
+   "recommendation": "Reserve the scan place before the adapter is stopped, and start reading only after the stop so that the watermark is still taken from a quiet writer. Otherwise handle the error of start_scan here as stopped_error does: record the channel as stopped and say so in the answer.",
+   "tradeoffs": "Starting the scan itself before the stop would be simpler but could miss a message that the writer publishes meanwhile, so the place and the start of the reading should be separate.",
+   "verification": "A service test that occupies all SHARE_SCANS places, asks for a freeze of a running attached channel, and asserts that the adapter still runs, or that the channel is recorded and reported as stopped.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "An upload distinguishes a refusal, a broken link, a journal that cannot be written and an unknown outcome, and only a receipt settles a message that may have arrived.",
+  "Hydration checks in the same transaction that the message is still there and the channel attached, and removes a file that arrived too late.",
+  "changes_the_server and operation_of list every kind of remote work without a default, so a new kind must be decided.",
+  "The import releases its reservations only after its running copies have answered, and re-checks inside the write transaction that the channel may be imported into.",
+  "Cutover transitions are compare-and-set updates, so overlapping parity, import and activation steps cannot skip a state.",
+  "A local clean-up runs only against an unchanged preview, and protects messages that an attached share does not hold."
+ ],
+ "coverage": [
+  {"module": "src/service.rs lines 4103-12930", "depth": "full", "note": "Hydration, wait, uploads, checksums, evidence, dispatch, legacy events, ingest, import, cutover, remote dispatch, create, join, leave, lifecycle preview, local and server history commands, local policy, and the start of history retrieve."},
+  {"module": "src/service.rs other lines", "depth": "partial", "note": "Read to follow calls: about 500-556, 640-1410, 3109-3176, 3900-4102, 12930-13090, 18749-18861, 19312-19335, and the tests at about 24205-24480 and 31494-31614. The rest was not read."},
+  {"module": "src/legacy/adapter.rs", "depth": "partial", "note": "The command interface, supervisor loop, start, probe, scan, message check, publishing loop, ingest preflight and the beginning of apply_ingest."},
+  {"module": "src/legacy/cutover.rs", "depth": "partial", "note": "State transitions and the activation check. The export and comparison code was not read."},
+  {"module": "src/legacy/import.rs", "depth": "partial", "note": "channel_is_importable and the first part of commit_chunk."},
+  {"module": "src/messages.rs", "depth": "partial", "note": "Upload progress and outbox state functions, and the beginning of thread."},
+  {"module": "src/retention.rs", "depth": "partial", "note": "apply_local_rows and the references to an attached share."},
+  {"module": "src/file_io.rs", "depth": "partial", "note": "Chunk reading, cache append, the import copy limit and its test."},
+  {"module": "src/bindings.rs", "depth": "partial", "note": "set_resolved_state and stop_legacy_channel only."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "Upload answers and the classification of failures."},
+  {"module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/spool.rs", "depth": "not_read", "note": "Left to the other parts of this pass."},
+  {"module": "LC26C-01", "depth": "full", "note": "Incomplete. The share is retried and shown as frozen, but a refused start leaves channel and adapter in disagreement and messages are dropped. See LC27C-01. The test asserts the attachment state only."},
+  {"module": "ARCH26-002", "depth": "full", "note": "A scan ends when its handle is dropped, and its place is given back on every path, also when the thread cannot start. The new refusal has a side effect in the freeze: LC27C-02."},
+  {"module": "ARCH26-001", "depth": "full", "note": "PendingIngest::poll uses copy_for_import and asks again when there is room. The test would fail with more than two copies at a time."},
+  {"module": "ARCH25-001", "depth": "full", "note": "The limit of two copies is counted across all imports, and the place is returned when a copy is refused or its job dropped. The test can fail."},
+  {"module": "ARCH25-002", "depth": "partial", "note": "The stop flag, its checks and the test were seen; the whole pool loop was not read."},
+  {"module": "ARCH25-003", "depth": "full", "note": "Import scan, cutover validation and scan end when the connection is gone, and the channel leaves active_imports. The test covers import and parity."},
+  {"module": "LC24C-03", "depth": "full", "note": "Every kind with an operation ID is in operation_of without a default, and remote_timeout attaches it."},
+  {"module": "LC26D-02", "depth": "full", "note": "The shutdown path of daemon_loop uses cut_off for each pending remote job. The test covers the answer, as the list says."},
+  {"module": "LC26D-01", "depth": "partial", "note": "end_lapsed runs with each heartbeat and in the handling of the decision. The callers, the function and the test were read, not the whole decision code."},
+  {"module": "LC24D-01, LC25D-01", "depth": "partial", "note": "The test distinguishes a live from an ended claim and can fail. The resolving code lies outside these lines and was not read in full."},
+  {"module": "LC26B-01", "depth": "partial", "note": "apply_local_rows groups threads in one transaction with a savepoint for each. A failed commit counts nothing, and both callers handle a trim that stopped part of the way."},
+  {"module": "LC25-01, LC26-01", "depth": "skimmed", "note": "Only the queue_list handler lies in these lines. The query was not read."}
+ ],
+ "checks_run": [
+  "Read-only shell commands (sed, grep) on the exported checkout",
+  "JSON parse and field check of this report"
+ ],
+ "limitations": [
+  "Nothing was built, run or tested, as the brief requires. Both findings come from tracing the code.",
+  "Line numbers marked 'about' may differ by a few lines.",
+  "review-context/changes.diff was not read; the fixes were judged in the current code.",
+  "Earlier findings that lie outside lines 4103-12930 were not verified here."
+ ],
+ "release_blockers": []
+}

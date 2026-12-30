@@ -1,0 +1,122 @@
+{
+  "summary": "Completed Round 49 read-only specialist audit of pass 1b-local-core-files on commit 8691f52 covering src/retention.rs, src/journal.rs, src/bindings.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, and src/ipc/{mod,unix,windows}.rs, plus end-to-end execution paths through src/service.rs, src/sync.rs, src/messages.rs, src/attachments.rs, src/sync_quarantine.rs, src/wake.rs, src/session.rs, src/workers.rs, src/cli.rs, src/cli/onboard.rs, and server/schema modules. Verified the Cycle 48 fixed-pending-review defect in this area (LC48B-001) directly against code and regression tests. Found zero remaining actionable defects in the assigned area.",
+  "findings": [],
+  "strengths": [
+    "Atomic savepoint and IMMEDIATE transaction discipline across bindings, spool, retention, and journal migrations (including LC48B-001 SAVEPOINT set_resolved_state in src/bindings.rs:284-319, LC46B-001 hardened export_pending with O_NOFOLLOW|O_NONBLOCK and fstat/owner/0600 verification in src/bindings.rs, and SC44-002 transactional SAVEPOINT spool::release in src/spool.rs).",
+    "Strict fail-closed file I/O and IPC isolation: FilePool bounds concurrent copy/import/hash/chunk/remove slots with RAII guards (ImportPlace), RealFs distinguishes FileFailure::Changed from FileFailure::Io without false corruption marking, and Unix/Windows IPC enforces same-user peer credentials, 0o700 private state directories, symlink/reparse refusal, total request deadlines, and /tmp-squat fallback to private runtime directories.",
+    "Conservative local retention preview/apply safety: local_preview_inner protects active, open, recent, unresolved-effect, handover-evidence, outbox, held_drafts, and sync_quarantine reply-parent threads, recomputes digest at pinned high_water_seq before per-thread eviction transactions, and synchronously unlinks evicted cache files after row commit while settle_hydration rechecks evicted_at IS NULL inside BEGIN IMMEDIATE.",
+    "Complete schema validation and monotonic migration enforcement in src/journal.rs (schemas 1-21) verifying all tables, columns, indexes, and triggers including schema 20/21 additions (event_sequence, may_have_arrived, share_channel_id, drain_pending).",
+    "Consistent error/exit-code and contract tables in src/domain.rs and src/contract.rs with explicit read-vs-mutation classification in ErrorBody::remote_pending and fail-closed default for unknown commands."
+  ],
+  "coverage": [
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all 3,261 lines. Verified LC48B-001 (fixed pending review): set_resolved_state (src/bindings.rs:265-333) wraps UPDATE channels RETURNING observed_state and conditional UPDATE sync_cursors SET drain_pending = 0 in SAVEPOINT set_resolved_state with ROLLBACK TO + RELEASE on error, covered by cycle48_set_resolved_state_rolls_back_atomically_on_drain_pending_failure (src/bindings.rs:3177-3260). Also verified LC46B-001 export_pending hardening, LC44B-001 resolve_lifecycle_channel, LC42B-001 adopt_remote_channel rename/free_agent_name handling, LC36D-03 set_observed_lifecycle purged/detached/membership_revoked preservation, and LC-002/007/009 invariants. Traced adopt_remote_channel, set_observed_lifecycle, for_folder, detach, and reattach callers end-to-end."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all 3,717 lines. Audited HistoryPreviewStore bounds/TTL, local_preview_inner protection rules (including LC42B-003 sync_quarantine reply-parent protection), local_preview_at digest recomputation, apply_local_rows per-thread eviction and attachment clearing, local_policy_set/status/pause/due transactions, and traced history_preview/history_apply/history_policy/run_local_policy_due_at callers in src/service.rs (including LC42B-002 detached guard and LC43B-001 older_than_seconds bounds)."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1600 of 3,943 (all production code lines 1-940 read in full; remainder is #[cfg(test)]). Verified SCHEMA_VERSION = 21, MIGRATIONS 1..=21, transactional apply_migration, validate checks across all tables/columns/indexes/triggers, WAL/foreign_keys/busy_timeout configuration, and read-only diagnose. Cross-checked against src/schema.sql and migrations schema_008/011/012/013/014/015/020/021.sql."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all 1,184 lines. Verified quota reservation (reserve/stage/release), SC44-002 SAVEPOINT-protected transactional spool::release returning Result<(), ErrorBody> before async unlink, SYNC-011 unreferenced_staged check across outbox/held_drafts/sync_quarantine/message_attachments, orphan sweep on startup, and interaction with PendingAttach, PendingIngest, PendingImport, PendingUpload, and release_settled_uploads."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all 1,736 lines. Verified RealFs symlink/reparse checks, inspect/copy/hash_file/read_chunk/write_cache/remove error classification (LC28C-03/LC31B-01), FilePool queue/slot bounds and ImportPlace RAII accounting, and traced copy failure cleanup across PendingAttach, PendingIngest, and PendingImport in src/service.rs."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1,998 lines. Verified Envelope serialization, ErrorBody constructors, SERVER_ERRORS table, ErrorBody::remote_pending read-vs-mutation classification against src/service.rs IPC commands, and exit_code_for mapping across all local and remote error codes."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines. Verified AGENT_OPERATIONS, COMMANDS capability descriptors, stdin payload field allowlists (reject_payload_fields), wait/inbox/cursor bounds, and alignment with src/cli.rs and src/service.rs."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read all 203 lines. Verified platform dispatch, timeout constants (ANSWER_TIMEOUT, DEFERRED_READ_TIMEOUT, REQUEST_READ_TIMEOUT), framing limits, and timeout classification helpers."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1,067 lines. Verified state dir 0o700/owner/non-symlink checks, flock lock with O_NOFOLLOW, LC-011 /tmp fallback + private_runtime_dir() fallback ordering, CONC-01 whole-request deadline enforcement in read_message, SO_PEERCRED/LOCAL_PEERCRED peer UID validation, descendant-PID verification for session launcher sockets (bind_run/connect_run), and stale run-socket cleanup."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read all 966 lines. Verified named-pipe security descriptor (owner-only DACL), handle/file-lock semantics, framing, and timeout/error mapping."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Traced cross-module callers and invariants across lines 1-2600, 2900-5200, 5800-16000, 17600-23200 covering AcceptLoop/Attendants concurrency, PendingAttach/PendingHydration/PendingUpload/PendingWait/PendingIngest/PendingImport/PendingCutover lifecycles, DeferredKind::LifecycleAction/Sync/Create/Join/Logout/Publish/QueueReconcile/Resubmit, apply_reconcile, apply_events_page, apply_snapshot_page, apply_retirements_page, apply_tombstone, channel_start/stop/detach/reattach, and history_preview/apply/policy commands."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3200 of 7,091 covering SyncRuntime::reset_channel (LC40B-001), ingest_events_notifying, ingest_snapshot, apply_retirements, rehydrate_thread, running_targets, follow_up_target, and SC42-001 drain_pending lifecycle."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read all 605 lines. Verified SYNC-011 staged_files preservation, quarantine_regression/quarantine_rows transaction semantics, and interaction with bindings::detach and retention::local_preview_inner."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3200 of 8,444 covering upload_progress, mark_accepted/mark_state/mark_unanswered/mark_refused, outbox/held_drafts/sync_quarantine transitions, and LC36D-03/LC45B-001 queries."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 of 1,339 covering attachment state transitions, cache paths, and hydration/verification helpers."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1400 of 2,924 covering cancel_channel/cancel_binding/cancel_profile and WakeSupervisor::stop_closed handling for archived/stopped/revoked channels."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 of 1,301 covering session grants, handle creation, and ipc::bind_run/connect_run usage."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 650-1200, 1750-2300, 2550-4200 covering reconcile, remote_agents, fetch_events/snapshot/tombstone/retirements, and WorkerRegistry sign-in tracking."
+    },
+    {
+      "module": "src/cli.rs and src/cli/onboard.rs",
+      "depth": "partial",
+      "note": "Read src/cli/onboard.rs in full (1,058 lines) and src/cli.rs lines 1000-1600, 3100-7300 to verify folder_binding canonicalization (current_folder().canonicalize()), absolute_path normalization before IPC, and exit code/remote_pending alignment."
+    },
+    {
+      "module": "src/server/{membership,messages,transitions}.rs",
+      "depth": "skimmed",
+      "note": "Spot-checked LIST_CHANNELS_SQL (grouped by channel_id with MIN(visible_from_seq)), publish_with_hints event payload fields, and transition receipt structures to verify client assumptions in bindings::adopt_remote_channel and retention::handover_evidence."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code path review of all assigned local-core file/storage/IPC modules and cross-module callers against commit 8691f52 (strictly read-only; no builds, tests, git commands, or network access executed).",
+    "Direct code and test verification of Cycle 48 fixed-pending-review finding LC48B-001 in src/bindings.rs:265-333 and src/bindings.rs:3177-3260, plus spot verification of prior Cycle 1-47 fixes touching assigned files."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: did not execute cargo test, cargo clippy, or runtime OS-specific IPC/filesystem drills (Linux/macOS/Windows runtime behavior assessed from source and review-context/evidence.md).",
+    "Test-only sections at the tail of src/journal.rs (lines 1601-3943) were not read in full; all production code in every assigned file was read in full."
+  ],
+  "release_blockers": []
+}

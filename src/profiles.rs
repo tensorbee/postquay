@@ -67,6 +67,14 @@ pub struct ProfileRow {
     pub last_error: Option<String>,
 }
 
+impl ProfileRow {
+    /// Signed in, and the server has not ended it. A profile whose credential
+    /// ended still wants to be signed in, but only a new link can do that.
+    pub fn is_connected(&self) -> bool {
+        self.desired_state == SIGNED_IN && self.observed_state != REAUTH_REQUIRED
+    }
+}
+
 /// The metadata written by `login_complete`.
 pub struct NewProfile<'a> {
     pub profile_id: &'a str,
@@ -96,6 +104,30 @@ pub fn find_by_name(
         )
         .optional()
         .map_err(ProfileError::from)
+}
+
+/// Whether an administrator ended this sign-in, rather than it running out. An
+/// open connection hears `membership_lapsed` for the same reasons.
+pub fn is_revoked(last_error: Option<&str>) -> bool {
+    matches!(
+        last_error,
+        Some("device_revoked" | "grant_revoked" | "membership_lapsed")
+    )
+}
+
+/// Whether the server ended this sign-in, so that only a new one helps. A stored
+/// secret says nothing about that. A lost secret or a crash is looked at again.
+fn ended_by_server(row: &ProfileRow) -> bool {
+    row.observed_state == REAUTH_REQUIRED
+        && !matches!(
+            row.last_error.as_deref(),
+            None | Some(
+                "credential_not_found"
+                    | "credential_store_unavailable"
+                    | "worker_panic"
+                    | "worker_unavailable"
+            )
+        )
 }
 
 pub fn find_by_id(
@@ -129,28 +161,49 @@ pub fn list(connection: &Connection) -> Result<Vec<ProfileRow>, ProfileError> {
 }
 
 /// Insert a new signed-in profile, or replace the metadata of an existing
-/// signed-out row with the same name. A signed-in row with that name is a
+/// disconnected row with the same name. A connected row with that name is a
 /// conflict. One transaction.
 pub fn upsert_signed_in(
     connection: &mut Connection,
     profile: &NewProfile<'_>,
+) -> Result<ProfileRow, ProfileError> {
+    upsert_signed_in_inner(connection, profile, false)
+}
+
+/// Like `upsert_signed_in`, but permits replacing a row SQLite still shows as
+/// connected when the daemon holds an unpersisted `pending_logout` or non-lock
+/// `pending_stream_auth` for that exact `profile_id` (LC46-001).
+pub fn upsert_signed_in_replacing(
+    connection: &mut Connection,
+    profile: &NewProfile<'_>,
+) -> Result<ProfileRow, ProfileError> {
+    upsert_signed_in_inner(connection, profile, true)
+}
+
+fn upsert_signed_in_inner(
+    connection: &mut Connection,
+    profile: &NewProfile<'_>,
+    replace_connected: bool,
 ) -> Result<ProfileRow, ProfileError> {
     let now = crate::server::events::rfc3339_utc(profile.now);
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(ProfileError::from)?;
 
-    let existing: Option<(String, String)> = transaction
+    let existing: Option<(String, bool)> = transaction
         .query_row(
-            "SELECT profile_id, desired_state FROM profiles WHERE name = ?1",
-            params![profile.name],
+            "SELECT profile_id, desired_state = ?2 AND observed_state <> ?3
+             FROM profiles WHERE name = ?1",
+            params![profile.name, SIGNED_IN, REAUTH_REQUIRED],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(ProfileError::from)?;
 
     let profile_id = match existing {
-        Some((_, state)) if state == SIGNED_IN => return Err(ProfileError::Conflict),
+        Some((existing_id, true)) if !replace_connected || existing_id != profile.profile_id => {
+            return Err(ProfileError::Conflict);
+        }
         Some((profile_id, _)) => {
             transaction
                 .execute(
@@ -205,6 +258,10 @@ pub fn upsert_signed_in(
         }
     };
 
+    // Re-login reactivates the same profile id and unpauses its channels in the
+    // same transaction so a DB error can never leave ProfileRuntime or channels
+    // out of sync with the signed-in profile row (LC37C-001).
+    resume_profile_channels(&transaction, &profile_id, profile.now)?;
     transaction.commit().map_err(ProfileError::from)?;
     find_by_id(connection, &profile_id)?.ok_or(ProfileError::NotFound)
 }
@@ -228,6 +285,58 @@ pub fn set_observed(
         )
         .map_err(ProfileError::from)?;
     Ok(())
+}
+
+/// Atomically record a profile's observed state and pause its channels inside
+/// one IMMEDIATE transaction so a partial SQLite fault never leaves split
+/// profile/channel state (LC38D-02).
+pub fn set_observed_and_pause_channels(
+    connection: &mut Connection,
+    profile_id: &str,
+    desired_state: &str,
+    observed_state: &str,
+    last_error: Option<&str>,
+    channel_observed: &str,
+    now: SystemTime,
+) -> Result<(), ProfileError> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(ProfileError::from)?;
+    set_observed(
+        &transaction,
+        profile_id,
+        desired_state,
+        observed_state,
+        last_error,
+        now,
+    )?;
+    pause_profile_channels(&transaction, profile_id, channel_observed, now)?;
+    transaction.commit().map_err(ProfileError::from)
+}
+
+/// Atomically record a profile's observed state and reopen its locked channels
+/// inside one IMMEDIATE transaction (LC38D-02).
+pub fn set_observed_and_reopen_channels(
+    connection: &mut Connection,
+    profile_id: &str,
+    desired_state: &str,
+    observed_state: &str,
+    last_error: Option<&str>,
+    now: SystemTime,
+) -> Result<(), ProfileError> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(ProfileError::from)?;
+    set_observed(
+        &transaction,
+        profile_id,
+        desired_state,
+        observed_state,
+        last_error,
+        now,
+    )?;
+    reopen_profile_channels(&transaction, profile_id, now)?;
+    transaction.commit().map_err(ProfileError::from)
 }
 
 /// In-memory runtime state for one signed-in profile. The refresh secret stays
@@ -272,6 +381,8 @@ pub fn connection_label(status: &str) -> &'static str {
 #[derive(Default)]
 pub struct ProfileRuntime {
     entries: HashMap<String, RuntimeProfile>,
+    /// A command needed the secret of a locked profile.
+    look_for_open_store: std::cell::Cell<bool>,
 }
 
 impl ProfileRuntime {
@@ -302,6 +413,7 @@ impl ProfileRuntime {
         let status = store.status();
         for row in signed_in {
             let (observed, last_error): (&str, Option<&str>) = match status {
+                _ if ended_by_server(&row) => (REAUTH_REQUIRED, row.last_error.as_deref()),
                 StoreStatus::Available => match row.credential_ref.as_deref() {
                     Some(reference) => match store.load(reference) {
                         Ok(_) => (OFFLINE, None),
@@ -316,17 +428,27 @@ impl ProfileRuntime {
                     (LOCKED, Some("credential_store_unavailable"))
                 }
             };
-            set_observed(
-                connection,
-                &row.profile_id,
-                SIGNED_IN,
-                observed,
-                last_error,
-                now,
-            )?;
             if observed == LOCKED || observed == REAUTH_REQUIRED {
-                pause_profile_channels(connection, &row.profile_id, observed, now)?;
+                set_observed_and_pause_channels(
+                    connection,
+                    &row.profile_id,
+                    SIGNED_IN,
+                    observed,
+                    last_error,
+                    observed,
+                    now,
+                )?;
+            } else {
+                set_observed_and_reopen_channels(
+                    connection,
+                    &row.profile_id,
+                    SIGNED_IN,
+                    observed,
+                    last_error,
+                    now,
+                )?;
             }
+            let last_error = last_error.map(str::to_owned);
             runtime.entries.insert(
                 row.profile_id.clone(),
                 RuntimeProfile {
@@ -341,11 +463,24 @@ impl ProfileRuntime {
                     credential_ref: row.credential_ref,
                     status: observed.to_owned(),
                     last_sync: None,
-                    last_error: last_error.map(str::to_owned),
+                    last_error,
                 },
             );
         }
         Ok(runtime)
+    }
+
+    pub fn status(&self, profile_id: &str) -> Option<&str> {
+        self.by_id(profile_id).map(|entry| entry.status.as_str())
+    }
+
+    /// Somebody may have opened the credential store, so do not wait to ask it.
+    pub fn look_for_open_store(&self) {
+        self.look_for_open_store.set(true);
+    }
+
+    pub fn take_look_for_open_store(&self) -> bool {
+        self.look_for_open_store.take()
     }
 
     /// Iterate over the signed-in profiles restored at service start. Used to
@@ -386,7 +521,9 @@ impl ProfileRuntime {
 
 /// Pause only the channels owned by one profile: desired state is unchanged and
 /// observed state becomes `reauth_required` (or `locked`). Local channels and
-/// every other profile are untouched.
+/// every other profile are untouched. So is a channel whose state records
+/// something signing in cannot undo, such as a purge or an archive. The end of
+/// a membership stays in `last_error` too: it protects the local history.
 pub fn pause_profile_channels(
     connection: &Connection,
     profile_id: &str,
@@ -397,8 +534,13 @@ pub fn pause_profile_channels(
     connection
         .execute(
             "UPDATE channels
-             SET observed_state = ?1, last_error = ?2, updated_at = ?3
-             WHERE profile_id = ?4",
+             SET observed_state = ?1,
+                 last_error = CASE WHEN last_error IN ('membership_revoked', 'channel_purged')
+                                   THEN last_error ELSE ?2 END,
+                 updated_at = ?3
+             WHERE profile_id = ?4
+               AND observed_state NOT IN ('purged', 'membership_revoked', 'archived',
+                                          'detached', 'provisioning')",
             params![observed, observed, now, profile_id],
         )
         .map_err(ProfileError::from)?;
@@ -416,9 +558,40 @@ pub fn resume_profile_channels(
     connection
         .execute(
             "UPDATE channels
-             SET observed_state = desired_state, last_error = NULL, updated_at = ?1
-             WHERE profile_id = ?2",
+             SET observed_state = desired_state,
+                 last_error = CASE WHEN last_error IN ('membership_revoked', 'channel_purged')
+                                   THEN last_error END,
+                 updated_at = ?1
+             WHERE profile_id = ?2
+               AND observed_state NOT IN ('purged', 'membership_revoked', 'archived',
+                                          'detached', 'provisioning')",
             params![now, profile_id],
+        )
+        .map_err(ProfileError::from)?;
+    Ok(())
+}
+
+/// The same where only the credential store was closed. A channel that rested
+/// for another reason is not touched.
+pub fn reopen_profile_channels(
+    connection: &Connection,
+    profile_id: &str,
+    now: SystemTime,
+) -> Result<(), ProfileError> {
+    connection
+        .execute(
+            "UPDATE channels
+             SET observed_state = desired_state,
+                 last_error = CASE WHEN last_error IN ('membership_revoked', 'channel_purged')
+                                   THEN last_error END,
+                 updated_at = ?1
+             WHERE profile_id = ?2 AND observed_state IN (?3, ?4)",
+            params![
+                crate::server::events::rfc3339_utc(now),
+                profile_id,
+                LOCKED,
+                REAUTH_REQUIRED
+            ],
         )
         .map_err(ProfileError::from)?;
     Ok(())
@@ -434,13 +607,20 @@ pub fn profile_values(
     let rows = list(connection)?;
     let mut values = Vec::new();
     for row in rows {
-        if !all && row.desired_state != SIGNED_IN {
+        let entry = runtime.by_id(&row.profile_id);
+        let (desired_state, observed_state) = match entry {
+            Some(entry) if entry.status == LOGGED_OUT => (SIGNED_OUT, LOGGED_OUT),
+            Some(entry) if row.desired_state == SIGNED_IN => {
+                (row.desired_state.as_str(), entry.status.as_str())
+            }
+            _ => (row.desired_state.as_str(), row.observed_state.as_str()),
+        };
+        if !all && desired_state != SIGNED_IN {
             continue;
         }
-        let entry = runtime.by_id(&row.profile_id);
         let connection_label = match entry {
-            Some(entry) if row.desired_state == SIGNED_IN => entry.connection(),
-            _ => connection_label(&row.observed_state),
+            Some(entry) if desired_state == SIGNED_IN => entry.connection(),
+            _ => connection_label(observed_state),
         };
         let last_sync = entry.and_then(|entry| entry.last_sync.clone());
         let last_error = entry
@@ -473,8 +653,8 @@ pub fn profile_values(
             "subject": subject,
             "account_id": account_id,
             "device_id": device_id,
-            "desired_state": row.desired_state,
-            "observed_state": row.observed_state,
+            "desired_state": desired_state,
+            "observed_state": observed_state,
             "connection": connection_label,
             "last_sync": last_sync,
             "last_error": last_error,
@@ -611,6 +791,55 @@ mod tests {
         assert_eq!(again.by_id(&row.profile_id).unwrap().status, OFFLINE);
     }
 
+    /// The secret is still stored, but the server no longer accepts it.
+    #[test]
+    fn restore_remembers_that_the_server_ended_a_sign_in() {
+        for (error, kept) in [
+            ("device_revoked", true),
+            ("invalid_token", true),
+            ("worker_panic", false),
+            ("credential_store_unavailable", false),
+        ] {
+            let mut journal = journal();
+            let row = upsert_signed_in(journal.connection_mut(), &profile("engineering"))
+                .expect("insert");
+            let store = MemoryStore::new();
+            store
+                .store(&row.credential_ref.clone().unwrap(), "pqr_synthetic")
+                .expect("store secret");
+            let now = SystemTime::UNIX_EPOCH + Duration::from_secs(3_000);
+            set_observed(
+                journal.connection(),
+                &row.profile_id,
+                SIGNED_IN,
+                REAUTH_REQUIRED,
+                Some(error),
+                now,
+            )
+            .unwrap();
+            let runtime = ProfileRuntime::restore(journal.connection_mut(), &store, now).unwrap();
+            let expected = if kept {
+                (REAUTH_REQUIRED, Some(error))
+            } else {
+                (OFFLINE, None)
+            };
+            let entry = runtime.by_id(&row.profile_id).unwrap();
+            assert_eq!((&*entry.status, entry.last_error.as_deref()), expected);
+            let stored = find_by_id(journal.connection(), &row.profile_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (&*stored.observed_state, stored.last_error.as_deref()),
+                expected
+            );
+            assert_eq!(
+                stored.is_connected(),
+                !kept,
+                "whether a new link is refused"
+            );
+        }
+    }
+
     #[test]
     fn restore_fails_closed_when_the_store_is_locked_or_the_secret_is_missing() {
         let mut journal = journal();
@@ -618,6 +847,23 @@ mod tests {
             upsert_signed_in(journal.connection_mut(), &profile("engineering")).expect("insert");
         let store = MemoryStore::new();
         store.lock();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, generation, name, desired_state, observed_state,
+                  policy_revision, profile_id, remote_channel_id, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-0000000000c1', 1, 'pilot', 'running',
+                         'running', 0, ?1, 'r1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![row.profile_id],
+            )
+            .expect("channel");
+        let channel = |journal: &crate::journal::Journal| -> String {
+            journal
+                .connection()
+                .query_row("SELECT observed_state FROM channels", [], |row| row.get(0))
+                .expect("channel state")
+        };
         let runtime = ProfileRuntime::restore(
             journal.connection_mut(),
             &store,
@@ -626,6 +872,7 @@ mod tests {
         .expect("restore");
         let entry = runtime.by_id(&row.profile_id).expect("profile");
         assert_eq!(entry.status, LOCKED);
+        assert_eq!(channel(&journal), LOCKED);
         let locked = find_by_name(journal.connection(), "engineering")
             .unwrap()
             .unwrap();
@@ -650,6 +897,22 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reauth.observed_state, REAUTH_REQUIRED);
+
+        // With the secret back, the channels go on too.
+        let reference = row.credential_ref.as_deref().expect("reference");
+        store.store(reference, "pqr_SYNTHETIC").expect("secret");
+        journal
+            .connection()
+            .execute(
+                "UPDATE profiles SET observed_state = 'locked', last_error = NULL",
+                [],
+            )
+            .expect("locked before the restart");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(3_200);
+        let runtime = ProfileRuntime::restore(journal.connection_mut(), &store, now);
+        let runtime = runtime.expect("restore");
+        assert_eq!(runtime.by_id(&row.profile_id).unwrap().status, OFFLINE);
+        assert_eq!(channel(&journal), "running");
         assert_eq!(reauth.last_error.as_deref(), Some("credential_not_found"));
         assert_eq!(row.profile_id, reauth.profile_id);
     }
@@ -807,6 +1070,85 @@ mod tests {
     }
 
     #[test]
+    fn signing_in_again_never_revives_a_channel_that_is_gone() {
+        let mut journal = journal();
+        let connection = journal.connection_mut();
+        let row = upsert_signed_in(connection, &profile("engineering")).expect("profile");
+        insert_profile_channels(connection, &row.profile_id, 1);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(5_000);
+        for state in [
+            "purged",
+            "membership_revoked",
+            "archived",
+            "detached",
+            "provisioning",
+        ] {
+            connection
+                .execute(
+                    "UPDATE channels SET observed_state = ?1 WHERE name = 'remote-a'",
+                    params![state],
+                )
+                .expect("state");
+            pause_profile_channels(connection, &row.profile_id, REAUTH_REQUIRED, now)
+                .expect("pause");
+            resume_profile_channels(connection, &row.profile_id, now).expect("resume");
+            let observed: String = connection
+                .query_row(
+                    "SELECT observed_state FROM channels WHERE name = 'remote-a'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(observed, state);
+        }
+    }
+
+    /// Somebody restored or stopped the channel this person had left. Its text
+    /// may be the only copy they can still read.
+    #[test]
+    fn signing_in_again_keeps_the_end_of_a_membership_on_record() {
+        let mut journal = journal();
+        let connection = journal.connection_mut();
+        let row = upsert_signed_in(connection, &profile("engineering")).expect("profile");
+        insert_profile_channels(connection, &row.profile_id, 1);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(5_000);
+        for (mark, kept) in [
+            ("membership_revoked", Some("membership_revoked")),
+            ("channel_purged", Some("channel_purged")),
+            ("unavailable", None),
+        ] {
+            type Step = fn(&Connection, &str, SystemTime) -> Result<(), ProfileError>;
+            let pause: Step =
+                |connection, id, now| pause_profile_channels(connection, id, REAUTH_REQUIRED, now);
+            for (first, then) in [
+                (None, resume_profile_channels as Step),
+                (Some(pause), resume_profile_channels as Step),
+                (Some(pause), reopen_profile_channels as Step),
+            ] {
+                connection
+                    .execute(
+                        "UPDATE channels SET observed_state = 'stopped', last_error = ?1
+                         WHERE name = 'remote-a'",
+                        params![mark],
+                    )
+                    .expect("state");
+                if let Some(pause) = first {
+                    pause(connection, &row.profile_id, now).expect("pause");
+                }
+                then(connection, &row.profile_id, now).expect("again");
+                let error: Option<String> = connection
+                    .query_row(
+                        "SELECT last_error FROM channels WHERE name = 'remote-a'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(error.as_deref(), kept, "{mark}");
+            }
+        }
+    }
+
+    #[test]
     fn restore_pauses_channels_when_the_store_is_locked() {
         let mut journal = journal();
         let connection = journal.connection_mut();
@@ -837,5 +1179,67 @@ mod tests {
         assert_eq!(connection_label(REAUTH_REQUIRED), "reauth_required");
         assert_eq!(connection_label(LOCKED), "reauth_required");
         assert_eq!(connection_label("signed_out"), "offline");
+    }
+
+    #[test]
+    fn cycle47_profile_values_overlays_runtime_logout_and_auth_loss() {
+        let mut journal = journal();
+        let connection = journal.connection_mut();
+        let row = upsert_signed_in(connection, &profile("acme")).expect("profile");
+        // SQLite still says signed_in/connected (transient SQLite write failure).
+        set_observed(
+            connection,
+            &row.profile_id,
+            SIGNED_IN,
+            CONNECTED,
+            None,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("connected");
+
+        // 1. Runtime LOGGED_OUT (pending_logout) must omit from default list
+        //    and emit signed_out/logged_out in `--all`.
+        let mut runtime = ProfileRuntime::empty();
+        runtime.insert(RuntimeProfile {
+            profile_id: row.profile_id.clone(),
+            name: row.name.clone(),
+            origin: row.origin.clone(),
+            organisation_id: row.organisation_id.clone(),
+            organisation_name: row.organisation_name.clone(),
+            subject: row.subject.clone(),
+            account_id: row.account_id.clone(),
+            device_id: row.device_id.clone(),
+            credential_ref: row.credential_ref.clone(),
+            status: LOGGED_OUT.to_owned(),
+            last_sync: None,
+            last_error: Some("profile_logged_out".to_owned()),
+        });
+        assert!(
+            profile_values(connection, &runtime, false)
+                .unwrap()
+                .is_empty(),
+            "pending_logout profile must be omitted when all=false"
+        );
+        let all_vals = profile_values(connection, &runtime, true).unwrap();
+        assert_eq!(all_vals.len(), 1);
+        assert_eq!(all_vals[0]["desired_state"], SIGNED_OUT);
+        assert_eq!(all_vals[0]["observed_state"], LOGGED_OUT);
+        assert_eq!(all_vals[0]["connection"], "offline");
+
+        // 2. Runtime REAUTH_REQUIRED (pending_stream_auth) must emit
+        //    observed_state='reauth_required' matching connection='reauth_required'.
+        runtime.by_id_mut(&row.profile_id).unwrap().status = REAUTH_REQUIRED.to_owned();
+        runtime.by_id_mut(&row.profile_id).unwrap().last_error = Some("device_revoked".to_owned());
+        let reauth_vals = profile_values(connection, &runtime, false).unwrap();
+        assert_eq!(reauth_vals.len(), 1);
+        assert_eq!(reauth_vals[0]["desired_state"], SIGNED_IN);
+        assert_eq!(reauth_vals[0]["observed_state"], REAUTH_REQUIRED);
+        assert_eq!(reauth_vals[0]["connection"], "reauth_required");
+
+        // 3. Runtime LOCKED must emit observed_state='locked'.
+        runtime.by_id_mut(&row.profile_id).unwrap().status = LOCKED.to_owned();
+        let locked_vals = profile_values(connection, &runtime, false).unwrap();
+        assert_eq!(locked_vals[0]["observed_state"], LOCKED);
+        assert_eq!(locked_vals[0]["connection"], "reauth_required");
     }
 }

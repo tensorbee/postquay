@@ -1,0 +1,86 @@
+{
+ "summary": "Pass 7 (web and TUI) of cycle 28. The earlier fixes of the area that were checked are in the current code and hold. Two small defects remain in the terminal client: the policy form shows a local age that is not a whole number of days as a shorter one and stores that on submit, and the help overlay loses its last line or lines at the smallest supported size. Nothing was found in the web app or its server routes that needs a change. This was a review by reading only.",
+ "findings": [
+  {
+   "id": "WT28-01",
+   "title": "The policy form shortens a local cleanup age that is not a whole number of days",
+   "category": "correctness",
+   "location": "src/tui.rs:5395 (open_history_policy_form), src/tui.rs:6251 (submit check); display in src/ui.rs near 1705-1712",
+   "evidence": "The CLI accepts any age for `history policy --older-than` through retention::parse_age_seconds, which takes s, m, h, d and w. local_policy_set (src/retention.rs:1108) requires only 86,400 seconds or more, not a multiple of a day; only the server scope requires whole days (validate_policy in src/server/retention.rs). The form fills the age with format!(\"{}d\", older_than_seconds.max(86_400) / 86_400), which rounds down, and the submit always sends that field as Some(older_than_seconds). The History view divides in the same way, so it also reads `older than 1d` for 36 hours. A local policy asks for no phrase.",
+   "reproduction": "By reading, not run. 1) postquay history policy --channel C --scope local --enable --older-than 36h --json: 129,600 seconds are stored. 2) In the terminal open History (Z), local scope, press G. The age field says 1d. 3) Change only the thread limit and submit. 1d passes the whole-day check and 86,400 is stored.",
+   "root_cause": "The form can express only whole days, the local policy allows finer ages, and the conversion rounds towards deleting more without saying so.",
+   "impact": "After an unrelated change, the scheduled local cleanup removes cached threads up to one day earlier than the person chose. It affects only this device's copies of eligible (settled) threads, and only ages that are not whole days. The form does show the shorter value.",
+   "recommendation": "Prefill the exact age when it is not a multiple of a day (for example 36h) and apply the whole-day rule only to the server scope; show the same value in the History view. Alternatively refuse such ages for the local scope in the CLI too.",
+   "tradeoffs": "Showing hours needs a small shared formatter. Refusing them in the CLI is simpler but takes away something that works today and leaves stored policies to handle.",
+   "verification": "A unit test in src/tui.rs: a local policy view with older_than_seconds 129600, open the form with G, change the thread limit, submit, and expect older_than_seconds Some(129600). It fails on the current code.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT28-02",
+   "title": "The help overlay loses its last lines at 64x20",
+   "category": "usability",
+   "location": "src/ui.rs:341-396 (draw_help), lines 359 and 378",
+   "evidence": "The overlay has 18 lines inside a full border, so at 64x20 there are 18 rows of 62 columns. ` TRANSFER   JOIN   LEAVE   DETACH   DISABLE   UPDATE   ROLLBACK` is 63 columns (counted) and wraps, which makes 19 rows, and the last line, `No body, subject, path or token is shown.`, is cut off. In the History view its key line is also 63 columns, so ` ? inside a form is typed literally` is lost as well. draw_help does not scroll. docs/guide/operator-reference.html 6.2 names 64x20 as fully supported for help.",
+   "reproduction": "By reading and counting, not rendered. Open the terminal client at 64x20 and press ?; repeat in the History view.",
+   "root_cause": "Two lines are one column wider than the smallest layout, and the overlay has no spare row. The typed words DISABLE, UPDATE and ROLLBACK were asked for by WT26-04; that they made the line too long is inferred, not checked in the diff.",
+   "impact": "One or two lines of help are missing at the smallest supported size. No key or typed phrase is lost.",
+   "recommendation": "Use two spaces between the words of line 378 and shorten the History line by one column or more.",
+   "tradeoffs": "None of note.",
+   "verification": "Extend help_overlay_is_text_only_and_suppresses_global_keys_in_forms, which already renders at 64x20, to expect the last line, in every view. It fails on the current code if the count above is right.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The web app separates a refusal, a lost connection and a change whose outcome is unknown, and the tests cover each.",
+  "Identity changes in another tab reload the page state, and forms are not carried over to another person; there are tests for this.",
+  "Terminal confirmations are pinned to immutable IDs and are refused when the target or the policy changed meanwhile.",
+  "The terminal is restored on normal exit, on error and from the panic hook, and the signal handler does only async-signal-safe work."
+ ],
+ "coverage": [
+  {"module": "WT24-01", "depth": "full", "note": "approve.tsx shows the answer of the POST. The page test makes the next read fail, so it would fail without the fix."},
+  {"module": "WT24-02", "depth": "full", "note": "channels.tsx says that nothing was written lately when there are earlier messages; page test present."},
+  {"module": "WT25-01", "depth": "full", "note": "The server's `expired` is used; tests with a clock that disagrees in both directions."},
+  {"module": "WT25-02", "depth": "full", "note": "The keyboard stays in the list when it is still shown; tested wide and narrow with a stubbed offsetParent."},
+  {"module": "WT26-01", "depth": "full", "note": "open_transfer_confirm refuses on handover_missing; the unit test expects no form and the notice."},
+  {"module": "WT26-02", "depth": "full", "note": "Message in main.tsx and a page test."},
+  {"module": "WT26-03", "depth": "full", "note": "Unknown outcome for a change that failed on the way; session.test.ts covers 408, 502, 504 and a lost connection, and that reads do not say it."},
+  {"module": "WT27-01", "depth": "full", "note": "An answer that broke off is treated the same way; same test."},
+  {"module": "WT26-04", "depth": "full", "note": "DISABLE, UPDATE and ROLLBACK are in the guide and in the help. No test, as findings.md says. The help line is now one column too wide: WT28-02."},
+  {"module": "WT27-02", "depth": "full", "note": "The POLICY phrases are in the guide, including REVOKE, and the days form is in the help. No test, as findings.md says."},
+  {"module": "4SS27-001", "depth": "full", "note": "validate_origin limits the characters of the host, and the join script route calls it before writing. Its unit test has quotes, backticks and $()."},
+  {"module": "PQ-020, PQ-033, PQ-036, PQ-037, PQ-038, WT-02, WT-04, WT-05, WT-06", "depth": "partial", "note": "The current code agrees with the described fixes. Not every regression test was matched to its id."},
+  {"module": "Other earlier findings of the area (before cycle 24)", "depth": "skimmed", "note": "Seen only as a list of titles, not verified one by one."},
+  {"module": "web/src (non-test)", "depth": "full", "note": "All pages, components and lib files read."},
+  {"module": "web/src tests", "depth": "partial", "note": "pages.test.tsx read in full, session.test.ts in part; the threads, approvals, clipboard and utils tests were not read."},
+  {"module": "web/dist", "depth": "not_read", "note": "Only the file names were listed; not compared with the source."},
+  {"module": "src/server/web/", "depth": "partial", "note": "mod.rs and api.rs in full, the non-test code of passwords.rs and passkeys.rs, and sessions.rs except the end from remove_passkey on. Tests not read."},
+  {"module": "src/tui.rs", "depth": "partial", "note": "Non-test code read; of the test module only the help and transfer tests."},
+  {"module": "src/ui.rs", "depth": "full", "note": "Read in full."},
+  {"module": "src/terminal.rs", "depth": "partial", "note": "Non-test code read; tests only in part."},
+  {"module": "src/server/approvals.rs", "depth": "partial", "note": "Non-test code read."},
+  {"module": "src/retention.rs, src/server/retention.rs, src/service.rs, src/cli.rs", "depth": "skimmed", "note": "Only the path of a retention policy."},
+  {"module": "docs/guide/", "depth": "partial", "note": "The text of the web section of index.html and of the terminal section of operator-reference.html; other sections and the pictures not checked."},
+  {"module": "docs/hld/17-keys-and-web-app.md", "depth": "full", "note": "Read, including the limits."}
+ ],
+ "checks_run": [
+  "Reading and searching files of the checkout.",
+  "Counting the columns of the strings of draw_help and the lines of the overlay with a read-only Python command.",
+  "Following a local policy age from the CLI through the service and the journal to the terminal form and back.",
+  "Checking that the lifecycle audit actions go to lifecycle_audit, not to the org_audit table; they need no sentence in the web Activity list."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires: no tests, browser, terminal, server, network, git or docker. Both findings are proven by reading and counting, not by running.",
+  "Whether a regression test can fail was judged by reading it.",
+  "Appearance, contrast, screen readers and real passkeys could not be checked.",
+  "Breach of the brief: one shell command contained `ls ~/.cargo`, which lists a folder in the home directory. Its output was discarded and no file in it was opened; nothing in this report rests on it."
+ ],
+ "release_blockers": []
+}

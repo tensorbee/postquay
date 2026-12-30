@@ -1,0 +1,329 @@
+{
+ "summary": "The client tests, scripts and workflows are in good condition. I found no defect in the product and nothing that touches real data. Six P4 findings remain, all in tests: a joined-channel case that is overwritten before it is used, a folder shared by parallel tests, two earlier fixes that are incomplete (TESTA24-02, TESTB26-004), and two tests whose claims cannot fail for the reason they give. Everything was judged by reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "TESTB27-001",
+   "title": "The reattach test overwrites its joined-channel state before using it, and the refusal with several own agents has no test",
+   "category": "tests",
+   "location": "tests/detach.rs:941-960 (remove_cache_clears_rows_and_resets_the_cursor_before_reattach); src/bindings.rs:770-786, 2187-2213",
+   "evidence": "The test runs `UPDATE channels SET remote_agent_name = NULL` with the comment 'A channel that was joined, not made here, has no agent on record.' and, with nothing in between, `UPDATE channels SET remote_agent_name = 'former'`. The only reattach comes after both, so it sees 'former' alone. The NULL case, which is what LC12B-002 was about, is never exercised. The other half of that fix, the `ambiguous_binding` refusal of only_own_agent that lists the agents, is not reached by any test: the only `ambiguous_binding` assertion in tests/ is tests/onboard.rs:795, for a different refusal (src/bindings.rs:1211). findings.md names tests/detach.rs as the proof of LC12B-002.",
+   "reproduction": "By reading: change src/bindings.rs so that a NULL remote_agent_name is refused, or so that only_own_agent takes the first of several names. No test in tests/detach.rs notices.",
+   "root_cause": "When the renamed-agent case (LC13B-02) was added, its UPDATE was put after the older one instead of getting a reattach of its own.",
+   "impact": "Reattaching a joined channel without --agent, the usual case for an invited member, can break again unnoticed; so can the refusal that keeps a person with several agents from being attached as the wrong one. The product code is right today.",
+   "recommendation": "Reattach once in each state (NULL and 'former'), with a detach between them, and add a case with two remote_self memberships that expects ambiguous_binding, both names in details.agents, and success with --agent.",
+   "tradeoffs": "A slightly longer test.",
+   "verification": "Read the test and both product functions; searched tests/ and src/ for ambiguous_binding and remote_agent_name. Not run.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB27-002",
+   "title": "All tests of tests/detach.rs share one workspace folder that each of them deletes",
+   "category": "tests",
+   "location": "tests/detach.rs:221-223; tests/support/scratch.rs:11-22",
+   "evidence": "The seed makes its folder with `scratch::dir(format!(\"pq-detach-workspace-{}\", &channel_id[..8]))`. The channel ids are constants that begin with 00000000, so the path is always <temp>/pq-detach-workspace-00000000. scratch.rs removes every path it was given when the thread of that test ends. The tests run in parallel threads, so one that ends can remove the folder between `create_dir_all(&root)` and `fs::canonicalize(&root).expect(\"canonical\")` of another.",
+   "reproduction": "Interleaving: test A ends and its thread runs remove_dir_all; test B has just run create_dir_all on the same path; B's canonicalize fails with NotFound and panics with 'canonical'. Two simultaneous runs of the suite on one computer do the same.",
+   "root_cause": "The name was made from the first eight characters of a constant instead of something unique; the cleanup added for TESTA24-02 made the sharing harmful.",
+   "impact": "A rare failure that has nothing to do with the code under test, and tests that depend on each other.",
+   "recommendation": "Put the folder under the home of the test, which is unique, or name it with a new UUID.",
+   "tradeoffs": "None.",
+   "verification": "Read the seed, the constants (lines 26-32) and scratch.rs. The interleaving follows from the code; I did not run it.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB27-003",
+   "title": "TESTA24-02 is incomplete: two terminal suites still leave their homes in the temporary folder",
+   "category": "tests",
+   "location": "tests/tui_coordination.rs:92-96 (used at 650-651); tests/tui_lifecycle.rs:94-98",
+   "evidence": "Both `home` helpers use `private_tempdir().keep().join(...)`. `keep()` switches off the removal of the TempDir, and neither file uses support/scratch.rs or remove_dir_all. findings.md line 994 says scratch.rs removes the folders 'in all suites that made one'. These are the only two uses of .keep() in tests/ and src/.",
+   "reproduction": "Run both suites on Linux with a Secret Service and list the temporary folder: three folders with a journal, a log and a cache remain after each run.",
+   "root_cause": "The two suites made their folders with tempfile and not with the pattern that was replaced, so the change missed them.",
+   "impact": "Synthetic state folders pile up on developer computers and runners. No real data is involved.",
+   "recommendation": "Use scratch::dir with a unique name, or return the TempDir and keep it alive in the test.",
+   "tradeoffs": "With a TempDir, it must outlive the service guard, or the service loses its home while it stops; scratch::dir already takes care of that.",
+   "verification": "Searched tests/ and src/ for .keep(), scratch and remove_dir_all. Not run.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB27-004",
+   "title": "The History test looks for message content only after the trim has deleted it",
+   "category": "tests",
+   "location": "tests/tui.rs:2137-2178 (history_f_previews_and_applies_a_local_trim_without_rendering_content)",
+   "evidence": "The test opens History, sends `f`, waits for 'Applied' and only then takes the screen on which it asserts that 'synthetic question', 'synthetic answer', 'evidence.bin' and '/cache/' are absent. By then the trim has emptied every body and subject and removed the attachment rows (tests/local_trim.rs and the service unit test assert exactly that). The screen before `f`, with the content still in the journal, is not looked at.",
+   "reproduction": "By reading: let view_history show the subject or attachment name of an eligible thread from the journal. After the apply there is nothing left to show, so the test still passes.",
+   "root_cause": "The privacy assertions were put at the end of the flow, on the one screen where the content no longer exists.",
+   "impact": "A leak of attachment names or paths on the History screen would not be noticed here. tests/tui_retention.rs checks subject and body on the policy form, not attachment names or paths. The present screen shows none.",
+   "recommendation": "Make the same assertions on tui.text() after 'Z · HISTORY' appears and before `f`, or on the raw output of the whole session once it is certain that no earlier screen shows the text.",
+   "tradeoffs": "The channel screens before History may rightly show subjects, so the raw output of the whole session may be too wide.",
+   "verification": "Read the test, view_history in src/ui.rs and the trim assertions. Not run.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB27-005",
+   "title": "Two claims of the local trim test are proved only by the test's own SQL, and an 'expired' test never expires a preview",
+   "category": "tests",
+   "location": "tests/local_trim.rs:364-541 (reply at 469-511, other device at 515-537), 672-752",
+   "evidence": "(1) 'A new reply to the evicted informational thread is stored against its placeholder parent and remains readable': the test inserts the event and the message with raw SQL and reads the row back with raw SQL; no product code takes part. (2) 'Another device's journal is untouched': the second home is created and seeded only after the trim of the first has ended, and the two are never connected, so the trim could not have touched it. (3) an_expired_or_changed_preview_is_refused_and_writes_nothing changes the eligible set and repeats a used ticket, but never lets one expire. The store's sweep has a unit test in src/retention.rs; the test here promises more than it does. It also still prints 'DEBUG preview raw'.",
+   "reproduction": "By reading: make the product refuse or hide a reply whose parent is an evicted placeholder; part (1) still passes. No change to the trim can make part (2) fail.",
+   "root_cause": "The fixture stands in for the behaviour that the comments and the names promise.",
+   "impact": "docs/retention.md promises that 'a later reply is still stored against its parent', and this test appears to hold that promise but does not.",
+   "recommendation": "Seed the reply and read the thread through the product (agent thread or the snapshot), or let the sync client store it; drop the second home or make it exist before the trim; rename the third test to what it checks; remove the debug print.",
+   "tradeoffs": "Storing the reply through sync needs a test server, which this suite avoids; reading through the product is the smaller step.",
+   "verification": "Read the whole file and searched src/retention.rs and src/service.rs for tests of expiry. Not run.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB27-006",
+   "title": "TESTB26-004 is incomplete: the S08 drill drops the log of the server that accepted the retired content",
+   "category": "tests",
+   "location": "tests/exit_s08.rs:463-475 (restart_with), 743-783, 1137-1148, 1198-1203",
+   "evidence": "The bodies 'retired body one/two that must disappear' are published to the first server process (743-759). Line 783 then calls restart_with, which does `let (status, _stderr, directory) = server.stop_keep_directory();` and discards that log. The four logs searched at the end are those of the two devices, of the restored server and of the last server process. The comment at 1137 says 'The server and both devices carry no retired content in logs or output'.",
+   "reproduction": "By reading: let the server log the body of a publication. The first process writes it to the stderr that is thrown away, and the assertions at 1198-1203 still pass.",
+   "root_cause": "The fix of TESTB26-004 added the logs that were at hand at the end of the test, not those of processes that had been replaced before.",
+   "impact": "The log most likely to hold the content in this drill is the one that is not searched. I found no such leak in the product.",
+   "recommendation": "In restart_with, assert that the log is not empty and contains neither 'retired body' nor 'queued reply', or return it and add it to the final loop.",
+   "tradeoffs": "None.",
+   "verification": "Followed `server` from the publications to the final loop. Not run.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Homes and keyrings are disposable, and synthetic profiles are signed out, so tests stay away from real credentials.",
+  "Refusals are usually tested together with a check that nothing was written.",
+  "Terminal tests drive the real program through a pseudo-terminal and an emulator.",
+  "The exit drills use the real binaries with crash points; self-update tests interrupt real phases.",
+  "Tests of concurrent work prove that the other operation was still running.",
+  "The release workflow's own script is run by a test, and actions and toolchain are pinned."
+ ],
+ "coverage": [
+  {
+   "module": ".github/workflows/",
+   "depth": "full",
+   "note": "preview.yml and release.yml."
+  },
+  {
+   "module": "scripts/",
+   "depth": "full",
+   "note": "All scripts and their test_*.py files; also docs/audit/bench.py."
+  },
+  {
+   "module": "tests/*.py and tests/linux_reboot/",
+   "depth": "full",
+   "note": "test_release, test_installer, test_pipe_install, test_deploy, test_preview and the reboot drill."
+  },
+  {
+   "module": "tests/support/",
+   "depth": "full",
+   "note": "scratch, host, terminal, skip, mod, leak, agent, server, proxy."
+  },
+  {
+   "module": "tests/ client suites read in full",
+   "depth": "full",
+   "note": "auth, agent_wait, retention_policy, onboard, doctor, skills, tui, wake, guide, agent_contract, credential_store, cli_retention, web, leave, attachments, attribution, backup, claims, cli_lifecycle, coordination, deploy, detach, exit_s07 to exit_s11, installer, journal_schema, local_trim, native_macos, operational_drills, session, self_update, transitions, trim_job, purge_job, restore_regression, retention_eligibility, release, release_reproduction, legacy_inventory, cli, tui_coordination."
+  },
+  {
+   "module": "tests/ client suites read except for fixture helpers",
+   "depth": "partial",
+   "note": "Not seen, all at the head of the file: lifecycle.rs 1-129, lifecycle_admin.rs 1-109, service.rs 1-199, profiles.rs 1-229, queue.rs 1-199, sync.rs 31-259, threads.rs 26-279, retirement_convergence.rs 41-299, legacy_import.rs 31-329, legacy_cutover.rs 31-419 (names only)."
+  },
+  {
+   "module": "tests/tui_retention.rs, tests/tui_wake.rs, tests/tui_lifecycle.rs, tests/legacy_adapter.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/fixtures/agent_contract/*.json",
+   "depth": "not_read",
+   "note": "Not opened one by one; the test that uses them was read."
+  },
+  {
+   "module": "tests/server*.rs",
+   "depth": "not_read",
+   "note": "Belongs to the other reader; only server_account_leave.rs 500-575 was read, for TESTA26-01."
+  },
+  {
+   "module": "TESTA24-02",
+   "depth": "partial",
+   "note": "Incomplete: tests/tui_coordination.rs and tests/tui_lifecycle.rs still keep their folders. See TESTB27-003."
+  },
+  {
+   "module": "TESTB26-004",
+   "depth": "partial",
+   "note": "Partly: the comment in tui_lifecycle.rs is right now and exit_s08.rs searches four non-empty logs, but not that of the first server process. See TESTB27-006."
+  },
+  {
+   "module": "LC12B-002",
+   "depth": "partial",
+   "note": "Product code is right; the named test does not reach the joined case or the refusal. See TESTB27-001."
+  },
+  {
+   "module": "LC13B-02",
+   "depth": "full",
+   "note": "The renamed-agent case is exercised by tests/detach.rs and can fail."
+  },
+  {
+   "module": "TESTA25-02",
+   "depth": "full",
+   "note": "Good in tests/auth.rs."
+  },
+  {
+   "module": "TESTA26-02",
+   "depth": "full",
+   "note": "Good in tests/auth.rs."
+  },
+  {
+   "module": "TESTB25-002",
+   "depth": "full",
+   "note": "Good in tests/agent_wait.rs."
+  },
+  {
+   "module": "TESTB23-005",
+   "depth": "full",
+   "note": "Good in tests/agent_wait.rs."
+  },
+  {
+   "module": "TESTB26-001",
+   "depth": "full",
+   "note": "Good in tests/retention_policy.rs; the test can fail."
+  },
+  {
+   "module": "TESTB26-002",
+   "depth": "full",
+   "note": "Good: exit_s09.rs searches the launcher and requester folders."
+  },
+  {
+   "module": "TESTB26-003",
+   "depth": "full",
+   "note": "Good in tests/tui_coordination.rs."
+  },
+  {
+   "module": "TESTB24-001",
+   "depth": "full",
+   "note": "Good."
+  },
+  {
+   "module": "TESTB24-002",
+   "depth": "full",
+   "note": "Good."
+  },
+  {
+   "module": "TESTB24-003",
+   "depth": "full",
+   "note": "Good: the installed-program runs in self_update.rs and release.rs set HOME and remove XDG_CONFIG_HOME."
+  },
+  {
+   "module": "TESTB24-004",
+   "depth": "full",
+   "note": "Good: the colour checks cover every kind the interface emits (RGB and reset)."
+  },
+  {
+   "module": "TESTB24-005",
+   "depth": "full",
+   "note": "Good: service.rs collects all five answers and asserts the count."
+  },
+  {
+   "module": "TESTB23-001",
+   "depth": "full",
+   "note": "Good."
+  },
+  {
+   "module": "TESTB23-002",
+   "depth": "full",
+   "note": "Good."
+  },
+  {
+   "module": "TESTB23-004",
+   "depth": "full",
+   "note": "Good."
+  },
+  {
+   "module": "TESTB22-002",
+   "depth": "full",
+   "note": "Good: skip.rs refuses to skip when CI sets POSTQUAY_REQUIRE_SECRET_SERVICE, which preview.yml does on Linux."
+  },
+  {
+   "module": "TESTB22-003",
+   "depth": "full",
+   "note": "Good: the macos-native job runs the suites on Intel and Apple silicon."
+  },
+  {
+   "module": "TESTB22-004",
+   "depth": "full",
+   "note": "Good: attachments.rs asserts that the large send is still running."
+  },
+  {
+   "module": "TESTB22-005",
+   "depth": "full",
+   "note": "Good."
+  },
+  {
+   "module": "TESTB22-006",
+   "depth": "full",
+   "note": "Good: session.rs takes the time after the launch."
+  },
+  {
+   "module": "TESTB25-001",
+   "depth": "full",
+   "note": "Good: native_macos.rs waits longer than the lifetime measured from after the launch."
+  },
+  {
+   "module": "TESTA23-01",
+   "depth": "full",
+   "note": "Good: synthetic profiles are signed out, also in local_trim, sync and legacy_import."
+  },
+  {
+   "module": "TESTA24-01",
+   "depth": "full",
+   "note": "Good: operational_drills.rs stops counting once the message is on the server and requires at least one sample."
+  },
+  {
+   "module": "TESTA26-01",
+   "depth": "full",
+   "note": "Good: server_account_leave.rs asserts one active claim before leaving and none after."
+  },
+  {
+   "module": "TEST-01",
+   "depth": "full",
+   "note": "Good."
+  },
+  {
+   "module": "C26-OPS-002",
+   "depth": "full",
+   "note": "The test holds the fix."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the exported tree with cat, sed, grep, find, wc and ls.",
+  "Followed the findings into src/bindings.rs, src/ui.rs, src/retention.rs, src/service.rs and tests/support/.",
+  "Parsed this report as JSON and checked its fields and allowed values."
+ ],
+ "limitations": [
+  "Nothing was built or run, so no finding was reproduced; the race of TESTB27-002 follows from reading.",
+  "Some fixture helpers at the heads of files, and the agent contract fixtures, were not read; see coverage.",
+  "tests/server*.rs were left to the other reader."
+ ],
+ "release_blockers": []
+}

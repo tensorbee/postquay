@@ -1,0 +1,265 @@
+{
+ "summary": "The first part of the local core is sound. The queue, receipt and hold paths were traced from the command through the worker outcome to the journal, and no way to lose, duplicate or misroute a message was found. Two defects remain: the fix of LC31-01 also holds answers whose parent the server has and gives a false reason (P3), and `queue list` shows no age for some expired messages (P4).",
+ "findings": [
+  {
+   "id": "LC32-01",
+   "title": "An answer that the server refuses for its kind is held for ever, with the false reason that its question never reached the server (LC31-01 goes too far)",
+   "category": "functional correctness / error contract",
+   "location": "src/workers.rs:4702-4704 `held_reason`; src/service.rs:17000-17012 (Publish outcome), 13936-13940 `queue_resubmit_command`, 21799-21803 `barrier_body`; src/messages.rs `refuse_before_older`",
+   "evidence": "`held_reason` maps every server `invalid_parent` to a held draft. The server returns that code not only for an unknown parent (src/server/messages.rs:408): `reply_error` (line 177) also maps `ReplyRuleError::InvalidParent`, which `threads::validate_reply` returns when the parent exists but is of the wrong kind or addressed to another agent (src/threads.rs: ACK and ANSWER need a question or clarification parent, addressed to the caller; ACK, ANSWER and RESOLUTION are refused under a standalone status; CLARIFICATION is refused on a resolution). `reply_remote_with_attachments` and `stage_remote` do not check the parent's kind, so nothing earlier stops these. docs/agents.md:185 promises that a documented rejection becomes `failed` with its reason, and is held as `invalid_parent` only 'when the message it answers never reached the server'.",
+   "reproduction": "In a connected shared channel an agent runs `agent reply` with `kind: ack`, `allow_queue: true` and as `parent_id` an `answer` it received (in the local journal and on the server). The server refuses with 400 `invalid_parent`. The Publish branch for `allow_queue` calls `hold_refused(.., \"invalid_parent\", ..)` and answers 'The message this answers never reached the server, so this one cannot be sent.' The row is in `held_drafts`. Repeating the operation gives `send_held`, which advises `queue resubmit`; that is always refused with the same false sentence. The queue pass does the same for a reply sent while offline, and the upload path for a reply with files, also without `allow_queue`.",
+   "root_cause": "The fix of LC31-01 takes the code alone as proof that the parent is missing on the server, but the code has a second meaning. The local journal can tell them apart: a parent that is in `messages` with a server sequence did reach the server.",
+   "impact": "The agent gets a wrong cause and cannot see that the kind or parent was its mistake. Each such mistake leaves a row, with its files, that only a person can remove. In `refuse_before_older` that row also blocks the resubmission of younger held messages of the same conversation until it is discarded. No message is lost or sent twice.",
+   "recommendation": "When a refusal says `invalid_parent`, look the parent up locally. If it is a message the server has, record the send as failed with `invalid_parent` and the ordinary description, as before LC31-01 and as the document says. Hold it only when the parent is not known to be on the server. If the text is to be kept in both cases, use a separate reason with a true sentence. Put the decision in one helper used by the Publish outcome, the queue outcomes and `PendingUpload::handle_failure`.",
+   "tradeoffs": "Failing it clears the stored text again, which is the documented behaviour for a refused send; an agent that sent it while offline learns it from the receipt only.",
+   "verification": "Extend `a_refused_answer_is_set_aside_with_its_text` with a parent that is stored in `messages` with a `remote_seq`: expect `failed`/`invalid_parent`, no held draft, and a description that does not say the parent never arrived. Keep the present case for an unknown parent. Repeat for a queue outcome and an upload.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC32-02",
+   "title": "`queue list` gives no age for an expired message whose receipt was asked for first",
+   "category": "CLI contract",
+   "location": "src/messages.rs:1202 `mark_state`, 2586 `queue_values`, `age_seconds`; src/server/sessions.rs:151 `parse_rfc3339_seconds`",
+   "evidence": "`queue_values` computes the age of an expired row with `age_seconds(Some(&updated_at))`. `age_seconds` uses `parse_rfc3339_seconds`, which accepts exactly 20 bytes (whole seconds) and returns None otherwise. `expire_queued` writes `updated_at` with `%S`, but `mark_state` writes it with `%f` (24 bytes). Expired rows also come from `mark_state`: `apply_queue_outcomes` calls it with `queue_expired` for `NotCommitted` when the entry is past its time. docs/agents.md:187 lists the age among the fields.",
+   "reproduction": "Queue a message with `allow_queue: true` while offline and restart the service (`doubt_queued` marks the row). After its 24 hours `expire_queued` makes it `uncertain`; on reconnect the receipt lookup answers 404 and `apply_queue_outcomes` records `failed`/`queue_expired`. `queue list --json` then shows this row under `expired` with `age: null`; one that expired without a restart has a number.",
+   "root_cause": "Two time formats are written into the same column, and the reader of the age knows one of them.",
+   "impact": "A script or person that reads the age of expired messages gets null for one common way of expiring. No effect on delivery.",
+   "recommendation": "Write whole seconds in `mark_state`, or let `age_seconds` cut the fraction before it parses. The second also covers rows already stored.",
+   "tradeoffs": "None of note.",
+   "verification": "At the end of `an_expired_message_that_may_have_arrived_is_asked_about`, read `queue_values` and expect a numeric age for every expired row.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Message, event, outbox and attachment rows of a local send commit in one transaction, and a repeated operation returns its first receipt.",
+  "An unknown outcome stays uncertain until its receipt settles it; refusals and expiry do not overwrite that doubt.",
+  "A message keeps one place across the outbox and the held drafts, and one rule decides on every sending path whether it waits for an older one.",
+  "The service thread is the only journal writer; network, file and slow client work runs elsewhere with explicit bounds."
+ ],
+ "coverage": [
+  {
+   "module": "src/messages.rs",
+   "depth": "full",
+   "note": "Lines 1-4548 (all non-test code) read. Of the tests only about 6083-6290, 6735-6765 and 7330-7355."
+  },
+  {
+   "module": "src/service.rs lines 1-4172",
+   "depth": "full",
+   "note": "Read in full: errors, start, run_daemon, daemon_loop, attendants, accept loop, client functions, request_at, deferred kinds, PendingAttach."
+  },
+  {
+   "module": "src/service.rs lines 4173-22282",
+   "depth": "partial",
+   "note": "Only followed calls: PendingWait, upload outcomes and failures (5225-5790), checksums and evidence (5826-6035), late results and dispatch head (6558-7050), send/reply/resolve/inbox/thread/receipt (8702-9250), resubmit (13911-13990), publish/receipt/queue/resubmit outcomes (16920-17300), profile states and deliver_staged (19150-19760), queue preparation and outcomes (21090-21290, 21520-21815). The rest was not read."
+  },
+  {
+   "module": "src/service.rs tests",
+   "depth": "skimmed",
+   "note": "Only the tests named below."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "queue_pass, held_reason, archived_refusal and one test; the rest not read."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "partial",
+   "note": "Lines 1-360."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "440-520, 1915-1975, 2075-2140."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "partial",
+   "note": "stage_rows, sweep, manifest helpers."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Digest and manifest functions."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "partial",
+   "note": "Pause, resume and reopen of channels."
+  },
+  {
+   "module": "src/journal.rs, src/bindings.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Outside this pass, apart from single lines found by search."
+  },
+  {
+   "module": "LC-001",
+   "depth": "full",
+   "note": "Pause and resume exclude purged, membership_revoked, archived, detached and provisioning. Fixed."
+  },
+  {
+   "module": "LC-003",
+   "depth": "partial",
+   "note": "A lost sign-in ends the upload and keeps the stored progress; resume_uploads needs a sendable profile. Test not read."
+  },
+  {
+   "module": "LC-004",
+   "depth": "partial",
+   "note": "Resolve and attachment defer checksums to the file pool with a deadline. Test not read."
+  },
+  {
+   "module": "LC-005",
+   "depth": "full",
+   "note": "A late or dropped Publish is recorded by mark_unanswered and brought to a queue pass. Fixed."
+  },
+  {
+   "module": "LC-010",
+   "depth": "full",
+   "note": "The limit counts running uploads and each profile has its own bound. Fixed."
+  },
+  {
+   "module": "LC-012",
+   "depth": "full",
+   "note": "Pending work is settled, all waiting callers are answered, calls not begun are answered, workers are stopped. Fixed."
+  },
+  {
+   "module": "PQ-007",
+   "depth": "full",
+   "note": "validate_local_reply skips the rules for a stored operation and publish returns its receipt. Fixed."
+  },
+  {
+   "module": "PQ-008",
+   "depth": "full",
+   "note": "REMOTE_REPLY_FIELDS takes the lease fields, both or neither; they are in digest and payload. Fixed."
+  },
+  {
+   "module": "PQ-062",
+   "depth": "full",
+   "note": "The bound is checked in dispatch_async before a worker starts. Fixed."
+  },
+  {
+   "module": "PQ-063",
+   "depth": "full",
+   "note": "resubmit_commit writes only when the row is still there. Fixed."
+  },
+  {
+   "module": "PQ-064",
+   "depth": "full",
+   "note": "queue_discard refuses what is in being_sent, which is refreshed right before each request. The test covers it."
+  },
+  {
+   "module": "PQ-065",
+   "depth": "full",
+   "note": "discard deletes the upload progress and reclaims the spool. Fixed."
+  },
+  {
+   "module": "LC3-04",
+   "depth": "full",
+   "note": "Detach is refused while a message is on its way; the test loses its refusal without the check."
+  },
+  {
+   "module": "LC12-01",
+   "depth": "full",
+   "note": "Doubtful rows become uncertain and are asked about without a replay. The age of the result is LC32-02."
+  },
+  {
+   "module": "LC17-01",
+   "depth": "full",
+   "note": "A repeat during the first attempt is refused; mark_refused leaves doubt alone. Fixed."
+  },
+  {
+   "module": "LC21-02, LC22-01",
+   "depth": "full",
+   "note": "may_have_arrived follows the row into held drafts and back, and discard reports it. Fixed for the paths read."
+  },
+  {
+   "module": "LC24-02",
+   "depth": "full",
+   "note": "move_to_held leaves a row that failed meanwhile alone. Fixed."
+  },
+  {
+   "module": "LC25-01",
+   "depth": "full",
+   "note": "Every list is bounded, with totals and `more`. Fixed."
+  },
+  {
+   "module": "LC29-01",
+   "depth": "full",
+   "note": "change_lifecycle repeats until an answer or the lock; an explicit start waits for a stop. Fixed; test not read."
+  },
+  {
+   "module": "LC30-01, ARCH29-001",
+   "depth": "full",
+   "note": "One place per message in both tables, answers held with their parent, oldest first on resubmit; tests read and able to fail by their assertions."
+  },
+  {
+   "module": "LC30C-01",
+   "depth": "partial",
+   "note": "at_start covers profiles, queue, leases, effects and old shares. Test not read."
+  },
+  {
+   "module": "LC30C-02",
+   "depth": "partial",
+   "note": "Failed journal reads end in wait_for_journal in the upload code read."
+  },
+  {
+   "module": "LC30D-02",
+   "depth": "full",
+   "note": "hold_retired_in_transaction follows unsent and held parents; its test covers both."
+  },
+  {
+   "module": "LC31-01, LC31D-01, SC31-001",
+   "depth": "full",
+   "note": "The text of an answer to a missing message is kept, and what follows it. But every `invalid_parent` is treated so, also for a parent the server has: see LC32-01. The tests use no parent that exists."
+  },
+  {
+   "module": "LC31-02",
+   "depth": "full",
+   "note": "being_sent is checked before the question to the server and after it; the test covers both."
+  },
+  {
+   "module": "LC31D-02",
+   "depth": "full",
+   "note": "A hold that cannot be written sets reconcile_due; the test uses a failing trigger."
+  },
+  {
+   "module": "SC31-002",
+   "depth": "full",
+   "note": "queue_pass returns QUEUE_AFTER_HELD for what stands behind a held message; tested."
+  },
+  {
+   "module": "ARCH31-001",
+   "depth": "full",
+   "note": "WAITING_OF_CHANNEL uses the index of waiting rows; the test checks the query plan."
+  },
+  {
+   "module": "ARCH31-002",
+   "depth": "full",
+   "note": "note_upload_end and the send outcomes call a_send_ended, which makes the queue due. Test not read."
+  },
+  {
+   "module": "ARCH31-003",
+   "depth": "full",
+   "note": "resume_uploads looks at retry_at and was_behind before the journal. No test, as stated."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search of the checkout only",
+  "The report was parsed as JSON and its keys and enumerations compared with the schema"
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief demands. Both findings are confirmed by tracing the code, not by a run.",
+  "Whether a regression test can fail was judged by reading it; many tests of earlier fixes were not read.",
+  "Earlier findings that are not in the coverage list were not verified in this pass.",
+  "No performance measurement was made."
+ ],
+ "release_blockers": []
+}

@@ -36,7 +36,13 @@ so an older binary refuses a newer schema; never downgrade the schema in place.
    carries the pre-migration `server.sqlite3` and the matching blob set. Stop
    the unit, move `/var/lib/postquay` aside (keep it; never delete it), then
    restore into the now-absent path with the configuration that names it:
-   `runuser -u postquay -- /usr/local/bin/postquay backup restore --config /etc/postquay/server.toml --set /var/lib/postquay-backups/backup-...`
+   `postquay backup restore --config /etc/postquay/server.toml --set /var/lib/postquay-backups/backup-... --deletions /var/lib/postquay-backups/deletions.jsonl`
+   `chown -R postquay:postquay /var/lib/postquay`
+   Run the restore as root: it builds the new folder beside the old one, where
+   the service account may not write. `--deletions` names the log you exported
+   with `backup deletions`, so removed channels stay removed. Only if there is
+   no such log, use `--no-independent-deletions` instead; channels purged after
+   the backup then come back.
    Restore refuses a non-empty target, verifies the manifest, every stored and
    plaintext digest, the SQLite `application_id`/`user_version`/`integrity_check`
    and the versioned revocation/audit/deletion logs, applies the exported
@@ -47,6 +53,16 @@ so an older binary refuses a newer schema; never downgrade the schema in place.
    access history. An older binary refuses a newer schema with
    `unsupported_schema`; restoring the database backup is the only correct
    downgrade. Never run a migration down.
+   People, computers, keys, passwords and passkeys return as they were when the
+   backup was made. List those removed since then, and remove them again after
+   step 5 before you let anybody else reach the server.
+   Every computer used after the backup has to be connected again: the restored
+   server does not know its newer sign-in. Everybody makes a link in the web app
+   under Computers; for somebody who cannot sign in, use
+   `postquay server reset NAME`. Then `postquay connect LINK` on the computer.
+   Script keys go on working. Messages that were not sent yet are set aside on
+   each computer; its user sends or discards them with `postquay queue`. Tell
+   people before you start the server.
 5. Start the unit:
    `systemctl start postquay.service`
 6. Validate the restored state:
@@ -63,10 +79,16 @@ so an older binary refuses a newer schema; never downgrade the schema in place.
 
 The same restore is the lost-Droplet drill on a separately authorised
 replacement host. Copy the newest completed backup set (the directory carrying
-`manifest.json`) to the replacement host, write an owner-only
-`/etc/postquay/server.toml` that names an absent or empty `data_dir`, and run
-`postquay backup restore --config /etc/postquay/server.toml --set <set>` as the
-service user. Start the unit, run `--check-config`, verify `/livez` and
+`manifest.json`) and the newest exported deletion log to the replacement host. Write `/etc/postquay/server.toml` with owner `root`, group
+`postquay` and mode `0640`, so that the service can read it. It names an absent
+or empty `data_dir`. Then run
+`postquay backup restore --config /etc/postquay/server.toml --set <set> --deletions <log>`
+as root, then `chown -R postquay:postquay` on the `data_dir`. People, computers,
+keys, passwords and passkeys return as they were when the backup was made: list
+those removed since then and remove them again before you let anybody else reach
+the server. Every computer used after the backup has to be connected again, and
+work that was not sent yet waits in `postquay queue`, as in step 4 of the
+rollback. Start the unit, run `--check-config`, verify `/livez` and
 `/readyz`, then a synthetic sign-in, the message and attachment digests, the
 refused revoked device and disabled membership, and `recovery_ms` from the
 restore output. Run `deploy/pilot-check.sh --restore-host` and record the

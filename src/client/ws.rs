@@ -41,7 +41,8 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Handshake read and write budget after the TCP connection is established.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The short read timeout that makes the blocking socket behave like a poll.
-pub const POLL_TIMEOUT: Duration = Duration::from_millis(50);
+/// The worker waits between polls for its jobs, so a job never waits for this.
+pub const POLL_TIMEOUT: Duration = Duration::from_millis(1);
 /// A write budget so a stuck peer cannot pin the worker on a send.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The close code for a lapsed device grant, revoked token or organisation
@@ -241,7 +242,8 @@ impl StreamClient for TungsteniteStreamClient {
             } else {
                 80
             });
-        let addresses: Vec<SocketAddr> = (host.as_str(), port)
+        // An IPv6 address stands in brackets in a URL, and only there.
+        let addresses: Vec<SocketAddr> = (host.trim_matches(['[', ']']), port)
             .to_socket_addrs()
             .map_err(|_| StreamError::transport(ClientError::ServiceUnavailable))?
             .collect();
@@ -258,11 +260,9 @@ impl StreamClient for TungsteniteStreamClient {
         let _ = stream.set_read_timeout(Some(self.handshake_timeout));
         let _ = stream.set_write_timeout(Some(self.handshake_timeout));
 
-        let config = WebSocketConfig {
-            max_message_size: Some(MAX_MESSAGE_BYTES),
-            max_frame_size: Some(MAX_MESSAGE_BYTES),
-            ..WebSocketConfig::default()
-        };
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_MESSAGE_BYTES));
         match tungstenite::client_tls_with_config(request, stream, Some(config), None) {
             Ok((socket, response)) => {
                 if response.status().as_u16() != 101 {
@@ -278,7 +278,19 @@ impl StreamClient for TungsteniteStreamClient {
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.trim().parse::<u64>().ok());
                 let error = match status {
-                    401 | 403 => StreamError::auth(ClientError::InvalidToken, "invalid_token"),
+                    // A proxy that forbids only this connection says nothing
+                    // about the sign-in, and polling goes on without it.
+                    // Preserve Postquay revocation codes so retried handshakes
+                    // still trigger S4-R3 draft holding and wake cancellation
+                    // (SC40-003).
+                    401 | 403 => match error_code(response.body().as_deref()).as_deref() {
+                        None => StreamError::transport(ClientError::ServiceUnavailable),
+                        Some(
+                            "device_revoked" | "grant_revoked" | "refresh_reuse"
+                            | "account_disabled",
+                        ) => StreamError::auth(ClientError::InvalidToken, "grant_revoked"),
+                        Some(_) => StreamError::auth(ClientError::InvalidToken, "invalid_token"),
+                    },
                     _ => StreamError::transport(ClientError::ServiceUnavailable),
                 };
                 Err(error.with_retry_after(retry_after))
@@ -288,6 +300,13 @@ impl StreamClient for TungsteniteStreamClient {
             }
         }
     }
+}
+
+/// Extract Postquay's `error.code` from a refused WebSocket upgrade body.
+/// `None` means the refusal did not come from Postquay (for example a proxy).
+fn error_code(body: Option<&[u8]>) -> Option<String> {
+    body.and_then(|body| serde_json::from_slice::<Value>(body).ok())
+        .and_then(|body| body["error"]["code"].as_str().map(str::to_owned))
 }
 
 struct TungsteniteTransport {
@@ -356,7 +375,7 @@ impl StreamTransport for TungsteniteTransport {
 
     fn ping(&mut self) -> Result<(), StreamError> {
         self.socket
-            .send(Message::Ping(Vec::new()))
+            .send(Message::Ping(Default::default()))
             .map_err(|_| StreamError::transport(ClientError::ServiceUnavailable))
     }
 
@@ -725,6 +744,57 @@ mod tests {
         }
     }
 
+    /// A sign-in that ends for a filter between here and the server could not be
+    /// kept, although everything but this connection works.
+    #[test]
+    fn a_proxy_that_forbids_the_connection_ends_no_sign_in() {
+        use std::io::{Read, Write};
+        let disabled = r#"{"error":{"code":"account_disabled"}}"#;
+        let device_revoked = r#"{"error":{"code":"device_revoked"}}"#;
+        let grant_revoked = r#"{"error":{"code":"grant_revoked"}}"#;
+        let refresh_reuse = r#"{"error":{"code":"refresh_reuse"}}"#;
+        let invalid = r#"{"error":{"code":"invalid_token"}}"#;
+        let revoked = StreamFailure::Auth {
+            code: "grant_revoked",
+        };
+        let auth = StreamFailure::Auth {
+            code: "invalid_token",
+        };
+        for (status, body, failure) in [
+            (403, "", StreamFailure::Transport),
+            (403, "<h1>Forbidden</h1>", StreamFailure::Transport),
+            (403, disabled, revoked),
+            (401, "", StreamFailure::Transport),
+            (401, disabled, revoked),
+            (401, device_revoked, revoked),
+            (401, grant_revoked, revoked),
+            (401, refresh_reuse, revoked),
+            (401, invalid, auth),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+            let address = listener.local_addr().expect("address");
+            let answered = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).expect("request");
+                    request.push(byte[0]);
+                }
+                let head = format!("HTTP/1.1 {status} No\r\nContent-Length: {}", body.len());
+                stream
+                    .write_all(format!("{head}\r\n\r\n{body}").as_bytes())
+                    .expect("answer");
+            });
+            let error = TungsteniteStreamClient::new()
+                .connect(&format!("http://{address}"), "pqa_SYNTHETIC")
+                .err()
+                .expect("refused");
+            assert_eq!(error.failure, failure, "{status} {body}");
+            answered.join().expect("server");
+        }
+    }
+
     #[test]
     fn a_silent_handshake_is_bounded() {
         // A listener that accepts and never answers the handshake must not pin
@@ -765,5 +835,26 @@ mod tests {
             stream_url("ftp://x").unwrap_err(),
             ClientError::InvalidOrigin
         );
+    }
+
+    #[test]
+    fn an_ipv6_address_can_be_reached() {
+        // Not every machine has IPv6.
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        let address = listener.local_addr().expect("address");
+        let accepted = std::thread::spawn(move || listener.accept().map(|(_, peer)| peer));
+        let short = Duration::from_millis(500);
+        let client = TungsteniteStreamClient::with_timeouts(short, short);
+        assert!(
+            client
+                .connect(&format!("http://{address}"), "pqa_SYNTHETIC")
+                .is_err()
+        );
+        // Wakes the listener if nobody came.
+        let waking = TcpStream::connect(address).and_then(|stream| stream.local_addr());
+        let first = accepted.join().expect("listener").expect("accepted");
+        assert_ne!(Some(first), waking.ok(), "no connection was made");
     }
 }

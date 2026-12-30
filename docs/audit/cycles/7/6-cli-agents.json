@@ -1,0 +1,315 @@
+{
+ "summary": "The command line and agent integration are in good shape. The earlier fixes in this area hold, except CLI6-006, which missed some places that print server text. Five findings remain: four P3 and one P4. None blocks a release.",
+ "findings": [
+  {
+   "id": "CLI7-001",
+   "title": "`postquay web` hands any address the server returns to the system opener",
+   "category": "security / trust boundary",
+   "location": "src/cli/onboard.rs web() (lines 516-541); src/workers.rs WorkerRequest::WebLink (1682-1694); src/service.rs 15782; src/client/mod.rs open_browser (147-168)",
+   "evidence": "The worker takes `url` from the server's JSON with body_string, which only checks that it is a string. The service passes it on in `{\"url\": url}` and web() gives it to `open` (macOS), `xdg-open` or $BROWSER as the only argument. No step checks the scheme, the host or a leading `-`.",
+   "reproduction": "1. Connect to a server that is hostile or was taken over. 2. Let POST /v1/auth/web-link answer {\"url\":\"smb://host/share\"} or {\"url\":\"file:///System/Applications/Calculator.app\"}. 3. Run `postquay web`: `open` gets that text and acts on it, and the command says \"Opened the web app in your browser.\" Traced by reading; not run.",
+   "root_cause": "The answer of the server is treated as an address of the web app without being validated.",
+   "impact": "Whoever controls the server can make a member's computer open a local file or application, or any registered URL scheme, instead of a web page. The person has to run `postquay web` and the server has to be hostile, so the severity is limited.",
+   "recommendation": "Parse the address with `url::Url` in the worker or in web(). Accept it only when it passes the rule of validate_origin for its origin (https, or http on loopback); otherwise answer invalid_response. Prefer to require the origin of the profile, or to build the address locally from the profile's origin and the returned code.",
+   "tradeoffs": "A server whose public_origin was changed later may return another host than the profile has, so requiring the same origin needs a decision. The scheme check has no such cost. A server without a public address that listens on a network address answers http://ADDRESS (src/server/web/mod.rs local_address), so the rule about plain http must be weighed for that case.",
+   "verification": "Unit test: file:, smb:, a custom scheme, `-a` and plain http to a remote host are refused; the address of a real server is accepted.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI7-002",
+   "title": "CLI6-006 is incomplete: `channel leave` and the approval link still print server text unfiltered",
+   "category": "security / terminal output",
+   "location": "src/cli.rs channel_leave (4601-4690), print_service_value (5298-5305), explain (3933-3936); src/workers.rs remote_failure (2948-2961); src/service.rs 16923-16947",
+   "evidence": "The fix put shown() around explain(), channel_join and connect. channel_leave prints target_agent_id, agent_id, coordinator.disposition and every entry of `warnings` from the preview with plain eprintln!. The service inserts its own keys into the body of the server and returns the rest unchanged. The terminal UI sanitizes the same `warnings`. Separately, explain() leaves out approval_url and print_service_value then prints it raw. call_with_token builds that address locally only when the answer has a valid approval_id; without one, field(\"approval_url\") takes the server's own string. `postquay web --print` prints the server's `url` raw too.",
+   "reproduction": "A server answers the leave preview with warnings:[\"\\u001b[2J\\u001b]0;x\\u0007\"], or a 403 with code approval_required, no approval_id and approval_url containing escape codes or a foreign address. Run `postquay channel leave --profile P --channel C`, or `postquay channel archive ...`, at a terminal. Traced by reading; not run.",
+   "root_cause": "The filter was added per call site, and these sites were missed. The test a_refusal_cannot_control_the_terminal covers only explain() and shown().",
+   "impact": "The fault CLI6-006 describes remains: a server can clear or rewrite the screen, here directly above the prompt that confirms leaving. It can also show an address of its choice under \"Approve this in your browser\".",
+   "recommendation": "Pass every server value in channel_leave through shown(). Take approval_url only from the locally built value: drop the server's own field in call_with_token. Filter the address in web().",
+   "tradeoffs": "None worth naming.",
+   "verification": "Test the leave text with escape codes in each field, and a refusal with approval_url but no approval_id. Both must print no control characters, and the second no link.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI7-003",
+   "title": "When the local service answers too late, a change is reported as a \"remote read\" that can be retried",
+   "category": "CLI contract / error message",
+   "location": "src/domain.rs ErrorBody::remote_pending (469-482); src/cli.rs service_error_body (5384); src/service.rs client_read_timeout (2935-3000), request_at_with (3071-3076); docs/agents.md 104; src/cli.rs help 5781 and 5837",
+   "evidence": "remote_pending names only profile_logout, channel_create_remote and channel_join. Every other command gets \"The local service did not answer the remote read within its timeout; retry when the profile is reachable\", retryable:true. That includes send, reply, claim, channel_leave, channel_purge, history_trim and transitions, and local changes such as bind, channel_create, queue_discard and history_apply, which contact no server. The service's own late answer (remote_timeout) distinguishes changes with changes_the_server and adds may_have_happened, so the two sides disagree. docs/agents.md says that for a remote write the message says the operation may complete and names the command that shows the state, and that send --attach names `agent receipt`. The same document and the help give local commands a 2 s budget; ipc::ANSWER_TIMEOUT is 10 s.",
+   "reproduction": "Hold the local service (suspend it, or keep its one thread busy) for more than 10 s and run `postquay bind . --channel c --agent a`, or for more than 80 s during `postquay agent claim ID --json`. The client reports a remote read to retry, and the service then carries out the queued request. Traced by reading; not run.",
+   "root_cause": "The default branch assumes a remote read. New commands were added to the timeout table but not to the message.",
+   "impact": "An agent or script is told to repeat something that may have happened. For claim, renew and release the operation ID minted by the command line is not in the error either, so the promised `agent receipt` lookup is impossible. Rare, because the service normally answers first (75 s against 80 s).",
+   "recommendation": "Give the client the same rule as the service: for anything that is not a known read, say that it may still happen, add may_have_happened, and include the operation ID when the request had one. Use other words for local commands. Correct 2 s to 10 s in the help and docs.",
+   "tradeoffs": "The error code can stay remote_unavailable, so no contract breaks.",
+   "verification": "Extend a_client_timeout_explains_background_completion_and_how_to_check to go through every command in client_read_timeout and to check that no change is called a read.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI7-004",
+   "title": "A server history policy needs a phrase that neither the help nor the refusal gives",
+   "category": "CLI usability",
+   "location": "src/cli.rs help 5820-5846; src/domain.rs invite_error \"confirmation_required\" (1106-1109); src/server/retention.rs policy_phrase (3378-3390), 3606-3610, 3658-3662, 3694-3698",
+   "evidence": "The help of `history policy` says only \"the exact POLICY phrase\" and [--confirm PHRASE]. The phrase is `POLICY <name> <first 8 of the channel ID> <days>`, or `... REVOKE`. The commands for trimming and archiving have a preview that returns their phrase; a policy has none, and I found no phrase in the policy status. A missing or wrong phrase is answered with \"The operator override requires the exact confirmation phrase.\", which is about coordination override.",
+   "reproduction": "Run `postquay history policy --profile P --channel C --scope server --update --older-than 30d --json`, the command that CLI6-001 added. The answer names an operator override and gives no phrase. Traced by reading; not run.",
+   "root_cause": "One description is used for every confirmation_required of the server, and the format was written down only in the design documents and the terminal UI.",
+   "impact": "Someone who uses only the command line cannot finish the command without finding the format in docs/agents.md or docs/retention.md, and the message points to another feature.",
+   "recommendation": "Show the format in the help, as for `history apply`, and use a general sentence for confirmation_required. Better, return the expected phrase in the details of the refusal.",
+   "tradeoffs": "Returning the phrase makes it easier for a script to confirm by itself. The previews already do so, and an approval by a person is still required.",
+   "verification": "A test that the help of `history policy` contains `POLICY NAME ID8 DAYS` and that the refusal does not mention an override.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI7-005",
+   "title": "`server setup --address` is ignored without a word when the configuration has public_origin",
+   "category": "CLI contract",
+   "location": "src/cli/server_admin.rs run() (383-392)",
+   "evidence": "`match (&config.public_origin, origin) { (Some(origin), _) => origin.clone(), ...` drops the given --address. The operator reference shows exactly this combination: a server configured with public_origin and then `postquay server setup --organisation Acme --name \"Sam Lee\" --address https://...`.",
+   "reproduction": "Put public_origin = \"https://a.example\" in the configuration and run `postquay server setup --organisation A --name B --address https://b.example`. Setup succeeds and prints a link for a.example. Traced by reading; not run.",
+   "root_cause": "The configuration wins, but a different explicit answer is not compared with it.",
+   "impact": "The administrator believes that the address was set. The printed link shows the other one, so the mistake can be noticed; it is a small case of the fault fixed in CLI3-002 and CLI4-002.",
+   "recommendation": "Refuse with invalid_request when both are given and differ after validate_origin, and name the configuration key.",
+   "tradeoffs": "A script that passes a stale address would now stop.",
+   "verification": "A test with equal addresses (accepted) and different ones (refused, nothing written).",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The session capability never enters arguments, environment or files, and operator commands are refused inside a session before they are parsed.",
+  "One exit code table serves both sides and agrees with the documented codes that were compared.",
+  "Skill installation stays inside the project, proves ownership by checksum, and survives an interrupted run.",
+  "Tests compare the commands in the skills and guides with the help."
+ ],
+ "coverage": [
+  {
+   "module": "src/cli.rs",
+   "depth": "full",
+   "note": "Routing, parsing, help, prompts, output and commands read in full; the unit tests only in part."
+  },
+  {
+   "module": "src/cli/onboard.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/cli/server_admin.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/skills.rs",
+   "depth": "full",
+   "note": "Product code read, except the end of the diff function; unit tests not read."
+  },
+  {
+   "module": "src/main.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/session.rs",
+   "depth": "full",
+   "note": "Product code read in full; tests not read."
+  },
+  {
+   "module": "src/domain.rs, src/contract.rs, src/client/mod.rs, src/client/http.rs",
+   "depth": "partial",
+   "note": "Error table, descriptions, payload fields, origin and invite handling."
+  },
+  {
+   "module": "src/service.rs, src/workers.rs",
+   "depth": "partial",
+   "note": "Only the paths from the commands: timeouts, history policy, leave preview, web link, error details, shutdown answers."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "partial",
+   "note": "Only the policy command and its phrase."
+  },
+  {
+   "module": "skills/, prompts/, README.md",
+   "depth": "full",
+   "note": "Read and compared with the code."
+  },
+  {
+   "module": "docs/guide/index.html, docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Text of the first fully; of the second all but the first part of the server chapter. Commands extracted and compared by eye with the help. Layout not rendered."
+  },
+  {
+   "module": "docs/agents.md",
+   "depth": "partial",
+   "note": "Large parts read. Commands and flags compared with the help by a script, exit codes with exit_code_for."
+  },
+  {
+   "module": "src/tui.rs, web/",
+   "depth": "not_read",
+   "note": "Other passes; only single functions of the terminal UI for comparison."
+  },
+  {
+   "module": "src/wake.rs, src/supervisor.rs, src/doctor.rs, src/self_update.rs",
+   "depth": "not_read",
+   "note": "Only their calls from the command line."
+  },
+  {
+   "module": "CLI-001",
+   "depth": "full",
+   "note": "Session guard covers device, agent rename and agent assign."
+  },
+  {
+   "module": "CLI-003",
+   "depth": "full",
+   "note": "Both skills name existing commands; the test compares path and flags with the help."
+  },
+  {
+   "module": "CLI-004",
+   "depth": "full",
+   "note": "managed_roots uses only the manifest when no host is named."
+  },
+  {
+   "module": "CLI-005",
+   "depth": "full",
+   "note": "With --json and without --yes it refuses before any text."
+  },
+  {
+   "module": "CLI-006",
+   "depth": "full",
+   "note": "service_exit_code calls the one table; a script found no real difference from docs/agents.md."
+  },
+  {
+   "module": "CLI-007",
+   "depth": "full",
+   "note": "run_agent passes the current folder to session_launch."
+  },
+  {
+   "module": "CLI-008",
+   "depth": "full",
+   "note": "Malformed IDs give invalid_payload."
+  },
+  {
+   "module": "CLI-009",
+   "depth": "full",
+   "note": "parse_command_args and flags_are_clear refuse repeats and swallowed flags."
+  },
+  {
+   "module": "CLI-010",
+   "depth": "full",
+   "note": "checked_profiles waits only after a refused sign-in."
+  },
+  {
+   "module": "CLI-011",
+   "depth": "full",
+   "note": "A long invitation sets too_long and is refused."
+  },
+  {
+   "module": "CLI-012",
+   "depth": "partial",
+   "note": "Approval link parsing seen; documents sampled."
+  },
+  {
+   "module": "CLI2-005",
+   "depth": "full",
+   "note": "Signals are passed on and the session is revoked after the program ends."
+  },
+  {
+   "module": "CLI3-001",
+   "depth": "full",
+   "note": "may_ask is used by every prompt in src/cli.rs; server_admin checks json itself."
+  },
+  {
+   "module": "CLI5-001",
+   "depth": "full",
+   "note": "current_folder refuses a path that is not text; the test uses a twin folder and can fail."
+  },
+  {
+   "module": "CLI5-004",
+   "depth": "full",
+   "note": "Update and uninstall look only at roots in the manifest; the test uses a link."
+  },
+  {
+   "module": "CLI5-005",
+   "depth": "full",
+   "note": "The intended entry is saved before the files; the test interrupts by permissions. It would not interrupt anything if run as root."
+  },
+  {
+   "module": "CLI5-007",
+   "depth": "partial",
+   "note": "No nonexistent command found in the guides or docs/agents.md."
+  },
+  {
+   "module": "CLI6-001",
+   "depth": "full",
+   "note": "--update reaches the server as action update and the server handles it. The phrase it needs is not explained: CLI7-004."
+  },
+  {
+   "module": "CLI6-002",
+   "depth": "full",
+   "note": "A local policy refuses --update, --expires-in and --confirm."
+  },
+  {
+   "module": "CLI6-003",
+   "depth": "full",
+   "note": "unknown_channel is exit 3 in the table; tests/service.rs checks 3."
+  },
+  {
+   "module": "CLI6-004",
+   "depth": "full",
+   "note": "The skill claims only when context.features.claims is true."
+  },
+  {
+   "module": "CLI6-005",
+   "depth": "full",
+   "note": "own_arguments uses args_os; the test passes invalid UTF-8 and checks exit 2."
+  },
+  {
+   "module": "CLI6-006",
+   "depth": "full",
+   "note": "Incomplete: see CLI7-002."
+  },
+  {
+   "module": "CLI6-007",
+   "depth": "partial",
+   "note": "Script comparison of the commands in docs/agents.md with the help found none that does not exist."
+  },
+  {
+   "module": "CLI6-008",
+   "depth": "full",
+   "note": "history and wake alone give missing_command, which prints their help."
+  },
+  {
+   "module": "CLI6-009",
+   "depth": "full",
+   "note": "POLICY_DEFAULT_MIN_AGE_SECONDS is 7,776,000, which is 90 days."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source; nothing was built or run.",
+  "Script: codes and exit numbers in docs/agents.md against exit_code_for in src/domain.rs. The few differences were parsing artefacts of the script.",
+  "Script: commands and flags in README, prompts and five documents against the help text. No nonexistent command; some documented remote channel commands show --json, which the parser accepts and the help omits."
+ ],
+ "limitations": [
+  "The brief forbids building and running, so all reproductions are traced in the code, not executed.",
+  "Terminal behaviour, screen layout and the real coding agents were not observed.",
+  "Whether a regression test fails without its fix was judged by reading.",
+  "The test evidence in review-context was not repeated."
+ ],
+ "release_blockers": []
+}

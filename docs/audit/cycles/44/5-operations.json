@@ -1,0 +1,128 @@
+{
+  "summary": "Round 44 read-only operations and supply-chain audit of Postquay snapshot 2fc4ef3 (domains 5, 12, and 15). Verified C43-OPS-001 (fixed pending review) in src/self_update.rs::rollback() and tests/self_update.rs, and verified all earlier operational and supply-chain fixes (OPS-01 through OPS-12, BUILD-01, C37-OPS-003/004, C38-OPS-001, C39-OPS-001/003, C40-OPS-001/002, C42-OPS-001/002/003) directly against the code. One confirmed P3 defect remains (C44-OPS-001): an exact parallel gap to C43-OPS-001 in src/self_update.rs::run_update(), which still relies on a discarded best-effort service::pause() before stop_service_and_hold() and never enforces Lifecycle::set_paused(true) while service.lock (held) is owned, leaving lifecycle.json unpaused across activate_release(), drop(held), run_version(), and check_schema() until finish_replacement() writes lifecycle.json without holding service.lock. All other audited operational areas (backup/restore encryption and deletion reconciliation, doctor diagnostics, release signature/rotation verification, server --check-config and schema 23 object validation, legacy share adapter/import/cutover, POSIX installer, provisioning/pilot scripts, pinned CI/release workflows, and Rust/web dependency manifests) showed no further proven defects.",
+  "findings": [
+    {
+      "id": "C44-OPS-001",
+      "title": "self_update::run_update omits durable Lifecycle::set_paused(true) while holding service.lock, leaving unverified target binary launchable unpaused across drop(held) and health pre-checks",
+      "category": "operations",
+      "location": "src/self_update.rs:2569-2633,2773-2805 (run_update, finish_replacement); src/service.rs:285-320,3171-3206; src/lifecycle.rs:4-5; src/supervisor.rs:855",
+      "evidence": "In rollback() (src/self_update.rs:3171-3186), C43-OPS-001 durably enforces Lifecycle::load(&state_dir).and_then(|mut lifecycle| lifecycle.set_paused(true)) while lock_held (service.lock) is owned, BEFORE restore_current() and drop(lock_held). In run_update() (src/self_update.rs:2569-2633), however, line 2571 only runs best-effort `let _ = service::pause();` BEFORE `stop_service_and_hold(state_dir)` (line 2575). In src/service.rs:3171-3206 (`change_lifecycle`), non-unavailable IPC replies such as `service_busy` return immediately without modifying `lifecycle.json`, and a concurrent `service resume` can also reset `paused = false` before the old daemon exits. `stop_service_and_hold` clears `manual_stop = false` (src/self_update.rs:3754) and returns `held` (`service.lock`). `run_update()` never calls `Lifecycle::set_paused(true)` while `held` is owned; instead it calls `activate_release(root, &manifest.version, &binary)` (line 2610), writes `PHASE_REPLACED` to `updates/pending.json` (lines 2619-2622), and calls `drop(held)` (line 2633). Only later in `finish_replacement()` (lines 2781-2788) — AFTER `run_version(&binary)` (up to HEALTH_TIMEOUT=10s subprocess) and `check_schema(state_dir, manifest)`, and WITHOUT holding `service.lock` — does it call `Lifecycle::load(state_dir).and_then(|mut lifecycle| lifecycle.set_paused(true))`. If any login supervisor (`systemd --user` with `Restart=on-failure`, `RestartSec=2` in src/supervisor.rs:855, or `launchd`) or external `postquay service start`/`run` launches `current/postquay` between line 2633 (`drop(held)`) and line 2786 (`set_paused(true)`), `run_foreground()` (src/service.rs:285-320) acquires `service.lock`, sees `manual_stop == false` and `paused == false`, calls `recover_pending_before_start_at()` (src/self_update.rs:1985-1992) which returns `Ok(None)` on `update_in_progress` because `self update` holds `update.lock`, and enters `run_daemon()` unpaused with the unverified new release.",
+      "reproduction": "1. Start a managed Postquay install whose running daemon (or stub daemon as in tests/self_update.rs::cycle43_rollback_enforces_paused_before_spawning_target) returns `service_busy` to `pause` while succeeding on `status` (`running`) and `stop` (leaving `lifecycle.json` with `paused: false`). 2. Run `postquay self update --yes --json` to a signed newer release whose `current/postquay --version` takes >0.5s (or trigger `postquay service run` / `systemd --user` restart once `service.lock` is released at src/self_update.rs:2633). 3. Observe that `current/postquay` already points to the unverified new release while `lifecycle.json` still has `paused: false` and `manual_stop: false` during `run_version()` and `check_schema()`. 4. The concurrently launched `current/postquay` acquires `service.lock`, skips pending-update recovery because `update.lock` is held (`update_in_progress`), opens and migrates `journal.sqlite3`, and starts profile workers unpaused before `doctor_check()` runs. 5. `finish_replacement()` then overwrites `lifecycle.json` without holding `service.lock`, spawns a second daemon that exits `AlreadyRunning`, and `wait_service_running()` (src/self_update.rs:3857-3870) succeeds against the already-running unpaused daemon because it checks only `data.state == \"running\"`.",
+      "root_cause": "C43-OPS-001 added durable `Lifecycle::set_paused(true)` under `service.lock` in `rollback()` (src/self_update.rs:3172-3186) but missed the parallel update path in `run_update()` (src/self_update.rs:2569-2633), which still trusts the discarded `let _ = service::pause();` result before `stop_service_and_hold` and defers `Lifecycle::set_paused(true)` to `finish_replacement()` after `drop(held)`, `run_version`, and `check_schema`.",
+      "impact": "When `service::pause()` fails transiently (e.g. `service_busy`, startup race, or concurrent `service resume`) during `postquay self update`, an unverified release can be started unpaused by the login supervisor or another invocation during the unlocked window between `drop(held)` and `finish_replacement` line 2786. The unverified binary can migrate the local journal, connect to remote servers, and transmit queued messages before `doctor_check()` passes, breaking the S11-R7/F-062 pre-health-check pause guarantee, invalidating `pending.new_journal` rollback fingerprinting (src/self_update.rs:2796), and violating `src/lifecycle.rs:4-5` (only the `service.lock` holder writes `lifecycle.json`).",
+      "recommendation": "In `src/self_update.rs::run_update()` right after `held = stop_service_and_hold(state_dir)` (lines 2574-2588), mirror `rollback()` (lines 3172-3186): when `spawn_service && prior == \"running\"`, durably execute `Lifecycle::load(state_dir).and_then(|mut lifecycle| lifecycle.set_paused(true))` while `held` is owned, dropping `held` and restarting the prior service (if `!already_active`) and returning `Err(write_failed())` on failure. In addition, consider keeping `held` across `run_version(&binary)` and `check_schema(state_dir, manifest)` (dropping `held` only immediately before `spawn_daemon(&binary)`) so no external supervisor can start the target binary before those pre-checks finish and `lifecycle.json` is never written without holding `service.lock`, and assert `value[\"data\"][\"paused\"].as_bool() == Some(true)` when waiting for a paused health-check start.",
+      "tradeoffs": "Setting `paused = true` under `held` in `run_update()` is minimal and matches `rollback()` exactly; every error path in `run_update()` before `finish_replacement()` already calls `restart_prior_service(&prior, paused, spawn_service)` (which calls `service::resume()` when `prior == \"running\" && !paused`), and `recover_pending_before_start_at()` preserves the pause until recovery reaches a terminal phase (C42-OPS-001). Passing `held` into `finish_replacement()` (or running `run_version` and `check_schema` before `drop(held)`) adds a small signature change but eliminates the unlocked `lifecycle.json` write entirely.",
+      "verification": "Add a regression test in `tests/self_update.rs` mirroring `cycle43_rollback_enforces_paused_before_spawning_target` for `self update --yes --json`: run the stub daemon that returns `service_busy` on `pause` and stops on `stop`, wrap the target 0.1.1 binary so `--version` captures `lifecycle.json` (and optionally launches a concurrent `service start`), assert `paused == true` is already durable on disk during `--version` (before `spawn_daemon`) and when `service start` runs, and assert `paused == false` after `self update` commits.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Release signing, verification, and key rotation (src/release.rs, packaging/install.sh, scripts/release.py) verify Ed25519 SSHSIG signatures over canonical manifests, enforce expiry, target, archive filename/size/SHA-256, and monotonic release_seq before any extraction or execution, with strict 20-byte RFC3339 Gregorian date parsing (C42-OPS-003).",
+    "CI and release supply chain (.github/workflows/preview.yml, .github/workflows/release.yml) pin every GitHub Action by full commit SHA, pin build container images by digest, pin Rust 1.98.1 and rustup-init SHA-256, set SOURCE_DATE_EPOCH, and gate release builds on the full preview workflow.",
+    "Server backup and restore (src/backup.rs, src/server/purge.rs, src/server/mod.rs) use SQLite online backup with bounded 30s busy retry, throttled 6h maintenance leases under backup.lock, owner-only 0700/0600 permissions, excluded retired uploads (C40-OPS-001), atomic directory swap after integrity_check, and pre-readiness deletion reconciliation including chunked message_retirements drain (4SS43-001).",
+    "Rollback recovery and health verification in src/self_update.rs (C37-OPS-003/004, C38-OPS-001, C39-OPS-001/003, C42-OPS-001/002, C43-OPS-001) use restore_current without self-copy, check target health before mutating state.json/install.json, record PHASE_ROLLBACK_ABORTING for crash-safe abort, fail closed on unknown journal fingerprints, and enforce paused=true under service.lock before rollback target activation.",
+    "Server --check-config (src/server/check.rs, src/server/fs.rs) and schema migration validation (src/server/migrate.rs:722-763) inspect the SQLite 100-byte header strictly read-only without creating files, sidecars, or locks, and validate every schema 1-23 table/column/index/trigger.",
+    "Legacy share migration tooling (src/legacy/mod.rs, protocol.rs, share.rs, writer.rs, inventory.rs, adapter.rs, import.rs, cutover.rs) enforces strict symlink/reparse refusal, manifest digest verification, atomic write-to-temp-and-rename publication, and parent-first Kahn-ordered bounded imports with zero wake side effects."
+  ],
+  "coverage": [
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-4395) plus Cycle 37-42 unit tests. Verified OPS-02 (lines 3844-3897: doctor_check_bounds parses data envelope), OPS-03 (lines 1927-1961: verify_metadata_bytes_with_rotation precedes current no-op check), OPS-04 (lines 149-155: login_executable resolves current/postquay), OPS-07 (lines 3084-3090: rollback re-reads record/state post-recovery), C37-OPS-003 (lines 2816-2820: restart_prior_service gated on went_back.is_ok()), C37-OPS-004/C38-OPS-001/C39-OPS-001/003 (lines 2166-2269, 3212-3305: restore_current, health-before-record_rollback, PHASE_ROLLBACK_ABORTING, spawn_service lock guard), C40-OPS-002 (lines 2917-2932: previous_release preserved), C42-OPS-001 (lines 1994-2004: pause cleared only after terminal recovery), C42-OPS-002 (lines 2875-2883, 3033-3043: None sentinel and fail-closed fingerprint), and C43-OPS-001 (lines 3171-3186, 3233-3240: rollback enforces paused=true under lock_held). Confirmed C44-OPS-001 parallel gap in run_update() lines 2569-2633 and finish_replacement() lines 2773-2805."
+    },
+    {
+      "module": "tests/self_update.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1795). Verified C43-OPS-001 regression test cycle43_rollback_enforces_paused_before_spawning_target (lines 1649-1795) directly tests rollback() with stub daemon returning service_busy to pause, confirming the exact trigger mechanism for C44-OPS-001 in run_update()."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1542). Verified OPS-01 (lines 306-314, 1316-1356: reads install.json, updates/pending.json, updates/state.json from self_update::managed_install_root()) and C42-OPS-003 (strict 20-byte RFC3339 Gregorian validation in parse_rfc3339)."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2640). Verified OPS-08 (lines 62-65, 675-691, 932-944: BUSY_LIMIT=30s and LEASE_RENEW_SECONDS=60), C40-OPS-001 (lines 1589-1601: referenced_blobs filters uploads.retired_at IS NULL when column exists), AgeTool CLI invocation, atomic restore swap, and deletion reconciliation handoff via PENDING_DELETIONS_FILE."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1038). Verified SSHSIG signature verification, rotation verification, anti-rollback sequence checks, and C42-OPS-003 strict 20-byte RFC3339 Gregorian parse_rfc3339."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1061). Verified OPS-04 (lines 64-65, 169-170: uses self_update::login_executable for Linux systemd --user and macOS launchd) and Restart=on-failure / RestartSec=2 (line 855) relevant to C44-OPS-001."
+    },
+    {
+      "module": "src/lifecycle.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-273). Verified atomic write-and-rename lifecycle persistence and documented lock invariant (lines 4-5: only the process holding service.lock writes lifecycle.json)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read startup/daemon loop/lifecycle client sections (lines 1-3700). Verified run_foreground lock and recover_pending_before_start ordering (lines 285-320), background_start (lines 2747-2765), pause/resume/stop -> change_lifecycle (lines 1891-1903, 3171-3206) confirming service_busy returns without modifying lifecycle.json."
+    },
+    {
+      "module": "src/server/check.rs & src/server/fs.rs",
+      "depth": "full",
+      "note": "Read check.rs (lines 1-575) and fs.rs (lines 1-650). Verified OPS-09 (check.rs uses SCHEMA_VERSION=23 constant) and strictly read-only header/permission/symlink inspection without creating files, sidecars, or locks."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Read validate_objects (lines 600-800). Verified OPS-11 and schema 18-23 parity (events_work_transferred, message_retirements_by_job, uploads_by_channel_message, channel_agents_by_channel, trim_jobs_by_channel, approvals_by_channel)."
+    },
+    {
+      "module": "src/server/mod.rs, src/server/purge.rs, src/server/retention.rs",
+      "depth": "partial",
+      "note": "Traced server startup reconcile_pending_deletions (src/server/mod.rs:475-565), reconcile_channel_purge & reconcile_message_retired (src/server/purge.rs:2050-2900), and trim/retirements_feed (src/server/retention.rs:1-4030) to cross-check 4SS43-001 and backup restore interaction with in-progress trims; confirmed single-restore behavior is consistent because backup::create exports existing message_retirements and reconcile_message_retired supersedes active trim jobs."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "full",
+      "note": "Read mod.rs, protocol.rs, share.rs, writer.rs, inventory.rs, adapter.rs (production lines 1-2900), cutover.rs (production lines 1-2450), and import.rs (production lines 1-1650). Verified OPS-05 (adapter.rs:957-963, 1898-1902: peer_role maps OWNER<->INFRA cleanly) and symlink/manifest/atomic-write/cutover invariants."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read full file (lines 1-1400). Verified OPS-06 (lines 536-573, 834-843, 1185-1192: key-order-independent preserve_path_edit, check_release_order against updates/state.json last_release_seq, --base-url character rejection) and OPS-10 (line 14: DEFAULT_BASE_URL=https://tensorbee.github.io/postquay)."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Read provision.sh, pilot-check.sh, postquay.service, Caddyfile.template, server.toml.template, firewall.nft, rollback.md. Verified OPS-09 (pilot-check.sh:52 defaults EXPECTED_SCHEMA=23 matching current schema 23), systemd hardening, Caddy security headers, and nftables defaults."
+    },
+    {
+      "module": ".github/workflows/ & scripts/",
+      "depth": "full",
+      "note": "Read preview.yml, release.yml, scripts/release.py, scripts/verify.py, scripts/host_pilot.py, scripts/sync_agent_skills.py, scripts/sprint_workflow.py. Verified OPS-10/BUILD-01 (SHA-pinned actions, digest-pinned container images, Rust 1.98.1, pinned rustup-init SHA-256, SOURCE_DATE_EPOCH, release.yml gated on preview.yml)."
+    },
+    {
+      "module": "Cargo.toml, Cargo.lock, deny.toml, build.rs, web/package.json, web/package-lock.json",
+      "depth": "partial",
+      "note": "Read Cargo.toml, deny.toml, build.rs, web/package.json in full, and inspected Cargo.lock (key security/dependency stanzas) and web/package-lock.json top-level entries. Verified OPS-12 (unified tungstenite 0.29.0, keyring 3.6.3 using async-secret-service/zbus 4.4.0, documented RUSTSEC-2026-0724 ignore in deny.toml, vetted license allowlist)."
+    },
+    {
+      "module": "docs/publishing.md, docs/release/, docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Read all release/publishing docs and documented release limits to distinguish intentional limits from defects."
+    }
+  ],
+  "checks_run": [
+    "Static code audit and end-to-end control-flow trace across src/self_update.rs, src/service.rs, src/lifecycle.rs, src/supervisor.rs, src/doctor.rs, src/backup.rs, src/release.rs, src/server/{check,fs,migrate,mod,purge,retention}.rs, src/legacy/*, packaging/install.sh, deploy/*, .github/workflows/*, scripts/*, Cargo.toml/Cargo.lock/deny.toml, and web/package.json/package-lock.json.",
+    "Direct source verification of all prior fixed-pending-review and Cycle 37-43 OPS findings against snapshot commit 2fc4ef3."
+  ],
+  "limitations": [
+    "Strictly read-only audit environment: no builds, cargo test, cargo clippy, cargo deny, npm audit, shellcheck, or Python tests were executed.",
+    "No live network calls, live GitHub Actions workflow runs, DigitalOcean droplet provisioning, macOS launchd runtime tests, or external `age` binary execution were performed.",
+    "Cargo.lock (3723 lines) and web/package-lock.json (4564 lines) were audited statically at key dependency entries rather than scanned against live vulnerability databases via cargo-audit/npm-audit."
+  ],
+  "release_blockers": []
+}

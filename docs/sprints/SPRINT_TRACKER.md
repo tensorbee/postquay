@@ -69,3 +69,7 @@ Generated from done stories and completion records.
 | F-061 | One-command installation from a stable URL | S11 | S | not measured | 2026-12-26 |
 | F-062 | Verified client self-update and rollback | S11 | M | not measured | 2026-12-26 |
 | F-060 | Release candidate and operator guide | S11 | M | not measured | 2026-12-26 |
+| F-066 | Invite links and keys replace OpenID | S12 | L | not measured | 2026-12-27 |
+| F-067 | Passkeys and approval of deletions | S12 | L | not measured | 2026-12-27 |
+| F-068 | One-command setup for people and folders | S12 | M | not measured | 2026-12-27 |
+| F-069 | Server web app | S12 | L | not measured | 2026-12-27 |

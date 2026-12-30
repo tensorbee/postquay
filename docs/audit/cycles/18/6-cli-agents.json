@@ -1,0 +1,370 @@
+{
+ "summary": "The command line, skills and guides mostly agree with the code, and the earlier fixes checked are in place. Three P3 and one P4 remain: two fixes for `postquay here` cover only some of the states in which nothing arrives, the coordinator skill leaves out what a work transfer requires, a rename can move a local folder to the server, and docs/agents.md lags in two places. All findings come from reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "CLI18-001",
+   "title": "`postquay here` still calls a folder ready when its computer is signed out or disconnected, or its channel is archived",
+   "category": "CLI contract; incomplete fix of CLI16-001 and CLI17-001",
+   "location": "src/cli/onboard.rs run_here (already-set-up branch); src/bindings.rs for_folder; src/profiles.rs pause_profile_channels",
+   "evidence": "Without options, run_here looks only at binding.left and binding.stopped, then prints 'Start your agent with: postquay run claude'. choose_profile, which raises reauth_required, is called in that branch only when binding.profile is None. for_folder returns desired_state and the membership_revoked flag, nothing about the profile or other observed states. pause_profile_channels (sign-out or ended credential) changes only observed_state and last_error, so desired_state stays 'running' and stopped is false. For an archived channel, set_resolved_state keeps observed 'archived' when it is started, so after the suggested `channel start` the next `here` also says ready, while session context validation refuses with channel_not_open. tests/onboard.rs asserts reauth_required for `here --yes` only in other.path(), a folder that is not set up, so this case is untested.",
+   "reproduction": "By reading, not run. (a) connect; here --channel checkout --agent web --yes; the operator runs `server remove` for that person; wait until profile list shows reauth_required (or sign the profile out); run `here --yes` in the same folder. It says the folder is set up and to start the agent. (b) Archive the channel, let this computer notice, run `here --yes`, run the `channel start` it prints, run `here --yes` again: it says ready.",
+   "root_cause": "The two earlier fixes each added one state (stopped, left) to the check instead of asking whether the folder can receive.",
+   "impact": "The person is told to start an agent that receives nothing from the server. The remedy (connect with a new link) is known to the code but not shown. No data is lost.",
+   "recommendation": "Let folder_binding also return the profile's desired and observed state and the channel's observed state. In run_here, say that the computer is disconnected or signed out and to run `postquay connect LINK`, or that the channel is archived. choose_profile(binding.profile.clone()) already covers reauth_required, but not a deliberate sign-out: it returns the named profile as it is.",
+   "tradeoffs": "One or two more fields in a local answer. Being offline should not be treated as a failure, because delivery resumes by itself.",
+   "verification": "In tests/onboard.rs, after maya reaches reauth_required, run `here --yes` in maya's own folder and expect reauth_required; add a signed-out and an archived case.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI18-002",
+   "title": "The coordinator skill does not say that moving work needs `handover_ref`, the ID of a committed status message",
+   "category": "Agent integration",
+   "location": "skills/postquay-coordinator/SKILL.md, 'Request or accept a handover', step 3; src/server/transitions.rs (accept)",
+   "evidence": "Step 3 lists the exact preview fields but then says only 'a handover reference where available'. It gives neither the field name handover_ref nor what it must refer to, and reads as optional. src/contract.rs refuses unknown field names. When work or duties move, the completing accept returns HandoverRequired if handover_ref is missing or is not a committed status message (is_committed_status), unless an operator override set reconcile_required. The preview gives only the warning handover_missing, and an accept preview may not carry handover_ref (invalid_request). docs/coordination.md, docs/host-pilot.md and the operator reference explain this, but they are not installed with the skill.",
+   "reproduction": "By reading, not run. Follow the skill in an agent session: preview an offer with work_ids and no handover reference, apply it, and let the successor accept. The accept is refused with handover_required, and neither side can add the reference to that proposal.",
+   "root_cause": "The skill describes the handover's content but not how it is sent and referenced.",
+   "impact": "An agent that follows the shipped skill makes a proposal that cannot be completed; it must be cancelled and made again. Nothing is moved wrongly.",
+   "recommendation": "Say in steps 2 and 3: publish the handover as a `status` message first (standalone or in a selected work thread), wait until it is committed, and pass its message ID as handover_ref; it is required when work_ids or duty_ids is not empty. Say that the handover_missing warning means: stop and add it.",
+   "tradeoffs": "A few more lines in the skill.",
+   "verification": "A test that the skill names every field of TRANSITION_PREVIEW_FIELDS, plus the existing server test for handover_required.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI18-003",
+   "title": "Changing only the agent name of a folder on a local channel moves the folder to the server without saying so",
+   "category": "CLI contract; UX",
+   "location": "src/cli/onboard.rs run_here (`else if !options.local` branch and the final output); src/bindings.rs for_folder (ambiguous_binding hint)",
+   "evidence": "With --agent alone, `changes` is true, so the already-set-up branch is skipped and profile = choose_profile(options.profile), which returns the only connected server although the current binding has no profile. The channel name comes from the existing local binding. channel_open then creates or joins a channel of that name on the server, and set_folder binds the folder to it. The output is only 'Ready: agent X in channel Y.' and names no server. A plain `here` asks first ('Use your server instead?'), so this move is meant to be a choice. The ambiguous_binding hint ('postquay here --channel NAME --agent NAME') also leaves out --local and --profile, so following it to keep the local channel has the same effect.",
+   "reproduction": "By reading, not run. Signed in to one server: `postquay here --local --channel notes --agent a --yes`, then in the same folder `postquay here --agent b --yes`. The folder is now bound to the channel `notes` on the server.",
+   "root_cause": "The default server is chosen without looking at where the current binding lives.",
+   "impact": "Later messages from that folder go to a channel on the server that the organisation's members can join, while the person thinks it is still only on this computer. Messages already in the local channel are not uploaded.",
+   "recommendation": "When neither --channel, --profile nor --local is given, keep the current binding's profile, or local. Name the server, or 'only on this computer', in the Ready line. Add --local or --profile to the ambiguous_binding hint.",
+   "tradeoffs": "`here --channel NAME` must keep moving a local folder to the server, because the program's own hint relies on it.",
+   "verification": "Extend tests/onboard.rs: in the local folder run `here --agent other --yes`, then `here --yes`, and expect 'only on this computer'.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI18-004",
+   "title": "docs/agents.md omits `--local` for channel start and stop, and gives two codes for an unsupported wake host",
+   "category": "Documentation; incomplete fix of CLI17-002",
+   "location": "docs/agents.md lines 5, 96 and 104; src/wake.rs configure",
+   "evidence": "Line 5 gives `channel start|stop NAME [--profile NAME]`; the help and code accept [--profile NAME | --local]. Line 96 says an unsupported host is unsupported_host, line 104 says 'An invalid binding, host or bound is invalid_request (2)'. src/wake.rs returns unsupported_host for an unknown host.",
+   "reproduction": "Compare the lines with `channel start` in the help text of src/cli.rs and with the HOSTS check in src/wake.rs.",
+   "root_cause": "The reference was not updated with the code.",
+   "impact": "A reader does not find how to name a local channel that shares its name with a server channel, and a script may match the wrong code. The exit code is 2 either way.",
+   "recommendation": "Add `| --local` on line 5 and remove 'host' from the invalid_request sentence on line 104, or name unsupported_host there.",
+   "tradeoffs": "None.",
+   "verification": "Read the two sentences against the code.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Flags are refused when repeated, swallowed or without effect, with table tests.",
+  "One exit code table serves all commands.",
+  "The onboarding test runs the hint that the program prints.",
+  "Skills are written with a manifest, under a lock, and refuse files they do not manage."
+ ],
+ "coverage": [
+  {
+   "module": "src/cli.rs",
+   "depth": "partial",
+   "note": "Lines 1-6492 read except legacy parsing (2792-3137), the self verify parser and the self command bodies (4199-4490); of the tests, only about 6494-6720 were read."
+  },
+  {
+   "module": "src/cli/onboard.rs",
+   "depth": "full",
+   "note": "Read against service, bindings and profiles."
+  },
+  {
+   "module": "src/cli/server_admin.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/main.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/skills.rs",
+   "depth": "partial",
+   "note": "Lines 1-1402 read."
+  },
+  {
+   "module": "skills/",
+   "depth": "full",
+   "note": "Both skills and their openai.yaml, compared with src/contract.rs and the transition checks."
+  },
+  {
+   "module": "prompts/",
+   "depth": "partial",
+   "note": "README.md read."
+  },
+  {
+   "module": "docs/agents.md, README.md",
+   "depth": "full",
+   "note": "Compared with the code."
+  },
+  {
+   "module": "docs/guide/",
+   "depth": "full",
+   "note": "index.html and operator-reference.html read as text, not rendered."
+  },
+  {
+   "module": "src/service.rs, src/bindings.rs, src/profiles.rs, src/domain.rs, src/wake.rs, src/session.rs, src/contract.rs, src/server/transitions.rs",
+   "depth": "partial",
+   "note": "Only the parts the commands reach."
+  },
+  {
+   "module": "CLI16-001",
+   "depth": "full",
+   "note": "The stopped state is handled, and its hint carries --profile or --local; tests/onboard.rs runs the hint and can fail. Other states are still missed: CLI18-001."
+  },
+  {
+   "module": "CLI16-002",
+   "depth": "full",
+   "note": "The skill's limits for leave, accept and decline match the checks in src/service.rs."
+  },
+  {
+   "module": "CLI17-001",
+   "depth": "full",
+   "note": "The left state is handled and tests/onboard.rs has a test that can fail. Signed-out, disconnected and archived are still missed: CLI18-001."
+  },
+  {
+   "module": "CLI17-002",
+   "depth": "full",
+   "note": "--local is parsed, excludes --profile and reaches the service; tests/profiles.rs covers it. docs/agents.md was not updated: CLI18-004."
+  },
+  {
+   "module": "CLI17-003",
+   "depth": "full",
+   "note": "The skill's apply fields match TRANSITION_APPLY_FIELDS and the checks."
+  },
+  {
+   "module": "CLI17-004",
+   "depth": "full",
+   "note": "The skill's evidence shape {message_id, file_id} matches parse_evidence."
+  },
+  {
+   "module": "LC16-01",
+   "depth": "partial",
+   "note": "Contract side only: the apply fields hold no lease or fencing value."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "partial",
+   "note": "Contract side only: same observation as LC16-01."
+  },
+  {
+   "module": "CLI15-001",
+   "depth": "full",
+   "note": "wake configure asks only after confirmation_required."
+  },
+  {
+   "module": "CLI15-003",
+   "depth": "full",
+   "note": "A program that is not found is named; tests/onboard.rs checks it."
+  },
+  {
+   "module": "CLI14-001",
+   "depth": "partial",
+   "note": "Output goes through the printing helpers that clean control characters, where I read it."
+  },
+  {
+   "module": "CLI-001",
+   "depth": "partial",
+   "note": "Seen in place by reading: device commands refused in a session. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI-003",
+   "depth": "partial",
+   "note": "Seen in place by reading: test that skills name only commands that exist (tests/guide.rs). No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI-004",
+   "depth": "partial",
+   "note": "Seen in place by reading: managed roots. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI5-004",
+   "depth": "partial",
+   "note": "Seen in place by reading: managed roots. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI-006",
+   "depth": "partial",
+   "note": "Seen in place by reading: one exit code table. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI-007",
+   "depth": "partial",
+   "note": "Seen in place by reading: run starts in the person's folder. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI-008",
+   "depth": "partial",
+   "note": "Seen in place by reading: invalid_payload for bad job IDs. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI-009",
+   "depth": "partial",
+   "note": "Seen in place by reading: repeated and swallowed flags refused. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI2-006",
+   "depth": "partial",
+   "note": "Seen in place by reading: repeated and swallowed flags refused. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI-010",
+   "depth": "partial",
+   "note": "Seen in place by reading: free profile chosen by organisation. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI2-002",
+   "depth": "partial",
+   "note": "Seen in place by reading: waits only on refusal codes. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI-011",
+   "depth": "partial",
+   "note": "Seen in place by reading: raw mode restored on drop, too long refused. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI2-007",
+   "depth": "partial",
+   "note": "Seen in place by reading: raw mode restored on drop. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI-012",
+   "depth": "partial",
+   "note": "Seen in place by reading: approve accepts a link. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI2-001",
+   "depth": "partial",
+   "note": "Seen in place by reading: preflight repeated under the lock. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI2-003",
+   "depth": "partial",
+   "note": "Seen in place by reading: may_ask guard. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI3-001",
+   "depth": "partial",
+   "note": "Seen in place by reading: may_ask guard. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI2-005",
+   "depth": "partial",
+   "note": "Seen in place by reading: signal handling. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI3-003",
+   "depth": "partial",
+   "note": "Seen in place by reading: fix present. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI3-004",
+   "depth": "partial",
+   "note": "Seen in place by reading: with_suffix and next_name keep names short and different. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI4-001",
+   "depth": "partial",
+   "note": "Seen in place by reading: fix present. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI4-002",
+   "depth": "partial",
+   "note": "Seen in place by reading: fix present. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI5-001",
+   "depth": "partial",
+   "note": "Seen in place by reading: a folder name that is not text is refused. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI5-002",
+   "depth": "partial",
+   "note": "Seen in place by reading: own_words. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI5-005",
+   "depth": "partial",
+   "note": "Seen in place by reading: manifest entry written first. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI6-001",
+   "depth": "partial",
+   "note": "Seen in place by reading: --update. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI6-002",
+   "depth": "partial",
+   "note": "Seen in place by reading: local refuses server options. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI6-004",
+   "depth": "partial",
+   "note": "Seen in place by reading: claims only when features.claims. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI6-005",
+   "depth": "partial",
+   "note": "Seen in place by reading: own_arguments. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI6-006",
+   "depth": "partial",
+   "note": "Seen in place by reading: shown. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI7-005",
+   "depth": "partial",
+   "note": "Seen in place by reading: fix present. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI10-001",
+   "depth": "partial",
+   "note": "Seen in place by reading: an ended session's revoke cancels no wake. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI10-004",
+   "depth": "partial",
+   "note": "Seen in place by reading: unanswered. No regression noticed; not every related test was read."
+  },
+  {
+   "module": "CLI13-003",
+   "depth": "partial",
+   "note": "Seen in place by reading: reattach uses the current folder. No regression noticed; not every related test was read."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the exported checkout with cat, sed and grep; used python3 -I to extract guide text and to write and parse this report."
+ ],
+ "limitations": [
+  "Nothing was built, run or tested, as the brief requires; whether tests can fail was judged by reading.",
+  "Unread parts are named in coverage. changes.diff, baseline.md and coverage.md of the review context were not opened.",
+  "The reproductions are derived from the code and were not executed.",
+  "The guide was read as text, not viewed in a browser."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,121 @@
+{
+  "summary": "Static Round 59 review of Postquay's CLI and agent integration at 8971433. Confirmed four defects affecting invitation-based connect recovery, skill update consistency, launcher cancellation, and private invitation previews.",
+  "findings": [
+    {
+      "id": "CLI59-001",
+      "title": "Connect revokes the credentials it saved when the local acknowledgement is lost",
+      "category": "CLI onboarding and failure recovery",
+      "location": "src/cli/onboard.rs:328-350 (run_connect); src/service.rs:1841-1846, 3539-3560, 9996-10030, 10079-10098; src/server/people.rs:596-603, 631-642; src/server/auth/tokens.rs:455-475",
+      "evidence": "The server commits the invite's connected_at and issues credentials before returning. The daemon stores the refresh secret and commits the profile before scheduling its IPC answer. An IPC timeout or disconnect after dispatch can leave login_complete as an error despite that commit. run_connect handles every non-success result with remote logout for an invitation, including transport errors. Server logout revokes device credentials scoped to that organisation, including the credentials just saved.",
+      "reproduction": "In a synthetic integration fixture, finish the link exchange, allow login_complete to commit, then suppress its local IPC acknowledgement while the client can still reach the synthetic server.",
+      "root_cause": "The CLI equates failure to receive a successful acknowledgement with a definitive pre-commit refusal.",
+      "impact": "A transient local IPC failure can turn a successful enrolment into a locally saved but unusable profile. The computer-enrolment part of the link has already been consumed, and the operator needs another link to connect.",
+      "recommendation": "Make local completion settleable by a durable attempt identifier and reconcile ambiguous IPC outcomes before choosing any compensation. Revoke only once failure to commit is known.",
+      "tradeoffs": "A durable attempt record adds a small amount of local state and requires lifecycle cleanup. Preserving credentials while settling an ambiguous response leaves a short-lived credential outstanding after a real failure, so keep a bounded reconciliation path.",
+      "verification": "Inject IPC response loss after the login_complete commit and assert the saved profile can still use the synthetic server. Separately confirm a definite pre-commit refusal still revokes the unused credential.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "CLI59-002",
+      "title": "A failed skill update can leave mixed versions and stale ownership records",
+      "category": "Project skill lifecycle",
+      "location": "src/skills.rs:381-393 (atomic_write), 584-619 (inspect_root), 967-1033 (update), 1118-1131 (uninstall); docs/agents.md:94",
+      "evidence": "The documented update is all-or-nothing. update replaces each file individually via write_target and exits on the first write error, then saves the new manifest only after all file writes. A successful replacement followed by a failed replacement leaves new bytes tracked by the old manifest. Direct uninstall compares solely against the recorded hashes and can preserve a file that the failed update just wrote as modified. The same release's inspect_root recognizes exact bundled bytes, so retrying with that release after fixing the write error can finish.",
+      "reproduction": "Use a synthetic manifest for an older managed bundle with two changed files. Inject failure in the second file replacement after the first rename succeeds. Compare both files and the manifest, then inspect direct uninstall's classification.",
+      "root_cause": "Atomic replacement of each file is used as the only transaction boundary for an update spanning multiple files and the ownership manifest.",
+      "impact": "A failed update can leave an agent loading a mixed set of instructions and can prevent normal uninstall from removing an unedited file. Upgrading to a third bundle before retrying can also classify those intermediate bytes as an operator modification.",
+      "recommendation": "Stage and validate all writes before publishing, and record enough durable state under the manifest lock to roll back or finish interrupted replacements before subsequent mutation. Document when host readers can observe changes.",
+      "tradeoffs": "Recovery state and staging require more filesystem operations and tests. True simultaneous visibility of multiple discovery roots would require a larger change than recovering a failed update.",
+      "verification": "Inject a later write failure and interruption before manifest save. Test retry, update with a newer bundle, and uninstall while preserving unrelated edits.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "CLI59-003",
+      "title": "A SIGINT sent to the launcher PID never reaches the agent",
+      "category": "Agent launcher lifecycle",
+      "location": "src/session.rs:759-790, 807-825, 844-873 (signals, run_to_end); tests/lifecycle.rs:1033-1066 (a_launcher_outlives_its_program)",
+      "evidence": "Both Linux and macOS install the no-op from_the_keyboard handler for SIGINT and SIGQUIT. Only SIGTERM and SIGHUP have a forwarding path. Foreground terminal signals normally reach the shared process group, but a PID-directed interrupt reaches only the launcher. The lifecycle test sends SIGINT to the launcher PID, then sends SIGTERM and asserts the TERM exit status without asserting that the child's INT trap ever printed 'caught'.",
+      "reproduction": "In a synthetic noninteractive launcher test, start an agent stub with an observable interrupt handler, then have its supervisor address SIGINT to the launcher PID only.",
+      "root_cause": "The launcher uses the foreground-terminal group-delivery assumption for all interrupt signals.",
+      "impact": "Supervisors that cancel the launched command with a PID-directed interrupt leave both the child and its session running. Foreground terminal Ctrl-C remains a separate case.",
+      "recommendation": "Define and support PID-directed cancellation while preserving foreground terminal job control and avoiding duplicate signal delivery. Make both paths observable in the lifecycle test.",
+      "tradeoffs": "Signal orchestration needs platform-specific validation. Changing process-group ownership can affect terminal reads, job control and wake cancellation.",
+      "verification": "Assert the child receives a targeted interrupt and that the wrapper waits and ends the session. Independently test foreground PTY Ctrl-C and existing TERM forwarding on Linux and macOS.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "CLI59-004",
+      "title": "The CLI private invitation prompt omits the channel ID and inviter",
+      "category": "CLI confirmation and documented behavior",
+      "location": "src/cli.rs:4712-4756 (channel_join); src/service.rs:25183-25196; src/tui.rs:1260-1273; docs/experience.md:31",
+      "evidence": "The experience contract calls for checking the channel ID and inviter before acceptance. The shared preview now includes channel_id and inviter_account_id as well as expires_at, but channel_join prints only display and short names, organisation, origin, offered agent and history. The interactive confirmation gives the operator no way to inspect the omitted identifiers. The Round 58 TUI fix reads inviter_account_id and expires_at from the shared reply.",
+      "reproduction": "Use a synthetic successful private invitation preview containing a channel UUID and inviter account UUID. Inspect the CLI confirmation text before accepting.",
+      "root_cause": "The CLI renders a fixed subset of the preview fields and has no regression check against the invitation verification contract.",
+      "impact": "A terminal operator cannot compare the invite with the expected channel ID or inviter before accepting. The code's origin and account checks continue to apply.",
+      "recommendation": "Display the channel ID, inviter account ID and available expiry in the CLI confirmation, and reuse the service's real preview shape in the test.",
+      "tradeoffs": "The confirmation gets slightly longer. Older servers can omit the expiry, which can be shown as unavailable.",
+      "verification": "Use distinguishable synthetic values for all preview fields and assert that the IDs appear before the prompt. Test a response from an older server without expiry.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Agent-only JSON operations and operator routes use a distinct dispatch guard. Service and CLI application errors share domain::exit_code_for.",
+    "The launcher passes the session capability through the supported platform's private handle and keeps the invocation in the caller's current folder for postquay run. The Unix fallback checks peer ancestry.",
+    "The skill installer preflights targets, repeats the check under the ownership lock and avoids removing other registered hosts' shared files."
+  ],
+  "coverage": [
+    {
+      "module": "src/main.rs and src/cli.rs dispatch, output, and agent commands",
+      "depth": "partial",
+      "note": "Traced dispatch, inherited session and UTF-8 argument handling, agent routing, human/JSON output, queue and parser entry points. CLI-001 verified at src/cli.rs:765-812; CLI-005 at 4388-4415; CLI-006 at 3960-3964 and 5531-5559; CLI-009 at 1615-1648 and 3984-4009; CLI-011 at 4663-4704. CLI38-003 is verified at route_coordination, with route_coordination_accepts_permuted_flags_and_requires_json at src/cli.rs:8198. CLI55-001 verified at 1580-1605 and 3996-4009, with regression at 8531. CLI-002 verified at src/bindings.rs:2178-2191. CLI-008 explicit malformed positionals in route_job and route_history. Long-tail retention, archive and attachment variants were sampled."
+    },
+    {
+      "module": "src/cli/onboard.rs and relevant profile, service and server paths",
+      "depth": "full",
+      "note": "Reviewed here, run, connect and web entry points, binding selection and the two sides of local login completion. CLI-007 verified at src/cli/onboard.rs:974-991. CLI-010/CLI2-002 verified at 261-272, 315-326 and 391-444. CLI5-001 verified at 623-630. CLI47-001 verified at src/profiles.rs:602-618; CLI48-001 at src/service.rs:25379-25394."
+    },
+    {
+      "module": "src/session.rs, src/ipc/unix.rs, src/wake.rs and launch tests",
+      "depth": "partial",
+      "note": "Traced launch, inherited identity, cleanup, direct-child UNIX status and signals. Prior CLI2-005 TERM-based cleanup and foreground group assumption are visible at src/session.rs:752-872 and src/cli.rs:5381-5385. The new PID-directed interrupt case identifies an incomplete assertion at tests/lifecycle.rs:1061-1066."
+    },
+    {
+      "module": "src/skills.rs, tests/skills.rs, skills/ and prompts/",
+      "depth": "partial",
+      "note": "Reviewed the selected roots, locking, ownership, conflict detection, install/update/uninstall, skill commands and prompt examples. CLI-003 corrected by the coordinator skill's operator-led join and action-specific transition fields at skills/postquay-coordinator/SKILL.md:24-36. Verified CLI-004 at src/skills.rs:549-564 and CLI2-001 at 1236-1263. Verified CLI5-005 first-install intent at 841-854. The new update case affects existing installs. Read both bundled skill bodies and prompt guidance."
+    },
+    {
+      "module": "src/cli/server_admin.rs, release-related CLI and Cycle 58 shared paths",
+      "depth": "partial",
+      "note": "Reviewed server setup, approval, prompt and output routing, and updater/uninstall entry points. C56-OPS-001 verified at src/cli.rs:4377-4388. C58-OPS-001 Rust lock paths were inspected in src/self_update.rs; installer behavior belongs to operations coverage. WT58-001 TUI mapping verified at src/tui.rs:1260-1273 against src/service.rs:25183-25196. WT58-002 shared web path verified at src/server/web/sessions.rs:591-604, 649-666 and 776-783."
+    },
+    {
+      "module": "README.md, docs/agents.md, docs/experience.md and docs/guide/",
+      "depth": "partial",
+      "note": "Compared the setup, run, invite preview, skills, wake and diagnostics contracts with dispatch. CLI-012 sampled via src/cli/server_admin.rs:428-440 and current agent and onboarding docs. CLI45-002's screenshot now shows local journal schema 22 at docs/guide/index.html:1766, consistent with docs/guide/operator-reference.html:956. The full guide layout and historical documentation findings were not independently reverified."
+    }
+  ],
+  "checks_run": [
+    "Inspected the snapshot and recorded prior findings with line-numbered static reads. No product, build, browser, terminal session, or automated test ran."
+  ],
+  "limitations": [
+    "No runtime confirmation on Linux x86-64, Linux arm64, macOS arm64 or Intel macOS. Windows is outside the supported release scope. No live daemon, server, credential store, agent tools, browser, PTY or network was used. The Cycle 58 evidence is inherited context and was not rerun. Historical CLI review rows beyond the listed specific checks were screened from the recorded history and not independently reverified one by one."
+  ],
+  "release_blockers": []
+}

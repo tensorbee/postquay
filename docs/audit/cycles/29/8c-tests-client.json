@@ -1,0 +1,67 @@
+{
+"summary": "The earlier fixes in this area that I could check are in place. I found three P4 test defects: two checks that cannot fail for what they claim, and one test whose name promises a view it never opens. I found no product fault and no release blocker here. This was review by reading only; no test was run. Several server-side test files and parts of some long files were not read; see coverage.",
+"findings": [
+{"id":"TESTB29-001","title":"The check that a refused trim keeps the messages looks at a message the trim would never have taken","category":"tests","location":"tests/legacy_cutover.rs, a_pending_publication_refuses_a_local_trim_and_a_frozen_cutover_refuses_start (body query with TRIM_PENDING, about l.1768-1780); fixture seed_resolved_thread_with_pending (about l.462)","evidence":"The fixture has a resolved thread of three messages (TRIM_QUESTION, TRIM_ANSWER, TRIM_RESOLUTION) and a separate open question, TRIM_PENDING, that waits for publication. The preview reports counts.messages = 3, so only the resolved thread is eligible. After the refused apply the test reads the body of TRIM_PENDING only and asserts 'the pending body is not evicted'. The three eligible bodies are never read, and nothing is read after the second refusal (publication held).","reproduction":"By reading: suppose apply evicted the three eligible messages and then answered legacy_conflict / pending_publication. The exit code, error code and reason would match, and TRIM_PENDING would still have its body because it is open and not in the preview. The test would pass.","root_cause":"The pending message is a thread of its own, but the assertion still looks at the pending message instead of the messages the trim would clear.","impact":"The refusal itself is asserted (code and reason), and in the current code the guard in src/service.rs comes before the recomputed preview, so there is no product fault. Only the promise that a refused trim changes nothing is not held by this test.","recommendation":"After both refusals, assert that TRIM_QUESTION, TRIM_ANSWER and TRIM_RESOLUTION still have their bodies and that evicted_at is NULL for every message of the channel.","tradeoffs":"A few more lines in one test.","verification":"Temporarily move the pending_publication guard behind the eviction: the changed test must fail, the present one passes. Not run here.","severity":"P4","confidence":"high","status":"confirmed","effort":"small","regression_risk":"low"},
+{"id":"TESTB29-002","title":"The test that channel status carries no body or subject never sends a message","category":"tests","location":"tests/cli_lifecycle.rs:455, offline_actions_stale_tickets_and_deadline_refuse_safely","evidence":"The comment says 'a content-free read never carries a body or subject', and the loop looks for 'synthetic status', 'synthetic content' and 'infra'. A search of the file finds the first two strings only in that loop, and finds no publish, no /messages call and no agent send. The channel is created, bound, archived and read; it holds no message.","reproduction":"By reading: if the status answer of the server or the client began to include the last subject or body, there would be none in this test, so the first two markers could not appear. Only the agent name 'infra' can make the loop fail.","root_cause":"The markers match texts used by other test files (for example tests/server_purge.rs), but this test creates no such content.","impact":"A leak of message text into `channel status` would not be noticed here. The present server code (src/server/lifecycle.rs, status) reads the phase, devices, invitation count, coordinator and job in the part I read, and I saw no message text there.","recommendation":"Publish one status message with exactly these two texts before the archive, and assert that it is stored on the server, before the status is read.","tradeoffs":"The test needs a session and one publish, as tests/exit_s07.rs already does.","verification":"Temporarily add the newest subject to the status answer: the changed test must fail. Not run here.","severity":"P4","confidence":"high","status":"confirmed","effort":"small","regression_risk":"low"},
+{"id":"TESTB29-003","title":"The terminal test named for the coordination views without colour opens none of them","category":"tests","location":"tests/tui.rs:1600, live_coordination_views_keep_no_color_and_narrow_resize; tests/tui_coordination.rs:819-820","evidence":"The test starts the live view with NO_COLOR, waits for the channel list, checks that there is no truecolor, resizes to 40x12, waits for 'Resize' and sends q. It sends no c, h or t, so no coordination view is drawn. The same checks are already in stale_reconnect_narrow_resize_and_no_color (tests/tui.rs:815). tests/tui_coordination.rs does open the coordinator, transfer and handover views with NO_COLOR=1, but a search finds no assertion on colour codes in that file.","reproduction":"By reading: a colour sent only while a coordination view is open would fail neither test.","root_cause":"The test was given the name of the views but repeats the check of the channel list.","impact":"Small. src/ui.rs clears the colours of every cell at the end of draw_live, after all views and forms, the unit test no_color_clears_every_cell_style holds that for the channel list, and tests/tui_wake.rs checks it for the wake view. The name still tells a reader that the coordination views are covered, which they are not.","recommendation":"In tests/tui_coordination.rs, assert at the end that the raw output of both views has none of 38;2; 48;2; 38;5; 48;5;, as tests/tui_wake.rs does. Then remove the test in tests/tui.rs, or rename it to what it checks.","tradeoffs":"tests/tui_coordination.rs needs the disposable Secret Service, so that check runs on Linux only.","verification":"Temporarily skip reset_cells while a coordination view is open: the changed test must fail. Not run here.","severity":"P4","confidence":"high","status":"confirmed","effort":"small","regression_risk":"low"}
+],
+"strengths": [
+"Tests that need a keyring run again inside a private D-Bus session with their own HOME, XDG folders and keyring; CI is told to fail when that is missing.",
+"Installer and updater tests use signed synthetic mirrors with changed, expired and replayed metadata.",
+"The legacy import and cutover tests compare names, sizes, modes and times of the whole share before and after, so a write to the source would be seen.",
+"The retention exit test (exit_s08) asserts that logs are not empty before it says that nothing leaked into them.",
+"tests/test_release.py runs the shell steps of the release workflow instead of only searching their text.",
+"Import tests wait until the service itself says that the import runs, and fail if it was over too soon."
+],
+"coverage": [
+{"module":"TESTB28-001","depth":"full","note":"Fixed: git() in tests/service.rs uses no settings of the person who runs it."},
+{"module":"TESTB28-002","depth":"full","note":"Fixed: not_ours() is compared before and after; it compares name and size."},
+{"module":"TESTB28-003","depth":"full","note":"Fixed: runuser is stripped; a_command_that_does_not_exist_is_noticed is there."},
+{"module":"TESTB28-004","depth":"full","note":"Fixed: each spelling has one expected code."},
+{"module":"CLI28-001","depth":"partial","note":"Only the test part was seen; it is in place."},
+{"module":"CLI28-002","depth":"partial","note":"Only the test part was seen; it is in place."},
+{"module":"CLI28-003","depth":"partial","note":"Only the test part was seen; it is in place."},
+{"module":"TESTB27-001","depth":"full","note":"Seen: the reattach test tries each recorded-agent state and expects ambiguous_binding."},
+{"module":"TESTB27-002","depth":"full","note":"Fixed: every detach test has its own home and workspace."},
+{"module":"TESTB27-003","depth":"full","note":"Fixed: the homes of the coordination and lifecycle terminal tests are under a unique scratch folder."},
+{"module":"TESTB27-004","depth":"full","note":"Fixed: the content is checked before and after the trim."},
+{"module":"TESTB26-004","depth":"full","note":"Fixed for the two comments it named. TESTB29-003 is the same kind of fault in another test."},
+{"module":"TESTA28-01","depth":"partial","note":"The part in operational_drills was seen; the server test was not read."},
+{"module":"TESTA28-02","depth":"not_read","note":"Its test is in the server area."},
+{"module":"TESTB25-001","depth":"full","note":"Seen in place."},
+{"module":"TESTB25-002","depth":"full","note":"Seen in place, with TESTB23-005."},
+{"module":"TESTB24-001","depth":"full","note":"Seen in place."},
+{"module":"TESTB24-003","depth":"full","note":"Seen in place: removal tests set HOME and remove XDG_CONFIG_HOME. tests/lifecycle.rs does not set HOME, but is_installed_at accepts only a login unit that names the test's own program, so this is no fault."},
+{"module":"TESTA24-02","depth":"full","note":"Seen in place in tests/support/scratch.rs."},
+{"module":"TESTB23-001","depth":"full","note":"Seen in place."},
+{"module":"TESTB23-004","depth":"full","note":"Seen in place."},
+{"module":"TESTB23-005","depth":"full","note":"Seen in place."},
+{"module":"TESTB22-002","depth":"full","note":"Seen in place: tests/support/skip.rs and the setting in CI."},
+{"module":"TESTB22-006","depth":"full","note":"Seen in place, with TESTB25-001."},
+{"module":".github/workflows","depth":"full","note":"preview.yml and release.yml."},
+{"module":"scripts","depth":"full","note":"All files, except the last lines of main in sync_agent_skills.py."},
+{"module":"tests/*.py","depth":"full","note":"test_release, test_installer, test_deploy, test_pipe_install, test_preview."},
+{"module":"tests/linux_reboot","depth":"partial","note":"test_linux_reboot.py read; the guest files and snapshot.c not read."},
+{"module":"tests/support","depth":"partial","note":"agent, host, leak, mod, scratch, skip, terminal and server read; proxy.rs read to about the middle of relay()."},
+{"module":"tests: guide, cli_retention, doctor, session, agent_wait, agent_contract, wake, cli, skills, lifecycle, native_macos, legacy_adapter, service, detach, leave, installer, self_update, tui, web, legacy_cutover, release, release_reproduction, operational_drills, exit_s11","depth":"full","note":"Read in pieces, with 37 fixtures of agent_contract."},
+{"module":"tests: attachments, credential_store, deploy, lifecycle_admin, local_trim, legacy_import, legacy_inventory, sync, journal_schema","depth":"full","note":"Read in pieces."},
+{"module":"tests/onboard.rs","depth":"full","note":"Read in pieces."},
+{"module":"tests/queue.rs","depth":"partial","note":"All but a few lines after about l.840."},
+{"module":"tests: exit_s07, exit_s08, exit_s09, exit_s10","depth":"partial","note":"The test flows were read; the helpers at the start of s07, s08 and s10 were not, and a small part of s09 was not seen."},
+{"module":"tests: tui_coordination, tui_lifecycle, tui_retention, tui_wake","depth":"partial","note":"The flows were read; most of the seeding and helpers at the start was not."},
+{"module":"tests: claims, threads, profiles, coordination, transitions, attribution, cli_lifecycle","depth":"partial","note":"claims from l.250; threads from l.300 to the start of the reassignment flow; profiles from l.320 to the roster check; the later parts of coordination, transitions and attribution; cli_lifecycle all but a few lines."},
+{"module":"tests: backup, restore_regression, retention_eligibility, retention_policy, retirement_convergence, purge_job, trim_job, auth","depth":"not_read","note":"Only searched for sleeps, environment use and single assertions."},
+{"module":"tests/server*.rs","depth":"not_read","note":"Left to the reviewer of the server tests; only single lines were searched."},
+{"module":"src","depth":"skimmed","note":"Only the places that a test or a finding led to: supervisor.rs, service.rs (local trim), legacy/adapter.rs, ui.rs, tui.rs, server/lifecycle.rs (status)."}
+],
+"checks_run": [
+"Read files with sed, head, tail and cat; searched with grep.",
+"Read the schema and fixtures with python3, and checked this report with python3."
+],
+"limitations": [
+"Nothing was built or run: no cargo, no Python tests, no network, git or docker. That a finding makes a test pass wrongly was traced by reading and not proven by a changed build.",
+"The files marked partial or not_read in coverage may hold faults that I did not see.",
+"tests/tui_retention.rs accepts either of two texts after the key r; I did not settle whether the second can be left over from before, so I do not report it as a finding."
+],
+"release_blockers": []
+}

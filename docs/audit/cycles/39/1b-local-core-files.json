@@ -1,0 +1,213 @@
+{
+  "summary": "Independent read-only audit pass 1b-local-core-files (Round 39) covering src/retention.rs, src/journal.rs, src/bindings.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, src/ipc/mod.rs, src/ipc/unix.rs, and src/ipc/windows.rs in full, plus verification of earlier fixes in those modules. Earlier Cycle 38 fixes LC38B-001 (retention policy SQLite error fail-closed) and LC38B-002 (O_NOFOLLOW | O_NONBLOCK + fstat identity verification in RealFs::copy) are solid and properly covered by regression tests, as are earlier fixes LC-002, LC-007, LC-009, LC-011, LC35B-001, LC35B-002, LC35D-04, LC36B-001, LC36B-002, LC36D-03, LC37B-001, LC37B-002, ARCH37-004, CONC-01, and PQ-090. Two minor confirmed defects remain: (1) LC39B-001 (P4), an incomplete fix of ARCH37-005/ARCH38-002/ARCH31-001 in src/bindings.rs::pending_counts where two channel-scoped outbox COUNT(*) subqueries still omit the +channel_id planner hint and scan historical accepted/failed rows during detach; and (2) LC39B-002 (P4), src/bindings.rs::validate_session_context maps any error from membership_name—including SQLite journal_error—into membership_revoked (exit 5). No P0/P1/P2/P3 defects or release blockers were found in this scope.",
+  "findings": [
+    {
+      "id": "LC39B-001",
+      "title": "Incomplete fix of ARCH37-005 / ARCH38-002 / ARCH31-001: bindings::pending_counts omits +channel_id on outbox COUNT(*) subqueries",
+      "category": "performance_and_query_efficiency",
+      "location": "src/bindings.rs:330-350 (pending_counts)",
+      "evidence": "src/bindings.rs:333-339 executes `SELECT (SELECT COUNT(*) FROM outbox WHERE channel_id = ?1 AND state = 'queued'), (SELECT COUNT(*) FROM outbox WHERE channel_id = ?1 AND state = 'uncertain'), (SELECT COUNT(*) FROM held_drafts WHERE channel_id = ?1)`. By contrast, src/schema.sql:113-132 defines `PRIMARY KEY (channel_id, sender_agent_id, operation_id)` (`sqlite_autoindex_outbox_1`) and `CREATE INDEX outbox_due ON outbox(state, retry_at)`. Adjacent detach-path queries fixed by ARCH37-005 (src/bindings.rs:533 discard_pending_rows, src/bindings.rs:575 export_pending) and ARCH38-002 (src/retention.rs:778,782 local_preview_inner; src/sync_quarantine.rs:144,158,164 quarantine_rows) use `WHERE +channel_id = ?1 AND state ...` to suppress `sqlite_autoindex_outbox_1` and force SQLite to use `outbox_due`. `bindings::detach` calls `pending_counts` up to three times (src/bindings.rs:386, 424, 444), twice inside its `BEGIN IMMEDIATE` transaction.",
+      "reproduction": "1. Seed a remote channel with thousands of historical `state = 'accepted'` or `state = 'failed'` rows in `outbox` and zero `queued`/`uncertain` rows. 2. Run `EXPLAIN QUERY PLAN` on the two outbox subqueries in `src/bindings.rs:334-337` (or invoke `bindings::detach`). 3. SQLite selects `SEARCH outbox USING INDEX sqlite_autoindex_outbox_1 (channel_id=?)` instead of `USING INDEX outbox_due (state=?)`, scanning every historical outbox row for the channel twice per `pending_counts` call (up to six scans during a single `detach`, including four inside the `BEGIN IMMEDIATE` transaction).",
+      "root_cause": "When ARCH37-005 and ARCH38-002 audited channel-scoped outbox queries for missing `+channel_id` planner hints, `bindings::pending_counts` in `src/bindings.rs:334-337` was overlooked.",
+      "impact": "Technical/performance: on channels with large send histories, `channel detach` executes up to six O(history) scans of historical `accepted`/`failed` outbox rows on the single-threaded local daemon, four of them while holding a `BEGIN IMMEDIATE` journal write transaction, briefly stalling concurrent local IPC requests. No data integrity or security impact.",
+      "recommendation": "Add the `+channel_id = ?1` unary planner hint to both outbox subqueries in `bindings::pending_counts` (or fold both into one `SELECT COALESCE(SUM(state = 'queued'), 0), COALESCE(SUM(state = 'uncertain'), 0) FROM outbox WHERE +channel_id = ?1 AND state IN ('queued', 'uncertain')` query) so SQLite scans only active `queued`/`uncertain` rows via `outbox_due`.",
+      "tradeoffs": "Minimal; if a channel ever had many globally queued/uncertain rows across other channels, `outbox_due` scans active rows across channels rather than historical rows for one channel—the exact trade-off already adopted in ARCH31-001, ARCH37-005, and ARCH38-002 because active outbox rows are bounded while historical accepted/failed rows grow unboundedly.",
+      "verification": "Add a unit test in `src/bindings.rs::tests` asserting that `EXPLAIN QUERY PLAN` for `pending_counts`'s outbox query uses `USING INDEX outbox_due`, and verify `detach` pending-count tests still pass.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC39B-002",
+      "title": "bindings::validate_session_context masks SQLite journal_error from membership_name as membership_revoked (exit 5)",
+      "category": "functional_correctness_and_error_handling",
+      "location": "src/bindings.rs:1254-1255 (validate_session_context) and src/bindings.rs:1282-1299 (membership_name)",
+      "evidence": "In `src/bindings.rs:1254-1255`, `validate_session_context` calls `let agent = membership_name(connection, &row.channel_id, &row.agent_id).map_err(|_| membership_revoked())?;`. Inside `membership_name` (src/bindings.rs:1282-1299), a SQLite failure returns `Err(journal_error())` (exit 2), a `remote_peer` origin returns `Err(ErrorBody::unknown_agent())` (exit 3), and a missing row returns `Err(membership_revoked())` (exit 5). The wildcard `.map_err(|_| membership_revoked())?` converts `journal_error` into `membership_revoked` (exit 5), whereas the queries immediately before (line 1236) and after (line 1265) in `validate_session_context` propagate `journal_error()`.",
+      "reproduction": "1. Create a valid channel, membership, binding, and session `Grant`. 2. Trigger a SQLite error specifically on the `memberships` table lookup (e.g., drop `memberships` or induce a SQLite read fault after the `bindings JOIN channels` query succeeds). 3. Call `bindings::validate_session_context(connection, &grant, \"context\")`. 4. Observe `Err(ErrorBody { code: \"membership_revoked\", ... })` (exit 5) instead of `journal_error` (exit 2).",
+      "root_cause": "The `.map_err(|_| membership_revoked())?` adapter was meant to translate `unknown_agent` (when a session's agent was demoted to `remote_peer`) into `membership_revoked`, but used a wildcard closure that also overwrites `journal_error`.",
+      "impact": "Functional/diagnostic: if the `memberships` query fails due to a transient SQLite busy/I/O error or database corruption during session revalidation, the agent receives `membership_revoked` (exit 5, \"The agent membership is no longer active.\") instead of `journal_error`, misdiagnosing a local storage error as server membership revocation. The check still fails closed, so there is no authorization bypass.",
+      "recommendation": "Preserve `journal_error` in `validate_session_context` by mapping only non-journal errors: `.map_err(|error| if error.code == \"journal_error\" { error } else { membership_revoked() })?`.",
+      "tradeoffs": "None; existing behavior for missing memberships and `remote_peer` demotions is preserved verbatim while storage faults report their true error code.",
+      "verification": "Add a unit test in `src/bindings.rs::tests` confirming that `validate_session_context` returns `membership_revoked` when the membership row is deleted or demoted to `remote_peer`, and returns `journal_error` when querying `memberships` fails with a SQLite error.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong single-source-of-truth design across contract.rs (capabilities, limits, stdin field allowlists), domain.rs (unified exit_code_for table and server error catalog with compile-time source verification test), and retention.rs (shared pure evaluate engine for local and server scopes).",
+    "Clean separation of file I/O and SQLite transactions: FilePool in src/file_io.rs holds no journal handle by construction, enforces bounded queues with RAII ImportPlace caps, cooperatively stops long copies on shutdown, and opens attachment sources with O_NOFOLLOW | O_NONBLOCK plus fstat (dev, ino) verification.",
+    "Rigorous schema migration and validation discipline in src/journal.rs: each migration (1..=20) runs in a single transaction, validate() checks every version's tables, columns, indexes, and triggers, and diagnose() operates strictly read-only with query_only enabled.",
+    "Hardened Unix IPC layer in src/ipc/unix.rs: kernel peer UID checks on both sides, whole-request timeout preventing slow-drip daemon freezes, private runtime directory fallback when /tmp fallback names are squatted, and non-blocking O_CLOEXEC self-pipe Listener::waker preventing AcceptLoop shutdown deadlocks even after socket removal."
+  ],
+  "coverage": [
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all 3,639 lines including pure retention engine, timestamp/cutoff parsing, local adapter, preview store, local policy management, batched apply_local_rows/trim_thread, and all unit tests."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read all 3,935 lines including Journal::open, diagnose, validate across schemas 1..=20, transactional apply_migration, and all migration/failure/schema-check unit tests."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all 2,803 lines including channel creation/resolution, state transitions, detach/reattach/export_pending/discard_pending_rows, apply_purged, set_observed_lifecycle, bind_resolved, session context validation, remote channel provisioning/adoption, roster, and all unit tests."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all 1,165 lines including Spool::open, reserve, stage_rows, unreferenced_staged, release, reclaim, sweep, manifest helpers, and all unit tests."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all 1,736 lines including FileOps/RealFs, open_source_regular, cache append/finalize/quarantine, FilePool worker loop, import slot RAII, Drop shutdown, and all unit tests."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1,998 lines including SERVER_ERRORS, all ErrorBody constructors, remote_pending read/write classification, exit_code_for, Envelope serialization, and unit tests."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines including protocol limits, COMMANDS, capability_block, stdin allowlists, unknown_field sanitization, and unit tests."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read all 203 lines including timeout constants, Error enum, is_timeout, platform re-exports, unsupported stub, and unit tests."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1,067 lines including read_message, Connection, Listener::waker/accept, bind/connect/bind_run/connect_run, ensure_state_dir, acquire_lock, fallback_dirs/private_runtime_dir, peer UID/process ancestry checks, and unit tests."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read all 966 lines including named-pipe Connection/Listener, overlapped I/O draining, user SID DACL construction/verification, path/reparse validation, and unit tests (Windows is unsupported in this release)."
+    },
+    {
+      "module": "src/schema.sql, src/schema_007.sql, src/schema_008.sql, src/schema_012.sql, src/schema_015.sql, src/schema_020.sql",
+      "depth": "full",
+      "note": "Followed SQLite table, trigger, foreign-key, and index definitions referenced by journal.rs, bindings.rs, retention.rs, and spool.rs."
+    },
+    {
+      "module": "src/sync_quarantine.rs, src/attachments.rs, src/threads.rs, src/names.rs, src/server/sessions.rs, src/legacy/adapter.rs, src/session.rs, tests/session.rs",
+      "depth": "partial",
+      "note": "Followed specific call targets and contracts referenced from the ten assigned files (quarantine_rows, cache path construction, derive_state, name validation, parse_rfc3339_seconds, unknown_session exit-code test)."
+    },
+    {
+      "module": "LC38B-001",
+      "depth": "full",
+      "note": "Verified fixed in src/retention.rs:1303-1356 (local_policy_set) and 1364-1420 (local_policy_status): both use .optional().map_err(|_| journal_error())?, and local_policy_set wraps existence check, upsert, and audit in one transaction. Regression test local_policy_status_and_set_fail_closed_on_sqlite_errors drops retention_policies and verifies both fail closed with journal_error."
+    },
+    {
+      "module": "LC38B-002",
+      "depth": "full",
+      "note": "Verified fixed in src/file_io.rs:167-237 (RealFs::copy) and 345-384 (open_source_regular, same_file_identity): opens sources with O_NOFOLLOW | O_NONBLOCK, maps ELOOP to FileFailure::Unsupported, checks fstat is_file() and (dev, ino) against before and after. Regression test open_source_regular_rejects_symlink_and_fifo_without_blocking genuinely tests both symlink and FIFO."
+    },
+    {
+      "module": "ARCH38-002",
+      "depth": "full",
+      "note": "Partially verified in assigned files: src/retention.rs:778,782 (local_preview_inner) and src/sync_quarantine.rs:144,158,164 use +channel_id = ?1, verified by EXPLAIN QUERY PLAN test in retention.rs. However, src/bindings.rs:334-337 (pending_counts) was missed and is reported as LC39B-001."
+    },
+    {
+      "module": "ARCH37-005",
+      "depth": "full",
+      "note": "Verified src/bindings.rs:533 (discard_pending_rows) and src/bindings.rs:575 (export_pending) use +channel_id = ?1, but src/bindings.rs:334-337 (pending_counts) on the same detach path still omits +channel_id (reported as LC39B-001)."
+    },
+    {
+      "module": "ARCH37-004",
+      "depth": "full",
+      "note": "Verified fixed in src/spool.rs:339-364 (sweep): collects known spool_ids into a HashSet<String> and checks !known.contains(name) in O(1) time."
+    },
+    {
+      "module": "LC37B-001",
+      "depth": "full",
+      "note": "Verified fixed in src/bindings.rs:487-500 (detach): deterministic attachment cache paths in cache_files and channel_cache_files are unlinked synchronously via std::fs::remove_file instead of async FilePool::remove."
+    },
+    {
+      "module": "LC37B-002",
+      "depth": "full",
+      "note": "Verified fixed in src/bindings.rs:234-245 (set_resolved_state): channel_purged is checked before resolved.detached_at, returning channel_purged (exit 3) ahead of channel_detached. Regression test set_resolved_state_returns_channel_purged_before_channel_detached covers the purged+detached combination."
+    },
+    {
+      "module": "LC36B-001",
+      "depth": "full",
+      "note": "Verified fixed in src/retention.rs:84,185-190,650,693: RetentionMessage carries status_blocked populated from `kind = 'status' AND subject = 'blocked'` and mapped to threads::STATUS_BLOCKED. Tested by blocked_status_threads_are_excluded_as_blocked_and_fractional_cutoffs_are_strict."
+    },
+    {
+      "module": "LC36B-002",
+      "depth": "full",
+      "note": "Verified fixed in src/retention.rs:306-341 (parse_utc_nanos, is_at_or_after_cutoff): compares parsed (seconds, nanos) strictly and fails closed on unparseable timestamps. Tested by blocked_status_threads_are_excluded_as_blocked_and_fractional_cutoffs_are_strict."
+    },
+    {
+      "module": "LC36D-03",
+      "depth": "full",
+      "note": "Verified fixed in src/bindings.rs:985-1003 (set_observed_lifecycle): preserves observed_state = 'purged' and its last_error, preserves observed_state = 'detached' when detached_at IS NOT NULL, and preserves last_error = 'membership_revoked'. Tested by an_archive_does_not_forget_that_the_person_left."
+    },
+    {
+      "module": "LC35D-04",
+      "depth": "full",
+      "note": "Verified fixed in src/bindings.rs:985-1003 (set_observed_lifecycle): preserves observed_state = 'detached' when detached_at IS NOT NULL, tested in an_archive_does_not_forget_that_the_person_left."
+    },
+    {
+      "module": "LC35B-001",
+      "depth": "full",
+      "note": "Verified fixed in src/retention.rs:855-895 (local_preview_inner): attachments_only retains only threads with verified cached remote attachments, zeroes counts.messages, and recomputes digest and empty. Tested by attachments_only_preview_excludes_attachmentless_threads_and_counts_zero_messages."
+    },
+    {
+      "module": "LC35B-002",
+      "depth": "full",
+      "note": "Verified fixed in src/domain.rs:1550-1567 (exit_code_for): invalid_token, token_expired, refresh_reuse map to exit 5, and account_not_found, member_ambiguous map to exit 3. Tested by every_refusal_of_the_server_is_named_and_agrees_with_its_exit_code."
+    },
+    {
+      "module": "LC-002",
+      "depth": "full",
+      "note": "Verified fixed in src/bindings.rs:494-500 (detach): channel_cache_files removal is gated on `if cache_cleared` (only true when options.remove_cache is set)."
+    },
+    {
+      "module": "LC-007",
+      "depth": "full",
+      "note": "Verified fixed in src/bindings.rs:1958-1988 (roster): origin (column 9, String) and binding_count (column 10, i64) are destructured and emitted in the right order and types. Tested by only_this_computers_agent_stands_for_a_remote_channel."
+    },
+    {
+      "module": "LC-009",
+      "depth": "full",
+      "note": "Verified fixed in src/bindings.rs:519-654 (discard_pending_rows, export_pending): sync_quarantine rows are exported with staged_files and may_have_arrived and discarded cleanly. Tested by a_quarantined_send_is_exported_and_discarded_with_the_channel."
+    },
+    {
+      "module": "LC-011",
+      "depth": "full",
+      "note": "Verified fixed in src/ipc/unix.rs:412-470 (endpoint_path, fallback_dirs, private_runtime_dir): falls back to the OS per-user private runtime directory when the /tmp fallback name is squatted. Tested by a_taken_name_in_tmp_does_not_keep_the_service_from_starting."
+    },
+    {
+      "module": "CONC-01",
+      "depth": "full",
+      "note": "Verified fixed in src/ipc/unix.rs:40-67 (read_message): accepted server connections pass whole=true so the total request arrival time is bounded by IO_TIMEOUT without per-chunk resets. Tested by a_request_sent_byte_by_byte_cannot_hold_up_the_service."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified fixed in src/ipc/unix.rs:175-280 (Waker, Listener::waker, Listener::accept): uses a non-blocking O_CLOEXEC self-pipe polled alongside the listener and restores blocking mode on accepted sockets."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code audit of all 10 assigned source files in full, plus referenced SQL schema files and direct call targets in the exported snapshot."
+  ],
+  "limitations": [
+    "No shell commands, builds, cargo test runs, Clippy checks, SQLite EXPLAIN QUERY PLAN executions, or live runtime/performance measurements were executed per audit boundaries.",
+    "src/service.rs and src/messages.rs were excluded from this pass's primary scope because they are audited by the sibling 1a pass.",
+    "Windows IPC paths in src/ipc/windows.rs were reviewed statically only; Windows is unsupported in this release."
+  ],
+  "release_blockers": []
+}

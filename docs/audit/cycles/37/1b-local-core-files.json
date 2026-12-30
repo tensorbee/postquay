@@ -1,0 +1,196 @@
+{
+  "summary": "Independent read-only audit of the local core storage, bindings, retention, spool, file I/O, domain, contract, and IPC modules (Round 37, pass c37-1b-local-core-files). All 10 assigned files were read in full and cross-checked against callers in src/service.rs, src/messages.rs, src/attachments.rs, src/threads.rs, src/sync_quarantine.rs, src/server/retention.rs, and src/schema*.sql. Earlier fixes LC36B-001, LC36B-002, LC36D-03, LC35D-04, LC-002, LC-007, LC-009, LC-011, SYNC-011, and CONC-01 were verified as sound. Two genuine defects remain: (1) LC37B-001 (P2), an incomplete fix of LC36C-01/LC35C-01 where bindings::detach (and daemon startup orphan_cache_files in src/service.rs:401-403) still submits deterministic attachment cache paths to async FilePool::remove, allowing a queued unlink on one FilePool worker thread to delete a freshly re-hydrated verified attachment on the same deterministic path; and (2) LC37B-002 (P3), where bindings::set_resolved_state checks detached_at before channel_purged, returning channel_detached (exit 2) instead of channel_purged (exit 3) when starting a purged channel whose cache was detached/cleared.",
+  "findings": [
+    {
+      "id": "LC37B-001",
+      "title": "LC36C-01 incomplete: bindings::detach (and startup orphan cache sweep) still unlinks deterministic cache paths asynchronously on FilePool",
+      "category": "Resource lifecycle and concurrency",
+      "location": "src/bindings.rs:494-507 (bindings::detach); parallel site in src/service.rs:401-403 (orphan_cache_files startup sweep)",
+      "evidence": "In src/bindings.rs:494-507, after committing clear_channel_cache_rows in bindings::detach, deterministic cache paths (<state>/cache/attachments/<channel_id>/<message_id>/<index>, produced by attachments::cache_file in src/attachments.rs:326-333) are removed via async FilePool::remove: `for path in cache_files { if removed.insert(path.clone()) { files.remove(&path); } }` and `if cache_cleared { for path in crate::attachments::channel_cache_files(state_dir, &resolved.channel_id) { if removed.insert(path.clone()) { files.remove(&path); } } }`. FilePool runs 4 concurrent worker threads (FILE_THREADS = 4, src/file_io.rs:19, 487-570) reading from a 16-slot queue without per-path serialization, and bindings::detach returns immediately without waiting for removals to drain. Similarly, src/service.rs:401-403 submits attachments::orphan_cache_files(...) (which walks cache/attachments/<channel_id>/<message_id>/<index>) to async files.remove(&path) right before accepting requests. Cycle 36 fix LC36C-01 replaced async files.remove(&path) with synchronous `let _ = std::fs::remove_file(&path);` in start_hydration (src/service.rs:6503), finish_local_trim (src/service.rs:12690), and PendingHydration::apply (src/service.rs:4334) specifically to eliminate this race on deterministic cache paths, but missed bindings::detach and startup orphan_cache_files.",
+      "reproduction": "1. Hydrate a remote attachment on a channel so it is stored at deterministic path P = <state>/cache/attachments/<channel_id>/<message_id>/<file_id>. 2. Run `channel detach --profile <p> <ch> --remove-cache` (bindings::detach commits clear_channel_cache_rows and enqueues Job::Remove { path: P } on the 4-thread FilePool, then replies immediately). 3. While the FilePool worker handling Job::Remove is delayed (e.g., queued behind slow copy/hash jobs on another channel or descheduled across the 4 worker threads), immediately run `channel reattach` (which retains the exact same channel_id), `channel start`, sync, and `agent attachment <message_id> <file_id>`. 4. DownloadAttachment downloads to a temp file and calls finalize_cache_blocking on another FilePool thread, renaming temp -> P and committing verification_state = 'verified' in message_attachments. 5. The delayed Job::Remove { path: P } from step 2 executes unlink(P), deleting the newly verified attachment on disk while the journal records verification_state = 'verified'. The same race occurs at daemon startup if orphan_cache_files queues Job::Remove(P) and an immediate hydration completes to P on another FilePool thread.",
+      "root_cause": "Cache file paths under cache/attachments/ are deterministic per (channel_id, message_id, attachment_index), and bindings::reattach preserves channel_id. Enqueuing unlinks asynchronously onto a multi-threaded FilePool without draining or per-path ordering allows an older unlink to execute after a subsequent hydration renames a freshly verified download to the exact same path.",
+      "impact": "A freshly hydrated and journal-verified attachment file can be silently unlinked from disk while the journal continues to report verification_state = 'verified' and cache_path = P. Subsequent reads or resolution evidence verification fail unexpectedly with missing/corrupt attachment errors despite a clean hydration receipt.",
+      "recommendation": "In src/bindings.rs::detach (lines 494-507), replace `files.remove(&path)` for `cache_files` and `channel_cache_files` with synchronous `let _ = std::fs::remove_file(&path);` after transaction commit (matching LC36C-01 in src/service.rs:4334, 6503, and 12690). Apply the same synchronous unlink to `attachments::orphan_cache_files` in src/service.rs:401-403 before starting the accept loop. Keep async `files.remove` only for uniquely UUID-named spool files or permanently non-rehydratable retired paths.",
+      "tradeoffs": "Synchronous unlink runs on the service thread after the SQLite transaction commits, adding negligible metadata syscall latency per cached file (file_io.rs:730 already relies on synchronous unlink as its full-queue fallback). For channels with thousands of cached files, detach latency grows slightly (~tens of ms on local filesystems), which is acceptable for an explicit operator maintenance command and preserves strict cache correctness.",
+      "verification": "Add a unit test in src/bindings.rs (mirroring src/service.rs::start_hydration_removes_corrupt_final_path_synchronously_before_download) using a Recording/Blocked FileOps FilePool that verifies bindings::detach with remove_cache = true deletes deterministic cache_files on disk synchronously before returning and never enqueues FilePool::remove for cache paths.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC37B-002",
+      "title": "bindings::set_resolved_state checks detached_at before channel_purged, returning channel_detached (exit 2) instead of channel_purged (exit 3) for a purged-and-detached channel",
+      "category": "Functional correctness and contracts",
+      "location": "src/bindings.rs:270-277 (bindings::set_resolved_state)",
+      "evidence": "In src/bindings.rs:270-277, `set_resolved_state` checks `if desired == \"running\" && resolved.detached_at.is_some() { return Err(ErrorBody::channel_detached()); }` BEFORE `if desired == \"running\" && channel_purged(connection, &resolved.channel_id)? { return Err(ErrorBody::channel_purged()); }`. By contrast, the SQL CASE immediately below on lines 284-285 gives `observed_state = 'purged'` precedence over `detached_at IS NOT NULL`, and `bindings::reattach` (lines 736-741) checks `channel_purged` before `detached_at`. Meanwhile, `channel detach --discard-pending --remove-cache` is the documented path to clear a purged channel's local cache (src/bindings.rs:416-419, 480-482; src/attachments.rs:514), and it sets `detached_at = now` while preserving `observed_state = 'purged'` and `last_error = 'channel_purged'`. `channel_start` in src/service.rs:8096 calls `bindings::set_resolved_state` directly without a prior `channel_purged` check.",
+      "reproduction": "1. Confirm a purge on remote channel `ops` via `bindings::apply_purged`: its name becomes `ops~<8hex>`, `observed_state = 'purged'`, `last_error = 'channel_purged'`. 2. Clear its local cache using `postquay channel detach ops~<8hex> --profile <p> --discard-pending --remove-cache`: `bindings::detach` sets `detached_at = <timestamp>` while keeping `observed_state = 'purged'` and `last_error = 'channel_purged'`. 3. Run `postquay channel start ops~<8hex> --profile <p>` (`bindings::set_resolved_state(..., \"running\")`). 4. Observe error code `channel_detached` (exit 2, \"The channel is detached; reattach it before starting it.\") instead of `channel_purged` (exit 3, \"The channel was purged; it can never be restarted or reattached on this device.\"). Running the suggested `channel reattach` then fails with `channel_purged` (exit 3).",
+      "root_cause": "The guard order in `bindings::set_resolved_state` (lines 270-277) checked the reversible `detached_at` marker before the terminal, irreversible `channel_purged` state.",
+      "impact": "Operators and automation scripts receive the wrong error code (`channel_detached` vs `channel_purged`), wrong exit code (2 instead of 3), and contradictory recovery guidance telling them to reattach a channel that can never be reattached.",
+      "recommendation": "Swap lines 270-277 in `src/bindings.rs::set_resolved_state` so `if desired == \"running\" && channel_purged(connection, &resolved.channel_id)?` is evaluated before `if desired == \"running\" && resolved.detached_at.is_some()`.",
+      "tradeoffs": "None. For non-purged detached channels, `channel_purged` performs one indexed primary-key lookup on `channels(channel_id)` and falls through to `channel_detached` unchanged.",
+      "verification": "Add a unit test in `src/bindings.rs` that purges a remote channel (`apply_purged`), clears its cache via `detach(..., remove_cache: true, discard_pending: true)`, calls `set_resolved_state(..., \"running\")`, and asserts `error.code == \"channel_purged\"` and `error.exit_code() == 3`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "src/retention.rs has a single pure eligibility engine shared by local and server adapters, enforces authoritative server commit timestamps (events.created_at), uses exact nanosecond RFC3339 comparisons (LC36B-002), accurately maps blocked status threads (LC36B-001), chunks local trims in savepoint-protected transactions, and keeps policy updates atomic with content-free audit rows.",
+    "src/journal.rs validates schema version and complete object inventories before mutating WAL mode, wraps each of the 20 migrations in an atomic transaction with PRAGMA user_version, and provides a strictly read-only query_only diagnosis path.",
+    "src/spool.rs and src/file_io.rs maintain strict separation between journal transactions and file I/O, enforce attachment quotas in BEGIN IMMEDIATE transactions before reading sources, protect spool files across outbox/held_drafts/upload_progress/sync_quarantine/message_attachments, and double-hash/re-stat sources to reject concurrent modifications.",
+    "src/ipc/unix.rs enforces kernel peer UID checks (SO_PEERCRED/getpeereid), whole-request deadlines (CONC-01), macOS missed-wakeup resilience (PQ-016), self-pipe accept wakeup independent of socket path existence (PQ-090), and private runtime directory fallback against /tmp squatting (LC-011).",
+    "src/contract.rs and src/domain.rs keep CLI/daemon allowlists, capability limits, server error codes, exit codes, and read-only remote_pending classifications tightly synchronized and guarded by unit tests."
+  ],
+  "coverage": [
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all 3581 lines in full. Verified evaluate, parse_utc_nanos, is_at_or_after_cutoff, local_preview_inner, HistoryPreviewStore, apply_local_rows, trim_thread, local policy CRUD/audit, and unit tests."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read all 3935 lines in full (plus src/schema.sql and src/schema_020.sql). Verified open, diagnose, validate across schemas 1..20, atomic apply_migration, and migration tests."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all 2780 lines in full. Verified channel creation/resolution, set_resolved_state (found LC37B-002), detach (found LC37B-001), export_pending, discard_pending_rows, reattach, apply_purged, set_observed_lifecycle, bind_resolved, validate_session_context, adopt_remote_channel, roster, and unit tests."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all 1165 lines in full. Verified reserve, manifest, stage_rows, unreferenced_staged, release, reclaim, sweep, and unit tests."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all 1652 lines in full. Verified RealFs inspect/copy/read_chunk/append_cache/finalize_cache/hash_file/quarantine, FilePool worker loop, IMPORT_COPIES RAII accounting, and unit tests."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1998 lines in full. Verified SERVER_ERRORS, ErrorBody constructors, remote_pending against all service.rs IPC commands, exit_code_for, Envelope, and unit tests."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines in full. Verified limits, COMMANDS, capability_block, stdin allowlists against service.rs handlers, unknown_field sanitization, and unit tests."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read all 203 lines in full. Verified constants, Error, is_timeout, platform exports, and unit tests."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1067 lines in full. Verified read_message, Connection, Listener/Waker self-pipe poll, bind/bind_run/remove_ended_runs, ensure_state_dir, acquire_lock, fallback_dirs/private_runtime_dir, verify_peer, and unit tests."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read all 966 lines in full (noting Windows is unsupported in this release). Verified overlapped pipe I/O, drain_overlapped, protected user DACL, peer SID verification, and unit tests."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Followed callers out of assigned modules: startup sweeps (lines 385-415), AcceptLoop/READING/ANSWERING (1640-1815), PendingHydration/start_hydration/finish_local_trim/apply_retirements (4325-4375, 6360-6380, 6491-6525, 12680-12705, 20485-20515), channel_start/channel_detach (8058-8355), login_preflight (8500-8555), run_local_policy_due_at (13025-13210), and agent command allowlists."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Followed cache_file, quarantine_file, cache_temp_file, channel_cache_files, orphan_cache_files, and clear_channel_cache_rows (lines 300-570)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Followed clear_membership_revoked, hold_draft_archived, mark_archived_in_transaction, and mark_membership_revoked (lines 2036-2115, 2326-2345, 7549-7600) and reply_to payload key usage."
+    },
+    {
+      "module": "src/threads.rs",
+      "depth": "partial",
+      "note": "Followed derive_state and derive_for (lines 110-185) to verify STATUS_BLOCKED handling for LC36B-001."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Checked status_blocked SQL projection (lines 192-245) to verify LC36B-001 consistency with src/retention.rs."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "partial",
+      "note": "Checked staged_files SQL construction to verify SYNC-011 json_each safety in src/spool.rs."
+    },
+    {
+      "module": "LC36B-001",
+      "depth": "full",
+      "note": "Verified fixed in src/retention.rs (lines 84, 176-180, 650) and src/server/retention.rs (lines 194, 245). RetentionMessage carries status_blocked: bool populated via `kind = 'status' AND subject = 'blocked'` and mapped to STATUS_BLOCKED, matching threads::derive_for semantics for both blocked and subsequently unblocked threads; regression test blocked_status_threads_are_excluded_as_blocked_and_fractional_cutoffs_are_strict would fail without it."
+    },
+    {
+      "module": "LC36B-002",
+      "depth": "full",
+      "note": "Verified fixed in src/retention.rs (lines 317-349). parse_utc_nanos and is_at_or_after_cutoff compare exact (seconds, nanos) tuples and fail closed on unparseable timestamps; regression test blocked_status_threads_are_excluded_as_blocked_and_fractional_cutoffs_are_strict covers both .500Z after and .999Z before cutoff."
+    },
+    {
+      "module": "LC36C-01",
+      "depth": "full",
+      "note": "Incomplete fix: start_hydration, finish_local_trim, and PendingHydration::apply in src/service.rs now unlink deterministic cache paths synchronously, but bindings::detach (src/bindings.rs:494-507) and startup orphan_cache_files (src/service.rs:401-403) still enqueue deterministic cache paths onto async FilePool::remove. Reported as LC37B-001."
+    },
+    {
+      "module": "LC36D-03",
+      "depth": "full",
+      "note": "Verified fixed in src/bindings.rs::set_observed_lifecycle (lines 976-993) and src/messages.rs::mark_membership_revoked (lines 2326-2344). Both preserve observed_state = 'purged' (and its last_error) as well as observed_state = 'detached' when detached_at IS NOT NULL. Regression tests an_archive_does_not_forget_that_the_person_left and mark_membership_revoked_preserves_detached_and_purged_observed_state cover all cases."
+    },
+    {
+      "module": "LC35D-04",
+      "depth": "full",
+      "note": "Verified fixed in src/bindings.rs::set_observed_lifecycle (lines 976-993) along with LC36D-03 follow-up; regression test an_archive_does_not_forget_that_the_person_left asserts detached preservation."
+    },
+    {
+      "module": "LC-002",
+      "depth": "full",
+      "note": "Verified fixed in src/bindings.rs::detach (lines 467-507): cache_files is populated only when options.remove_cache is true, and channel_cache_files is guarded by if cache_cleared. (No dedicated unit test for remove_cache = false; async removal when cache_cleared = true is reported under LC37B-001.)"
+    },
+    {
+      "module": "LC-007",
+      "depth": "full",
+      "note": "Verified fixed in src/bindings.rs::roster (lines 1986-2047): SQL columns m.origin and binding count map to the matching JSON fields and are asserted by only_this_computers_agent_stands_for_a_remote_channel."
+    },
+    {
+      "module": "LC-009",
+      "depth": "full",
+      "note": "Verified fixed in src/bindings.rs: pending_counts includes sync_quarantine::count (line 332), export_pending exports sync_quarantine rows (lines 679-692), and discard_pending_rows deletes sync_quarantine rows (line 594), covered by a_quarantined_send_is_exported_and_discarded_with_the_channel."
+    },
+    {
+      "module": "LC-011",
+      "depth": "full",
+      "note": "Verified fixed in src/ipc/unix.rs: fallback_dirs (lines 509-516) tries /tmp fallback then private_runtime_dir() in deterministic order on server and client, with verify_private_dir checking owner, 0o700 mode, and non-symlink; covered by a_taken_name_in_tmp_does_not_keep_the_service_from_starting."
+    },
+    {
+      "module": "SYNC-011",
+      "depth": "full",
+      "note": "Verified fixed in src/spool.rs::unreferenced_staged (lines 270-274): protects spool_ids referenced by sync_quarantine.staged_files, which src/sync_quarantine.rs always populates as valid JSON."
+    },
+    {
+      "module": "CONC-01",
+      "depth": "full",
+      "note": "Verified fixed in src/ipc/unix.rs::read_message (lines 42-68, whole-message deadline tested by a_request_sent_byte_by_byte_cannot_hold_up_the_service) and src/service.rs::AcceptLoop (lines 1647-1740, offloads reads/answers to READING/ANSWERING attendant pools)."
+    }
+  ],
+  "checks_run": [
+    "Static line-by-line read of all 10 assigned files in the read-only snapshot /private/tmp/claude-501/s/619143845653/scratchpad/neon.",
+    "Cross-module static call tracing via Python read-only inspection across src/service.rs, src/messages.rs, src/attachments.rs, src/threads.rs, src/sync_quarantine.rs, src/server/retention.rs, and src/schema*.sql.",
+    "Cross-check of all service.rs IPC command dispatch arms against src/domain.rs::remote_pending and src/contract.rs field allowlists.",
+    "JSON schema validation of this report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Read-only static audit per review rules: did not compile, run cargo test, execute Postquay binaries, run git, or perform live concurrency/performance benchmarks.",
+    "Windows IPC code (src/ipc/windows.rs) was audited statically only; Windows is unsupported in this release and was not executed."
+  ],
+  "release_blockers": []
+}

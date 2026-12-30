@@ -8,8 +8,10 @@ import gzip
 import hashlib
 import importlib.util
 import io
+import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -31,6 +33,90 @@ def fake_binary(directory: pathlib.Path) -> pathlib.Path:
     path.write_bytes(b"#!/bin/sh\nexit 0\n")
     path.chmod(0o755)
     return path
+
+
+class DownloadSiteTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "the site is published from Linux")
+    def test_a_new_release_keeps_the_key_rotation(self):
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        clean = [line.strip() for line in workflow.splitlines() if "find public" in line]
+        self.assertEqual(len(clean), 1)
+        with tempfile.TemporaryDirectory() as temp:
+            stable = pathlib.Path(temp) / "public" / TARGET / "stable"
+            pinned = stable.parent / "releases" / VERSION
+            for folder in (stable, pinned):
+                folder.mkdir(parents=True)
+                (folder / "manifest.json").write_text("{}", encoding="utf-8")
+            for name in ("rotation.json", "rotation.json.sig", "old.tar.gz"):
+                (stable / name).write_text("{}", encoding="utf-8")
+            subprocess.run(["sh", "-c", clean[0]], cwd=temp, check=True)
+            left = sorted(path.name for path in stable.iterdir())
+            self.assertEqual(left, ["rotation.json", "rotation.json.sig"])
+            self.assertTrue((pinned / "manifest.json").exists())
+
+
+    def test_only_a_pushed_tag_is_published(self):
+        # A manual run may be started on a tag as well, and is a rehearsal.
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("\n  push:\n    tags: ['v[0-9]*']\n  workflow_dispatch:\n", workflow)
+        self.assertIn(
+            "environment: ${{ github.event_name == 'push' && 'release' || 'rehearsal' }}",
+            workflow,
+        )
+        publish = workflow.split("\n  publish:\n")[1].split("steps:")[0]
+        self.assertIn("if: github.event_name == 'push'\n", publish)
+
+    @unittest.skipIf(os.name == "nt", "the site is published from Linux")
+    def test_a_publication_that_stopped_after_the_push_can_go_on(self):
+        lines = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8").splitlines()
+        at = lines.index("      - name: Push to the download site") + 2
+        script = []
+        for line in lines[at:]:
+            if line and not line.startswith(" " * 10):
+                break
+            script.append(line[10:])
+        script = "git() { echo \"git $*\"; }\n" + "\n".join(script)
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            release = temp / "site" / TARGET / "releases" / VERSION
+            release.mkdir(parents=True)
+            (temp / "public").mkdir()
+            (release / "manifest.json").write_text("{}", encoding="utf-8")
+
+            def publish():
+                return subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    cwd=temp,
+                    env={**os.environ, "GITHUB_REF_NAME": "v" + VERSION},
+                    capture_output=True,
+                    text=True,
+                )
+
+            first = publish()
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertIn("git push", first.stdout)
+            again = publish()
+            self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
+            stable = pathlib.Path(TARGET) / "stable" / "manifest.json"
+            for site, seq in (("site", 2), ("public", 3)):
+                (temp / site / stable).parent.mkdir(parents=True, exist_ok=True)
+                (temp / site / stable).write_text(json.dumps({"release_seq": seq}), encoding="utf-8")
+            shutil.rmtree(temp / "public" / TARGET / "releases")
+            older = publish()
+            self.assertEqual(older.returncode, 1, older.stdout)
+            self.assertIn("a newer release", older.stderr)
+            kept = json.loads((temp / "public" / stable).read_text(encoding="utf-8"))
+            self.assertEqual(kept["release_seq"], 3)
+            (temp / "public" / stable).write_text(json.dumps({"release_seq": 1}), encoding="utf-8")
+            newer = publish()
+            self.assertEqual(newer.returncode, 0, newer.stderr)
+            (release / "manifest.json").write_text("another build", encoding="utf-8")
+            other = publish()
+            self.assertEqual(other.returncode, 1)
+            self.assertIn("already published", other.stderr)
+        workflow = "\n".join(lines)
+        self.assertLess(workflow.index("git push"), workflow.index("/pages/builds"))
+        self.assertIn("pages: write", workflow)
 
 
 class ReleaseScriptTests(unittest.TestCase):
@@ -104,7 +190,7 @@ class ReleaseScriptTests(unittest.TestCase):
             self.assertEqual(value["target"], TARGET)
             self.assertEqual(value["channel"], "stable")
             self.assertEqual(value["local_schema_min"], 1)
-            self.assertEqual(value["local_schema_max"], 19)
+            self.assertEqual(value["local_schema_max"], 22)
             self.assertEqual(value["protocol_major"], 1)
             self.assertEqual(value["archive"], f"postquay-{VERSION}-{TARGET}.tar.gz")
             self.assertEqual(
@@ -126,9 +212,10 @@ class ReleaseScriptTests(unittest.TestCase):
             self.assertFalse(result["signed"])
             for path in (temp / "out").rglob("*"):
                 if path.is_file():
-                    self.assertNotIn("PRIVATE KEY", path.read_text(errors="ignore"))
+                    self.assertNotIn("PRIVATE KEY", path.read_text(encoding="utf-8", errors="ignore"))
                     self.assertNotIn(path.name, {"id_ed25519", "id_rsa", "signing.key"})
 
+    @unittest.skipIf(os.name == "nt", "Windows has no owner-only file mode")
     def test_signing_key_must_be_owner_only_and_signature_verifies(self):
         with tempfile.TemporaryDirectory() as temp:
             temp = pathlib.Path(temp)
@@ -168,9 +255,9 @@ class ReleaseScriptTests(unittest.TestCase):
             stable_signature = pathlib.Path(result["stable"]).with_name("stable.json.sig")
             self.assertEqual(signature.read_bytes(), stable_signature.read_bytes())
 
-            public_key = pathlib.Path(str(key) + ".pub").read_text().strip()
+            public_key = pathlib.Path(str(key) + ".pub").read_text(encoding="utf-8").strip()
             allowed = temp / "allowed_signers"
-            allowed.write_text(f"test-key {public_key}\n")
+            allowed.write_text(f"test-key {public_key}\n", encoding="utf-8")
             verified = subprocess.run(
                 [
                     "ssh-keygen",
@@ -190,6 +277,43 @@ class ReleaseScriptTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
             )
             self.assertEqual(verified.returncode, 0, verified.stderr.decode())
+
+    def test_a_rotation_is_signed_for_every_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            old = release.keygen(temp / "old")["private_key"]
+            new = release.keygen(temp / "new")["public_key"]
+            with self.assertRaises(SystemExit):
+                release.rotate(old, temp / "site", 1)
+            with self.assertRaises(SystemExit):
+                release.rotate(old, temp / "site", 0, add_key=new)
+            with self.assertRaises(SystemExit):
+                release.rotate(temp / "missing", temp / "site", 1, add_key=new)
+            self.assertFalse((temp / "site").exists())
+            # The operator works in the folder that is published.
+            before = os.getcwd()
+            os.chdir(temp)
+            try:
+                release.rotate("old", "here", 1, add_key="new.pub")
+            finally:
+                os.chdir(before)
+            self.assertEqual(
+                len(list((temp / "here").rglob("rotation.json.sig"))),
+                len(release.SUPPORTED_TARGETS),
+            )
+            result = release.rotate(old, temp / "site", 1, add_key=new)
+            self.assertEqual(len(result["rotation"]), len(release.SUPPORTED_TARGETS))
+            for path in map(pathlib.Path, result["rotation"]):
+                self.assertEqual(path.parent.name, "stable")
+                content = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(content["rotation_seq"], 1)
+                self.assertEqual(content["revoke_keys"], [])
+                self.assertEqual(
+                    content["add_keys"][0]["key_id"],
+                    release._signing_key_id(temp / "new"),
+                )
+                signature = path.with_name("rotation.json.sig").read_bytes()
+                self.assertTrue(signature.startswith(b"-----BEGIN SSH SIGNATURE-----"))
 
     def test_keygen_writes_a_disposable_key_outside_the_repository(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -234,7 +358,7 @@ class ReleaseScriptTests(unittest.TestCase):
                 )
 
     def test_script_never_uses_the_network(self):
-        source = SCRIPT.read_text()
+        source = SCRIPT.read_text(encoding="utf-8")
         for marker in ("urllib", "http.client", "socket", "requests", "https://", "http://"):
             self.assertNotIn(marker, source)
 

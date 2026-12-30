@@ -5,11 +5,12 @@
 //! the deferred scan, the journal compare-and-set and the export writer are the
 //! production paths. Each test snapshots the share tree before and after every
 //! Postquay command and proves nothing was created, locked, renamed or written
-//! there (S10-R3). Native macOS and Windows acceptance is deferred to F-065.
+//! there (S10-R3).
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -34,10 +35,12 @@ const PUBLISHED_LOCAL: &str = "19191919-1919-4191-8191-191919191919";
 const LIVE_PEER: &str = "20202020-2020-4020-8020-202020202020";
 const POST_FREEZE_DELTA: &str = "23232323-2323-4323-8323-232323232323";
 const ORPHAN: &str = "24242424-2424-4424-8424-242424242424";
+const ORPHAN_REPLY: &str = "26262626-2626-4626-8626-262626262626";
 const ABSENT_PARENT: &str = "25252525-2525-4525-8525-252525252525";
 const TRIM_QUESTION: &str = "26262626-2626-4626-8626-262626262626";
 const TRIM_ANSWER: &str = "27272727-2727-4727-8727-272727272727";
 const TRIM_RESOLUTION: &str = "28282828-2828-4828-8828-282828282828";
+const TRIM_PENDING: &str = "f901c173-098a-46d6-aed8-1b62ca83f75e";
 const MISSING_BYTES: &[u8] = b"synthetic-missing-attachment";
 const BODY_MARKER: &str = "SYNTHETIC_CUTOVER_BODY_5f056";
 const SUBJECT_MARKER: &str = "SYNTHETIC_CUTOVER_SUBJECT_5f056";
@@ -182,6 +185,13 @@ struct Node {
     guard: Option<ServiceGuard>,
 }
 
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.guard.take();
+        agent::cleanup(&self.home);
+    }
+}
+
 impl Node {
     fn new() -> Self {
         let home = agent::home();
@@ -286,7 +296,38 @@ fn cutover_export(node: &Node, channel: &str, out: &Path) -> (Value, Option<i32>
 }
 
 fn journal(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
+}
+
+/// A shared channel with the name of a local one, as when a team moves over.
+fn add_shared_namesake(connection: &rusqlite::Connection, name: &str) {
+    connection
+        .execute(
+            "INSERT INTO profiles
+             (profile_id, name, origin, organisation_id, organisation_name, subject,
+              account_id, device_id, credential_ref, desired_state, observed_state,
+              last_error, created_at, updated_at)
+             VALUES ('00000000-0000-4000-8000-0000000000f1', 'ops',
+                     'https://comms.example.test',
+                     '00000000-0000-4000-8000-000000000001', 'Synthetic', 'subject',
+                     '00000000-0000-4000-8000-0000000000a1',
+                     '00000000-0000-4000-8000-0000000000d1', NULL, 'signed_out',
+                     'signed_out', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("profile");
+    connection
+        .execute(
+            "INSERT INTO channels
+             (channel_id, generation, name, desired_state, observed_state,
+              policy_revision, profile_id, remote_channel_id, created_at, updated_at)
+             VALUES ('00000000-0000-4000-8000-0000000000c2', 1, ?1, 'stopped', 'stopped', 0,
+                     '00000000-0000-4000-8000-0000000000f1',
+                     '00000000-0000-4000-8000-0000000000c1',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [name],
+        )
+        .expect("shared channel");
 }
 
 fn channel_id(node: &Node, channel: &str) -> String {
@@ -357,7 +398,7 @@ fn start_channel(node: &Node, channel: &str) -> (Value, Option<i32>) {
 /// Poll a condition until it holds or the bounded wait expires. Every test
 /// daemon is stopped by its `ServiceGuard` on drop.
 fn wait_for(what: &str, mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if predicate() {
             return;
@@ -459,6 +500,7 @@ fn seed_resolved_thread_with_pending(home: &Path, channel: &str) {
             0,
             owner.as_str(),
         ),
+        (4, TRIM_PENDING, "question", None, 1, owner.as_str()),
     ];
     for (sequence, message_id, kind, parent, requires_response, sender) in rows {
         connection
@@ -487,7 +529,7 @@ fn seed_resolved_thread_with_pending(home: &Path, channel: &str) {
                 rusqlite::params![
                     channel_id,
                     message_id,
-                    TRIM_QUESTION,
+                    parent.unwrap_or(message_id),
                     parent,
                     sender,
                     if kind == "question" {
@@ -503,15 +545,24 @@ fn seed_resolved_thread_with_pending(home: &Path, channel: &str) {
                 ],
             )
             .expect("message");
+        // The share holds the whole resolved thread, and not the last question.
+        let state = if message_id == TRIM_PENDING {
+            "pending"
+        } else {
+            "published"
+        };
+        connection
+            .execute(
+                "INSERT INTO legacy_publish
+                 (channel_id, message_id, state, attempts, last_error, created_at, updated_at,
+                  share_channel_id)
+                 VALUES (?1, ?2, ?3, 0, NULL, ?4, ?4,
+                         (SELECT legacy_channel_id FROM legacy_attachments
+                          WHERE channel_id = ?1))",
+                rusqlite::params![channel_id, message_id, state, now],
+            )
+            .expect("publish");
     }
-    connection
-        .execute(
-            "INSERT INTO legacy_publish
-             (channel_id, message_id, state, attempts, last_error, created_at, updated_at)
-             VALUES (?1, ?2, 'pending', 0, NULL, ?3, ?3)",
-            rusqlite::params![channel_id, TRIM_QUESTION, now],
-        )
-        .expect("publish");
 }
 
 /// Every entry, size, mode and modification time under the share root. Reading
@@ -733,7 +784,7 @@ fn verify_bundle_manifests(bundle: &Path) {
 
 #[test]
 fn state_machine_parity_rollback_and_read_only_share() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let mut node = Node::new();
@@ -768,6 +819,28 @@ fn state_machine_parity_rollback_and_read_only_share() {
     // stopped; the pending publication must be held at freeze.
     node.guard.take();
     seed_local_work(&node.home, "cutover");
+    // One of the share's messages arrived while the channel was attached
+    // rather than with the import. The export must know that one as well.
+    let connection = journal(&node.home);
+    let moved = connection
+        .execute(
+            "INSERT INTO legacy_ingest
+             (channel_id, legacy_message_id, message_id, sender_role, manifest_digest,
+              ingested_at)
+             SELECT channel_id, legacy_message_id, legacy_message_id, sender_role, manifest_digest,
+                    '2026-01-02T03:59:00.000Z'
+             FROM legacy_import_messages WHERE legacy_message_id = ?1",
+            rusqlite::params![ANSWER],
+        )
+        .expect("live message");
+    assert_eq!(moved, 1);
+    connection
+        .execute(
+            "DELETE FROM legacy_import_messages WHERE legacy_message_id = ?1",
+            rusqlite::params![ANSWER],
+        )
+        .expect("not imported");
+    drop(connection);
     node.restart();
 
     // freeze stops the writer, holds publications and records the watermark.
@@ -807,6 +880,16 @@ fn state_machine_parity_rollback_and_read_only_share() {
     assert_eq!(cutover_state(&node.home, &channel), "delta_imported");
     assert_eq!(publish_state(&node.home, &channel, LOCAL), "held");
     assert_share_unchanged(&share, &before, "import-delta");
+
+    // The service runs no import now, so one that says so could not write its end.
+    let changed = journal(&node.home)
+        .execute(
+            "UPDATE legacy_import_batches SET state = 'running' WHERE rowid = (
+                 SELECT max(rowid) FROM legacy_import_batches WHERE channel_id = ?1)",
+            [&channel],
+        )
+        .expect("batch");
+    assert_eq!(changed, 1);
 
     // parity compares content-free fields only and CASes to parity_ok.
     let before = snapshot(&share);
@@ -895,7 +978,7 @@ fn state_machine_parity_rollback_and_read_only_share() {
 
 #[test]
 fn parity_mismatch_crash_resume_detach_and_export_refusals() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let mut node = Node::new();
@@ -1025,6 +1108,28 @@ fn parity_mismatch_crash_resume_detach_and_export_refusals() {
     let planned_channel = channel_id(&node, "planned");
     let (planned, code) = cutover(&node, "plan", "planned");
     assert_eq!(code, Some(0), "{planned}");
+    // A plan stops nothing, also not after a restart. An earlier version did.
+    let running = |node: &Node| {
+        wait_for("running adapter", || {
+            attachment_state(&node.home, &planned_channel) == ("running".to_owned(), None)
+        });
+    };
+    let (started, code) = start_channel(&node, "planned");
+    assert_eq!(code, Some(0), "{started}");
+    running(&node);
+    node.guard.take();
+    journal(&node.home)
+        .execute(
+            "UPDATE legacy_attachments SET state = 'frozen', freeze_reason = 'cutover'
+             WHERE channel_id = ?1",
+            rusqlite::params![planned_channel],
+        )
+        .expect("as an earlier version left it");
+    node.restart();
+    running(&node);
+    node.restart();
+    running(&node);
+    assert_eq!(cutover_state(&node.home, &planned_channel), "planned");
     let (detached, code) = run_json(
         &node,
         &["legacy", "detach", "--channel", "planned", "--json"],
@@ -1045,7 +1150,7 @@ fn parity_mismatch_crash_resume_detach_and_export_refusals() {
 
 #[test]
 fn activate_rechecks_the_share_and_the_peer_lock() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let node = Node::new();
@@ -1053,6 +1158,7 @@ fn activate_rechecks_the_share_and_the_peer_lock() {
     attach(&node, &share, "activate");
     import(&node, &share, "activate");
     let channel = channel_id(&node, "activate");
+    add_shared_namesake(&journal(&node.home), "activate");
     for action in ["plan", "freeze", "import-delta", "parity"] {
         let (value, code) = cutover(&node, action, "activate");
         assert_eq!(code, Some(0), "{action}: {value}");
@@ -1088,10 +1194,27 @@ fn activate_rechecks_the_share_and_the_peer_lock() {
     assert!(!refused_text.contains(SUBJECT_MARKER), "{refused_text}");
 
     // The persisted parity_ok state lets the operator import the delta and run
-    // parity again, then activate.
+    // parity again, then activate. A step that cannot be written is told, with
+    // and without a new message, and is taken once it can be.
+    let connection = journal(&node.home);
+    connection
+        .busy_timeout(Duration::from_secs(10))
+        .expect("timeout");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE UPDATE ON legacy_cutovers
+             BEGIN SELECT RAISE(ABORT, 'full'); END",
+        )
+        .expect("trigger");
+    for _ in 0..2 {
+        let (refused, code) = cutover(&node, "import-delta", "activate");
+        assert_ne!(code, Some(0), "{refused}");
+        assert_eq!(cutover_state(&node.home, &channel), "parity_ok");
+    }
+    connection.execute_batch("DROP TRIGGER full").expect("room");
     let (imported, code) = cutover(&node, "import-delta", "activate");
     assert_eq!(code, Some(0), "{imported}");
-    assert_eq!(imported["data"]["inserted"].as_i64(), Some(1));
+    assert_eq!(imported["data"]["inserted"].as_i64(), Some(0));
     assert_eq!(cutover_state(&node.home, &channel), "delta_imported");
     let (parity, code) = cutover(&node, "parity", "activate");
     assert_eq!(code, Some(0), "{parity}");
@@ -1140,6 +1263,7 @@ fn activate_rechecks_the_share_and_the_peer_lock() {
         refused["error"]["details"]["reason"].as_str(),
         Some("peer_writer_active")
     );
+    assert!(refused.to_string().contains("delete INFRA/.lock"));
     assert_eq!(cutover_state(&node.home, &channel), "parity_ok");
     fs::remove_file(&peer_lock).expect("remove peer lock");
 
@@ -1159,7 +1283,7 @@ fn activate_rechecks_the_share_and_the_peer_lock() {
 
 #[test]
 fn a_refused_export_target_leaves_a_running_channel_running() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let node = Node::new();
@@ -1203,7 +1327,7 @@ fn a_refused_export_target_leaves_a_running_channel_running() {
 
 #[test]
 fn a_write_failure_after_validation_reports_the_stopped_channel() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let mut node = Node::new();
@@ -1257,13 +1381,56 @@ fn a_write_failure_after_validation_reports_the_stopped_channel() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Before the activation the share stays frozen, a start is refused, and the
+/// export can simply be repeated.
+#[test]
+fn a_write_failure_before_the_activation_asks_for_no_start() {
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
+    let share = root.join("share");
+    base_share(&share);
+    let mut node = Node::new();
+    create_channel(&node, "early", "owner");
+    attach(&node, &share, "early");
+    import(&node, &share, "early");
+    let channel = channel_id(&node, "early");
+    for action in ["plan", "freeze"] {
+        let (value, code) = cutover(&node, action, "early");
+        assert_eq!(code, Some(0), "{action}: {value}");
+    }
+    node.guard.take();
+    seed_local_missing_attachment(&node.home, "early");
+    node.restart();
+
+    let (failed, code) = cutover_export(&node, "early", &root.join("bundle"));
+    assert_eq!(code, Some(2), "{failed}");
+    let error = &failed["error"];
+    assert_eq!(error["details"]["reason"].as_str(), Some("write_failed"));
+    let text = error["message"].as_str().or(error["description"].as_str());
+    let text = text.expect("what happened");
+    assert!(!text.contains("channel start"), "{text}");
+    assert!(text.contains("Run the export again"), "{text}");
+    let (refused, _) = start_channel(&node, "early");
+    assert_eq!(
+        refused["error"]["details"]["reason"].as_str(),
+        Some("cutover_frozen")
+    );
+
+    fs::write(node.home.join("spool").join(MISSING_SPOOL), MISSING_BYTES)
+        .expect("the file is back");
+    let (value, code) = cutover_export(&node, "early", &root.join("again"));
+    assert_eq!(code, Some(0), "{value}");
+    assert_eq!(cutover_state(&node.home, &channel), "rolled_back");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Finding 1 (S10-R8): the documented runbook order imports history first, then
 /// attaches and starts the adapter, which live-ingests peer traffic and
 /// publishes our own messages. Parity must count both as present through their
 /// evidence, and activation must then succeed.
 #[test]
 fn the_documented_runbook_order_with_live_traffic_reaches_parity() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let mut node = Node::new();
@@ -1331,9 +1498,9 @@ fn the_documented_runbook_order_with_live_traffic_reaches_parity() {
     });
     let (peer_stopped, code) = run_json(&peer, &["channel", "stop", "peer"]);
     assert_eq!(code, Some(0), "{peer_stopped}");
-    // The old poller releases its advisory lock on stop; the operator confirms
-    // the pause by the absence of the peer lock file before activating.
-    let _ = fs::remove_file(share.join("INFRA").join(".lock"));
+    // The file stays when its program stops. The operator deletes it after
+    // making sure of that.
+    fs::remove_file(share.join("INFRA").join(".lock")).expect("left behind");
 
     // A peer delta lands while our adapter is running: live ingest.
     write_peer_message(
@@ -1383,8 +1550,24 @@ fn the_documented_runbook_order_with_live_traffic_reaches_parity() {
     assert_eq!(parity["data"]["share"]["matched"].as_i64(), Some(5));
     assert_eq!(parity["data"]["share"]["unmatched"].as_i64(), Some(0));
     assert_eq!(parity["data"]["import"]["messages"].as_i64(), Some(5));
+    assert_eq!(parity["data"]["import"]["trimmed"].as_i64(), Some(0));
     let parity_text = serde_json::to_string(&parity).expect("json");
     assert!(!parity_text.contains(BODY_MARKER), "{parity_text}");
+
+    // What was published from here and trimmed since is still the same message.
+    let trimmed = journal(&node.home)
+        .execute(
+            "UPDATE messages SET subject = '', body = '', manifest_digest = NULL,
+                    evicted_at = '2026-01-03T00:00:00Z', eviction_reason = 'local_trim'
+             WHERE channel_id = ?1 AND message_id = ?2",
+            rusqlite::params![channel, PUBLISHED_LOCAL],
+        )
+        .expect("trim");
+    assert_eq!(trimmed, 1);
+    let (parity, code) = cutover(&node, "parity", "runbook");
+    assert_eq!(code, Some(0), "{parity}");
+    assert_eq!(parity["data"]["equal"].as_bool(), Some(true), "{parity}");
+    assert_eq!(parity["data"]["import"]["trimmed"].as_i64(), Some(1));
 
     let (active, code) = cutover(&node, "activate", "runbook");
     assert_eq!(code, Some(0), "{active}");
@@ -1397,12 +1580,60 @@ fn the_documented_runbook_order_with_live_traffic_reaches_parity() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// The delta may bring new messages and such a reply together.
+#[test]
+fn a_delta_with_an_unresolved_reply_goes_on_to_parity() {
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
+    let share = root.join("share");
+    base_share(&share);
+    let node = Node::new();
+    create_channel(&node, "mixed", "owner");
+    attach(&node, &share, "mixed");
+    import(&node, &share, "mixed");
+    let channel = channel_id(&node, "mixed");
+    for action in ["plan", "freeze"] {
+        let (value, code) = cutover(&node, action, "mixed");
+        assert_eq!(code, Some(0), "{action}: {value}");
+    }
+    // One without its parent, and one that answers that.
+    for (id, parent) in [
+        (DELTA, ANSWER),
+        (ORPHAN, ABSENT_PARENT),
+        (ORPHAN_REPLY, ORPHAN),
+    ] {
+        write_peer_message(
+            &share,
+            "INFRA",
+            id,
+            ROOT,
+            Some(parent),
+            "answer",
+            "2026-01-02T03:06:00.000Z",
+            SUBJECT_MARKER,
+            format!("{BODY_MARKER}-{id}").as_bytes(),
+        );
+    }
+    write_state(&share, "INFRA", &[ANSWER, DELTA, ORPHAN, ORPHAN_REPLY]);
+    let (imported, code) = cutover(&node, "import-delta", "mixed");
+    assert_eq!(code, Some(0), "{imported}");
+    assert_eq!(imported["data"]["inserted"].as_i64(), Some(1), "{imported}");
+    let unresolved = imported["data"]["unresolved"].as_array().map(Vec::len);
+    assert_eq!(unresolved, Some(2));
+    assert_eq!(cutover_state(&node.home, &channel), "delta_imported");
+    let (parity, code) = cutover(&node, "parity", "mixed");
+    assert_eq!(code, Some(0), "{parity}");
+    let share = &parity["data"]["share"];
+    assert_eq!(share["unresolved_replies"].as_i64(), Some(2));
+    assert_eq!(cutover_state(&node.home, &channel), "parity_ok");
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Finding 2 (S10-R9): an unresolved reply never blocks parity by itself but
 /// activation refuses until the operator accepts exactly that count; accepted
 /// replies are quarantined and appear in a later rollback bundle.
 #[test]
 fn an_unresolved_reply_needs_explicit_acceptance_and_is_quarantined() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     write_peer_message(
@@ -1550,7 +1781,7 @@ fn an_unresolved_reply_needs_explicit_acceptance_and_is_quarantined() {
 /// held publication, and a cutover-frozen attachment refuses `channel start`.
 #[test]
 fn a_pending_publication_refuses_a_local_trim_and_a_frozen_cutover_refuses_start() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let mut node = Node::new();
@@ -1592,17 +1823,18 @@ fn a_pending_publication_refuses_a_local_trim_and_a_frozen_cutover_refuses_start
         applied["error"]["details"]["reason"].as_str(),
         Some("pending_publication")
     );
-    let body: String = journal(&node.home)
-        .query_row(
-            "SELECT body FROM messages WHERE channel_id = ?1 AND message_id = ?2",
-            rusqlite::params![channel, TRIM_QUESTION],
-            |row| row.get(0),
-        )
-        .expect("body");
-    assert!(
-        body.contains(BODY_MARKER),
-        "the pending body is not evicted"
-    );
+    // The preview would take three of these.
+    let kept = || -> i64 {
+        journal(&node.home)
+            .query_row(
+                "SELECT count(*) FROM messages
+                 WHERE channel_id = ?1 AND evicted_at IS NULL AND body <> ''",
+                [&channel],
+                |row| row.get(0),
+            )
+            .expect("messages")
+    };
+    assert_eq!(kept(), 4);
 
     // Freeze holds the publication; the same guard still refuses the trim, and a
     // cutover-frozen attachment refuses channel start.
@@ -1610,7 +1842,7 @@ fn a_pending_publication_refuses_a_local_trim_and_a_frozen_cutover_refuses_start
     assert_eq!(code, Some(0), "{planned}");
     let (frozen, code) = cutover(&node, "freeze", "guard");
     assert_eq!(code, Some(0), "{frozen}");
-    assert_eq!(publish_state(&node.home, &channel, TRIM_QUESTION), "held");
+    assert_eq!(publish_state(&node.home, &channel, TRIM_PENDING), "held");
     let (preview, code) = run_json(
         &node,
         &[
@@ -1639,6 +1871,7 @@ fn a_pending_publication_refuses_a_local_trim_and_a_frozen_cutover_refuses_start
         applied["error"]["details"]["reason"].as_str(),
         Some("pending_publication")
     );
+    assert_eq!(kept(), 4);
     let (started, code) = run_json(&node, &["channel", "start", "guard"]);
     assert_eq!(code, Some(6), "{started}");
     assert_eq!(started["error"]["code"].as_str(), Some("legacy_conflict"));
@@ -1653,11 +1886,12 @@ fn a_pending_publication_refuses_a_local_trim_and_a_frozen_cutover_refuses_start
 
 /// Finding 6: a non-UTF-8 role entry is reported by the inventory and the
 /// import, and parity cannot claim equality while an entry was skipped.
-#[cfg(unix)]
+/// The file system of macOS cannot hold such a name.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_non_utf8_share_entry_is_reported_and_blocks_parity() {
     use std::os::unix::ffi::OsStringExt;
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let invalid_name = std::ffi::OsString::from_vec(vec![b'n', 0x80, b'x']);
@@ -1745,11 +1979,12 @@ fn a_non_utf8_share_entry_is_reported_and_blocks_parity() {
 
 /// Finding 6: the running adapter reports a non-UTF-8 peer entry as a
 /// content-free `invalid_name` problem instead of silently skipping it.
-#[cfg(unix)]
+/// The file system of macOS cannot hold such a name.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_adapter_reports_a_non_utf8_peer_entry() {
     use std::os::unix::ffi::OsStringExt;
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share);
     let invalid_name = std::ffi::OsString::from_vec(vec![b'n', 0x80, b'x']);

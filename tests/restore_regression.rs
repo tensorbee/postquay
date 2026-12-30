@@ -14,24 +14,23 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, get, invite, post, private_tempdir, wait_until_ready,
 };
 
 const ORG: &str = "99999999-9999-4999-8999-999999999999";
 
-fn start(issuer: &TestIssuer) -> (TestServer, PathBuf) {
+fn start() -> (TestServer, PathBuf) {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [OrganisationSeed {
         id: ORG,
         name: "Synthetic",
-        bootstrap_subject: "subject-a",
+        admin: "subject-a",
     }];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -39,33 +38,26 @@ fn start(issuer: &TestIssuer) -> (TestServer, PathBuf) {
     (server, config)
 }
 
-fn replacement_host(issuer: &TestIssuer) -> (tempfile::TempDir, PathBuf, PathBuf) {
+fn replacement_host() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let directory = private_tempdir();
     let data_dir = directory.path().join("restored-data");
     let config = directory.path().join("server.toml");
     let seeds = [OrganisationSeed {
         id: ORG,
         name: "Synthetic",
-        bootstrap_subject: "subject-a",
+        admin: "subject-a",
     }];
-    std::fs::write(
-        &config,
-        config_text(&data_dir, "127.0.0.1:0", issuer.issuer(), &seeds),
-    )
-    .expect("write restored config");
+    std::fs::write(&config, config_text(&data_dir, "127.0.0.1:0", &seeds))
+        .expect("write restored config");
     (directory, config, data_dir)
 }
 
-fn exchange(server: &TestServer, issuer: &TestIssuer) -> Value {
-    let token = issuer.browser_token("subject-a", "nonce-regression");
+fn exchange(server: &TestServer) -> Value {
     let (status, value) = post(
         server.address,
         "/v1/auth/exchange",
         &json!({
-            "id_token": token,
-            "flow": "browser",
-            "nonce": "nonce-regression",
-            "organisation_id": ORG,
+            "invite": invite(server.address, "subject-a", ORG),
             "device": {"hostname_label": "synthetic-regression", "platform": "linux"},
         }),
         None,
@@ -186,7 +178,7 @@ fn trim_request(server: &TestServer, token: &str, channel_id: &str, body: &Value
 }
 
 fn wait_for_trim(server: &TestServer, token: &str, job_id: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (status, body) = get(
             server.address,
@@ -224,9 +216,8 @@ fn created_set(output: &Output) -> PathBuf {
 
 #[test]
 fn a_restored_server_reports_a_lower_head_and_replays_reused_sequences_once() {
-    let issuer = TestIssuer::start();
-    let (server, config) = start(&issuer);
-    let admin = exchange(&server, &issuer);
+    let (server, config) = start();
+    let admin = exchange(&server);
     let token = access(&admin);
     let channel = create_channel(&server, &token);
     let channel_id = channel["channel_id"]
@@ -311,7 +302,7 @@ fn a_restored_server_reports_a_lower_head_and_replays_reused_sequences_once() {
         "the trim event and two publishes advance the live head"
     );
 
-    let (replacement_dir, restored_config, restored_data) = replacement_host(&issuer);
+    let (replacement_dir, restored_config, restored_data) = replacement_host();
     let restored = backup_restore(
         &restored_config,
         &set,
@@ -345,8 +336,7 @@ fn a_restored_server_reports_a_lower_head_and_replays_reused_sequences_once() {
     // The restored server serves no retired content and publishes the exact
     // retirement records to a reconnecting device.
     let database = restored_data.join("server.sqlite3");
-    let messages: i64 = rusqlite::Connection::open(&database)
-        .expect("open restored database")
+    let messages: i64 = support::server::open_db(&database)
         .query_row(
             "SELECT COUNT(*) FROM messages WHERE channel_id = ?1",
             rusqlite::params![channel_id],
@@ -354,8 +344,7 @@ fn a_restored_server_reports_a_lower_head_and_replays_reused_sequences_once() {
         )
         .expect("message count");
     assert_eq!(messages, 0, "the retired threads are gone");
-    let retirements: i64 = rusqlite::Connection::open(&database)
-        .expect("open restored database")
+    let retirements: i64 = support::server::open_db(&database)
         .query_row(
             "SELECT COUNT(*) FROM message_retirements WHERE channel_id = ?1",
             rusqlite::params![channel_id],

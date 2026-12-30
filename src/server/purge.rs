@@ -1,7 +1,7 @@
 //! Resumable purge job, purge approval and job status (F-041).
 //!
 //! The purge request is one `BEGIN IMMEDIATE` transaction: it re-checks
-//! authority, fresh sign-in, the archived phase, the purge ticket, the restore
+//! authority, a person's approval, the archived phase, the purge ticket, the restore
 //! deadline, legal hold, retention and the second approval, then compare-and-
 //! sets `channel_lifecycle` from `archived` to `purging`. Restore uses the same
 //! CAS, so exactly one of restore and purge wins. The request advances
@@ -18,19 +18,22 @@
 //! streams, SQLite free pages, WAL bytes and the unknown snapshot/off-host
 //! state. A tombstone, never a stored `purged` phase, is the durable record.
 
+use crate::server::approvals;
 use crate::server::config::LifecycleConfig;
 use crate::server::context::AuthContext;
-use crate::server::coordination::{stored_receipt, write_receipt};
+use crate::server::coordination::{digest, stored_receipt, write_receipt};
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
+use crate::server::is_uuid;
 use crate::server::lifecycle::{
     LifecycleInput, consume_ticket, earliest_purge_at, lifecycle_digest, load_phase, load_ticket,
-    require_recent_sign_in, validate_lifecycle, write_audit,
+    validate_lifecycle, write_audit,
 };
 use crate::server::membership::{
     ChannelRole, channel_membership, require_active_member, require_channel_admin,
-    resolve_channel_any,
+    require_human_member, resolve_channel_any,
 };
+use crate::server::retention::{delete_for_messages, messages_of_thread};
 use crate::server::stream::StreamHub;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -46,6 +49,9 @@ pub const DELETE_BATCH: usize = 500;
 /// Content-free failure codes the worker records. Anything else is stored as
 /// `step_failed`, so an error message can never leak into `error_class`.
 const FAILURE_CLASSES: &[&str] = &["file_delete_failed", "rescan_failed", "step_failed"];
+
+/// What a job waits on that a legal hold stopped.
+const LEGAL_HOLD: &str = "legal_hold";
 
 /// The phases a `failed` job may resume from. The checkpoint keeps the phase
 /// that could not finish, so a restart repeats that step rather than skipping
@@ -94,6 +100,8 @@ pub enum PurgeStepAction {
         channel_id: String,
     },
     /// Delete the channel's stage and blob directories outside the writer.
+    /// A legal hold is set. Nothing of it goes on before a restart without one.
+    Held,
     DeleteFiles {
         channel_id: String,
     },
@@ -234,7 +242,8 @@ fn update_job(
         }
         // Drain observations are only meaningful while draining; the held
         // backup evidence is kept for the final report fallback.
-        if phase != "draining" {
+        // The same goes for a deletion that waits for a backup.
+        if phase != "draining" && !fields.contains_key("waiting_on") {
             object.remove("waiting_on");
             object.remove("open_streams");
         }
@@ -285,7 +294,7 @@ fn is_active_human_admin(
         .query_row(
             "SELECT role FROM channel_memberships
              WHERE channel_id = ?1 AND account_id = ?2 AND state = 'active'
-             LIMIT 1",
+             ORDER BY role = 'admin' DESC LIMIT 1",
             params![channel_id, account_id],
             |row| row.get(0),
         )
@@ -340,10 +349,7 @@ pub(crate) fn is_purge_operator_for_channel(
 }
 
 fn validate_approve(input: &PurgeApproveInput) -> Result<(), AuthError> {
-    if Uuid::parse_str(&input.channel_id).is_err()
-        || Uuid::parse_str(&input.operation_id).is_err()
-        || Uuid::parse_str(&input.ticket_id).is_err()
-    {
+    if !is_uuid(&input.channel_id) || !is_uuid(&input.operation_id) || !is_uuid(&input.ticket_id) {
         return Err(AuthError::InvalidPayload);
     }
     Ok(())
@@ -374,10 +380,10 @@ pub fn approve(
         return Err(AuthError::NotFound);
     }
     require_active_member(&transaction, context)?;
+    require_human_member(&transaction, context)?;
     let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
-    require_recent_sign_in(&transaction, context, now)?;
     let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
     if phase.phase != "archived" {
         return Err(AuthError::LifecycleConflict { phase: phase.phase });
@@ -423,6 +429,26 @@ pub fn approve(
         &context.account_id,
     )? {
         return Err(AuthError::Forbidden);
+    }
+    let already: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM purge_approvals
+             WHERE channel_id = ?1 AND ticket_id = ?2 AND approver_account_id = ?3)",
+            params![&channel.channel_id, &input.ticket_id, &context.account_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if !already {
+        approvals::require(
+            &transaction,
+            context,
+            &channel.channel_id,
+            "purge_approve",
+            Some(&input.ticket_id),
+            &digest(&[&channel.channel_id, &input.ticket_id]),
+            json!({ "channel": channel.name }),
+            now,
+        )?;
     }
     let inserted = transaction
         .execute(
@@ -496,6 +522,7 @@ pub fn request(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        &["purge"],
     )? {
         let mut outcome: PurgeRequestOutcome =
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
@@ -504,10 +531,10 @@ pub fn request(
         return Ok(outcome);
     }
     require_active_member(&transaction, context)?;
+    require_human_member(&transaction, context)?;
     let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
-    require_recent_sign_in(&transaction, context, now)?;
     let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
     if phase.phase != "archived" {
         return Err(AuthError::LifecycleConflict { phase: phase.phase });
@@ -571,6 +598,16 @@ pub fn request(
     } else {
         None
     };
+    approvals::require(
+        &transaction,
+        context,
+        &channel.channel_id,
+        "purge",
+        Some(&input.ticket_id),
+        &expected_digest,
+        json!({ "channel": channel.name }),
+        now,
+    )?;
     consume_ticket(&transaction, input, &now_text)?;
     let updated = transaction
         .execute(
@@ -586,6 +623,18 @@ pub fn request(
             phase: "purging".to_owned(),
         });
     }
+    // Quiesce any active or resumable trim jobs immediately when the channel
+    // enters `purging` so the trim worker cannot append `history_retired` into
+    // `events` after purge starts deleting tables (3SM50-001).
+    transaction
+        .execute(
+            "UPDATE trim_jobs
+             SET phase = 'cancelled', outcome = 'cancelled', error_class = NULL,
+                 completed_at = COALESCE(completed_at, ?2), updated_at = ?2
+             WHERE channel_id = ?1 AND phase NOT IN ('completed', 'cancelled')",
+            params![&channel.channel_id, &now_text],
+        )
+        .map_err(|_| AuthError::Internal)?;
     let generation = channel.generation + 1;
     transaction
         .execute(
@@ -671,7 +720,7 @@ pub fn job_status(
     context: &AuthContext,
     job_id: &str,
 ) -> Result<Value, AuthError> {
-    if Uuid::parse_str(job_id).is_err() {
+    if !is_uuid(job_id) {
         return Err(AuthError::NotFound);
     }
     let row: Option<JobStatusValues> = connection
@@ -739,7 +788,7 @@ pub fn job_status(
         )
         .map_err(|_| AuthError::Internal)?;
     let allowed = if channel_exists {
-        if context.org.role.is_admin() || recorded_operator {
+        if crate::server::membership::is_org_admin(connection, context)? || recorded_operator {
             true
         } else {
             let channel = resolve_channel_any(connection, &context.org.org_id, &channel_id)?
@@ -753,7 +802,7 @@ pub fn job_status(
             )
         }
     } else {
-        context.org.role.is_admin() || recorded_operator
+        crate::server::membership::is_org_admin(connection, context)? || recorded_operator
     };
     if !allowed {
         return Err(AuthError::NotFound);
@@ -805,6 +854,10 @@ fn inventory_counts(connection: &Connection, job_id: &str) -> Result<Value, Auth
 /// nulls the three nullable cross-references of the F-035 override cycle before
 /// this order runs, so `override_audit`, `transition_previews` and
 /// `transfer_proposals` no longer reference one another.
+/// The proof that single messages were deleted. A purge keeps it until the
+/// channel's tombstone takes over, so a deletion export always has one of them.
+const RETIREMENTS: &str = "message_retirements";
+
 const DELETE_TABLES: &[&str] = &[
     "notice_receipts",
     "message_receipts",
@@ -816,6 +869,11 @@ const DELETE_TABLES: &[&str] = &[
     "messages",
     "uploads",
     "blobs",
+    // F-046 content-free trim records are removed before `events` so no active
+    // or resumable trim job can append `history_retired` after `events` has
+    // been cleared (3SM50-001). `trim_items` is scoped through its job.
+    "trim_items",
+    "trim_jobs",
     "events",
     "override_audit",
     "proposal_items",
@@ -832,13 +890,16 @@ const DELETE_TABLES: &[&str] = &[
     "channel_agent_names",
     "mutation_receipts",
     "channel_agents",
-    // F-046 content-free trim records are removed before the channel row so the
-    // verified-zero gate stays honest. `trim_items` is scoped through its job.
-    "trim_items",
-    "trim_jobs",
-    "message_retirements",
-    "channel_lifecycle",
+    RETIREMENTS,
+    // A question to an administrator quotes the channel's name.
+    "approvals",
+    // `channel_lifecycle` cascades from `channels` (011_lifecycle.sql:29), so
+    // deleting `channels` first keeps `phase = 'purging'` intact for delete
+    // triggers across any retry until `channels` itself deletes cleanly, while
+    // keeping `channel_lifecycle` in `count_live_rows` and legacy checkpoints
+    // (3SM50-001).
     "channels",
+    "channel_lifecycle",
 ];
 
 fn revoke_all(
@@ -873,8 +934,8 @@ fn revoke_all(
         false,
     )?;
     let names = update(
-        "UPDATE channel_agent_names SET retired_at = COALESCE(retired_at, ?2)
-         WHERE channel_id = ?1",
+        "UPDATE channel_agent_names SET retired_at = ?2
+         WHERE channel_id = ?1 AND retired_at IS NULL",
         true,
     )?;
     let claims = update(
@@ -882,9 +943,11 @@ fn revoke_all(
          WHERE channel_id = ?1 AND state = 'active'",
         true,
     )?;
+    // Nobody may be asked about this channel any more.
+    update("DELETE FROM approvals WHERE channel_id = ?1", false)?;
     let previews = update(
-        "UPDATE transition_previews SET consumed_at = COALESCE(consumed_at, ?2)
-         WHERE channel_id = ?1",
+        "UPDATE transition_previews SET consumed_at = ?2
+         WHERE channel_id = ?1 AND consumed_at IS NULL",
         true,
     )?;
     // F-035 creates a three-table FK cycle for an applied override:
@@ -938,12 +1001,19 @@ fn revoke_all(
     )?;
     let uploads = update(
         "UPDATE uploads SET state = 'cancelled', blob_id = NULL
-         WHERE channel_id = ?1",
+         WHERE channel_id = ?1 AND state IN ('reserved', 'uploading')",
         false,
     )?;
     let tickets = update(
-        "UPDATE lifecycle_tickets SET consumed_at = COALESCE(consumed_at, ?2)
-         WHERE channel_id = ?1",
+        "UPDATE lifecycle_tickets SET consumed_at = ?2
+         WHERE channel_id = ?1 AND consumed_at IS NULL",
+        true,
+    )?;
+    let trim_jobs = update(
+        "UPDATE trim_jobs
+         SET phase = 'cancelled', outcome = 'cancelled', error_class = NULL,
+             completed_at = COALESCE(completed_at, ?2), updated_at = ?2
+         WHERE channel_id = ?1 AND phase NOT IN ('completed', 'cancelled')",
         true,
     )?;
     Ok(json!({
@@ -963,120 +1033,580 @@ fn revoke_all(
         "invitations": invitations,
         "uploads": uploads,
         "tickets": tickets,
+        "trim_jobs": trim_jobs,
     }))
 }
 
-fn insert_inventory(
+#[derive(Clone, Copy)]
+enum InventoryPage {
+    /// Only for tables with a single-column `(channel_id)` index whose B-tree
+    /// keys are ordered by `(channel_id, rowid)` (ARCH43-001 / 3SM43-001).
+    Rowid {
+        kind: &'static str,
+        table: &'static str,
+        item_expr: &'static str,
+        size_expr: &'static str,
+    },
+    IntKey {
+        kind: &'static str,
+        table: &'static str,
+        key_col: &'static str,
+        item_expr: &'static str,
+    },
+    TextKey {
+        kind: &'static str,
+        table: &'static str,
+        key_col: &'static str,
+        size_expr: &'static str,
+    },
+    /// Keyset cursor on a `(channel_id, col)` index (implicitly ordered by
+    /// `(channel_id, col, rowid)` in SQLite).
+    TextRowid {
+        kind: &'static str,
+        table: &'static str,
+        col: &'static str,
+        item_expr: &'static str,
+        size_expr: &'static str,
+    },
+    /// Keyset cursor on a `(channel_id, col_a, col_b)` index (implicitly
+    /// ordered by `(channel_id, col_a, col_b, rowid)` in SQLite).
+    PairTextRowid {
+        kind: &'static str,
+        table: &'static str,
+        col_a: &'static str,
+        col_b: &'static str,
+        item_expr: &'static str,
+    },
+    PairTextInt {
+        kind: &'static str,
+        table: &'static str,
+        col_a: &'static str,
+        col_b: &'static str,
+        size_expr: &'static str,
+    },
+    PairTextText {
+        kind: &'static str,
+        table: &'static str,
+        col_a: &'static str,
+        col_b: &'static str,
+    },
+}
+
+const INVENTORY_TABLES: &[InventoryPage] = &[
+    InventoryPage::TextKey {
+        kind: "channel",
+        table: "channels",
+        key_col: "channel_id",
+        size_expr: "0",
+    },
+    InventoryPage::Rowid {
+        kind: "agent",
+        table: "channel_agents",
+        item_expr: "agent_id",
+        size_expr: "0",
+    },
+    InventoryPage::TextKey {
+        kind: "membership",
+        table: "channel_memberships",
+        key_col: "agent_id",
+        size_expr: "0",
+    },
+    InventoryPage::TextRowid {
+        kind: "invitation",
+        table: "invitations",
+        col: "state",
+        item_expr: "invite_id",
+        size_expr: "0",
+    },
+    InventoryPage::IntKey {
+        kind: "event",
+        table: "events",
+        key_col: "seq",
+        item_expr: "event_id",
+    },
+    InventoryPage::TextKey {
+        kind: "message",
+        table: "messages",
+        key_col: "message_id",
+        size_expr: "0",
+    },
+    InventoryPage::TextKey {
+        kind: "receipt",
+        table: "message_receipts",
+        key_col: "message_id",
+        size_expr: "0",
+    },
+    InventoryPage::PairTextInt {
+        kind: "attachment",
+        table: "message_attachments",
+        col_a: "message_id",
+        col_b: "attachment_index",
+        size_expr: "size_bytes",
+    },
+    InventoryPage::TextKey {
+        kind: "blob",
+        table: "blobs",
+        key_col: "blob_id",
+        size_expr: "size_bytes",
+    },
+    InventoryPage::TextRowid {
+        kind: "upload",
+        table: "uploads",
+        col: "state",
+        item_expr: "upload_id",
+        size_expr: "size_bytes",
+    },
+    InventoryPage::TextKey {
+        kind: "lease",
+        table: "coordinator_leases",
+        key_col: "lease_id",
+        size_expr: "0",
+    },
+    InventoryPage::PairTextText {
+        kind: "notice",
+        table: "notice_receipts",
+        col_a: "event_id",
+        col_b: "recipient_agent_id",
+    },
+    InventoryPage::TextKey {
+        kind: "coordinator",
+        table: "channel_coordinators",
+        key_col: "channel_id",
+        size_expr: "0",
+    },
+    InventoryPage::TextKey {
+        kind: "duty",
+        table: "named_duties",
+        key_col: "duty_id",
+        size_expr: "0",
+    },
+    InventoryPage::TextKey {
+        kind: "proposal",
+        table: "transfer_proposals",
+        key_col: "proposal_id",
+        size_expr: "0",
+    },
+    InventoryPage::TextKey {
+        kind: "preview",
+        table: "transition_previews",
+        key_col: "preview_id",
+        size_expr: "0",
+    },
+    InventoryPage::TextKey {
+        kind: "override",
+        table: "override_audit",
+        key_col: "override_id",
+        size_expr: "0",
+    },
+    InventoryPage::PairTextRowid {
+        kind: "ticket",
+        table: "lifecycle_tickets",
+        col_a: "actor_account_id",
+        col_b: "created_at",
+        item_expr: "ticket_id",
+    },
+];
+
+fn inventory_page_sql(page: InventoryPage) -> String {
+    match page {
+        InventoryPage::Rowid {
+            table,
+            item_expr,
+            size_expr,
+            ..
+        } => format!(
+            "SELECT rowid, {item_expr} AS item_id, {size_expr} AS size_bytes
+             FROM {table}
+             WHERE channel_id = ?1 AND rowid > ?2
+             ORDER BY rowid
+             LIMIT ?3"
+        ),
+        InventoryPage::IntKey {
+            table,
+            key_col,
+            item_expr,
+            ..
+        } => format!(
+            "SELECT {key_col}, {item_expr} AS item_id
+             FROM {table}
+             WHERE channel_id = ?1 AND {key_col} > ?2
+             ORDER BY {key_col}
+             LIMIT ?3"
+        ),
+        InventoryPage::TextKey {
+            table,
+            key_col,
+            size_expr,
+            ..
+        } => format!(
+            "SELECT {key_col}, {size_expr} AS size_bytes
+             FROM {table}
+             WHERE channel_id = ?1 AND {key_col} > ?2
+             ORDER BY {key_col}
+             LIMIT ?3"
+        ),
+        InventoryPage::TextRowid {
+            table,
+            col,
+            item_expr,
+            size_expr,
+            ..
+        } => format!(
+            "SELECT {col}, rowid, {item_expr} AS item_id, {size_expr} AS size_bytes
+             FROM {table}
+             WHERE channel_id = ?1 AND ({col}, rowid) > (?2, ?3)
+             ORDER BY {col}, rowid
+             LIMIT ?4"
+        ),
+        InventoryPage::PairTextRowid {
+            table,
+            col_a,
+            col_b,
+            item_expr,
+            ..
+        } => format!(
+            "SELECT {col_a}, {col_b}, rowid, {item_expr} AS item_id
+             FROM {table}
+             WHERE channel_id = ?1 AND ({col_a}, {col_b}, rowid) > (?2, ?3, ?4)
+             ORDER BY {col_a}, {col_b}, rowid
+             LIMIT ?5"
+        ),
+        InventoryPage::PairTextInt {
+            table,
+            col_a,
+            col_b,
+            size_expr,
+            ..
+        } => format!(
+            "SELECT {col_a}, {col_b}, {size_expr} AS size_bytes
+             FROM {table}
+             WHERE channel_id = ?1 AND ({col_a}, {col_b}) > (?2, ?3)
+             ORDER BY {col_a}, {col_b}
+             LIMIT ?4"
+        ),
+        InventoryPage::PairTextText {
+            table,
+            col_a,
+            col_b,
+            ..
+        } => format!(
+            "SELECT {col_a}, {col_b}
+             FROM {table}
+             WHERE channel_id = ?1 AND ({col_a}, {col_b}) > (?2, ?3)
+             ORDER BY {col_a}, {col_b}
+             LIMIT ?4"
+        ),
+    }
+}
+
+/// Populate `purge_inventory` in bounded `DELETE_BATCH` steps per writer
+/// transaction so purging a large channel never stalls the single writer
+/// (ARCH42-002 / ARCH43-001 / 3SM43-001). Returns `true` once every table is
+/// inventoried.
+fn insert_inventory_batch(
     transaction: &Transaction<'_>,
-    job_id: &str,
-    channel_id: &str,
+    job: &JobRow,
     now_text: &str,
-) -> Result<(), AuthError> {
-    let statements: &[(&str, &str)] = &[
-        (
-            "channel",
-            "SELECT channel_id AS item_id, 0 AS size_bytes FROM channels WHERE channel_id = ?2",
-        ),
-        (
-            "agent",
-            "SELECT agent_id AS item_id, 0 AS size_bytes FROM channel_agents WHERE channel_id = ?2",
-        ),
-        (
-            "membership",
-            "SELECT agent_id AS item_id, 0 AS size_bytes FROM channel_memberships WHERE channel_id = ?2",
-        ),
-        (
-            "invitation",
-            "SELECT invite_id AS item_id, 0 AS size_bytes FROM invitations WHERE channel_id = ?2",
-        ),
-        (
-            "event",
-            "SELECT event_id AS item_id, 0 AS size_bytes FROM events WHERE channel_id = ?2",
-        ),
-        (
-            "message",
-            "SELECT message_id AS item_id, 0 AS size_bytes FROM messages WHERE channel_id = ?2",
-        ),
-        (
-            "receipt",
-            "SELECT message_id AS item_id, 0 AS size_bytes FROM message_receipts WHERE channel_id = ?2",
-        ),
-        (
-            "attachment",
-            "SELECT message_id || ':' || attachment_index AS item_id, size_bytes FROM message_attachments WHERE channel_id = ?2",
-        ),
-        (
-            "blob",
-            "SELECT blob_id AS item_id, size_bytes FROM blobs WHERE channel_id = ?2",
-        ),
-        (
-            "upload",
-            "SELECT upload_id AS item_id, size_bytes FROM uploads WHERE channel_id = ?2",
-        ),
-        (
-            "lease",
-            "SELECT lease_id AS item_id, 0 AS size_bytes FROM coordinator_leases WHERE channel_id = ?2",
-        ),
-        (
-            "notice",
-            "SELECT event_id || ':' || recipient_agent_id AS item_id, 0 AS size_bytes FROM notice_receipts WHERE channel_id = ?2",
-        ),
-        (
-            "coordinator",
-            "SELECT channel_id AS item_id, 0 AS size_bytes FROM channel_coordinators WHERE channel_id = ?2",
-        ),
-        (
-            "duty",
-            "SELECT duty_id AS item_id, 0 AS size_bytes FROM named_duties WHERE channel_id = ?2",
-        ),
-        (
-            "proposal",
-            "SELECT proposal_id AS item_id, 0 AS size_bytes FROM transfer_proposals WHERE channel_id = ?2",
-        ),
-        (
-            "preview",
-            "SELECT preview_id AS item_id, 0 AS size_bytes FROM transition_previews WHERE channel_id = ?2",
-        ),
-        (
-            "override",
-            "SELECT override_id AS item_id, 0 AS size_bytes FROM override_audit WHERE channel_id = ?2",
-        ),
-        (
-            "ticket",
-            "SELECT ticket_id AS item_id, 0 AS size_bytes FROM lifecycle_tickets WHERE channel_id = ?2",
-        ),
-    ];
-    for (kind, select) in statements {
-        let sql = format!(
+) -> Result<bool, AuthError> {
+    let cp = checkpoint(&job.checkpoint_json);
+    let mut table_index = cp
+        .get("inventory_table")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let mut cursor_int = cp.get("inventory_int").and_then(Value::as_i64).unwrap_or(0);
+    let mut cursor_text = cp
+        .get("inventory_text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut cursor_text2 = cp
+        .get("inventory_text2")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut budget = DELETE_BATCH;
+
+    let mut insert = transaction
+        .prepare_cached(
             "INSERT OR IGNORE INTO purge_inventory
              (job_id, channel_id, item_kind, item_id, size_bytes, recorded_at)
-             SELECT ?1, ?2, '{kind}', item_id, size_bytes, ?3 FROM ({select})"
-        );
-        transaction
-            .execute(&sql, params![job_id, channel_id, now_text])
-            .map_err(|_| AuthError::Internal)?;
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .map_err(|_| AuthError::Internal)?;
+
+    while table_index < INVENTORY_TABLES.len() && budget > 0 {
+        let page = INVENTORY_TABLES[table_index];
+        let sql = inventory_page_sql(page);
+        let fetched = match page {
+            InventoryPage::Rowid { kind, .. } => {
+                let mut stmt = transaction.prepare(&sql).map_err(|_| AuthError::Internal)?;
+                let rows: Vec<(i64, String, i64)> = stmt
+                    .query_map(params![&job.channel_id, cursor_int, budget as i64], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .map_err(|_| AuthError::Internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| AuthError::Internal)?;
+                let count = rows.len();
+                for (rowid, item_id, size_bytes) in rows {
+                    insert
+                        .execute(params![
+                            &job.job_id,
+                            &job.channel_id,
+                            kind,
+                            item_id,
+                            size_bytes,
+                            now_text,
+                        ])
+                        .map_err(|_| AuthError::Internal)?;
+                    cursor_int = rowid;
+                }
+                count
+            }
+            InventoryPage::IntKey { kind, .. } => {
+                let mut stmt = transaction.prepare(&sql).map_err(|_| AuthError::Internal)?;
+                let rows: Vec<(i64, String)> = stmt
+                    .query_map(params![&job.channel_id, cursor_int, budget as i64], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .map_err(|_| AuthError::Internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| AuthError::Internal)?;
+                let count = rows.len();
+                for (key, item_id) in rows {
+                    insert
+                        .execute(params![
+                            &job.job_id,
+                            &job.channel_id,
+                            kind,
+                            item_id,
+                            0i64,
+                            now_text,
+                        ])
+                        .map_err(|_| AuthError::Internal)?;
+                    cursor_int = key;
+                }
+                count
+            }
+            InventoryPage::TextKey { kind, .. } => {
+                let mut stmt = transaction.prepare(&sql).map_err(|_| AuthError::Internal)?;
+                let rows: Vec<(String, i64)> = stmt
+                    .query_map(
+                        params![&job.channel_id, &cursor_text, budget as i64],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(|_| AuthError::Internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| AuthError::Internal)?;
+                let count = rows.len();
+                for (item_id, size_bytes) in rows {
+                    insert
+                        .execute(params![
+                            &job.job_id,
+                            &job.channel_id,
+                            kind,
+                            &item_id,
+                            size_bytes,
+                            now_text,
+                        ])
+                        .map_err(|_| AuthError::Internal)?;
+                    cursor_text = item_id;
+                }
+                count
+            }
+            InventoryPage::TextRowid { kind, .. } => {
+                let mut stmt = transaction.prepare(&sql).map_err(|_| AuthError::Internal)?;
+                let rows: Vec<(String, i64, String, i64)> = stmt
+                    .query_map(
+                        params![&job.channel_id, &cursor_text, cursor_int, budget as i64],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .map_err(|_| AuthError::Internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| AuthError::Internal)?;
+                let count = rows.len();
+                for (col_val, rowid, item_id, size_bytes) in rows {
+                    insert
+                        .execute(params![
+                            &job.job_id,
+                            &job.channel_id,
+                            kind,
+                            item_id,
+                            size_bytes,
+                            now_text,
+                        ])
+                        .map_err(|_| AuthError::Internal)?;
+                    cursor_text = col_val;
+                    cursor_int = rowid;
+                }
+                count
+            }
+            InventoryPage::PairTextRowid { kind, .. } => {
+                let mut stmt = transaction.prepare(&sql).map_err(|_| AuthError::Internal)?;
+                let rows: Vec<(String, String, i64, String)> = stmt
+                    .query_map(
+                        params![
+                            &job.channel_id,
+                            &cursor_text,
+                            &cursor_text2,
+                            cursor_int,
+                            budget as i64
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .map_err(|_| AuthError::Internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| AuthError::Internal)?;
+                let count = rows.len();
+                for (a, b, rowid, item_id) in rows {
+                    insert
+                        .execute(params![
+                            &job.job_id,
+                            &job.channel_id,
+                            kind,
+                            item_id,
+                            0i64,
+                            now_text,
+                        ])
+                        .map_err(|_| AuthError::Internal)?;
+                    cursor_text = a;
+                    cursor_text2 = b;
+                    cursor_int = rowid;
+                }
+                count
+            }
+            InventoryPage::PairTextInt { kind, .. } => {
+                let mut stmt = transaction.prepare(&sql).map_err(|_| AuthError::Internal)?;
+                let rows: Vec<(String, i64, i64)> = stmt
+                    .query_map(
+                        params![&job.channel_id, &cursor_text, cursor_int, budget as i64],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(|_| AuthError::Internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| AuthError::Internal)?;
+                let count = rows.len();
+                for (a, b, size_bytes) in rows {
+                    let item_id = format!("{a}:{b}");
+                    insert
+                        .execute(params![
+                            &job.job_id,
+                            &job.channel_id,
+                            kind,
+                            item_id,
+                            size_bytes,
+                            now_text,
+                        ])
+                        .map_err(|_| AuthError::Internal)?;
+                    cursor_text = a;
+                    cursor_int = b;
+                }
+                count
+            }
+            InventoryPage::PairTextText { kind, .. } => {
+                let mut stmt = transaction.prepare(&sql).map_err(|_| AuthError::Internal)?;
+                let rows: Vec<(String, String)> = stmt
+                    .query_map(
+                        params![&job.channel_id, &cursor_text, &cursor_text2, budget as i64],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(|_| AuthError::Internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| AuthError::Internal)?;
+                let count = rows.len();
+                for (a, b) in rows {
+                    let item_id = format!("{a}:{b}");
+                    insert
+                        .execute(params![
+                            &job.job_id,
+                            &job.channel_id,
+                            kind,
+                            item_id,
+                            0i64,
+                            now_text,
+                        ])
+                        .map_err(|_| AuthError::Internal)?;
+                    cursor_text = a;
+                    cursor_text2 = b;
+                }
+                count
+            }
+        };
+        if fetched < budget {
+            budget -= fetched;
+            table_index += 1;
+            cursor_int = 0;
+            cursor_text.clear();
+            cursor_text2.clear();
+        } else {
+            budget = 0;
+        }
     }
-    Ok(())
+
+    if table_index < INVENTORY_TABLES.len() {
+        update_job(
+            transaction,
+            &job.job_id,
+            "inventory",
+            &json!({
+                "phase": "inventory",
+                "inventory_table": table_index,
+                "inventory_int": cursor_int,
+                "inventory_text": cursor_text,
+                "inventory_text2": cursor_text2,
+            }),
+            now_text,
+        )?;
+        Ok(false)
+    } else {
+        Ok(true)
+    }
 }
+
+const DELETE_MESSAGES_THREAD_BATCH_SQL: &str = "DELETE FROM messages WHERE rowid IN
+     (SELECT rowid FROM messages
+      WHERE channel_id = ?1 AND thread_id = ?2
+      ORDER BY rowid DESC LIMIT ?3)";
 
 fn delete_batch(
     transaction: &Transaction<'_>,
     table: &str,
     channel_id: &str,
 ) -> Result<usize, AuthError> {
-    // `messages` reference their parent message, so a parent must never be
-    // deleted while a child still exists. A rowid-ordered batch could delete a
-    // parent before a child that falls into a later batch. A parent always
-    // exists before its child can be inserted, so the child's rowid is always
-    // larger; deleting the largest rowids first therefore peels the tree from
-    // its leaves inward without an extra scan.
-    let sql = if table == "messages" {
-        format!(
-            "DELETE FROM messages WHERE rowid IN
-             (SELECT rowid FROM messages WHERE channel_id = ?1
-              ORDER BY rowid DESC LIMIT {DELETE_BATCH})"
-        )
-    } else if table == "trim_items" {
+    // `messages` reference their parent message strictly within the same
+    // `(channel_id, thread_id)` (006_messages.sql). Peeling one thread at a
+    // time via `messages_by_thread(channel_id, thread_id)` (implicitly ordered
+    // by `(channel_id, thread_id, rowid)`) deletes leaves before parents in
+    // O(log N + k) with zero TEMP B-TREE sort (ARCH43-002 / 3SM43-002).
+    if table == "messages" {
+        let mut total = 0usize;
+        while total < DELETE_BATCH {
+            let Some(thread_id): Option<String> = transaction
+                .query_row(
+                    "SELECT thread_id FROM messages WHERE channel_id = ?1 LIMIT 1",
+                    params![channel_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| AuthError::Internal)?
+            else {
+                break;
+            };
+            let left = (DELETE_BATCH - total) as i64;
+            let deleted = transaction
+                .execute(
+                    DELETE_MESSAGES_THREAD_BATCH_SQL,
+                    params![channel_id, thread_id, left],
+                )
+                .map_err(|_| AuthError::Internal)?;
+            if deleted == 0 {
+                break;
+            }
+            total += deleted;
+        }
+        return Ok(total);
+    }
+    let sql = if table == "trim_items" {
         // `trim_items` carries no channel ID; its job does.
         format!(
             "DELETE FROM trim_items WHERE rowid IN
@@ -1092,6 +1622,26 @@ fn delete_batch(
     };
     transaction
         .execute(&sql, params![channel_id])
+        .map_err(|_| AuthError::Internal)
+}
+
+fn has_remaining(
+    transaction: &Transaction<'_>,
+    table: &str,
+    channel_id: &str,
+) -> Result<bool, AuthError> {
+    let sql = if table == "trim_items" {
+        "SELECT EXISTS(
+             SELECT 1 FROM trim_items i
+             JOIN trim_jobs j ON j.job_id = i.job_id
+             WHERE j.channel_id = ?1
+         )"
+        .to_owned()
+    } else {
+        format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE channel_id = ?1)")
+    };
+    transaction
+        .query_row(&sql, params![channel_id], |row| row.get(0))
         .map_err(|_| AuthError::Internal)
 }
 
@@ -1135,10 +1685,17 @@ fn advance_deleting(
             channel_id: job.channel_id.clone(),
         });
     }
-    let deleted = delete_batch(transaction, table, &job.channel_id)?;
+    // These records go in the transaction that writes the tombstone.
+    let kept = table == RETIREMENTS;
+    let deleted = if kept {
+        0
+    } else {
+        delete_batch(transaction, table, &job.channel_id)?
+    };
     let total = value.get("deleted").and_then(Value::as_i64).unwrap_or(0) + deleted as i64;
-    let left = remaining(transaction, table, &job.channel_id)?;
-    let (next, phase) = if left > 0 {
+    let has_more =
+        !kept && deleted == DELETE_BATCH && has_remaining(transaction, table, &job.channel_id)?;
+    let (next, phase) = if has_more {
         (table.to_owned(), "deleting")
     } else {
         match next_table(table) {
@@ -1165,6 +1722,9 @@ fn advance_deleting(
 fn count_live_rows(transaction: &Transaction<'_>, channel_id: &str) -> Result<i64, AuthError> {
     let mut total = 0;
     for table in DELETE_TABLES {
+        if *table == RETIREMENTS {
+            continue;
+        }
         total += remaining(transaction, table, channel_id)?;
     }
     Ok(total)
@@ -1176,8 +1736,36 @@ fn verify(
     now_text: &str,
 ) -> Result<PurgeStepAction, AuthError> {
     let value = checkpoint(&job.checkpoint_json);
+    let existing_audit_id = value
+        .get("tombstone_audit_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    // Once the first verifying step passed all live-row/file checks and wrote
+    // `channel_tombstones` + cached inventory totals, intermediate retirement-
+    // draining chunks skip re-running `count_live_rows` and full
+    // `purge_inventory` aggregation (ARCH43-002 / 3SM43-002).
+    if let Some(audit_id) = existing_audit_id.as_deref() {
+        let deleted = delete_batch(transaction, RETIREMENTS, &job.channel_id)?;
+        if deleted == DELETE_BATCH && has_remaining(transaction, RETIREMENTS, &job.channel_id)? {
+            update_job(
+                transaction,
+                &job.job_id,
+                "verifying",
+                &json!({
+                    "phase": "verifying",
+                    "tombstone_audit_id": audit_id,
+                }),
+                now_text,
+            )?;
+            return Ok(PurgeStepAction::Continue);
+        }
+    }
     let observed = value.get("observed").cloned().unwrap_or_else(|| json!({}));
-    let live_rows = count_live_rows(transaction, &job.channel_id)?;
+    let live_rows = if existing_audit_id.is_some() {
+        0
+    } else {
+        count_live_rows(transaction, &job.channel_id)?
+    };
     let staged_bytes = observed
         .get("staged_bytes")
         .and_then(Value::as_i64)
@@ -1219,14 +1807,21 @@ fn verify(
     let sqlite_free_pages: i64 = transaction
         .pragma_query_value(None, "freelist_count", |row| row.get(0))
         .map_err(|_| AuthError::Internal)?;
-    let inventory: (i64, i64) = transaction
-        .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)
-             FROM purge_inventory WHERE job_id = ?1",
-            params![&job.job_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|_| AuthError::Internal)?;
+    let cached_inventory = value
+        .get("inventory_count")
+        .and_then(Value::as_i64)
+        .zip(value.get("inventory_bytes").and_then(Value::as_i64));
+    let inventory: (i64, i64) = match cached_inventory {
+        Some(cached) if existing_audit_id.is_some() => cached,
+        _ => transaction
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)
+                 FROM purge_inventory WHERE job_id = ?1",
+                params![&job.job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| AuthError::Internal)?,
+    };
     let report = json!({
         "live_rows": live_rows,
         "staged_bytes": staged_bytes,
@@ -1250,7 +1845,7 @@ fn verify(
     if report_text.len() > 8192 {
         return Err(AuthError::Internal);
     }
-    if live_rows != 0 || staged_bytes != 0 || payload_files != 0 {
+    if existing_audit_id.is_none() && (live_rows != 0 || staged_bytes != 0 || payload_files != 0) {
         // Keep the original checkpoint fields (archived_at, purge_requested_at,
         // observations) so a retry can still write an accurate tombstone. The
         // resume must fix what failed: leftover rows restart at the first
@@ -1286,40 +1881,70 @@ fn verify(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .unwrap_or_else(|| job.created_at.clone());
-    let audit_id = Uuid::new_v4().to_string();
-    transaction
-        .execute(
-            "INSERT INTO lifecycle_audit
-             (audit_id, channel_id, actor_account_id, action, ticket_id,
-              preview_revision, generation, detail_json, created_at)
-             VALUES (?1, ?2, ?3, 'purge_complete', NULL, 0, ?4, ?5, ?6)",
-            params![
-                audit_id,
-                &job.channel_id,
-                &job.actor_account_id,
-                job.generation,
-                json!({"job_id": job.job_id, "inventory_count": inventory.0}).to_string(),
-                now_text
-            ],
+    // Write the tombstone and purge_complete audit row once before chunked
+    // `message_retirements` cleanup so deletion-export continuity holds across
+    // every bounded `DELETE_BATCH` step (ARCH42-002). If an authoritative
+    // tombstone already exists (e.g. from deletion-log reconciliation), do not
+    // overwrite it or append a duplicate `purge_complete` audit row (3SM51-001).
+    let existing_tombstone: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM channel_tombstones WHERE channel_id = ?1)",
+            params![&job.channel_id],
+            |row| row.get(0),
         )
         .map_err(|_| AuthError::Internal)?;
-    transaction
-        .execute(
-            "INSERT OR REPLACE INTO channel_tombstones
-             (channel_id, org_id, generation, archived_at, purge_requested_at,
-              purged_at, outcome, audit_ref)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'removed', ?7)",
-            params![
-                &job.channel_id,
-                &job.org_id,
-                job.generation,
-                archived_at,
-                purge_requested_at,
+    if existing_audit_id.is_none() && !existing_tombstone {
+        let audit_id = Uuid::new_v4().to_string();
+        transaction
+            .execute(
+                "INSERT INTO lifecycle_audit
+                 (audit_id, channel_id, actor_account_id, action, ticket_id,
+                  preview_revision, generation, detail_json, created_at)
+                 VALUES (?1, ?2, ?3, 'purge_complete', NULL, 0, ?4, ?5, ?6)",
+                params![
+                    audit_id,
+                    &job.channel_id,
+                    &job.actor_account_id,
+                    job.generation,
+                    json!({"job_id": job.job_id, "inventory_count": inventory.0}).to_string(),
+                    now_text
+                ],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        transaction
+            .execute(
+                "INSERT OR REPLACE INTO channel_tombstones
+                 (channel_id, org_id, generation, archived_at, purge_requested_at,
+                  purged_at, outcome, audit_ref)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'removed', ?7)",
+                params![
+                    &job.channel_id,
+                    &job.org_id,
+                    job.generation,
+                    archived_at,
+                    purge_requested_at,
+                    now_text,
+                    audit_id
+                ],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let deleted = delete_batch(transaction, RETIREMENTS, &job.channel_id)?;
+        if deleted == DELETE_BATCH && has_remaining(transaction, RETIREMENTS, &job.channel_id)? {
+            update_job(
+                transaction,
+                &job.job_id,
+                "verifying",
+                &json!({
+                    "phase": "verifying",
+                    "tombstone_audit_id": audit_id,
+                    "inventory_count": inventory.0,
+                    "inventory_bytes": inventory.1,
+                }),
                 now_text,
-                audit_id
-            ],
-        )
-        .map_err(|_| AuthError::Internal)?;
+            )?;
+            return Ok(PurgeStepAction::Continue);
+        }
+    }
     transaction
         .execute(
             "UPDATE purge_jobs
@@ -1344,12 +1969,80 @@ pub fn step(
     connection: &mut Connection,
     job_id: &str,
     now: SystemTime,
+    legal_hold: bool,
 ) -> Result<PurgeStepAction, AuthError> {
     let now_text = rfc3339_utc(now);
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     let job = load_job(&transaction, job_id)?;
+    // Defense-in-depth (3SM51-001): if an authoritative tombstone already
+    // exists for this channel (e.g. reconciled from a deletion log after
+    // restoring a backup captured mid-purge) and this job did not create it in
+    // chunked `verifying`, settle the stale job immediately without overwriting
+    // `channel_tombstones`, inserting a duplicate audit row, or stalling on
+    // `legal_hold`.
+    if job.phase != "completed"
+        && checkpoint(&job.checkpoint_json)
+            .get("tombstone_audit_id")
+            .is_none()
+        && let Some(purged_at) = transaction
+            .query_row(
+                "SELECT purged_at FROM channel_tombstones WHERE channel_id = ?1",
+                params![&job.channel_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| AuthError::Internal)?
+    {
+        let reconciled_report = json!({
+            "live_rows": 0,
+            "staged_bytes": 0,
+            "payload_files": 0,
+            "open_file_handles": 0,
+            "snapshots": "unknown",
+            "off_host_backups": "unknown",
+            "reconciled": true,
+        })
+        .to_string();
+        transaction
+            .execute(
+                "UPDATE purge_jobs
+                 SET phase = 'completed', outcome = 'removed', error_class = NULL,
+                     report_json = ?2, completed_at = ?3, updated_at = ?3,
+                     checkpoint_json = ?4
+                 WHERE job_id = ?1",
+                params![
+                    job_id,
+                    reconciled_report,
+                    purged_at,
+                    json!({"phase": "completed", "reconciled": true}).to_string()
+                ],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(PurgeStepAction::Completed);
+    }
+    // From `rescanning` on nothing is left that a hold could keep.
+    let doing = match job.phase.as_str() {
+        "failed" => checkpoint_phase(&job.checkpoint_json).unwrap_or_default(),
+        phase => phase.to_owned(),
+    };
+    let waits = checkpoint(&job.checkpoint_json).get("waiting_on") == Some(&json!(LEGAL_HOLD));
+    let holds = legal_hold
+        && matches!(
+            doing.as_str(),
+            "requested" | "revoking" | "draining" | "inventory" | "deleting"
+        );
+    if holds != waits {
+        let waiting_on = holds.then_some(LEGAL_HOLD);
+        let update = json!({"waiting_on": waiting_on});
+        update_job(&transaction, job_id, &job.phase, &update, &now_text)?;
+    }
+    if holds {
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(PurgeStepAction::Held);
+    }
     let action = match job.phase.as_str() {
         "completed" => PurgeStepAction::Completed,
         "failed" => {
@@ -1402,18 +2095,19 @@ pub fn step(
             channel_id: job.channel_id.clone(),
         },
         "inventory" => {
-            insert_inventory(&transaction, job_id, &job.channel_id, &now_text)?;
-            update_job(
-                &transaction,
-                job_id,
-                "deleting",
-                &json!({
-                    "phase": "deleting",
-                    "table": DELETE_TABLES[0],
-                    "deleted": 0,
-                }),
-                &now_text,
-            )?;
+            if insert_inventory_batch(&transaction, &job, &now_text)? {
+                update_job(
+                    &transaction,
+                    job_id,
+                    "deleting",
+                    &json!({
+                        "phase": "deleting",
+                        "table": DELETE_TABLES[0],
+                        "deleted": 0,
+                    }),
+                    &now_text,
+                )?;
+            }
             PurgeStepAction::Continue
         }
         "deleting" => advance_deleting(&transaction, &job, &now_text)?,
@@ -1452,7 +2146,8 @@ pub fn drain_clear(
     Ok(())
 }
 
-/// Record what the drain is waiting on so job status reports it honestly.
+/// Record what the drain, or the deletion of the files, is waiting on, so job
+/// status reports it honestly.
 pub fn drain_wait(
     connection: &mut Connection,
     job_id: &str,
@@ -1467,20 +2162,21 @@ pub fn drain_wait(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     let job = load_job(&transaction, job_id)?;
-    if job.phase == "draining" {
-        update_job(
-            &transaction,
-            job_id,
-            "draining",
-            &json!({
-                "phase": "draining",
-                "waiting_on": waiting_on,
-                "held_backups": held_backups,
-                "held_backup_latest": held_backup_latest,
-                "open_streams": open_streams,
-            }),
-            &now_text,
-        )?;
+    let update = json!({
+        "phase": job.phase,
+        "waiting_on": waiting_on,
+        "held_backups": held_backups,
+        "held_backup_latest": held_backup_latest,
+        "open_streams": open_streams,
+    });
+    let known = checkpoint(&job.checkpoint_json);
+    let news = update.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .any(|(key, value)| known.get(key) != Some(value))
+    });
+    if news && matches!(job.phase.as_str(), "draining" | "deleting") {
+        update_job(&transaction, job_id, &job.phase, &update, &now_text)?;
     }
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(())
@@ -1592,6 +2288,65 @@ pub fn fail(
     Ok(())
 }
 
+/// Compare one restored deletion record with what this copy knows, before any
+/// record deletes something. A record that names another organisation's channel,
+/// or puts a message in a thread it does not belong to, is contradictory: acting
+/// on it would delete history nobody asked to remove. A message this copy never
+/// held is fine, because it may have been sent after the backup.
+pub fn check_deletion(
+    connection: &Connection,
+    record: &crate::backup::DeletionRecord,
+) -> Result<(), AuthError> {
+    use crate::backup::DeletionRecord::{ChannelPurge, MessageRetired};
+    let (ChannelPurge {
+        channel_id, org_id, ..
+    }
+    | MessageRetired {
+        channel_id, org_id, ..
+    }) = record;
+    let one = |sql: &str, values: &[&str]| -> Result<Option<String>, AuthError> {
+        connection
+            .query_row(sql, rusqlite::params_from_iter(values), |row| row.get(0))
+            .optional()
+            .map_err(|_| AuthError::Internal)
+    };
+    let mut known = vec![
+        (
+            one(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                &[channel_id],
+            )?,
+            org_id,
+        ),
+        (
+            one(
+                "SELECT org_id FROM channel_tombstones WHERE channel_id = ?1",
+                &[channel_id],
+            )?,
+            org_id,
+        ),
+    ];
+    if let MessageRetired {
+        message_id,
+        thread_id,
+        ..
+    } = record
+    {
+        for table in ["messages", "message_retirements"] {
+            let sql =
+                format!("SELECT thread_id FROM {table} WHERE channel_id = ?1 AND message_id = ?2");
+            known.push((one(&sql, &[channel_id, message_id])?, thread_id));
+        }
+    }
+    if known
+        .iter()
+        .any(|(found, named)| found.as_ref().is_some_and(|found| found != *named))
+    {
+        return Err(AuthError::Internal);
+    }
+    Ok(())
+}
+
 /// Apply one restored deletion record before the server serves anything
 /// (F-042, S7-R9; F-047). A `ChannelPurge` reuses the F-041 delete routine
 /// without a purge job or inventory; a `MessageRetired` deletes the retired
@@ -1603,6 +2358,7 @@ pub fn reconcile_deletion(
     data_dir: &Path,
     record: &crate::backup::DeletionRecord,
 ) -> Result<(), AuthError> {
+    check_deletion(connection, record)?;
     match record {
         crate::backup::DeletionRecord::ChannelPurge {
             channel_id,
@@ -1705,6 +2461,21 @@ fn reconcile_channel_purge(
             }
         }
     }
+    // `message_retirements` has no foreign key to `channels` and is kept across
+    // `advance_deleting` until `verify` finishes chunked retirement cleanup
+    // (ARCH42-002 / 4SS43-001). Always drain remaining `message_retirements`
+    // rows even when `channels` is already gone so backup restoration never
+    // fails startup with `deletions_invalid`.
+    loop {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AuthError::Internal)?;
+        let deleted = delete_batch(&transaction, RETIREMENTS, channel_id)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        if deleted == 0 {
+            break;
+        }
+    }
     delete_channel_files(data_dir, channel_id)?;
     let (staged, files) = scan_channel_files(data_dir, channel_id)?;
     if staged != 0 || files != 0 {
@@ -1714,7 +2485,7 @@ fn reconcile_channel_purge(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     for table in DELETE_TABLES {
-        if remaining(&transaction, table, channel_id)? != 0 {
+        if has_remaining(&transaction, table, channel_id)? {
             return Err(AuthError::Internal);
         }
     }
@@ -1732,6 +2503,38 @@ fn reconcile_channel_purge(
                 purge_requested_at,
                 purged_at,
                 audit_ref
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    // Settle any pre-backup non-completed `purge_jobs` rows for this channel so
+    // `purge::worker` does not resume them after restore and overwrite the
+    // authoritative tombstone or stall under `legal_hold` (3SM51-001).
+    let reconciled_report = json!({
+        "live_rows": 0,
+        "staged_bytes": 0,
+        "payload_files": 0,
+        "open_file_handles": 0,
+        "snapshots": "unknown",
+        "off_host_backups": "unknown",
+        "reconciled": true,
+    })
+    .to_string();
+    transaction
+        .execute(
+            "UPDATE purge_jobs
+             SET phase = 'completed',
+                 outcome = 'removed',
+                 error_class = NULL,
+                 report_json = ?2,
+                 completed_at = ?3,
+                 updated_at = ?3,
+                 checkpoint_json = ?4
+             WHERE channel_id = ?1 AND phase <> 'completed'",
+            params![
+                channel_id,
+                reconciled_report,
+                purged_at,
+                json!({"phase": "completed", "reconciled": true}).to_string()
             ],
         )
         .map_err(|_| AuthError::Internal)?;
@@ -1753,33 +2556,43 @@ fn reconcile_channel_purge(
 /// belongs to a retired message through its completed upload and has no
 /// committed attachment reference. The `reclaiming` delete trigger permits
 /// exactly this set.
+const RESTORED_RECLAIMABLE_BLOBS_SQL: &str = "SELECT b.blob_id
+             FROM uploads u INDEXED BY uploads_retired_pending
+             JOIN blobs b ON b.channel_id = u.channel_id AND b.blob_id = u.blob_id
+             JOIN message_retirements r ON r.channel_id = u.channel_id
+                                       AND r.message_id = u.message_id
+             WHERE u.channel_id = ?1
+               AND u.state = 'complete'
+               AND u.retired_at IS NOT NULL
+               AND u.blob_id IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM message_attachments a
+                   WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id
+               )
+             ORDER BY u.upload_id LIMIT ?2";
+
 fn restored_reclaimable_blobs(
     transaction: &Transaction<'_>,
     channel_id: &str,
     limit: usize,
 ) -> Result<Vec<String>, AuthError> {
     let mut statement = transaction
-        .prepare(
-            "SELECT DISTINCT b.blob_id
-             FROM blobs b
-             JOIN uploads u ON u.channel_id = b.channel_id AND u.blob_id = b.blob_id
-             JOIN message_retirements r ON r.channel_id = u.channel_id
-                                       AND r.message_id = u.message_id
-             WHERE b.channel_id = ?1
-               AND NOT EXISTS (
-                   SELECT 1 FROM message_attachments a
-                   WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id
-               )
-             ORDER BY b.blob_id LIMIT ?2",
-        )
+        .prepare(RESTORED_RECLAIMABLE_BLOBS_SQL)
         .map_err(|_| AuthError::Internal)?;
     let rows = statement
         .query_map(params![channel_id, limit as i64], |row| {
             row.get::<_, String>(0)
         })
         .map_err(|_| AuthError::Internal)?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|_| AuthError::Internal)
+    let mut seen = std::collections::BTreeSet::new();
+    let mut blobs = Vec::new();
+    for row in rows {
+        let blob_id = row.map_err(|_| AuthError::Internal)?;
+        if seen.insert(blob_id.clone()) {
+            blobs.push(blob_id);
+        }
+    }
+    Ok(blobs)
 }
 
 /// Resolve a restored database that already carries an active trim job. A
@@ -1843,9 +2656,9 @@ fn reconcile_message_retired(
     record_job_id: &str,
 ) -> Result<(), AuthError> {
     if retention_revision < 1
-        || Uuid::parse_str(message_id).is_err()
-        || Uuid::parse_str(thread_id).is_err()
-        || Uuid::parse_str(record_job_id).is_err()
+        || !is_uuid(message_id)
+        || !is_uuid(thread_id)
+        || !is_uuid(record_job_id)
     {
         return Err(AuthError::Internal);
     }
@@ -1898,63 +2711,80 @@ fn reconcile_message_retired(
             params![synthetic_job_id, thread_id],
         )
         .map_err(|_| AuthError::Internal)?;
-    // FK-safe order: effects, claims, the root's work assignment, attachments,
-    // then replies before the root (the trim routine's order).
-    transaction
-        .execute(
-            "DELETE FROM claim_effects
-             WHERE channel_id = ?1 AND message_id IN (
-                 SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2
-             )",
-            params![channel_id, thread_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    transaction
-        .execute(
-            "DELETE FROM claims
-             WHERE channel_id = ?1 AND message_id IN (
-                 SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2
-             )",
-            params![channel_id, thread_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    transaction
-        .execute(
-            "DELETE FROM work_assignments
-             WHERE channel_id = ?1 AND work_id IN (
-                 SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2
-             )",
-            params![channel_id, thread_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    transaction
-        .execute(
-            "DELETE FROM message_attachments
-             WHERE channel_id = ?1 AND message_id IN (
-                 SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2
-             )",
-            params![channel_id, thread_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    let message_ids: Vec<String> = {
-        let mut statement = transaction
-            .prepare(
-                "SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2 ORDER BY rowid DESC",
+    // FK-safe order: effects, claims, the root's work assignment, mark
+    // completed uploads retired (matching `retire_thread` so `uploads_retired_pending`
+    // indexes them without full-channel `blobs` scans — ARCH40-001), delete
+    // attachments, then replies before the root.
+    let message_ids = messages_of_thread(&transaction, channel_id, thread_id)?;
+    let mut retired_blobs = Vec::new();
+    {
+        let mut lookup = transaction
+            .prepare_cached(
+                "SELECT blob_id FROM message_attachments
+                 WHERE channel_id = ?1 AND message_id = ?2",
             )
             .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map(params![channel_id, thread_id], |row| {
-                row.get::<_, String>(0)
-            })
+        for local_message_id in &message_ids {
+            let rows = lookup
+                .query_map(params![channel_id, local_message_id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|_| AuthError::Internal)?;
+            for row in rows {
+                retired_blobs.push(row.map_err(|_| AuthError::Internal)?);
+            }
+        }
+    }
+    if !retired_blobs.is_empty() {
+        let mut mark_upload = transaction
+            .prepare_cached(
+                "UPDATE uploads
+                 SET retired_at = COALESCE(retired_at, ?3),
+                     name = 'deleted',
+                     sha256 = printf('%064d', 0)
+                 WHERE blob_id = ?1 AND channel_id = ?2 AND state = 'complete'",
+            )
             .map_err(|_| AuthError::Internal)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| AuthError::Internal)?
-    };
+        for blob_id in &retired_blobs {
+            mark_upload
+                .execute(params![blob_id, channel_id, retired_at])
+                .map_err(|_| AuthError::Internal)?;
+        }
+    }
+    // Also stamp any completed upload keyed directly by message_id in case its
+    // message_attachments row was already removed before this restore replay.
+    // The partial index `uploads_by_channel_message` (schema 22) keeps each
+    // lookup bounded to O(log U) instead of scanning all channel uploads
+    // (ARCH41-002).
+    {
+        let mut mark_by_message = transaction
+            .prepare_cached(
+                "UPDATE uploads
+                 SET retired_at = COALESCE(retired_at, ?3),
+                     name = 'deleted',
+                     sha256 = printf('%064d', 0)
+                 WHERE channel_id = ?1 AND message_id = ?2
+                   AND state = 'complete' AND retired_at IS NULL
+                   AND message_id IS NOT NULL",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        for local_message_id in &message_ids {
+            mark_by_message
+                .execute(params![channel_id, local_message_id, retired_at])
+                .map_err(|_| AuthError::Internal)?;
+        }
+        mark_by_message
+            .execute(params![channel_id, message_id, retired_at])
+            .map_err(|_| AuthError::Internal)?;
+    }
+    for sql in [
+        "DELETE FROM claim_effects WHERE channel_id = ?1 AND message_id = ?2",
+        "DELETE FROM claims WHERE channel_id = ?1 AND message_id = ?2",
+        "DELETE FROM work_assignments WHERE channel_id = ?1 AND work_id = ?2",
+        "DELETE FROM message_attachments WHERE channel_id = ?1 AND message_id = ?2",
+    ] {
+        delete_for_messages(&transaction, sql, channel_id, &message_ids)?;
+    }
     for local_message_id in &message_ids {
         transaction
             .execute(
@@ -2059,7 +2889,8 @@ fn reconcile_message_retired(
         for blob_id in &blobs {
             transaction
                 .execute(
-                    "UPDATE uploads SET state = 'expired', blob_id = NULL
+                    "UPDATE uploads SET state = 'expired', blob_id = NULL,
+                         name = 'deleted', sha256 = printf('%064d', 0)
                      WHERE channel_id = ?1 AND blob_id = ?2",
                     params![channel_id, blob_id],
                 )
@@ -2127,8 +2958,18 @@ pub fn delete_channel_rows(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     revoke_all(&transaction, channel_id, &now_text)?;
-    insert_inventory(&transaction, job_id, channel_id, &now_text)?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
+    loop {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AuthError::Internal)?;
+        let job = load_job(&transaction, job_id)?;
+        let done = insert_inventory_batch(&transaction, &job, &now_text)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        if done {
+            break;
+        }
+    }
     // Finish one table before starting the next so a child table is always
     // empty before its parent loses rows. One batch per transaction keeps the
     // writer bounded (S5-R3); `messages` deletes leaves first inside a batch.
@@ -2164,19 +3005,29 @@ pub fn delete_channel_files(
     Ok(report)
 }
 
+/// What the filesystem says, or `None` only when nothing is there. Not being
+/// able to look is an error: it must never count as proof of removal.
+fn unless_absent<T>(result: std::io::Result<T>) -> Result<Option<T>, AuthError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(AuthError::Internal),
+    }
+}
+
 fn collect_and_remove(directory: &Path, report: &mut PurgeFileReport) -> Result<(), AuthError> {
-    let Ok(metadata) = std::fs::symlink_metadata(directory) else {
+    let Some(metadata) = unless_absent(std::fs::symlink_metadata(directory))? else {
         return Ok(());
     };
     if !metadata.is_dir() {
-        return Ok(());
+        return Err(AuthError::Internal);
     }
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Some(entries) = unless_absent(std::fs::read_dir(directory))? else {
         return Ok(());
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+    for entry in entries {
+        let path = entry.map_err(|_| AuthError::Internal)?.path();
+        let Some(metadata) = unless_absent(std::fs::symlink_metadata(&path))? else {
             continue;
         };
         if metadata.is_dir() {
@@ -2186,7 +3037,7 @@ fn collect_and_remove(directory: &Path, report: &mut PurgeFileReport) -> Result<
             report.deleted_bytes += metadata.len() as i64;
         }
     }
-    std::fs::remove_dir_all(directory).map_err(|_| AuthError::Internal)?;
+    unless_absent(std::fs::remove_dir_all(directory))?;
     Ok(())
 }
 
@@ -2198,23 +3049,7 @@ pub fn scan_channel_files(data_dir: &Path, channel_id: &str) -> Result<(i64, i64
         crate::server::uploads::stage_dir(data_dir, channel_id),
         crate::server::uploads::blob_dir(data_dir, channel_id),
     ] {
-        let Ok(metadata) = std::fs::symlink_metadata(&directory) else {
-            continue;
-        };
-        if !metadata.is_dir() {
-            continue;
-        }
-        if let Ok(entries) = std::fs::read_dir(&directory) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if metadata.is_file() {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
+        // Whatever this cannot remove is counted, or reported as unknown, below.
         let _ = std::fs::remove_dir_all(&directory);
     }
     // Count what remains after the cleanup attempt, so a file that could not
@@ -2230,51 +3065,50 @@ pub fn scan_channel_files(data_dir: &Path, channel_id: &str) -> Result<(i64, i64
     Ok((staged_bytes, payload_files))
 }
 
+/// Count everything below `directory` that is not itself a directory.
 fn count_files(directory: &Path, bytes: &mut i64, files: &mut i64) -> Result<(), AuthError> {
-    let Ok(metadata) = std::fs::symlink_metadata(directory) else {
+    let Some(metadata) = unless_absent(std::fs::symlink_metadata(directory))? else {
         return Ok(());
     };
     if !metadata.is_dir() {
+        *bytes += metadata.len() as i64;
+        *files += 1;
         return Ok(());
     }
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Some(entries) = unless_absent(std::fs::read_dir(directory))? else {
         return Ok(());
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if metadata.is_dir() {
-            count_files(&path, bytes, files)?;
-        } else if metadata.is_file() {
-            *bytes += metadata.len() as i64;
-            *files += 1;
-        }
+    for entry in entries {
+        count_files(
+            &entry.map_err(|_| AuthError::Internal)?.path(),
+            bytes,
+            files,
+        )?;
     }
     Ok(())
 }
 
-/// Count the channel's staged and payload files that still exist. Called after
-/// a failed file step so the failure report never claims zero removal.
-pub fn remaining_channel_files(data_dir: &Path, channel_id: &str) -> (i64, i64) {
+/// Count the channel's staged and payload files that still exist, or `None`
+/// when they could not all be seen. Called after a failed file step so the
+/// failure report never claims zero removal.
+pub fn remaining_channel_files(data_dir: &Path, channel_id: &str) -> Option<(i64, i64)> {
     let mut staged_bytes = 0;
     let mut payload_files = 0;
     for directory in [
         crate::server::uploads::stage_dir(data_dir, channel_id),
         crate::server::uploads::blob_dir(data_dir, channel_id),
     ] {
-        let _ = count_files(&directory, &mut staged_bytes, &mut payload_files);
+        count_files(&directory, &mut staged_bytes, &mut payload_files).ok()?;
     }
-    (staged_bytes, payload_files)
+    Some((staged_bytes, payload_files))
 }
 
 /// The content-free report recorded when a step cannot finish. It counts only
 /// what was observed; `live_rows` stays null when it was not read, and the
 /// snapshot and off-host state stay explicitly unknown.
 fn failure_report(
-    staged_bytes: i64,
-    payload_files: i64,
+    staged_bytes: Option<i64>,
+    payload_files: Option<i64>,
     open_file_handles: i64,
     held_backups: i64,
     held_backup_latest: Option<&str>,
@@ -2313,42 +3147,17 @@ pub(crate) fn sweep_checkpoint(data_dir: &Path) -> Option<String> {
 /// The maintenance lease state a drain waits on. Only lease IDs and expiry
 /// timestamps are used.
 pub fn lease_state(data_dir: &Path, now_seconds: i64) -> (i64, Option<String>) {
-    let directory = data_dir.join(crate::server::uploads::MAINTENANCE_DIR);
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return (0, None);
-    };
-    let mut count = 0;
-    let mut latest: Option<String> = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !name.starts_with(crate::server::uploads::LEASE_PREFIX) || !name.ends_with(".json") {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        let Some(expires_at) = value.get("expires_at").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(expires) = crate::server::sessions::parse_rfc3339_seconds(expires_at) else {
-            continue;
-        };
-        if expires > now_seconds {
-            count += 1;
-            latest = Some(match latest {
-                Some(current) if current.as_str() >= expires_at => current,
-                _ => expires_at.to_owned(),
-            });
-        }
+    match crate::server::uploads::active_leases(data_dir, now_seconds) {
+        Ok(leases) => (
+            leases.len() as i64,
+            leases.into_iter().map(|(_, expires_at)| expires_at).max(),
+        ),
+        Err(_) => LEASES_UNKNOWN,
     }
-    (count, latest)
 }
+
+/// One backup is assumed while nobody can say, since what it reads must stay.
+pub const LEASES_UNKNOWN: (i64, Option<String>) = (1, None);
 
 /// WAL bytes for the honest residual report. A missing sidecar is zero.
 pub fn wal_bytes(database: &Path) -> i64 {
@@ -2382,14 +3191,18 @@ pub fn purge_phrase(channel_name: &str, channel_id: &str) -> String {
     format!("PURGE {} {}", channel_name, &channel_id[..8])
 }
 
-/// Pending job IDs on a read connection, including `failed` jobs that resume
-/// at startup. Only IDs leave the database.
-fn pending_jobs(database: &Path, include_failed: bool) -> Result<Vec<String>, AuthError> {
-    let connection = crate::server::db::open_reader(database).map_err(|_| AuthError::Internal)?;
+/// Pending job IDs on a read connection. `failed` jobs and those that a legal
+/// hold stopped are only looked at again when the worker starts or is asked. Only IDs leave the database.
+fn pending_jobs_on(
+    connection: &Connection,
+    include_failed: bool,
+) -> Result<Vec<String>, AuthError> {
     let mut statement = connection
         .prepare(
             "SELECT job_id FROM purge_jobs
-             WHERE phase <> 'completed' AND (?1 OR phase <> 'failed')
+             WHERE phase <> 'completed'
+               AND (?1 OR (phase <> 'failed'
+                   AND checkpoint_json NOT LIKE '%\"waiting_on\":\"legal_hold\"%'))
              ORDER BY created_at, job_id",
         )
         .map_err(|_| AuthError::Internal)?;
@@ -2400,10 +3213,35 @@ fn pending_jobs(database: &Path, include_failed: bool) -> Result<Vec<String>, Au
         .collect()
 }
 
-/// The channel ID of one job, read on a read connection so the worker can count
-/// residual files after a step error. Only the ID leaves the database.
-fn job_channel(database: &Path, job_id: &str) -> Option<String> {
-    let connection = crate::server::db::open_reader(database).ok()?;
+#[cfg(test)]
+fn pending_jobs(database: &Path, include_failed: bool) -> Result<Vec<String>, AuthError> {
+    let connection = crate::server::db::open_reader(database).map_err(|_| AuthError::Internal)?;
+    pending_jobs_on(&connection, include_failed)
+}
+
+async fn list_pending(
+    state: &crate::server::AppState,
+    database: &Path,
+    include_failed: bool,
+) -> Result<Vec<String>, AuthError> {
+    if let Some(runtime) = state.auth() {
+        return runtime
+            .read(move |connection| pending_jobs_on(connection, include_failed))
+            .await;
+    }
+    let database = database.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let connection =
+            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        pending_jobs_on(&connection, include_failed)
+    })
+    .await
+    .map_err(|_| AuthError::Internal)?
+}
+
+/// The channel ID of one job, read on a pooled read connection so the worker
+/// can count residual files after a step error. Only the ID leaves the database.
+fn job_channel_on(connection: &Connection, job_id: &str) -> Result<Option<String>, AuthError> {
     connection
         .query_row(
             "SELECT channel_id FROM purge_jobs WHERE job_id = ?1",
@@ -2411,8 +3249,7 @@ fn job_channel(database: &Path, job_id: &str) -> Option<String> {
             |row| row.get::<_, String>(0),
         )
         .optional()
-        .ok()
-        .flatten()
+        .map_err(|_| AuthError::Internal)
 }
 
 /// Observe the residual state for a failure report on a blocking task. No file
@@ -2428,7 +3265,8 @@ async fn observe_failure(
     let database_path = database.to_path_buf();
     let channel = channel_id.to_owned();
     let observed = tokio::task::spawn_blocking(move || {
-        let (staged_bytes, payload_files) = remaining_channel_files(&directory, &channel);
+        // Null when the files could not be seen: unknown is not zero.
+        let (staged_bytes, payload_files) = remaining_channel_files(&directory, &channel).unzip();
         let (held_backups, held_backup_latest) = lease_state(&directory, now_seconds);
         let wal = wal_bytes(&database_path);
         let sweep = sweep_checkpoint(&directory);
@@ -2442,7 +3280,7 @@ async fn observe_failure(
         )
     })
     .await
-    .unwrap_or((0, 0, 0, None, 0, None));
+    .unwrap_or((None, None, 0, None, 0, None));
     let (staged_bytes, payload_files, held_backups, held_backup_latest, wal, sweep) = observed;
     failure_report(
         staged_bytes,
@@ -2465,7 +3303,24 @@ async fn record_failure(
     job_id: &str,
     error_class: &str,
 ) {
-    let Some(channel_id) = job_channel(database, job_id) else {
+    let found = if let Some(runtime) = state.auth() {
+        let id = job_id.to_owned();
+        runtime
+            .read(move |connection| job_channel_on(connection, &id))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        let (path, id) = (database.to_path_buf(), job_id.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let connection = crate::server::db::open_reader(&path).ok()?;
+            job_channel_on(&connection, &id).ok().flatten()
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let Some(channel_id) = found else {
         tracing::warn!(
             job_id = %job_id,
             code = error_class,
@@ -2487,11 +3342,73 @@ async fn record_failure(
     }
 }
 
-async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Path, job_id: &str) {
+#[derive(Clone, PartialEq, Eq)]
+struct DrainSnapshot {
+    channel_id: String,
+    waiting_on: String,
+    leases: i64,
+    latest: Option<String>,
+    streams: i64,
+}
+
+type DrainCache = std::sync::Mutex<std::collections::HashMap<String, DrainSnapshot>>;
+
+async fn run_job(
+    state: &crate::server::AppState,
+    database: &Path,
+    data_dir: &Path,
+    job_id: &str,
+    drain_cache: &DrainCache,
+) {
     let Some(runtime) = state.auth() else {
         return;
     };
     let writer = runtime.writer.clone();
+    // If this job was already waiting on a drain, check leases and active
+    // downloads off the writer first so unchanged waits send zero writer ops.
+    let cached = drain_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(job_id)
+        .cloned();
+    if let Some(previous) = cached {
+        let now_seconds = crate::server::sessions::epoch_seconds(state.clock().now());
+        let directory = data_dir.to_path_buf();
+        let leases = tokio::task::spawn_blocking(move || lease_state(&directory, now_seconds))
+            .await
+            .unwrap_or(LEASES_UNKNOWN);
+        let streams = state.downloads().count(&previous.channel_id) as i64;
+        if leases.0 > 0 || streams > 0 {
+            let waiting_on = if leases.0 > 0 { "backup" } else { "streams" }.to_owned();
+            let current = DrainSnapshot {
+                channel_id: previous.channel_id.clone(),
+                waiting_on: waiting_on.clone(),
+                leases: leases.0,
+                latest: leases.1.clone(),
+                streams,
+            };
+            if current != previous
+                && let Ok(receiver) = writer.try_purge_drain_wait(
+                    job_id.to_owned(),
+                    waiting_on,
+                    leases.0,
+                    leases.1,
+                    streams,
+                )
+                && matches!(receiver.await, Ok(Ok(())))
+            {
+                drain_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(job_id.to_owned(), current);
+            }
+            return;
+        }
+        drain_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(job_id);
+    }
     loop {
         let receiver = match writer.try_purge_step(job_id.to_owned()) {
             Ok(receiver) => receiver,
@@ -2500,6 +3417,10 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
         let action = match receiver.await {
             Ok(Ok(action)) => action,
             Ok(Err(error)) => {
+                drain_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(job_id);
                 tracing::warn!(job_id = %job_id, code = error.code(), "purge job step failed");
                 record_failure(state, &writer, database, data_dir, job_id, "step_failed").await;
                 return;
@@ -2515,7 +3436,7 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
                 let leases =
                     tokio::task::spawn_blocking(move || lease_state(&directory, now_seconds))
                         .await
-                        .unwrap_or((0, None));
+                        .unwrap_or(LEASES_UNKNOWN);
                 let streams = state.downloads().count(&channel_id);
                 if leases.0 == 0 && streams == 0 {
                     if let Ok(receiver) = writer.try_purge_drain_clear(job_id.to_owned())
@@ -2524,21 +3445,64 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
                         return;
                     }
                 } else {
-                    let waiting_on = if leases.0 > 0 { "backup" } else { "streams" };
+                    let waiting_on = if leases.0 > 0 { "backup" } else { "streams" }.to_owned();
+                    let snapshot = DrainSnapshot {
+                        channel_id: channel_id.clone(),
+                        waiting_on: waiting_on.clone(),
+                        leases: leases.0,
+                        latest: leases.1.clone(),
+                        streams: streams as i64,
+                    };
                     if let Ok(receiver) = writer.try_purge_drain_wait(
                         job_id.to_owned(),
-                        waiting_on.to_owned(),
+                        waiting_on,
                         leases.0,
-                        leases.1.clone(),
+                        leases.1,
                         streams as i64,
-                    ) && !matches!(receiver.await, Ok(Ok(())))
+                    ) && matches!(receiver.await, Ok(Ok(())))
                     {
-                        return;
+                        drain_cache
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(job_id.to_owned(), snapshot);
                     }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    // Yield so settle_jobs advances independent pending purges
+                    // instead of head-of-line blocking behind this drain.
+                    return;
                 }
             }
             PurgeStepAction::DeleteFiles { channel_id } => {
+                // A backup may have started after the drain. What it has read
+                // still names these files.
+                let now_seconds = crate::server::sessions::epoch_seconds(state.clock().now());
+                let directory = data_dir.to_path_buf();
+                let (held_backups, latest) =
+                    tokio::task::spawn_blocking(move || lease_state(&directory, now_seconds))
+                        .await
+                        .unwrap_or(LEASES_UNKNOWN);
+                if held_backups > 0 {
+                    let snapshot = DrainSnapshot {
+                        channel_id: channel_id.clone(),
+                        waiting_on: "backup".to_owned(),
+                        leases: held_backups,
+                        latest: latest.clone(),
+                        streams: 0,
+                    };
+                    if let Ok(receiver) = writer.try_purge_drain_wait(
+                        job_id.to_owned(),
+                        "backup".to_owned(),
+                        held_backups,
+                        latest,
+                        0,
+                    ) && matches!(receiver.await, Ok(Ok(())))
+                    {
+                        drain_cache
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(job_id.to_owned(), snapshot);
+                    }
+                    return;
+                }
                 let directory = data_dir.to_path_buf();
                 let outcome = tokio::task::spawn_blocking(move || {
                     delete_channel_files(&directory, &channel_id)
@@ -2585,18 +3549,25 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
                 let now = state.clock().now();
                 let now_seconds = crate::server::sessions::epoch_seconds(now);
                 let directory = data_dir.to_path_buf();
-                let (held_backups, held_backup_latest) =
-                    tokio::task::spawn_blocking(move || lease_state(&directory, now_seconds))
-                        .await
-                        .unwrap_or((0, None));
+                let path = database.to_path_buf();
+                let ((held_backups, held_backup_latest), wal, sweep) =
+                    tokio::task::spawn_blocking(move || {
+                        (
+                            lease_state(&directory, now_seconds),
+                            wal_bytes(&path),
+                            sweep_checkpoint(&directory),
+                        )
+                    })
+                    .await
+                    .unwrap_or_default();
                 let report = PurgeScanReport {
                     staged_bytes,
                     payload_files,
                     open_file_handles: state.downloads().count(&channel_id) as i64,
                     held_backups,
                     held_backup_latest,
-                    wal_bytes: wal_bytes(database),
-                    sweep_checkpoint: sweep_checkpoint(data_dir),
+                    wal_bytes: wal,
+                    sweep_checkpoint: sweep,
                 };
                 if let Ok(receiver) = writer.try_purge_scan_done(job_id.to_owned(), report)
                     && !matches!(receiver.await, Ok(Ok(())))
@@ -2604,8 +3575,48 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
                     return;
                 }
             }
-            PurgeStepAction::Completed | PurgeStepAction::Failed => return,
+            PurgeStepAction::Completed | PurgeStepAction::Failed | PurgeStepAction::Held => {
+                drain_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(job_id);
+                return;
+            }
         }
+    }
+}
+
+/// How long to wait after the list of jobs could not be read.
+const LIST_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 5_000 });
+
+/// Run every unfinished job until none is left. Nobody else wakes the worker for
+/// a job that stands, so a list that cannot be read is read again. A failed job
+/// is tried once.
+pub(crate) async fn settle_jobs<Listing, Running>(
+    kind: &'static str,
+    list: impl Fn(bool) -> Listing,
+    run: impl Fn(String) -> Running,
+) where
+    Listing: Future<Output = Result<Vec<String>, AuthError>>,
+    Running: Future<Output = ()>,
+{
+    let mut first = true;
+    loop {
+        let Ok(jobs) = list(first).await else {
+            tracing::warn!(kind, "the worker could not list its jobs and tries again");
+            tokio::time::sleep(LIST_AGAIN).await;
+            continue;
+        };
+        if jobs.is_empty() {
+            return;
+        }
+        if !first {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        for job_id in jobs {
+            run(job_id).await;
+        }
+        first = false;
     }
 }
 
@@ -2617,34 +3628,26 @@ pub async fn worker(
     database: std::path::PathBuf,
     data_dir: std::path::PathBuf,
 ) {
+    let drain_cache = DrainCache::default();
     loop {
         state.purge_notify().notified().await;
         // At startup and after a new request, retry a failed job once from its
         // checkpoint. If it fails again, leave it for the next restart instead
         // of spinning on the same verification failure.
-        let mut include_failed = true;
-        loop {
-            let jobs = match pending_jobs(&database, include_failed) {
-                Ok(jobs) => jobs,
-                Err(_) => {
-                    tracing::warn!("purge worker could not list pending jobs");
-                    break;
-                }
-            };
-            if jobs.is_empty() {
-                break;
-            }
-            for job_id in &jobs {
-                run_job(&state, &database, &data_dir, job_id).await;
-            }
-            include_failed = false;
-            match pending_jobs(&database, false) {
-                Ok(remaining) if !remaining.is_empty() => {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-                _ => break,
-            }
-        }
+        settle_jobs(
+            "purge",
+            |include_failed| list_pending(&state, &database, include_failed),
+            |job_id| {
+                let (state, database, data_dir, drain_cache) =
+                    (&state, &database, &data_dir, &drain_cache);
+                async move { run_job(state, database, data_dir, &job_id, drain_cache).await }
+            },
+        )
+        .await;
+        drain_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 }
 
@@ -2654,6 +3657,34 @@ mod tests {
     use crate::server::config::LifecycleConfig;
     use crate::server::test_support::{fixture_channel, migrated_connection};
     use rusqlite::params;
+
+    #[tokio::test]
+    async fn a_list_that_cannot_be_read_is_read_again() {
+        // What each reading finds, the last one first.
+        let lists = std::cell::RefCell::new(vec![
+            Ok(vec![]),
+            Err(AuthError::Internal),
+            Ok(vec!["second".to_owned()]),
+            Err(AuthError::Internal),
+        ]);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ran = std::cell::RefCell::new(Vec::new());
+        settle_jobs(
+            "synthetic",
+            |include_failed| {
+                asked.borrow_mut().push(include_failed);
+                std::future::ready(lists.borrow_mut().pop().expect("a list"))
+            },
+            |job_id| {
+                ran.borrow_mut().push(job_id);
+                std::future::ready(())
+            },
+        )
+        .await;
+        assert_eq!(*ran.borrow(), ["second"]);
+        // Failed jobs are still tried once after the first list was lost.
+        assert_eq!(*asked.borrow(), [true, true, false, false]);
+    }
 
     fn account(connection: &Connection, org_id: &str) -> String {
         let account = Uuid::new_v4().to_string();
@@ -2759,7 +3790,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_approver_must_be_a_different_active_human_admin() {
+    fn only_an_active_human_administrator_can_be_the_second_approver() {
         let connection = migrated_connection();
         let org = Uuid::new_v4().to_string();
         connection
@@ -2892,10 +3923,10 @@ mod step_tests {
             .unwrap();
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         assert!(matches!(
-            step(&mut connection, &job, now).unwrap(),
+            step(&mut connection, &job, now, false).unwrap(),
             PurgeStepAction::Continue
         ));
-        let action = step(&mut connection, &job, now).expect("revoking step");
+        let action = step(&mut connection, &job, now, false).expect("revoking step");
         assert!(
             matches!(action, PurgeStepAction::Drain { .. }),
             "{action:?}"
@@ -3076,6 +4107,31 @@ mod reference_tests {
                 params![job, channel, org, account],
             )
             .unwrap();
+        let approval = |connection: &Connection| {
+            connection
+                .execute(
+                    "INSERT INTO approvals
+                     (approval_id, org_id, account_id, channel_id, action, digest, summary_json,
+                      created_at, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, 'purge', ?5, '{\"channel\":\"infra\"}',
+                             '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z')",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        org,
+                        account,
+                        channel,
+                        "a".repeat(64)
+                    ],
+                )
+                .unwrap();
+        };
+        // Nobody can approve anything for the channel once its deletion began.
+        approval(&connection);
+        let transaction = connection.transaction().unwrap();
+        revoke_all(&transaction, &channel, "2026-01-01T00:00:00Z").expect("revoke");
+        transaction.commit().unwrap();
+        assert_eq!(channel_rows(&connection, "approvals", &channel), 0);
+        approval(&connection);
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         delete_channel_rows(&mut connection, &channel, &job, now).expect("deletion");
         for table in DELETE_TABLES {
@@ -3085,6 +4141,7 @@ mod reference_tests {
                 "{table} must be empty"
             );
         }
+        assert!(DELETE_TABLES.contains(&"approvals"));
     }
 
     #[test]
@@ -3418,7 +4475,7 @@ mod failure_tests {
             r#"{"phase":"deleting","table":"files","deleted":0}"#,
             "{}",
         );
-        let report = failure_report(19, 1, 0, 0, None, 0, None);
+        let report = failure_report(Some(19), Some(1), 0, 0, None, 0, None);
         fail(&mut connection, &job, "file_delete_failed", &report, now()).expect("record");
 
         let (phase, checkpoint, outcome, error_class, completed_at, report_json) =
@@ -3438,11 +4495,11 @@ mod failure_tests {
 
         // The resume repeats the file step instead of skipping it.
         assert!(matches!(
-            step(&mut connection, &job, now()).expect("resume"),
+            step(&mut connection, &job, now(), false).expect("resume"),
             PurgeStepAction::Continue
         ));
         assert!(matches!(
-            step(&mut connection, &job, now()).expect("file step"),
+            step(&mut connection, &job, now(), false).expect("file step"),
             PurgeStepAction::DeleteFiles { .. }
         ));
     }
@@ -3467,7 +4524,7 @@ mod failure_tests {
             "{}",
         );
 
-        let action = step(&mut connection, &job, now()).expect("verify");
+        let action = step(&mut connection, &job, now(), false).expect("verify");
         assert!(matches!(action, PurgeStepAction::Failed), "{action:?}");
         let (phase, checkpoint, _, error_class, _, report_json) = job_row(&connection, &job);
         assert_eq!(phase, "failed");
@@ -3481,11 +4538,11 @@ mod failure_tests {
         // A resume at `rescanning` would only rescan files and fail forever;
         // the recorded phase must delete the leftover rows.
         assert!(matches!(
-            step(&mut connection, &job, now()).expect("resume"),
+            step(&mut connection, &job, now(), false).expect("resume"),
             PurgeStepAction::Continue
         ));
         loop {
-            match step(&mut connection, &job, now()).expect("delete") {
+            match step(&mut connection, &job, now(), false).expect("delete") {
                 PurgeStepAction::DeleteFiles { .. } => break,
                 PurgeStepAction::Continue => {}
                 other => panic!("unexpected action {other:?}"),
@@ -3497,6 +4554,53 @@ mod failure_tests {
                 0,
                 "{table} must be empty"
             );
+        }
+    }
+
+    /// A deletion export can run between any two steps. Restoring a backup with
+    /// one that had neither record would bring deleted messages back.
+    #[test]
+    fn a_purge_always_leaves_proof_of_what_was_deleted() {
+        let mut connection = migrated_connection();
+        let channel = fixture_channel(&connection);
+        let job = job_for(
+            &connection,
+            &channel,
+            "deleting",
+            r#"{"phase":"deleting"}"#,
+            "{}",
+        );
+        connection
+            .execute(
+                "INSERT INTO message_retirements
+                 (channel_id, org_id, message_id, thread_id, job_id,
+                  retention_revision, retired_at)
+                 SELECT ?1, org_id, ?2, ?2, ?2, 1, '2026-01-01T00:00:00Z'
+                 FROM channels WHERE channel_id = ?1",
+                params![channel, Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        loop {
+            let action = step(&mut connection, &job, now(), false).expect("step");
+            let kept = channel_rows(&connection, RETIREMENTS, &channel);
+            let tombstones = channel_rows(&connection, "channel_tombstones", &channel);
+            assert_eq!((kept, tombstones), {
+                let done = matches!(action, PurgeStepAction::Completed);
+                (i64::from(!done), i64::from(done))
+            });
+            match action {
+                PurgeStepAction::Continue => {}
+                PurgeStepAction::DeleteFiles { .. } => {
+                    let report = PurgeFileReport::default();
+                    files_done(&mut connection, &job, &report, now()).unwrap();
+                }
+                PurgeStepAction::ScanFiles { .. } => {
+                    let report = PurgeScanReport::default();
+                    scan_done(&mut connection, &job, &report, now()).unwrap();
+                }
+                PurgeStepAction::Completed => break,
+                other => panic!("unexpected action {other:?}"),
+            }
         }
     }
 
@@ -3520,7 +4624,7 @@ mod failure_tests {
             )
             .unwrap();
 
-        let action = step(&mut connection, &job, now()).expect("verify");
+        let action = step(&mut connection, &job, now(), false).expect("verify");
         assert!(matches!(action, PurgeStepAction::Failed), "{action:?}");
         let (phase, checkpoint, _, error_class, _, report_json) = job_row(&connection, &job);
         assert_eq!(phase, "failed");
@@ -3531,7 +4635,7 @@ mod failure_tests {
         assert_eq!(report["live_rows"].as_i64(), Some(0));
         assert_eq!(report["payload_files"].as_i64(), Some(1));
         assert!(matches!(
-            step(&mut connection, &job, now()).expect("resume"),
+            step(&mut connection, &job, now(), false).expect("resume"),
             PurgeStepAction::ScanFiles { .. }
         ));
     }
@@ -3551,7 +4655,7 @@ mod failure_tests {
             &mut connection,
             &job,
             "step_failed",
-            &failure_report(0, 0, 0, 0, None, 0, None),
+            &failure_report(Some(0), Some(0), 0, 0, None, 0, None),
             now(),
         )
         .expect("record");
@@ -3563,7 +4667,7 @@ mod failure_tests {
         assert_eq!(checkpoint["phase"].as_str(), Some("revoking"));
 
         assert!(matches!(
-            step(&mut connection, &job, now()).expect("resume"),
+            step(&mut connection, &job, now(), false).expect("resume"),
             PurgeStepAction::Continue
         ));
         let resumed: String = connection
@@ -3584,9 +4688,58 @@ mod failure_tests {
             .unwrap();
         assert_eq!(report, "{}");
         assert!(matches!(
-            step(&mut connection, &job, now()).expect("revoke"),
+            step(&mut connection, &job, now(), false).expect("revoke"),
             PurgeStepAction::Drain { .. }
         ));
+    }
+
+    /// The hold may be set while a purge waits for a backup or has failed.
+    #[test]
+    fn a_legal_hold_stops_a_purge_that_was_already_requested() {
+        for (phase, resume, held) in [
+            ("requested", "requested", true),
+            ("draining", "draining", true),
+            ("deleting", "deleting", true),
+            ("failed", "deleting", true),
+            ("failed", "rescanning", false),
+            ("rescanning", "rescanning", false),
+        ] {
+            let mut connection = migrated_connection();
+            let channel = fixture_channel(&connection);
+            let checkpoint = json!({"phase": resume, "waiting_on": "backup"}).to_string();
+            let job = job_for(&connection, &channel, phase, &checkpoint, "{}");
+            let action = step(&mut connection, &job, now(), true).expect("step");
+            assert_eq!(matches!(action, PurgeStepAction::Held), held, "{phase}");
+            let stored = |connection: &Connection| {
+                let row: (String, String) = connection
+                    .query_row(
+                        "SELECT phase, checkpoint_json FROM purge_jobs WHERE job_id = ?1",
+                        params![job],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .expect("job");
+                (row.0, super::checkpoint(&row.1))
+            };
+            if !held {
+                continue;
+            }
+            let (after, checkpoint) = stored(&connection);
+            assert_eq!(after, phase);
+            assert_eq!(checkpoint["phase"].as_str(), Some(resume));
+            assert_eq!(checkpoint["waiting_on"].as_str(), Some("legal_hold"));
+            // The worker does not ask for it over and over.
+            let folder = tempfile::tempdir().expect("folder");
+            let file = folder.path().join("copy.sqlite3");
+            connection
+                .execute("VACUUM INTO ?1", [file.to_str()])
+                .expect("copy");
+            assert!(pending_jobs(&file, false).expect("jobs").is_empty());
+            assert_eq!(pending_jobs(&file, true).expect("jobs"), [job.as_str()]);
+            // Without the hold it goes on, and says so.
+            let action = step(&mut connection, &job, now(), false).expect("step");
+            assert!(!matches!(action, PurgeStepAction::Held), "{phase}");
+            assert!(stored(&connection).1["waiting_on"].is_null(), "{phase}");
+        }
     }
 
     #[test]
@@ -3610,7 +4763,7 @@ mod failure_tests {
             &mut connection,
             &job,
             "step_failed",
-            &failure_report(1, 1, 0, 0, None, 0, None),
+            &failure_report(Some(1), Some(1), 0, 0, None, 0, None),
             now(),
         )
         .expect("ignored");
@@ -3637,7 +4790,7 @@ mod failure_tests {
             &mut connection,
             &job,
             "synthetic subject that must not leak",
-            &failure_report(0, 0, 0, 0, None, 0, None),
+            &failure_report(Some(0), Some(0), 0, 0, None, 0, None),
             now(),
         )
         .expect("record");
@@ -4193,5 +5346,1416 @@ mod scan_tests {
                 .unwrap(),
             crate::server::retention::TrimStepAction::Failed
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_that_cannot_be_seen_are_never_reported_as_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        // The channel's own folder, then the folder above it.
+        for level in [0, 1] {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let channel = Uuid::new_v4().to_string();
+            let files = crate::server::uploads::blob_dir(directory.path(), &channel);
+            std::fs::create_dir_all(&files).expect("channel dir");
+            std::fs::write(files.join("kept.bin"), b"kept").expect("file");
+            let locked = files.ancestors().nth(level).expect("folder").to_path_buf();
+            mode(&locked, 0o000);
+            let removed = delete_channel_files(directory.path(), &channel);
+            let scanned = scan_channel_files(directory.path(), &channel);
+            let counted = remaining_channel_files(directory.path(), &channel);
+            mode(&locked, 0o700);
+            assert!(removed.is_err() && scanned.is_err(), "level {level}");
+            assert_eq!(counted, None, "unknown is not zero");
+            assert!(files.join("kept.bin").exists());
+            delete_channel_files(directory.path(), &channel).expect("after the repair");
+            assert_eq!(scan_channel_files(directory.path(), &channel), Ok((0, 0)));
+        }
+    }
+
+    #[test]
+    fn a_contradictory_deletion_record_deletes_nothing() {
+        let mut connection = migrated_connection();
+        let channel_id = fixture_channel(&connection);
+        let org_id: String = connection
+            .query_row("SELECT org_id FROM channels", [], |row| row.get(0))
+            .unwrap();
+        let agent = channel_agent(&connection, &channel_id, &org_id);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let [one, two, other] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+        for thread in [&one, &two] {
+            message_with_blob(
+                &connection,
+                directory.path(),
+                &channel_id,
+                &agent,
+                thread,
+                thread,
+            );
+        }
+        let record = |org: &str, message: &str, thread: &str| {
+            crate::backup::DeletionRecord::MessageRetired {
+                channel_id: channel_id.clone(),
+                org_id: org.to_owned(),
+                message_id: message.to_owned(),
+                thread_id: thread.to_owned(),
+                retention_revision: 1,
+                retired_at: "2026-01-01T00:00:00Z".to_owned(),
+                job_id: other.clone(),
+            }
+        };
+        let purge = crate::backup::DeletionRecord::ChannelPurge {
+            channel_id: channel_id.clone(),
+            org_id: other.clone(),
+            generation: 1,
+            archived_at: None,
+            purge_requested_at: "2026-01-01T00:00:00Z".to_owned(),
+            purged_at: "2026-01-01T00:00:00Z".to_owned(),
+            outcome: "removed".to_owned(),
+            audit_ref: other.clone(),
+        };
+        for wrong in [
+            record(&org_id, &one, &two),
+            record(&other, &one, &one),
+            purge,
+        ] {
+            assert!(reconcile_deletion(&mut connection, directory.path(), &wrong).is_err());
+            assert_eq!(count_rows(&connection, "messages", &channel_id), 2);
+        }
+        // A reply this copy never held belongs to a thread it does hold.
+        reconcile_deletion(
+            &mut connection,
+            directory.path(),
+            &record(&org_id, &other, &two),
+        )
+        .expect("a later reply");
+        assert_eq!(count_rows(&connection, "messages", &channel_id), 1);
+        // Applying it again is fine; moving the message to another thread is not.
+        let again = record(&org_id, &other, &two);
+        reconcile_deletion(&mut connection, directory.path(), &again).expect("again");
+        let moved = record(&org_id, &other, &one);
+        assert!(reconcile_deletion(&mut connection, directory.path(), &moved).is_err());
+        assert_eq!(count_rows(&connection, "messages", &channel_id), 1);
+    }
+
+    #[tokio::test]
+    async fn draining_purge_yields_immediately_and_caches_unchanged_drain() {
+        use crate::server::auth::DbAccessTokenReader;
+        use crate::server::db::{Readers, WRITER_QUEUE_CAPACITY, Writer};
+        use crate::server::test_support::{FixedClock, temp_database};
+        use crate::server::{AppState, AuthConfig, AuthRuntime};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let (directory, db_path, connection) = temp_database();
+        let channel_id = fixture_channel(&connection);
+        let org_id: String = connection
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .expect("org");
+        let admin_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', ?1, '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z')",
+                params![&admin_id],
+            )
+            .expect("admin");
+        let job_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO purge_jobs
+                 (job_id, channel_id, org_id, actor_account_id, generation, phase,
+                  created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'draining', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![&job_id, &channel_id, &org_id, &admin_id],
+            )
+            .expect("job");
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO channel_lifecycle
+                 (channel_id, phase, updated_at)
+                 VALUES (?1, 'purging', '2026-01-01T00:00:00Z')",
+                params![&channel_id],
+            )
+            .expect("lifecycle");
+        let clock = Arc::new(FixedClock::at(1_767_225_600));
+        let writer = Writer::start(
+            connection,
+            WRITER_QUEUE_CAPACITY,
+            Arc::new(AtomicBool::new(false)),
+            clock.clone(),
+            LifecycleConfig::default(),
+            None,
+        )
+        .expect("writer");
+        let readers = Readers::new(&db_path);
+        let reader = Arc::new(DbAccessTokenReader::new(readers.clone()));
+        let state = AppState::new(
+            "127.0.0.1:0".parse().unwrap(),
+            crate::server::migrate::SCHEMA_VERSION,
+            clock,
+        );
+        state.set_auth(AuthRuntime {
+            config: AuthConfig::default(),
+            writer: writer.client(),
+            reader,
+            database: db_path.clone(),
+            readers,
+            lifecycle: LifecycleConfig::default(),
+            public_origin: None,
+        });
+        let _download = state.downloads().begin(&channel_id);
+        let cache = DrainCache::default();
+        // While a download is open, run_job must yield immediately rather than
+        // blocking forever in an internal sleep loop.
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            run_job(&state, &db_path, directory.path(), &job_id, &cache),
+        )
+        .await
+        .expect("run_job must yield immediately while draining");
+        assert!(cache.lock().unwrap().contains_key(&job_id));
+        // Second call with unchanged download count skips the writer completely.
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            run_job(&state, &db_path, directory.path(), &job_id, &cache),
+        )
+        .await
+        .expect("cached drain check yields immediately");
+        writer.shutdown(Duration::from_secs(5)).expect("shutdown");
+    }
+
+    #[test]
+    fn cycle40_reconcile_message_retired_stamps_uploads_retired_at() {
+        // ARCH40-001: reconcile_message_retired must stamp uploads.retired_at
+        // and redact metadata so restored_reclaimable_blobs (driven from
+        // uploads_retired_pending) reclaims retired blobs without scanning blobs.
+        let mut connection = crate::server::test_support::migrated_connection();
+        let channel_id = crate::server::test_support::fixture_channel(&connection);
+        let org_id: String = connection
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let now = "2026-01-01T00:00:00Z";
+        let account_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let message_id = Uuid::new_v4().to_string();
+        let blob_id = Uuid::new_v4().to_string();
+        let upload_id = Uuid::new_v4().to_string();
+        let digest = "b".repeat(64);
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', 'sub-r', 'rita', ?2, ?2)",
+                params![&account_id, now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4)",
+                params![&agent_id, &channel_id, &account_id, now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, subject, body, requires_response, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, 'status', 's', 'b', 0, ?4)",
+                params![&channel_id, &message_id, &agent_id, now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
+                 VALUES (?1, ?2, 4, ?3, ?4)",
+                params![&blob_id, &channel_id, &digest, now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO uploads
+                 (upload_id, channel_id, sender_agent_id, generation, operation_id,
+                  message_id, manifest_index, name, size_bytes, sha256, state,
+                  durable_offset, blob_id, created_at, expires_at, completed_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'secret.txt', 4, ?6, 'complete',
+                         4, ?7, ?8, ?8, ?8)",
+                params![
+                    &upload_id,
+                    &channel_id,
+                    &agent_id,
+                    Uuid::new_v4().to_string(),
+                    &message_id,
+                    &digest,
+                    &blob_id,
+                    now
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, blob_id, name, size_bytes, sha256, created_at)
+                 VALUES (?1, ?2, 1, ?3, 'secret.txt', 4, ?4, ?5)",
+                params![&channel_id, &message_id, &blob_id, &digest, now],
+            )
+            .unwrap();
+        let path = crate::server::uploads::blob_path(dir.path(), &channel_id, &blob_id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"data").unwrap();
+
+        reconcile_message_retired(
+            &mut connection,
+            dir.path(),
+            &channel_id,
+            &org_id,
+            &message_id,
+            &message_id,
+            1,
+            now,
+            &Uuid::new_v4().to_string(),
+        )
+        .expect("reconcile_message_retired");
+
+        assert!(
+            !path.exists(),
+            "retired blob file must be deleted on restore"
+        );
+        let (state, blob_after, name, retired_at): (
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+        ) = connection
+            .query_row(
+                "SELECT state, blob_id, name, retired_at FROM uploads WHERE upload_id = ?1",
+                params![&upload_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "expired");
+        assert_eq!(blob_after, None);
+        assert_eq!(name, "deleted");
+        assert_eq!(retired_at.as_deref(), Some(now));
+        let blobs_left: i64 = connection
+            .query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(blobs_left, 0);
+    }
+
+    #[test]
+    fn cycle41_reconcile_message_retired_uses_channel_message_index() {
+        // ARCH41-002: mark_by_message in reconcile_message_retired must use
+        // partial index `uploads_by_channel_message` instead of scanning all
+        // completed uploads in the channel via `uploads_by_channel`.
+        let connection = migrated_connection();
+        let mut stmt = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 UPDATE uploads
+                 SET retired_at = COALESCE(retired_at, '2026-01-01T00:00:00Z'),
+                     name = 'deleted',
+                     sha256 = printf('%064d', 0)
+                 WHERE channel_id = 'c1' AND message_id = 'm1'
+                   AND state = 'complete' AND retired_at IS NULL
+                   AND message_id IS NOT NULL",
+            )
+            .unwrap();
+        let plan: String = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains("uploads_by_channel_message"),
+            "expected uploads_by_channel_message partial index, got: {plan}"
+        );
+        assert!(
+            !plan.contains("uploads_by_channel "),
+            "must not scan uploads_by_channel: {plan}"
+        );
+    }
+
+    #[test]
+    fn cycle42_purge_inventory_and_retirements_are_chunked() {
+        // ARCH42-002: inventory population and message_retirements deletion in
+        // verifying must advance in bounded DELETE_BATCH steps per writer
+        // transaction, writing channel_tombstones on the first verifying step
+        // so deletion-export continuity holds across all intermediate steps.
+        let mut connection = migrated_connection();
+        let org_id = Uuid::new_v4().to_string();
+        let account_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let job_id = Uuid::new_v4().to_string();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_760_000_000);
+        let now_text = rfc3339_utc(now);
+
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at) VALUES (?1, 'org', ?2)",
+                params![&org_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES (?1, 'local', 'sub', 'alice', ?2, ?2)",
+                params![&account_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, org_id, name, display_name, visibility, history_policy,
+                  created_by, state, head_seq, generation, created_at)
+                 VALUES (?1, ?2, 'ops', 'Ops', 'private', 'full', ?3, 'archived', 0, 1, ?4)",
+                params![&channel_id, &org_id, &account_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_lifecycle
+                 (channel_id, phase, archived_at, purge_started_at, updated_at)
+                 VALUES (?1, 'purging', ?2, ?2, ?2)
+                 ON CONFLICT(channel_id) DO UPDATE SET
+                   phase = 'purging', archived_at = ?2, purge_started_at = ?2, updated_at = ?2",
+                params![&channel_id, &now_text],
+            )
+            .unwrap();
+        // Seed 650 events (> DELETE_BATCH = 500) so inventory requires >1 step.
+        {
+            let tx = connection.transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO events
+                     (channel_id, seq, event_id, kind, actor_account_id, actor_device_id,
+                      actor_agent_id, actor_session_id, actor_username, actor_hostname,
+                      actor_agent_name, payload, created_at)
+                     VALUES (?1, ?2, ?3, 'channel_archived', ?4, 'dev', 'ag', 'sess',
+                             'alice', 'host', 'a1', '{}', ?5)",
+                )
+                .unwrap();
+            let mut bump = tx
+                .prepare("UPDATE channels SET head_seq = ?2 WHERE channel_id = ?1")
+                .unwrap();
+            for seq in 1..=650i64 {
+                stmt.execute(params![
+                    &channel_id,
+                    seq,
+                    Uuid::new_v4().to_string(),
+                    &account_id,
+                    &now_text
+                ])
+                .unwrap();
+                bump.execute(params![&channel_id, seq]).unwrap();
+            }
+            drop(bump);
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO purge_jobs
+                 (job_id, channel_id, org_id, actor_account_id, generation, phase,
+                  checkpoint_json, report_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'inventory', '{\"phase\":\"inventory\"}', '{}', ?5, ?5)",
+                params![&job_id, &channel_id, &org_id, &account_id, &now_text],
+            )
+            .unwrap();
+
+        let action1 = step(&mut connection, &job_id, now, false).unwrap();
+        assert_eq!(action1, PurgeStepAction::Continue);
+        let (phase1, inv1): (String, i64) = connection
+            .query_row(
+                "SELECT pj.phase, (SELECT COUNT(*) FROM purge_inventory WHERE job_id = pj.job_id)
+                 FROM purge_jobs pj WHERE pj.job_id = ?1",
+                params![&job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            phase1, "inventory",
+            "must stay in inventory after 500-row cap"
+        );
+        assert_eq!(inv1, DELETE_BATCH as i64);
+
+        let action2 = step(&mut connection, &job_id, now, false).unwrap();
+        assert_eq!(action2, PurgeStepAction::Continue);
+        let (phase2, inv2): (String, i64) = connection
+            .query_row(
+                "SELECT pj.phase, (SELECT COUNT(*) FROM purge_inventory WHERE job_id = pj.job_id)
+                 FROM purge_jobs pj WHERE pj.job_id = ?1",
+                params![&job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(phase2, "deleting");
+        assert_eq!(inv2, 651, "1 channel + 650 events");
+
+        // Now test chunked RETIREMENTS deletion during verifying with 650 rows.
+        // First clear all live rows for the channel via deleting steps.
+        while matches!(
+            step(&mut connection, &job_id, now, false).unwrap(),
+            PurgeStepAction::Continue
+        ) {}
+        {
+            let tx = connection.transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO message_retirements
+                     (channel_id, org_id, message_id, thread_id, job_id, retention_revision, retired_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                )
+                .unwrap();
+            let trim_job = Uuid::new_v4().to_string();
+            for _ in 0..650 {
+                let mid = Uuid::new_v4().to_string();
+                stmt.execute(params![
+                    &channel_id,
+                    &org_id,
+                    &mid,
+                    &mid,
+                    &trim_job,
+                    &now_text
+                ])
+                .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        connection
+            .execute(
+                "UPDATE purge_jobs
+                 SET phase = 'verifying',
+                     checkpoint_json = ?2
+                 WHERE job_id = ?1",
+                params![
+                    &job_id,
+                    json!({
+                        "phase": "verifying",
+                        "archived_at": now_text,
+                        "purge_requested_at": now_text,
+                        "observed": {
+                            "staged_bytes": 0,
+                            "payload_files": 0,
+                            "open_file_handles": 0,
+                            "held_backups": 0,
+                            "wal_bytes": 0
+                        }
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+
+        let v1 = step(&mut connection, &job_id, now, false).unwrap();
+        assert_eq!(
+            v1,
+            PurgeStepAction::Continue,
+            "first verifying step must bound retirements deletion to DELETE_BATCH"
+        );
+        let rem1: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM message_retirements WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rem1, 150);
+        let tombstones: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM channel_tombstones WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            tombstones, 1,
+            "tombstone must already exist while retirements are being deleted in chunks"
+        );
+
+        let v2 = step(&mut connection, &job_id, now, false).unwrap();
+        assert_eq!(v2, PurgeStepAction::Completed);
+        let rem2: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM message_retirements WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rem2, 0);
+        let audits: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM lifecycle_audit WHERE channel_id = ?1 AND action = 'purge_complete'",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            audits, 1,
+            "purge_complete audit row must be written exactly once across chunked verifying steps"
+        );
+    }
+
+    #[test]
+    fn cycle43_purge_query_plans_chunked_verify_and_reconcile() {
+        let mut connection = migrated_connection();
+
+        // 1. ARCH43-001 / 3SM43-001: every INVENTORY_TABLES query must use
+        //    SEARCH (no full table SCAN) and zero USE TEMP B-TREE FOR ORDER BY.
+        for page in INVENTORY_TABLES {
+            let sql = inventory_page_sql(*page);
+            let mut stmt = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let count = stmt.parameter_count();
+            let plan: Vec<String> = stmt
+                .query_map(
+                    rusqlite::params_from_iter(std::iter::repeat_n("x", count)),
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let joined = plan.join(" | ");
+            assert!(
+                !joined.contains("TEMP B-TREE"),
+                "inventory query must not use TEMP B-TREE: sql={sql}\nplan={joined}"
+            );
+            assert!(
+                !joined.contains("SCAN "),
+                "inventory query must not full-scan: sql={sql}\nplan={joined}"
+            );
+        }
+
+        // 2. ARCH43-002 / 3SM43-002: delete_batch("messages") query must
+        //    use messages_by_thread with zero TEMP B-TREE FOR ORDER BY.
+        {
+            let mut stmt = connection
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {DELETE_MESSAGES_THREAD_BATCH_SQL}"
+                ))
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map(params!["ch", "th", 500i64], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let joined = plan.join(" | ");
+            assert!(
+                !joined.contains("TEMP B-TREE"),
+                "delete_batch(messages) must not use TEMP B-TREE: {joined}"
+            );
+            assert!(
+                !joined.contains("SCAN "),
+                "delete_batch(messages) must not full-scan: {joined}"
+            );
+        }
+
+        // 3. ARCH43-001 functional check: > DELETE_BATCH blobs and uploads
+        //    across multiple states paginate cleanly with exact inventory count
+        //    and byte totals, and revoke_all leaves complete uploads untouched.
+        let org_id = Uuid::new_v4().to_string();
+        let account_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_000_000);
+        let now_text = rfc3339_utc(now);
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at) VALUES (?1, 'o43', ?2)",
+                params![&org_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', ?1, ?2, ?2)",
+                params![&account_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, org_id, name, display_name, visibility, history_policy,
+                  created_by, state, head_seq, generation, created_at)
+                 VALUES (?1, ?2, 'c43-purge', 'C43 Purge', 'private', 'full', ?3, 'archived', 0, 1, ?4)",
+                params![&channel_id, &org_id, &account_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_lifecycle (channel_id, phase, updated_at)
+                 VALUES (?1, 'purging', ?2)",
+                params![&channel_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_agents
+                 (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4)",
+                params![&agent_id, &channel_id, &account_id, &now_text],
+            )
+            .unwrap();
+        {
+            let tx = connection.transaction().unwrap();
+            let mut blob_stmt = tx
+                .prepare(
+                    "INSERT INTO blobs (channel_id, blob_id, sha256, size_bytes, created_at)
+                     VALUES (?1, ?2, ?3, 100, ?4)",
+                )
+                .unwrap();
+            let mut up_stmt = tx
+                .prepare(
+                    "INSERT INTO uploads
+                     (upload_id, channel_id, sender_agent_id, generation, operation_id,
+                      message_id, manifest_index, name, size_bytes, sha256, state, blob_id,
+                      created_at, expires_at)
+                     VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'f.bin', 100, ?6, ?7, ?8, ?9, ?9)",
+                )
+                .unwrap();
+            for i in 0..550usize {
+                let blob_id = Uuid::new_v4().to_string();
+                let up_id = Uuid::new_v4().to_string();
+                let op_id = Uuid::new_v4().to_string();
+                let msg_id = Uuid::new_v4().to_string();
+                let sha = format!("{i:064x}");
+                blob_stmt
+                    .execute(params![&channel_id, &blob_id, &sha, &now_text])
+                    .unwrap();
+                let state = if i % 2 == 0 { "complete" } else { "reserved" };
+                let up_blob = if state == "complete" {
+                    Some(blob_id.as_str())
+                } else {
+                    None
+                };
+                up_stmt
+                    .execute(params![
+                        &up_id,
+                        &channel_id,
+                        &agent_id,
+                        &op_id,
+                        &msg_id,
+                        &sha,
+                        state,
+                        up_blob,
+                        &now_text
+                    ])
+                    .unwrap();
+            }
+            drop(blob_stmt);
+            drop(up_stmt);
+            tx.commit().unwrap();
+        }
+        // ARCH43-002: revoke_all only cancels reserved/uploading uploads (275, not all 550).
+        {
+            let tx = connection.transaction().unwrap();
+            let counts = revoke_all(&tx, &channel_id, &now_text).unwrap();
+            assert_eq!(
+                counts["uploads"].as_u64(),
+                Some(275),
+                "revoke_all must only update reserved/uploading uploads, not complete ones"
+            );
+            tx.commit().unwrap();
+        }
+        let job_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO purge_jobs
+                 (job_id, channel_id, org_id, actor_account_id, generation, phase,
+                  checkpoint_json, report_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'inventory', '{\"phase\":\"inventory\"}', '{}', ?5, ?5)",
+                params![&job_id, &channel_id, &org_id, &account_id, &now_text],
+            )
+            .unwrap();
+        let mut steps = 0;
+        loop {
+            steps += 1;
+            let action = step(&mut connection, &job_id, now, false).unwrap();
+            assert_eq!(action, PurgeStepAction::Continue);
+            let phase: String = connection
+                .query_row(
+                    "SELECT phase FROM purge_jobs WHERE job_id = ?1",
+                    params![&job_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if phase == "deleting" {
+                break;
+            }
+            assert!(steps < 10, "inventory did not converge");
+        }
+        assert!(steps >= 3, "550 blobs + 550 uploads must take >= 3 batches");
+        let (inv_count, inv_bytes): (i64, i64) = connection
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)
+                 FROM purge_inventory WHERE job_id = ?1",
+                params![&job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(inv_count, 1 + 1 + 550 + 550);
+        assert_eq!(inv_bytes, (550 + 550) * 100);
+
+        // Drain all live rows so channels is gone, then seed 650 message_retirements.
+        while matches!(
+            step(&mut connection, &job_id, now, false).unwrap(),
+            PurgeStepAction::Continue
+        ) {}
+        let seed_retirements = |conn: &mut Connection, count: usize| {
+            let tx = conn.transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO message_retirements
+                     (channel_id, org_id, message_id, thread_id, job_id, retention_revision, retired_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                )
+                .unwrap();
+            let tj = Uuid::new_v4().to_string();
+            for _ in 0..count {
+                let mid = Uuid::new_v4().to_string();
+                stmt.execute(params![&channel_id, &org_id, &mid, &mid, &tj, &now_text])
+                    .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        };
+        seed_retirements(&mut connection, 650);
+
+        // 4. ARCH43-002 verify caching: first verifying step writes tombstone and
+        //    caches inventory_count/inventory_bytes in checkpoint_json; wiping
+        //    purge_inventory before step 2 proves step 2 uses cached totals.
+        connection
+            .execute(
+                "UPDATE purge_jobs SET phase = 'verifying', checkpoint_json = ?2 WHERE job_id = ?1",
+                params![
+                    &job_id,
+                    json!({
+                        "phase": "verifying",
+                        "archived_at": now_text,
+                        "purge_requested_at": now_text,
+                        "observed": {
+                            "staged_bytes": 0,
+                            "payload_files": 0,
+                            "open_file_handles": 0,
+                            "held_backups": 0,
+                            "wal_bytes": 0
+                        }
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            step(&mut connection, &job_id, now, false).unwrap(),
+            PurgeStepAction::Continue
+        );
+        // Delete purge_inventory rows; cached totals must survive into report_json!
+        connection
+            .execute(
+                "DELETE FROM purge_inventory WHERE job_id = ?1",
+                params![&job_id],
+            )
+            .unwrap();
+        assert_eq!(
+            step(&mut connection, &job_id, now, false).unwrap(),
+            PurgeStepAction::Completed
+        );
+        let report_str: String = connection
+            .query_row(
+                "SELECT report_json FROM purge_jobs WHERE job_id = ?1",
+                params![&job_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let report: Value = serde_json::from_str(&report_str).unwrap();
+        assert_eq!(
+            report["inventory"]["count"].as_i64(),
+            Some(inv_count),
+            "second verifying step must reuse cached inventory_count"
+        );
+        assert_eq!(
+            report["inventory"]["bytes"].as_i64(),
+            Some(inv_bytes),
+            "second verifying step must reuse cached inventory_bytes"
+        );
+
+        // 5. 4SS43-001: reconcile_deletion when channels row is already gone
+        //    but message_retirements still has 650 leftover rows (mid-verifying
+        //    or post-deleting backup window) must succeed and drain all rows.
+        let data_dir = tempfile::tempdir().unwrap();
+        seed_retirements(&mut connection, 650);
+        let record = crate::backup::DeletionRecord::ChannelPurge {
+            channel_id: channel_id.clone(),
+            org_id: org_id.clone(),
+            generation: 1,
+            archived_at: Some(now_text.clone()),
+            purge_requested_at: now_text.clone(),
+            purged_at: now_text.clone(),
+            outcome: "removed".to_owned(),
+            audit_ref: Uuid::new_v4().to_string(),
+        };
+        reconcile_deletion(&mut connection, data_dir.path(), &record).expect(
+            "reconcile_deletion must drain leftover message_retirements even without channels row",
+        );
+        let left: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM message_retirements WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn cycle44_restored_reclaimable_blobs_plan_and_dedup() {
+        let mut connection = migrated_connection();
+        let org_id = Uuid::new_v4().to_string();
+        let admin_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let now_text = rfc3339_utc(SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_000_500));
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at) VALUES (?1, 'o44', ?2)",
+                params![&org_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', 'sub44', ?2, ?2)",
+                params![&admin_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channels (channel_id, org_id, name, display_name, visibility,
+                                       history_policy, created_by, state, head_seq,
+                                       generation, created_at)
+                 VALUES (?1, ?2, 'ch44', 'ch44', 'private', 'full', ?3, 'open', 1, 1, ?4)",
+                params![&channel_id, &org_id, &admin_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_agents (channel_id, agent_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4)",
+                params![&channel_id, &agent_id, &admin_id, &now_text],
+            )
+            .unwrap();
+
+        // 1. 3SM44-001 / ARCH44-001: EXPLAIN QUERY PLAN for
+        //    RESTORED_RECLAIMABLE_BLOBS_SQL must use uploads_retired_pending
+        //    with zero TEMP B-TREE and zero table SCAN.
+        let mut stmt = connection
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {RESTORED_RECLAIMABLE_BLOBS_SQL}"
+            ))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params![&channel_id, 100i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("uploads_retired_pending"),
+            "expected uploads_retired_pending in plan: {joined}"
+        );
+        assert!(
+            !joined.contains("TEMP B-TREE"),
+            "restored_reclaimable_blobs must not use TEMP B-TREE: {joined}"
+        );
+        assert!(
+            !joined.contains("SCAN "),
+            "restored_reclaimable_blobs must not full-scan: {joined}"
+        );
+        drop(stmt);
+
+        // 2. Verify deduplication across duplicate completed uploads sharing
+        //    one blob and deterministic bounded limit.
+        let msg_id = Uuid::new_v4().to_string();
+        let job_id = Uuid::new_v4().to_string();
+        let blob_a = Uuid::new_v4().to_string();
+        let blob_b = Uuid::new_v4().to_string();
+        let hash_a = "a".repeat(64);
+        let hash_b = "b".repeat(64);
+        connection
+            .execute(
+                "INSERT INTO blobs(channel_id, blob_id, sha256, size_bytes, created_at)
+                 VALUES (?1, ?2, ?3, 128, ?4), (?1, ?5, ?6, 256, ?4)",
+                params![&channel_id, &blob_a, &hash_a, &now_text, &blob_b, &hash_b],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO trim_jobs(
+                    job_id, channel_id, org_id, source, actor_account_id,
+                    generation, retention_revision, cutoff, high_water_seq,
+                    eligible_digest, phase, checkpoint_json, counts_json,
+                    report_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 'restore', NULL, 1, 1, ?4, 1, ?5, 'reclaiming', '{}', '{}', '{}', ?4, ?4)",
+                params![&job_id, &channel_id, &org_id, &now_text, &"c".repeat(64)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message_retirements(
+                    channel_id, org_id, message_id, thread_id, job_id,
+                    retention_revision, retired_at
+                 ) VALUES (?1, ?2, ?3, ?3, ?4, 1, ?5)",
+                params![&channel_id, &org_id, &msg_id, &job_id, &now_text],
+            )
+            .unwrap();
+        let u1 = "00000000-0000-4000-8000-000000000001";
+        let u2 = "00000000-0000-4000-8000-000000000002";
+        let u3 = "00000000-0000-4000-8000-000000000003";
+        for (idx, (uid, blob, hash)) in [
+            (u1, &blob_a, &hash_a),
+            (u2, &blob_a, &hash_a),
+            (u3, &blob_b, &hash_b),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            connection
+                .execute(
+                    "INSERT INTO uploads(
+                        upload_id, channel_id, sender_agent_id, generation,
+                        operation_id, message_id, manifest_index, name,
+                        size_bytes, sha256, state, durable_offset, blob_id,
+                        created_at, expires_at, completed_at, retired_at
+                     ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, 'f.bin', 128, ?7, 'complete', 128, ?8, ?9, ?9, ?9, ?9)",
+                    params![
+                        uid,
+                        &channel_id,
+                        &agent_id,
+                        Uuid::new_v4().to_string(),
+                        &msg_id,
+                        idx as i64 + 1,
+                        hash,
+                        blob,
+                        &now_text
+                    ],
+                )
+                .unwrap();
+        }
+        let tx = connection.transaction().unwrap();
+        let blobs = restored_reclaimable_blobs(&tx, &channel_id, 10).unwrap();
+        assert_eq!(blobs, vec![blob_a, blob_b]);
+    }
+
+    #[test]
+    fn cycle50_trim_job_cannot_deadlock_channel_purge() {
+        // 3SM50-001: DELETE_TABLES must delete trim_items/trim_jobs before
+        // events and channels before channel_lifecycle; purge::request and
+        // purge::revoke_all must cancel non-terminal/resumable trim jobs; and
+        // retention trim_step/trim_files_done/trim_scan_done/trim_fail/trim_cancel
+        // must never append history_retired once channel_lifecycle is purging.
+        let trim_items_pos = DELETE_TABLES
+            .iter()
+            .position(|t| *t == "trim_items")
+            .unwrap();
+        let trim_jobs_pos = DELETE_TABLES
+            .iter()
+            .position(|t| *t == "trim_jobs")
+            .unwrap();
+        let events_pos = DELETE_TABLES.iter().position(|t| *t == "events").unwrap();
+        let channels_pos = DELETE_TABLES.iter().position(|t| *t == "channels").unwrap();
+        let lifecycle_pos = DELETE_TABLES
+            .iter()
+            .position(|t| *t == "channel_lifecycle")
+            .unwrap();
+        assert!(
+            trim_items_pos < events_pos && trim_jobs_pos < events_pos,
+            "trim_items and trim_jobs must be deleted before events"
+        );
+        assert!(
+            channels_pos < lifecycle_pos,
+            "channels must be deleted before channel_lifecycle so phase='purging' survives retries"
+        );
+
+        let mut connection = migrated_connection();
+        let org_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_770_000_000);
+        let now_text = rfc3339_utc(now);
+
+        connection
+            .execute(
+                "INSERT INTO organisations(org_id, name, created_at) VALUES (?1, 'Acme', ?2)",
+                params![&org_id, &now_text],
+            )
+            .unwrap();
+        let admin_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', ?1, ?2, ?2)",
+                params![&admin_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO org_memberships
+                 (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES (?1, ?2, 'admin', 'human', 'active', ?3, ?3)",
+                params![&org_id, &admin_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channels(channel_id, org_id, name, state, head_seq, generation, created_at)
+                 VALUES (?1, ?2, 'pilot', 'archived', 1, 1, ?3)",
+                params![&channel_id, &org_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_agents(agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4)",
+                params![&agent_id, &channel_id, &admin_id, &now_text],
+            )
+            .unwrap();
+        let device_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO devices(device_id, account_id, hostname_label, platform, created_at, updated_at, last_seen_at)
+                 VALUES (?1, ?2, 'host-1', 'linux', ?3, ?3, ?3)",
+                params![&device_id, &admin_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_memberships(channel_id, agent_id, account_id, device_id, role, state, visible_from_seq, joined_at)
+                 VALUES (?1, ?2, ?3, ?4, 'admin', 'active', 1, ?5)",
+                params![&channel_id, &agent_id, &admin_id, &device_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_lifecycle(channel_id, phase, archived_at, restore_deadline, purge_started_at, updated_at)
+                 VALUES (?1, 'purging', ?2, ?2, ?2, ?2)",
+                params![&channel_id, &now_text],
+            )
+            .unwrap();
+
+        let admin_ctx = AuthContext {
+            org: crate::server::context::OrgContext {
+                org_id: org_id.clone(),
+                name: "Acme".to_owned(),
+                role: crate::server::context::OrgRole::Admin,
+                kind: crate::server::context::OrgKind::Human,
+            },
+            account_id: admin_id.clone(),
+            device_id: Uuid::new_v4().to_string(),
+            credential_id: Uuid::new_v4().to_string(),
+            token_hash: None,
+            expires_at: "2099-01-01T00:00:00Z".to_owned(),
+        };
+
+        // Seed a resumable-failed trim job with an unannounced retirement row
+        // (matching the exact 3SM50-001 reproducer right after `events` is empty).
+        let seed_trim = |conn: &Connection, phase: &str, checkpoint: &str| -> String {
+            let job_id = Uuid::new_v4().to_string();
+            let msg_id = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO trim_jobs(
+                    job_id, channel_id, org_id, source, actor_account_id,
+                    generation, retention_revision, cutoff, high_water_seq,
+                    eligible_digest, phase, checkpoint_json, counts_json,
+                    report_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 'operator', ?4, 1, 0, ?5, 1, ?6, ?7, ?8, '{}', '{}', ?5, ?5)",
+                params![
+                    &job_id,
+                    &channel_id,
+                    &org_id,
+                    &admin_id,
+                    &now_text,
+                    &"d".repeat(64),
+                    phase,
+                    checkpoint
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_retirements(
+                    channel_id, org_id, message_id, thread_id, job_id,
+                    retention_revision, retired_at
+                 ) VALUES (?1, ?2, ?3, ?3, ?4, 1, ?5)",
+                params![&channel_id, &org_id, &msg_id, &job_id, &now_text],
+            )
+            .unwrap();
+            job_id
+        };
+
+        // 1. trim_step on a failed verifying job while channel is purging must
+        //    cancel it without appending history_retired into events.
+        let verifying_job = seed_trim(
+            &connection,
+            "failed",
+            r#"{"phase":"verifying","observed":{"wal_bytes":0,"held_backups":0,"files_remaining":0,"bytes_remaining":0}}"#,
+        );
+        let action =
+            crate::server::retention::trim_step(&mut connection, &verifying_job, now, false, None)
+                .expect("trim_step while purging");
+        assert!(matches!(
+            action,
+            crate::server::retention::TrimStepAction::Completed
+        ));
+        assert_eq!(count_rows(&connection, "events", &channel_id), 0);
+        let phase: String = connection
+            .query_row(
+                "SELECT phase FROM trim_jobs WHERE job_id = ?1",
+                params![&verifying_job],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "cancelled");
+
+        // 2. trim_fail on an active retiring job while channel is purging must
+        //    cancel without calling announce_early_end or appending events.
+        let retiring_job = seed_trim(&connection, "retiring", r#"{"phase":"retiring"}"#);
+        crate::server::retention::trim_fail(
+            &mut connection,
+            &retiring_job,
+            "step_failed",
+            &json!({"live_rows": null}),
+            now,
+            None,
+        )
+        .expect("trim_fail while purging");
+        assert_eq!(count_rows(&connection, "events", &channel_id), 0);
+        let phase: String = connection
+            .query_row(
+                "SELECT phase FROM trim_jobs WHERE job_id = ?1",
+                params![&retiring_job],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "cancelled");
+
+        // 3. trim_cancel while channel is purging must refuse JobNotCancellable
+        //    without appending history_retired into events.
+        let reclaiming_job = seed_trim(&connection, "reclaiming", r#"{"phase":"reclaiming"}"#);
+        let cancel_err = crate::server::retention::trim_cancel(
+            &mut connection,
+            &admin_ctx,
+            &crate::server::retention::TrimCancelInput {
+                job_id: reclaiming_job.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+            },
+            now,
+            None,
+        )
+        .expect_err("trim_cancel while purging must refuse");
+        assert!(
+            matches!(cancel_err, AuthError::JobNotCancellable),
+            "expected JobNotCancellable, got {cancel_err:?}"
+        );
+        assert_eq!(count_rows(&connection, "events", &channel_id), 0);
+
+        // 4. revoke_all cancels remaining non-terminal trim_jobs, and deleting
+        //    every table in DELETE_TABLES order succeeds cleanly with zero
+        //    orphan rows in channels or channel_lifecycle.
+        {
+            let tx = connection.transaction().unwrap();
+            let counts = revoke_all(&tx, &channel_id, &now_text).unwrap();
+            assert_eq!(counts["trim_jobs"].as_u64(), Some(1));
+            for table in DELETE_TABLES {
+                if *table == RETIREMENTS {
+                    continue;
+                }
+                delete_batch(&tx, table, &channel_id).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert_eq!(count_rows(&connection, "channels", &channel_id), 0);
+        assert_eq!(count_rows(&connection, "channel_lifecycle", &channel_id), 0);
+        assert_eq!(count_rows(&connection, "trim_jobs", &channel_id), 0);
+    }
+
+    #[test]
+    fn cycle51_reconcile_channel_purge_settles_pre_backup_purge_jobs() {
+        // 3SM51-001: restoring a backup taken while a purge job was draining or
+        // in-flight and reconciling the authoritative ChannelPurge deletion
+        // record must settle pre-backup non-completed purge_jobs so
+        // purge::worker never overwrites the restored tombstone's purged_at or
+        // audit_ref, never inserts a duplicate purge_complete audit row, and
+        // never stalls under legal_hold = true.
+        let mut connection = migrated_connection();
+        let data = tempfile::tempdir().expect("tempdir");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_775_000_000);
+        let archived_at = "2026-01-01T00:00:00Z";
+        let purge_requested_at = "2026-01-02T00:00:00Z";
+        let orig_purged_at = "2026-01-03T00:00:00Z";
+        let orig_audit_ref = Uuid::new_v4().to_string();
+        let org_id = Uuid::new_v4().to_string();
+        let admin_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO organisations(org_id, name, created_at) VALUES (?1, 'Acme', ?2)",
+                params![&org_id, archived_at],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', ?1, ?2, ?2)",
+                params![&admin_id, archived_at],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO org_memberships
+                 (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES (?1, ?2, 'admin', 'human', 'active', ?3, ?3)",
+                params![&org_id, &admin_id, archived_at],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channels(channel_id, org_id, name, state, head_seq, generation, created_at)
+                 VALUES (?1, ?2, 'pilot', 'archived', 1, 1, ?3)",
+                params![&channel_id, &org_id, archived_at],
+            )
+            .unwrap();
+
+        // Seed two non-completed pre-backup purge_jobs (draining and failed).
+        let draining_job = Uuid::new_v4().to_string();
+        let failed_job = Uuid::new_v4().to_string();
+        for (job_id, phase, ckpt) in [
+            (&draining_job, "draining", r#"{"phase":"draining"}"#),
+            (&failed_job, "failed", r#"{"phase":"rescanning"}"#),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO purge_jobs
+                     (job_id, channel_id, org_id, actor_account_id, generation,
+                      phase, checkpoint_json, report_json, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, '{}', ?7, ?7)",
+                    params![
+                        job_id,
+                        &channel_id,
+                        &org_id,
+                        &admin_id,
+                        phase,
+                        ckpt,
+                        purge_requested_at
+                    ],
+                )
+                .unwrap();
+        }
+
+        let record = crate::backup::DeletionRecord::ChannelPurge {
+            channel_id: channel_id.clone(),
+            org_id: org_id.clone(),
+            generation: 1,
+            archived_at: Some(archived_at.to_owned()),
+            purge_requested_at: purge_requested_at.to_owned(),
+            purged_at: orig_purged_at.to_owned(),
+            outcome: "removed".to_owned(),
+            audit_ref: orig_audit_ref.clone(),
+        };
+        reconcile_deletion(&mut connection, data.path(), &record).expect("reconcile channel purge");
+
+        // 1. Both pre-backup purge_jobs are settled; pending_jobs_on is empty.
+        assert!(
+            pending_jobs_on(&connection, true).unwrap().is_empty(),
+            "reconcile_channel_purge must leave zero non-completed purge_jobs"
+        );
+        let (purged_at, audit_ref): (String, String) = connection
+            .query_row(
+                "SELECT purged_at, audit_ref FROM channel_tombstones WHERE channel_id = ?1",
+                params![&channel_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(purged_at, orig_purged_at);
+        assert_eq!(audit_ref, orig_audit_ref);
+        let admin_ctx = crate::server::context::AuthContext {
+            org: crate::server::context::OrgContext {
+                org_id: org_id.clone(),
+                name: "Acme".to_owned(),
+                role: crate::server::context::OrgRole::Admin,
+                kind: crate::server::context::OrgKind::Human,
+            },
+            account_id: admin_id.clone(),
+            device_id: Uuid::new_v4().to_string(),
+            credential_id: Uuid::new_v4().to_string(),
+            token_hash: None,
+            expires_at: "2099-01-01T00:00:00Z".to_owned(),
+        };
+        let status = crate::server::lifecycle::status(&connection, &admin_ctx, &channel_id)
+            .expect("purged lifecycle status");
+        assert_eq!(status.phase, "purged");
+        assert_eq!(
+            status
+                .purge_job
+                .as_ref()
+                .and_then(|j| j["outcome"].as_str()),
+            Some("removed")
+        );
+
+        // 2. Defense-in-depth in purge::step under both legal_hold = true and
+        //    legal_hold = false: an unfinished purge_jobs row for an already-
+        //    tombstoned channel completes cleanly without overwriting the
+        //    tombstone or appending a duplicate purge_complete audit row.
+        for legal_hold in [true, false] {
+            let stale_job = Uuid::new_v4().to_string();
+            connection
+                .execute(
+                    "INSERT INTO purge_jobs
+                     (job_id, channel_id, org_id, actor_account_id, generation,
+                      phase, checkpoint_json, report_json, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'draining', '{\"phase\":\"draining\"}', '{}', ?5, ?5)",
+                    params![&stale_job, &channel_id, &org_id, &admin_id, purge_requested_at],
+                )
+                .unwrap();
+            let action = step(&mut connection, &stale_job, now, legal_hold)
+                .expect("step on tombstoned channel");
+            assert_eq!(
+                action,
+                PurgeStepAction::Completed,
+                "stale job for tombstoned channel must complete immediately (legal_hold={legal_hold})"
+            );
+            let (after_purged_at, after_audit_ref): (String, String) = connection
+                .query_row(
+                    "SELECT purged_at, audit_ref FROM channel_tombstones WHERE channel_id = ?1",
+                    params![&channel_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(after_purged_at, orig_purged_at);
+            assert_eq!(after_audit_ref, orig_audit_ref);
+            let dup_audits: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM lifecycle_audit
+                     WHERE channel_id = ?1 AND action = 'purge_complete'",
+                    params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(dup_audits, 0, "must not fabricate purge_complete audit row");
+        }
     }
 }

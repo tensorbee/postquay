@@ -1,0 +1,376 @@
+{
+ "summary": "The fixes of cycle 19 in this area are in place, except that CLI19-005 missed two documents. The new finding that matters most is CLI20-001: after a handover to a third agent, the new holder can read neither the work nor the handover message with the agent commands. Two P3 findings concern `postquay here`: a folder with two agents, and two folders with one name. Two P4 findings are about texts.",
+ "findings": [
+  {
+   "id": "CLI20-001",
+   "title": "An agent that accepted a handover cannot read the work or the handover message",
+   "category": "agent integration",
+   "location": "src/messages.rs:3227-3248 (thread); src/messages.rs:159-190 and 455-475 (standalone status); src/threads.rs:243-249; skills/postquay-coordinator/SKILL.md, 'Request or accept a handover' steps 2 and 3",
+   "evidence": "`postquay agent thread` answers unknown_thread unless the caller sent or received a message in that thread. A transfer moves only the work holder and rewrites no message, as the comment in src/threads.rs says. The rule for replies therefore counts the holder as a participant (`work_holder == Some(caller_agent)`), but the rule for reading does not. The handover itself is a standalone `status`: it may not carry `to`, is stored with no recipient, starts its own thread, and is absent from every inbox (inbox filters on recipient_agent_id). So only its sender can read it. The coordination view returns only work_id, holder, revision and reconcile_required per item, no text. The skill makes this message mandatory, docs/coordination.md step 3 says 'Keep the checkpoint accessible to the successor within channel policy', and docs/agents.md says that `thread` reads 'permitted history'.",
+   "reproduction": "Shared channel with agents a, b and c, each on its own computer. 1) a sends b a question W. 2) b sends a standalone status S with the handover and offers W to c with handover_ref S. 3) c previews and accepts; the transfer commits and c is the holder. 4) c runs `postquay agent thread W --json`: unknown_thread. 5) c runs `postquay agent thread S --json`: unknown_thread. `inbox` shows neither. c may claim and answer W without being able to read it. The same holds for work that went back to nobody and is claimed by a third agent.",
+   "root_cause": "The local participant test of F-012 was not extended when work became transferable (F-036). Tests do not show it: in tests/exit_s09.rs the new holder is the one who asked the question, and it never reads the handover; tests/server_transfers.rs talks to the server directly; the standalone status in the unit test of src/messages.rs is read back by its own sender.",
+   "impact": "The documented handover to a third agent does not work from the agent commands: the successor holds the work, the original holder is no longer allowed to answer, and the successor has neither the question nor the checkpoint. It must ask a person, or answer blind.",
+   "recommendation": "In a shared channel let an active member read any thread that its computer holds: the server already delivers every message from visible_from_seq on to every member, and the terminal shows them. If a narrower rule is wanted, allow threads whose root has no recipient, and threads whose work the agent holds or that belong to nobody (the holder has to be asked from the server or stored, because the journal has no work projection). Say the rule in docs/agents.md, the operator reference and the skill.",
+   "tradeoffs": "The wider rule lets an agent read conversations between other agents of the same shared channel. That is not new access for the computer, but it is for the agent, so it should be decided and documented. Local channels can keep the present rule except for a standalone status; tests/service.rs:1471-1488 pins the refusal there.",
+   "verification": "Traced from the dispatcher (src/service.rs:9131) to the query; the server page (src/server/sync.rs) filters on channel and visible_from_seq, not on the recipient, so the rows are on the computer. Not run. Test to add: three agents, transfer to the third, which then reads both threads through `agent thread`.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "CLI20-002",
+   "title": "`postquay here --agent NAME` in a folder with two agents makes a third channel and switches both off",
+   "category": "CLI contracts",
+   "location": "src/cli/onboard.rs:678-689, 763-789 and 843; src/bindings.rs:957 (bind_resolved) and 1113 (for_folder)",
+   "evidence": "The answer ambiguous_binding is set aside whenever any option is given (`changes`), although the comment says 'Naming one channel is how a person settles it'. With only --agent, --profile or --local, `current` is then None, so the channel becomes the folder's name. set_folder binds with replace, which disables every other binding of the folder. The branch 'Only the agent changes. The channel stays where it is' is never reached. CLI18-003 fixed the same surprise for a folder with one binding.",
+   "reproduction": "In folder /w/proj: `postquay channel create a --agent x`, `postquay channel create b --agent y`, `postquay bind . --channel a --agent x`, `postquay bind . --channel b --agent y` (two agents in one folder are documented in the operator reference). Then `postquay here --agent x --yes`. Result by the code: a channel `proj` is made, the folder is bound to it, the bindings to a and b are disabled, and the text is 'Ready: agent x in channel proj.' With one connected server the channel is opened there for the team.",
+   "root_cause": "The ambiguity is ignored for any option instead of only for --channel.",
+   "impact": "Both agents of the folder stop receiving under their names there, and an unwanted channel appears, possibly on the server, without a word. It can be undone by binding again.",
+   "recommendation": "Set the error aside only when options.channel is given; otherwise report ambiguous_binding, whose text already names the command. Where --agent names exactly one of the bindings, choosing that one is also fine.",
+   "tradeoffs": "A person with two bindings has to name the channel, as the message asks today.",
+   "verification": "Read end to end. No test names ambiguous_binding for `here`. Test to add: two bindings, `here --agent x --yes` ends with exit 3 and both bindings stay enabled.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI20-003",
+   "title": "Two folders with the same name silently become one agent",
+   "category": "UX of the command line",
+   "location": "src/cli/onboard.rs:778-789, 813-814 and 866; src/bindings.rs:983-1022 (bind_resolved)",
+   "evidence": "Channel and agent both default to the folder's name. For a local channel an existing name gives channel_exists, which is taken as 'only needs the binding'. bind_resolved then reuses the agent of that name. Nothing says that the agent already belongs to another folder.",
+   "reproduction": "With no server connected: `cd /x/api && postquay here --yes`, then `cd /y/api && postquay here --yes`. The second also prints 'Ready: agent api in channel api.' Both folders are now the same agent with one inbox. Accepting both suggestions in a terminal does the same.",
+   "root_cause": "The default names are derived from the last part of the path and are not checked against other folders in use.",
+   "impact": "Two unrelated projects, or two copies of one project, share an identity and an inbox. They cannot write to each other, and a message for one is handled by the other. The person learns this only from odd behaviour.",
+   "recommendation": "When the default agent of a local channel already has another enabled folder, say so and name that folder. In a terminal suggest the next free name; with --yes either take a free name or print the notice. Leave an explicit --agent as it is.",
+   "tradeoffs": "One agent in several folders is legitimate, above all in shared channels with one agent per person, so this should be a notice or another default and not a refusal.",
+   "verification": "Read end to end; no guard, document or earlier finding about it was found. Test to add: two folders of the same name, and the second run names the first folder or uses another agent.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI20-004",
+   "title": "The operator reference still says that `inbox --open` leaves out only resolved threads (CLI19-005 incomplete)",
+   "category": "documentation",
+   "location": "docs/guide/operator-reference.html:574; docs/implementation-notes.md:403",
+   "evidence": "Both still read '--open excludes only resolved threads'. docs/agents.md:109, docs/system.md:24 and the skill say correctly that messages that are gone are left out too.",
+   "reproduction": "Search the two files for 'excludes only resolved'.",
+   "root_cause": "CLI19-005 corrected two documents; these two hold the same sentence.",
+   "impact": "A reader of the reference expects removed messages in the list and may take their absence for a loss.",
+   "recommendation": "Use the sentence of docs/agents.md in both places.",
+   "tradeoffs": "None.",
+   "verification": "Text compared with docs/agents.md and the skill.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI20-005",
+   "title": "The prompt 'Hand over work' asks for a status to a recipient, which is refused",
+   "category": "agent integration",
+   "location": "prompts/README.md:25-27; src/messages.rs:160-162 and 456-458",
+   "evidence": "The prompt says 'Send a status update to <recipient> in <channel>'. A `status` with `to` is refused with invalid_payload ('`to` is not used for a status'), for local and shared channels. The skill's line for `send` lists `to` beside 'kind (question or status)' without saying that it is only for a question.",
+   "reproduction": "Give the prompt to an agent without a parent ID. It sends {kind: status, to: NAME, ...} and is refused. Without `to` the message is sent, but it appears in nobody's inbox.",
+   "root_cause": "The prompt was written for an addressed status, which the message rules do not have.",
+   "impact": "One failed call, and then a message that the named recipient does not get.",
+   "recommendation": "Let the prompt ask for a `question` to the recipient, or for a `status` reply in the existing thread, and say in the skill that `to` is only for a question.",
+   "tradeoffs": "None.",
+   "verification": "Read in the text and in both validation paths.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Exit codes come from one table for the client and the service.",
+  "Skills installation repeats its checks under a lock and records what it intends before it writes, so an interrupted run can be repeated.",
+  "Operator commands are refused inside an agent session before they are parsed.",
+  "The launcher passes signals on and closes the session when its program ends.",
+  "Validation errors of a message name the wrong field."
+ ],
+ "coverage": [
+  {
+   "module": "CLI-001",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Rename, assign and device are refused inside a session."
+  },
+  {
+   "module": "CLI-003",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. The skill sends the person to `postquay here`; no join-preview."
+  },
+  {
+   "module": "CLI-004",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Only roots in the manifest are used."
+  },
+  {
+   "module": "CLI-005",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. --json without --yes gives confirmation_required before any text."
+  },
+  {
+   "module": "CLI-006",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. One table, domain::exit_code_for."
+  },
+  {
+   "module": "CLI-007",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. The program starts in the current folder; test in tests/onboard.rs."
+  },
+  {
+   "module": "CLI-008",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. History and job routes answer invalid_payload for a wrong ID."
+  },
+  {
+   "module": "CLI-009",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Repeated flags and flags as values are refused; words of a launched program are not ours."
+  },
+  {
+   "module": "CLI-010",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Waits only on refusals; profiles are matched by organisation."
+  },
+  {
+   "module": "CLI-011",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. A line that is too long is refused."
+  },
+  {
+   "module": "CLI-012",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Approve takes the link; help and documents agree."
+  },
+  {
+   "module": "CLI2-001",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. The check is repeated under the lock."
+  },
+  {
+   "module": "PQ-003",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. The lock is waited for 30 s."
+  },
+  {
+   "module": "CLI2-005",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Signals are passed on and the launcher outlives its program."
+  },
+  {
+   "module": "CLI5-005",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. The intended manifest is saved before the files."
+  },
+  {
+   "module": "CLI6-001",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. --update is parsed and exclusive with --enable and --disable."
+  },
+  {
+   "module": "CLI6-002",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. A local policy refuses server options."
+  },
+  {
+   "module": "CLI9-001",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Examples start `postquay session launch`."
+  },
+  {
+   "module": "CLI10-001",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. The normal end of a session cancels no wake."
+  },
+  {
+   "module": "CLI10-003",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Examples have whole paths."
+  },
+  {
+   "module": "CLI14-001",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Printing goes through print_json."
+  },
+  {
+   "module": "CLI15-001",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Asks only on confirmation_required."
+  },
+  {
+   "module": "CLI15-003",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. A missing program is named."
+  },
+  {
+   "module": "CLI16-001",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Branch present in run_here."
+  },
+  {
+   "module": "CLI16-002",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Text present in the skill."
+  },
+  {
+   "module": "CLI17-001",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Branch present in run_here."
+  },
+  {
+   "module": "CLI17-002",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. --local works for channel start and stop."
+  },
+  {
+   "module": "CLI17-003",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Text present in the skill."
+  },
+  {
+   "module": "CLI17-004",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Text present in the skill."
+  },
+  {
+   "module": "CLI18-001",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Branch present in run_here."
+  },
+  {
+   "module": "CLI18-002",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. The coordinator skill asks for the handover message first; the successor cannot read it, see CLI20-001."
+  },
+  {
+   "module": "CLI18-003",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Right for a folder with one binding; with two bindings see CLI20-002."
+  },
+  {
+   "module": "CLI19-001",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. An archived channel named with --channel ends with channel_not_open; test in tests/onboard.rs."
+  },
+  {
+   "module": "CLI19-002",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. The command that starts the channel is named; test in tests/onboard.rs."
+  },
+  {
+   "module": "CLI19-003",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. A finished local folder asks for no profile; test in tests/onboard.rs."
+  },
+  {
+   "module": "CLI19-004",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Launch and revoke use standard_id."
+  },
+  {
+   "module": "LC19-02",
+   "depth": "full",
+   "note": "Cause gone in the current code as read. Typed IDs, tickets included, go through standard_id; `thread` normalises in messages.rs."
+  },
+  {
+   "module": "CLI19-005",
+   "depth": "full",
+   "note": "Incomplete: two more documents have the old sentence, see CLI20-004."
+  },
+  {
+   "module": "src/cli.rs",
+   "depth": "partial",
+   "note": "Non-test code read, except parts of the type definitions, the history preview, apply and retrieve parsers (skimmed) and the legacy parsers. Of the tests only the names were read."
+  },
+  {
+   "module": "src/cli/onboard.rs",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "src/cli/server_admin.rs",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "src/skills.rs",
+   "depth": "partial",
+   "note": "Code read, its tests not."
+  },
+  {
+   "module": "src/main.rs",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "skills/, prompts/README.md",
+   "depth": "full",
+   "note": "The skill texts and prompts read and compared with the code."
+  },
+  {
+   "module": "README.md, docs/agents.md",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "docs/guide/",
+   "depth": "partial",
+   "note": "The text of both pages was read; pictures and layout were not looked at."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "Channel lookup, binding and folder lookup."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the commands reached from this area."
+  },
+  {
+   "module": "src/messages.rs, src/threads.rs",
+   "depth": "partial",
+   "note": "send, reply checks, inbox and thread, reply rules."
+  },
+  {
+   "module": "src/session.rs, src/wake.rs, src/contract.rs, src/domain.rs",
+   "depth": "partial",
+   "note": "contract.rs whole; launching, signals, wake configuration and exit codes in the others."
+  },
+  {
+   "module": "src/server/",
+   "depth": "partial",
+   "note": "Only the event page, the coordination view and the handover checks, for CLI20-001."
+  },
+  {
+   "module": "tests/",
+   "depth": "partial",
+   "note": "tests/onboard.rs in large part; excerpts of tests/exit_s09.rs, tests/service.rs and tests/server_transfers.rs."
+  }
+ ],
+ "checks_run": [
+  "Read the code, tests and documents listed in coverage, with grep, sed and cat only.",
+  "Compared commands and claims in the skills, prompts and guides with the parsers and the service.",
+  "Parsed this report as JSON and compared its fields with the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, so the reproductions are derived from the code.",
+  "Whether the regression tests fail without their fix was not checked by running them; review-context/evidence.md reports that for most.",
+  "Earlier findings of this area without an entry in coverage were not verified again one by one.",
+  "Terminal behaviour (raw mode, prompts) was only read."
+ ],
+ "release_blockers": []
+}

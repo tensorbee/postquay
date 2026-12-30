@@ -1,0 +1,106 @@
+{
+  "summary": "Full read-only Round 49 audit of src/service.rs lines 13851..25045 (history_policy_command through response_too_large) and cross-module execution paths in src/sync.rs, src/workers.rs, src/messages.rs, src/profiles.rs, src/bindings.rs, src/retention.rs, src/attachments.rs, src/client/http.rs, src/legacy/adapter.rs, and src/server/sessions.rs at commit 8691f52. All Cycle 48 fixed-pending-review items in this area (SC48-001, CLI48-001) and earlier pending-review fixes (LC-005/SYNC-005, LC-008, LC-012, LC35D-04/LC36D-03, LC35D-05/LC36D-05, LC36-01/LC36D-01, LC36D-04, LC38D-01/LC39D-01/SC39-001, LC40D-001..003, LC41D-001..003, LC42D-001..002, LC43D-001..004, LC45D-001..002, LC47D-001..002, SC47-001) verified cleanly against the snapshot. One actionable P3 defect (LC49D-001) was confirmed: the default non-consented (allow_queue: false) failure branch of DeferredKind::Publish omits note_membership_revoked on membership_revoked/not_found refusals and omits local archived-state observation on channel_not_open refusals, diverging from both its own SQLite-fault branch and the allow_queue: true, QueueReconcile, Resubmit, and PendingUpload paths. Zero release blockers.",
+  "findings": [
+    {
+      "id": "LC49D-001",
+      "title": "Non-consented DeferredKind::Publish failure omits note_membership_revoked and archived-channel state update on membership_revoked/not_found/channel_not_open refusals",
+      "category": "reliability-and-recovery",
+      "location": "src/service.rs:18845-18861 (resolve_deferred -> DeferredKind::Publish -> WorkerOutcome::Failed when allow_queue == false)",
+      "evidence": "Inside resolve_deferred's DeferredKind::Publish arm, the SQLite-fault branch of apply_worker_status_guarded (src/service.rs:18539-18551) calls note_membership_revoked(journal, sync_runtime, &channel_id, &agent_id, wake) whenever held_reason(worker_failure) returns membership_revoked regardless of allow_queue, and the allow_queue == true branch (src/service.rs:18765-18797) both calls hold_refused (which invokes give_up_agent / mark_membership_revoked in src/messages.rs:2190-2197 or hold_draft_archived / mark_archived_in_transaction on channel_not_open) and calls note_membership_revoked. Every other remote refusal path (DeferredKind::QueueReconcile at 19046-19066 & 19098-19105, DeferredKind::Resubmit at 19313-19321, PendingUpload at 969-977) also invokes note_membership_revoked. By contrast, the default non-consented branch (allow_queue == false, src/service.rs:18845-18861) only calls messages::mark_refused(journal.connection(), &channel_id, &agent_id, &operation_id, body.code) (src/messages.rs:1271-1297, which only updates outbox.state = 'failed' and returns Ok(false)) and returns failure(request_id, body) without calling note_membership_revoked or recording an archived channel phase on channel_not_open.",
+      "reproduction": "1. Run a connected profile with an active WebSocket hint stream (sync_runtime.stream_connected == true, so poll_sync skips baseline polling at src/service.rs:23251-23255) and a running remote channel C with local agent A (whose cached server session is < 20 s old) and an active or pending wake/launcher (or earlier queued consented drafts in outbox). 2. On the server from another device or admin, purge channel C or revoke A's/the account's membership (so no WebSocket hint is delivered to this non-member account), or archive channel C. 3. Have agent A issue a default send/reply/resolve (allow_queue: false). The server answers 403 membership_revoked, 404 not_found, or 409 channel_not_open; WorkerReport.status is WorkerStatus::Connected. 4. apply_worker_status_guarded succeeds and DeferredKind::Publish enters src/service.rs:18845-18861. messages::mark_refused marks the outbox row failed and returns Ok(false). 5. Observe that wake::cancel_channel/cancel_binding and WakeSupervisor::cancel are not called, sync_runtime.require_purge_check(&channel_id) is not scheduled (purge_checked remains true), sync_runtime.bump_epoch(&channel_id) is not called, and on channel_not_open channels.observed_state remains 'running' instead of 'archived'.",
+      "root_cause": "Channel- and membership-level refusal side effects (note_membership_revoked on membership_revoked/not_found and recording observed_state = 'archived' on channel_not_open) were coupled to the allow_queue == true hold_refused path at src/service.rs:18765-18797 instead of being executed for all definitive publish refusals regardless of whether the individual message is held or failed.",
+      "impact": "When a default non-consented send receives an authoritative membership_revoked or not_found refusal while the profile's hint stream is connected, pending wake records and running host launchers for the revoked agent/channel are not cancelled immediately and the tombstone probe (F-042) is not scheduled immediately. Because poll_sync is suppressed while the WebSocket stream is connected and the removed/purged account receives no hints for that channel, discovery is delayed until a later non-fresh SESSION_HEARTBEAT (up to ~50 s with SESSION_HEARTBEAT=30 s and SESSION_RENEW_AFTER=20 s) triggers DeferredKind::Session -> ask_whether_removed, or for a single revoked agent on a multi-agent channel until a member_left event is synced. Similarly, on channel_not_open, the local channel stays 'running' instead of immediately observing 'archived' until catch-up syncs the archive event. No message loss or server authorization bypass occurs because the server rejects subsequent writes and background heartbeat/sync eventually converges.",
+      "recommendation": "In DeferredKind::Publish's allow_queue == false WorkerOutcome::Failed(worker_failure) arm (src/service.rs:18845-18861), inspect crate::workers::held_reason(&worker_failure) and crate::workers::archived_refusal(&worker_failure): if reason == \"membership_revoked\", call note_membership_revoked(journal, sync_runtime, &channel_id, &agent_id, wake); if archived_refusal(&worker_failure) is true, record observed_state = 'archived' via bindings::set_observed_lifecycle(journal.connection_mut(), &channel_id, \"archived\", 0) (ignoring/tolerating journal errors so the send failure reply still completes).",
+      "tradeoffs": "Minimal extra local work on rare refusal responses; on a membership_revoked/not_found refusal, immediately scheduling a tombstone probe and cancelling wakes aligns default sends with allow_queue: true sends, QueueReconcile, Resubmit, and PendingUpload with zero protocol changes.",
+      "verification": "Add a unit/daemon test in src/service.rs where a connected profile with stream_connected == true and a pending/running wake on channel C performs a default allow_queue: false publish that receives 403 membership_revoked (and a second case with 404 not_found, plus a third with 409 channel_not_open); assert that wakes are immediately cancelled, sync_runtime.purge_due contains channel_id (and purge_checked is cleared), sync_runtime.epoch incremented, and on channel_not_open channels.observed_state becomes 'archived'.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer journal architecture is strictly maintained across all deferred worker completions (resolve_deferred, apply_events_page, apply_snapshot_page, apply_retirements_page, apply_tombstone, apply_queue_outcomes), keeping all network I/O on per-profile worker threads and file I/O on the bounded FilePool.",
+    "Post-revocation, logout, and lock state machines (apply_worker_status, apply_worker_status_guarded, stop_auth_lost_worker, queue_pending_auth_loss, drain_pending_logout, drain_pending_stream_auth, hold_after_revocation, preserve_failed_queue_outcomes, StoreCheck/reopen_profile) consistently enforce S4-R3 monotonicity, rank preservation, and fault recovery across transient SQLite and credential-store errors.",
+    "Server-mutating vs. read-only deferred panic semantics are clean and consistent across resolve_deferred: every mutating operation returns uncertain_outcome (with operation_id where applicable) on WorkerOutcome::Panicked while read-only operations return reauth_required.",
+    "Purge tombstone and retirement-feed ordering gates (collect_purge_checks before profile mutation, background_purge_checks -> background_retirement_checks -> background_queue_reconcile, retention_revision rejection in apply_events_page/apply_snapshot_page, and channel epoch fencing on Tombstone/Retirements/Sync) prevent resurrection of retired/purged content and stale-page clobbering.",
+    "Local retention scheduling (run_local_policy_due_at) guards against active imports, detached/purged/membership_revoked channels, local-only single-copy channels (only_copy_here plus messages_on_share in retention::local_preview_inner), and volume spikes without ever making network calls."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs (lines 13851..25045, assigned range)",
+      "depth": "full",
+      "note": "Read in full from history_policy_command through response_too_large before #[cfg(test)]. Verified prior fixes: SC48-001 (21062-21064 note_polling gated on !failed; 22819-22838 and 22965-22984 429/503 remote_unavailable fallback + Retry-After), CLI48-001 (24715-24722 context_with_session live ProfileRuntime connection overlay), LC-008 (17440-17451 & 18185-18215 roster binding count using local_channel_id), LC35D-05/LC36D-05 (17860-20900 mutating vs read-only WorkerOutcome::Panicked handling), LC36-01/LC36D-01 (21319-21365, 21560-21599, 23596-23639 purge checks collected before profile mutation), LC36D-04/LC40D-002 (19950-19977, 20605-20646, 23650-23691 stop_departed_channel), LC38D-01/LC39D-01/SC39-001/LC40D-001/LC40D-003 (18523-18841, 18890-19195, 24124-24385 revocation_epoch & hold_after_revocation), LC41D-001..003 (17835-17841 superseded sign-in guard; 18290-18480 Logout live-row check & epoch bump), LC42D-001..002/LC43D-001..004 (18523-18538, 19046-19125, 24156-24270, 17480-17535), LC45D-001..002 (17605-17670, 18415-18480, 21310-21345), LC47D-001..002 (17560-17590 stop_auth_lost_worker, 18315-18480 immediate worker stop & pending_logout). Confirmed LC49D-001 at 18845-18861."
+    },
+    {
+      "module": "src/service.rs (lines 1..13850 & 45500..46158, caller/callee context)",
+      "depth": "partial",
+      "note": "Read daemon startup/loop/shutdown (1..1999), client wrappers (2000..2799), deferred upload/hydration/wait/auth-loss/dispatch/command paths (3600..13850), and Cycle 47-48 regression tests (45500..46158). Verified LC-005/SYNC-005 (7257-7399 keep_for_a_late_result & settle_unanswered) and LC-012 (606-615, 1388-1474 shutdown draining). Earlier unit test blocks (25046..45499) not read."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 1..5600 (types, run_worker, run_job, fetch_events, fetch_snapshot, fetch_tombstone, fetch_retirements, token/session management, publish_message, reconcile_publish, uploads, download_attachment, fetch_operation, held_reason, status_rank/merge_status, queue_pass, logout). Verified SC48-001 (2885-2937 429/503 Offline + last_sync: None while preserving Retry-After) and SC47-001 (3025-3074 fetch_tombstone/fetch_retirements conclusive 200/404 and 403 revocation routing). Unit tests (5601..11038) not read."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1..3500 (SyncRuntime state, retry_fetch/schedule_retry interaction, purge/retirement gating, ingest_events_notifying, ingest_snapshot, rehydrate_thread, apply_retirements, running_targets, plan). Verified retry_fetch does not overwrite Retry-After schedule_retry entries (1010-1035). Unit tests not read."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1250..1450, 1520..1720, 1860..3900 (mark_refused, mark_unanswered, reconciliation_entries, waits_behind, expire_queued_excluding, barrier_for, hold_draft, hold_channel_drafts, hold_retired_in_transaction, hold_profile_drafts_with_reason, mark_membership_revoked, discard, resubmit_source/commit, accept_held). Verified LC35D-04/LC36D-03 (2627-2650) and traced mark_refused for LC49D-001."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 600..1399 (export_pending, reattach, apply_purged, set_observed_lifecycle, bind_resolved, binding_context, validate_session_context). Verified LC35D-04/LC36D-03 (1032-1071 set_observed_lifecycle preserving purged/detached/membership_revoked)."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 1..800 (ProfileRow, is_revoked, set_observed_and_pause_channels, set_observed_and_reopen_channels, ProfileRuntime)."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Read lines 200..999 (evaluate, local_preview, local_preview_inner, HistoryPreviewStore). Verified local_only_history protection via messages_on_share and outbox/held_drafts/sync_quarantine parent thread protection."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "partial",
+      "note": "Read lines 1..450 (from_a_proxy, HttpResponse, refusal). Confirmed non-JSON proxy 408/429/500/502..=504 responses are normalized to Value::Null so serde_json::from_str succeeds in apply_events_page/apply_snapshot_page."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1..800 (cache_file, quarantine_file, cache_temp_file, clear_channel_cache_rows) to verify async cache removal safety after retirement commits."
+    },
+    {
+      "module": "src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Read lines 1..900 and 1400..2599 (LegacyRuntime, Event, StartRequest, messages_on_share, share_in_use, enqueue_publication, apply_ingest)."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "partial",
+      "note": "Read lines 1..320 (create_session, label validation) to verify server error codes returned on revoked/departed session creation."
+    },
+    {
+      "module": "review-context/findings.md & review-context/changes.diff",
+      "depth": "partial",
+      "note": "Read review-context/findings.md in full (lines 1..1728) to inventory all prior findings through Cycle 48; skimmed review-context/changes.diff (lines 1..800) while verifying fixes directly against the repository source."
+    }
+  ],
+  "checks_run": [
+    "Static adversarial code audit and end-to-end control/data-flow tracing of src/service.rs lines 13851..25045 and cross-module callees in read-only snapshot /tmp/pq-audit/neon (commit 8691f52).",
+    "Direct line-by-line code verification of all Cycle 48 and earlier fixed-pending-review findings in area 1d-local-core-service against /tmp/pq-audit/neon."
+  ],
+  "limitations": [
+    "Strictly read-only sandbox with no shell execution, builds, cargo test runs, fuzzing, runtime performance measurement, or network access; all conclusions are from static source inspection.",
+    "Only src/service.rs lines 13851..25045 received exhaustive line-by-line review; other modules were read selectively along traced execution paths, and unit tests outside Cycle 47-48 regressions were not exhaustively audited."
+  ],
+  "release_blockers": []
+}

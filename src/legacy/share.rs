@@ -64,12 +64,35 @@ pub fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(buffer)
 }
 
+thread_local! {
+    /// Set on a thread that reads a share for somebody.
+    static WANTED: std::cell::RefCell<Option<std::sync::Weak<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Files are read on this thread only for as long as somebody holds `wanted`.
+pub fn read_while(wanted: std::sync::Weak<()>) {
+    WANTED.set(Some(wanted));
+}
+
+fn still_wanted() -> io::Result<()> {
+    let wanted = WANTED.with_borrow(|wanted| match wanted {
+        Some(wanted) => wanted.strong_count() > 0,
+        None => true,
+    });
+    if wanted {
+        return Ok(());
+    }
+    Err(io::Error::other("nobody waits for this any more"))
+}
+
 /// Read one regular file and hash it in chunks, read-only.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
     let mut file = OpenOptions::new().read(true).open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; HASH_CHUNK];
     loop {
+        still_wanted()?;
         let read = file.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -91,6 +114,7 @@ pub struct DirListing {
 
 /// Sorted directory entry names plus the count of non-UTF-8 names.
 pub fn list_dir(path: &Path) -> io::Result<DirListing> {
+    still_wanted()?;
     let mut names = Vec::new();
     let mut invalid = 0usize;
     for entry in fs::read_dir(path)? {

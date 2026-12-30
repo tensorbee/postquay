@@ -1,0 +1,68 @@
+{
+  "summary": "I read src/messages.rs (non-test code) and src/service.rs lines 1-4172 in full and followed calls into dispatch, upload, publish-result and queue-outcome code. The queue order, holding, resubmit, discard, expiry, receipt and paging logic is consistent, and the earlier fixes I traced are present with tests that assert the faulty behaviour. One new minor defect: when the accepting thread dies, the daemon loop almost always leaves through the closed channel without reading the stored error, so the service ends with exit code 0 and systemd does not restart it. Nothing was built or run; all conclusions come from reading.",
+  "findings": [
+    {
+      "id": "LC33-01",
+      "title": "A fatal error of the accepting thread is discarded, and the service ends as if it had been stopped",
+      "category": "reliability and recovery",
+      "location": "src/service.rs:1347 (daemon_loop, RecvTimeoutError::Disconnected), with src/service.rs:988-993, 1420, 1722-1730 and 1759-1768 (AcceptLoop::start, AcceptLoop::stop)",
+      "evidence": "On an accept error that is neither PeerRejected nor Disconnected, the accepting thread stores the error, breaks, closes the listener and ends, which drops the last mpsc::Sender<Call>. daemon_loop looks at accept.take_failure() only at one point in the middle of each round and then blocks in connection_rx.recv_timeout(wait). Dropping the sender wakes that call at once with Disconnected, and that arm is a bare `break`. accept_failure is still None, so line 1420 returns Ok(()). run_daemon then calls accept.stop(), whose last statement takes the stored error out and throws it away. No other place reads it. A panic of the accepting thread takes the same way and stores no error at all. The systemd unit written by src/supervisor.rs has Restart=on-failure, which does not act on exit code 0.",
+      "reproduction": "By reading, not run: 1) the service idles in recv_timeout. 2) listener.accept() returns an I/O error outside the handled set (ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM), for example EACCES or EPERM from a Linux security module. 3) The thread stores the error and ends. 4) recv_timeout returns Disconnected before the loop comes round to take_failure. 5) `service run` prints no error and exits 0, and systemd leaves it down. Only if the thread fails while the loop is between recv_timeout and line 990 is the error reported. I know of no common trigger: the likely accept errors are already handled in src/ipc/unix.rs.",
+      "root_cause": "The failure is signalled in two ways, by the stored error and by the closed channel, and the way that is normally noticed first does not consult the other.",
+      "impact": "Technical: the code written to stop with an error when nobody can connect any more does not do so. User: on Linux the installed background service stays down without a reason until someone starts it. No message is lost, because the ordered shutdown still runs. No security impact.",
+      "recommendation": "In the Disconnected arm take the failure before leaving: `accept_failure = accept.take_failure()`, and use a generic ipc error when none is stored (the thread panicked), since a closed channel before accept.stop() is never a normal end.",
+      "tradeoffs": "None of note. An ordered stop leaves the loop through the `stop` flag and does not reach this arm.",
+      "verification": "A test that ends the accepting thread with an injected accept error while the loop waits, and asserts that run_daemon returns Err. It must fail on the present code. A second case for a thread that ends without a stored error.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Message, event, outbox row, attachments and the legacy publish row of a local send commit in one transaction, and a repeated operation returns its receipt before current thread rules are applied.",
+    "A message keeps one place (rowid) across outbox and held_drafts, and the next place is taken above both tables, so holding and resubmitting cannot reorder a conversation.",
+    "Doubt about delivery is kept explicitly (may_have_arrived, uncertain) and only a receipt settles it; discard tells the person when a message may already have arrived.",
+    "Slots for remote work are checked before a worker job starts, with a share kept for commands and a limit for each profile.",
+    "Slow local clients are read and answered on bounded threads, and a stopping service answers everyone who still waits."
+  ],
+  "coverage": [
+    {"module": "src/messages.rs", "depth": "full", "note": "Lines 1-4568 (all non-test code) read. Of the tests (4569-7383) only 5412-5500, 6103-6158, 6200-6255 and 7290-7383."},
+    {"module": "src/service.rs 1-4172", "depth": "full", "note": "All lines read."},
+    {"module": "src/service.rs 4173-22343", "depth": "partial", "note": "Only to follow calls: about 5285-5412, 5540-5790, 5940-6060, 6535-6800, 7020-7036, 7336-7475, 8698-8930, 9205-9330, 13925-14060, 16990-17240, 19480-19680, 21690-21900. The rest was not read."},
+    {"module": "src/service.rs tests (22344-36562)", "depth": "skimmed", "note": "Read 27483-27560, 33833-33888 and 33942-34110. Other named tests were only located."},
+    {"module": "src/ipc/unix.rs", "depth": "partial", "note": "Lines 179-520: accept, bind, connect, state directory, lock, fallback folders. The receive code and peer check were not read."},
+    {"module": "src/ipc/windows.rs", "depth": "skimmed", "note": "accept only; Windows is not supported in this release."},
+    {"module": "src/supervisor.rs", "depth": "skimmed", "note": "Only the systemd unit template and the KeepAlive setting."},
+    {"module": "src/journal.rs, src/bindings.rs, src/domain.rs, src/contract.rs, src/retention.rs, src/spool.rs, src/file_io.rs", "depth": "not_read", "note": "Left to the other passes; only searched for statements that touch the queue tables, memberships and VACUUM."},
+    {"module": "PQ-005", "depth": "full", "note": "complete_progress updates one manifest_index only. The test finishing_one_file_leaves_the_others_to_upload exists; its body was not read."},
+    {"module": "PQ-007", "depth": "full", "note": "validate_local_reply returns early for a stored operation and publish compares the digest. The test asserts the same message ID, operation_conflict for changed content, and the message count, so it can fail."},
+    {"module": "LC-003", "depth": "partial", "note": "A lost sign-in ends the upload without failing the message, and resume_uploads skips profiles that cannot send. The chunk phase itself was not read; the named test exists."},
+    {"module": "LC-005", "depth": "full", "note": "keep_for_a_late_result and give_up both record the send as uncertain, and the profile is made due when nothing more is awaited. The test asserts state and schedule and can fail."},
+    {"module": "LC-006", "depth": "partial", "note": "remote_full, attachments_full and imports_full are checked before work starts. start_hydration was not read."},
+    {"module": "LC-010", "depth": "full", "note": "resume_uploads compares running uploads with the limit and also limits each profile."},
+    {"module": "LC-012", "depth": "full", "note": "After the loop, pending sends are settled as uncertain, every waiting connection is answered, calls not begun are answered, and the workers are stopped last."},
+    {"module": "LC30-01", "depth": "full", "note": "NEXT_PLACE, move_to_held, resubmit_commit, accept_held and refuse_before_older keep and use one place. No VACUUM runs on the journal, so rowids are stable. The test checks the order with falling IDs."},
+    {"module": "LC30C-02", "depth": "full", "note": "hold, fail and the reset paths go to wait_for_journal. The test covers unwritable and unreadable tables."},
+    {"module": "LC31-01", "depth": "full", "note": "A refusal invalid_parent holds the message with its text and what answers it; resubmit is refused. The tests check the payload and the held rows."},
+    {"module": "LC31D-01", "depth": "full", "note": "The direct publish path uses reason_to_hold and hold_refused, and so does the upload path."},
+    {"module": "LC31D-02", "depth": "full", "note": "A failed hold makes the profile due again; the test injects a failing insert and asserts it."},
+    {"module": "PQ-089", "depth": "partial", "note": "The refused send: mark_refused errors count as still to be checked. The claim and wake part was not read."},
+    {"module": "ARCH31-001", "depth": "full", "note": "WAITING_OF_CHANNEL uses +o.channel_id; the test asserts the index outbox_due in the query plan."},
+    {"module": "ARCH31-002", "depth": "full", "note": "note_upload_end calls a_send_ended for a settled upload."},
+    {"module": "SC32-001", "depth": "partial", "note": "note_queue_pass starts the queue again only when nothing is left and no delay is asked for. a_send_ended in src/sync.rs and the test body were not read."},
+    {"module": "LC32-01", "depth": "full", "note": "parent_arrived is asked on the direct, queued and upload paths; an unreadable journal keeps the text. The test covers the direct and the queued path."},
+    {"module": "LC32-02", "depth": "full", "note": "age_seconds takes the first 19 characters; the test covers times with and without milliseconds."},
+    {"module": "LC32D-01", "depth": "not_read", "note": "Its test exists. The code is in the part of another pass and was not checked."}
+  ],
+  "checks_run": [
+    "Read-only shell commands (sed, grep, wc) on the checkout; no other checks",
+    "The report was parsed as JSON after it was written"
+  ],
+  "limitations": [
+    "Nothing was built, run or measured, by rule. That the named tests fail without their fixes was judged from the assertions I read, or taken as the implementer's claim in evidence.md.",
+    "LC33-01 is confirmed by tracing the code. Its trigger, an unusual accept error, was not reproduced and should be rare."
+  ],
+  "release_blockers": []
+}

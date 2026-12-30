@@ -1,0 +1,215 @@
+{
+ "summary": "The area is sound. The recent fixes are in place, and the tests I read for them can fail. One small new point: the fix of 4SS25-001 recognises a browser by a value that a computer may choose for itself, so such a computer is missing from the lists of possible copies. Nothing found blocks the release. This is a reading review; nothing was built or run.",
+ "findings": [
+  {
+   "id": "4SS26-001",
+   "title": "A computer can call itself a web browser and is then left out of the lists of computers that may still hold a copy",
+   "category": "Identity, authorisation and trust boundaries",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/http.rs:1083-1095 (platform of POST /v1/auth/exchange); src/server/auth/tokens.rs resolve_device; src/server/lifecycle.rs:1339 (computers); src/server/web/api.rs:798 (has_computer); src/server/web/sessions.rs:33 and 192-226 (browser_device)",
+   "evidence": "The fix of 4SS25-001 leaves out every device whose `platform` is 'web'. The server uses that value as its own mark for a browser record (BROWSER_PLATFORM), but the exchange route accepts any non-empty `device.platform` within the length limit and without control characters, so 'web' too. resolve_device stores it unchanged on insert, and on update through COALESCE(?2, platform). A search of src/server for `platform` shows no other check. One list in lifecycle.rs is used by the archive and purge impact, the lifecycle status and the retention preview, so all of them drop such a computer.",
+   "reproduction": "Traced in the code, not run. 1. A member redeems a computer or join link with POST /v1/auth/exchange and body {\"invite\": CODE, \"device\": {\"hostname_label\": \"laptop\", \"platform\": \"web\"}}. 2. It gets normal access and refresh tokens and can read the channel. 3. An administrator asks for a trim, archive or purge preview: the computer is not in `devices`. 4. GET /web/api/people reports has_computer=false if it is the person's only computer, and the Computers page treats it as all browsers of that person ('Sign out' instead of 'Disconnect'). 5. If the person has no older browser record, the next password sign-in picks this row in browser_device and renames it 'Web browser'.",
+   "root_cause": "A value that the server reserves for its own records is taken from the client, and a statement about deletion now depends on it.",
+   "impact": "An administrator who deletes messages is not told about one computer that may still hold them, and the People and Computers pages describe it wrongly. It gives no extra access, the shipped client sends its real system name, and only a member with a program of their own can do it to their own computer. Disconnecting the entry still ends its tokens.",
+   "recommendation": "Refuse platform 'web' in the parser of the exchange route with invalid_payload, using the constant BROWSER_PLATFORM. Also make sure an exchange cannot take over a browser record through `device_id`, for example by not reusing a device whose platform is 'web' there.",
+   "tradeoffs": "A program that already sends 'web' would be refused; the shipped client does not. A separate column for the kind of record would be cleaner but needs a migration.",
+   "verification": "A test that exchanges an invite with platform 'web' and expects 400 invalid_payload, and one that shows a normal computer still appears in the preview beside a browser record."
+  }
+ ],
+ "strengths": [
+  "Rights, the computer and the browser session are read again inside the write transaction, so a request that waited cannot act on lost access.",
+  "Every channel read resolves the channel through the organisation of the token and gives one uniform 404.",
+  "Downloads and live connections check access again while they are open, and a reader that stands still loses the download.",
+  "The sweep keeps files whenever it is unsure: an unreadable lease, an unfinished purge or a database that does not answer.",
+  "The web app renders message text as text, sends downloads as attachments with nosniff, and refuses to act for a person another tab replaced."
+ ],
+ "coverage": [
+  {
+   "module": "4SS25-001",
+   "depth": "full",
+   "note": "lifecycle::computers leaves out platform 'web' and serves all three lists. The preview test adds a browser record and expects two devices, so it fails without the condition. The condition trusts a value the client can choose: 4SS26-001."
+  },
+  {
+   "module": "4SS24-001",
+   "depth": "full",
+   "note": "sweep_plan skips stage files of a channel with an unfinished purge job and blobs of a purging channel; remove_unrecorded_blobs skips it as well and keeps files if the database cannot answer. The test covers deleting, failed and completed."
+  },
+  {
+   "module": "4SS23-001",
+   "depth": "full",
+   "note": "purge::step returns Held in every phase before rescanning, also for failed jobs by their checkpoint; the worker does not ask again until a restart or request. The test covers held and not held phases, and going on without the hold."
+  },
+  {
+   "module": "4SS23-002",
+   "depth": "full",
+   "note": "Both periods are at most 100 years in config.rs; the test has values on both sides."
+  },
+  {
+   "module": "4SS22-001, 4SS21-001, WT22-01",
+   "depth": "full",
+   "note": "goes_on is called inside the write transaction for renaming the organisation, changing and removing a person, computers, keys and passkeys. The test holds the write lock, signs the browser out and expects 401 for all six."
+  },
+  {
+   "module": "4SS20-002",
+   "depth": "full",
+   "note": "require_active_member and the member changes read the device and its grant again in the transaction. Test found by name, body not read."
+  },
+  {
+   "module": "4SS15-001, 4SS10-001, 4SS9-002",
+   "depth": "full",
+   "note": "still_recent is called inside the transaction for links, keys, new people and more rights. The race test makes the sign-in old while the request waits."
+  },
+  {
+   "module": "4SS19-001, 4SS20-001, 4SS8-002, 4SS7-001, 4SS7-002, 4SS6-001, 4SS2-002, 4SS3-003",
+   "depth": "partial",
+   "note": "The trim and policy code was read in full and no open cause was found. The named tests exist; their bodies were not all read."
+  },
+  {
+   "module": "4SS6-002, 4SS6-004",
+   "depth": "partial",
+   "note": "A restore sets pause_reason 'restored'; the default age is 7,776,000 seconds (90 days). Only the relevant lines of backup.rs were read."
+  },
+  {
+   "module": "4SS6-005, 4SS7-003, 4SS12-001",
+   "depth": "full",
+   "note": "The sweep clears name and checksum of uploads of deleted messages, and in an archive removes only blobs whose uploads all belong to deleted messages. Test names found, bodies not read."
+  },
+  {
+   "module": "4SS18-001, 4SS11-001, 4SS11-002, 4SS11-003, 4SS10-002, 4SS10-003",
+   "depth": "partial",
+   "note": "tokens.rs and web/sessions.rs were read: old credentials of a device are deleted on connecting again, expired ones are removed in small numbers, a new sign-in replaces the session. Test names found."
+  },
+  {
+   "module": "4SS13-001, 4SS3-002, 4SS2-003",
+   "depth": "full",
+   "note": "http.rs asks a reader first about refresh secrets, invites and keys, before the writer. Test names found."
+  },
+  {
+   "module": "4SS17-001, 4SS17-002, 4SS16-002, 4SS15-002, 4SS6-003, 4SS2-001, 4SS14-001",
+   "depth": "partial",
+   "note": "Guesses are counted before the slow work and refunded, by typed name and by person; a blocked entry is not pushed out of a full table; IPv4-mapped loopback is recognised and IPv6 counts by /64. Test names found."
+  },
+  {
+   "module": "4SS16-001",
+   "depth": "full",
+   "note": "Deferral accepted: the documented limit in docs/hld/17-keys-and-web-app.md matches the code."
+  },
+  {
+   "module": "4SS9-001",
+   "depth": "full",
+   "note": "Incoming messages are at most 4 KiB, data ends the connection, and an account has at most 100. Test name found."
+  },
+  {
+   "module": "4SS9-003, 4SS3-001, 4SS2-004, 4SS7-004, 4SS8-001",
+   "depth": "partial",
+   "note": "Purge and trim require a human member in the transaction; approvals are among the deleted tables; private answers are no-store; computer links end with a new password, a removed passkey and a browser sign-out."
+  },
+  {
+   "module": "4SS8-003",
+   "depth": "full",
+   "note": "The device list requires a grant for the organisation of the channel."
+  },
+  {
+   "module": "4SS6-006, 4SS18-002, 4SS9-004, 4SS11-004, 4SS11-005, 4SS12-002",
+   "depth": "skimmed",
+   "note": "Code or document of the area read; each fix was not traced separately. The tests named for 4SS6-006, 4SS18-002 and 4SS12-002 exist."
+  },
+  {
+   "module": "4SS7-005",
+   "depth": "not_read",
+   "note": "Recorded as the same as 3SM7-01, which belongs to another area."
+  },
+  {
+   "module": "ARCH23-001",
+   "depth": "full",
+   "note": "settle_jobs reads a failed list again and still tries failed jobs once; the test checks both."
+  },
+  {
+   "module": "WT25-01",
+   "depth": "full",
+   "note": "The server decides `expired` and approve.tsx uses only that. A page test covers it."
+  },
+  {
+   "module": "TESTA25-01, TESTA25-02, TESTA22-04",
+   "depth": "partial",
+   "note": "The other-organisation test now uses one person in both organisations on one server and a positive control. The password test uses the passwords first and requires a log. The changed part of tests/auth.rs was not read."
+  },
+  {
+   "module": "src/server/people, tenancy, invitations, approvals, limiter, account_leave, lifecycle, purge, retention, config, context",
+   "depth": "full",
+   "note": "Production code read; test modules only where named above."
+  },
+  {
+   "module": "src/server/auth",
+   "depth": "partial",
+   "note": "extractor.rs and tokens.rs read in full; config.rs partly; mod.rs in part."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Production code read except parts of the invitation preview and redemption and some small helpers at the end."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "full",
+   "note": "Production code read."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "partial",
+   "note": "Codes, status and most descriptions read; the end of the file, with the extra fields of the answers, was not."
+  },
+  {
+   "module": "src/server/web",
+   "depth": "full",
+   "note": "mod, api, sessions, passwords and passkeys read."
+  },
+  {
+   "module": "src/server/routes",
+   "depth": "partial",
+   "note": "admin, invitations, lifecycle, retention, uploads, messages, org and channels read (tests of some skipped); sessions.rs to its parsers. claims, coordination and transitions not read."
+  },
+  {
+   "module": "src/server/uploads.rs, stream.rs, sync.rs, sessions.rs, mod.rs",
+   "depth": "partial",
+   "note": "Authorisation, download, sweep, live connection and paging read; the last helpers of each and the end of the shutdown path not."
+  },
+  {
+   "module": "web/src",
+   "depth": "partial",
+   "note": "api, session, router, live, passkeys, approvals, threads, main and all pages read, with the password, sign-in, copy, link and layout components. confirm.tsx and the ui folder not read. Message text is rendered as text only."
+  },
+  {
+   "module": "deploy, deny.toml, Cargo.toml, web/package.json",
+   "depth": "partial",
+   "note": "Templates, unit, firewall and provision.sh read; pilot-check.sh, rollback.md and deploy/README.md not. Dependency versions were not compared with advisories."
+  },
+  {
+   "module": "src/server/db.rs, migrate.rs, check.rs, fs.rs, events.rs, messages.rs, agents.rs, claims.rs, coordination.rs, transitions.rs, duties.rs, roster.rs, work.rs, shutdown.rs",
+   "depth": "not_read",
+   "note": "Other areas; only single lines were seen in searches."
+  },
+  {
+   "module": "docs",
+   "depth": "partial",
+   "note": "hld/17 through Limits, most of retention.md and about 28 kB of removal.md."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the exported tree with cat, sed, grep, head, find, ls and wc.",
+  "Parsed this report as JSON and compared its fields and values with the schema, using a short Python command without the jsonschema package."
+ ],
+ "limitations": [
+  "Nothing was built or run, no test included, because the brief forbids it. The finding is traced in the code, not reproduced. Whether the tests pass is known only from review-context/evidence.md, which I did not verify.",
+  "One of my first commands contained `git log` inside the exported tree, against the rule not to use git. It printed nothing and nothing was taken from it.",
+  "Several commands printed more than the tool shows, and it saved the full output under the home directory. I did not open those files and read the sources again in smaller parts. A short preview of one such file was shown to me.",
+  "The review ran over a long session whose first part I have only as my own summary, so notes on files read early rest on that summary.",
+  "Of findings.md I read the start, the last cycles and the rows of this area. changes.diff was only listed by file; baseline.md and coverage.md were not read.",
+  "Known vulnerabilities of dependencies could not be checked without the network."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,263 @@
+{
+ "summary": "One finding (P3). The operations area is sound as far as it can be judged by reading. The wait that PQ-087 added to an explicit `service start` undoes part of C5-OPS-006: a start that waits while `postquay uninstall` holds the service lock takes that lock afterwards and runs a service from a program that has been removed. The other earlier fixes listed in coverage are present in the code. Nothing was built or run.",
+ "findings": [
+  {
+   "id": "C29-OPS-001",
+   "title": "A `service start` that waits during an uninstall starts the removed program, and can disturb --purge-data (PQ-087 reopens C5-OPS-006)",
+   "category": "reliability and recovery",
+   "location": "src/service.rs lock_after_a_stop and run_foreground; src/self_update.rs uninstall; src/cli/onboard.rs ensure_service",
+   "evidence": "`uninstall` calls `service::stop()` when the service runs, which records manual_stop=true, and then holds service.lock through `wait_until_stopped` with the comment 'It is kept until the programs are gone, so that nothing starts again'. That relied on a second start failing at once with AlreadyRunning. `lock_after_a_stop` now retries every 25 ms for up to STOP_TIMEOUT (30 s) whenever the lock is taken and manual_stop is true. It cannot tell a service that is ending from an uninstall or another holder. When `uninstall` drops the lock, the waiter gets it. No later guard stops it: install.json is gone, so `managed_install_root()` is None, `recover_pending_before_start` returns Ok(None) and `is_superseded()` returns false. `run_daemon` then opens the journal and clears manual_stop. With --purge-data, `remove_dir_all` unlinks service.lock while the directory still exists; `ipc::acquire_lock` opens with create(true), so the waiter can create and lock a new file, and then a new journal, in the directory being erased. If the directory is already gone, acquire_lock fails and the waiter ends, so the purge case depends on timing. The case without purge does not depend on a narrow window: any start begun while the uninstall holds the lock is enough.",
+   "reproduction": "Traced in the code, not executed. 1. Managed install with a running service. 2. Run `postquay uninstall --yes`. 3. While it holds the lock (from the end of the old service until the files are removed), run `postquay service start`, or `postquay run`, `here`, `web` or `connect`, whose `ensure_service` starts `service start` in the background. 4. The uninstall reports success and releases the lock; the waiting process takes it and serves. With `--purge-data`, the waiter may instead take a newly created service.lock during the erase.",
+   "root_cause": "manual_stop=true together with a held lock is taken to mean 'the old service is ending'. An uninstall produces the same two signs, and the waiter does not check after its wait that its program and state directory are still the ones it began with.",
+   "impact": "After an uninstall that reported success, a service of the removed program keeps running and manual_stop is cleared. With --purge-data the erase can fail with uninstall_conflict after the programs are gone, or a new empty state directory content can appear while data was reported as erased. It needs a start at the same moment, for example by an agent launch, hence P3.",
+   "recommendation": "After a wait in `lock_after_a_stop`, and before the journal is opened, refuse to go on when the program was started from a managed install that no longer exists (remember `managed_install_root()` before the wait and compare after it), and when the locked file is no longer the one at state/service.lock (compare device and inode). Alternatively let the uninstall leave a mark that the waiter refuses. For the purge, removing service.lock last also closes the window.",
+   "tradeoffs": "A small extra check on explicit starts that had to wait. The quick start after an ordinary stop, which PQ-087 wanted, stays as it is.",
+   "verification": "Hold the service lock in a test with manual_stop recorded, start `service start` from a managed install, remove the install as `uninstall` does, release the lock, and expect the start to end with an error and no journal to be opened. Repeat with --purge-data and expect the state directory to be absent afterwards. Keep `a_start_right_after_a_stop_waits_for_the_old_one` passing.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Updates verify signature, expiry and replay floor before use, and a journal with explicit phases drives recovery and rollback.",
+  "Server backups hold one lock for the whole run, and restore is fenced.",
+  "The legacy adapter writes only in its own role directory, under a lock, with temp-plus-rename and a collision check; imports verify everything before the first write.",
+  "All 376 registry crates in Cargo.lock come from crates.io, and all 243 resolved npm packages come from registry.npmjs.org, with as many integrity entries."
+ ],
+ "coverage": [
+  {
+   "module": "PQ-087",
+   "depth": "full",
+   "note": "Does what it says after an ordinary stop, and its test covers that. Incomplete: it also waits for an uninstall. See C29-OPS-001."
+  },
+  {
+   "module": "C5-OPS-006",
+   "depth": "full",
+   "note": "The uninstall still holds the lock, but a waiting start takes it afterwards. See C29-OPS-001. The install script's fallback rechecks the lock before it erases."
+  },
+  {
+   "module": "CLI28-002",
+   "depth": "partial",
+   "note": "ensure_service starts the service in the background and allows for the 30 s wait. Read; the fix has no test of its own, as evidence.md says."
+  },
+  {
+   "module": "LC28C-01",
+   "depth": "full",
+   "note": "reconcile_startup leaves a planned cutover unfrozen and frees rows an earlier version froze; the test covers a planned channel after a restart."
+  },
+  {
+   "module": "LC28C-02",
+   "depth": "full",
+   "note": "Parity and activation call import_in_progress and refuse. The test sets the state of the import batch by hand."
+  },
+  {
+   "module": "LC28C-03",
+   "depth": "partial",
+   "note": "read_chunk and hash_file return Changed only for a missing or short file, any other error is Io. The test covers an unreadable and a missing file. Not every caller was followed."
+  },
+  {
+   "module": "OPS-01",
+   "depth": "full",
+   "note": "doctor reads the install and update records from managed_install_root."
+  },
+  {
+   "module": "OPS-02",
+   "depth": "full",
+   "note": "doctor_check_bounds reads data and checks protocol, schema and every check."
+  },
+  {
+   "module": "OPS-03",
+   "depth": "full",
+   "note": "update answers 'current' only after signature and expiry were verified."
+  },
+  {
+   "module": "OPS-04",
+   "depth": "full",
+   "note": "login_executable uses the current link."
+  },
+  {
+   "module": "C5-OPS-005",
+   "depth": "full",
+   "note": "Same code as OPS-02."
+  },
+  {
+   "module": "C5-OPS-007",
+   "depth": "full",
+   "note": "backup.lock is held for the whole run."
+  },
+  {
+   "module": "C5-OPS-008",
+   "depth": "full",
+   "note": "provision.sh checks the candidate first and keeps the old program."
+  },
+  {
+   "module": "C5-OPS-009",
+   "depth": "partial",
+   "note": "The publish step is repeatable and asks Pages to build. Only GitHub can prove it."
+  },
+  {
+   "module": "OPS4-05",
+   "depth": "partial",
+   "note": "Read with the publish step of the release workflow."
+  },
+  {
+   "module": "C6-OPS-002",
+   "depth": "full",
+   "note": "hold_snapshot is present."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "partial",
+   "note": "safe.directory is set in the workflow. Only GitHub can prove it."
+  },
+  {
+   "module": "C6-OPS-006",
+   "depth": "full",
+   "note": "TimeoutStopSec 45 is above the 30 s stop limit."
+  },
+  {
+   "module": "C11-OPS-004",
+   "depth": "full",
+   "note": "provision.sh keeps the configuration."
+  },
+  {
+   "module": "C19-OPS-002",
+   "depth": "full",
+   "note": ".previous is replaced only when the program changed."
+  },
+  {
+   "module": "C26-OPS-002",
+   "depth": "full",
+   "note": "The publish step refuses an older release."
+  },
+  {
+   "module": "C27-OPS-002",
+   "depth": "full",
+   "note": "The snapshot is listed before it is published, and unfinished copies go after an hour."
+  },
+  {
+   "module": "ARCH-01, PQ-079, OPS-12",
+   "depth": "partial",
+   "note": "The reasons for the deferral or partial rejection seemed justified from their text."
+  },
+  {
+   "module": "other earlier operations and local-core ids",
+   "depth": "not_read",
+   "note": "Not checked one by one. Their code was read as part of the modules below, without matching each id to its fix."
+  },
+  {
+   "module": "src/self_update.rs",
+   "depth": "full",
+   "note": "Lines 1-4170; the unit tests after that only in part."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "full",
+   "note": "Lines 1-920."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "full",
+   "note": "Lines 1-2630, not its tests."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "full",
+   "note": "Lines 1-1395, not its tests."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "full",
+   "note": "Lines 1-352."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "partial",
+   "note": "Most of the Linux part with its tests, and lines 1-470; the end of the Linux helpers was not read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Start and stop, lifecycle, legacy import and cutover commands. The rest belongs to other passes."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "full",
+   "note": "Lines 1-2376."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Lines 230-2640; not the head or the tests."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "Up to about line 1530; not the end of scan_message or the tests."
+  },
+  {
+   "module": "src/legacy/{share,protocol,inventory,writer,mod}.rs",
+   "depth": "full",
+   "note": "Without tests."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": ".github/workflows/",
+   "depth": "full",
+   "note": "release.yml and preview.yml."
+  },
+  {
+   "module": "scripts/",
+   "depth": "partial",
+   "note": "release.py and verify.py read; host_pilot.py, sprint_workflow.py, sync_agent_skills.py and their tests not read."
+  },
+  {
+   "module": "build.rs, Cargo.toml, deny.toml",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "Cargo.lock, web/package-lock.json",
+   "depth": "skimmed",
+   "note": "Only package sources and the number of integrity entries were checked by search."
+  },
+  {
+   "module": "docs/publishing.md, docs/release/",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "tests/",
+   "depth": "skimmed",
+   "note": "Only the tests named in this report, partly by search."
+  },
+  {
+   "module": "review-context/changes.diff, baseline.md, coverage.md",
+   "depth": "not_read",
+   "note": "The current code was read instead of the diff."
+  }
+ ],
+ "checks_run": [
+  "Read and search commands only (sed, grep, cat, ls). No build, test, lint or audit was run.",
+  "Counted package sources in Cargo.lock and web/package-lock.json with grep.",
+  "Parsed this report and compared its keys and enum values with schema.json."
+ ],
+ "limitations": [
+  "The finding was traced in the code and not reproduced, because the brief forbids running the product.",
+  "No vulnerability data was available: cargo audit, cargo deny and npm audit were not run, so no statement is made about known vulnerabilities.",
+  "GitHub workflows, Pages, systemd, launchd, Caddy and nftables were judged from their files only.",
+  "Test results in review-context/evidence.md are the implementer's and were not repeated."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,82 @@
+{
+  "summary": "Independent read-only Round 56 specialist audit of Postquay's web application (web/src/, web/dist/index.html), server web routes and session/auth layer (src/server/web/, src/server/routes/uploads.rs, src/server/stream.rs, src/server/sync.rs, src/server/http.rs), terminal UI (src/tui.rs, src/ui.rs), and user/operator guides (docs/guide/). All prior web/TUI fixes across Cycles 1-52 (WT-01 through WT-13, WT38-03, WT39-01, WT40-001 through WT40-003, WT41-001, WT42-001, WT43-001, WT44-001, WT44-002, WT47-001, WT48-001, WT51-001, WT52-001) were directly verified against the codebase with no regressions found. One new P3 UI/UX defect (WT56-001) was confirmed in the TUI Wake view: LiveState::apply() updates the snapshot without tracking or clamping LiveState::selection for LiveView::Wake, leaving the cursor out of bounds (ghost selection, unhighlighted rows, Down no-op, and D refusing with a misleading 'press R to re-read' message) when bindings shrink or shifting silently onto another binding when an earlier binding is removed. No P0, P1, or P2 defects or release blockers were found in 7-web-tui.",
+  "findings": [
+    {
+      "id": "WT56-001",
+      "title": "TUI Wake view does not re-pin or clamp `LiveState::selection` across snapshot refreshes, leaving an invisible out-of-bounds cursor when bindings shrink",
+      "category": "UI/UX (domain 14) / TUI state management (domain 7)",
+      "location": "src/tui.rs:3212-3240 (LiveState::apply), src/tui.rs:3383-3405 (LiveState::resolve_selection), src/tui.rs:5181-5192 (LiveState::handle_view_key), src/tui.rs:6260-6282 (LiveState::open_wake_disable_confirm), src/ui.rs:2237-2246 (view_wake)",
+      "evidence": "Unlike the four coordination list views (Coordinator, Handover, Transfer, Departure), which preserve and clamp `self.selection` by immutable ID via `marked_id()` / `position_of()` on `CoordinationRead` (src/tui.rs:4024-4030, 5453-5493), `LiveView::Wake` renders its selectable binding list directly from `self.snapshot` via `pinned_wake_channel()` (src/ui.rs:2195, 2237). `LiveState::apply()` (src/tui.rs:3212-3240) replaces `self.snapshot` and calls `self.resolve_selection()` (src/tui.rs:3383-3405), which only resolves `selected_channel` and `selected_thread` and never updates or clamps `self.selection`. In `view_wake` (src/ui.rs:2237-2246), highlighting checks `index == state.selection` without clamping; in `handle_view_key` (src/tui.rs:5181-5192), `Down` checks `if self.selection + 1 < len` (becoming a no-op when `selection >= len`) and `Up` decrements by 1 per keypress (`saturating_sub(1)`); and `open_wake_disable_confirm` (src/tui.rs:6271-6281) looks up `block.bindings.get(self.selection)` and on `None` sets the error notice 'Select a binding first · press R to re-read the wake block.'",
+      "reproduction": "1. Open the TUI on a channel with 3 wake bindings and press `W` to enter `LiveView::Wake`.\n2. Press `Down` twice so `state.selection == 2` (selecting the 3rd binding).\n3. While `LiveView::Wake` remains open, remove 2 bindings (e.g., via CLI unbind or channel change) and let a periodic or `R`-triggered snapshot refresh call `LiveState::apply()` with `block.bindings.len() == 1`.\n4. Observe: `state.selection` remains `2`. `view_wake` renders the remaining binding without the `▸ ` marker or MINT highlight (`chosen == None`). Pressing `Down` does nothing. Pressing `D` refuses with 'Select a binding first · press R to re-read the wake block.' Pressing `R` fetches another snapshot and leaves `state.selection == 2` still out of bounds. The operator must press `Up` twice blindly (decrementing 2 -> 1 -> 0) before the binding becomes highlighted and actionable again.\n5. Similarly, if binding 0 is removed while binding 1 (`selection == 1`) is selected out of 3 bindings, `state.selection` stays `1` and silently shifts onto binding 2 rather than following binding 1 by `binding_id`.",
+      "root_cause": "`LiveState::apply()` and `LiveState::resolve_selection()` only reconcile `selected_channel` and `selected_thread` when a new `Snapshot` arrives; `LiveView::Wake` is the only list-selection view backed by `Snapshot` rather than `CoordinationRead`, and it was omitted from ID-based selection re-pinning and bounds clamping.",
+      "impact": "When bindings on the pinned channel are removed while the Wake view is open, the operator loses the visible cursor, `Down` stops working, and `D` fails with a misleading instruction to press `R` (which cannot recover the out-of-bounds index). If an earlier binding is removed, the selection index silently shifts to the next binding (though `WakeDisableConfirm` displays the target `binding_id` and requires typing `DISABLE`, preventing silent wrong-target mutation). No panic occurs because `Vec::get` and `enumerate()` are bounds-safe.",
+      "recommendation": "In `LiveState::apply()` (src/tui.rs:3212), when `self.view == LiveView::Wake`, capture the currently selected `binding_id` from `pinned_wake_channel().and_then(|c| c.wake.as_ref()).and_then(|b| b.bindings.get(self.selection)).map(|b| b.binding_id.clone())` before updating `self.snapshot`. After `self.snapshot = Some(snapshot); self.resolve_selection();`, reposition `self.selection` to the matching `binding_id`'s index in the updated `pinned_wake_channel()` wake bindings, falling back to `self.selection.min(bindings.len().saturating_sub(1))` (or `0` when empty) if the previously selected binding was removed.",
+      "tradeoffs": "Minimal extra O(N) scan over at most 10 bounded wake bindings per snapshot only while `self.view == LiveView::Wake`. Preserves stable ID-pinned selection consistent with `marked_id()` / `position_of()` in coordination views and eliminates ghost out-of-bounds cursors.",
+      "verification": "Add a unit test in `src/tui.rs` opening `LiveView::Wake` on a 3-binding snapshot, advancing `selection` to index 2, applying a refreshed 1-binding snapshot, and asserting `state.selection == 0`, `view_wake` renders `▸ `, and `D` opens `WakeDisableConfirm` for the remaining binding; plus a second case removing binding 0 while binding 1 is selected and asserting `state.selection` follows binding 1's `binding_id` to index 0.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Browser session, origin, and CSRF boundaries are defense-in-depth: SameSite=Strict HttpOnly session cookies (__Host- prefix over HTTPS), separate constant-time CSRF header token (x-postquay-csrf), strict Origin header matching against public_origin/Host on all non-GET /web/api routes, strong-session enforcement (!session.strong blocked except /sign-out), and strict per-request nonce CSP with frame-ancestors 'none' and form-action 'none' (src/server/web/mod.rs, src/server/web/api.rs).",
+    "Cross-tab browser identity protection in web/src/lib/session.ts accurately pins held CSRF tokens across all 8 session-mutating routes (OWN_CHANGE matches every begin_session/sign_out handler in src/server/web/api.rs verbatim), preventing one tab from silently acting under a different account signed in by another tab.",
+    "Web frontend avoids unsafe HTML sinks (no dangerouslySetInnerHTML), consistently strips Unicode bidi controls across identity and label surfaces (stripBidi), enforces Content-Disposition: attachment + X-Content-Type-Options: nosniff on attachment downloads, and maintains accessible headings (<h1> on all routes/states), live status regions, dialog focus restoration, and mobile/desktop keyboard navigation.",
+    "TUI safety invariants are rigorously enforced: centralized mutation gating (block_for / mutation_block / update_block), immutable channel-ID pinning across all async reads, previews, confirmation forms, and trim approvals (matching daemon local_channel_id vs channel_id responses verified end-to-end against src/service.rs), strict visual/input z-order alignment for Help/Roster/modals and <64x20 terminal resize gating, and terminal control/bidi sanitization."
+  ],
+  "coverage": [
+    {
+      "module": "web/src/ (main.tsx, app.css, components/*, lib/*, pages/*) and web/dist/index.html",
+      "depth": "full",
+      "note": "Read all source files in web/src/ plus web/package.json, web/index.html, web/vite.config.ts, and web/dist/index.html (confirming __NONCE__ placeholder). Verified prior fixes WT-05 (channels.tsx:103-116,161-177 threadsWithoutStart batched backfill and incremental follow()), WT-10 (welcome.tsx:24-28,92-97 goTo/clear and bad-code recovery; api.ts:144-169 useAction::clear across people.tsx and computers.tsx), WT-11 (live.ts:10,22,52 'Connecting' before onopen; channels.tsx:231,239,253,402 <h1> on all states; dialog.tsx:53 aria-describedby: undefined), WT47-001 and WT48-001/4SS48-001 (stripBidi across layout.tsx, main.tsx, channels.tsx, computers.tsx, people.tsx, settings.tsx, welcome.tsx). Verified OWN_CHANGE in session.ts:16-18 against every set_cookies/begin_session route in api.rs, recent-sign-in step-up matching server still_recent routes, and Approve/Channels route parameters."
+    },
+    {
+      "module": "src/server/web/ (mod.rs, api.rs, sessions.rs, passwords.rs, passkeys.rs)",
+      "depth": "full",
+      "note": "Read all production code in mod.rs, api.rs, sessions.rs (lines 1-1600), passwords.rs, and passkeys.rs. Verified WT-02 (src/server/mod.rs:119-124 AuthRuntime::public_origin DB fallback; web/mod.rs:265-270,297 address/require_origin; web/api.rs:220-255 state()), WT-06 (web/api.rs:1503-1635 live() with stream::open cap MAX_STREAMS_PER_ACCOUNT=100, hidden cache, and pooled runtime.read in still_visible()), CSP/cookie/Origin/CSRF middleware, join() script injection guards (people::is_code + validate_origin domain charset check in src/client/mod.rs:133-140), and access-granting vs access-revoking still_recent/goes_on boundaries."
+    },
+    {
+      "module": "src/server/routes/uploads.rs, src/server/mod.rs, src/server/stream.rs, src/server/sync.rs, src/server/http.rs, src/server/people.rs, src/client/mod.rs",
+      "depth": "partial",
+      "note": "Followed execution paths out of web routes: verified WT-12 (uploads.rs:647-684 X-Content-Type-Options: nosniff and Content-Disposition: attachment with bidi/control stripping), stream hub per-account cap (stream.rs:106), events_page/snapshot_page thread_id & after_seq validation (sync.rs:196-335), web_link /sign-in#<code> generation (http.rs), CODE_ALPHABET (people.rs:27-29), and validate_origin/is_web_page (client/mod.rs:120-200)."
+    },
+    {
+      "module": "src/tui.rs and src/ui.rs",
+      "depth": "full",
+      "note": "Read all production code of src/tui.rs (lines 1-7690 plus Cycle 42-52 regression tests lines 12600-13394) and full src/ui.rs (lines 1-3452). Verified WT-01 (tui.rs:644-677,3313-3325,5342-5376,7024-7032 mutation/update gates on F, UpdateApply, RollbackPreview, RollbackApply), WT-03 (tui.rs:438-485,3457-3497,7159-7171 profile preserved on Start/Stop/Bind), WT-04 (tui.rs:5097-5116,5444-5447,5495-5508; ui.rs:1337-1370 Departure CoordinationRead and 1-based successor indexing), WT-07 (tui.rs:6929-6940 show_roster key interception), WT-08 (ui.rs:2591-2671 live_sidebar two-row scrolling), WT-09 (ui.rs:416-445,2513 dynamic wrapped draw_popup), WT-13 (ui.rs:621-623 accurate History footer; tui.rs:6948-6951 Enter selects Detail), WT38-03/WT39-01/WT40-001/WT40-002/WT40-003/WT41-001/WT42-001/WT43-001/WT44-001/WT44-002 (immutable channel-ID pinning, pinned_channel_mismatch, pinned_error_for_dropped_read, clear_pinned_read_flags, TrimApproval channel_id), WT51-001 (tui.rs:4822-4829,6906-6917 open_coord_form clears show_help and show_help precedes modals), and WT52-001 (tui.rs:6896-6903 too_small gates hidden overlays/forms/views while preserving Q/R). Confirmed WT56-001 in LiveState::apply / view_wake / open_wake_disable_confirm."
+    },
+    {
+      "module": "src/service.rs (IPC response envelopes for TUI actions)",
+      "depth": "partial",
+      "note": "Cross-checked DeferredKind response builders (src/service.rs:19980-21100) to confirm local channel_id vs local_channel_id envelope keys match src/tui.rs:7337-7365 (outcome_from_envelope) and pinned_channel_mismatch across CoordinationRead, TransitionPreview, LeavePreview, LifecycleStatus, LifecyclePreview, HistoryPreview, HistoryPolicyStatus, and ReceiptRead."
+    },
+    {
+      "module": "docs/guide/index.html, docs/guide/operator-reference.html, docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Read guide sections (#why, #use, #agents, #screen, #team, #web, #commands, #problems, #status), operator-reference.html (TUI keybindings, minimum 64x20 / wide 86x24 dimensions, stale/partial states, agent commands, updates), and HLD 17 documented limits. Verified alignment with implemented web and TUI behavior."
+    },
+    {
+      "module": "web/src/lib/session.test.ts, web/src/pages/pages.test.tsx, tests/web.rs",
+      "depth": "partial",
+      "note": "Read session.test.ts in full and skimmed pages.test.tsx (lines 1-400) and tests/web.rs (lines 1-300) to verify test coverage of cross-tab identity handling, bidi stripping, and browser auth flows."
+    },
+    {
+      "module": "review-context/ (baseline.md, coverage.md, evidence.md, findings.md, changes.diff)",
+      "depth": "partial",
+      "note": "Read baseline.md, coverage.md, evidence.md, and findings.md in full (lines 1-1835, Cycles 1-55), and skimmed changes.diff (lines 1-800) to verify every prior 7-web-tui finding status and ensure Cycle 55 fixed-pending-review items (LC55C-001, LC55D-001, CLI55-001) did not introduce regressions in web/TUI."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code trace of web frontend routing, state, CSRF/session cookie management, SSE reconnect/visibility lifecycle, thread pagination/backfill, and bidi sanitization in web/src/",
+    "Static security and contract trace of src/server/web/*, src/server/routes/uploads.rs, src/server/sync.rs, src/server/stream.rs, and src/client/mod.rs",
+    "Static end-to-end state-machine, key-routing, z-order, pinning, and rendering trace of src/tui.rs and src/ui.rs cross-checked against IPC envelope construction in src/service.rs",
+    "Direct verification of all prior 7-web-tui findings (WT-01..WT-13, WT38-03..WT52-001) against /tmp/pq-audit/neon",
+    "Documentation parity audit of docs/guide/index.html and docs/guide/operator-reference.html against src/tui.rs, src/ui.rs, and web/src/"
+  ],
+  "limitations": [
+    "Strictly read-only audit with no command execution or network access: could not run cargo test, npm test/vitest, browser Playwright/a11y checks, visual screenshot capture, live terminal resize/keystroke interaction, or verify web/dist/app.js bundle rebuild equivalence against web/src/."
+  ],
+  "release_blockers": []
+}

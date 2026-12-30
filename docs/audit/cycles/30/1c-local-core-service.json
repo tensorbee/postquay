@@ -1,0 +1,77 @@
+{
+ "summary": "Lines 4151-13024 of src/service.rs were read in full and followed into messages.rs, attachments.rs, workers.rs, sync.rs, file_io.rs and src/legacy where needed. The fixes of cycle 29 that belong here are in place, except that LC29C-04 misses the hand-over at the start of the service. The same kind of fault, a momentary read error taken as a fact, also remains in the upload code, where it can discard a queued message. Both are P4. No release blocker was found.",
+ "findings": [
+  {
+   "id": "LC30C-01",
+   "title": "LC29C-04 is incomplete: a failed read at the start of the service still leaves the waiting messages of an old share undelivered",
+   "category": "Messaging integrity and durability",
+   "location": "src/service.rs:9543-9550, start_legacy_adapters (compare hand_over, 9472-9489)",
+   "evidence": "The fix added hand_over(), which calls legacy.missed(channel_id) when pending_publish_jobs() fails, so that apply_legacy_events() tries again on a later round. start_legacy_adapters() does not use it. It has its own `if let Ok(jobs) = pending_publish_jobs(.., None) { legacy.reconcile(..) }` and drops the error. After a successful start no Resumed event is sent (the supervisor sends it only for channels in `later`), and since ARCH28-001 each new message hands over only itself. So nothing hands over the older rows until the channel is started again or the service is restarted.",
+   "reproduction": "By reading, not run. 1. An attached, running legacy channel has rows in legacy_publish with state 'pending', for example because the share was away. 2. The service restarts; legacy.start_channel() succeeds. 3. pending_publish_jobs() fails once (an I/O error, or the journal is locked longer than its 5 s busy timeout). 4. The channel is shown as running without an error, and later messages are written to the share, but the older rows stay pending.",
+   "root_cause": "The start has its own copy of the hand-over, which was not moved to the shared function.",
+   "impact": "Messages already accepted from the local agent do not reach the other side, with no error shown, until the next `channel start` or restart. Later messages overtake them. Nothing is lost from the journal.",
+   "recommendation": "Call hand_over(journal, legacy, spool, &row.channel_id, None) here and pass the Spool instead of its root.",
+   "tradeoffs": "None of note; it removes a duplicate.",
+   "verification": "Extend a_message_of_an_old_share_survives_a_failed_read: make a table that only pending_publish_jobs reads unreadable while start_legacy_adapters runs, and check that take_missed() names the channel.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC30C-02",
+   "title": "A momentary read error of the journal during an upload can fail a queued message and delete its text and files",
+   "category": "Messaging integrity and durability",
+   "location": "src/service.rs: PendingUpload::resume_after_break (5383-5423), reset_expired (5425-5466), reset_publish_expired (5476-5520)",
+   "evidence": "reset_expired and reset_publish_expired use `messages::queue_expired(..).unwrap_or(true)`, so a read that fails counts as 'expired' and leads to self.fail(). resume_after_break uses `waiting.ok().flatten()`, so after the last attempt a failed read counts as 'not queued with consent' and also leads to self.fail(). fail() reads the row again; if that second read works, it calls mark_state(.., \"failed\", ..), which sets payload to NULL and staged_files to '[]', then releases the spool copies and clears the progress. The rest of this code does the opposite: poll() returns false on Err to read again, and failed writes go to wait_for_journal().",
+   "reproduction": "By reading, not run. 1. An agent sends a message with a file and allow_queue. 2. The server is unreachable until the attempts are used up, or it answers upload_expired. 3. The one read in resume_after_break or queue_expired fails, and the next read, in fail(), succeeds. 4. The message is 'failed' with remote_unavailable or upload_expired, and its body and spool copies are gone, although the sender agreed to have it queued and it has not expired.",
+   "root_cause": "An error of the read is turned into the answer that ends the message.",
+   "impact": "The queued text and the only spool copy of its files are lost. The sender sees a failed receipt with a misleading reason. It needs a read error at one exact moment, so it is rare.",
+   "recommendation": "In all three places treat Err as wait_for_journal() and return true; the message then stays queued and resume_uploads continues from the stored progress. Treat only a successful read as expired or as sent without consent.",
+   "tradeoffs": "With a journal that stays unreadable the upload is tried again after each cool-down, as for failed writes now.",
+   "verification": "Make queue_expired and waiting_upload fail once in a unit test (for example through an injected reader) and check that the outbox row stays 'queued' with its payload and that the spool file is still there.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Uploads store their progress before going on, and an unanswered publish is settled only by its receipt.",
+  "Every import or cutover step on a channel excludes the others through one check, and a batch that no longer runs does not close the channel.",
+  "Hydration results are written in one transaction with the check that the channel is still attached and the message still present.",
+  "Changes to the server are listed without a default case, so a new kind has to be decided."
+ ],
+ "coverage": [
+  {"module": "src/service.rs 4151-13024", "depth": "full", "note": "Read completely in pieces."},
+  {"module": "src/service.rs 1-4150 and 13025-22204", "depth": "partial", "note": "Only lines 525-570, 725-1010, 1105-1140 and optional_uuid, to follow calls. The rest was not read."},
+  {"module": "src/service.rs tests (22205 onwards)", "depth": "partial", "note": "Only the tests named by the fixes verified here."},
+  {"module": "src/messages.rs", "depth": "partial", "note": "Upload progress, outbox states, expiry, waits_behind, addressed_head, start of thread."},
+  {"module": "src/attachments.rs", "depth": "partial", "note": "The state changes of an attachment row."},
+  {"module": "src/legacy", "depth": "partial", "note": "adapter.rs: runtime, supervisor loop, commands, start, pending jobs. cutover.rs: state changes. import.rs: abandon_running_batches, insert_batch."},
+  {"module": "src/workers.rs, src/sync.rs, src/file_io.rs, src/bindings.rs", "depth": "partial", "note": "Single functions, to follow calls."},
+  {"module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc, src/retention.rs, src/spool.rs", "depth": "not_read", "note": "Left to the other parts of this pass; journal.rs and retention.rs were only searched."},
+  {"module": "LC29C-01", "depth": "full", "note": "Fixed. import_in_progress ends a batch that this service does not run, and every step in this range uses it. The test checks both directions and would fail without it."},
+  {"module": "LC29C-02", "depth": "full", "note": "Fixed. A path that cannot be looked at gives a retryable error and the row stays verified; the test covers it."},
+  {"module": "LC29B-01", "depth": "full", "note": "Same as LC29C-02."},
+  {"module": "LC29C-03", "depth": "full", "note": "Fixed. parent_id goes through standard_id; the test sends it in capital letters."},
+  {"module": "LC29C-04", "depth": "full", "note": "Incomplete: incoming messages, new messages, channel start and Resumed are covered, the start of the service is not. See LC30C-01."},
+  {"module": "LC28C-02", "depth": "full", "note": "Fixed. Parity and activation both refuse while an import runs. The test was not read."},
+  {"module": "LC28C-03", "depth": "full", "note": "Fixed together with LC29C-02. A checksum that could not be made asks to try again."},
+  {"module": "ARCH29-001", "depth": "partial", "note": "Only the upload side: a new upload and a resumed one both ask waits_behind. The direct send and the queue pass are outside these lines."},
+  {"module": "LC29D-01", "depth": "partial", "note": "As ARCH29-001."},
+  {"module": "SC29-001", "depth": "partial", "note": "As ARCH29-001."},
+  {"module": "ARCH28-001", "depth": "partial", "note": "A new message hands over only itself. This makes LC30C-01 last longer."}
+ ],
+ "checks_run": [
+  "Reading and searching the source with sed and grep only.",
+  "The report was parsed and compared with the required keys and values of schema.json."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief demands. Both findings come from reading the code.",
+  "No regression test was run or seen to fail; what is said about them comes from reading them."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,106 @@
+{
+  "summary": "Round 49 read-only specialist audit (4-server-security) of Postquay at /tmp/pq-audit/neon (commit 8691f52) covering server identity, authentication, authorization, tenancy isolation, browser sign-in/session/message handling, deletion/purge/retention workflows, and security/privacy/dependency posture. Full end-to-end code path tracing across server auth, tenancy, membership, invitations, approvals, limiter, HTTP/routes, lifecycle, purge, retention, web backend, and React browser UI identified zero actionable new defects (0 findings, 0 release blockers). Every applicable 'fixed pending review' finding from review-context/findings.md (Cycle 48: 4SS48-001, WT48-001, TESTA48-001, ARCH48-001, ARCH48-002, ARCH48-003; Cycle 1: PQ-074, WT-02, WT-06, WT-10, WT-11, WT-12, PERF-03, CONC-04) was verified directly against the current code and recorded with exact file/line evidence in coverage.",
+  "findings": [],
+  "strengths": [
+    "Strict trust-boundary separation: /v1 bearer tokens and /web/api browser cookies are completely disjoint; server mutations re-read org/channel membership, roles, and device grants inside single-writer BEGIN IMMEDIATE SQLite transactions rather than trusting cached AuthContext.",
+    "Strong browser session and CSRF defenses: __Host- prefixed HttpOnly/SameSite=Strict/Secure cookies under HTTPS, constant-time X-Postquay-CSRF header verification, Origin enforcement on all non-GET /web/api routes, strict per-request nonce CSP (default-src 'none'; script-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'), COOP/CORP same-origin, Referrer-Policy: no-referrer, and plain-text React rendering with uniform stripBidi across all display surfaces.",
+    "Defense-in-depth password and passkey security: Argon2id (19 MiB, 2 passes) with random per-password salts, bounded concurrency (max 2 concurrent hashes off the SQLite writer thread), dummy hashing on unknown names, per-IP and per-account (10 failures/15m) lockouts across sign-in, password change, confirmation, and approval flows, plus strict WebAuthn challenge binding by purpose/account/subject.",
+    "Fail-closed data deletion and verification: archive, purge, trim, and retention policies require human password/passkey/operator approval bound to the exact action digest and channel/expiry parameters; purge drains backup leases and active downloads, refuses completion on unreadable directories or nonzero residual counts, preserves unobserved fields as null, and keeps tombstone/retirement proofs continuous across backup restores.",
+    "Attachment download safety: /v1 and /web/api downloads enforce Content-Type: application/octet-stream, X-Content-Type-Options: nosniff, Cache-Control: no-store, bidi-stripped Content-Disposition: attachment filenames, download tracking prior to open, and periodic re-verification of bearer tokens, web sessions (via sessions::goes_on), device grants, and channel membership every 16 MiB / 30 s.",
+    "Clean revocation and indexing hygiene: refresh-token reuse, logout, reconnect, device revocation, and member removal atomically revoke credentials, script keys, web sessions, open agent sessions, coordinator leases, and active claims using Schema 25/26 indexed plans without full-table scans on the single writer."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/auth/{mod,config,extractor,tokens}.rs",
+      "depth": "full",
+      "note": "Verified bearer extraction, SHA-256 secret hashing, refresh rotation + 1-hour grace window + reuse detection revoking device grant and ending open agent sessions/leases/claims via tenancy::end_device_sessions, and script-key/token lifetime caps."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "full",
+      "note": "Verified server setup, invite creation/redemption/15-minute secondary-use window, script-key creation/revocation with sessions::validate_hostname_label, handle/name validation, and indexed list_active_keys and has_joined queries."
+    },
+    {
+      "module": "src/server/tenancy.rs",
+      "depth": "full",
+      "note": "Verified org/device grants, last-admin protection, member disable/remove, device/account revocation (including script_keys, web_sessions, web_links, agent_sessions), and verified ARCH48-002 fix: DEVICE_CLOSED_CLAIMS_FILTER and ACCOUNT_CLOSED_CLAIMS_FILTER at src/server/tenancy.rs:593-594 backed by schema 26 claims_active_by_device."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "full",
+      "note": "Verified org-scoped channel resolution (uniform not_found for cross-org/non-member access), visibility/history_policy (visible_from_seq), channel admin checks, invitation reservation enforcement, and verified ARCH48-001 fix: LIST_CHANNELS_SQL at src/server/membership.rs:1244-1251 using channel_memberships m CROSS JOIN channels c backed by schema 26 channel_memberships_active_by_account."
+    },
+    {
+      "module": "src/server/invitations.rs",
+      "depth": "full",
+      "note": "Verified channel invitation code hashing, TTL enforcement, single-use redemption, and revocation cleanup."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "full",
+      "note": "Verified action/digest/actor/org binding, 15m request and 10m approval lifetimes, single-use consumption, and verified ARCH48-003 fix: PRUNE_EXPIRED_APPROVALS_SQL (LIMIT 100) + INSERT in one BEGIN IMMEDIATE transaction at src/server/approvals.rs:117-164 backed by schema 26 approvals_by_expiry and tested at src/server/approvals.rs:463-501."
+    },
+    {
+      "module": "src/server/limiter.rs",
+      "depth": "full",
+      "note": "Verified per-IP / IPv6 /64-prefix rate limiting (10 failures/min, refund on non-guess password completion, separate sign-in start limiter, bounded map eviction) and loopback proxy header trust boundaries."
+    },
+    {
+      "module": "src/server/{http,error,config,context,fs,mod}.rs",
+      "depth": "full",
+      "note": "Verified route wiring, request body/timeout layers, unread body draining, sanitized structured logging (no tokens/codes/bodies), strict config parsing, AuthRuntime::public_origin fallback (WT-02 verified at src/server/mod.rs:110-116), and SetupCode constant-time comparison + 1h expiry."
+    },
+    {
+      "module": "src/server/web/{mod,api,sessions,passwords,passkeys}.rs",
+      "depth": "full",
+      "note": "Verified CSP nonce, Origin/CSRF/SameSite/__Host- cookie enforcement, weak (postquay web) vs strong session boundaries, join script escaping (people::is_code + validate_origin), WebAuthn ES256/RS256/sign_count/origin verification, Argon2id work bounds, and prior fixes: PQ-074 (deterministic mpsc channel gating at src/server/web/passwords.rs:607-637), WT-02 (DB public_origin fallback at src/server/web/api.rs:230-266), WT-06 and PERF-03 (per-account stream cap + pooled runtime.read + hidden channel cache at src/server/web/api.rs:1532-1623)."
+    },
+    {
+      "module": "src/server/routes/*.rs",
+      "depth": "full",
+      "note": "Read all 12 route modules in full (admin, channels, claims, coordination, invitations, lifecycle, messages, org, retention, sessions, transitions, uploads). Verified caller-supplied identity rejection, operator_forbidden for agent sessions on admin routes, and verified WT-12 fix at src/server/routes/uploads.rs:694-734 (application/octet-stream, X-Content-Type-Options: nosniff, Cache-Control: no-store, bidi-stripped Content-Disposition: attachment)."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "full",
+      "note": "Verified archive/restore/status authorization, typed confirmation phrases, approval gates, purged_status disclosure restriction (only recorded actor/second_approver who remains active org member), and residual_from_report null preservation."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Verified second-approver enforcement, legal hold blocking, backup lease and active-stream drain barriers, fail-closed directory scanning and residual verification, tombstone/retirement proof continuity, and verified CONC-04 fix (blocking file/lease work and pending job reads off async/writer threads at src/server/purge.rs:3080-3460)."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "full",
+      "note": "Verified trim preview/request/cancel/worker and standing retention policy approval/expiry binding, cross-org not_found on cancel, WriterEpochGuard staleness protection, running-trim revision hiding, and verified CONC-04 fix (prepared reads and file/lease checks run off writer/async threads)."
+    },
+    {
+      "module": "src/server/{stream,coordination,claims,uploads,db,sessions,agents,account_leave,migrate}.rs & src/server/schema/026_query_plan_indexes.sql",
+      "depth": "partial",
+      "note": "Audited security-relevant query paths, writer dispatch, stream/download rechecks, and schema 26 migration/validation. Verified ARCH48-001 (src/server/schema/026_query_plan_indexes.sql:5-7, src/server/migrate.rs:804-815, src/server/stream.rs:285-290 VISIBLE_CHANNELS_SQL), ARCH48-002 (src/server/schema/026_query_plan_indexes.sql:9-15, src/server/coordination.rs:2125-2139 END_LEASES_FOR_DEVICE_SQL/END_LEASES_FOR_ACCOUNT_SQL), and ARCH48-003 (src/server/schema/026_query_plan_indexes.sql:17-18)."
+    },
+    {
+      "module": "web/index.html, web/src/**, web/package.json",
+      "depth": "full",
+      "note": "Audited all browser sign-in, session switching, approval, navigation, and message rendering code. Verified plain-text JSX rendering (no dangerouslySetInnerHTML), same-origin next-URL validation (^\\/[a-z0-9] + history.replaceState), and prior fixes: 4SS48-001 / WT48-001 (stripBidi at web/src/main.tsx:161-162, web/src/pages/channels.tsx:313, web/src/pages/computers.tsx:311,332-336, web/src/pages/welcome.tsx:218,384), TESTA48-001 (Frame + 6-site assertions at web/src/pages/pages.test.tsx:1454-1534), WT-10 (setup code retry at web/src/pages/welcome.tsx:96-102 and dialog error clearing in people.tsx/computers.tsx), WT-11 (sr-only h1 at web/src/pages/channels.tsx:357-359, Dialog aria-describedby at web/src/components/ui/dialog.tsx:52-54, live status in web/src/lib/live.ts)."
+    },
+    {
+      "module": "deploy/{Caddyfile,server.toml}.template, Cargo.toml, deny.toml, docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Verified TLS/HSTS/nosniff/no-store reverse proxy defaults, redacted Caddy access/default logs (request URI and headers deleted so join codes/tokens are never logged), strict server.toml defaults (loopback bind, legal_hold/retention/second_approver), and Cargo/deny.toml license and documented advisory policy."
+    }
+  ],
+  "checks_run": [
+    "Static read-only line-by-line code review of all server security, identity, authorization, tenancy, web API, deletion/purge/retention, and browser UI source files under /tmp/pq-audit/neon (commit 8691f52).",
+    "End-to-end adversarial path tracing of authentication, token refresh/reuse, session replacement/revocation, CSRF/Origin/CSP boundaries, password/passkey rate limiting and lockout, approval binding, channel/org isolation, attachment download streaming rechecks, and purge/retention verification.",
+    "Direct source-code verification of all applicable 'fixed pending review' findings listed in /tmp/pq-audit/neon/review-context/findings.md (4SS48-001, WT48-001, TESTA48-001, ARCH48-001, ARCH48-002, ARCH48-003, PQ-074, WT-02, WT-06, WT-10, WT-11, WT-12, PERF-03, CONC-04).",
+    "No builds, test suites, shell commands, git commands, file writes, or network requests were executed (strictly read-only audit)."
+  ],
+  "limitations": [
+    "Strictly read-only static inspection: no Rust/Node compilation, automated tests, fuzzing, dynamic browser execution, or runtime SQLite EXPLAIN QUERY PLAN runs were performed in this pass.",
+    "No live network access: third-party Rust (Cargo.lock) and npm (web/package-lock.json) dependencies were not queried against live vulnerability advisory feeds beyond inspecting Cargo.toml, deny.toml, web/package.json, and review-context/evidence.md.",
+    "Minified frontend bundle artifacts in web/dist/ were not manually decompiled line-by-line; source-to-dist parity relies on the recorded verification gate in review-context/evidence.md."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,530 @@
+{
+ "summary": "The operations area is mostly sound: signatures, replay order, restore and locking are careful, and the fixes of cycle 6 are present. Seven points still need a change, two of them P2. An interrupted rollback leaves the old program in use with messages paused and no command that repairs it, and the installer breaks a shell profile that has no final newline. Two earlier fixes are incomplete: C5-OPS-004, and C5-OPS-003 as extended in cycle 6. No P0 or P1 was found. All conclusions come from reading.",
+ "findings": [
+  {
+   "id": "C7-OPS-001",
+   "title": "An interrupted `self rollback` leaves the old program in use, messages paused, and neither update nor rollback can repair it",
+   "category": "reliability",
+   "location": "src/self_update.rs:2442-2653 (rollback), 3066-3075 (stop_for_rollback); src/tui.rs:6541; src/cli.rs:4365",
+   "evidence": "rollback() pauses and stops the service, may replace the journal by the snapshot, and moves `current` to the previous release (line 2531). It then starts the service, waits up to 30 s, and runs doctor for up to 15 s. Only afterwards does it write updates/state.json (2602), install.json and pending.json (2633). Nothing is recorded before the switch: PHASE_ROLLED_BACK is written only at the very end. recover_pending_locked therefore sees the old `committed` phase and does nothing. install.json still names the newer release, so update() answers `current` (the check right after verification compares only the record with the manifest) and follow_installer() returns early because current_version equals the record.",
+   "reproduction": "1. Update A to B with a running service. 2. Run `postquay self rollback --yes`, or roll back from the terminal app. 3. Press Ctrl-C, close the terminal, quit the app or lose power after `current` points to A and before state.json is written (the service start and health check are in this window). 4. `current` is A, but both records say B. lifecycle.json still has paused=true, because service::resume() runs only after the health check. 5. `postquay self update` says `current`. Once the old service has written its journal, or if the snapshot was restored, `postquay self rollback` refuses with rollback_would_lose_writes, because the fingerprint differs. The same record mismatch follows when write_update_state fails, without the pause.",
+   "root_cause": "The update has a restart journal, the rollback has none, although it performs the same kind of multi-step replacement.",
+   "impact": "The person runs the old release while every command reports the new one. Outgoing messages stay held until somebody runs `service resume`. The state heals only when a still newer release is published or the installer is run for another version. No message is lost.",
+   "recommendation": "Write a pending record before stop_for_rollback with its own phase (for example `rolling_back`), the prior service state and the target release. On the next start, update or rollback, finish the records if `current` already names the target, otherwise mark it failed, and clear the pause that the rollback set.",
+   "tradeoffs": "One more non-terminal phase that older programs do not know: from_json refuses unknown phases, and the rolled-back program is an old one. Use a separate file, or a phase the old program accepts.",
+   "verification": "Process test like an_interrupted_update_can_be_rolled_back: a slow previous release, kill the rollback once `current` has moved, then start the service and check the link, both records, paused=false, and that `self update` offers B again.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "C7-OPS-002",
+   "title": "The installer's PATH block breaks a shell profile that does not end with a newline",
+   "category": "packaging",
+   "location": "packaging/install.sh:643-662 (add_path_block)",
+   "evidence": "The block is appended with `printf '%s\\n' \"$PATH_START\" ... >> \"$file\"` and nothing checks the last byte of the file. The marker is then glued to the last line of the user, for example `export FOO=bar# >>> postquay installer >>>`. A `#` inside a word does not start a comment, so the shell parses `>>>`, which is a syntax error. The uninstall in the script (`$0 == start`) and in src/self_update.rs (`line.trim() == start_marker`) both look for the marker on a line of its own, so neither finds or removes it. tests/installer.rs uses only a profile that ends with a newline (line 608).",
+   "reproduction": "1. `printf 'export FOO=bar' > ~/.zshrc` (or ~/.profile). 2. Install with --path, or answer yes to the PATH question. 3. Open a new shell: parse error at that line, FOO and PATH are not set. 4. `postquay uninstall` leaves the broken line.",
+   "root_cause": "Appending to a user's file assumes that it ends with a newline.",
+   "impact": "The user's own login configuration is damaged by an install they approved, and the promised reversible edit is not reversible. If the last line is `fi` or `done`, the block before it is broken too.",
+   "recommendation": "Before appending, if the file is not empty and `tail -c 1 \"$file\"` is not a newline, print one newline first.",
+   "tradeoffs": "Uninstall then leaves one extra newline at the end of the file, which is harmless.",
+   "verification": "Installer test with a .profile without a final newline: `sh -n` accepts the result, the user's line is unchanged, and uninstall removes the block.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C7-OPS-003",
+   "title": "An update that is already in use and no longer verifies keeps the service from starting for good",
+   "category": "reliability",
+   "location": "src/self_update.rs:1931-1939 (fail_pending), 1905-1924 (cannot_resume), 1961-1989 (resume_replaced_update); src/service.rs:255; src/release.rs:531-612",
+   "evidence": "The fix of C5-OPS-003 and C6-OPS-001 makes fail_pending do nothing for the phases replaced, service_started and health_checked. In exactly these phases recovery first runs release::verify_release on the staged files, which refuses an expired manifest, an expired key, and a missing or damaged archive. cannot_resume checks only that manifest.json and its signature exist. The error is returned, pending.json stays `replaced`, and service::run_foreground passes the error on. The next start repeats this. `self update` and `self rollback` go through the same recovery and fail too. The operator guide says that every recovery path ends terminal.",
+   "reproduction": "1. An update is cut off in `replaced`, for example by a power loss. 2. Before the next start the staged archive is damaged or removed, or the manifest or key passes its end date. 3. Every `service start`, login start, `self update` and `self rollback` fails with release_expired, not_found or release_unverified.",
+   "root_cause": "fail_pending treats every error after the switch as temporary. A failed verification is permanent.",
+   "impact": "The local service stays off until somebody deletes updates/pending.json by hand or installs a different release. It needs two faults together, so it is rare, but no Postquay command repairs it.",
+   "recommendation": "Treat a failed verification of the staged files in resume_replaced_update as final. The program in use was verified before it was activated: compare its SHA-256 with the staged extract if present, then either finish on the health check alone, or go back to from_version, and end the journal in both cases. Do not apply the end date to a release that is already in use.",
+   "tradeoffs": "Going back must respect the journal schema, as finish_replacement already does.",
+   "verification": "Unit test: a `replaced` journal whose staging has manifest and signature but no archive; recovery must end terminal and the second call must succeed. The present tests stop at cannot_resume or call fail_pending directly.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "C7-OPS-004",
+   "title": "Two error paths of an update still leave the service stopped and paused (C5-OPS-004 is incomplete)",
+   "category": "reliability",
+   "location": "src/self_update.rs:2147-2159 (run_update)",
+   "evidence": "After the service was paused and stopped, `may_migrate(state_dir, manifest)?` and the `write_pending(root, pending)?` that records snapshot_taken return directly. Every other error between the stop and the health check calls restart_prior_service; these two do not. update() then only calls fail_pending, which marks the journal failed. recover_pending_before_start ends the pause only for a non-terminal phase, so the pause is not recognised as the updater's own any more.",
+   "reproduction": "1. Service running, new release with a newer local schema. 2. Let the write of updates/pending.json fail just after the journal copy, for example because the copy used up the space or quota. 3. `self update` ends with write_failed; the service is off. 4. If the later write of `failed` works, the next `service start` comes up paused and holds outgoing messages.",
+   "root_cause": "The restart is repeated by hand at each error, and two uses of `?` were missed.",
+   "impact": "After a failed update that changed nothing, the computer neither receives nor sends until somebody starts and resumes the service.",
+   "recommendation": "Put the part between the stop and the activation in one closure and restart the prior service in a single error branch.",
+   "tradeoffs": "None worth naming.",
+   "verification": "Test with a pending.json that cannot be replaced after the snapshot; expect the prior service running and paused=false.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C7-OPS-005",
+   "title": "`postquay uninstall` always refuses when ~/.profile is a symbolic link, although the installer accepts it",
+   "category": "packaging",
+   "location": "src/self_update.rs:727-738 (uninstall); packaging/install.sh:643-662 (add_path_block), 1121-1165 (do_uninstall)",
+   "evidence": "add_path_block tests with `[ -f ]` and appends with `>>`, which both follow a link, and records $HOME/.profile. uninstall() refuses with uninstall_conflict when that recorded file is a symbolic link, before anything is removed. `install.sh --uninstall` calls the program first and exits with its status, so it fails as well. A linked .zshrc is skipped without a word by remove_path_blocks, so its lines stay when the program is used directly.",
+   "reproduction": "1. ~/.profile is a link into a dotfiles folder. 2. Install with --path. 3. `postquay uninstall --yes`: uninstall_conflict, exit 6. 4. `install.sh --uninstall --yes`: the same.",
+   "root_cause": "The installer and the uninstaller have different rules for the same file.",
+   "impact": "People who manage their dotfiles with links cannot remove the program with either supported command. The message says that the install drifted, which does not help.",
+   "recommendation": "Follow the link for this file as the installer does: resolve it with canonicalize, require a regular file owned by the user, and write there. Do the same for .zshrc. Otherwise leave the block, say so, and go on.",
+   "tradeoffs": "write_atomic must rename onto the resolved path, or it would replace the link by a file.",
+   "verification": "Installer test with a linked .profile: install --path, uninstall, the link still exists and its target has the original content.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C7-OPS-006",
+   "title": "The firewall policy is gone after a reboot, and no instruction says so",
+   "category": "deployment",
+   "location": "deploy/firewall.nft:9; deploy/provision.sh:219-224, 240-241; deploy/README.md:97-102; docs/guide/operator-reference.html:191-194",
+   "evidence": "The only instruction is `nft -f /etc/postquay/firewall.nft`. That loads the rules into the running kernel. Nothing in the package enables nftables.service or includes the file in /etc/nftables.conf, and a search for reboot, nftables.service and nftables.conf in deploy/ and the operator documents finds no note about it.",
+   "reproduction": "1. Provision and apply the policy as documented. 2. Reboot the host. 3. `nft list ruleset` no longer has the table inet postquay.",
+   "root_cause": "Applying the policy and keeping it are two steps on Linux; only the first is documented.",
+   "impact": "SSH is no longer limited to the operator's addresses by the host after the first reboot, silently. The application port stays on loopback, and the cloud firewall, if it was set up, still protects the host.",
+   "recommendation": "Document a small include in /etc/nftables.conf and `systemctl enable nftables`, to be done after the policy was tried and SSH still works. Add a check of the table to pilot-check.sh.",
+   "tradeoffs": "A wrong address range then also survives a reboot, so keep the order: try first, then make it permanent.",
+   "verification": "Static test that the runbook names the persistent step; on a disposable host, reboot and list the rules.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C7-OPS-007",
+   "title": "Join codes can reach Caddy's error log while the server is down",
+   "category": "privacy",
+   "location": "deploy/Caddyfile.template:47-66; deploy/README.md:242-246; src/server/web/mod.rs:104",
+   "evidence": "The filter that deletes request>uri belongs to the site's access log. When the upstream refuses the connection, Caddy also writes the failed request, with its URI, through its error logger (http.log.error) to the default log, which the template does not configure. The path /join/{code} contains the one-time code, and the code is still unused when the server did not answer. The comment and the README speak only of the access log, and the README tells operators of other proxies to keep /join/ out of the logs. The template comment also says that all request headers are deleted, but only Authorization and Cookie are.",
+   "reproduction": "1. Stop postquay.service, or open the link during a restart. 2. Open https://DOMAIN/join/CODE. 3. Caddy answers 502; look for /join/ in `journalctl -u caddy`.",
+   "root_cause": "Only one of Caddy's two request logs is filtered.",
+   "impact": "Someone who may read the system journal, or a log collector, can use an invitation before the invited person does. It needs a failed request and access to the log.",
+   "recommendation": "Add a filter with `request>uri delete` to the default logger in the global options, and correct the comment about headers.",
+   "tradeoffs": "Error entries lose the path, which makes proxy faults slightly harder to trace.",
+   "verification": "With a local Caddy and no upstream, request a synthetic join path and search all output for the code.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Release signature, archive digest, end date and replay order are checked before anything is activated.",
+  "A restore is built and verified beside the target and renamed only at the end; used invitations, tickets and sessions do not come back.",
+  "Real file locks cover update, uninstall and backup.",
+  "CI actions, images, compiler and downloaded tools are pinned.",
+  "Process-level tests kill real updates between phases."
+ ],
+ "coverage": [
+  {
+   "module": "src/self_update.rs",
+   "depth": "full",
+   "note": "All product code read, and the unit tests in the file."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "full",
+   "note": "All product code read (to line 2616). Of its tests only the two of cycle 6 were read."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "partial",
+   "note": "Verification, trust and replay order read; manifest and rotation parsing not."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "full",
+   "note": "All product code read; its tests not."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "full",
+   "note": "Linux and macOS code read; tests mostly not."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the start path, lines 200-360."
+  },
+  {
+   "module": "src/lifecycle.rs",
+   "depth": "full",
+   "note": "Product code read."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "full",
+   "note": "Product code read; tests not."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "Only the shutdown sequence."
+  },
+  {
+   "module": "src/legacy/writer.rs, share.rs, protocol.rs",
+   "depth": "full",
+   "note": "Product code read."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Verification, copy, publishing and attachment rows read (900-1500); polling and ingest not."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "Comparison and most of the rollback export plan read (1180-1760); state changes and bundle writing not."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "Only existing records, share access and part of the message scan (970-1390)."
+  },
+  {
+   "module": "src/legacy/inventory.rs",
+   "depth": "not_read",
+   "note": "Not opened."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "All files read."
+  },
+  {
+   "module": "scripts/release.py, scripts/verify.py",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "scripts/host_pilot.py, sprint_workflow.py, sync_agent_skills.py and their tests",
+   "depth": "not_read",
+   "note": "Development helpers; not opened."
+  },
+  {
+   "module": ".github/workflows/",
+   "depth": "full",
+   "note": "Both files read."
+  },
+  {
+   "module": "build.rs, Cargo.toml, deny.toml",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "Cargo.lock, web/package-lock.json",
+   "depth": "partial",
+   "note": "Checked by script: every external crate is from crates.io with a checksum; every npm entry has a registry address and integrity value except six under @tailwindcss/oxide-wasm32-wasi, which are marked as bundled in their parent. Versions were not compared with advisories."
+  },
+  {
+   "module": "docs/publishing.md, docs/release/RELEASE_DECISION.md",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "docs/release/RELEASE_CANDIDATE.md",
+   "depth": "skimmed",
+   "note": "Only lines found by search."
+  },
+  {
+   "module": "C6-OPS-001",
+   "depth": "partial",
+   "note": "Cause gone: files are removed only after the journal says failed, and an unfinished journal without its files is given up. Tests cover both. A related case remains: C7-OPS-003."
+  },
+  {
+   "module": "C6-OPS-002",
+   "depth": "partial",
+   "note": "Fixed: create_set and copy_journal hold one read snapshot. The test exercises hold_snapshot itself, so it would not notice if create_set stopped calling it."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "partial",
+   "note": "safe.directory is set in the same step before git log. Only a run on GitHub can prove it."
+  },
+  {
+   "module": "C6-OPS-004",
+   "depth": "partial",
+   "note": "cannot_resume compares the active release; the test covers seven cases. The refused lock in the shell installer is a fair reason."
+  },
+  {
+   "module": "C6-OPS-005",
+   "depth": "partial",
+   "note": "Both markers and both files are handled, with a test. A linked profile is C7-OPS-005."
+  },
+  {
+   "module": "C6-OPS-006",
+   "depth": "partial",
+   "note": "45 s against 30 s and the 2 s writer stop; two tests pin the unit's value."
+  },
+  {
+   "module": "C6-OPS-007",
+   "depth": "partial",
+   "note": "The restore instructions name the options, the owner and mode 0640."
+  },
+  {
+   "module": "C6-OPS-008",
+   "depth": "partial",
+   "note": "Connect limit 15 s and read limit 60 s, no total limit; size is bounded by the signed value."
+  },
+  {
+   "module": "C6-OPS-009",
+   "depth": "partial",
+   "note": "copy_error and write_error separate a full disk from damage; the test checks both."
+  },
+  {
+   "module": "C5-OPS-001",
+   "depth": "partial",
+   "note": "The fingerprint is compared again under the lock before the snapshot is restored."
+  },
+  {
+   "module": "C5-OPS-002",
+   "depth": "partial",
+   "note": "The lock decides and is held while programs are replaced."
+  },
+  {
+   "module": "C5-OPS-003",
+   "depth": "partial",
+   "note": "Present, but it made permanent failures unrecoverable: C7-OPS-003."
+  },
+  {
+   "module": "C5-OPS-004",
+   "depth": "partial",
+   "note": "Incomplete: two error paths remain, C7-OPS-004."
+  },
+  {
+   "module": "C5-OPS-005",
+   "depth": "partial",
+   "note": "doctor_check_bounds requires every field; the test lists the bad reports."
+  },
+  {
+   "module": "C5-OPS-006",
+   "depth": "partial",
+   "note": "The lock is kept until programs and data are removed; the script checks it again before erasing."
+  },
+  {
+   "module": "C5-OPS-007",
+   "depth": "partial",
+   "note": "backup.lock is held for the whole run."
+  },
+  {
+   "module": "C5-OPS-008",
+   "depth": "partial",
+   "note": "The candidate is checked before it replaces the program; the old one is kept as .previous."
+  },
+  {
+   "module": "C5-OPS-009",
+   "depth": "partial",
+   "note": "The publish job asks Pages to build and can be repeated with the same files."
+  },
+  {
+   "module": "C5-OPS-010",
+   "depth": "partial",
+   "note": "The log is limited to the current invocation and the number is matched exactly."
+  },
+  {
+   "module": "OPS4-01",
+   "depth": "partial",
+   "note": "The pause is ended before the update is marked finished; the test checks paused=false."
+  },
+  {
+   "module": "OPS4-02",
+   "depth": "partial",
+   "note": "build_export skips messages with matching evidence on the share."
+  },
+  {
+   "module": "OPS4-03",
+   "depth": "partial",
+   "note": "uninstall waits for the lock."
+  },
+  {
+   "module": "OPS4-04",
+   "depth": "partial",
+   "note": "update_install_record writes the new end date; the test checks it."
+  },
+  {
+   "module": "OPS4-05",
+   "depth": "partial",
+   "note": "rotation.json* is kept when stable is replaced."
+  },
+  {
+   "module": "OPS3-01",
+   "depth": "partial",
+   "note": "Keys are written only after the health check, and an already applied rotation is passed over."
+  },
+  {
+   "module": "OPS3-02",
+   "depth": "partial",
+   "note": "Claims and coordinator leases end with the sessions in the restore."
+  },
+  {
+   "module": "OPS3-03",
+   "depth": "partial",
+   "note": "Consent is asked first, and the lock is waited for."
+  },
+  {
+   "module": "OPS3-04",
+   "depth": "partial",
+   "note": "The exact program path is compared on both systems."
+  },
+  {
+   "module": "OPS3-05",
+   "depth": "partial",
+   "note": "The help names schema 18, which is the constant."
+  },
+  {
+   "module": "OPS2-01",
+   "depth": "partial",
+   "note": "run_foreground continues as the current program; the test checks the running path."
+  },
+  {
+   "module": "OPS2-02",
+   "depth": "partial",
+   "note": "follow_installer and check_release_order are present."
+  },
+  {
+   "module": "OPS2-03",
+   "depth": "partial",
+   "note": "doctor reads pending.json and warns about an unfinished phase."
+  },
+  {
+   "module": "OPS2-04",
+   "depth": "partial",
+   "note": "rollback recovers first; a process test kills an update in `replaced`. The rollback itself has no such protection: C7-OPS-001."
+  },
+  {
+   "module": "OPS2-05",
+   "depth": "partial",
+   "note": "The lease is renewed at most once a minute."
+  },
+  {
+   "module": "OPS2-06",
+   "depth": "partial",
+   "note": "The checksum is compared before the journal is touched; the test can fail."
+  },
+  {
+   "module": "OPS2-07",
+   "depth": "partial",
+   "note": "The wait is present."
+  },
+  {
+   "module": "OPS2-09",
+   "depth": "partial",
+   "note": "The compiler is pinned, the build date is set, and cargo-deny is checked by checksum."
+  },
+  {
+   "module": "OPS-01",
+   "depth": "partial",
+   "note": "doctor reads the install root."
+  },
+  {
+   "module": "OPS-02",
+   "depth": "partial",
+   "note": "The report inside `data` is checked."
+  },
+  {
+   "module": "OPS-03",
+   "depth": "partial",
+   "note": "`current` is answered only after verification."
+  },
+  {
+   "module": "OPS-04",
+   "depth": "partial",
+   "note": "login_executable follows the current link."
+  },
+  {
+   "module": "OPS-05",
+   "depth": "partial",
+   "note": "Both peer_role functions return the other role."
+  },
+  {
+   "module": "OPS-06",
+   "depth": "partial",
+   "note": "The end of the replay check and the address rule are present."
+  },
+  {
+   "module": "OPS-07",
+   "depth": "partial",
+   "note": "The record is read again after recovery."
+  },
+  {
+   "module": "OPS-08",
+   "depth": "partial",
+   "note": "Busy limit 30 s; see C6-OPS-002."
+  },
+  {
+   "module": "OPS-09",
+   "depth": "partial",
+   "note": "The check uses the constant, and the pilot script expects 18."
+  },
+  {
+   "module": "OPS-10",
+   "depth": "partial",
+   "note": "Actions, images and tools are pinned."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "partial",
+   "note": "The index is in the checked list."
+  },
+  {
+   "module": "OPS-12",
+   "depth": "partial",
+   "note": "One tungstenite version; libdbus-sys is still in the lock file, and the claim that Linux does not build it was not checked."
+  },
+  {
+   "module": "PQ-070",
+   "depth": "partial",
+   "note": "The journal is copied after the service has stopped."
+  },
+  {
+   "module": "PQ-072",
+   "depth": "partial",
+   "note": "The update path restarts the service except in C7-OPS-004."
+  },
+  {
+   "module": "OPS2-08",
+   "depth": "not_read",
+   "note": "The final ordering of exported replies was not read."
+  }
+ ],
+ "checks_run": [
+  "Read-only shell commands: cat, sed, grep, wc, ls.",
+  "A short Python script that read the two lock files and checked sources, checksums and integrity values.",
+  "The report was parsed and compared with the required fields and allowed values of the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, linters, audits, network, git or docker. Reproductions are derived from the code.",
+  "No vulnerability data was available.",
+  "C7-OPS-007 rests on knowledge of Caddy's logging, not on a run.",
+  "The shell behaviour in C7-OPS-002 follows from shell grammar and was not executed.",
+  "Most earlier regression tests were known by name only, so their ability to fail was judged only where the note says so.",
+  "The legacy import, cutover and adapter were read in part, and the inventory not at all.",
+  "The session's start-up context showed the CLAUDE.md, branch name and recent commit titles of the original repository. No file of it was opened, and nothing from it was used."
+ ],
+ "release_blockers": []
+}

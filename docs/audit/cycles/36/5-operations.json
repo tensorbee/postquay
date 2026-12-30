@@ -1,0 +1,222 @@
+{
+  "summary": "Independent read-only audit of Postquay operations and supply chain (Cycle 36, Pass 5). Verified all Cycle 35 and earlier operations fixes in the snapshot. C35-OPS-001, TESTA35-01, TESTB35-001, TESTB33-001, C34-OPS-001, C34-OPS-002, C6-OPS-003, C6-OPS-004, C31-OPS-002, OPS2-07, and LC35C-02 are properly implemented (with GitHub CI / Windows steps remaining unproven until run on GitHub), and the PQ-079 and OPS-12 deferrals/rejections remain well-founded. Two confirmed P2 defects remain in src/self_update.rs: (1) C35-OPS-002 is incomplete because a resumed update where current already points to to_version can still spawn/unpause the unverified new binary on snapshot failure and has its pending journal marked failed with staging deleted by fail_pending on any pre-replace failure; (2) run_update passes spawn_service = false to finish_replacement whenever the prior service was stopped, causing a failed health-check rollback to overwrite journal.sqlite and current without acquiring service.lock if the service starts during the health check.",
+  "findings": [
+    {
+      "id": "C36-OPS-001",
+      "title": "C35-OPS-002 incomplete: resumed run_update with target already active restarts unverified binary on snapshot error and fail_pending abandons active release by marking failed and deleting staging",
+      "category": "reliability_and_recovery",
+      "location": "src/self_update.rs:2092-2099 (recover_pending_steps), src/self_update.rs:2258-2266 (fail_pending), src/self_update.rs:2440-2465 (run_update)",
+      "evidence": "When an update crashes between activate_release (line 2457) and write_pending(PHASE_REPLACED) (line 2469), or when write_pending(PHASE_REPLACED) fails and restore_current also fails (e.g., ENOSPC on the install filesystem), current points to releases/<to_version> while updates/pending.json remains at PHASE_VERIFIED or PHASE_SNAPSHOT_TAKEN. On resume, recover_pending_steps (lines 2065-2100) enters the PHASE_STAGED | PHASE_VERIFIED | PHASE_SNAPSHOT_TAKEN arm and calls run_update(..., resume = true). Inside run_update: (1) already_active = resumed_with_target_active(root, resume, &manifest.version) is only computed at line 2456, after the snapshot block at lines 2440-2454. If copy_for_update() fails at line 2442, lines 2449-2453 unconditionally call restart_prior_service(&prior, paused, spawn_service), unpausing and spawning root/current/postquay (the unverified new binary to_version) without a pre-migration snapshot. (2) If any step before line 2467 fails—including verify_release (line 2386), extract_binary (line 2394), stop_service_and_hold (line 2423), copied (line 2449), or activate_release (line 2457, despite its if !already_active guards at lines 2458-2463)—run_update returns Err with pending.phase still below PHASE_REPLACED. recover_pending_steps (line 2096) then calls fail_pending(root, &mut pending). fail_pending (lines 2258-2266) only preserves state when pending.phase matches PHASE_REPLACED | PHASE_SERVICE_STARTED | PHASE_HEALTH_CHECKED | PHASE_COMMITTED and does not check active_release(root), so it calls end_pending, writing phase = \"failed\" and deleting updates/staging-*. Subsequently, recover_pending_locked (line 2025) sees holds_a_pause(root) == false and calls service::resume(). The C35-OPS-002 unit test resumed_replace_failure_preserves_newer_writes_on_higher_schema (lines 4990-5049) only invokes put_previous_back, resumed_with_target_active, and restore_after_record_failure directly, bypassing recover_pending_steps, run_update, and fail_pending.",
+      "reproduction": "1. Stage an update from 0.1.0 to 0.1.1 with prior_service_state = \"running\" and phase = \"verified\" (or \"snapshot_taken\"), and point root/current to releases/0.1.1 (simulating a crash between activate_release and write_pending(PHASE_REPLACED), or a failed write_pending + failed restore_current on a full disk). 2. Trigger recovery via postquay self update (or postquay service start) while injecting a failure in copy_for_update() or activate_release() (e.g., ENOSPC or read-only releases/0.1.1 directory). 3. Observe: if copy_for_update() fails, restart_prior_service unpauses and starts releases/0.1.1 unverified; in either failure, recover_pending_steps calls fail_pending, which writes phase = \"failed\" to updates/pending.json and deletes updates/staging-* while current remains releases/0.1.1 and install.json still records 0.1.0.",
+      "root_cause": "C35-OPS-002 added already_active checks only around activate_release and write_pending(PHASE_REPLACED) inside run_update, leaving the earlier copied error handler unguarded and leaving fail_pending keyed exclusively on pending.phase rather than also checking whether active_release(root) already equals pending.to_version.",
+      "impact": "An install recovering from a disk-full or crash right after activate_release can either start an unverified new binary without a snapshot (risking unrecoverable schema migration) or permanently wedge in a split-brain state where current points to the unverified new release, install.json and updates/state.json still name the old release, pending.json is terminal failed, staging is deleted, and future starts/updates never complete or roll back the replacement.",
+      "recommendation": "Compute already_active = resumed_with_target_active(root, resume, &manifest.version) at the start of run_update (before resetting pending.phase or taking a snapshot). Guard restart_prior_service on !already_active in the copied error handler (and skip re-taking a snapshot / regressing pending.phase when already_active is true). In fail_pending(root, pending), also return early without calling end_pending whenever active_release(root).as_deref() == Some(pending.to_version.as_str()).",
+      "tradeoffs": "Preserves staging and pending.json on disk until the underlying disk/permission failure is cleared and recovery succeeds, matching the existing post-replace contract documented on fail_pending.",
+      "verification": "Add a regression test in src/self_update.rs exercising recover_pending_steps with pending.phase = PHASE_VERIFIED (and PHASE_SNAPSHOT_TAKEN) while root/current already points to to_version and injecting a failure in activate_release or copy_for_update; assert that updates/pending.json stays non-terminal, updates/staging-* is not deleted, current remains to_version, and a subsequent recovery after clearing the fault commits cleanly.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C36-OPS-002",
+      "title": "run_update passes spawn_service = false to finish_replacement when the prior service was stopped, allowing failed-update rollback to replace journal.sqlite under a concurrently started daemon",
+      "category": "reliability_and_recovery",
+      "location": "src/self_update.rs:2478-2493 (run_update), src/self_update.rs:2651-2662 (finish_replacement)",
+      "evidence": "In run_update (line 2422), when spawn_service is true (postquay self update), stop_service_and_hold(state_dir) acquires service.lock even when prior is \"stopped\" or \"manual_stop\" (whenever ran_here(state_dir) is true), and releases it at line 2478 (drop(held)) before calling finish_replacement. At line 2491, run_update passes spawn_service && (prior == \"running\" || prior == \"paused\") for finish_replacement's spawn_service argument, unlike recover_pending_steps (line 2127) which passes spawn_service directly. Inside finish_replacement, daemon start (line 2630), restart_prior_service (line 2663), and service::resume (line 2691) all already check prior explicitly; the only site that depends on spawn_service alone is line 2655: `let stopped = if spawn_service { stop_service_and_hold(state_dir) } else { Ok(None) };`. When prior is \"stopped\" or \"manual_stop\", run_update passes false, so finish_replacement assumes it is inside service start recovery holding service.lock and skips stop_service_and_hold(state_dir) on health-check failure. Because drop(held) already released service.lock and recover_pending_before_start (line 1986) returns Ok(None) when update.lock is held (update_in_progress), any concurrent postquay service start during the up-to-25s run_version + doctor_check window starts the newly activated binary and opens journal.sqlite. If doctor_check then fails, put_previous_back (line 2661) calls restore_snapshot (which deletes -wal/-shm and renames over journal.sqlite) and restore_current without holding service.lock or stopping the running daemon.",
+      "reproduction": "1. Stop the local service (prior_service_state = \"stopped\" or \"manual_stop\") on a managed install with an existing journal.sqlite. 2. Run postquay self update --yes to a release whose manifest triggers a schema snapshot (or fails doctor --json after a brief delay). 3. After run_update drops held (line 2478) and while doctor_check (line 2642) is running, run postquay service start (it acquires service.lock, skips recovery because update.lock returns update_in_progress, and starts serving from journal.sqlite). 4. When doctor_check fails, finish_replacement sees spawn_service == false, sets stopped = Ok(None), and calls put_previous_back, overwriting journal.sqlite (removing -wal/-shm) and swapping current back while the daemon is live.",
+      "root_cause": "run_update conflated whether the caller is allowed to manage/stop the service (spawn_service) with whether the prior service should be respawned (prior == \"running\" || prior == \"paused\") when calling finish_replacement at line 2491.",
+      "impact": "Data corruption or silent message loss if the service is started (manually or by a supervisor) during a failing self update from a stopped state, violating the service_still_running protection invariant.",
+      "recommendation": "Pass spawn_service directly (not spawn_service && (prior == \"running\" || prior == \"paused\")) to finish_replacement at src/self_update.rs:2491, matching recover_pending_steps at line 2127. All daemon start/restart/resume branches inside finish_replacement already gate on prior.",
+      "tradeoffs": "None; if no daemon started concurrently, stop_service_and_hold acquires and releases service.lock immediately without sending any stop RPC.",
+      "verification": "Add a unit/integration test in src/self_update.rs or tests/self_update.rs where prior_service_state is \"stopped\", service.lock is held by a running process when finish_replacement's doctor_check fails, and verify finish_replacement refuses rollback with service_still_running instead of overwriting journal.sqlite and current.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Self-update and release signing (src/release.rs, scripts/release.py, packaging/install.sh) enforce strict Ed25519 sshsig verification, canonical JSON parsing with unknown-field rejection, monotonic release_seq/rotation_seq replay protection, expiry checks, and POSIX-only shell compatibility with thorough tests.",
+    "Backup and restore (src/backup.rs, tests/backup.rs) use read-only SQLite online backup with held snapshots, maintenance leases backed by an OS file lock, atomic manifests written last, fsynced ciphertext before plaintext removal (C34-OPS-001), distinct decryption_failed diagnostics (C34-OPS-002), independent deletion-log enforcement, and comprehensive session/token/approval/ticket invalidation on restore.",
+    "Server preflight (src/server/check.rs) inspects the 100-byte SQLite header read-only without creating locks or WAL sidecars, warns when a non-empty WAL is present, and cleanly separates exit codes (0/1/2).",
+    "Deployment templates and scripts (deploy/) follow least privilege (unprivileged postquay user, ProtectSystem=strict, UMask=0077, StateDirectoryMode=0700), filter request URIs and headers in both Caddy default and access logs, validate configs before swapping binaries/configs, and keep firewall application operator-reviewed.",
+    "Client diagnostics (src/doctor.rs) use a strict content-free allowlist, bounded directory traversal, and read-only SQLite inspection without acquiring service.lock.",
+    "Release documentation (docs/release/RELEASE_CANDIDATE.md, RELEASE_DECISION.md, docs/publishing.md) clearly separates local engineering evidence from operator-only external gaps and records the conditional release status accurately."
+  ],
+  "coverage": [
+    {
+      "module": "C35-OPS-001",
+      "depth": "full",
+      "note": "Verified fixed in src/self_update.rs:2418 (`if spawn_service && prior == \"running\" { let _ = service::pause(); }`), traced all other call sites reachable from recover_pending_before_start (spawn_service == false) and src/doctor.rs to confirm no service.lock self-deadlock remains, and checked tests/self_update.rs:943-1025 (< 15s assertion)."
+    },
+    {
+      "module": "C35-OPS-002",
+      "depth": "full",
+      "note": "Incomplete fix — reported as C36-OPS-001. Verified restore_after_record_failure and resumed_with_target_active in src/self_update.rs:2456-2525, but found that copied error recovery (line 2449) is unguarded by already_active and fail_pending (line 2258) still marks pending.json failed and deletes staging on any pre-replace failure while current already points to to_version."
+    },
+    {
+      "module": "TESTA35-01",
+      "depth": "full",
+      "note": "Verified fixed in tests/backup.rs:696-711: restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target now checks backup_target_not_empty against the intact backup set before corrupting a blob or deleting manifest.json."
+    },
+    {
+      "module": "TESTB35-001",
+      "depth": "full",
+      "note": "Verified implemented in .gitattributes:5 (`*.sh text eol=lf`) and tests/test_deploy.py:72-95 (POSIX skipIf guards on test_shell_syntax and test_shellcheck_when_available, plus test_gitattributes_pins_shell_scripts_to_lf). Remains unproven on Windows until GitHub CI runs."
+    },
+    {
+      "module": "TESTB33-001",
+      "depth": "full",
+      "note": "Verified in tests/test_portable.py and by running an AST scan across all *.py, scripts/*.py, and tests/*.py files in the snapshot: zero read_text/write_text/text-mode open calls omit encoding. Remains unproven on Windows until GitHub CI runs."
+    },
+    {
+      "module": "C34-OPS-001",
+      "depth": "full",
+      "note": "Verified fixed in src/backup.rs:1018-1028: each encrypted file is fsynced with File::open(&ciphertext).and_then(|file| file.sync_all()) before std::fs::remove_file(&plaintext), followed by sync_dir(parent)."
+    },
+    {
+      "module": "C34-OPS-002",
+      "depth": "full",
+      "note": "Verified fixed in src/backup.rs:536-552 and tests/backup.rs:1112-1135: AgeTool::decrypt maps decryption failures to BackupError::decryption_failed() (non-retryable, exit 2, naming --decrypt-with), distinct from encryptor_unavailable."
+    },
+    {
+      "module": "PQ-079",
+      "depth": "full",
+      "note": "Verified deferral in deny.toml:18-29 and Cargo.lock (zbus 4.4.0 via keyring 3.6.3). Reason (new D-Bus connection per keyring operation; upstream fix requires unreleased keyring 5) is accurate and documented."
+    },
+    {
+      "module": "OPS-12",
+      "depth": "full",
+      "note": "Verified in Cargo.toml and Cargo.lock: tungstenite is a single version (0.29.0); keyring uses async-secret-service (not sync-secret-service), so libdbus-sys appears only as an inactive optional dependency in Cargo.lock and is excluded from the Linux build."
+    },
+    {
+      "module": "OPS2-07",
+      "depth": "full",
+      "note": "Verified fixed in src/self_update.rs:815-835 (waits via wait_until_stopped holding service.lock) and packaging/install.sh:954-1097 (state_in_use loop using flock/lockf). Verified rejection of paused-service part: a paused daemon reports data.state == \"running\" in service::state(), so service::stop() is issued."
+    },
+    {
+      "module": "C6-OPS-003",
+      "depth": "full",
+      "note": "Verified in .github/workflows/release.yml:59 (`git config --global --add safe.directory \"$GITHUB_WORKSPACE\"`). Unproven until a GitHub Actions release run."
+    },
+    {
+      "module": "C6-OPS-004",
+      "depth": "full",
+      "note": "Verified in src/self_update.rs:2235-2250 (cannot_resume checks active_release against pending.from_version/to_version) and test an_update_goes_on_only_over_the_release_it_knows. Rejection of a portable POSIX shell lock in packaging/install.sh is reasonable."
+    },
+    {
+      "module": "C31-OPS-002",
+      "depth": "full",
+      "note": "Verified in .github/workflows/release.yml:77 and 152 (sign environment and publish job gated on github.event_name == 'push') and tests/test_release.py:55."
+    },
+    {
+      "module": "LC35C-02",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:9839-9876: apply_legacy_state_event updates non-retired, non-cutover legacy_attachments rows whose channel has desired_state = 'running', covering rows left at idle after a failed channel_start write."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all 5050 lines including install record parsing, snapshots, uninstall, update, recovery, rollback, and unit tests. Found C36-OPS-001 and C36-OPS-002."
+    },
+    {
+      "module": "tests/self_update.rs",
+      "depth": "partial",
+      "note": "Inspected test list and read recovery tests (lines 940-1065) to verify C35-OPS-001."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read all 1018 lines covering manifest/trust/rotation parsing, sshsig verification, downgrade/replay protection, and unit tests."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "partial",
+      "note": "Read the entire production implementation (lines 1-2750) covering leases, online SQLite backup, blob copy, optional age encryption, restore verification/reconciliation, and deletion logs; skimmed unit test section."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "Read all 1383 lines covering create/restore drills, corrupt/incomplete/non-empty target checks, older-schema migration, external age tool encryption/decryption, and deletion log enforcement."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read all 1507 lines covering all ten checks, bundle writing, content-free allowlist, and unit tests."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read all 1061 lines covering macOS launchd and Linux systemd user-unit install, uninstall, escaping, and install-scoped removal."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read service supervision, startup recovery, lock_after_a_stop, change_lifecycle, pause/resume/stop/state, and apply_legacy_state_event (lines 235-350, 1810-1870, 3100-3175, 9830-9910); did not read unrelated RPC handlers."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "full",
+      "note": "Read all 575 lines covering config check, read-only SQLite header inspection, WAL notice, lock/subdirectory checks, disk headroom, and tests."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "partial",
+      "note": "Read protocol.rs, share.rs, writer.rs, inventory.rs, and import.rs production code in full; read core state-machine, scanning, publishing, activation, rollback, startup reconciliation, and bundle export sections of adapter.rs and cutover.rs."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read all 1400 lines covering POSIX sh compliance, verification, trust-store merging, PATH block edits, upgrade/rollback checks, and uninstall."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Read all 8 files: Caddyfile.template, firewall.nft, postquay.service, server.toml.template, provision.sh, pilot-check.sh, README.md, and rollback.md."
+    },
+    {
+      "module": "scripts/",
+      "depth": "full",
+      "note": "Read release.py, verify.py, host_pilot.py, sprint_workflow.py, and sync_agent_skills.py in full; verified UTF-8 encoding usage across all script and test Python files."
+    },
+    {
+      "module": "tests/test_*.py",
+      "depth": "full",
+      "note": "Read test_deploy.py, test_portable.py, test_installer.py, test_pipe_install.py, test_release.py, and test_preview.py in full."
+    },
+    {
+      "module": ".github/workflows/, .gitattributes, build.rs",
+      "depth": "full",
+      "note": "Read preview.yml, release.yml, .gitattributes, and build.rs in full."
+    },
+    {
+      "module": "Cargo.toml, Cargo.lock, deny.toml, web/package.json, web/package-lock.json",
+      "depth": "full",
+      "note": "Read Cargo.toml and deny.toml in full; programmatically inspected Cargo.lock (377 crates), web/package.json, and web/package-lock.json (250 packages) for versions, duplicates, and dependency trees."
+    },
+    {
+      "module": "docs/publishing.md, docs/release/, docs/hld/17-keys-and-web-app.md, docs/system.md",
+      "depth": "partial",
+      "note": "Read docs/publishing.md, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, and docs/hld/17-keys-and-web-app.md in full; read the operations/durability sections of docs/system.md."
+    }
+  ],
+  "checks_run": [
+    "Static source and diff-free fresh audit of all operations, packaging, deployment, CI, build, script, and dependency files inside the read-only snapshot.",
+    "Python AST scan across all *.py, scripts/*.py, and tests/*.py files in the snapshot confirming explicit encoding arguments on all text-mode open/read_text/write_text calls.",
+    "Programmatic inspection of Cargo.lock, web/package.json, and web/package-lock.json for crate versions, duplicate versions, and libdbus-sys dependency path.",
+    "JSON schema validation of this report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json."
+  ],
+  "limitations": [
+    "Read-only static audit: did not build or run Postquay, cargo test, cargo deny, npm audit, shellcheck, caddy validate, systemd-analyze, or Python unittest.",
+    "No live vulnerability database query (cargo-audit / npm audit / RustSec advisory DB) was run; dependency security assessment is limited to Cargo.lock, deny.toml, and web/package-lock.json inspection.",
+    "GitHub Actions workflows (preview.yml, release.yml, Windows python-reference, Linux container builds, macOS native jobs) and live deployment/pilot scripts cannot be executed in this audit and remain unproven until run in CI or by the operator."
+  ],
+  "release_blockers": [
+    "C36-OPS-001: C35-OPS-002 is incomplete in src/self_update.rs — a resumed update with current already pointing at to_version can spawn an unverified binary without a snapshot on copy_for_update failure and permanently mark the update failed while deleting staging on any pre-replace failure.",
+    "C36-OPS-002: src/self_update.rs run_update skips service.lock during failed-update rollback when the prior service was stopped, risking journal corruption if the service starts during doctor_check.",
+    "Documented external release conditions in docs/release/RELEASE_DECISION.md remain pending (GitHub CI / macOS native run, production key ceremony, live HTTPS release URL, live DigitalOcean and coding-host pilots)."
+  ]
+}

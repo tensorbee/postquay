@@ -1,0 +1,243 @@
+{
+ "checks_run": [
+  "Static code inspection only; no build, test suite, cargo audit/deny, npm audit, or live server/browser execution was run in this read-only, no-network sandbox."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "PQ-012",
+   "note": "Verified fixed in src/server/retention.rs::retirements_feed (complete_through_revision clamped with .min(retention_revision)) and regression test a_running_trim_is_never_reported_complete (fails without the clamp)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-013",
+   "note": "Verified fixed in src/server/purge.rs (message_retirements kept until verify() deletes them in the same transaction that inserts channel_tombstones) and src/backup.rs::run_deletions (exports both tables inside one unchecked_transaction snapshot); regression test a_purge_always_leaves_proof_of_what_was_deleted checks every step."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-015",
+   "note": "Verified fixed in src/server/routes/uploads.rs::download_attachment (passes web session_hash into download_stream) and src/server/uploads.rs::recheck_stream (calls web::sessions::lookup_hash); regression test a_stream_recheck_fails_after_the_browser_signs_out verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-019",
+   "note": "Verified fixed in Cargo.toml (no vulnerable test-only package) and deny.toml (explicit license allow-list and documented advisory ignores). Cannot run cargo deny/audit offline."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-025",
+   "note": "Verified fixed in src/server/web/passwords.rs::Gate::check (increments failure counters for all unblocked candidates before hashing, forgets only matched entries, refunds other candidates only when a matched password is settled beyond PERSON_WINDOW); regression test one_known_password_does_not_clear_guesses_at_another verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-026",
+   "note": "Verified fixed (4SS-001) in src/server/purge.rs (unless_absent, collect_and_remove, scan_channel_files, count_files, remaining_channel_files propagate non-NotFound I/O errors as Err/None rather than zero); regression test files_that_cannot_be_seen_are_never_reported_as_removed verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-027",
+   "note": "Verified fixed (4SS-002) in src/server/web/sessions.rs (Registrant::Session binds passkey challenge subject to session_hash, finish_registration re-checks lookup_hash inside the writer transaction, forget_ways_in deletes passkey_challenges and revokes strong=1 sessions); regression test a_passkey_cannot_be_added_once_the_browser_that_asked_has_ended covers reset, sign out, disconnect, and another browser."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-028",
+   "note": "Verified fixed (4SS-003) in src/server/agents.rs (rename/assign) and src/server/membership.rs (require_active_member, is_org_admin, require_channel_admin recheck org membership, role, and active device grant inside the writer transaction); regression test a_change_waiting_its_turn_is_refused_after_losing_the_right_to_make_it verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-029",
+   "note": "Verified fixed (4SS-004) in src/server/retention.rs::trim_step (refuses resume while another trim job is active, refreshes trim_jobs.retention_revision to current revision, and skips pending items if channel generation drifted); regression test a_trim_that_resumes_after_another_uses_a_new_revision verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-030",
+   "note": "Verified fixed (4SS-005) in src/backup.rs::merge_deletions (rejects conflicting org_id/thread_id owners) and src/server/purge.rs::check_deletion (validates every pending deletion record against channels, channel_tombstones, messages, and message_retirements before deleting anything); regression tests deletion_records_that_disagree_about_the_owner_are_refused and a_contradictory_deletion_record_deletes_nothing verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-031",
+   "note": "Verified fixed (4SS-006) in src/server/retention.rs::policy_change (includes existing grant and expiry in approval digest for updates and commits approved[\"expires_at\"] from the spent approval summary); regression test an_approval_covers_only_the_end_date_that_was_shown verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-032",
+   "note": "Verified fixed (4SS-007) in src/backup.rs::restore_into (clears web_sessions, web_links, passkey_challenges, approvals; revokes invites and invitations; consumes lifecycle_tickets, retention_previews, transition_previews; ends agent_sessions, claims, coordinator_leases; expires in-progress uploads); regression test restore_applies_revocations_ends_sessions_and_expires_uploads verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-033",
+   "note": "Verified fixed (4SS-008) in web/src/lib/session.ts, web/src/lib/api.ts, and web/src/main.tsx (per-tab held CSRF token refuses mutations when another tab changed sign-in, resets React tree via visit key); verified in web/src/lib/session.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-034",
+   "note": "Verified fixed (4SS-009) in src/server/membership.rs::channel_membership (ORDER BY state = 'active' DESC, role = 'admin' DESC with MIN(visible_from_seq) OVER (PARTITION BY state)); regression test leaving_and_joining_again_gives_access_from_the_new_start verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-035",
+   "note": "Verified fixed (4SS-010) in src/server/membership.rs::join_channel (calls sweep_expired, enforces pending_reservation_exists and places_taken including pending invitations); regression tests an_invitation_keeps_its_name_and_place_from_people_joining_directly and an_expired_invitation_frees_its_name_for_people_joining_directly verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-036",
+   "note": "Verified fixed (4SS-011) in web/src/pages/channels.tsx and web/src/lib/api.ts::isWithdrawn (clears channel/message data on not_found/forbidden and unmounts ChannelView when removed from /channels list)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-037",
+   "note": "Verified fixed (4SS-012) in src/server/web/passwords.rs (skips blocked entries without blocking other orgs, refunds settled passwords, find supports org_id filter up to MAX_CANDIDATES=16); regression tests a_password_in_daily_use_does_not_count_against_the_persons_other_one and everyone_can_reach_each_of_their_organisations verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-038",
+   "note": "Verified fixed (4SS-013) in src/server/web/passwords.rs::Gate (acquires OwnedSemaphorePermit and moves it into spawn_blocking so aborted requests do not release permits early); regression test hanging_up_does_not_start_more_slow_work_than_allowed verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-039",
+   "note": "Verified fixed (4SS-014) in src/server/limiter.rs (Limiter::starts() 60/min used by sign_in_start; IPv6 canonicalized to /64 in source()); regression tests opening_sign_in_pages_has_its_own_higher_limit and one_ipv6_network_counts_as_one_source verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-040",
+   "note": "Verified fixed (4SS-015) in src/server/retention.rs::trim_cancel (checks purge::job_status with org/role scoping before returning JobNotCancellable, returning uniform NotFound to outsiders); regression test a_terminal_trim_job_and_a_purge_job_are_not_cancellable covers outsider and foreign-org cases."
+  },
+  {
+   "depth": "full",
+   "module": "4SS2-001",
+   "note": "Verified fixed in src/server/web/passwords.rs::find (matches subject IN (?1, ?2) OR username = ?1 COLLATE NOCASE with subject match prioritized); regression test people_with_the_same_name_can_each_sign_in_with_it verified."
+  },
+  {
+   "depth": "full",
+   "module": "4SS2-002",
+   "note": "Verified fixed in src/server/retention.rs::announce_early_end (called from both trim_cancel and fail_trim_job to publish partial retirements under the next revision and wake clients); regression test a_trim_that_resumes_after_another_uses_a_new_revision covers both."
+  },
+  {
+   "depth": "full",
+   "module": "4SS2-003",
+   "note": "Verified fixed in src/server/http.rs::checked_secret and src/server/auth/tokens.rs::{settled_refresh,settled_logout}; regression test tests/web.rs::a_made_up_secret_never_reaches_the_writer holds BEGIN IMMEDIATE to prove unknown secrets never touch the writer. Rejection of per-IP rate limiting on refresh is sound given 256-bit random secrets, cheap reader rejection, and NAT lockout risk."
+  },
+  {
+   "depth": "full",
+   "module": "4SS2-004",
+   "note": "Verified fixed in src/server/web/mod.rs (common_headers and Cache-Control: no-store applied directly on web API, live SSE, HTML pages, and /join script; no-cache on static assets); regression test tests/web.rs::no_cache_keeps_what_the_web_app_was_told verified."
+  },
+  {
+   "depth": "full",
+   "module": "4SS3-001",
+   "note": "Verified fixed in src/server/purge.rs (deletes from approvals in both revoke_all and DELETE_TABLES); regression test deletion_removes_agent_rows_with_every_reference verifies both stages."
+  },
+  {
+   "depth": "full",
+   "module": "4SS3-002",
+   "note": "Verified fixed in src/server/auth/tokens.rs::{settled_refresh,settled_logout} (settles unknown, expired, disabled, and revoked refresh secrets on a reader connection before queueing on the writer); regression test tests/web.rs::a_secret_that_is_over_never_reaches_the_writer verified."
+  },
+  {
+   "depth": "full",
+   "module": "4SS3-003",
+   "note": "Verified fixed in src/server/retention.rs::operator_qualifies and src/server/purge.rs::is_active_human_admin (ORDER BY role = 'admin' DESC LIMIT 1 across all active channel_memberships for the account); regression test an_administrator_with_another_agent_still_qualifies verified."
+  },
+  {
+   "depth": "full",
+   "module": "WT-02",
+   "note": "Verified fixed in src/server/mod.rs::AuthRuntime::public_origin() (falls back to server_settings table); regression test tests/web.rs::the_web_app_knows_an_address_that_was_set_later verified."
+  },
+  {
+   "depth": "full",
+   "module": "WT-12",
+   "note": "Verified fixed in src/server/routes/uploads.rs::download_attachment (sets sanitized Content-Disposition: attachment with RFC 5987 filename* and X-Content-Type-Options: nosniff); regression tests a_file_name_cannot_change_the_header and tests/server_uploads.rs verified."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-01",
+   "note": "Verified fixed in web/src/lib/session.ts and web/src/lib/api.ts (only 204 responses on OWN_CHANGE paths update held CSRF token); verified in web/src/lib/session.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-06",
+   "note": "Verified fixed in web/src/lib/session.ts (prefers __Host-postquay-csrf over postquay-csrf cookie); verified in web/src/lib/session.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-079",
+   "note": "Deferral verified reasonable in deny.toml: RUSTSEC-2026-0724 in zbus affects local same-user D-Bus connections, keyring opens a fresh connection per call, and the fix depends on keyring 5 (not yet released)."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH3-004",
+   "note": "Verified fixed in src/server/stream.rs and src/server/web/api.rs::live (borrows pooled readers per recheck rather than holding open connections). Rejection of a global cap beyond MAX_STREAMS_PER_ACCOUNT=100 is reasonable for an invited-account server."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/auth/{mod,config,extractor,tokens}.rs",
+   "note": "Read in full including unit tests; verified opaque token hashing, lifetime caps, rotation/reuse detection, reader pre-filtering, and error redaction."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/{people,tenancy,invitations,approvals,limiter,http,error,config,context,check,shutdown}.rs",
+   "note": "Read in full (tenancy.rs tests read through line 1600/1673); verified route auth classes, rate limits, invite/key lifecycles, last-admin guard, audit trails, and approval digest binding."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/web/{mod,api,passkeys,passwords,sessions}.rs",
+   "note": "Read in full; verified CSP/headers, Origin+CSRF+SameSite enforcement, strong-session boundaries, WebAuthn ES256/RS256 verification, Argon2id concurrency/throttling, and live SSE auth rechecks."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/routes/*.rs",
+   "note": "Read all 13 route modules in full; verified strict payload allow-lists, caller identity stripping, uniform 404 scoping, and attachment headers."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/{membership,lifecycle,purge,retention,agents,account_leave,roster,duties,events,work,sync,stream}.rs",
+   "note": "Read all production code and relevant security/regression tests across these modules; verified cross-org isolation, visible_from_seq enforcement, atomic purge/trim state machines, and attribution snapshots."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/{messages,sessions,claims,coordination,transitions,uploads,db,migrate,fs,mod}.rs",
+   "note": "Read all security-relevant production paths and targeted tests; skipped older unrelated unit tests in large files."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/schema/{012_purge,013_retention,014_retention_jobs,015_retention_policy,016_keys,017_passwords}.sql",
+   "note": "Read in full; verified STRICT tables, CHECK constraints, foreign keys, and immutability/deletion triggers."
+  },
+  {
+   "depth": "full",
+   "module": "src/backup.rs",
+   "note": "Read all production backup/restore/deletions code and all restore/deletion regression tests (lines 1-2400 and 2570-4165)."
+  },
+  {
+   "depth": "full",
+   "module": "src/client/mod.rs & src/cli/{server_admin,onboard}.rs & src/cli.rs (partial)",
+   "note": "Read validate_origin, parse_invitation, operator server CLI commands, onboarding connect/web flows, and agent-session command gating in cli.rs."
+  },
+  {
+   "depth": "full",
+   "module": "web/src/** & web/index.html & web/package.json",
+   "note": "Read all web app source files covering sign-in, session/CSRF management, live updates, channels/message rendering, approvals, people/computers/settings pages, and UI components; confirmed no unsafe HTML injection paths."
+  },
+  {
+   "depth": "full",
+   "module": "Cargo.toml, deny.toml, deploy/{Caddyfile.template,postquay.service}, tests/{web,server_purge,server_uploads}.rs",
+   "note": "Read in full (server_uploads.rs lines 1-800; server_purge.rs lines 1-800 and 1200-1886); verified dependency configuration, deployment hardening, and HTTP integration tests."
+  }
+ ],
+ "findings": [],
+ "limitations": [
+  "Read-only, no-network sandbox: could not compile or execute cargo test, vitest, cargo audit, cargo deny, npm audit, or live browser/server security tests. All verification is from static inspection of the current checkout and its test suites.",
+  "Advisory freshness for Rust (Cargo.lock) and npm (web/package-lock.json) dependencies could not be checked against live vulnerability databases offline.",
+  "Platform-specific OS credential store and Linux systemd/Caddy runtime behavior could not be exercised live."
+ ],
+ "release_blockers": [],
+ "strengths": [
+  "All 33 earlier findings, rejections, and deferrals in or adjacent to the server-security pass were verified against the current code and their regression tests, with no incomplete fixes or regressions found.",
+  "Strong defense-in-depth across web authentication and sessions: non-interchangeable bearer vs cookie planes, __Host-/HttpOnly/SameSite=Strict cookies, strict Origin + constant-time CSRF header + per-tab CSRF holding, per-response CSP nonces without unsafe-inline, direct server-side Cache-Control: no-store and security headers, and strict WebAuthn ES256/RS256 verification.",
+  "Well-engineered password handling: Argon2id with random salt and NFKC normalization, OwnedSemaphorePermit concurrency cap resilient to client aborts, constant-time dummy verification for unknown accounts, per-IP (/64 IPv6) and per-(org, account) rate limiting with settled-password refund protection, and writer-side freshness rechecks.",
+  "Consistent multi-tenant isolation and writer-transaction re-authorization: uniform 404s for cross-org and unauthorized resources, explicit route AuthClass classification across all 72 /v1 routes, and in-transaction rechecks of active membership, roles, and device grants.",
+  "Coherent deletion and recovery guarantees: atomic handover from message_retirements to channel_tombstones during purge, fail-closed filesystem error handling, owner-consistency checks on deletion logs at both merge and startup reconciliation, approval digest binding for destructive actions, and comprehensive invalidation of ephemeral credentials/sessions/invitations/previews on backup restore.",
+  "Zero unsafe HTML/Markdown rendering paths in the React web frontend; untrusted message text and filenames are rendered via React text nodes and attachment downloads enforce sanitized Content-Disposition: attachment and nosniff."
+ ],
+ "summary": "Completed pass 4-server-security (review cycle 4) covering server identity, authorization, authentication, web security, data deletion (purge/retention/backup-restore), and browser sign-in/message-text handling. All earlier findings assigned to or adjacent to this pass (PQ-012, PQ-013, PQ-015, PQ-019, PQ-025 through PQ-040, 4SS2-001 through 4SS2-004, 4SS3-001 through 4SS3-003, WT-02, WT-12, WT2-01, WT2-06) are properly fixed in the current code with targeted, falsifiable regression tests, and the earlier rejections/deferrals (4SS2-003 per-IP refresh limit, ARCH3-004 global stream cap, PQ-079 zbus advisory) are well-reasoned. A fresh end-to-end audit of the entire area found no remaining actionable security or data-deletion defects. No builds or tests were run due to the read-only, offline sandbox."
+}

@@ -1,0 +1,177 @@
+{
+  "summary": "The assigned range was read in full and followed into the queue, sync, worker, claim and server code. One low-severity defect remains: the fix of LC21-02 does not cover quarantined messages. No other defect was proven.",
+  "findings": [
+    {
+      "id": "LC22D-01",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low",
+      "title": "Discarding a quarantined message does not say that it may have been delivered (LC21-02 is incomplete)",
+      "category": "messaging integrity",
+      "location": "src/sync_quarantine.rs quarantine_rows (three INSERT ... SELECT statements) and discard; src/messages.rs:2532-2541 (discard); src/schema_012.sql:21-36; reached from src/service.rs apply_regression and src/bindings.rs apply_purged; src/cli.rs Route::QueueDiscard",
+      "evidence": "quarantine_rows copies outbox and held_drafts rows without may_have_arrived, sync_quarantine has no such column, and the source rows are then deleted. messages::discard handles a quarantined row first and returns only operation_id, discarded, state and reason; may_have_arrived is read after that branch and looks only at outbox and held_drafts. This also covers rows whose source_state is 'uncertain'. docs/agents.md:48 names the quarantined row among what queue discard removes and says that 'Its may_have_arrived is true when an earlier attempt may have delivered the message already'. The CLI prints its warning only when that field is true. queue list does show source_state 'uncertain', but nothing for a queued or held row with the mark.",
+      "reproduction": "Traced in the code, not run. 1. A remote send ends without an answer, so its outbox row is 'uncertain' (or is queued or held with may_have_arrived = 1). 2. The server is restored from a backup and reports a lower head or generation; apply_regression moves the row to sync_quarantine. 3. Run queue discard OPERATION_ID --json. The answer has no may_have_arrived and no sentence is printed.",
+      "root_cause": "The mark added for LC21-02 follows a message to held_drafts and back to the outbox, but not to the quarantine, and the quarantine branch of discard was not changed.",
+      "impact": "A person who discards such a message is not told that others may already have it, and may send it again. No data is lost and nothing is sent twice automatically. It needs a server regression or a purge while a send is in doubt.",
+      "recommendation": "Keep the mark in sync_quarantine: 1 for a row that was uncertain, otherwise the mark of the source row, with the same upload_progress rule. Return may_have_arrived in the quarantine branch of discard. Rows quarantined before the column exists can take it from source_state = 'uncertain'.",
+      "tradeoffs": "Needs one more column in the local journal. Without a schema change only source_state = 'uncertain' could be reported, which misses marked queued and held rows.",
+      "verification": "Extend a_discard_says_that_the_message_may_have_arrived: quarantine an uncertain row, a marked queued row, a marked held row and an unmarked row, discard each, and expect true, true, true and false."
+    }
+  ],
+  "strengths": [
+    "A send without an answer is marked uncertain and settled by its receipt before anything is sent again.",
+    "Replay waits for the purge and retirement checks.",
+    "Transfers and histories do not hold up the main queue of a profile.",
+    "Release and effect resolution can be repeated safely with the same operation ID."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs 13032-21817",
+      "depth": "full",
+      "note": "Every line of the assigned range was read."
+    },
+    {
+      "module": "src/service.rs outside the range",
+      "depth": "partial",
+      "note": "Loop, shutdown, late results, channel start and detach, and the tests named below. The rest was not read for this part."
+    },
+    {
+      "module": "src/messages.rs, src/sync.rs, src/workers.rs, src/claims.rs, src/snapshot.rs, src/sync_quarantine.rs, src/bindings.rs, src/profiles.rs, src/wake.rs, src/server/claims.rs, src/server/duties.rs",
+      "depth": "partial",
+      "note": "Only the functions that the assigned range calls or depends on."
+    },
+    {
+      "module": "review-context/changes.diff, baseline.md, coverage.md",
+      "depth": "not_read",
+      "note": "Not needed; the current code was read instead."
+    },
+    {
+      "module": "LC-001",
+      "depth": "partial",
+      "note": "Pause and reopen leave purged, revoked, archived and detached channels alone. The sign-in function and its test were not read."
+    },
+    {
+      "module": "LC-005",
+      "depth": "full",
+      "note": "An unanswered send becomes uncertain and is reconciled. a_send_whose_answer_never_came_is_uncertain_and_checked_again asserts both."
+    },
+    {
+      "module": "LC-008",
+      "depth": "partial",
+      "note": "The roster answer resolves by local channel id. Its test was not looked for."
+    },
+    {
+      "module": "LC-012",
+      "depth": "partial",
+      "note": "The end of the loop answers waiting callers and settles unanswered sends. Its test was not looked for."
+    },
+    {
+      "module": "SYNC-002",
+      "depth": "partial",
+      "note": "A 401 renews the token and an error body is not written. The HTTP client's streaming was not read."
+    },
+    {
+      "module": "SYNC-003",
+      "depth": "partial",
+      "note": "Own agents are selected by origin 'remote_self'. Its test was not read."
+    },
+    {
+      "module": "SYNC-004",
+      "depth": "partial",
+      "note": "A queue pass replaces a closed session once and then sends again. Its test was found, not read."
+    },
+    {
+      "module": "SYNC-006",
+      "depth": "partial",
+      "note": "Reconciling starts with the receipt. The end of its repeat loop was not read."
+    },
+    {
+      "module": "SYNC-007",
+      "depth": "partial",
+      "note": "Downloads, uploads and histories have threads of their own."
+    },
+    {
+      "module": "SYNC-009",
+      "depth": "partial",
+      "note": "Download progress is matched by local channel id."
+    },
+    {
+      "module": "SYNC-013",
+      "depth": "partial",
+      "note": "Retrieval reads all pages, refuses over the limits and checks the retention revision first."
+    },
+    {
+      "module": "SYNC-014",
+      "depth": "partial",
+      "note": "Failed tombstone and retirement reads are tried again after 30 seconds."
+    },
+    {
+      "module": "CLI-008",
+      "depth": "partial",
+      "note": "job status and history cancel refuse a malformed UUID. The history status handler was not read."
+    },
+    {
+      "module": "LC5-02",
+      "depth": "partial",
+      "note": "A refused or unknown action can be settled here; an_action_the_server_does_not_know_can_be_settled tests not_found against forbidden. forget_effect's own test was not read."
+    },
+    {
+      "module": "SC20-001",
+      "depth": "full",
+      "note": "403 and 404 on events and snapshots lead to a purge check; the test covers running and stopped channels."
+    },
+    {
+      "module": "3SM20-02",
+      "depth": "full",
+      "note": "Agent assignment and rename invalidate the coordination view; the test was read."
+    },
+    {
+      "module": "ARCH20-001",
+      "depth": "full",
+      "note": "Lease and effect commands filter by agent and the server is told which agent asks; the tests were read. The missing test for that last part is recorded in the finding."
+    },
+    {
+      "module": "LC20-01",
+      "depth": "full",
+      "note": "The second detached check is present and a_detached_channel_gets_no_history_back can fail."
+    },
+    {
+      "module": "LC21-01",
+      "depth": "full",
+      "note": "A refused repeat of a doubted send stays uncertain and is reconciled; the test covers both cases."
+    },
+    {
+      "module": "LC21-02",
+      "depth": "full",
+      "note": "Incomplete: the mark follows held and queued-again messages, not quarantined ones. See LC22D-01."
+    },
+    {
+      "module": "LC21C-01",
+      "depth": "full",
+      "note": "Duty and coordinator changes recover through the receipt; agent and device changes say that they may have happened. The device label has no assertion in the tests read."
+    },
+    {
+      "module": "LC21C-02",
+      "depth": "full",
+      "note": "Repeated releases and resolutions reach the server and are answered from the receipt; both tests were read."
+    },
+    {
+      "module": "LC-002, LC-003, LC-004, LC-006, LC-007, LC-009, LC-010, LC-011, CONC-01, PERF-04, LC18B-01, LC20B-02, LC21B-01",
+      "depth": "not_read",
+      "note": "Outside this range; not verified here."
+    }
+  ],
+  "checks_run": [
+    "Static reading and text search of the exported directory only",
+    "JSON syntax check of this report"
+  ],
+  "limitations": [
+    "Nothing was built or run, and no test was executed. Statements about tests come from reading them.",
+    "Files outside the assigned range were read only in part.",
+    "Whether the server ever raises its oldest kept event number, which matters for an interrupted snapshot repair, was not confirmed.",
+    "Windows behaviour was not reviewed."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,134 @@
+{
+  "summary": "Pass 7 (web app, browser sessions, TUI, guide) of round 58 on c039cc3, by reading only. Three new findings: one P3 (the terminal invitation confirmation always shows unknown for channel, agent and inviter, because it reads keys the service does not send) and two P4 (an untrue 'other browsers were signed out' after a password change, and a hidden read error for script keys). No P0-P2 found in what was read.",
+  "findings": [
+    {
+      "id": "WT58-001",
+      "title": "The terminal invitation confirmation always shows channel, agent and inviter as unknown and no expiry",
+      "category": "UI correctness / informed consent",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low",
+      "location": "src/tui.rs:1260-1312 (JoinPreviewView::from_value); src/service.rs:18290-18307 (DeferredKind::JoinPreview reply); src/ui.rs:1181-1205 (view_join) and the JoinConfirm arm near src/ui.rs:2469; test fixture src/tui.rs:8808-8818",
+      "evidence": "The only producer of the reply, resolve_deferred for DeferredKind::JoinPreview, sends the keys origin, organisation_id, organisation_name, channel_id, channel, display_name, inviter_account_id, agent, history_policy and visible_from_seq. JoinPreviewView::from_value reads channel_name, offered_agent, inviter and expires_at, none of which is in that reply, and falls back to 'unknown' (and to an empty expiry). channel_name and offered_agent are the names of the server HTTP answer (src/server/routes/invitations.rs:95-106), which src/workers.rs:3381-3392 turns into a struct and service.rs then renames. outcome_from_envelope passes data unchanged. The CLI reads the right keys (src/cli.rs channel_join: field(\"channel\"), field(\"agent\")). The unit tests use a hand-written join_preview_value() with channel_name, offered_agent and inviter, so they pass against a shape the service never sends.",
+      "reproduction": "In postquay tui press J, enter a profile and a valid invitation for channel 'secrets' and agent 'api', press Enter. The confirmation reads 'Channel unknown', 'As @unknown'; the view behind it reads 'Inviter unknown' and an empty 'Expires'. Typing JOIN then joins secrets as api. Traced by reading; not run.",
+      "root_cause": "The view parser was written against the server's field names instead of the local service's, every missing key has a silent default, and the test fixture repeats the same wrong names.",
+      "impact": "Every invitation accepted in the terminal is confirmed blind: the person sees the organisation and origin but not which channel is joined, under which agent name or who invited them. docs/experience.md:31 requires the channel, inviter and offered agent to be verified before acceptance. Nothing wrong is joined and the CLI is correct, so this is P3.",
+      "recommendation": "Read channel, display_name, agent and inviter_account_id in JoinPreviewView::from_value. Drop the Expires row, or have the server, worker and service carry a real expiry. Treat a missing channel or agent as an unusable preview instead of 'unknown'. Change the fixture to the service's real reply.",
+      "tradeoffs": "Refusing a preview without a channel or agent is stricter than now; the existing 'no usable data' path already handles it. The inviter is only available as an account ID unless the server also sends a name.",
+      "verification": "Build the test value from the JSON the service really produces (share one function, or resolve a DeferredKind::JoinPreview with WorkerOutcome::Preview) and assert that the rendered confirmation contains the channel and '@agent' and not 'unknown'. It must fail on the current code."
+    },
+    {
+      "id": "WT58-002",
+      "title": "Changing a password says the other browsers were signed out, but browsers opened with postquay web stay signed in",
+      "category": "Browser session / misleading security message",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low",
+      "location": "src/server/web/sessions.rs:589-604 (end_browsers), 749-795 (change_password), 550-570 (forget_ways_in); web/src/pages/settings.tsx:256 and 264; docs/hld/17-keys-and-web-app.md:58",
+      "evidence": "end_browsers is documented as 'End every browser this person signed in to, except keep' but its UPDATE has 'AND strong = 1'. Sessions made by redeem_link_in use Opened::Link, which new_session stores with strong = 0, so they are never revoked here. Nothing else in change_password or forget_ways_in revokes them. Settings then states 'Password saved. Your other browsers were signed out.' and the dialog says 'This signs out your other browsers.' The only related exception it names is 'Your computers stay connected'. The password tests cover strong sessions and links, not a view-only session.",
+      "reproduction": "On computer A run postquay web, leaving browser A signed in view-only. In browser B sign in with the password and change it in Settings. B reports that the other browsers were signed out. Reload A: it still lists channels and shows messages until its 12 hours end. Traced by reading; not run.",
+      "root_cause": "View-only sessions follow the computer that opened them, and the filter leaves them out, but the messages and the design text do not say so.",
+      "impact": "Somebody who changes the password because another browser may be in the wrong hands is told it is closed while it can go on reading their conversations for up to 12 hours. It cannot change or approve anything, and disconnecting that computer does end it.",
+      "recommendation": "Either drop the strong = 1 condition so that the statement is true, or say in Settings and docs/hld/17 that a browser opened with postquay web stays open until its computer is disconnected.",
+      "tradeoffs": "Ending view-only sessions costs one more postquay web on each computer, and a computer that is still connected can open a new one, so honest wording may be the better choice. No written decision for the current behaviour was found in the files I searched.",
+      "verification": "A server test with one Link session and one password session: after change_password the Link session is refused (or, with the wording fix, a web test for the new sentence)."
+    },
+    {
+      "id": "WT58-003",
+      "title": "A failed read of script keys is hidden from people who are not administrators",
+      "category": "Frontend error handling",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low",
+      "location": "web/src/pages/computers.tsx:189 (Keys), error shown only at line 215",
+      "evidence": "Keys returns null when '!me.admin && !keys.data?.keys.length'. When GET /keys fails on the first read, useData leaves data undefined and sets error, so the component returns before the <Problem> that would show keys.error. The parent page shows only computers.error, from another request.",
+      "reproduction": "Sign in as a member who has a script key, let GET /web/api/keys fail once (server error or dropped connection) while GET /computers succeeds, and open Computers. No Script keys section and no error appear. Traced by reading; not run.",
+      "root_cause": "The early return treats 'not loaded' and 'failed' like 'has no keys'.",
+      "impact": "The section exists so that people can 'Turn off any you do not recognise'. After a failed read it looks as if no script acts as them. A reload corrects it.",
+      "recommendation": "Return null for a non-administrator only when the list was read and is empty, or is still loading: keep the section when keys.error is set.",
+      "tradeoffs": "A member without keys sees a Script keys section with an error when the read fails.",
+      "verification": "A web test with me.admin false and GET /keys rejecting expects the error text; it fails on the current code."
+    }
+  ],
+  "strengths": [
+    "Views and confirmations of the TUI are pinned to immutable channel IDs and answers for another target are dropped.",
+    "Browser changes need a matching origin, a CSRF token and a strong session; view-only sessions are refused in one place.",
+    "The web app keeps a form from acting for a person who signed in from another tab.",
+    "Text from others has direction characters removed in both the TUI and the web app."
+  ],
+  "coverage": [
+    {
+      "module": "web/src (main.tsx, lib/*.ts, pages/*.tsx, components/**, app.css, index.html)",
+      "depth": "full",
+      "note": "Non-test sources read. Prior fixes seen in the code: WT38-01, WT37-01, WT35-01 (people.tsx link and state gates), WT36-01 (computers.tsx selectedAccount), WT36-02 and WT23-01 (layout.tsx Frame), WT35-04 (settings.tsx NotPrivate), WT33-01 and WT29-02 (welcome.tsx), WT29-01 and WT24-02 (channels.tsx), WT26-02 and WT23-03 (main.tsx), WT26-03 and WT27-01 (api.ts UNKNOWN), WT24-01 (approve.tsx approval.replace), WT48-001 (stripBidi uses)."
+    },
+    {
+      "module": "web/src tests",
+      "depth": "partial",
+      "note": "Parts of pages.test.tsx read or searched; lib tests only searched. None run."
+    },
+    {
+      "module": "web/dist",
+      "depth": "skimmed",
+      "note": "One grep that found the Settings sentence in app.js. Parity with the source cannot be shown without a build."
+    },
+    {
+      "module": "src/server/web/mod.rs, api.rs, passkeys.rs",
+      "depth": "full",
+      "note": "Origin, CSRF, cookie, CSP, live stream and passkey checks read. WT25-01 seen at api.rs:1364-1376."
+    },
+    {
+      "module": "src/server/web/sessions.rs, passwords.rs",
+      "depth": "partial",
+      "note": "Production code read; most tests not read."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "partial",
+      "note": "Production code read (lines 1-7804); tests after that only searched. Prior fixes seen: WT56-001 (3217-3262), WT52-001 (6919-6925), WT51-001 (6929-6934), WT44-001 (3913-3942), WT44-002 (3984-4007), WT43-001 (3841-3955), WT42-001 (3658-3681), WT41-001 (4591-4608), WT40-001 (6229-6308), WT40-002 (3348-3356), WT40-003 (4692-4701), WT39-01 (4671-4687), WT38-02 and WT38-03 (5202-5236), WT33-02 (4293-4326), WT32-01 (3297-3307), WT31-01 (7684-7694), WT29-03 and WT28-01 (5774-5785), WT26-01 (6132-6146)."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "All lines read. Prior fixes seen: WT35-02 and WT34-01 (1082-1140), WT34-02 (717-719, 1211-1212), WT34-03 (2103-2108)."
+    },
+    {
+      "module": "docs/guide/index.html, operator-reference.html",
+      "depth": "partial",
+      "note": "Text of both read in full with the markup stripped. Checked against code: TUI keys, session lifetime, web roles and link rules, and some codes. Installer, updater, legacy, backup and deployment claims were read but not traced. Markup, styles and pictures not reviewed."
+    },
+    {
+      "module": "src/service.rs, src/workers.rs, src/cli.rs, src/server/routes/invitations.rs, transitions.rs, lifecycle.rs, people.rs",
+      "depth": "skimmed",
+      "note": "Only the paths followed from the TUI and web app: join preview, coordination view, and which keys each TUI parser expects. WT47-001 seen fixed: people.rs:687 calls validate_hostname_label in create_key."
+    },
+    {
+      "module": "docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Read with its Limits; compared with the session code."
+    },
+    {
+      "module": "review-context",
+      "depth": "partial",
+      "note": "evidence.md and the WT rows of findings.md read (rows cut short); changes.diff only searched; coverage.md and baseline.md not read."
+    }
+  ],
+  "checks_run": [
+    "Static reading with cat, sed and grep in /tmp/pq-audit/neon",
+    "A script-assisted grep of the keys read in src/tui.rs against the keys produced elsewhere in src: only the join preview had no producer for its keys",
+    "validate_report.py on this report"
+  ],
+  "limitations": [
+    "Nothing was built or run: no tests, no browser, no terminal, no network. Reproductions are traced, not executed.",
+    "web/dist was not compared with a fresh build.",
+    "Colour contrast, screen reader output and layout were judged from source only.",
+    "The key comparison finds names without a producer, not names with a different meaning."
+  ],
+  "release_blockers": []
+}

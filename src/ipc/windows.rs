@@ -28,15 +28,17 @@ const ACK_LIMIT: usize = 8;
 pub struct Connection {
     handle: HANDLE,
     server: bool,
-    /// Read budget for one response. Local commands keep `IO_TIMEOUT`; a
+    /// Read budget for one response. Local commands keep `ANSWER_TIMEOUT`; a
     /// client raises it for a command answered by a profile worker.
     read_timeout: Duration,
+    /// Dropped with the connection.
+    kept: Option<Box<dyn Send>>,
 }
 
 // SAFETY: a `Connection` only owns a pipe handle, a role flag and a read
-// budget. Handles may be used from another thread once the accepting thread
-// hands the connection to the service thread; the service thread performs every
-// read, write and close.
+// budget. Handles may be used from any thread, and only one thread has the
+// connection at a time: it is moved from the one that reads the request to the
+// service thread, and from there to the one that sends the answer.
 unsafe impl Send for Connection {}
 
 impl Drop for Connection {
@@ -51,6 +53,32 @@ impl Drop for Connection {
 }
 
 impl Connection {
+    /// Keep something for as long as this connection is open.
+    pub fn keep(&mut self, value: Box<dyn Send>) {
+        self.kept = Some(value);
+    }
+
+    /// Whether the client has closed its end of the pipe.
+    pub fn is_gone(&self) -> bool {
+        // SAFETY: the handle is open as long as `self`; every output is optional.
+        let open = unsafe {
+            PeekNamedPipe(
+                self.handle,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        open == 0
+            && matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(code) if code == ERROR_BROKEN_PIPE as i32
+                    || code == ERROR_PIPE_NOT_CONNECTED as i32
+            )
+    }
+
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
         if data.len() > RESPONSE_LIMIT {
             return Err(Error::InvalidState("message exceeds size limit".into()));
@@ -77,7 +105,7 @@ impl Connection {
 
     /// Set this connection's read budget. A client raises it only for a
     /// command the daemon answers after a profile worker finishes; local
-    /// commands keep `IO_TIMEOUT`.
+    /// commands keep `ANSWER_TIMEOUT`.
     pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<()> {
         self.read_timeout = timeout;
         Ok(())
@@ -120,12 +148,28 @@ impl Connection {
     }
 }
 
+pub struct Waker {
+    name: Vec<u16>,
+}
+
+impl Waker {
+    pub fn wake(self) {
+        let _ = connect_to_name(&self.name);
+    }
+}
+
 pub struct Listener {
     name: Vec<u16>,
     pending: Option<HANDLE>,
 }
 
 impl Listener {
+    pub fn waker(&mut self) -> Result<Waker> {
+        Ok(Waker {
+            name: self.name.clone(),
+        })
+    }
+
     pub fn accept(&mut self) -> Result<Connection> {
         let handle = self
             .pending
@@ -152,6 +196,7 @@ impl Listener {
             handle,
             server: true,
             read_timeout: IO_TIMEOUT,
+            kept: None,
         })
     }
 
@@ -182,6 +227,10 @@ pub fn bind(state: &Path) -> Result<Listener> {
 
 pub fn connect(state: &Path) -> Result<Connection> {
     let name = pipe_name(state).map_err(Error::Io)?;
+    connect_to_name(&name)
+}
+
+fn connect_to_name(name: &[u16]) -> Result<Connection> {
     let deadline = Instant::now() + IO_TIMEOUT;
     loop {
         let handle = unsafe {
@@ -214,6 +263,7 @@ pub fn connect(state: &Path) -> Result<Connection> {
                 handle,
                 server: false,
                 read_timeout: IO_TIMEOUT,
+                kept: None,
             });
         }
         let error = unsafe { GetLastError() };

@@ -1,0 +1,93 @@
+{
+  "summary": "Independent read-only Round 42 specialist audit (pass 8c-tests-client) of commit d69beae covering all 46 client integration tests in tests/*.rs, all 9 shared helper modules in tests/support/*.rs, all 7 Python test suites in tests/ (including tests/linux_reboot/guest/{init,snapshot.c}), all 8 files in scripts/, .github/workflows/{preview.yml,release.yml}, and .gitattributes. All 20 prior fixed-pending-review findings in this area (TEST-01, OPS-10, BUILD-01, TESTB33-001, TESTB35-001, TESTB37-003, TESTB37-004, TESTB37-005, TESTA38-001, TESTB38-001, TESTB39-002, TESTB39-003, TESTB40-001, TESTB40-002, TESTB40-003, TESTA41-001, TESTA41-002, TESTA41-003, TESTB41-001, TESTB41-002) are verified fixed in code (with Windows/macOS CI execution noted as a read-only limitation). One remaining P3 test-harness resource-cleanup gap (TESTB42-001) was confirmed: five client test locations still spawn raw unguarded std::process::Child processes across panic/blocking-wait windows or kill on timeout without reaping, paralleling the Cycle 41 TESTA41-001 fix in tests/support/agent.rs. Zero release blockers were found.",
+  "findings": [
+    {
+      "id": "TESTB42-001",
+      "title": "Unguarded Child subprocesses and unreaped timeout kill remain in five client integration test harnesses",
+      "category": "testing/resource-lifecycle",
+      "location": "tests/queue.rs:159-185,487-500 (spawn_session_stdin, reconciles_crash_during_send_offline_consent_and_terminal_failures); tests/wake.rs:297-318,675,868,887,938 (spawn_program_session); tests/session.rs:280-324 (SessionHandle::launch); tests/native_macos.rs:230-275 (SessionHandle::launch); tests/cli.rs:963-989 (stdin_is_read_only_with_an_explicit_stdin_flag)",
+      "evidence": "Cycle 41 fixed TESTA41-001 in tests/support/agent.rs:179-259 by wrapping spawned session children in SessionChild(Option<Child>) before reading stderr and calling both kill() and wait() on timeout. Five parallel locations in client integration tests still leave spawned Child handles unguarded across panicking/blocking windows or omit wait() after kill(): (1) tests/queue.rs:159-185 spawn_session_stdin spawns `postquay session launch ... -- postquay agent send --stdin --json` and returns a raw Child; at tests/queue.rs:487-500, after proxy.hold_next_publish_response() holds the HTTP reply for 60s, `let mut sender = spawn_session_stdin(...)` is held across wait_for(\"the committed receipt\", ...) (lines 495-497) before explicit kill()/wait() (lines 499-500), so any panic in spawn_session_stdin's stdin write or in wait_for drops sender without killing or reaping it. (2) tests/wake.rs:297-318 spawn_program_session is a direct copy of pre-fix agent::spawn_session: it spawns `postquay session launch` into a raw `mut child: Child` and executes reader.read_line().expect(), serde_json::from_str().expect(), and info[\"session_id\"].as_str().expect() before returning `(child, session_id)` to callers (lines 675, 868, 887, 938) that only wrap child in PollingSession afterward. (3) tests/session.rs:280-324 and tests/native_macos.rs:230-275 SessionHandle::launch spawn `postquay session launch ... -- /bin/sh -c \"<PRINT_HANDLE>; read line\"` into a raw `mut child: Child` and run blocking stdout/stderr read_line(), strip_prefix().expect(), serde_json::from_str().expect(), and assertions before constructing Self { child, ... } (which carries impl Drop for SessionHandle). (4) tests/cli.rs:963-989 stdin_is_read_only_with_an_explicit_stdin_flag spawns a raw `mut child: Child` and on timeout (lines 980-983) executes `let _ = child.kill(); panic!(...);` without calling `let _ = child.wait();`.",
+      "reproduction": "1. In tests/queue.rs:487-497, trigger a failure or timeout in wait_for(\"the committed receipt\", ...) while proxy.hold_next_publish_response() is active: stack unwinds past `sender` without calling kill()/wait(), leaving the `session launch` / `agent send` subprocess running or unreaped until the daemon teardown and test binary exit. 2. In tests/wake.rs:297-318, tests/session.rs:280-324, or tests/native_macos.rs:230-275, cause `session launch` to emit an error JSON envelope (no `session_id`) or malformed/unexpected handle line: `.expect(...)` or `assert!` panics before the returned `Child` is wrapped in `PollingSession` or `SessionHandle`, bypassing `Drop` cleanup. 3. In tests/cli.rs:980-983, if a regression causes `agent claim|renew|release` to read stdin without `--stdin`, the 60s timeout calls `child.kill()` without `child.wait()`, leaving a zombie child until the test binary exits.",
+      "root_cause": "Local test-only subprocess helpers in queue.rs, wake.rs, session.rs, native_macos.rs, and cli.rs duplicated raw Command::spawn() handling rather than reusing tests/support/agent.rs::SessionChild (or a local Drop guard) immediately upon spawn and reaping after kill().",
+      "impact": "When one of these tests fails or times out, a spawned `postquay session launch` / `postquay` child process can remain live during unwind or remain an unreaped zombie until the test binary exits, risking spurious interference with concurrent tests or temporary directory cleanup in CI failure diagnostics. Production code and passing test paths are unaffected.",
+      "recommendation": "Wrap each spawned `Child` in an RAII Drop guard (reusing `support::agent::SessionChild` where `support::agent` is already imported, or a small local `ChildGuard(Option<Child>)` as in `tests/self_update.rs:914-953`) immediately on `.spawn()` in `tests/queue.rs::spawn_session_stdin`, `tests/wake.rs::spawn_program_session`, `tests/session.rs::SessionHandle::launch`, `tests/native_macos.rs::SessionHandle::launch`, and `tests/cli.rs::stdin_is_read_only_with_an_explicit_stdin_flag`, and add `let _ = child.wait();` after `child.kill()` in `tests/cli.rs:981`.",
+      "tradeoffs": "Minimal extra boilerplate (a few lines per helper or reusing `support::agent::SessionChild`); zero runtime overhead on passing runs and no behavioral change to test assertions.",
+      "verification": "Run `cargo test --locked --test queue --test wake --test session --test cli` (and `--test native_macos` on macOS) and confirm every `Command::spawn()` in those helpers is wrapped in a `Drop` guard before any fallible I/O, JSON parse, or assertion.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Consistent SQLite busy_timeout discipline across the entire client integration suite (TESTA38-001): every live-DB handle uses open_db() with a 5 s or 10 s busy_timeout and zero TOCTOU free_port() port reservations remain (TESTB37-003).",
+    "Strong RAII cleanup and deterministic synchronization fixes from Cycles 37-41 held up under inspection: service.lock-gated update interruption (TESTB37-004), ChildGuard + SentinelFile in self_update.rs (TESTB39-002), concurrent PTY/pipe draining in tests/support/terminal.rs (TESTB40-002), graceful stop before SIGKILL in wake.rs Harness::drop (TESTB40-001), WaitsGuard in service.rs (TESTB40-003), SessionChild/SpawnGuard/StepGuard in tests/support/ (TESTA41-001..003), RestoreModes Drop guard in legacy_inventory.rs (TESTB41-001), and ChildGuard in release_reproduction.rs (TESTB41-002).",
+    "Strong content-free and secret-leak test oracles across doctor, queue, sync, wake, profiles, legacy cutover/import, TUI, and skills suites, including SQLite WAL inspection via tests/support/leak.rs.",
+    "Supply-chain and reproducibility hardening in CI workflows (OPS-10, BUILD-01): all GitHub Actions pinned by commit SHA, manylinux containers pinned by @sha256 digest, Rust toolchain pinned to 1.98.1, SHA-256 verification of rustup-init and cargo-deny, SOURCE_DATE_EPOCH propagated from commit timestamp, and release.yml gated on preview.yml.",
+    "Cross-platform Python hygiene enforced structurally via tests/test_portable.py (AST check for explicit encoding= on text I/O, TESTB33-001) and .gitattributes LF pinning for *.sh verified by tests/test_deploy.py (TESTB35-001)."
+  ],
+  "coverage": [
+    {
+      "module": "tests/support/{mod,agent,host,leak,proxy,scratch,server,skip,terminal}.rs",
+      "depth": "full",
+      "note": "Read all 9 support modules completely. Verified TESTA41-001 (agent.rs:179-259 SessionChild Drop guard and wait_exit kill+wait), TESTA41-002 (server.rs:202-265 SpawnGuard reaping child and joining stderr thread on EOF), TESTA41-003 (host.rs:133-179 StepGuard and BrokenPipe handling), TESTB37-003 & TESTA38-001 (server.rs:101-147,526-534 pin_origin/pin_origin_as via open_db with 5 s busy_timeout, no free_port()), and TESTB40-002 (terminal.rs:51-119 concurrent stdout/stderr/master draining with poll + AtomicBool)."
+    },
+    {
+      "module": ".github/workflows/{preview.yml,release.yml} and .gitattributes",
+      "depth": "full",
+      "note": "Read completely. Verified OPS-10 & BUILD-01 (SHA-pinned actions, @sha256 container digests, RUST_VERSION 1.98.1, SHA-256 checksums for rustup-init/cargo-deny, SOURCE_DATE_EPOCH from git log -1 --format=%ct, release.yml check: uses preview.yml, build: needs check) and TESTB35-001 (.gitattributes:5 `*.sh text eol=lf`)."
+    },
+    {
+      "module": "scripts/{verify,host_pilot,test_host_pilot,release,sprint_workflow,test_sprint_workflow,sync_agent_skills,test_sync_agent_skills}.py",
+      "depth": "full",
+      "note": "Read all 8 scripts and unit test files completely (25/25 unit tests inspected). Verified TEST-01 (verify.py:12-35,65 runs npm test, npm run build, and compares web/dist before/after when npm and web/node_modules exist) and TESTB33-001 (explicit encoding=\"utf-8\" across all text I/O; DEFAULT_LOCAL_SCHEMA_MAX=20 in release.py matches local journal user_version 20)."
+    },
+    {
+      "module": "tests/{test_portable,test_deploy,test_installer,test_pipe_install,test_preview,test_release}.py and tests/linux_reboot/{test_linux_reboot.py,guest/init,guest/snapshot.c}",
+      "depth": "full",
+      "note": "Read all 7 Python test suites (44/44 unit tests) and guest QEMU artifacts completely. Verified TESTB33-001 (test_portable.py:1-47 AST encoding check) and TESTB35-001 (test_deploy.py:72-97 POSIX skip guards and test_gitattributes_pins_shell_scripts_to_lf)."
+    },
+    {
+      "module": "tests/self_update.rs, tests/release.rs, tests/release_reproduction.rs, tests/installer.rs",
+      "depth": "full",
+      "note": "Read completely. Verified TESTB37-004 (self_update.rs:956-1020 deterministic service.lock hold + ChildGuard declared after lock), TESTB39-002 (self_update.rs:914-953,1092-1122,1490-1535 ChildGuard + SentinelFile), and TESTB41-002 (release_reproduction.rs:88-127 immediate ChildGuard wrap before rx.recv_timeout)."
+    },
+    {
+      "module": "tests/legacy_{adapter,cutover,import,inventory}.rs",
+      "depth": "full",
+      "note": "Read all 4 legacy suites completely. Verified TESTB41-001 (legacy_inventory.rs:651-676 RestoreModes Drop guard declared after TempDir restores 0o644/0o755 on unwind) and verified service stop/start retry safety against src/service.rs:250-275."
+    },
+    {
+      "module": "tests/tui.rs, tests/tui_{coordination,lifecycle,retention,wake}.rs, tests/native_macos.rs",
+      "depth": "full",
+      "note": "Read all 6 PTY/TUI/macOS suites completely. Verified TESTB37-005 (tui_coordination.rs:936-955 demo keys A/K/g tested against an active unacknowledged stand-down receipt), TESTB38-001 (tui_retention.rs:514-527 and tui.rs:2168-2177 wait for settled 'local retention policy read.' notice + persistent Cutoff/Candidates fields), and TESTB39-003 (native_macos.rs:1022-1028,1077-1088,1114-1129 byte-offset raw_since + split-UTF-8 regression test). Found TESTB42-001 instance in native_macos.rs:230-275."
+    },
+    {
+      "module": "tests/service.rs, tests/session.rs, tests/wake.rs, tests/queue.rs, tests/cli.rs",
+      "depth": "full",
+      "note": "Read all 5 suites completely. Verified TESTB40-001 (wake.rs:321-339 Harness::drop stops service cleanly before SIGKILL fallback) and TESTB40-003 (service.rs:2204-2258 WaitsGuard drops/reaps all 8 agent wait children). Found TESTB42-001 unguarded Child / missing timeout wait() instances in queue.rs:159-185,487-500, wake.rs:297-318, session.rs:280-324, and cli.rs:963-989."
+    },
+    {
+      "module": "tests/{agent_contract,agent_wait,attachments,attribution,auth,claims,cli_retention,coordination,credential_store,deploy,detach,doctor,guide,journal_schema,leave,lifecycle,lifecycle_admin,local_trim,onboard,profiles,restore_regression,retention_eligibility,retirement_convergence,skills,sync,transitions,trim_job}.rs",
+      "depth": "full",
+      "note": "Read all 27 remaining client integration test files completely. Audited assertions, oracles, busy_timeout usage (all live DB access uses 5 s+ busy_timeout), process/tempdir cleanup guards, and race/sleep patterns; no proven defects found in these 27 files."
+    },
+    {
+      "module": "src/service.rs and src/ipc/unix.rs (cross-reference only)",
+      "depth": "partial",
+      "note": "Inspected lock_after_a_stop (src/service.rs:250-275) and Unix IPC locking (src/ipc/unix.rs:1-400) strictly to verify whether rapid `service stop` -> `service start` transitions in tests/legacy_adapter.rs and tests/onboard.rs were racy (confirmed safe: 30 s retry loop when manual_stop is set)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code inspection of all 46 client integration test files (tests/*.rs), all 9 tests/support/*.rs files, all 7 Python test suites in tests/ plus tests/linux_reboot/guest/{init,snapshot.c}, all 8 scripts/*.py files, .github/workflows/{preview.yml,release.yml}, and .gitattributes in /tmp/pq-audit/neon.",
+    "Line-by-line verification of all 20 prior fixed-pending-review findings in domain 13 (and related domains 7, 9, 15) from /tmp/pq-audit/neon/review-context/findings.md against the actual snapshot code.",
+    "Cross-check of review-context/{baseline.md,coverage.md,evidence.md,findings.md,changes.diff} and Cargo.toml."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no builds, cargo test, python unittest, shellcheck, or CI jobs were executed locally.",
+    "Windows CI execution (preview.yml python-reference on windows-latest and non-blocking ratatui on windows-latest) and macOS CI execution (macos-15 / macos-15-intel native_macos and installer/self_update suites) could not be dynamically executed; TESTB33-001 and TESTB35-001 fixes are verified statically in code only.",
+    "Server/web/ops integration tests (server*, exit_*, web, operational_drills, backup, purge_job, retention_policy) were explicitly excluded as out of scope for pass 8c-tests-client."
+  ],
+  "release_blockers": []
+}

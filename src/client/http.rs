@@ -6,9 +6,9 @@
 //! `service_unavailable`.
 
 use super::ClientError;
-use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 use zeroize::Zeroizing;
 
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -18,6 +18,12 @@ pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// budget (512 KiB); this leaves room for the response envelope and escaping so
 /// a maximal page is never refused by the client.
 pub const MAX_PAGE_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// True for an answer that is not our server's own words but most likely those
+/// of a proxy in front of it, while it is starting or busy. Trying again helps.
+pub fn from_a_proxy(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502..=504)
+}
 
 pub struct HttpResponse {
     pub status: u16,
@@ -34,6 +40,8 @@ pub struct DownloadMeta {
     pub status: u16,
     pub content_range: Option<String>,
     pub bytes: u64,
+    /// What the server said instead of sending the file, if it was readable.
+    pub error: Value,
 }
 
 /// The largest attachment the server will stream for one file. The server caps
@@ -47,14 +55,43 @@ fn read_retry_after(response: &ureq::Response) -> Option<u64> {
         .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
+/// How long after its last use a connection may be used again. A longer pause
+/// may mean that the computer slept or changed networks, and a request on a dead
+/// connection would wait for its whole timeout.
+const KEEP_CONNECTIONS: Duration = Duration::from_secs(10);
+
+/// An agent and when it was last asked for. An agent keeps its connection open,
+/// so a burst of calls needs one TCP and TLS handshake.
+type KeptAgent = Mutex<Option<(ureq::Agent, SystemTime)>>;
+
+fn kept_agent(kept: &KeptAgent, now: SystemTime, build: fn() -> ureq::Agent) -> ureq::Agent {
+    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    // The wall clock, unlike `Instant` on macOS, goes on during sleep.
+    let agent = match kept.take() {
+        Some((agent, used))
+            if now
+                .duration_since(used)
+                .is_ok_and(|idle| idle < KEEP_CONNECTIONS) =>
+        {
+            agent
+        }
+        _ => build(),
+    };
+    *kept = Some((agent.clone(), now));
+    agent
+}
+
 fn agent() -> ureq::Agent {
-    // Do not follow redirects: a compromised origin could otherwise replay a
-    // POST body (ID token, refresh secret or authorization code) to another
-    // host. Callers treat a 3xx response as a failed request.
-    ureq::AgentBuilder::new()
-        .timeout(HTTP_TIMEOUT)
-        .redirects(0)
-        .build()
+    static KEPT: KeptAgent = Mutex::new(None);
+    kept_agent(&KEPT, SystemTime::now(), || {
+        // Do not follow redirects: a compromised origin could otherwise replay a
+        // POST body (invite, key or refresh secret) to another
+        // host. Callers treat a 3xx response as a failed request.
+        ureq::AgentBuilder::new()
+            .timeout(HTTP_TIMEOUT)
+            .redirects(0)
+            .build()
+    })
 }
 
 /// A streaming request agent: no overall request deadline, so a large transfer
@@ -63,7 +100,21 @@ fn agent() -> ureq::Agent {
 /// route at 120 s and its completion route at 600 s; the client must not cut a
 /// transfer at 30 s before the server's own route timeout can answer.
 fn streaming_agent() -> ureq::Agent {
-    streaming_agent_with_idle(HTTP_TIMEOUT)
+    static KEPT: KeptAgent = Mutex::new(None);
+    kept_agent(&KEPT, SystemTime::now(), || {
+        streaming_agent_with_idle(HTTP_TIMEOUT)
+    })
+}
+
+/// Read timeout for `POST /v1/uploads/{upload_id}/complete`, matching the
+/// server's 600 s completion route budget for hashing/fsyncing up to 256 MiB.
+const COMPLETION_READ_TIMEOUT: Duration = Duration::from_secs(605);
+
+fn completion_agent() -> ureq::Agent {
+    static KEPT: KeptAgent = Mutex::new(None);
+    kept_agent(&KEPT, SystemTime::now(), || {
+        streaming_agent_with_idle(COMPLETION_READ_TIMEOUT)
+    })
 }
 
 fn streaming_agent_with_idle(idle: Duration) -> ureq::Agent {
@@ -97,6 +148,34 @@ fn read_body_with_limit(response: ureq::Response, maximum: usize) -> Result<Valu
     serde_json::from_slice(&buffer).map_err(|_| ClientError::InvalidResponse)
 }
 
+/// True for a decision that the server did not make: it always gives a code. A
+/// proxy that forbids an address, or lost its way to the server, does not.
+fn decided_elsewhere(status: u16, body: &Value) -> bool {
+    matches!(status, 401 | 403 | 404 | 409 | 410) && server_error_code(body).is_none()
+}
+
+/// An answer that is not a success. One from a proxy may be a page for people,
+/// which says as much as an empty one: its status counts.
+fn refusal(
+    status: u16,
+    response: ureq::Response,
+    maximum: usize,
+) -> Result<HttpResponse, ClientError> {
+    let retry_after = read_retry_after(&response);
+    let body = match read_body_with_limit(response, maximum) {
+        Err(_) if from_a_proxy(status) => Value::Null,
+        body => body?,
+    };
+    if decided_elsewhere(status, &body) {
+        return Err(ClientError::InvalidResponse);
+    }
+    Ok(HttpResponse {
+        status,
+        retry_after,
+        body,
+    })
+}
+
 fn request(method: &str, url: &str, body: Option<&Value>) -> Result<HttpResponse, ClientError> {
     let agent = agent();
     let result = match method {
@@ -118,42 +197,13 @@ fn request(method: &str, url: &str, body: Option<&Value>) -> Result<HttpResponse
                 body: read_body(response)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, MAX_RESPONSE_BYTES),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
-}
-
-pub fn get(url: &str) -> Result<HttpResponse, ClientError> {
-    request("GET", url, None)
 }
 
 pub fn post_json(url: &str, body: &Value) -> Result<HttpResponse, ClientError> {
     request("POST", url, Some(body))
-}
-
-/// Form-encoded POST used by the OIDC token and device endpoints.
-pub fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<HttpResponse, ClientError> {
-    let agent = agent();
-    match agent.post(url).send_form(fields) {
-        Ok(response) => {
-            let status = response.status();
-            Ok(HttpResponse {
-                status,
-                retry_after: read_retry_after(&response),
-                body: read_body(response)?,
-            })
-        }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
-        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
-    }
 }
 
 /// `POST /v1/auth/logout` with the refresh secret. The secret is never logged.
@@ -182,25 +232,15 @@ impl AuthHttp for UreqAuthHttp {
     }
 }
 
-/// Server auth configuration from `GET /v1/auth/config`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ServerAuthConfig {
-    pub issuer: String,
-    pub client_id: String,
-    pub scopes: Vec<String>,
-    #[serde(default)]
-    pub device_code: bool,
+/// Ask what an invite is for without using it up.
+pub fn invite_preview(origin: &str, code: &str) -> Result<HttpResponse, ClientError> {
+    post_json(
+        &format!("{origin}/v1/auth/invite"),
+        &json!({ "invite": code }),
+    )
 }
 
-pub fn fetch_auth_config(origin: &str) -> Result<ServerAuthConfig, ClientError> {
-    let response = get(&format!("{origin}/v1/auth/config"))?;
-    if response.status != 200 {
-        return Err(ClientError::ServiceUnavailable);
-    }
-    serde_json::from_value(response.body).map_err(|_| ClientError::InvalidResponse)
-}
-
-/// Exchange a validated ID token for opaque credentials.
+/// Trade an invite or a script key for opaque credentials.
 pub fn exchange(origin: &str, body: &Value) -> Result<HttpResponse, ClientError> {
     post_json(&format!("{origin}/v1/auth/exchange"), body)
 }
@@ -232,11 +272,7 @@ pub fn session(origin: &str, access_token: &str) -> Result<HttpResponse, ClientE
                 body: read_body(response)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, MAX_RESPONSE_BYTES),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
 }
@@ -246,7 +282,6 @@ pub struct IssuedCredentials {
     pub account_id: String,
     pub username: Option<String>,
     pub subject: String,
-    pub issuer: String,
     pub device_id: String,
     pub hostname_label: String,
     pub access_token: Zeroizing<String>,
@@ -265,7 +300,6 @@ impl std::fmt::Debug for IssuedCredentials {
             .debug_struct("IssuedCredentials")
             .field("account_id", &self.account_id)
             .field("subject", &self.subject)
-            .field("issuer", &self.issuer)
             .field("device_id", &self.device_id)
             .field("access_expires_at", &self.access_expires_at)
             .field("refresh_expires_at", &self.refresh_expires_at)
@@ -286,15 +320,10 @@ pub fn parse_credentials(body: &Value) -> Result<IssuedCredentials, ClientError>
     let username = account
         .get("username")
         .and_then(Value::as_str)
+        .filter(|value| !value.chars().any(char::is_control))
         .map(str::to_owned);
     let subject = account
         .get("subject")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
-        .ok_or(ClientError::InvalidResponse)?
-        .to_owned();
-    let issuer = account
-        .get("issuer")
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
         .ok_or(ClientError::InvalidResponse)?
@@ -347,7 +376,6 @@ pub fn parse_credentials(body: &Value) -> Result<IssuedCredentials, ClientError>
         account_id,
         username,
         subject,
-        issuer,
         device_id,
         hostname_label,
         access_token: Zeroizing::new(access_token.to_owned()),
@@ -412,6 +440,9 @@ pub trait RemoteApi: Send + Sync {
         _device_id: &str,
         _body: &Value,
     ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn web_link(&self, _origin: &str, _access_token: &str) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
     fn join_preview(
@@ -499,6 +530,27 @@ pub trait RemoteApi: Send + Sync {
         _operation_id: &str,
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
+    }
+    /// Read coordination with the caller's receipt for one event in it.
+    fn coordination_read_for_event(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        _event_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        self.coordination_read(origin, access_token, channel_id)
+    }
+    /// Read the receipt of one message this agent sent to this channel.
+    fn fetch_message_receipt(
+        &self,
+        origin: &str,
+        access_token: &str,
+        _channel_id: &str,
+        _agent_id: &str,
+        operation_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        self.fetch_operation(origin, access_token, operation_id)
     }
     /// Read one channel's purge tombstone (F-042). A 404 is the uniform answer
     /// for a revoked membership, another organisation or a missing channel.
@@ -817,11 +869,14 @@ pub trait RemoteApi: Send + Sync {
         _message_id: &str,
         _attachment_index: i64,
         _range: Option<&str>,
-        _sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+        _sink: DownloadSink<'_>,
     ) -> Result<DownloadMeta, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
 }
+
+/// Callback receiving `(http_status, chunk)` while streaming a download.
+pub type DownloadSink<'a> = &'a mut dyn FnMut(u16, &[u8]) -> Result<(), ClientError>;
 
 fn bearer_get(url: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
     bearer_get_with_limit(url, access_token, MAX_RESPONSE_BYTES)
@@ -845,11 +900,7 @@ fn bearer_get_with_limit(
                 body: read_body_with_limit(response, maximum)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body_with_limit(response, maximum)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, maximum),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
 }
@@ -868,11 +919,7 @@ fn bearer_patch(url: &str, access_token: &str, body: &Value) -> Result<HttpRespo
                 body: read_body(response)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, MAX_RESPONSE_BYTES),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
 }
@@ -899,11 +946,7 @@ fn bearer_patch_bytes(
                 body: read_body(response)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, MAX_RESPONSE_BYTES),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
 }
@@ -912,7 +955,7 @@ fn bearer_download(
     url: &str,
     access_token: &str,
     range: Option<&str>,
-    sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+    sink: DownloadSink<'_>,
 ) -> Result<DownloadMeta, ClientError> {
     bearer_download_with(&streaming_agent(), url, access_token, range, sink)
 }
@@ -922,7 +965,7 @@ fn bearer_download_with(
     url: &str,
     access_token: &str,
     range: Option<&str>,
-    sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+    sink: DownloadSink<'_>,
 ) -> Result<DownloadMeta, ClientError> {
     let mut request = agent
         .get(url)
@@ -937,6 +980,19 @@ fn bearer_download_with(
         Err(ureq::Error::Transport(_)) => return Err(ClientError::ServiceUnavailable),
     };
     let content_range = response.header("content-range").map(str::to_owned);
+    if !matches!(status, 200 | 206) {
+        // An error body is not part of the file, so it never reaches the sink.
+        let error = read_body(response).unwrap_or(Value::Null);
+        if decided_elsewhere(status, &error) {
+            return Err(ClientError::ServiceUnavailable);
+        }
+        return Ok(DownloadMeta {
+            status,
+            content_range,
+            bytes: 0,
+            error,
+        });
+    }
     // Stream in bounded chunks. A response that exceeds the per-file bound is
     // refused without ever buffering it whole. A read I/O error or an idle
     // timeout is a broken link, not a malformed response: report it retryable
@@ -954,12 +1010,13 @@ fn bearer_download_with(
         if total > MAX_ATTACHMENT_BYTES {
             return Err(ClientError::InvalidResponse);
         }
-        sink(&buffer[..read])?;
+        sink(status, &buffer[..read])?;
     }
     Ok(DownloadMeta {
         status,
         content_range,
         bytes: total,
+        error: Value::Null,
     })
 }
 
@@ -967,7 +1024,16 @@ fn bearer_download_with(
 pub const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 fn bearer_post(url: &str, access_token: &str, body: &Value) -> Result<HttpResponse, ClientError> {
-    bearer_post_with(&agent(), url, access_token, body)
+    bearer_post_with(&agent(), url, access_token, body, MAX_RESPONSE_BYTES)
+}
+
+/// The same for an answer that names every item an agent holds.
+fn bearer_post_page(
+    url: &str,
+    access_token: &str,
+    body: &Value,
+) -> Result<HttpResponse, ClientError> {
+    bearer_post_with(&agent(), url, access_token, body, MAX_PAGE_RESPONSE_BYTES)
 }
 
 fn bearer_post_with(
@@ -975,6 +1041,7 @@ fn bearer_post_with(
     url: &str,
     access_token: &str,
     body: &Value,
+    maximum: usize,
 ) -> Result<HttpResponse, ClientError> {
     match agent
         .post(url)
@@ -986,14 +1053,10 @@ fn bearer_post_with(
             Ok(HttpResponse {
                 status,
                 retry_after: read_retry_after(&response),
-                body: read_body(response)?,
+                body: read_body_with_limit(response, maximum)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, MAX_RESPONSE_BYTES),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
 }
@@ -1012,11 +1075,7 @@ fn bearer_delete(url: &str, access_token: &str) -> Result<HttpResponse, ClientEr
                 body: read_body(response)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, MAX_RESPONSE_BYTES),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
 }
@@ -1038,7 +1097,11 @@ impl RemoteApi for UreqRemoteApi {
     }
 
     fn list_channels(&self, origin: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
-        bearer_get(&format!("{origin}/v1/channels"), access_token)
+        bearer_get_with_limit(
+            &format!("{origin}/v1/channels"),
+            access_token,
+            MAX_PAGE_RESPONSE_BYTES,
+        )
     }
 
     fn channel_roster(
@@ -1047,9 +1110,10 @@ impl RemoteApi for UreqRemoteApi {
         access_token: &str,
         channel_id: &str,
     ) -> Result<HttpResponse, ClientError> {
-        bearer_get(
+        bearer_get_with_limit(
             &format!("{origin}/v1/channels/{channel_id}/roster"),
             access_token,
+            MAX_PAGE_RESPONSE_BYTES,
         )
     }
 
@@ -1094,6 +1158,14 @@ impl RemoteApi for UreqRemoteApi {
             &format!("{origin}/v1/devices/{device_id}"),
             access_token,
             body,
+        )
+    }
+
+    fn web_link(&self, origin: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/auth/web-link"),
+            access_token,
+            &json!({}),
         )
     }
 
@@ -1226,8 +1298,38 @@ impl RemoteApi for UreqRemoteApi {
         access_token: &str,
         operation_id: &str,
     ) -> Result<HttpResponse, ClientError> {
-        bearer_get(
+        bearer_get_with_limit(
             &format!("{origin}/v1/operations/{operation_id}"),
+            access_token,
+            MAX_PAGE_RESPONSE_BYTES,
+        )
+    }
+
+    fn coordination_read_for_event(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        event_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/channels/{channel_id}/coordination?event_id={event_id}"),
+            access_token,
+        )
+    }
+
+    fn fetch_message_receipt(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        agent_id: &str,
+        operation_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!(
+                "{origin}/v1/operations/{operation_id}?channel_id={channel_id}&agent_id={agent_id}"
+            ),
             access_token,
         )
     }
@@ -1370,7 +1472,7 @@ impl RemoteApi for UreqRemoteApi {
         channel_id: &str,
         body: &Value,
     ) -> Result<HttpResponse, ClientError> {
-        bearer_post(
+        bearer_post_page(
             &format!("{origin}/v1/channels/{channel_id}/transitions/preview"),
             access_token,
             body,
@@ -1384,7 +1486,7 @@ impl RemoteApi for UreqRemoteApi {
         channel_id: &str,
         body: &Value,
     ) -> Result<HttpResponse, ClientError> {
-        bearer_post(
+        bearer_post_page(
             &format!("{origin}/v1/channels/{channel_id}/transitions"),
             access_token,
             body,
@@ -1398,7 +1500,7 @@ impl RemoteApi for UreqRemoteApi {
         channel_id: &str,
         body: &Value,
     ) -> Result<HttpResponse, ClientError> {
-        bearer_post(
+        bearer_post_page(
             &format!("{origin}/v1/channels/{channel_id}/account-leave"),
             access_token,
             body,
@@ -1637,13 +1739,14 @@ impl RemoteApi for UreqRemoteApi {
         upload_id: &str,
     ) -> Result<HttpResponse, ClientError> {
         // Verification and rename may hash a 256 MiB file on a slow disk; the
-        // server allows 600 s, so the client must not impose a 30 s overall
-        // deadline. The idle timeout still bounds a silent server.
+        // server allows 600 s, so the read timeout must cover that budget
+        // rather than aborting at 30 s and leaving a detached server task.
         bearer_post_with(
-            &streaming_agent(),
+            &completion_agent(),
             &format!("{origin}/v1/uploads/{upload_id}/complete"),
             access_token,
             &json!({}),
+            MAX_RESPONSE_BYTES,
         )
     }
 
@@ -1664,7 +1767,7 @@ impl RemoteApi for UreqRemoteApi {
         message_id: &str,
         attachment_index: i64,
         range: Option<&str>,
-        sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+        sink: DownloadSink<'_>,
     ) -> Result<DownloadMeta, ClientError> {
         bearer_download(
             &format!(
@@ -1715,6 +1818,23 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_is_kept_only_for_a_short_pause() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static BUILT: AtomicUsize = AtomicUsize::new(0);
+        let build = || {
+            BUILT.fetch_add(1, Ordering::SeqCst);
+            ureq::AgentBuilder::new().build()
+        };
+        let kept: KeptAgent = Mutex::new(None);
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        for (after, built) in [(0, 1), (5, 1), (14, 1), (60, 2), (1, 3)] {
+            // The last step is a clock that was set back.
+            kept_agent(&kept, start + Duration::from_secs(after), build);
+            assert_eq!(BUILT.load(Ordering::SeqCst), built, "after {after} s");
+        }
+    }
+
+    #[test]
     fn accepts_a_large_catch_up_page_and_keeps_the_default_cap() {
         let page = json!({
             "events": [],
@@ -1738,9 +1858,9 @@ mod tests {
 
         let (origin, handle) = serve_once(json!({"padding": "x".repeat(70 * 1024)}).to_string());
         let error = UreqRemoteApi
-            .channel_roster(&origin, "pqa_SYNTHETIC", "channel")
+            .fetch_tombstone(&origin, "pqa_SYNTHETIC", "channel")
             .err()
-            .expect("a 70 KiB roster response is refused");
+            .expect("a 70 KiB tombstone response is refused");
         assert_eq!(
             error,
             ClientError::InvalidResponse,
@@ -1768,7 +1888,6 @@ mod tests {
                 "account_id": "a",
                 "username": "synthetic-user",
                 "subject": "subject-1",
-                "issuer": "https://id.example.test",
             },
             "device": {"device_id": "d", "hostname_label": "synthetic-host"},
             "access_token": "pqa_SECRETACCESS",
@@ -1786,7 +1905,6 @@ mod tests {
         );
         assert_eq!(credentials.username.as_deref(), Some("synthetic-user"));
         assert_eq!(credentials.subject, "subject-1");
-        assert_eq!(credentials.issuer, "https://id.example.test");
         assert_eq!(&*credentials.access_token, "pqa_SECRETACCESS");
         let debug = format!("{credentials:?}");
         assert!(debug.contains("<redacted>"));
@@ -1830,6 +1948,49 @@ mod tests {
             }
         }
         String::from_utf8_lossy(&request).into_owned()
+    }
+
+    /// The page of a proxy says as much as an empty answer: try again.
+    #[test]
+    fn the_error_page_of_a_proxy_keeps_its_status() {
+        let page = "<html>Synthetic</html>";
+        let other = r#"{"message":"no Route matched"}"#;
+        for (status, page, kept, signed_in) in [
+            ("502 Bad Gateway", page, true, false),
+            ("503 Service Unavailable", page, true, true),
+            ("404 Not Found", page, false, false),
+            // Nothing of this is a word of the server about a person.
+            ("401 Unauthorized", "", false, true),
+            ("403 Forbidden", "", false, true),
+            ("404 Not Found", other, false, true),
+            ("410 Gone", other, false, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub listener");
+            let origin = format!("http://{}", listener.local_addr().expect("stub address"));
+            let proxy = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept one request");
+                read_request_headers(&mut stream);
+                let length = page.len();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{page}"
+                )
+                .expect("answer");
+                // Closing with a part of the request unread would take the answer back.
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = std::io::copy(&mut stream, &mut std::io::sink());
+            });
+            let answer = if signed_in {
+                bearer_get(&format!("{origin}/v1/session"), "SYNTHETIC")
+            } else {
+                invite_preview(&origin, "SYNTHETIC")
+            };
+            proxy.join().expect("proxy");
+            match answer {
+                Ok(answer) => assert!(kept && from_a_proxy(answer.status) && answer.body.is_null()),
+                Err(error) => assert!(!kept && error == ClientError::InvalidResponse),
+            }
+        }
     }
 
     fn request_header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
@@ -1943,7 +2104,7 @@ mod tests {
         let url = format!("{origin}/v1/channels/c/messages/m/attachments/1");
         let mut received = Vec::new();
 
-        let first = bearer_download_with(&agent, &url, "pqa_SYNTHETIC", None, &mut |chunk| {
+        let first = bearer_download_with(&agent, &url, "pqa_SYNTHETIC", None, &mut |_, chunk| {
             received.extend_from_slice(chunk);
             Ok(())
         });
@@ -1954,12 +2115,17 @@ mod tests {
         assert_eq!(received.len(), cut, "the bytes already received are kept");
 
         let range = format!("bytes={cut}-");
-        let second =
-            bearer_download_with(&agent, &url, "pqa_SYNTHETIC", Some(&range), &mut |chunk| {
+        let second = bearer_download_with(
+            &agent,
+            &url,
+            "pqa_SYNTHETIC",
+            Some(&range),
+            &mut |_, chunk| {
                 received.extend_from_slice(chunk);
                 Ok(())
-            })
-            .expect("the resumed request completes");
+            },
+        )
+        .expect("the resumed request completes");
         assert_eq!(second.status, 206);
         assert_eq!(received, payload);
         assert_eq!(
@@ -1983,7 +2149,7 @@ mod tests {
         let agent = streaming_agent_with_idle(Duration::from_millis(200));
         let url = format!("{origin}/v1/channels/c/messages/m/attachments/1");
         let mut received = Vec::new();
-        let result = bearer_download_with(&agent, &url, "pqa_SYNTHETIC", None, &mut |chunk| {
+        let result = bearer_download_with(&agent, &url, "pqa_SYNTHETIC", None, &mut |_, chunk| {
             received.extend_from_slice(chunk);
             Ok(())
         });
@@ -1993,5 +2159,31 @@ mod tests {
         );
         assert!(received.is_empty());
         handle.join().expect("stub thread");
+    }
+
+    /// The most channels and sessions a server may hold are bigger than the
+    /// small default limit, and must still arrive whole.
+    #[test]
+    fn the_largest_channel_list_and_roster_are_accepted() {
+        let body = json!({"padding": "x".repeat(700 * 1024)}).to_string();
+        let (origin, handle) = serve_once(body.clone());
+        assert!(
+            UreqRemoteApi
+                .list_channels(&origin, "pqa_SYNTHETIC")
+                .is_ok()
+        );
+        handle.join().expect("stub thread");
+        let (origin, handle) = serve_once(body);
+        let roster = UreqRemoteApi.channel_roster(&origin, "pqa_SYNTHETIC", "channel");
+        assert!(roster.is_ok());
+        handle.join().expect("stub thread");
+    }
+
+    #[test]
+    fn completion_read_timeout_covers_server_600s_budget() {
+        assert!(
+            COMPLETION_READ_TIMEOUT >= Duration::from_secs(600),
+            "complete_upload read timeout must cover the server's 600 s completion budget"
+        );
     }
 }

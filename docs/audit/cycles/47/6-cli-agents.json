@@ -1,0 +1,164 @@
+{
+  "summary": "Round 47 read-only CLI and agent-surface audit of Postquay snapshot 2b631f1. All assigned CLI entry points, onboarding flows, server-admin CLI, skills installer, agent session plumbing, bundled skills, and operator/agent documentation were traced end-to-end against daemon IPC handlers and storage layers. All prior CLI fixed-pending-review findings (CLI-001 through CLI-012, CLI38-003, CLI39-001, CLI44-001, CLI45-001, CLI45-002) and CLI-adjacent LC46B-001 and LC46-002 were verified intact in code. One confirmed P2 defect (CLI47-001) was found: Cycle 46 LC46-001/SC46-001 enabled immediate daemon re-login while pending_logout or non-lock pending_stream_auth is queued, but profiles::profile_values (called by IPC profile_list, snapshot, and channel_list) still emits raw SQLite desired_state and observed_state rather than overlaying in-memory ProfileRuntime status. Consequently, postquay connect LINK / --key-stdin (without --profile) aborts in onboard::free_profile with profile_exists before login_preflight is ever reached, postquay profile list emits self-contradictory JSON and lists logged-out profiles without --all, and postquay here / postquay web misclassify pending_logout and pending_stream_auth profiles as connected.",
+  "findings": [
+    {
+      "id": "CLI47-001",
+      "title": "profiles::profile_values emits raw SQLite desired_state/observed_state while pending_logout or pending_stream_auth is queued, blocking postquay connect reconnect and contradicting profile list/here/web",
+      "category": "cli-onboarding-and-profile-state",
+      "location": "src/profiles.rs:621-670; src/service.rs:9437-9450; src/cli/onboard.rs:413-552",
+      "evidence": "In src/profiles.rs:621-670, profiles::profile_values(connection, runtime, all) filters `!all && row.desired_state != SIGNED_IN` (line 628) and serializes `\"desired_state\": row.desired_state` and `\"observed_state\": row.observed_state` (lines 660-661) directly from SQLite `profiles::list(connection)` while reading `connection` and `last_error` from `runtime.by_id(&row.profile_id)` (lines 630-638). When DeferredKind::Logout deletes the OS keychain secret and SQLite fails transiently (src/service.rs:18215-18275), SQLite retains `desired_state = 'signed_in', observed_state = 'connected'` while `sync_runtime.pending_logout` is set and `ProfileRuntime` stores `entry.status = profiles::LOGGED_OUT`. Similarly, when auth loss fails transiently on SQLite (src/service.rs:7470-7515), SQLite retains `observed_state = 'connected'` while `sync_runtime.pending_stream_auth` is set and `ProfileRuntime` stores `entry.status = profiles::REAUTH_REQUIRED` (or `LOCKED`). In src/service.rs:9437-9450, IPC `profile_list` calls `profiles::profile_values(journal.connection(), profiles, all)` without overlaying runtime status. In src/cli/onboard.rs:479-500, `saved_profiles()` computes `connected: text(row, \"desired_state\") == \"signed_in\" && text(row, \"observed_state\") != \"reauth_required\"` and `needs_link: text(row, \"desired_state\") == \"signed_in\" && text(row, \"observed_state\") == \"reauth_required\"`. Under `pending_logout`, `onboard::free_profile` (lines 437-468) calls `checked_profiles` (lines 413-432) -> `service::web_link(&existing.name)` -> `profile_access` (src/service.rs:21298-21299), which returns `profile_offline`; `checked_profiles` only waits on `reauth_required | grant_revoked | device_revoked | account_disabled` (lines 419-421), so it returns immediately with `existing.connected == true` and `free_profile` aborts with `profile_exists` before `service::login_preflight` (patched in LC46-001 at src/service.rs:9467-9469) is ever called. Under `pending_stream_auth` (non-lock `reauth_required`), `web_link` returns `reauth_required`, `checked_profiles` polls `saved_profiles()` for 5 s (`STATUS_WAIT`) while WAL SELECTs keep returning `observed_state: \"connected\"`, and `free_profile` then still aborts with `profile_exists` before `login_preflight`. The same stale fields affect `onboard::choose_profile` (lines 510-555) for `postquay here` / `postquay web`, `postquay profile list [--all] --json`, `bindings::channel_list` (src/bindings.rs:1992-1993), and `snapshot::snapshot` (src/snapshot.rs:509-510).",
+      "reproduction": "1. Start the local service with a signed-in profile `acme` (`desired_state = 'signed_in'`, `observed_state = 'connected'`). 2. Trigger either (a) `postquay profile logout --profile acme` where the OS keychain delete succeeds and `profiles::set_observed_and_pause_channels` fails transiently on SQLite (populating `sync_runtime.pending_logout` and `ProfileRuntime.status = \"logged_out\"`), or (b) a worker/stream `device_revoked` / `reauth_required` auth loss whose SQLite write fails transiently (populating `sync_runtime.pending_stream_auth` and `ProfileRuntime.status = \"reauth_required\"`). 3. While SQLite WAL reads still succeed and the pending write has not yet drained, run `postquay profile list --json`: observe `desired_state: \"signed_in\"` and `observed_state: \"connected\"` alongside `last_error: \"profile_logged_out\"` (and the logged-out profile still listed without `--all`) or `connection: \"reauth_required\"` + `last_error: \"device_revoked\"`. 4. Run `postquay connect https://SERVER/join/CODE` (the documented default command without `--profile`): observe `free_profile` failing with `profile_exists` instead of reaching `login_preflight` and reconnecting as intended by LC46-001. 5. Run `postquay web` or `postquay here`: observe `choose_profile` treating the logged-out or revoked profile as connected instead of signed-out or `reauth_required`.",
+      "root_cause": "Cycle 46 (LC46-001/SC46-001) added `sync_runtime.allows_relogin` to `login_preflight` and `login_complete` so immediate reconnect bypasses stale SQLite `desired_state`/`observed_state` during `pending_logout` and non-lock `pending_stream_auth`, and LC45D-002/LC44-001 updated `ProfileRuntime::status` immediately in memory, but `profiles::profile_values` continued to filter and emit `row.desired_state` and `row.observed_state` directly from SQLite instead of deriving effective `(desired_state, observed_state)` from the authoritative in-memory `ProfileRuntime` entry.",
+      "impact": "Default CLI reconnection (`postquay connect LINK` and `postquay connect --key-stdin` without `--profile`) fails with `profile_exists` during the exact `pending_logout` and `pending_stream_auth` windows LC46-001 was built to support, even after the user's keychain secret has already been deleted. `postquay connect --profile NAME` stalls 5 seconds in `checked_profiles` under `pending_stream_auth`. `postquay profile list` (and `snapshot`/`channel list`) emits self-contradictory JSON (`observed_state: \"connected\"` with `connection: \"reauth_required\"` or `last_error: \"profile_logged_out\"`) and shows logged-out profiles without `--all`, while `postquay here` and `postquay web` misclassify those profiles as connected instead of guiding the user to reconnect.",
+      "recommendation": "In `src/profiles.rs::profile_values(connection, runtime, all)`, compute effective `(desired_state, observed_state)` from `runtime.by_id(&row.profile_id)` before applying the `!all` filter and building JSON: if `entry.status == LOGGED_OUT`, treat effective state as `(SIGNED_OUT, LOGGED_OUT)` (skipping when `!all` and using `connection_label(LOGGED_OUT)` when `all`); otherwise when `row.desired_state == SIGNED_IN`, emit `entry.status.as_str()` as `observed_state` so `REAUTH_REQUIRED`, `LOCKED`, `OFFLINE`, and `CONNECTED` match `connection` and `last_error`. Optionally also ensure `onboard::checked_profiles` treats `profile_offline` consistently if a race occurs between `saved_profiles()` and `web_link()`.",
+      "tradeoffs": "Overlaying in-memory `ProfileRuntime` status onto `profile_values` makes `profile_list`, `snapshot`, `channel_list`, and `onboard` immediately reflect the daemon's authoritative runtime auth/logout state during transient SQLite faults without changing SQLite schema or adding extra IPC calls. One minor consideration is ensuring `ProfileRuntime` never drifts behind SQLite, which SC45-002 already enforces on `apply_worker_status` and `reopen_profile`.",
+      "verification": "Add unit/service tests in `src/profiles.rs` and `src/service.rs` verifying that: (1) with SQLite `desired_state='signed_in', observed_state='connected'` and `ProfileRuntime.status = LOGGED_OUT`, `profile_values(..., false)` omits the profile while `profile_values(..., true)` emits `desired_state='signed_out', observed_state='logged_out'`; (2) with `ProfileRuntime.status = REAUTH_REQUIRED` (and `LOCKED`), `profile_values` emits matching `observed_state` consistent with `connection` and `last_error`; (3) end-to-end `profile_list` + `onboard::free_profile`/`choose_profile` under `pending_logout` and `pending_stream_auth` immediately selects the existing profile for reconnect without `profile_exists` or a 5 s stall, and `choose_profile` reports signed-out / `reauth_required` accurately.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict session capability isolation: operator commands (including `device`, `agent rename`, and `agent assign`) are rejected fail-closed with `operator_forbidden` (exit 5) in both `src/cli.rs::route` and daemon `dispatch_async`, and session capabilities are delivered exclusively via inherited pipe or private `r<pid>` Unix socket verified by kernel peer UID and ancestor PID walk (`src/session.rs`, `src/ipc/unix.rs`), never argv or environment variables.",
+    "Consistent flag and output hardening across CLI surfaces: `parse_command_args` and `flags_are_clear` reject duplicate flags and `--`-prefixed values, `wants_json` excludes `run` child arguments and `--launcher-arg` / `--` passthrough tokens, `printable()` escapes terminal control/bidi sequences in JSON stdout, `shown()` and `tui::sanitize_lines` sanitize untrusted server strings, and non-TTY / `--json` flows emit clean JSON envelopes without interactive preview noise.",
+    "Robust skills installer (`src/skills.rs`) enforcing canonical containment, symlink refusal, atomic temp-file + rename writes, cross-root conflict checking before any write, manifest-owned root scoping (`managed_roots`) on update/uninstall, and shared-root retention when multiple hosts are registered.",
+    "Clean server-admin CLI (`src/cli/server_admin.rs`) sharing server `open_plain` (WAL-safe 5 s `busy_timeout`, `foreign_keys = ON`, `synchronous = FULL`), strict link/ID approval parsing, and exact exit-code alignment via `domain::exit_code_for`."
+  ],
+  "coverage": [
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Verified non-UTF-8 argument refusal (`own_arguments`/`refuse_arguments`, CLI6-005) and clean delegation to `cli::run`."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Full read of all 8,491 lines. Verified prior fixes: CLI-001 (lines 764-812: `device` in `has_session` block, `agent rename|assign` blocked with `operator_forbidden`), CLI-005 (lines 4380-4410, 4480-4505: `json || !may_ask()` checked before stderr interactive preview on `self update`/`self rollback`), CLI-006 (lines 5490-5492 + `src/domain.rs:1505-1663`: shared `domain::exit_code_for`), CLI-008 & CLI44-001 (lines 2441-2480, 2685-2707, 920-950: `job status`, `history status|cancel`, `queue discard|resubmit` use `parse_command_args` and check `--json` before UUID validation), CLI-009 (lines 1615-1648, 3986-4003: duplicate/`--`-prefixed value rejection and `wants_json` excluding `run` child args via `own_words`), CLI-011 (lines 4681-4720: `read_masked_line` rejects input past `MAX_INVITATION` with `input_too_large`), CLI38-003 & CLI39-001 (lines 1365-1460: order-independent `coordination override-preview|duty create|override` with `json_required`), CLI45-001 (lines 2540-2585: `wake status` rejects `--binding` with `--channel`/`--profile`)."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Full read of all 1,058 lines. Verified CLI-007 (lines 994-1003: `run_agent` preserves caller subdirectory via `folder.to_str()`) and CLI-010 (lines 351-356, 413-468: `organisation_id` matching and auth-refusal-only wait). Identified CLI47-001 interaction in `saved_profiles`/`checked_profiles`/`free_profile`/`choose_profile` (lines 413-552) with `profiles::profile_values`."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Full read of all 674 lines. Verified CLI-012 (`server approve` link/ID parsing, lines 441-466), `open()` using `db::open_plain` with 5 s `busy_timeout`, `setup --address` config conflict check, `invite`/`reset`/`remove`/`key create|list|revoke` against `src/server/people.rs` and `src/server/approvals.rs`, and `tui::sanitize_lines` terminal sanitization."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Full read of all 1,496 lines. Verified CLI-004 (`managed_roots` at lines 514-530 called by `update` line 882 and `uninstall` line 1007), `safe_path`/`ensure_dir` containment, `atomic_write`, conflict gating, and shared-root retention."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Full read of all 1,301 lines. Verified inherited-handle + private `r<pid>` descendant-socket fallback (`run_to_end`, `answer_commands`, `ask_launcher`), no capability leakage into argv/env, and clean signal/reap handling."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 covering `Connection::is_from_a_descendant`, `peer_uid`/`peer_process`/`parent_of`, `bind_run`, `connect_run`, `remove_ended_runs`, `acquire_lock` (`O_NOFOLLOW`), and `refuse_reparse`."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Full read of all 469 lines verifying agent verb/field contracts and reserved-field rejection."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Full read of all 1,998 lines verifying `AGENT_OPERATIONS`, `exit_code_for` alignment (CLI-006), and error bodies."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 1-700 covering `ProfileRow`, `upsert_signed_in_replacing` (LC46-001), `set_observed_and_pause_channels`, `ProfileRuntime`, and `profile_values` (lines 621-670), confirming root cause of CLI47-001."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read daemon loop, request dispatch (`profile_list`, `login_preflight`, `login_complete`, `profile_logout`, `wake_status`, `wake_configure`, `session_launch`, `session_revoke`, `channel_detach`, `queue_resubmit`, `web_link`), `DeferredKind::Logout`, `profile_access`, `profile_auth_stopped`, `drain_pending_logout`, `drain_pending_stream_auth`, and `drain_worker_events`. Verified LC46-001 daemon `login_preflight`/`login_complete`/`profile_logout` retry and LC46-002 `profile_auth_stopped` / `queue_resubmit` / implicit profile filtering; traced CLI47-001 through `profile_list` (lines 9437-9450)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Full read of all 3,159 lines. Verified CLI-002/LC-007 (`roster` tuple `origin`/`binding_count` at lines 1954-1988), LC46B-001 (`export_pending` `O_NOFOLLOW | O_NONBLOCK`, owner+regular-file check, `fchmod(0o600)`, `set_len(0)` at lines 744-775), and `channel_list` calling `profiles::profile_values` (lines 1992-1993)."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "partial",
+      "note": "Read lines 1-520 verifying `snapshot::snapshot` calls `profiles::profile_values(connection, runtime, false)` (lines 509-510)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-900 verifying `SyncRuntime::allows_relogin`, `has_pending_logout`, `pending_logout_reason`, and `pending_auth_loss`."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2200 verifying wake configuration, bounds, supervisor launch/cancellation/process-group teardown, and `stop_closed`."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Full read of all 489 lines verifying `validate_profile_name`, `validate_origin`, `is_web_page`, `open_browser`, `parse_invitation`, and `suggested_hostname`."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "full",
+      "note": "Full read of all 1,493 lines tracing `server_admin.rs` calls (`setup`, `add_person`, `create_invite`, `create_key`, `revoke_key`, `find_people`, `find_person`, `list_people`, `list_keys`)."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "full",
+      "note": "Full read of all 453 lines tracing `server_admin.rs` `server approve` (`approvals::approve`)."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "partial",
+      "note": "Read lines 1-500 verifying `open_plain` sets `foreign_keys = ON`, `busy_timeout = 5000ms`, and `synchronous = FULL`."
+    },
+    {
+      "module": "skills/postquay/SKILL.md & skills/postquay/agents/openai.yaml",
+      "depth": "full",
+      "note": "Full read verifying alignment with `src/cli.rs` and `src/contract.rs`."
+    },
+    {
+      "module": "skills/postquay-coordinator/SKILL.md & skills/postquay-coordinator/agents/openai.yaml",
+      "depth": "full",
+      "note": "Full read verifying CLI-003 (no removed `agent join-preview`/`action: \"join\"` or rejected `operation_id`)."
+    },
+    {
+      "module": "prompts/README.md",
+      "depth": "full",
+      "note": "Full read verifying prompt guidance matches current CLI and skill contract."
+    },
+    {
+      "module": "README.md & docs/agents.md",
+      "depth": "full",
+      "note": "Full read verifying CLI-012 and command/exit-code alignment with `src/cli.rs::help()`."
+    },
+    {
+      "module": "docs/guide/index.html & docs/guide/operator-reference.html",
+      "depth": "partial",
+      "note": "Full read of `operator-reference.html` (965 lines) and all prose/command tables/doctor SVG in `index.html` (skipping embedded base64 media); verified CLI45-002 (`journal: ok schema 21; 55 objects; quick_check ok; wal_present=true` in `docs/guide/index.html:1762`)."
+    }
+  ],
+  "checks_run": [
+    "End-to-end read-only trace of CLI argument parsing, session-boundary guards, exit-code mapping, JSON/terminal sanitization, and interactive confirmation gating across src/main.rs, src/cli.rs, src/cli/onboard.rs, src/cli/server_admin.rs, and src/domain.rs.",
+    "End-to-end trace of postquay connect, here, web, run, profile list, and profile logout through src/cli/onboard.rs, src/service.rs, src/profiles.rs, src/sync.rs, src/bindings.rs, and src/snapshot.rs under normal and transient SQLite write-failure (pending_logout / pending_stream_auth) states.",
+    "End-to-end trace of postquay server setup/invite/reset/people/remove/key/approve through src/cli/server_admin.rs, src/server/people.rs, src/server/approvals.rs, and src/server/db.rs.",
+    "End-to-end trace of postquay skills plan/install/update/uninstall and bundled skills/README/docs/guide alignment against implemented CLI verbs and flags.",
+    "Verification of every fixed-pending-review CLI finding (CLI-001 through CLI-012, CLI38-003, CLI39-001, CLI44-001, CLI45-001, CLI45-002) plus CLI-adjacent Cycle 46 fixes (LC46-001, LC46-002, LC46B-001, SC46-001) directly against snapshot 2b631f1."
+  ],
+  "limitations": [
+    "Strictly read-only static audit per brief constraints: no cargo build, cargo test, python3 scripts/verify.py, clippy, or live CLI/daemon execution was run.",
+    "Embedded binary/base64 media frames inside docs/guide/index.html were skipped; all text, command blocks, and the doctor SVG were read.",
+    "Windows-specific IPC/session/browser paths were not audited dynamically on Windows."
+  ],
+  "release_blockers": []
+}

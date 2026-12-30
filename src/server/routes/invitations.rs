@@ -35,7 +35,7 @@ pub async fn create_invitation(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let Some(public_origin) = runtime.public_origin.clone() else {
+    let Some(public_origin) = runtime.public_origin().await else {
         return AuthError::Unavailable.into_response();
     };
     let receiver =
@@ -77,12 +77,11 @@ pub async fn join_preview(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
-    let public_origin = runtime.public_origin.clone();
+    let readers = runtime.readers.clone();
+    let public_origin = runtime.public_origin().await;
     let now = state.clock().now();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         membership::preview(
             &connection,
             &context,
@@ -105,6 +104,7 @@ pub async fn join_preview(
             "offered_agent": preview.offered_agent,
             "history_policy": preview.history_policy.as_str(),
             "visible_from_seq": preview.visible_from_seq,
+            "expires_at": preview.expires_at,
         }))
         .into_response(),
         Ok(Err(error)) => error.into_response(),
@@ -154,10 +154,9 @@ pub async fn list_invitations(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         membership::list_invitations(&connection, &context, &channel_id)
     })
     .await;

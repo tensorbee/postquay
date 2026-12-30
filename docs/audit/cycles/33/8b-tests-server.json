@@ -1,0 +1,81 @@
+{
+  "summary": "Static review of the server, web, sync, exit, drill and backup tests, tests/support and the web unit tests. The earlier fixes I could locate in this area are present and their tests can fail. One small new finding: the secret sweep of the S09 exit test reads the journal of the home that never received the secret. The same promise is held by tests/profiles.rs, so this is a gap in one test and not a leak in the product. Nothing was run.",
+  "findings": [
+    {
+      "id": "TESTA33-01",
+      "title": "The S09 exit test looks for the invitation secret in the wrong journal",
+      "category": "tests",
+      "location": "tests/exit_s09.rs:1803-1827 (sweep), 762-780 (where the secrets are made and used)",
+      "evidence": "The comment promises 'no secret ... in any captured output or in the journal and server databases'. The secrets are `access` (line 762, fetched by the test itself over HTTP), `invite` and its code (line 763). The invitation is given only to the handler: `channel join --stdin` runs with `&handler_home` (line 776). The sweep at line 1817 reads `requester_home.join(\"journal.sqlite\")` and the server database, not `handler_home/journal.sqlite`. The output of the join is parsed into `joined` and is not pushed to `captured`, which starts at line 815 and takes only later driver steps.",
+      "reproduction": "By reading: suppose `channel join` wrote the invitation to the local journal, or printed it. The handler's journal or the join output would hold it. The test opens neither, so it still passes. Not executed, because running tests was not allowed.",
+      "root_cause": "The test has two homes, and the sweep names the one that created the channel instead of the one that redeemed the invitation.",
+      "impact": "For these three values the journal part of the sweep cannot fail, and the captured-output part does not cover the command that handled the invitation. The product promise is still held by tests/profiles.rs:602-603 and 1003-1022, which search the join output, the joining home's journal and the server database. No leak was found.",
+      "recommendation": "Search both journals: `[requester_home.join(\"journal.sqlite\"), handler_home.join(\"journal.sqlite\"), server.database()]`, and push the stdout and stderr of the join to the captured texts.",
+      "tradeoffs": "One more file read and a small change to keep the raw join output. Alternatively, narrow the comment and rely on tests/profiles.rs.",
+      "verification": "Temporarily store the invitation text in the handler's journal after the join: the sweep must then fail. Remove it again and the test must pass.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "The tests run the real binary against disposable directories and loopback addresses, with synthetic accounts and content.",
+    "Refusals are checked together with unchanged rows, event counts and heads, not only by their status code.",
+    "The transfer tests cover a lost response, replay, two simultaneous accepts, uncertain effects and a crashed holder.",
+    "Restores are checked with an independent deletion log, without one, and with contradictory flags.",
+    "Tests that need a Secret Service re-run themselves in a disposable one; the names they pass with --exact match the real tests, and CI on Linux fails when the tools are missing."
+  ],
+  "coverage": [
+    {"module": "tests/support/*.rs", "depth": "full", "note": "All nine files read."},
+    {"module": "tests/server*.rs", "depth": "full", "note": "All files read, through a filter that dropped indentation and punctuation-only lines."},
+    {"module": "tests/web.rs", "depth": "full", "note": "Read through the same filter."},
+    {"module": "tests/sync.rs", "depth": "full", "note": "Read through the same filter."},
+    {"module": "tests/exit_s07.rs, exit_s08.rs, exit_s09.rs, exit_s10.rs, exit_s11.rs", "depth": "full", "note": "Read through the same filter; the sweep of exit_s09.rs also in its original form."},
+    {"module": "tests/operational_drills.rs", "depth": "full", "note": "Read through the same filter."},
+    {"module": "tests/backup.rs", "depth": "full", "note": "Read through the same filter. Its non-empty target case stops at the missing manifest first; the refusal itself is held by restore_refuses_a_non_empty_target_and_leaves_it_untouched in src/backup.rs."},
+    {"module": "web/src/**/*.test.*", "depth": "full", "note": "utils, clipboard, approvals, session, threads and pages tests read."},
+    {"module": "src/ (product code)", "depth": "partial", "note": "Only searched, and read where a test or an earlier finding led there."},
+    {"module": "TESTA31-01", "depth": "full", "note": "Fix present: the web tests assert the DELETE requests for the key, the computer and the person after the question."},
+    {"module": "TESTA32-01", "depth": "full", "note": "Fix present: the purge is sent under legal hold, expects 409 legal_hold and the phase stays archived."},
+    {"module": "TESTA32-02", "depth": "full", "note": "Fix present: the web tests compare the bodies that were sent for the role."},
+    {"module": "TESTA22-01", "depth": "full", "note": "Fix present: the races in claims, coordination, leave and purge start at a barrier."},
+    {"module": "TESTA22-02", "depth": "full", "note": "Fix present in tests/server_sync.rs: the count is compared before duplicates are removed."},
+    {"module": "TESTA22-03", "depth": "full", "note": "Fix present: waiting for a close fails on an unexpected text frame."},
+    {"module": "TESTA22-04", "depth": "full", "note": "Fix present: tests/web.rs reads the log after the server stopped."},
+    {"module": "TESTA22-05", "depth": "full", "note": "Fix present: the other organisation asks for a real file and a real upload."},
+    {"module": "TESTA23-01", "depth": "partial", "note": "Seen in tests/sync.rs, where the seeded profile is signed out. The other suites belong to another part."},
+    {"module": "TESTA24-01", "depth": "full", "note": "Fix present: a sample taken after the publish is dropped and at least one must remain."},
+    {"module": "TESTA24-02", "depth": "full", "note": "Fix present: a search finds std::env::temp_dir() in tests/ only in support/scratch.rs."},
+    {"module": "TESTA25-01", "depth": "full", "note": "Fix present: the account leave test has two organisations on one server."},
+    {"module": "TESTA25-02", "depth": "full", "note": "Fix present: the secrets are used before the log is searched, and the log must not be empty."},
+    {"module": "TESTA26-01", "depth": "full", "note": "Fix present: the claim is made and checked before the leave."},
+    {"module": "TESTA26-02", "depth": "full", "note": "Fix present, as for TESTA25-02."},
+    {"module": "TESTA27-01", "depth": "full", "note": "Test read in src/server/coordination.rs: request, grant, release and lease each refuse an old revision, and the lease count is checked."},
+    {"module": "TESTA27-02", "depth": "full", "note": "Fix present: the purge proof compares time, reference and count."},
+    {"module": "TESTA28-01", "depth": "full", "note": "Test read in src/server/uploads.rs: refused at 14 percent free with no row, accepted at 30. The drill checks the text with both numbers."},
+    {"module": "TESTA28-02", "depth": "partial", "note": "Test read in src/server/membership.rs up to the refusal at the limit of all agents ever; its last lines were not read."},
+    {"module": "TESTB22-002", "depth": "partial", "note": "support/skip.rs fails when the variable is set, and .github/workflows/preview.yml sets it on Linux. The local check was not looked at."},
+    {"module": "TESTB27-006", "depth": "full", "note": "Fix present: the log of each stopped server is searched and must not be empty."},
+    {"module": "C10-OPS-003", "depth": "full", "note": "Test present in tests/backup.rs: a bare file name succeeds and the file exists."},
+    {"module": "SC28-002", "depth": "partial", "note": "tests/sync.rs asserts that the channel is stopped, starts it, and that the rebuild resumes at the same page. The unit test named in the finding was not read."},
+    {"module": "LC-009", "depth": "partial", "note": "tests/exit_s07.rs asserts that the quarantined send is exported on detach. The unit test for the discard was not read."},
+    {"module": "4SS25-001", "depth": "full", "note": "The browser device is part of the retention preview test."},
+    {"module": "PQ-001", "depth": "full", "note": "The repeated signal test is in tests/server.rs."},
+    {"module": "PQ-060, WT-05, PQ-033, WT2-01, WT2-07, WT-12, 3SM3-04, 3SM3-06", "depth": "full", "note": "Their regression tests are present in the web, upload, lifecycle and account leave tests that I read."},
+    {"module": "TESTB22-001, TESTB22-003, TESTB22-004, TESTB22-005, TESTB22-006, TESTB26-004", "depth": "not_read", "note": "Their tests are mostly outside this part and were not verified. For TESTB22-001 only support/leak.rs and the sweeps in profiles.rs and exit_s09.rs were seen; both read the database log."}
+  ],
+  "checks_run": [
+    "Read the files in scope with sed, grep, head and tail.",
+    "Searched for .all( assertions that could pass on empty lists, for temporary directories, for secret sweeps and for the tests named in earlier findings.",
+    "Compared the test names passed with --exact in the exit, sync and drill tests with the real names.",
+    "Parsed this report as JSON."
+  ],
+  "limitations": [
+    "No build, test, network, git, docker or product run was allowed, so no test result was observed and TESTA33-01 was established by reading.",
+    "The filter used for reading dropped indentation and punctuation-only lines, so layout and bracket structure were not reviewed.",
+    "Behaviour under load and on slow machines was judged from the code only."
+  ],
+  "release_blockers": []
+}

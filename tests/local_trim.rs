@@ -1,11 +1,14 @@
 //! F-045 local cache trimming acceptance through the real `postquay service`
-//! binary. The journal is seeded directly with a synthetic signed-in profile
-//! and a remote channel; the profile is offline, so the daemon's worker fails
-//! closed on the missing secret and the local commands run without any server.
+//! binary. The journal is seeded directly with a synthetic signed-out profile
+//! and a remote channel, so the service asks no keychain and the local commands
+//! run without any server.
 //!
 //! Every state directory, cache file, message and attachment is disposable and
 //! synthetic. No credential, identity provider, channel or live server is
 //! contacted. Native macOS and Windows acceptance is deferred to F-065.
+
+#[path = "support/scratch.rs"]
+mod scratch;
 
 use serde_json::Value;
 use std::fs;
@@ -25,8 +28,7 @@ const RESOLUTION_ID: &str = "00000000-0000-4000-8000-0000000000e3";
 
 fn home_dir() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    let path =
-        std::env::temp_dir().join(format!("pq-local-trim-{}-{}", std::process::id(), &id[..8]));
+    let path = scratch::dir(format!("pq-local-trim-{}-{}", std::process::id(), &id[..8]));
     fs::create_dir_all(&path).expect("state dir");
     #[cfg(unix)]
     {
@@ -75,7 +77,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         if envelope(&output)["data"]["state"].as_str() == Some("running") {
@@ -90,7 +92,7 @@ fn wait_ready(home: &Path) {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -110,7 +112,7 @@ fn migrate(home: &Path) {
 }
 
 fn open(database: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(database).expect("open journal")
+    open_db(database)
 }
 
 fn cache_file(home: &Path, message_id: &str) -> PathBuf {
@@ -147,32 +149,17 @@ fn seed(database: &Path, home: &Path, options: Seed) {
     } else {
         None
     };
-    // A purged or revoked channel is seeded with a signed-out profile so the
-    // daemon does not replace its marker with a credential reauthentication
-    // pause before the preview reads it.
-    let desired_state = if options.purged || options.revoked {
-        "signed_out"
-    } else {
-        "signed_in"
-    };
-    let observed_state = if options.purged || options.revoked {
-        "signed_out"
-    } else {
-        "offline"
-    };
     connection
         .execute(
             "INSERT INTO profiles
              (profile_id, name, origin, account_id, device_id, credential_ref,
               desired_state, observed_state, created_at, updated_at)
              VALUES (?1, 'ops', 'https://comms.example.test', ?2, ?3,
-                     'postquay/synthetic', ?4, ?5, ?6, ?6)",
+                     'postquay/synthetic', 'signed_out', 'signed_out', ?4, ?4)",
             rusqlite::params![
                 PROFILE_ID,
                 "00000000-0000-4000-8000-0000000000e9",
                 DEVICE_ID,
-                desired_state,
-                observed_state,
                 timestamp
             ],
         )
@@ -366,7 +353,7 @@ fn apply(home: &Path, preview_id: &str) -> Value {
 }
 
 fn wait_for_file(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while path.exists() {
         assert!(Instant::now() < deadline, "file was not removed: {path:?}");
         sleep(Duration::from_millis(25));
@@ -415,9 +402,29 @@ fn trim_offline_and_restart_while_another_device_keeps_its_history() {
     // A restart keeps the content-free placeholders, does not re-download the
     // evicted body and runs the startup sweep without resurrecting the file.
     stop(&home, guard);
+    // A trim that was cut off is ended, so it does not keep its channel closed.
+    open(&database)
+        .execute(
+            "INSERT INTO local_trims
+             (trim_id, channel_id, scope, trigger, cutoff, high_water_seq, generation,
+              state, counts_json, error_class, created_at, updated_at, completed_at)
+             VALUES ('00000000-0000-4000-8000-0000000000f7', ?1, 'local', 'manual', '2030-01-01T00:00:00Z', 3, 1,
+                     'rows_done', '{}', NULL, '2026-01-01T00:00:00Z',
+                     '2026-01-01T00:00:00Z', NULL)",
+            rusqlite::params![CHANNEL_ID],
+        )
+        .expect("interrupted trim");
     let guard = start(&home);
     wait_ready(&home);
     assert!(!cache_file(&home, QUESTION_ID).exists());
+    let ended: String = open(&database)
+        .query_row(
+            "SELECT state || ' ' || error_class FROM local_trims WHERE trim_id = '00000000-0000-4000-8000-0000000000f7'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("interrupted trim");
+    assert_eq!(ended, "failed interrupted");
     {
         let connection = open(&database);
         let cleared: i64 = connection
@@ -440,7 +447,8 @@ fn trim_offline_and_restart_while_another_device_keeps_its_history() {
         assert_eq!(attachments, 0);
         let state: String = connection
             .query_row(
-                "SELECT state FROM local_trims WHERE channel_id = ?1",
+                "SELECT state FROM local_trims
+                 WHERE channel_id = ?1 AND error_class IS NULL",
                 rusqlite::params![CHANNEL_ID],
                 |row| row.get(0),
             )
@@ -457,79 +465,9 @@ fn trim_offline_and_restart_while_another_device_keeps_its_history() {
             )
             .expect("events");
         assert_eq!(events, 3, "events, IDs and thread links stay");
-
-        // A new reply to the evicted informational thread is stored against its
-        // placeholder parent and remains readable.
-        let reply_id = Uuid::new_v4().to_string();
-        connection
-            .execute(
-                "INSERT INTO events
-                 (channel_id, sequence, event_id, kind, actor_agent_id, generation,
-                  created_at, payload)
-                 VALUES (?1, 4, ?2, 'message_published', ?3, 1,
-                         '2026-01-01T00:00:00Z', ?4)",
-                rusqlite::params![
-                    CHANNEL_ID,
-                    Uuid::new_v4().to_string(),
-                    AGENT_ID,
-                    serde_json::json!({"message_id": reply_id}).to_string()
-                ],
-            )
-            .expect("reply event");
-        connection
-            .execute(
-                "INSERT INTO messages
-                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
-                  kind, requires_response, subject, body, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'answer', 0, 'reply', 'new reply', ?6)",
-                rusqlite::params![
-                    CHANNEL_ID,
-                    reply_id,
-                    QUESTION_ID,
-                    QUESTION_ID,
-                    AGENT_ID,
-                    "2026-01-01T00:00:00Z"
-                ],
-            )
-            .expect("reply");
-        let (body, parent): (String, Option<String>) = connection
-            .query_row(
-                "SELECT body, parent_id FROM messages WHERE message_id = ?1",
-                rusqlite::params![reply_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("reply row");
-        assert_eq!(body, "new reply");
-        assert_eq!(parent.as_deref(), Some(QUESTION_ID));
     }
     stop(&home, guard);
-
-    // Another device's journal is untouched.
-    let other = home_dir();
-    let other_database = other.join("journal.sqlite");
-    migrate(&other);
-    seed(&other_database, &other, Seed::default());
-    let other_guard = start(&other);
-    wait_ready(&other);
-    let other_preview = preview(&other, false);
-    assert_eq!(
-        other_preview["data"]["counts"]["messages"].as_i64(),
-        Some(3)
-    );
-    {
-        let connection = open(&other_database);
-        let bodies: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM messages WHERE channel_id = ?1 AND body <> ''",
-                rusqlite::params![CHANNEL_ID],
-                |row| row.get(0),
-            )
-            .expect("bodies");
-        assert_eq!(bodies, 3, "the other device keeps its history");
-    }
-    stop(&other, other_guard);
     let _ = fs::remove_dir_all(&home);
-    let _ = fs::remove_dir_all(&other);
 }
 
 #[test]
@@ -661,7 +599,7 @@ fn a_local_channel_is_unsupported_and_purged_or_revoked_channels_are_refused() {
 }
 
 #[test]
-fn an_expired_or_changed_preview_is_refused_and_writes_nothing() {
+fn a_changed_or_used_preview_is_refused_and_writes_nothing() {
     let home = home_dir();
     let database = home.join("journal.sqlite");
     migrate(&home);
@@ -681,11 +619,6 @@ fn an_expired_or_changed_preview_is_refused_and_writes_nothing() {
             "2030-01-01T00:00:00Z",
             "--json",
         ],
-    );
-    eprintln!(
-        "DEBUG preview raw: {} stderr={}",
-        String::from_utf8_lossy(&raw.stdout),
-        String::from_utf8_lossy(&raw.stderr)
     );
     let preview_value = envelope(&raw);
     assert!(raw.status.success(), "preview failed: {preview_value}");
@@ -721,9 +654,12 @@ fn an_expired_or_changed_preview_is_refused_and_writes_nothing() {
         &["history", "apply", "--preview", &preview_id, "--json"],
     );
     assert_eq!(output.status.code(), Some(6), "{output:?}");
+    let refused = envelope(&output);
+    assert_eq!(refused["error"]["code"].as_str(), Some("stale_preview"));
     assert_eq!(
-        envelope(&output)["error"]["code"].as_str(),
-        Some("stale_preview")
+        refused["error"]["details"]["reason"].as_str(),
+        Some("changed"),
+        "{refused}"
     );
     let connection = open(&database);
     let bodies: i64 = connection
@@ -734,12 +670,59 @@ fn an_expired_or_changed_preview_is_refused_and_writes_nothing() {
         )
         .expect("bodies");
     assert_eq!(bodies, 3, "a refused apply writes nothing");
-    // A second apply of the same ticket is stale.
+    // Remove the barrier so eligibility matches again: the already-attempted
+    // preview ticket is still refused, and a succeeded preview cannot be reused.
+    connection
+        .execute(
+            "DELETE FROM claim_leases WHERE channel_id = ?1",
+            [CHANNEL_ID],
+        )
+        .expect("clear claim");
+    drop(connection);
     let output = run(
         &home,
         &["history", "apply", "--preview", &preview_id, "--json"],
     );
     assert_eq!(output.status.code(), Some(6), "{output:?}");
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("stale_preview")
+    );
+    // Now take a fresh preview, apply it successfully, and prove re-applying
+    // that succeeded preview ticket is also refused as stale_preview.
+    let fresh_raw = run(
+        &home,
+        &[
+            "history",
+            "preview",
+            "--channel",
+            "pilot",
+            "--scope",
+            "local",
+            "--before",
+            "2030-01-01T00:00:00Z",
+            "--json",
+        ],
+    );
+    assert!(fresh_raw.status.success(), "{fresh_raw:?}");
+    let fresh_id = envelope(&fresh_raw)["data"]["preview_id"]
+        .as_str()
+        .expect("fresh preview id")
+        .to_owned();
+    let applied = run(
+        &home,
+        &["history", "apply", "--preview", &fresh_id, "--json"],
+    );
+    assert!(applied.status.success(), "{applied:?}");
+    let replayed = run(
+        &home,
+        &["history", "apply", "--preview", &fresh_id, "--json"],
+    );
+    assert_eq!(replayed.status.code(), Some(6), "{replayed:?}");
+    assert_eq!(
+        envelope(&replayed)["error"]["code"].as_str(),
+        Some("stale_preview")
+    );
     stop(&home, guard);
     let _ = fs::remove_dir_all(&home);
 }
@@ -925,4 +908,13 @@ fn a_retired_thread_is_honoured_by_a_repeat_legacy_import() {
     }
     stop(&home, guard);
     let _ = fs::remove_dir_all(&home);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

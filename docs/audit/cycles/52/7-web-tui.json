@@ -1,0 +1,129 @@
+{
+  "summary": "Round 52 read-only specialist audit of the Postquay web app (web/src, web/dist/index.html), server web routes (src/server/web/*, browser attachment downloads in src/server/routes/uploads.rs, approvals in src/server/approvals.rs), terminal UI (src/tui.rs, src/ui.rs, src/terminal.rs, src/model.rs), and user/operator guides (docs/guide/*) at commit a289ad6. All previously fixed-pending-review items in scope (WT51-001, WT38-03, WT35-01, WT-01 through WT-13) were verified directly against the code and hold cleanly. One confirmed P3 TUI input-routing defect remains (WT52-001): when the terminal is below 64x20 (too_small), draw_live hides all overlays, forms, and views behind a 5-line resize banner advertising Q Detach, but LiveState::handle_key never checks self.too_small, so hidden modals/forms/LiveView::Join swallow or capture Q (breaking Q Detach) and allow blind edits to hidden form inputs and hidden outbound UpdateCheck/JoinPreview requests. No P0, P1, or P2 defects and no release blockers were found in this scope.",
+  "findings": [
+    {
+      "id": "WT52-001",
+      "title": "TUI too_small (<64x20) screen hides overlays, forms, and views while handle_key still dispatches keys to them, breaking Q Detach and firing hidden form/view actions",
+      "category": "tui-input-routing",
+      "location": "src/tui.rs:6922-7006 (LiveState::handle_key), src/tui.rs:5055-5150 (LiveState::handle_view_key), src/tui.rs:6413-6427 (LiveState::submit_coord_form), src/ui.rs:180-209 (draw_live), docs/guide/operator-reference.html:538-555",
+      "evidence": "In src/ui.rs:180-209, draw_live checks LiveState::is_too_small(area.width, area.height) (< 64x20) and returns early after painting only 5 lines (POSTQUAY, compact_status, Resize to 64x20+ for the full view, Mutations stay blocked below 64x20., Q Detach). None of show_help, form, coord_form, show_roster, action_notice, or the active LiveView is drawn. In src/tui.rs:7684-7685, run sets state.too_small = LiveState::is_too_small(size.width, size.height) on each loop tick, then passes key events to state.handle_key(key.code) (src/tui.rs:7733). However, LiveState::handle_key (src/tui.rs:6922-7006) never checks self.too_small and dispatches directly into: (1) if self.show_help (lines 6927-6932), which swallows q/Q; (2) self.form -> handle_form_key (lines 6933-6935), which appends literal 'q' into hidden Create/Bind text inputs; (3) self.coord_form -> handle_coord_form_key (lines 6936-6938), which appends literal 'q' into hidden Join/Grant/Policy/confirmation text inputs and submits OperatorAction::JoinPreview on Enter (src/tui.rs:6413-6427, bypassing block_for at 3325-3333); (4) if self.show_roster (lines 6940-6949), which swallows q/Q; (5) handle_view_key (lines 6950-6952), which swallows q/Q in LiveView::Join (lines 5058-5060) and submits OperatorAction::UpdateCheck (contacting the remote release host via self_update::update_check at lines 7284-7288, bypassing block_for) when U is pressed on hidden LiveView::Updates (lines 5142-5150); and (6) LiveView::Channels keys (lines 6953-7005), where N/B/J/I/? open hidden forms/overlays that subsequently trap Q. Only History's F key checks self.size_block() inside key handling (src/tui.rs:5243-5247). docs/guide/operator-reference.html:538 promises that below 64x20 the view keeps reads and Q working and blocks changes, and line 547 states U contacts a release host only after an explicit request.",
+      "reproduction": "1. Start the live TUI with a snapshot and open any of: Help (?), Roster (I), New channel form (N), Bind form (B), Join view (J), or any confirmation modal, or open Settings -> Updates (,). 2. Resize the terminal below 64x20 (e.g., 60x18), setting state.too_small = true so draw_live renders only the 5-line resize screen ending with 'Q Detach'. 3. Press Q: with Help, Roster, Join, or any form open behind the banner, handle_key returns KeyAction::Continue instead of KeyAction::Quit (and for forms, appends 'q' to the hidden input buffer). 4. With Updates hidden behind the too_small banner, press U: handle_key returns KeyAction::Submit(OperatorAction::UpdateCheck), triggering an outbound release-host request while Updates is invisible. 5. Even starting from LiveView::Channels while too_small, pressing N, B, J, I, or ? opens a hidden modal/view on an unchanged 5-line screen, after which Q no longer detaches.",
+      "root_cause": "LiveState::handle_key relies on downstream block_for/mutation_block checks (which only reject mutations) and a single size_block() check on History's F key rather than enforcing a top-level too_small input gate matching draw_live's early-return rendering boundary.",
+      "impact": "Operators whose terminal shrinks below 64x20 while an overlay, form, or Join view is open cannot detach using the on-screen Q Detach key (only Ctrl-C exits), keystrokes silently corrupt hidden form fields (including confirmation phrases and masked invitations), and pressing U on a hidden Updates view or Enter on a hidden Join form triggers unexpected remote network requests (UpdateCheck / JoinPreview). Destructive mutations remain blocked by size_block().",
+      "recommendation": "At the very start of LiveState::handle_key (src/tui.rs:6922, before checking show_help, form, coord_form, show_roster, or view), add a self.too_small guard that handles only KeyCode::Char('q' | 'Q') => self.quit() and KeyCode::Char('r' | 'R') => KeyAction::Refresh, returning KeyAction::Continue for all other keys. If self.update_running blocks Q while too_small, also render state.action_notice (or an 'Update running' line) in draw_live's too_small branch (src/ui.rs:180-209) so the operator sees why Q did not detach.",
+      "tradeoffs": "While below 64x20, operators cannot navigate or dismiss hidden overlays via Esc until resizing back to 64x20+, which is desirable because hidden modals cannot be inspected at <64x20 and Q/R keep compact status reads and detaching working as documented.",
+      "verification": "Add unit tests in src/tui.rs covering state.too_small = true with each of show_help, show_roster, form, coord_form (including Join), LiveView::Join, LiveView::Updates, and LiveView::Channels: assert Q returns KeyAction::Quit (when !update_running), R returns KeyAction::Refresh, and U/Enter/N/I/?/char keys return KeyAction::Continue without mutating hidden form values or submitting UpdateCheck/JoinPreview; verify existing a_hidden_view_does_not_arm_the_local_removal and a_window_that_hides_the_view_blocks_changes tests continue to pass.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict browser security posture across src/server/web/* and web/src/*: nonce-capable CSP (default-src 'none', script-src 'self', style-src 'self', frame-ancestors 'none'), zero dangerouslySetInnerHTML usage, HttpOnly SameSite=Lax cookies with __Host- and Secure on HTTPS, double-submit CSRF plus Origin and Sec-Fetch-Site verification, cross-tab identity-change detection (session.ts) with generation-tracked useAction guards against stale responses, and step-up RecentSignIn enforcement on interactive mutations.",
+    "Hardened browser attachment downloads in src/server/routes/uploads.rs:648-680 using X-Content-Type-Options: nosniff, Cache-Control: no-store, Content-Disposition: attachment with sanitized/bidi-stripped ASCII fallback and RFC 5987 UTF-8 filename*, matching frontend bidi-stripping in web/src/lib/utils.ts.",
+    "Well-structured live SSE architecture (src/server/web/api.rs:1534-1627 and web/src/lib/live.ts): per-account stream caps via state.stream().open, pooled WAL readers borrowed on demand per check rather than pinned idle across awaits, explicit Connecting state until onopen, and hidden/detached channels excluded from visibility checks.",
+    "Thorough TUI target pinning and overlay z-order discipline (WT38-03, WT39-01, WT42-001, WT51-001): confirmation modals and async views pin immutable channel/binding IDs across refreshes, dropped pending reads clear loading flags cleanly, Help clears when async confirmation modals open, and Help takes key priority over modals behind it when visible.",
+    "Terminal lifecycle safety in src/terminal.rs: reverse-order restoration of alternate screen, cursor visibility, and raw mode via TerminalGuard, atomic flags shared with a chained panic hook, and async-signal-safe Unix signal handling returning documented exit codes (0, 143, 129)."
+  ],
+  "coverage": [
+    {
+      "module": "src/tui.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-7850) and Cycle 42-51 plus targeted tests (lines 9200-10750, 12700-13302). Verified WT51-001 fixed (open_coord_form clears show_help at 4831-4837; handle_key checks show_help before form/coord_form at 6927-6932; tested at 13201-13301). Verified WT38-03 fixed (pinned target tuples, pinned_channel_error at 6360-6398, pinned_error_for_dropped_read and clear_pinned_read_flags at 7702-7712). Verified WT-01 (block_for at 3325-3333), WT-03 (StartChannel/StopChannel/Bind profile: Option<String> and local=profile.is_none() at 3427-3467, 7156-7170), WT-04 (Departure CoordinationRead and transfer_targets at 5044-5048, 5390-5410), WT-07 (show_roster key capture at 6940-6949), WT-13 (Enter -> Pane::Detail at 6958-6961). Found WT52-001 in LiveState::handle_key (6922-7006)."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-3447). Verified WT51-001 z-order (draw_live paints Help over forms at 250-264), WT-04 (Departure successor list at 1330-1370), WT-08 (live_sidebar 2-row channel scrolling at 2643-2645), WT-09 (draw_popup/draw_scrolled_popup wrapped height at 331-358), WT-13 (History key bar wording at 483). Confirmed draw_live too_small early return at 180-209 for WT52-001."
+    },
+    {
+      "module": "src/terminal.rs",
+      "depth": "partial",
+      "note": "Read lines 1-300 covering TerminalGuard, panic hook restore, inline fallback, and signal exit codes."
+    },
+    {
+      "module": "src/model.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 covering offline sandbox demo state and key handling."
+    },
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-485). Verified CSP/security headers, public_origin usage (WT-02 at 285-290), static asset serving, and route wiring."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-1731). Verified WT-02 (state uses runtime.public_origin().await at 236-267) and WT-06 (live SSE enforces state.stream().open cap and borrows pooled readers on demand via runtime.read at 1534-1627). Checked auth, people, computers, tokens, channels, approvals, and settings endpoints."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1600). Verified HttpOnly/SameSite=Lax/__Host- cookies, CSRF double-submit + Origin/Sec-Fetch-Site validation, read-only vs interactive/recent session separation, and session revocation."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-652). Verified Argon2id password hashing, minimum length/policy validation, lockout/rate limits, and reset/confirm flows."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-393). Verified WebAuthn challenge lifecycle, RP/origin binding to public_origin, UV required, sign_count checking, and ceremony cleanup."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Read lines 1-750 including download_attachment and disposition. Verified WT-12 fixed (X-Content-Type-Options: nosniff, Cache-Control: no-store, Content-Disposition: attachment with bidi/control sanitization and RFC 5987 filename*=UTF-8'' at 648-680)."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-400). Verified approval token hashing, TTL, distinct-approver/self-approval rules, and summary handling."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Read lines 4000-5100 covering policy_change, policy_status, and policy_pause to verify paused server retention policies keep enabled=1 and align with TUI HistoryPolicy form logic."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "partial",
+      "note": "Read lines 650-1350 and 1700-1716 to verify approvals::require summary fields (channel.name, validated strict ASCII in src/names.rs) and lifecycle status semantics."
+    },
+    {
+      "module": "src/names.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-169) confirming channel and agent short names are strictly ASCII [a-z0-9-]."
+    },
+    {
+      "module": "web/src/ (lib, components, pages, tests)",
+      "depth": "full",
+      "note": "Read package.json, index.html, vite.config.ts, dist/index.html, app.css, main.tsx, all lib/*.ts and lib/*.test.ts, all components/*.tsx and components/ui/*.tsx, all pages/*.tsx, and pages.test.tsx (1542 lines). Verified WT35-01 & WT37-01 fixed (people.tsx:76-89 target-attributed account_disabled error; 148-156 gating join link and reset sign-in on person.state==='active'; tested in pages.test.tsx:1013-1064). Verified WT-05 (channels.tsx:111-130,329-338 & threads.ts:53-79), WT-10 (welcome.tsx:96-102, api.ts:152-180, people.tsx:59-62, computers.tsx:78,108,200), and WT-11 (live.ts:10,21, channels.tsx:221-244,342, dialog.tsx:55)."
+    },
+    {
+      "module": "docs/guide/ (index.html, operator-reference.html)",
+      "depth": "full",
+      "note": "Read operator-reference.html (lines 1-965) and all prose/command/table sections of index.html (skipping embedded base64 webp image blobs). Verified schema versions (server 29, local journal 21), web app docs, and TUI keybindings; confirmed operator-reference.html:538 and 547 document the <64x20 Q/reads contract and explicit-only U UpdateCheck contract violated by WT52-001."
+    },
+    {
+      "module": "docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Read entire file to confirm deliberate documented limits and avoid false positives."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code-path trace of TUI rendering (src/ui.rs) vs key dispatch (src/tui.rs) across all LiveView states, overlays, forms, and too_small (<64x20) resize transitions.",
+    "Static verification of all fixed-pending-review WT* findings from review-context/findings.md (WT51-001, WT38-03, WT35-01, WT-01 through WT-13) against snapshot commit a289ad6.",
+    "Static security review of browser session cookies, CSRF double-submit + Origin/Sec-Fetch-Site checks, cross-tab identity handling, CSP headers, passkey/password auth, approval flows, SSE connection/reader management, and attachment downloads.",
+    "Static cross-check of docs/guide/index.html and docs/guide/operator-reference.html against implemented TUI keys, web routes, and schema versions."
+  ],
+  "limitations": [
+    "Audit was strictly read-only against /tmp/pq-audit/neon; no cargo test, vitest, vite build, browser automation, or live terminal resize execution was run.",
+    "Embedded base64 WebP image payloads inside docs/guide/index.html were not visually decoded; only surrounding HTML text, captions, alt text, and SVG terminal captures were inspected.",
+    "Compiled bundle contents of web/dist/app.js and web/dist/app.css were not diffed against a fresh vite build due to the read-only, no-build constraint (web/dist/index.html was inspected)."
+  ],
+  "release_blockers": []
+}

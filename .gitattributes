@@ -2,5 +2,8 @@
 *.md text eol=lf
 *.py text eol=lf
 *.rs text eol=lf
+*.sh text eol=lf
 *.yaml text eol=lf
 *.yml text eol=lf
+web/** text=auto eol=lf
+web/dist/** -text -whitespace

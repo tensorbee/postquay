@@ -4,9 +4,8 @@
 # The operator runs this from a workstation against a host they have separately
 # authorised. It is read-only apart from a deliberate service restart and a
 # Caddy restart: it provisions nothing, creates no account, reads no
-# credential, never calls the DigitalOcean API and never contacts a real
-# identity provider. It prints a pass/fail record for the operator to copy into
-# the runbook.
+# credential and never calls the DigitalOcean API. It prints a pass/fail record
+# for the operator to copy into the runbook.
 #
 # Automated checks: TLS chain and expiry, GET /livez, internal GET /readyz,
 # listener reachability (443 public, 8787 loopback-only), a forced unit
@@ -29,7 +28,7 @@ Required:
 Optional:
   --restore-host     SSH target of a replacement host already restored by the
                      backup drill (F-032); verifies it is live and ready.
-  --expected-schema  Expected server schema version (default 7).
+  --expected-schema  Expected server schema version (default 31).
 
 The script needs curl, openssl and ssh on the workstation and BatchMode SSH
 access to the host. It never reads or prints a token, invitation code or key.
@@ -50,7 +49,7 @@ need_arg() {
 DOMAIN=""
 HOST=""
 RESTORE_HOST=""
-EXPECTED_SCHEMA="7"
+EXPECTED_SCHEMA="31"
 
 while [ "$#" -gt 0 ]; do
 	case "$1" in
@@ -133,7 +132,7 @@ wait_for_livez() {
 
 # 1. TLS chain and expiry. `-verify_return_error` makes a broken chain fail.
 tls_output="$(openssl s_client -connect "${DOMAIN}:443" -servername "$DOMAIN" -verify_return_error </dev/null 2>&1 || true)"
-if printf '%s' "$tls_output" | grep -q 'Verify return code: 0 (ok)'; then
+if grep -q 'Verify return code: 0 (ok)' <<<"$tls_output"; then
 	subject="$(printf '%s' "$tls_output" | openssl x509 -noout -subject 2>/dev/null || true)"
 	record PASS tls_chain "verified chain: ${subject}"
 else
@@ -161,12 +160,12 @@ fi
 
 # 4. Listener reachability: 8787 must be loopback-only.
 if listeners="$(ssh_host 'ss -ltn')"; then
-	if printf '%s' "$listeners" | grep -Eq '127\.0\.0\.1:8787|\[::1\]:8787'; then
+	if grep -Eq '127\.0\.0\.1:8787|\[::1\]:8787' <<<"$listeners"; then
 		record PASS listener_loopback "8787 is bound on loopback"
 	else
 		record FAIL listener_loopback "8787 is not bound on loopback"
 	fi
-	if printf '%s' "$listeners" | grep -Eq '0\.0\.0\.0:8787|\*:8787|\[::\]:8787'; then
+	if grep -Eq '0\.0\.0\.0:8787|\*:8787|\[::\]:8787' <<<"$listeners"; then
 		record FAIL listener_private "8787 is exposed beyond loopback"
 	else
 		record PASS listener_private "8787 is not exposed on a wildcard address"
@@ -214,9 +213,10 @@ else
 fi
 record MANUAL websocket_reconnect "start a signed-in client, drop the link (or restart the proxy), and confirm the socket reconnects and catch-up reaches lag 0"
 
-# 8. Schema version from the server's readiness log.
-if journal="$(ssh_host 'journalctl -u postquay.service -n 200 --no-pager 2>/dev/null')"; then
-	if printf '%s' "$journal" | grep -q "schema_version=${EXPECTED_SCHEMA}"; then
+# 8. Schema version from the readiness log of the server that runs now. An
+# earlier one may have logged another version.
+if journal="$(ssh_host 'journalctl "_SYSTEMD_INVOCATION_ID=$(systemctl show --property=InvocationID --value postquay.service)" --no-pager 2>/dev/null')"; then
+	if grep -Eq "schema_version=${EXPECTED_SCHEMA}([^0-9]|\$)" <<<"$journal"; then
 		record PASS schema_version "server reports schema_version=${EXPECTED_SCHEMA}"
 	else
 		record FAIL schema_version "server did not report schema_version=${EXPECTED_SCHEMA}"

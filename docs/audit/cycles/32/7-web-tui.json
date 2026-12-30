@@ -1,0 +1,64 @@
+{
+ "summary": "The web app, the routes that serve it and the terminal interface were read again by source only. The two fixes of cycle 31 in this area (WT31-01, TESTA31-01) hold. One minor gap remains: the B key of the Updates view can finish a cut-off update or rollback, but the terminal treats it as a harmless read, so Q leaves in the middle of it (a gap in WT6-12). No release blocker was found.",
+ "findings": [
+  {
+   "id": "WT32-01",
+   "title": "B in the Updates view can exchange the program and restart the service, yet Q still leaves in the middle of it (WT6-12 incomplete)",
+   "category": "reliability / terminal UX",
+   "location": "src/tui.rs:634 OperatorAction::exchanges_the_program; src/tui.rs:3222 action_started; src/tui.rs:3240 quit; src/self_update.rs:2790 rollback_preview",
+   "evidence": "exchanges_the_program() matches only UpdateApply and RollbackApply, and update_running, the only thing quit() looks at, is set from it. But RollbackPreview runs self_update::rollback_preview(), which calls recover_pending_locked(&root, &state_dir, true) before it previews anything. For a journal in phase staged, verified or snapshot_taken that calls run_update(..., spawn_service = true, resume = true), which pauses and stops the service, exchanges `current` and starts the service again. For replaced, service_started or health_checked it calls finish_replacement, and for a cut-off rollback finish_rollback, which records the release and restarts the service. tui::run drives this on a detached thread (ActionWorker::start) that is not joined, so returning from run() ends it. The closing message 'The update was interrupted. Run `postquay service start` ...' also depends on update_running, so it is not printed.",
+   "reproduction": "By reading, not run. (1) On a managed install, start an update and kill the program (closed window, SIGKILL, power loss) after the phase `staged` was written. (2) Open `postquay tui`, press `,` and then B. The view says 'Working…' while the interrupted update is resumed. (3) Press Q, or Ctrl-C, while the service is stopped. quit() finds update_running == false and returns KeyAction::Quit; the process ends and the worker thread with it. With UpdateApply the same Q is refused with 'The update is still running'.",
+   "root_cause": "The preview is classed as a read by its name, although the recovery at its beginning is the same work as an update or a rollback.",
+   "impact": "The local service can stay stopped, so messages neither arrive nor leave, and nothing tells the person. It is recoverable: `postquay service start` or another B finishes the journal, and no message is lost. It needs an earlier interruption, so it is rare. No security impact.",
+   "recommendation": "Let quit() and the closing message also cover a running RollbackPreview, for example with a separate predicate `may_exchange_the_program` that is true for UpdateApply, RollbackApply and RollbackPreview and drives update_running in action_started and action_ended. Leave changes_something() as it is, so the preview is still matched to its open view.",
+   "tradeoffs": "Q is refused for the short time of an ordinary preview too. Alternatively the preview could report whether a journal is pending before it starts the recovery, which is more code.",
+   "verification": "Extend nobody_leaves_in_the_middle_of_an_update with action_started(&OperatorAction::RollbackPreview): Q must return Continue with the notice, and Quit after action_ended.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Every web request is bound to the sign-in the page was loaded with, and answers for another identity are discarded.",
+  "Changes in the web API check origin, CSRF token and a strong session, and check the session again inside the write transaction.",
+  "Strict content policy with a nonce, no inline script, message text rendered only as text, and file names stripped of direction marks.",
+  "The channel page reads one thing at a time, notices a deletion between pages, and joins bursts of hints into one reading.",
+  "The terminal matches each answer to the view that asked for it, pins confirmations to immutable IDs and blocks changes while an outcome is uncertain."
+ ],
+ "coverage": [
+  {"module": "web/src (lib, components, pages, main.tsx, app.css)", "depth": "full", "note": "All product source read. Of the tests only the names and the parts about deletions were read."},
+  {"module": "web/dist", "depth": "skimmed", "note": "Three texts of the source were found in app.js; that the build matches the source was not checked, the evidence names scripts/verify.py for it."},
+  {"module": "src/server/web/mod.rs, api.rs, sessions.rs, passwords.rs, passkeys.rs", "depth": "partial", "note": "Product code read in full; most of the tests were not."},
+  {"module": "src/tui.rs", "depth": "partial", "note": "State, keys, forms, results, workers and the main loop read (about lines 460-760, 816-1100, 2150-2230, 2764-2860, 3180-7361). Most of the other parsers and the tests were not read."},
+  {"module": "src/ui.rs", "depth": "partial", "note": "The live view was read; the drawing of the demo was not, beyond its frame."},
+  {"module": "src/self_update.rs", "depth": "partial", "note": "Only the recovery, preview and service parts that the Updates view reaches."},
+  {"module": "docs/guide/index.html", "depth": "full", "note": "Text read and compared with the web app and the terminal where they are described; pictures not looked at."},
+  {"module": "docs/guide/operator-reference.html", "depth": "partial", "note": "The terminal chapter read; elsewhere only lines about the web app, passwords and terminals."},
+  {"module": "WT31-01", "depth": "full", "note": "Holds. outcome_from_error marks Io, Protocol, ClientTimeout and Ended as uncertain for changes only, outcome_from_envelope reads may_have_happened, and the main loop then asks for a newer snapshot. The test covers changes and a read and can fail."},
+  {"module": "TESTA31-01", "depth": "full", "note": "Holds. The tests look for the DELETE of the key, the computer and the person after the confirmation, and for its absence before."},
+  {"module": "WT29-01", "depth": "partial", "note": "Code present: `followed` gives the focus back to the link that was used."},
+  {"module": "WT29-02", "depth": "partial", "note": "Code present: the page names whoever runs the server and `postquay server reset`."},
+  {"module": "WT29-03", "depth": "partial", "note": "Code present: an interval set elsewhere is shown and kept."},
+  {"module": "WT28-01", "depth": "partial", "note": "Code present: the exact age is shown through age_text, and a local age need not be whole days."},
+  {"module": "WT27-01", "depth": "partial", "note": "Code present: a cut-off answer to a change says that it may have been done."},
+  {"module": "WT26-01", "depth": "partial", "note": "Code present: a preview with handover_missing offers nothing and says why."},
+  {"module": "WT25-01", "depth": "partial", "note": "Code present: `expired` comes from the server."},
+  {"module": "WT23-01", "depth": "partial", "note": "Code present: pages and conversations go to their beginning."},
+  {"module": "WT17-01", "depth": "partial", "note": "Code present: still_member keeps the channel."},
+  {"module": "WT6-12", "depth": "full", "note": "Holds for UpdateApply and RollbackApply, but not for the recovery that RollbackPreview runs; see WT32-01."}
+ ],
+ "checks_run": [
+  "Source reading and text searches with cat, sed, grep, find and wc",
+  "A small Python command that turned the two guide pages into plain text",
+  "The report was parsed as JSON and compared with the required fields of the schema"
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, browser, screenshots, axe, screen reader or terminal session. Statements about behaviour come from the code.",
+  "WT32-01 was traced in the source and not reproduced.",
+  "The first large command outputs were stored by the review tool in a folder under the home directory. Those stored files were not opened; the text was printed again in parts.",
+  "Earlier findings that are not listed in the coverage were not verified one by one."
+ ],
+ "release_blockers": []
+}

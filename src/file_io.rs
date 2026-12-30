@@ -11,12 +11,16 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
 pub const FILE_THREADS: usize = 4;
 pub const FILE_QUEUE: usize = 16;
+/// How many copies of imports run or wait at a time. A slow drive then leaves
+/// the other threads to everybody else.
+const IMPORT_COPIES: usize = 2;
 const COPY_CHUNK: usize = 64 * 1024;
 /// The bounded cache chunk size. The worker reads the network in chunks of at
 /// most this size and submits each one to the file pool; the whole attachment
@@ -123,6 +127,16 @@ pub trait FileOps: Send + Sync {
     }
 }
 
+thread_local! {
+    /// Set on the threads of a pool: true once the pool stops.
+    static STOPPING: std::cell::RefCell<Arc<AtomicBool>> = std::cell::RefCell::default();
+}
+
+/// Nobody waits for the result any more, so a long read ends early.
+fn is_stopping() -> bool {
+    STOPPING.with_borrow(|stopping| stopping.load(Ordering::SeqCst))
+}
+
 pub struct RealFs;
 
 impl FileOps for RealFs {
@@ -161,7 +175,8 @@ impl FileOps for RealFs {
         if before.len() != expected.size || before.modified().ok() != expected.mtime {
             return Err(FileFailure::Changed);
         }
-        let mut input = File::open(source).map_err(|_| FileFailure::Io)?;
+        let mut input = open_source_regular(source, &before, expected)?;
+        let opened = input.metadata().map_err(|_| FileFailure::Io)?;
         let mut buffer = vec![0u8; COPY_CHUNK];
 
         // First read: hash the source exactly as it is now.
@@ -171,6 +186,9 @@ impl FileOps for RealFs {
             let read = input.read(&mut buffer).map_err(|_| FileFailure::Io)?;
             if read == 0 {
                 break;
+            }
+            if is_stopping() {
+                return Err(FileFailure::Io);
             }
             source_total = source_total.saturating_add(read as u64);
             if source_total > expected.size {
@@ -194,6 +212,10 @@ impl FileOps for RealFs {
             let read = input.read(&mut buffer).map_err(|_| FileFailure::Io)?;
             if read == 0 {
                 break;
+            }
+            if is_stopping() {
+                let _ = std::fs::remove_file(temp);
+                return Err(FileFailure::Io);
             }
             total = total.saturating_add(read as u64);
             if total > expected.size {
@@ -222,6 +244,7 @@ impl FileOps for RealFs {
         // being snapshotted must never leave a committed reference.
         let after = std::fs::symlink_metadata(source).map_err(|_| FileFailure::Io)?;
         if !after.file_type().is_file()
+            || !same_file_identity(&opened, &after)
             || after.len() != expected.size
             || after.modified().ok() != expected.mtime
             || total != expected.size
@@ -243,11 +266,18 @@ impl FileOps for RealFs {
         offset: u64,
         length: u64,
     ) -> Result<ChunkResult, FileFailure> {
-        let mut file = File::open(path).map_err(|_| FileFailure::Io)?;
+        // Only a copy that is gone or too short is no longer what was sent.
+        let failed = |error: std::io::Error| match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof => {
+                FileFailure::Changed
+            }
+            _ => FileFailure::Io,
+        };
+        let mut file = File::open(path).map_err(failed)?;
         file.seek(SeekFrom::Start(offset))
             .map_err(|_| FileFailure::Io)?;
         let mut bytes = vec![0u8; length as usize];
-        file.read_exact(&mut bytes).map_err(|_| FileFailure::Io)?;
+        file.read_exact(&mut bytes).map_err(failed)?;
         let sha256 = format!("{:x}", Sha256::digest(&bytes));
         Ok(ChunkResult { bytes, sha256 })
     }
@@ -279,7 +309,7 @@ impl FileOps for RealFs {
         expected_size: u64,
         expected_sha256: &str,
     ) -> Result<CacheOutcome, FileFailure> {
-        let (size, sha256) = self.hash_file(temp)?;
+        let (size, sha256) = self.hash_file(temp).map_err(|_| FileFailure::Io)?;
         let outcome = if size != expected_size {
             CacheOutcome::SizeMismatch
         } else if sha256 != expected_sha256 {
@@ -305,7 +335,11 @@ impl FileOps for RealFs {
     }
 
     fn hash_file(&self, path: &Path) -> Result<(u64, String), FileFailure> {
-        let mut input = File::open(path).map_err(|_| FileFailure::Io)?;
+        // As in `read_chunk`: after any other error the file may be intact.
+        let mut input = File::open(path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => FileFailure::Changed,
+            _ => FileFailure::Io,
+        })?;
         let mut buffer = vec![0u8; COPY_CHUNK];
         let mut hasher = Sha256::new();
         let mut total = 0u64;
@@ -313,6 +347,9 @@ impl FileOps for RealFs {
             let read = input.read(&mut buffer).map_err(|_| FileFailure::Io)?;
             if read == 0 {
                 break;
+            }
+            if is_stopping() {
+                return Err(FileFailure::Io);
             }
             total = total.saturating_add(read as u64);
             hasher.update(&buffer[..read]);
@@ -344,6 +381,53 @@ impl FileOps for RealFs {
         }
         Ok(paths)
     }
+}
+
+/// Open an attachment source without following symlinks or blocking on a FIFO
+/// and verify via `fstat` that the opened descriptor matches the pre-open stat
+/// (LC38B-002).
+fn open_source_regular(
+    source: &Path,
+    before: &std::fs::Metadata,
+    expected: &SourceInfo,
+) -> Result<File, FileFailure> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let input = options.open(source).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return FileFailure::Unsupported;
+        }
+        let _ = error;
+        FileFailure::Io
+    })?;
+    let opened = input.metadata().map_err(|_| FileFailure::Io)?;
+    if !opened.file_type().is_file() {
+        return Err(FileFailure::Unsupported);
+    }
+    if !same_file_identity(before, &opened)
+        || opened.len() != expected.size
+        || opened.modified().ok() != expected.mtime
+    {
+        return Err(FileFailure::Changed);
+    }
+    Ok(input)
+}
+
+#[cfg(unix)]
+fn same_file_identity(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(_left: &std::fs::Metadata, _right: &std::fs::Metadata) -> bool {
+    true
 }
 
 /// Create the temp file with mode 0600 on Unix and no execute bit. On Windows
@@ -393,6 +477,8 @@ enum Job {
         temp: PathBuf,
         final_path: PathBuf,
         expected: SourceInfo,
+        /// Held by a copy for an import until it is done.
+        place: Option<ImportPlace>,
         reply: Sender<Result<CopyResult, FileFailure>>,
     },
     Remove {
@@ -423,15 +509,21 @@ enum Job {
         path: PathBuf,
         reply: Sender<Result<(u64, String), FileFailure>>,
     },
-    Quarantine {
-        path: PathBuf,
-        destination: PathBuf,
-        reply: Sender<Result<(), FileFailure>>,
-    },
+}
+
+/// One of the `IMPORT_COPIES`, given back when it is dropped.
+struct ImportPlace(Arc<AtomicUsize>);
+
+impl Drop for ImportPlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A bounded pool of dedicated file threads. It holds no journal connection.
 pub struct FilePool {
+    stopping: Arc<AtomicBool>,
+    import_copies: Arc<AtomicUsize>,
     sender: Option<SyncSender<Job>>,
     handles: Vec<JoinHandle<()>>,
 }
@@ -446,19 +538,29 @@ impl FilePool {
     pub fn start(threads: usize, queue: usize, ops: Arc<dyn FileOps>) -> std::io::Result<Self> {
         let (sender, receiver) = sync_channel::<Job>(queue.max(1));
         let receiver = Arc::new(std::sync::Mutex::new(receiver));
+        let stopping = Arc::<AtomicBool>::default();
         let mut handles = Vec::with_capacity(threads.max(1));
         for index in 0..threads.max(1) {
             let receiver = Arc::clone(&receiver);
             let ops = Arc::clone(&ops);
+            let stopping = Arc::clone(&stopping);
             handles.push(
                 thread::Builder::new()
                     .name(format!("postquay-file-{index}"))
                     .spawn(move || {
+                        STOPPING.set(Arc::clone(&stopping));
                         loop {
                             let job = {
                                 let receiver = receiver.lock().expect("file queue lock");
                                 receiver.recv()
                             };
+                            // What still waits is of no use now. A file that is
+                            // to go still goes.
+                            if stopping.load(Ordering::SeqCst)
+                                && !matches!(job, Ok(Job::Remove { .. }) | Err(_))
+                            {
+                                continue;
+                            }
                             match job {
                                 Ok(Job::Inspect {
                                     root,
@@ -472,14 +574,12 @@ impl FilePool {
                                     temp,
                                     final_path,
                                     expected,
+                                    place,
                                     reply,
                                 }) => {
-                                    let _ = reply.send(ops.copy(
-                                        &source,
-                                        &temp,
-                                        &final_path,
-                                        &expected,
-                                    ));
+                                    let copied = ops.copy(&source, &temp, &final_path, &expected);
+                                    drop(place);
+                                    let _ = reply.send(copied);
                                 }
                                 Ok(Job::Chunk {
                                     path,
@@ -516,13 +616,6 @@ impl FilePool {
                                 Ok(Job::CacheHash { path, reply }) => {
                                     let _ = reply.send(ops.hash_file(&path));
                                 }
-                                Ok(Job::Quarantine {
-                                    path,
-                                    destination,
-                                    reply,
-                                }) => {
-                                    let _ = reply.send(ops.quarantine(&path, &destination));
-                                }
                                 Ok(Job::Remove { path }) => ops.remove(&path),
                                 Err(_) => break,
                             }
@@ -531,6 +624,8 @@ impl FilePool {
             );
         }
         Ok(Self {
+            stopping,
+            import_copies: Arc::default(),
             sender: Some(sender),
             handles,
         })
@@ -565,6 +660,43 @@ impl FilePool {
         final_path: &Path,
         expected: &SourceInfo,
     ) -> Result<Receiver<Result<CopyResult, FileFailure>>, SubmitError> {
+        self.submit_copy(source, temp, final_path, expected, None)
+    }
+
+    /// A copy for an import, which has many. `Busy` when as many as may run
+    /// at a time do.
+    pub fn copy_for_import(
+        &self,
+        source: &Path,
+        temp: &Path,
+        final_path: &Path,
+        expected: &SourceInfo,
+    ) -> Result<Receiver<Result<CopyResult, FileFailure>>, SubmitError> {
+        let place = ImportPlace(Arc::clone(&self.import_copies));
+        if self.import_copies.fetch_add(1, Ordering::SeqCst) >= IMPORT_COPIES {
+            return Err(SubmitError::Busy);
+        }
+        self.submit_copy(source, temp, final_path, expected, Some(place))
+    }
+
+    /// Every place for copies of imports, until they are dropped.
+    #[cfg(test)]
+    pub fn take_import_places(&self) -> Vec<impl Drop + use<>> {
+        self.import_copies
+            .fetch_add(IMPORT_COPIES, Ordering::SeqCst);
+        (0..IMPORT_COPIES)
+            .map(|_| ImportPlace(Arc::clone(&self.import_copies)))
+            .collect()
+    }
+
+    fn submit_copy(
+        &self,
+        source: &Path,
+        temp: &Path,
+        final_path: &Path,
+        expected: &SourceInfo,
+        place: Option<ImportPlace>,
+    ) -> Result<Receiver<Result<CopyResult, FileFailure>>, SubmitError> {
         let (reply, receiver) = channel();
         self.sender()
             .try_send(Job::Copy {
@@ -572,6 +704,7 @@ impl FilePool {
                 temp: temp.to_path_buf(),
                 final_path: final_path.to_path_buf(),
                 expected: expected.clone(),
+                place,
                 reply,
             })
             .map_err(|error| match error {
@@ -665,26 +798,6 @@ impl FilePool {
         Ok(receiver)
     }
 
-    /// Move one cache file into the quarantine root on the file pool. The
-    /// caller records `corrupt` only after the move succeeds.
-    pub fn quarantine(
-        &self,
-        path: &Path,
-        destination: &Path,
-    ) -> Result<Receiver<Result<(), FileFailure>>, SubmitError> {
-        let (reply, receiver) = channel();
-        self.sender()
-            .try_send(Job::Quarantine {
-                path: path.to_path_buf(),
-                destination: destination.to_path_buf(),
-                reply,
-            })
-            .map_err(|error| match error {
-                TrySendError::Full(_) | TrySendError::Disconnected(_) => SubmitError::Busy,
-            })?;
-        Ok(receiver)
-    }
-
     pub fn remove(&self, path: &Path) {
         // Never drop a deletion because the queue is saturated or the pool is
         // shutting down. Unlinking is a metadata operation, not a copy, so a
@@ -704,6 +817,7 @@ impl FilePool {
 
 impl Drop for FilePool {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
         // Close the channel before joining, or a waiting worker never sees EOF.
         self.sender.take();
         for handle in self.handles.drain(..) {
@@ -762,6 +876,107 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
             assert_eq!(mode & 0o111, 0, "no execute bit");
         }
+    }
+
+    /// Copies only when it is let, and counts what it began.
+    struct HeldFs {
+        begun: AtomicUsize,
+        held: Mutex<()>,
+    }
+    impl FileOps for HeldFs {
+        fn inspect(&self, root: &Path, relative: &str) -> Result<SourceInfo, FileFailure> {
+            RealFs.inspect(root, relative)
+        }
+        fn copy(
+            &self,
+            source: &Path,
+            temp: &Path,
+            final_path: &Path,
+            expected: &SourceInfo,
+        ) -> Result<CopyResult, FileFailure> {
+            self.begun.fetch_add(1, Ordering::SeqCst);
+            drop(self.held.lock().unwrap());
+            RealFs.copy(source, temp, final_path, expected)
+        }
+        fn remove(&self, path: &Path) {
+            RealFs.remove(path)
+        }
+        fn list(&self, dir: &Path) -> Result<Vec<PathBuf>, FileFailure> {
+            RealFs.list(dir)
+        }
+    }
+
+    #[test]
+    fn an_import_leaves_room_and_a_stop_drops_what_waits() {
+        let folder = tempdir().expect("folder");
+        let at = |name: &str| folder.path().join(name);
+        write(&at("source"), b"synthetic");
+        write(&at("unwanted"), b"synthetic");
+        let info = RealFs.inspect(folder.path(), "source").expect("inspect");
+        let ops = Arc::new(HeldFs {
+            begun: AtomicUsize::new(0),
+            held: Mutex::new(()),
+        });
+        let pool = FilePool::start(FILE_THREADS, FILE_QUEUE, ops.clone()).expect("pool");
+        let begun = |wanted: usize| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while ops.begun.load(Ordering::SeqCst) < wanted {
+                assert!(Instant::now() < deadline, "{wanted} copies begin");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let import = |name: &str| {
+            pool.copy_for_import(
+                &info.canonical,
+                &at(&format!("{name}.tmp")),
+                &at(name),
+                &info,
+            )
+        };
+        let held = ops.held.lock().unwrap();
+        let first = import("one").expect("first");
+        let second = import("two").expect("second");
+        assert_eq!(import("three").err(), Some(SubmitError::Busy));
+        // Everybody else still has a thread, now and while the import waits.
+        let copy = |name: &str| {
+            pool.copy(
+                &info.canonical,
+                &at(&format!("{name}.tmp")),
+                &at(name),
+                &info,
+            )
+        };
+        let mut others = vec![copy("four").expect("room"), copy("five").expect("room")];
+        begun(4);
+        drop(held);
+        for copied in [first, second] {
+            assert!(copied.recv().expect("answer").is_ok());
+        }
+        for copied in others.drain(..) {
+            assert!(copied.recv().expect("answer").is_ok());
+        }
+
+        // The places are free again.
+        let held = ops.held.lock().unwrap();
+        let running = [import("six"), import("seven"), copy("eight"), copy("nine")];
+        begun(8);
+        let waiting = copy("ten").expect("queued");
+        pool.remove(&at("unwanted"));
+        let stopped = std::thread::spawn(move || drop(pool));
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+        stopped.join().expect("stopped");
+        for copied in running {
+            assert_eq!(
+                copied.expect("place").recv().expect("answer"),
+                Err(FileFailure::Io),
+                "a long read ends early"
+            );
+        }
+        assert!(waiting.recv().is_err(), "it never began");
+        assert_eq!(ops.begun.load(Ordering::SeqCst), 8);
+        assert!(!at("unwanted").exists());
+        assert!(!at("six").exists());
     }
 
     #[test]
@@ -1428,7 +1643,6 @@ mod tests {
 
     #[test]
     fn a_changed_verified_cache_file_is_moved_out_of_the_valid_path() {
-        let pool = FilePool::start(FILE_THREADS, FILE_QUEUE, Arc::new(RealFs)).expect("pool");
         let directory = tempdir().expect("cache");
         let valid = directory.path().join("attachments").join("1");
         std::fs::create_dir_all(valid.parent().unwrap()).expect("valid parent");
@@ -1441,10 +1655,8 @@ mod tests {
         }
         let quarantine = directory.path().join("quarantine").join("1.nonce");
 
-        pool.quarantine(&valid, &quarantine)
-            .expect("quarantine job")
-            .recv()
-            .expect("quarantine")
+        RealFs
+            .quarantine(&valid, &quarantine)
             .expect("quarantine result");
         assert!(
             !valid.exists(),
@@ -1480,7 +1692,45 @@ mod tests {
                 .expect("hash job")
                 .recv()
                 .expect("hash"),
-            Err(FileFailure::Io)
+            Err(FileFailure::Changed)
+        );
+        // A folder can be opened and not read, like a file on a bad disk.
+        let unread = pool.hash_file(directory.path()).expect("hash job");
+        assert_eq!(unread.recv().expect("hash"), Err(FileFailure::Io));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_source_regular_rejects_symlink_and_fifo_without_blocking() {
+        let dir = tempdir().expect("tempdir");
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, b"hello").expect("write");
+        let real_meta = std::fs::symlink_metadata(&real).expect("meta");
+        let expected = SourceInfo {
+            canonical: real.clone(),
+            size: real_meta.len(),
+            mtime: real_meta.modified().ok(),
+        };
+
+        // Symlink directly passed to open_source_regular (simulating an
+        // lstat-to-open race swap) must fail immediately with Unsupported via
+        // O_NOFOLLOW (LC38B-002).
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert_eq!(
+            open_source_regular(&link, &real_meta, &expected).unwrap_err(),
+            FileFailure::Unsupported
+        );
+
+        // FIFO passed to open_source_regular must fail immediately via
+        // O_NONBLOCK + fstat rather than blocking forever (LC38B-002).
+        let fifo = dir.path().join("pipe.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        assert_eq!(
+            open_source_regular(&fifo, &real_meta, &expected).unwrap_err(),
+            FileFailure::Unsupported
         );
     }
 }

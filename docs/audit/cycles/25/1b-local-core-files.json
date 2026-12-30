@@ -1,0 +1,199 @@
+{
+ "summary": "No finding in the local core files that needs a change. The earlier fixes listed in coverage were traced in the current code and their causes are gone. Nothing was built or run.",
+ "findings": [],
+ "strengths": [
+  "One thread writes the journal; file copies and slow clients run elsewhere.",
+  "Trims and detach commit their rows before files are removed, and a restart cleans up what was left.",
+  "Many regression tests force the failure itself, for example with aborting triggers or a copy held open."
+ ],
+ "coverage": [
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "All non-test code read (1-1740). Of the tests, several bodies were read; the others were seen by name only."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "partial",
+   "note": "All non-test code read (1-924) and the test of the upgrade from schema 19 to 20; the other tests by name."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "Read in full with its tests."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "partial",
+   "note": "All non-test code and most sweep and reference tests read; the other tests by name."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "All non-test code read (1-690) and four test bodies; the other tests by name."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "partial",
+   "note": "Non-test code read except about lines 470-545 (rest of the server error table and some error builders), seen only as a cut preview. Two of the tests that compare codes with exit codes read."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Read in full with its tests."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Read in full with its tests."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "full",
+   "note": "Read in full with its tests, as text only. Windows is not supported in this release."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the parts that call this area: start, main loop, IPC accept and answer threads, attachments, hydration, trims, policies, detach, imports."
+  },
+  {
+   "module": "src/workers.rs, src/attachments.rs, src/messages.rs, src/sync_quarantine.rs, src/legacy/adapter.rs, src/session.rs, tests/detach.rs, schema files",
+   "depth": "partial",
+   "note": "Only the parts needed to follow a call."
+  },
+  {
+   "module": "LC-002",
+   "depth": "partial",
+   "note": "Cache files are removed only inside the remove_cache branch of bindings::detach. Cause gone. No test seen that files stay without the option."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "The roster reads origin and binding_count from the right columns; a test asserts both."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "discard_pending_rows, pending_counts and export_pending cover sync_quarantine; tested."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "The fallback folders are tried in the same order by client and service; tested."
+  },
+  {
+   "module": "PQ-014, LC20B-02, LC21B-01",
+   "depth": "full",
+   "note": "local_only_history frees only messages that the share in use holds; the test covers earlier, pending, published, ingested, imported, other-share and retired messages."
+  },
+  {
+   "module": "PQ-016",
+   "depth": "full",
+   "note": "Reads run in 100 ms slices against one deadline; tested."
+  },
+  {
+   "module": "PQ-084",
+   "depth": "full",
+   "note": "unless_closed ignores EINVAL on macOS for connect and for the read timeout; tested."
+  },
+  {
+   "module": "CONC-01, ARCH2-001",
+   "depth": "full",
+   "note": "A slow client is read and answered on threads of its own, within a budget for the whole message; a test sends slowly."
+  },
+  {
+   "module": "LC10-04, LC11-03, LC11B-01, LC14B-01",
+   "depth": "full",
+   "note": "The export and its folder are synced, a relative path is refused, and only a new folder is made private; the modes are tested."
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "full",
+   "note": "Pending spool rows of an interrupted run are removed at start; the sweep test covers a pending and an unreferenced row."
+  },
+  {
+   "module": "LC12B-002, LC13B-02",
+   "depth": "full",
+   "note": "Reattach falls back to the own agent; covered in tests/detach.rs."
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "full",
+   "note": "A trim that stops part way reports what it did and still removes the files; the test uses an aborting trigger, so it can fail."
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "full",
+   "note": "bind_resolved refuses a detached channel and enables an existing binding again; tested."
+  },
+  {
+   "module": "LC16B-001, LC7-03, LC8-01, LC9-03",
+   "depth": "full",
+   "note": "free_agent_name, free_the_name and resting_remote_channel are in place, with tests for the names."
+  },
+  {
+   "module": "LC17B-01",
+   "depth": "full",
+   "note": "trim_thread clears staged_files of accepted and failed rows, and schema 20 clears older ones; the upgrade test asserts it."
+  },
+  {
+   "module": "LC17B-02",
+   "depth": "full",
+   "note": "A policy change and its audit row share one transaction; the test refuses the audit row and sees no change."
+  },
+  {
+   "module": "LC19-01, LC19B-01",
+   "depth": "full",
+   "note": "A legacy channel resolves to the local one first; interrupted trims are abandoned at start."
+  },
+  {
+   "module": "LC20B-01, LC22B-01, LC22B-02",
+   "depth": "full",
+   "note": "A detached channel accepts remove_cache, purged and revoked markers survive, and work that may have arrived is counted and exported; tested."
+  },
+  {
+   "module": "LC3-04, LC3-05, LC4-04",
+   "depth": "full",
+   "note": "Detach is refused while something is being sent, the stored state is returned, and wakes are cancelled only after success."
+  },
+  {
+   "module": "LC8-03",
+   "depth": "full",
+   "note": "read_chunk reports a change only for a missing or shortened file and an I/O failure otherwise."
+  },
+  {
+   "module": "LC24B-01",
+   "depth": "full",
+   "note": "remote_pending treats attachment and coordination_override_preview as reads. The test lists commands with the expected answer and can fail."
+  },
+  {
+   "module": "LC24C-02",
+   "depth": "full",
+   "note": "time_is_up starts no further copy and releases the rows only when the running copy has answered. The main loop answers the client once and polls on. The test holds one copy open, so it can fail."
+  },
+  {
+   "module": "LC20-01, LC24C-01, LC24C-03, LC24D-01, LC24D-02",
+   "depth": "not_read",
+   "note": "Not traced in this pass; they belong to the service and message code."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the checkout with shell tools only (sed, grep, cat, awk, wc, ls).",
+  "Parsed this report as JSON."
+ ],
+ "limitations": [
+  "Nothing was built, tested or run, and no network, git or docker was used, so every statement about a test comes from reading it.",
+  "review-context/evidence.md reports passing suites; that is the implementer's statement and was not repeated.",
+  "Many test bodies in journal.rs, spool.rs, file_io.rs, retention.rs and domain.rs were seen by name only, and part of domain.rs (about lines 470-545) only as a cut preview.",
+  "service.rs, messages.rs and workers.rs were read only where they call this area.",
+  "Unproven, so not reported as a finding: run_local_policy_due_at leaves its loop at the first journal error, which would delay the policies of later channels to the next run.",
+  "Unproven, so not reported as a finding: cache_path is stored as an absolute path, so a state folder opened under another path could have its cached downloads removed at start. They could be downloaded again."
+ ],
+ "release_blockers": []
+}

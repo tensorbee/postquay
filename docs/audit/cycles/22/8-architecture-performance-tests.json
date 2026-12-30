@@ -1,0 +1,288 @@
+{
+ "summary": "No finding in structure, dependencies, performance or resource use for the parts that were read. The earlier fixes of this area that were followed are in place in the code; coverage says for each how far that was checked. Doubts about dropped effect reports at the start, the server file sweep, repeated lookups in a queue pass and abandoned history reads were followed and are covered by guards or bounds: the server holds unfinished effects itself when a lease ends, the sweep has indexes, a queue pass ends after 10 s, and a history read has its own thread and limits.",
+ "findings": [],
+ "strengths": [
+  "One thread owns the journal, and slow clients, files and network calls are kept off it by bounded threads and queues.",
+  "Background work is limited per profile and in all, so one server that does not answer leaves room for others.",
+  "Server reads borrow pooled connections and leave the async threads; writes go through one bounded queue that refuses when full.",
+  "Cost tests count SQLite steps against fixed limits instead of measuring time."
+ ],
+ "coverage": [
+  {
+   "module": "ARCH20-001",
+   "depth": "partial",
+   "note": "renew, release and effect_record look the lease up by channel and by the calling agent; effect_resolve names the agent to the server. Server: src/server/claims.rs compares the holder with the agent of the session, and resolve lets a sibling through only as an administrator. The local test was read: it first expects not_found for another agent and then lease_expired for its own, so it can fail. That the computer names the agent still has no test, as the ledger says."
+  },
+  {
+   "module": "LC21C-02",
+   "depth": "partial",
+   "note": "A released lease and the same resolution again both reach the server, which has receipts. Both tests read; they tell the refused from the forwarded case."
+  },
+  {
+   "module": "LC21-01",
+   "depth": "partial",
+   "note": "doubt_queued, doubt_operation, expire_queued and the upload path (resume_after_break, stop_unanswered) keep a send that may have arrived in doubt. Code read; the named regression test was found by name but neither read nor run."
+  },
+  {
+   "module": "LC21C-01",
+   "depth": "partial",
+   "note": "change_failure_body and remote_timeout carry may_have_happened. Settling an override or duty from its receipt was not followed. Code read; the named regression test was found by name but neither read nor run."
+  },
+  {
+   "module": "LC20B-02 / LC21B-01",
+   "depth": "partial",
+   "note": "only_copy_here asks share_in_use, and messages_on_share compares the share. Tests not read."
+  },
+  {
+   "module": "SC20-001",
+   "depth": "partial",
+   "note": "A 404 on a page starts the purge check. Start of its test seen only."
+  },
+  {
+   "module": "PERF-01 / PQ-075 / ARCH3-001 / ARCH4-001",
+   "depth": "partial",
+   "note": "Inbox and newest-message queries use event_sequence with the schema 20 indexes; the cost test has fixed step limits. Rejection of ARCH3-001 is acceptable."
+  },
+  {
+   "module": "PERF-02",
+   "depth": "not_read",
+   "note": "Only the presence of its test was checked."
+  },
+  {
+   "module": "PERF-03 / ARCH3-004",
+   "depth": "partial",
+   "note": "Readers keeps up to 8 idle connections; sockets and downloads borrow one for each check."
+  },
+  {
+   "module": "PERF-04",
+   "depth": "partial",
+   "note": "Cached statements, targets read once per round, the old-folder worker sleeps without a folder. The 100 ms idle round is a recorded decision."
+  },
+  {
+   "module": "ARCH-01",
+   "depth": "partial",
+   "note": "Deferral still reasonable. src/service.rs has grown to 34,468 lines."
+  },
+  {
+   "module": "TEST-01 / BUILD-01",
+   "depth": "full",
+   "note": "verify.py runs the web tests and compares the build; the release waits for the checks; compiler and actions are pinned."
+  },
+  {
+   "module": "ARCH2-001 / ARCH5-001 / ARCH6-004",
+   "depth": "partial",
+   "note": "Threads of their own for reads and answers, a bound on open calls, accept goes on after a failure. Mechanism seen in the current code; its regression test was not opened."
+  },
+  {
+   "module": "ARCH2-002 / ARCH5-003",
+   "depth": "partial",
+   "note": "Separate upload, download and history threads; a thread read is limited to 40 s and 32 MiB. Mechanism seen in the current code; its regression test was not opened."
+  },
+  {
+   "module": "ARCH2-003",
+   "depth": "partial",
+   "note": "Upload folder checks and hashing run on blocking tasks."
+  },
+  {
+   "module": "ARCH2-006 / 3SM4-04",
+   "depth": "partial",
+   "note": "A page wakes for a hint, a stop or its session check; one queue per organisation; reload only after the session was checked. Mechanism seen in the current code; its regression test was not opened."
+  },
+  {
+   "module": "ARCH5-004 / ARCH5-005 / ARCH2-008",
+   "depth": "full",
+   "note": "web/src/lib/live.ts, the channels page and docs/audit/bench.py read in full."
+  },
+  {
+   "module": "ARCH3-002 / SC5-006 / SC6-003 / SC6-004 / LC11-02",
+   "depth": "partial",
+   "note": "queue_pass stops at an unreachable server, after 10 s and after an unanswered send, and is made again. Mechanism seen in the current code; its regression test was not opened."
+  },
+  {
+   "module": "ARCH4-002",
+   "depth": "partial",
+   "note": "The thread filter uses the index by thread."
+  },
+  {
+   "module": "ARCH4-004",
+   "depth": "partial",
+   "note": "Rejection acceptable: snapshot code read, all parts bounded; its figure was not measured again."
+  },
+  {
+   "module": "ARCH7-001 / ARCH7-002 / ARCH8-001 / ARCH12-001",
+   "depth": "partial",
+   "note": "Mechanism seen in the current code; its regression test was not opened."
+  },
+  {
+   "module": "ARCH11-001",
+   "depth": "partial",
+   "note": "download_attachment tells progress through OncePerSecond."
+  },
+  {
+   "module": "ARCH16-001 / ARCH17-001 / ARCH17-002 / ARCH18-001 / ARCH19-001 / SC17-003",
+   "depth": "partial",
+   "note": "Room limits, uploads per profile, sign-in named in events, own wait apart from the requested one. Mechanism seen in the current code; its regression test was not opened. The start of the lease and effect scheduling test was read."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "partial",
+   "note": "The sweep takes the upload lock and asks the state again before it deletes a stage file."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: start, main loop, shutdown, threads for clients, waits, uploads up to fail(), late results, local policy, claims commands, status, sync settle, scheduling, page apply, purge checks, queue. Not read: most other commands, import and cutover state machines, other arms of resolve_deferred, most tests."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Token and session caches, registry, worker loop, publish, downloads, queue pass, logout."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "SyncRuntime and targets."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Inbox, thread reads, state changes and cost tests."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "partial",
+   "note": "Snapshot construction, roster, bindings, threads, budget."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "Worker, action worker and run loop only."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "partial",
+   "note": "Lines 1-560."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "All but most tests."
+  },
+  {
+   "module": "src/claims.rs",
+   "depth": "partial",
+   "note": "Leases and effects."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "partial",
+   "note": "Outline and a small part."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "Local policy part."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "stop_closed and the supervisor loop."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Supervisor loop."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "partial",
+   "note": "Lines 1-680."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Writer, readers and queue. The header still says that readers open a connection per request, which Readers replaced; src/server/mod.rs line 5 and 126 say the same. Comments only, so not a finding."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "State, background work and shutdown."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "partial",
+   "note": "Lines 1-680."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "Live route and outline."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "partial",
+   "note": "Reservation, quota, download checks, sweep."
+  },
+  {
+   "module": "src/server/routes/uploads.rs",
+   "depth": "partial",
+   "note": "Chunk, completion, download stream."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "partial",
+   "note": "Ending of claims, start of claim, effect resolution."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "partial",
+   "note": "Publish up to the lease check."
+  },
+  {
+   "module": "src/schema_020.sql, build.rs, Cargo.toml, scripts/verify.py, docs/audit/bench.py, .github/workflows/preview.yml, .github/workflows/release.yml, web/src/lib/live.ts, web/src/lib/api.ts, web/src/pages/channels.tsx",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "skimmed",
+   "note": "Tables and indexes for uploads, blobs, attachments and retirements."
+  },
+  {
+   "module": "review-context/findings.md",
+   "depth": "partial",
+   "note": "Rows of this area and cycles 20 and 21."
+  },
+  {
+   "module": "review-context/baseline.md",
+   "depth": "full",
+   "note": "Source of every measured figure used here."
+  },
+  {
+   "module": "src/server/purge.rs, src/server/retention.rs, src/server/transitions.rs, src/server/coordination.rs, src/server/membership.rs",
+   "depth": "not_read",
+   "note": "At most names and single lines from searches."
+  },
+  {
+   "module": "src/cli.rs, src/spool.rs, src/backup.rs, src/self_update.rs, src/doctor.rs, src/ui.rs, src/ipc/windows.rs, tests/, review-context/changes.diff, review-context/coverage.md",
+   "depth": "not_read",
+   "note": "Not read, apart from hits of searches."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "skimmed",
+   "note": "Only running_remote_targets."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the snapshot with shell commands only.",
+  "Searched for the names of eight regression tests of cycles 20 and 21 and of the performance fixes; all exist.",
+  "Parsed the report and compared its keys and values with schema.json by a short script."
+ ],
+ "limitations": [
+  "Nothing was built, run, tested or measured. Statements about speed rest on reading the code and on review-context/baseline.md.",
+  "Most regression tests were not read, so whether they can fail was judged only for the few named in coverage.",
+  "Large parts were not read, among them the server purge, retention, transition and coordination code and the command line program; see coverage. An empty list says nothing about them."
+ ],
+ "release_blockers": []
+}

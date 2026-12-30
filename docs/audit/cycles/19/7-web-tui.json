@@ -1,0 +1,57 @@
+{
+ "summary": "The web app, its server routes and the terminal view were read again after cycle 18. WT17-01, WT18-01, WT18-03 and WT18-04 hold in the code. WT18-02 is fixed for every view named there except Updates, which still cuts its last rows without a sign in a small window. No other defect was proven. All conclusions come from reading; nothing was run.",
+ "findings": [
+  {
+   "id": "WT19-01",
+   "title": "The Updates view still cuts off its last rows without a sign (WT18-02 incomplete)",
+   "category": "UI/UX/accessibility",
+   "location": "src/ui.rs view_updates (1976-2087); src/tui.rs view keys PageUp/PageDown (about 4809-4822); test every_view_shows_all_of_its_rows (src/tui.rs 8883)",
+   "evidence": "view_updates draws a plain Paragraph with wrap and no scroll. It does not use view_card or draw_scrolled_view, which the other long views use to scroll and to show 'PgDn N more rows'. PageUp and PageDown are accepted here but only change view_scroll, which this view never reads. At the supported 64x20 the card has 13 rows of 60 columns (20 minus 2 rows on top, 3 below and 2 of border). Managed status takes 5 rows, the release line about 2, release notes up to 4 (cut at 200 characters), the rollback preview 2. That is 13, so the following line 'Newer journal writes exist, rollback is refused with recovery steps' and anything after it are outside the card. The test named for all views only draws the Wake view.",
+   "reproduction": "By reading, not run: in a 64x20 terminal with a managed install whose release notes have about 200 characters, press ',' then U while the installed release is current (the check result stays on the screen), then B while the journal has newer writes. The warning line is not drawn, the title does not say that rows are missing, and PgDn changes nothing.",
+   "root_cause": "The scrolling added for WT18-02 was not applied to view_updates, and its test covers one view only.",
+   "impact": "Small. In a small window the end of the view (the refusal of a rollback, an update error, 'Working...') can be missing without a hint. The notice line under the view repeats the refusal or the error, and a larger window shows all rows.",
+   "recommendation": "Draw view_updates through view_card with no marked line, like the other views.",
+   "tradeoffs": "None of note; the helper exists.",
+   "verification": "Extend every_view_shows_all_of_its_rows with LiveView::Updates at 64x20: status, a check with 200 characters of notes and a preview with newer_writes. Expect 'more rows' in the title and the warning after PageDown.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Browser sessions: Origin and CSRF checks, HttpOnly cookie, strict CSP with nonce, no-store, and a recent sign-in for sensitive actions were found on the routes read.",
+  "The web app drops late answers for another person or dialog, reads again after a retention change, and has tests for returning keyboard focus.",
+  "Every change in the terminal view waits for a settled view, and typed confirmations name what they change."
+ ],
+ "coverage": [
+  {"module": "WT17-01", "depth": "full", "note": "Holds. The service answers still_member from has_another_agent and the terminal keeps the channel when it is true; the named tests check both values."},
+  {"module": "WT18-01", "depth": "full", "note": "Holds. Start, stop and bind say that they mean the local channel when no profile is set, and the service resolves it that way. No test of its own, as the record says."},
+  {"module": "WT18-02", "depth": "full", "note": "Incomplete, see WT19-01. Coordinator, Handover, Transfer, Departure, Wake, Lifecycle and History scroll and show the rows left; warnings are drawn in the transfer and leave confirmations."},
+  {"module": "WT18-03", "depth": "full", "note": "Holds. A check marked downgrade does not open the confirmation and says that the release is older; the named test asserts it."},
+  {"module": "WT18-04", "depth": "full", "note": "Holds. clock() adds the year when it is not this one; a unit test exists and the same expression is in web/dist/app.js."},
+  {"module": "WT-01 to WT-13 (cycle 1)", "depth": "partial", "note": "Named Rust tests were found by name where the record gives one. The related code was read as part of the area and showed no return of these problems; the tests themselves were mostly not read."},
+  {"module": "web/src (lib, components, ui, pages, main, css, build config)", "depth": "full", "note": "All non-test sources read."},
+  {"module": "web/src tests", "depth": "partial", "note": "utils.test.ts and about a third of pages.test.tsx read, the other tests by name only or not at all."},
+  {"module": "web/dist", "depth": "skimmed", "note": "Only searched for two expressions (year, direction characters). Not compared with a new build."},
+  {"module": "src/server/web/mod.rs and api.rs", "depth": "full", "note": "Read in full."},
+  {"module": "src/server/web/sessions.rs", "depth": "partial", "note": "Lines 1-1103 (code) read, tests not."},
+  {"module": "src/server/web/passwords.rs and passkeys.rs", "depth": "partial", "note": "About lines 1-480 and 1-260."},
+  {"module": "src/tui.rs", "depth": "partial", "note": "All non-test code (1-7324) read; of the tests only a few."},
+  {"module": "src/ui.rs", "depth": "full", "note": "Read in full."},
+  {"module": "docs/guide", "depth": "partial", "note": "index.html and operator-reference.html text read except the end of section 6 and most of section 7 of the reference; section 8 onwards read with long lines cut at 700 characters."},
+  {"module": "docs/hld/17-keys-and-web-app.md", "depth": "full", "note": "Read, limits taken as deliberate."},
+  {"module": "src/service.rs, src/self_update.rs, src/threads.rs, src/messages.rs, src/server/membership.rs, approvals.rs, routes/uploads.rs", "depth": "skimmed", "note": "Only the parts that paths out of the area lead to."}
+ ],
+ "checks_run": [
+  "Shell commands to read and search the snapshot only.",
+  "The report was parsed as JSON and its keys compared with the schema."
+ ],
+ "limitations": [
+  "No build, test, browser, terminal or screen reader was run, as the brief requires. Row counts in WT19-01 are calculated from the layout code.",
+  "changes.diff, baseline.md and coverage.md of the review context were not read; evidence.md was read with long lines cut.",
+  "Contrast, zoom, real focus order and layout on a phone were not measured."
+ ],
+ "release_blockers": []
+}

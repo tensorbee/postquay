@@ -1,0 +1,210 @@
+{
+  "summary": "Independent specialist audit of Postquay server messaging (pass 3-server-messaging, cycle 37) on the clean read-only snapshot. All Cycle 36 fixes in scope (3SM36-01, 3SM36-02, ARCH36-001, ARCH36-002, LC36B-001, LC36B-002, TESTA36-05, TESTA36-06) and prior pending item OPS-11 were verified in real code and found sound. A fresh end-to-end audit of messaging, sync, sessions, agents, claims, coordination, transitions, duties, uploads, roster, account_leave, lifecycle, purge, retention, db, migrate, schema, events, and live streams uncovered two confirmed P3 defects: (1) committed agent rename and assign mutations omit mutation_receipts rows, causing GET /v1/operations/{operation_id} reconciliation to return 404 for committed changes and allowing cross-kind operation_id collisions; and (2) sessions::parse_rfc3339_seconds accepts impossible calendar dates (e.g. 2026-02-31) and signed numeric fields (e.g. -9, +1), silently rolling over retention --before cutoffs and lease expiries.",
+  "findings": [
+    {
+      "id": "3SM37-01",
+      "title": "Committed agents::rename and agents::assign omit mutation_receipts, breaking GET /v1/operations/{operation_id} reconciliation and cross-kind operation_id conflict detection",
+      "category": "Messaging integrity and durability",
+      "location": "src/server/agents.rs:199-243 (agents::rename), src/server/agents.rs:421-495 (agents::assign), src/server/routes/messages.rs:78-115 (receipt), src/server/claims.rs:1569-1615 (mutation_receipt)",
+      "evidence": "In src/server/agents.rs, rename() writes a mutation_receipts row via coordination::write_receipt only on its no-op branch (current == input.name, lines 148-169) and omits write_receipt on its committed mutation path (lines 199-243), which appends only an AGENT_RENAMED event. Likewise, assign() writes a mutation_receipts row only on its no-op branch (previous_account_id == input.account_id, lines 375-394) and omits write_receipt on its committed mutation path (lines 421-495), which appends only an AGENT_ASSIGNED event. Meanwhile, GET /v1/operations/{operation_id} (src/server/routes/messages.rs:78-115) queries only message_receipts and claims::mutation_receipt (mutation_receipts, src/server/claims.rs:1569-1615), never events. On the client side, src/service.rs (DeferredKind::Rename and DeferredKind::Assign, lines 16031, 16097, 16834-16880, 19095-19096) treats both as server-mutating operations and returns uncertain_outcome carrying operation_id on timeout, shutdown, or worker panic.",
+      "reproduction": "1. As an org admin, call PATCH /v1/channels/{channel_id}/agents/{agent_id} with {\"name\": \"new-name\", \"operation_id\": OP1} where \"new-name\" differs from the current name; observe 200 OK. 2. Query GET /v1/operations/{OP1} as the same admin; observe 404 NotFound (whereas repeating step 1 with the already-current name and OP2 causes GET /v1/operations/{OP2} to return 200 OK). 3. Alternatively, after step 1 commits, call POST /v1/channels/{channel_id}/agents/{agent_id}/assign (or another mutation such as duty creation) with the same operation_id OP1; observe 200 OK instead of 409 operation_conflict. If that second operation writes a mutation_receipts row for OP1, replaying step 1 hits stored_receipt() first at src/server/agents.rs:117 and fails with 409 operation_conflict instead of replaying.",
+      "root_cause": "agents::rename and agents::assign originally stored idempotency metadata only inside event payloads (replay_event/replay_assign) and later added coordination::write_receipt only to their no-op branches (PQ-044) without writing the matching mutation_receipts row on their committed mutation paths.",
+      "impact": "An administrator or automated recovery flow reconciling an uncertain_outcome rename or reassignment (e.g. after a dropped response, daemon shutdown, or worker panic) via GET /v1/operations/{operation_id} receives a false 404 NotFound for a mutation that actually committed. In addition, reusing a committed rename/assign operation_id across mutation kinds in the same channel is not rejected as 409 operation_conflict and can poison replay of the original rename/assign.",
+      "recommendation": "Call coordination::write_receipt inside the committed transaction of both agents::rename (storing {\"agent_id\": agent_id, \"agent\": input.name}) and agents::assign (storing {\"agent_id\": agent_id, \"account_id\": input.account_id}) using receipt_id(&input.operation_id), matching the no-op branches (also including agent_id there for uniform receipt bodies). Retain replay_event and replay_assign as fallbacks for historical pre-fix events.",
+      "tradeoffs": "Adds one small row insert into mutation_receipts per committed agent rename or reassignment inside the existing writer transaction; negligible storage and latency overhead, no schema migration required.",
+      "verification": "Add unit/integration tests in src/server/agents.rs and tests/server_messages.rs (or tests/attribution.rs) asserting that: (1) after a committed rename and a committed assign with UUID operation_ids, GET /v1/operations/{operation_id} returns 200 with kind agent_renamed/agent_assigned and the committed result; (2) reusing a committed rename operation_id for assign (or another mutation kind in the same channel) returns 409 operation_conflict; and (3) pre-existing events without a mutation_receipts row still replay idempotently via replay_event/replay_assign.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "3SM37-02",
+      "title": "sessions::parse_rfc3339_seconds accepts impossible calendar dates and signed numeric fields, silently rolling over retention --before cutoffs and lease expiries",
+      "category": "Functional correctness and contracts",
+      "location": "src/server/sessions.rs:151-178 (parse_rfc3339_seconds), src/retention.rs:343-381 (parse_utc_nanos, normalize_cutoff), src/server/retention.rs:55-60 (validate)",
+      "evidence": "src/server/sessions.rs:151-178 checks length == 20 and punctuation positions, then parses year, hour, minute, and second as signed i64 (and month, day as u32) without checking bytes.is_ascii_digit() or lower bounds on hour/minute/second, and validates only !(1..=31).contains(&day) without checking days-in-month or leap years. Because Rust's str::parse accepts leading '+' and '-' signs, \"2026-01-01T-9:-9:-9Z\" parses with hour=-9, minute=-9, second=-9 (all <= 23/59/59) and \"2026-+1-+1T+1:+1:+1Z\" parses as 2026-01-01T01:01:01Z. Non-existent dates like \"2026-02-31T00:00:00Z\" or \"2026-04-31T00:00:00Z\" pass validation and days_from_civil(2026, 2, 31) silently computes the epoch of 2026-03-03T00:00:00Z. retention::normalize_cutoff (src/retention.rs:378) delegates exclusively to parse_rfc3339_seconds for both server (src/server/retention.rs:56) and local (src/service.rs:12350) --before cutoffs, and retention::parse_utc_nanos (src/retention.rs:360) evaluates message eligibility with the rolled-over epoch.",
+      "reproduction": "1. Request a server or local history retention preview with --before 2026-02-31T00:00:00Z (or 2026-04-31T00:00:00Z) in a channel containing resolved threads created on 2026-03-01 and 2026-03-02. 2. Observe that retention::normalize_cutoff accepts the invalid date instead of returning invalid_payload/invalid_request. 3. Observe that retention::evaluate compares message timestamps against days_from_civil(2026, 2, 31) = 2026-03-03T00:00:00Z, marking threads from 2026-03-01 and 2026-03-02 eligible for permanent retirement while reporting cutoff: \"2026-02-31T00:00:00Z\". 4. Similarly, pass \"2026-01-01T-9:-9:-9Z\" to parse_rfc3339_seconds or normalize_cutoff and observe Some(...) (shifted 9h 9m 9s earlier) instead of None.",
+      "root_cause": "parse_rfc3339_seconds relies on Rust integer parsing without digit-only validation, omits lower-bound checks on signed hour/minute/second fields, and checks only 1..=31 for day instead of the true month length for the given year.",
+      "impact": "An operator typo in a --before cutoff (such as 2026-02-30, 2026-02-31, or 2026-04-31) is silently accepted and rolled forward by 1 to 3 days into the next month, causing retention preview and trim execution to retire newer messages than intended while recording the impossible date string in preview/audit metadata. Malformed timestamps with signs in maintenance leases or stored fields are also misparsed instead of rejected.",
+      "recommendation": "In parse_rfc3339_seconds, verify all numeric positions (0..4, 5..7, 8..10, 11..13, 14..16, 17..19) satisfy b.is_ascii_digit(), parse hour/minute/second as u32 (or enforce 0..=23 / 0..=59), and validate day <= days_in_month(year, month) accounting for Gregorian leap years ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0).",
+      "tradeoffs": "Strict calendar and digit validation adds a few nanoseconds per parse and rejects only malformed or non-existent RFC 3339 dates that the server itself never emits.",
+      "verification": "Extend src/server/sessions.rs::parses_and_rejects_rfc3339_timestamps and src/retention.rs cutoff tests to assert None/InvalidPayload for \"2026-02-29T00:00:00Z\" (non-leap year), \"2026-02-31T00:00:00Z\", \"2026-04-31T00:00:00Z\", \"2026-01-01T-9:-9:-9Z\", \"2026-+1-+1T+1:+1:+1Z\", and Some(...) for valid leap day \"2024-02-29T00:00:00Z\" and \"2000-02-29T00:00:00Z\" while rejecting \"1900-02-29T00:00:00Z\".",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer BEGIN IMMEDIATE SQLite architecture with bounded queue (WRITER_QUEUE_CAPACITY=64), separate read-only pooled Readers (query_only=ON, WAL mode), and clean WAL TRUNCATE checkpoint on shutdown.",
+    "Strong schema migration validation in src/server/migrate.rs: forward-only transactional migrations with application_id/user_version checks and exhaustive validate_objects verification up through schema version 19.",
+    "Well-engineered resumable upload and download pipeline: per-upload RAII LockReservation prevents lock-map leaks on cancellation, atomic rename + directory fsync happens off the writer, partial index uploads_in_flight keeps check_quota O(in-flight), and open downloads enforce 16 MiB / 30 s auth rechecks and stalled-reader timeouts.",
+    "Live WebSocket stream (src/server/stream.rs) isolates per-org bounded broadcast queues, closes lagged consumers with 1013 instead of buffering unbounded memory, rechecks token/grant/membership before emitting hints, and splits ready frames into 100-channel chunks.",
+    "Consistent use of membership::can_take_work across messages, duties, coordination::grant, and transitions::target_active prevents disabled/removed org members or retired agents from receiving new work, duties, or roles."
+  ],
+  "coverage": [
+    {
+      "module": "3SM36-01",
+      "depth": "full",
+      "note": "Verified fixed in src/server/coordination.rs:1810-1830 and 1994-2006: both eligible_members and omitted.eligible_members join active org_memberships (om.state = 'active') and active channel_agents. Regression test coordination_view_excludes_disabled_org_members_from_eligible_members asserts disabled org members are excluded and omitted.eligible_members is 0."
+    },
+    {
+      "module": "3SM36-02",
+      "depth": "full",
+      "note": "Verified fixed in src/server/membership.rs:1093-1127: join_channel queries matching active membership by (channel_id, account_id, agent_name) across all active agents before refusing a new name, and replays via replay_membership. Regression test join_channel_replays_non_primary_active_agent_in_team_open_channel covers replay of a second active agent and refusal of an unowned third name."
+    },
+    {
+      "module": "ARCH36-001",
+      "depth": "full",
+      "note": "Verified fixed in src/server/schema/019_upload_published.sql, src/server/migrate.rs (SCHEMA_VERSION=19, validate_objects checks uploads.published_at and index uploads_in_flight), and src/server/uploads.rs (check_quota uses partial index predicate, insert_published_attachments sets published_at, reserve reset clears published_at=NULL). Backfill handles both live message_attachments and retired message_retirements; test check_quota_uses_uploads_in_flight_partial_index verifies EXPLAIN QUERY PLAN uses uploads_in_flight."
+    },
+    {
+      "module": "ARCH36-002",
+      "depth": "full",
+      "note": "Verified fixed in src/server/purge.rs:2574-2868: run_job checks DrainCache off the writer when unchanged (zero writer ops while leases/streams stay unchanged), yields immediately on active Drain or backup-held DeleteFiles so settle_jobs advances independent channels without head-of-line blocking, clears cache entries on completion/error/drain-clear, and clears the map when settle_jobs finishes. Test draining_purge_yields_immediately_and_caches_unchanged_drain exercises immediate yield and cached skip."
+    },
+    {
+      "module": "LC36B-001",
+      "depth": "full",
+      "note": "Verified fixed on the server side in src/server/retention.rs:193-249 and shared engine src/retention.rs:194-199: server retention query projects CASE WHEN kind = 'status' AND subject = 'blocked' THEN 1 ELSE 0 END into status_blocked and maps it to threads::STATUS_BLOCKED so derive_state classifies blocked threads accurately."
+    },
+    {
+      "module": "LC36B-002",
+      "depth": "full",
+      "note": "Verified fixed in src/retention.rs:278,343-376: is_at_or_after_cutoff compares (unix_seconds, nanos) via parse_utc_nanos and fails closed on unparseable timestamps. However, parse_utc_nanos delegates date parsing to sessions::parse_rfc3339_seconds, which has the separate calendar/sign validation defect reported as 3SM37-02."
+    },
+    {
+      "module": "OPS-11",
+      "depth": "full",
+      "note": "Verified fixed in src/server/migrate.rs:711-724: validate_objects checks events_work_transferred along with all other schema-18 indexes."
+    },
+    {
+      "module": "TESTA36-05",
+      "depth": "full",
+      "note": "Verified fixed in tests/server_messages.rs:936-948: an_events_page_marks_only_the_callers_notices_delivered asserts member_before.len() == 1 and admin_before.len() == 1 before all() checks."
+    },
+    {
+      "module": "TESTA36-06",
+      "depth": "full",
+      "note": "Verified fixed in tests/server_uploads.rs:1179-1186: revoked-device download test strictly asserts status == 401 and error.code == \"device_revoked\"."
+    },
+    {
+      "module": "src/server/messages.rs",
+      "depth": "full",
+      "note": "Read publish_with_hints, validate_input, load_thread, validate_evidence, receipt, request_digest, and routes/messages.rs end to end."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "full",
+      "note": "Read events_page, snapshot_page, own_agents, retention_revision, serialized size bounds, and routes/channels.rs handlers."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "full",
+      "note": "Read StreamHub, open stream caps, hint fan-out, handle_socket, recheck/socket_state, ready chunking, and slow-consumer lag handling."
+    },
+    {
+      "module": "src/server/events.rs",
+      "depth": "full",
+      "note": "Read append, append_in_transaction, rfc3339_utc, and civil_from_days."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "partial",
+      "note": "Read Writer setup, WriteRequest dispatch loop, Readers pool, WAL/query_only pragmas, and shutdown; did not read all WriterClient wrapper methods or unit tests."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "full",
+      "note": "Read create_session, heartbeat, end_session, close_session, attribution_for/attribution_as, status derivation, and parse_rfc3339_seconds (defect 3SM37-02 found)."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "full",
+      "note": "Read rename, assign, receipt_id, digest, replay_event, replay_assign, and routes/sessions.rs handlers (defect 3SM37-01 found)."
+    },
+    {
+      "module": "src/server/claims.rs",
+      "depth": "full",
+      "note": "Read claim, renew, release, record_effect, resolve_effect, mutation_receipt, and lease-end/supersede/revoke effect promotion helpers."
+    },
+    {
+      "module": "src/server/work.rs",
+      "depth": "full",
+      "note": "Read insert_root_question, is_open_to_others, and holder."
+    },
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "full",
+      "note": "Read request, release, grant, policy, lease, acknowledge, restore_vacancy, has_undelivered_notice, mark_notices_delivered, coordination_view_with, and routes/coordination.rs transaction wrapper."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "partial",
+      "note": "Read transfer commit, mark_expired, close_open_proposals, leave_preview, MEMBER_LEFT departure path, override_proposal, whole_result, reconcile_required_for_work, and read_state; skimmed helper parsing and unit tests."
+    },
+    {
+      "module": "src/server/duties.rs",
+      "depth": "full",
+      "note": "Read validate_name, folded, and create."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "partial",
+      "note": "Read reserve, check_quota, commit_chunk, discard, complete, cancel, insert_published_attachments, download_record, recheck_stream, UploadLocks, active_leases, sweep_plan, apply_sweep, and all of src/server/routes/uploads.rs."
+    },
+    {
+      "module": "src/server/roster.rs",
+      "depth": "full",
+      "note": "Read roster and roster_part."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Read entire module including admin transfer guard, effect barrier checks, work/duty unassignment, coordinator clearance, session/agent/membership revocation, and receipt storage."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "partial",
+      "note": "Read join_channel, list_channels, channel_membership, load_channel_access, can_take_work, caller_channel_agent, and replay_membership."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "partial",
+      "note": "Read preview, load_ticket, consume_ticket, and archive flow."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "partial",
+      "note": "Read step, drain_clear, drain_wait, pending_jobs, run_job, DrainCache, settle_jobs, worker, and draining_purge_yields_immediately_and_caches_unchanged_drain."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Read validate, load_input status_blocked projection, preview, trim_files_done, worker, and retirements_feed; also read shared src/retention.rs evaluation and timestamp parsing."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Read MIGRATIONS list, run, apply_one, validate, validate_objects (v1 through v19), schema/007_uploads.sql, schema/019_upload_published.sql, and src/server/check.rs."
+    },
+    {
+      "module": "src/threads.rs",
+      "depth": "partial",
+      "note": "Read constants, ThreadMessage, derive_state, derive_for, and validate_reply."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection and cross-module execution-path tracing across the read-only snapshot at /private/tmp/claude-501/s/619143845653/scratchpad/neon.",
+    "Read-only grep and Python script searches inside the snapshot to verify callers, SQL statements, schema objects, and regression tests.",
+    "JSON syntax and schema.json validation of this report file using python3."
+  ],
+  "limitations": [
+    "Per audit rules, could not compile, execute cargo test, run Postquay binaries, run integration/concurrency/load benchmarks, or execute database migration tests against live SQLite instances; all findings and verifications are derived from static code analysis of the read-only snapshot.",
+    "Did not audit domains outside the assigned server messaging scope (e.g., auth/crypto internals, web frontend UI, TUI, CLI installers, or deployment scripts) except where client callers (src/service.rs, src/workers.rs, src/retention.rs, src/threads.rs) directly interact with server messaging contracts."
+  ],
+  "release_blockers": []
+}

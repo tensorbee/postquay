@@ -1,0 +1,141 @@
+{
+  "summary": "Review of src/messages.rs and the non-test code of src/service.rs, with the earlier findings that concern them. The earlier fixes checked here are in place. One P3 finding remains: a send that is repeated while its first attempt is still running can end as failed although the server has the message.",
+  "findings": [
+    {
+      "id": "LC17-01",
+      "title": "Repeating a send while its first attempt is still running can record a delivered message as failed",
+      "category": "messaging integrity",
+      "location": "src/service.rs:18834-18882 (deliver_staged); src/service.rs:16344-16502 (DeferredKind::Publish); src/messages.rs:1116-1139 (mark_state)",
+      "evidence": "deliver_staged calls submit_publish whenever the outbox row is `queued`. It does not look at SyncRuntime::being_sent, although queue_discard (6762), channel_detach (8043) and resubmit (16692) do. The row stays `queued` while the first publish is in the worker, so a repetition puts a second PublishMessage job behind the first. When the first job ends in WorkerFailure::Uncertain the row becomes `uncertain`. The second job does not know that. publish_message starts with ensure_session(...)?; a session last seen more than SESSION_RENEW_AFTER (20 s) ago needs a heartbeat, and over a dead link that returns WorkerFailure::Unavailable before anything is posted. For a send without allow_queue the Publish arm then calls mark_state(..., \"failed\"). mark_state protects only `accepted`, so it turns `uncertain` into `failed` and sets payload to NULL. reconciliation_entries reads only `queued` and `uncertain` rows, so the receipt is never asked for again. A definitive refusal of the second job, for example 503 queue_full or a lapsed sign-in, takes the same path. The LC2-04 row rejected a race with the queue pass because one worker runs the jobs of a profile in order. Order does not help here: the later job's answer replaces the doubt that the earlier one left.",
+      "reproduction": "1. In a running remote channel with a connected profile, run a send without allow_queue and with operation ID X. The server commits it, but the link stops passing data before the answer arrives. The request hangs until the 30 s HTTP timeout. 2. Meanwhile the caller is ended (Ctrl-C or the time limit of an agent's tool) and repeats the same send with X, as docs/agents.md allows. The row is still `queued`, so a second publish job is queued. 3. The first job times out, its receipt lookup fails and the row becomes `uncertain`. 4. The second job must renew the session, which is older than 20 s, over the dead link and returns Unavailable. 5. The row is now `failed`. After the link returns, repeating X or asking for its receipt answers `failed`, although the server has the message. This was traced in the code and not run.",
+      "root_cause": "The decision to publish is taken from the stored state alone, which does not say that a publish of the same operation is already running. A failure of one attempt is then recorded as the outcome of the operation.",
+      "impact": "The sender is told for good that a delivered message failed, and its stored text is removed. Sending it again under a new operation ID delivers it twice. It needs a repetition during the first attempt and a link or server problem, and only sends without allow_queue are affected.",
+      "recommendation": "In deliver_staged, when the operation is in sync_runtime.being_sent, do not submit a second publish: return the existing retryable `being_sent` error. In addition, let the Publish arm record `failed` only if the row is not already `uncertain`, and leave an uncertain row to the receipt check.",
+      "tradeoffs": "A repetition during the first attempt gets an answer at once instead of waiting for the result, so the caller has to ask for the receipt. With the second guard, a late definitive refusal of a send that already timed out stays `uncertain` until the next queue pass settles it.",
+      "verification": "Add a service test: with a queued row whose operation is in being_sent, a repeated send submits no job and answers `being_sent`. Add a second one: resolve a Publish with WorkerFailure::Uncertain, then another Publish of the same operation (allow_queue false) with WorkerFailure::Unavailable; the row must still be `uncertain` with its payload.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "An accepted send is never set back to another state.",
+    "Discard, detach and resubmit are refused while a message is being sent.",
+    "Replay waits for the purge probe and the retirement feed of its channel.",
+    "A stopped worker can neither use nor replace the secret of a newer sign-in."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs",
+      "depth": "full",
+      "note": "All non-test code (lines 1-4098) read. Of its tests, only those of LC15-01 and LC15-02."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "All non-test code (lines 1-21353) gone through. The thin client request functions (about 1703-2850) were only skimmed. Lines 13607-21353 were read mostly as condensed output without comments and closing lines. Tests: only the ones named below."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read to follow calls: registry, sign-in and token handling, job loop, publish and its recovery, sessions."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Channel lookup and session validation only."
+    },
+    {
+      "module": "review-context/findings.md",
+      "depth": "partial",
+      "note": "Searched for the rows of this area; not read from start to end."
+    },
+    {
+      "module": "LC-003",
+      "depth": "partial",
+      "note": "Cause gone: an upload that loses its sign-in ends and is taken up again only when the profile can send. The test checks that the loss is noticed and that row, progress and file stay."
+    },
+    {
+      "module": "LC-004",
+      "depth": "partial",
+      "note": "Cause gone: checksums run on the file threads. The test covers the `attachment` command, not the evidence of a resolution."
+    },
+    {
+      "module": "LC-005",
+      "depth": "partial",
+      "note": "Cause gone: a timed-out publish becomes uncertain and a queue pass is due. The test checks both."
+    },
+    {
+      "module": "LC-006",
+      "depth": "partial",
+      "note": "Capacity is checked before a row changes or a job starts. No test of its own."
+    },
+    {
+      "module": "LC-008",
+      "depth": "partial",
+      "note": "The roster counts bindings by the local channel ID. No test of its own."
+    },
+    {
+      "module": "LC-010",
+      "depth": "partial",
+      "note": "The limit counts the uploads that are running. No test of its own."
+    },
+    {
+      "module": "LC-012",
+      "depth": "partial",
+      "note": "At the end of the loop, unanswered sends become uncertain and every waiting caller is answered. The named test was not read."
+    },
+    {
+      "module": "LC2-04",
+      "depth": "partial",
+      "note": "The fix is in place. Its reason for rejecting a race does not cover a repeated send, see LC17-01."
+    },
+    {
+      "module": "LC13-02",
+      "depth": "partial",
+      "note": "A stored resolution is answered before its evidence is checked. The test changes the file first, so it can fail."
+    },
+    {
+      "module": "LC14-02",
+      "depth": "partial",
+      "note": "may_wait lets a stored send through while offline and deliver_staged answers from the outbox. The test covers settled sends; a repetition with files has none."
+    },
+    {
+      "module": "LC15-01",
+      "depth": "partial",
+      "note": "A message of a local channel is refused with not_resubmittable. The test can fail."
+    },
+    {
+      "module": "LC15-02",
+      "depth": "partial",
+      "note": "accept_held updates a row that is there already. The test can fail."
+    },
+    {
+      "module": "LC16-01",
+      "depth": "partial",
+      "note": "transition_operator_command and TRANSITION_APPLY_FIELDS no longer list a lease or a number, so both are refused as unknown. No test of its own."
+    },
+    {
+      "module": "SC16-001",
+      "depth": "partial",
+      "note": "A StreamAuth event of an older sign-in is ignored, and a stopped worker reports Unavailable instead of a lost sign-in when it needs the stored secret. Its test was not read."
+    },
+    {
+      "module": "LC-007, LC-009, LC-011, LC15B-001, LC16B-001",
+      "depth": "not_read",
+      "note": "They belong to the files of the other half of this area."
+    }
+  ],
+  "checks_run": [
+    "Read-only shell commands (sed, grep, awk, ls) and file reads in the checkout",
+    "The report was parsed and its keys were compared with schema.json"
+  ],
+  "limitations": [
+    "Nothing was built, run or tested; LC17-01 is traced in the code only.",
+    "review-context/changes.diff was not read; evidence.md and coverage.md were seen in part.",
+    "Regression tests were read only where the coverage says so."
+  ],
+  "release_blockers": []
+}

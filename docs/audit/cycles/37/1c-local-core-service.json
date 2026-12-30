@@ -1,0 +1,193 @@
+{
+  "summary": "Independent read-only audit of src/service.rs lines 4219-12915 (PendingHydration, PendingWait, UnsettledHydrations, PendingUpload, PendingChecksums, start_hydration, dispatch_async, legacy adapter/import/cutover flows, remote_command dispatch, and history preview/apply/policy commands) and associated Cycle 36 and earlier fixes. Most prior fixes in this range (LC36C-01, LC36C-03, LC35C-01, LC35C-02, LC34C-01, LC33C-01, LC32C-01, LC31C-01, LC31B-01, LC29C-01, LC29C-02, LC28C-03, LC-003, LC-004, LC-006, LC-010, SYNC-001, SYNC-008, SYNC-010) are cleanly verified in code and tests. Two genuine incomplete fixes remain: (1) LC37C-001 (P2, incomplete LC36-01): login_complete runs collect_purge_checks after mutating the credential store without rollback, and runs resume_profile_channels outside upsert_signed_in's transaction and after profiles.insert(CONNECTED), so a DB error revokes the server token via CLI rollback while stranding the daemon in a signed-in/connected state with no worker and profile_exists blocking retries; (2) LC37C-002 (P3, incomplete LC36C-02): PendingUpload::fail collapses a journal read error from messages::waiting_upload with Ok(None), leaving UploadEnd::Settled instead of UploadEnd::Waiting and bypassing upload retry backoff.",
+  "findings": [
+    {
+      "id": "LC37C-001",
+      "title": "LC36-01 incomplete in login_complete: credential store mutation precedes collect_purge_checks and resume_profile_channels runs after committing profile state and ProfileRuntime",
+      "category": "reliability_and_recovery",
+      "location": "src/service.rs:8659-8719 (dispatch_async -> \"login_complete\")",
+      "evidence": "In dispatch_async(\"login_complete\"), workers.stop(&profile_id) runs at line 8659 and store.store(&reference, refresh_secret) writes the refresh token to the OS credential store at line 8660 before collect_purge_checks(journal, Some(&profile_id))? at line 8666. Unlike upsert_signed_in at lines 8680-8686 (which calls store.delete(&reference) on error), a failed collect_purge_checks returns Err immediately without rolling back the stored secret. Then profiles::upsert_signed_in commits desired_state='signed_in' and observed_state='connected' in its own SQLite transaction (src/profiles.rs:166-230), profiles.insert(...) sets in-memory ProfileRuntime status to CONNECTED (lines 8687-8700), and only afterwards does profiles::resume_profile_channels(...) run in a separate SQLite statement (lines 8703-8708) before workers.ensure, apply_purge_checks, sync_runtime.reconcile_due.insert, sign_ins increment, and preflight.remove (lines 8710-8730). Meanwhile src/cli/onboard.rs:344-350 assumes that any error from login_complete saved nothing and revokes the just-issued refresh_secret on the server via client::http::logout(&origin, refresh_secret).",
+      "reproduction": "1. Start a login via `postquay connect` (interactive/link flow where by_link is true in src/cli/onboard.rs:344-350) so login_preflight succeeds and login_complete is invoked.\n2. Case A (collect_purge_checks failure): inject a transient SQLite error (e.g., busy/locked or missing outbox table) during collect_purge_checks at src/service.rs:8666. store.store(&reference, refresh_secret) has already succeeded and is never deleted; workers.stop has already stopped any existing worker; CLI calls client::http::logout, leaving an orphaned/revoked secret in the credential store.\n3. Case B (resume_profile_channels failure): allow upsert_signed_in at line 8680 to commit, then inject a transient SQLite error on UPDATE channels inside profiles::resume_profile_channels at line 8703. login_complete returns an error envelope, so cli/onboard.rs:348 revokes the refresh token on the server. On the daemon, SQLite profiles is committed signed_in/connected, ProfileRuntime is CONNECTED, the keychain holds the now-revoked refresh token, no worker is running (workers.ensure was skipped after workers.stop), apply_purge_checks and reconcile_due were skipped, and any retry of `postquay connect` fails in login_preflight (src/service.rs:8517-8522) with profile_exists.",
+      "root_cause": "LC36-01 moved collect_purge_checks ahead of upsert_signed_in in login_complete, but left it after workers.stop and store.store (with no store.delete cleanup), and left resume_profile_channels as a separate fallible DB write after both upsert_signed_in committed and ProfileRuntime was mutated to CONNECTED.",
+      "impact": "A transient SQLite error during login_complete breaks the atomicity contract relied upon by cli/onboard.rs ('Nothing was saved, so end the credential the server just issued'): on a resume_profile_channels failure the server revokes the credential while the local daemon is left permanently believing the profile is signed in and connected without a running worker, skipping purge checks and queue reconciliation and rejecting subsequent connect attempts with profile_exists until the operator manually logs out or restarts.",
+      "recommendation": "1. Move `let purge_channels = collect_purge_checks(journal, Some(&profile_id))?;` before `workers.stop(&profile_id)` and `store.store(&reference, refresh_secret)` so a failed read has zero side effects.\n2. Execute `resume_profile_channels` inside `profiles::upsert_signed_in`'s single `BEGIN IMMEDIATE` transaction (before `commit()`) so both the profile upsert and channel unpause commit or roll back atomically before `profiles.insert(...)` mutates in-memory `ProfileRuntime`. If the combined transaction fails, `let _ = store.delete(&reference);` cleanly removes the secret (for a new profile, or avoids committing partial state on re-login) and no worker/runtime divergence occurs.",
+      "tradeoffs": "Minimal: adding one UPDATE channels statement to upsert_signed_in's existing BEGIN IMMEDIATE transaction keeps the transaction short (bounded by the profile's channels) and preserves exact schema and API contracts.",
+      "verification": "Add a unit test in src/service.rs exercising login_complete when (a) collect_purge_checks fails (asserting store does not contain the secret and ProfileRuntime is unchanged) and (b) resume_profile_channels fails (e.g., via a SQLite trigger raising ABORT on UPDATE channels, asserting login_complete rolls back the profiles row, deletes the credential, leaves ProfileRuntime unchanged, and allows a subsequent login_preflight to succeed).",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC37C-002",
+      "title": "LC36C-02 incomplete: PendingUpload::fail collapses waiting_upload journal errors with Ok(None), leaving UploadEnd::Settled and bypassing backoff",
+      "category": "reliability_and_recovery",
+      "location": "src/service.rs:5649-5662 (PendingUpload::fail)",
+      "evidence": "In PendingUpload::fail (lines 5649-5662), `if !matches!(messages::waiting_upload(journal.connection(), &self.channel_id, &self.agent_id, &self.operation_id), Ok(Some(_))) { return; }` returns early for both `Ok(None)` and `Err(_)` while `self.phase` has already been set to `UploadPhase::Done` and `self.end` remains its default `UploadEnd::Settled`. By contrast, every other journal call in PendingUpload—including `messages::waiting_upload` in `PendingUpload::poll` (lines 4755-4771, fixed in LC36C-02) and `messages::mark_state` immediately below in `PendingUpload::fail` (lines 5663-5675)—calls `self.wait_for_journal()` (`self.end = UploadEnd::Waiting`) on `Err(_)`. When `daemon_loop` (lines 917-919) removes the finished upload and calls `note_upload_end(sync_runtime, &upload)` (lines 5830-5845), `UploadEnd::Settled` removes `upload.operation_id` from `sync_runtime.upload_retry_at` and calls `sync_runtime.a_send_ended(&upload.profile_id)` instead of inserting `UPLOAD_COOLDOWN`.",
+      "reproduction": "1. Have a queued remote message with attachments whose PendingUpload triggers `self.fail(...)` (e.g., `FileFailure::Changed` in chunk read, `upload_digest_mismatch`, `invalid_attachment_name`, `attachment_quota_exceeded`, or exhausted non-consented retries).\n2. Inject a transient SQLite error on `messages::waiting_upload` inside `PendingUpload::fail` (e.g., busy/locked or unreadable `outbox` table).\n3. `PendingUpload::fail` returns with `self.phase = UploadPhase::Done` and `self.end = UploadEnd::Settled`, without updating `outbox` to `failed` or setting `UploadEnd::Waiting`.\n4. `note_upload_end` clears `upload_retry_at` for that `operation_id`, and on the very next `daemon_loop` tick `resume_uploads` sees the still-queued outbox row with no cooldown and immediately creates a new `PendingUpload`, repeating the failing remote RPC or local file read without `UPLOAD_COOLDOWN` backoff.",
+      "root_cause": "LC36C-02 fixed swallowed journal `Err(_)` in `PendingUpload::poll` (`waiting_upload`, `barrier_for`, `channel_running`, `queue_entry`), but missed the identical `!matches!(messages::waiting_upload(...), Ok(Some(_)))` pattern in `PendingUpload::fail`.",
+      "impact": "On a transient journal read error during upload failure handling, the daemon clears retry backoff, wakes profile queue reconciliation via `a_send_ended`, and immediately re-spawns and re-executes the failing upload on the next tick instead of backing off for `UPLOAD_COOLDOWN`.",
+      "recommendation": "Replace the `if !matches!(...)` guard in `PendingUpload::fail` (src/service.rs:5654-5662) with an explicit `match`: `Ok(Some(_)) => {}`, `Ok(None) => return`, `Err(_) => { self.wait_for_journal(); return; }`.",
+      "tradeoffs": "None; aligns `PendingUpload::fail` with `PendingUpload::poll` and the `mark_state` check immediately below it.",
+      "verification": "Add a unit test in `src/service.rs` that invokes `PendingUpload::fail` when `outbox` cannot be read (e.g., dropped or locked table) and asserts `upload.phase` is `UploadPhase::Done` and `upload.end == UploadEnd::Waiting` (so `note_upload_end` records `upload_retry_at`).",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All three deterministic cache final_path deletion sites in this range (PendingHydration::apply, start_hydration, finish_local_trim) now unlink synchronously before any competing DownloadAttachment finalize_cache can run (LC36C-01), while unique nonce-scoped quarantine files stay off the service thread.",
+    "Attachment verification and evidence checks (checksum, check_resolution_evidence, start_hydration) strictly separate missing/changed files from transient I/O errors (returning service_busy without marking rows corrupt) and keep SHA-256 hashing off the single-threaded daemon loop via PendingChecksums.",
+    "Legacy share stop/detach/freeze/rollback transitions share stop_legacy_share with a single SQLite transaction and automatic adapter restart-when-ready on DB commit failure, and active_imports consistently guards both PendingImport and PendingCutover against concurrent channel mutations.",
+    "PendingHydration settles verified/corrupt/failed outcomes inside BEGIN IMMEDIATE transactions checking m.evicted_at IS NULL and !channel_detached, preventing detached or retired messages from retaining cached files."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs (lines 4219-12915)",
+      "depth": "full",
+      "note": "Read in full across 11 sequential chunks covering PendingHydration, PendingWait, UnsettledHydrations, settle_hydration, PendingUpload, release_settled_uploads, resume_uploads, PendingChecksums, check_resolution_evidence, start_hydration, handle_request, needs_a_remote_slot, changes_the_server, keep_for_a_late_result, settle_unanswered, operations_being_sent, dispatch_async, legacy_* handlers, apply_legacy_events, PendingIngest, PendingImport, PendingCutover, wake_after_delivery, remote_command, channel_*_command, history_preview_command, history_apply_command, finish_local_trim, and history_policy_command."
+    },
+    {
+      "module": "src/service.rs (lines 1-4218, 12916-37623)",
+      "depth": "partial",
+      "note": "Not assigned to this pass; inspected only specific called helpers and Cycle 36 regression tests (lines 737-845, 904-990, 3211-3290, 13355-13420, 37155-37623) to trace execution paths and verify prior fixes."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Followed calls from lines 4219-12915: read resolve_channel, resolve_local_channel, resolve_legacy_channel, stop_legacy_channel (lines 135-230) and bind_resolved (lines 1010-1160)."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Followed calls from lines 4219-12915: read cutoff_from_age, take_by_id, start_local_trim, local_policy_set (lines 384-404, 1015-1265), and apply_local_rows (lines 1570-1665)."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Followed calls from login_complete: read upsert_signed_in (lines 165-230) and resume_profile_channels (lines 465-505)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Followed calls from PendingUpload: read pending_upload_operations (lines 865-915) and mark_state, mark_refused, mark_unanswered, waiting_upload (lines 1130-1255)."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Followed call from UnsettledHydrations/PendingHydration: read reset_hydration (lines 234-251)."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "partial",
+      "note": "Followed caller of login_complete: read lines 320-360 confirming CLI revokes refresh_secret via client::http::logout on any login_complete error."
+    },
+    {
+      "module": "src/legacy/import.rs",
+      "depth": "partial",
+      "note": "Followed build_plan has_more invariant from PendingImport::poll (lines 860-885)."
+    },
+    {
+      "module": "LC36C-01",
+      "depth": "full",
+      "note": "Verified fixed in PendingHydration::apply (src/service.rs:4315), start_hydration (src/service.rs:6322, 6462), and finish_local_trim (src/service.rs:12687): all deterministic final_path removals use synchronous std::fs::remove_file, while unique nonce quarantine paths remain off-thread. Regression test start_hydration_removes_corrupt_final_path_synchronously_before_download (line 37159) verifies synchronous unlink and absence of async FilePool::remove."
+    },
+    {
+      "module": "LC36C-02",
+      "depth": "full",
+      "note": "Partially fixed / incomplete (reported as LC37C-002): PendingUpload::poll (src/service.rs:4755-4847) now calls self.wait_for_journal() on Err(_) for waiting_upload, barrier_for, channel_running, and queue_entry, with regression test pending_upload_poll_backs_off_on_journal_error_instead_of_spinning (line 37535). However, PendingUpload::fail (src/service.rs:5649-5662) still collapses waiting_upload Err(_) with Ok(None), leaving UploadEnd::Settled instead of UploadEnd::Waiting."
+    },
+    {
+      "module": "LC36C-03",
+      "depth": "full",
+      "note": "Verified fixed in history_policy_command (src/service.rs:12735-12809): strict validation rejects malformed types and negative numbers for action, profile, older_than_seconds, interval_seconds, max_batch_threads, and max_batch_bytes (with local_policy_set enforcing positive bounds). Regression test history_policy_command_rejects_malformed_and_negative_parameters (line 37308) covers these inputs."
+    },
+    {
+      "module": "LC36-01",
+      "depth": "partial",
+      "note": "In-scope login_complete (src/service.rs:8659-8719) is incomplete (reported as LC37C-001): collect_purge_checks runs after workers.stop and store.store without credential cleanup on error, and resume_profile_channels runs after upsert_signed_in commits and ProfileRuntime is mutated to CONNECTED, violating cli/onboard.rs's rollback-by-logout assumption. set_profile_connected and reopen_profile lie outside lines 4219-12915."
+    },
+    {
+      "module": "LC35C-01",
+      "depth": "full",
+      "note": "Verified fixed in start_hydration (src/service.rs:6458-6468) and covered by start_hydration_removes_corrupt_final_path_synchronously_before_download (line 37159); remaining async remove sites completed in LC36C-01."
+    },
+    {
+      "module": "LC35C-02",
+      "depth": "full",
+      "note": "Verified fixed in apply_legacy_state_event (src/service.rs:9873-9908): both Event::Frozen and Event::Resumed match non-retired non-cutover rows whose channel has desired_state='running', updating idle rows left by a failed channel_start write."
+    },
+    {
+      "module": "LC34C-01",
+      "depth": "full",
+      "note": "Verified fixed in PendingCutover::stopped_error (src/service.rs:10725-10742): RollbackExport { active: false } informs the operator the channel stays frozen and needs no start."
+    },
+    {
+      "module": "LC33C-01",
+      "depth": "full",
+      "note": "Verified fixed: legacy_cutover_freeze (line 7834) and PendingCutover Validate/RollbackExport (line 10786) both use stop_legacy_share (lines 9665-9690), matching legacy_detach and channel_stop."
+    },
+    {
+      "module": "LC32C-01",
+      "depth": "full",
+      "note": "Verified fixed via stop_legacy_share (src/service.rs:9665-9690) restarting the adapter on DB failure and channel_start/apply_legacy_state_event (LC35C-02)."
+    },
+    {
+      "module": "LC31C-01",
+      "depth": "full",
+      "note": "Verified fixed: attachment_to_check, evidence_to_check, checksum (lines 5982-5990), check_resolution_evidence, and start_hydration return files_unread() (service_busy) on unreadable files without marking rows corrupt."
+    },
+    {
+      "module": "LC31B-01",
+      "depth": "full",
+      "note": "Verified fixed with LC31C-01, LC35C-01, and LC36C-01: unreadable files are not marked corrupt and corrupt cached files are removed synchronously only on retry before starting the new download."
+    },
+    {
+      "module": "LC29C-01",
+      "depth": "full",
+      "note": "Verified fixed in import_in_progress (src/service.rs:9540-9549): abandons any stale running batch in SQLite when channel_id is absent from active_imports."
+    },
+    {
+      "module": "LC28C-03",
+      "depth": "full",
+      "note": "Verified fixed with LC29C-02 and LC31C-01 in checksum, check_resolution_evidence, and start_hydration: only missing or digest/size-mismatched files are marked corrupt; transient stat/read errors return service_busy."
+    },
+    {
+      "module": "LC-003",
+      "depth": "full",
+      "note": "Verified fixed in PendingUpload::poll (lines 4747-4753, 4791-4795) and handle_failure (lines 5448-5451): ReauthRequired/Locked/MissingSecret end the upload cleanly and apply sign_in_lost in daemon_loop without busy-looping or respawning workers."
+    },
+    {
+      "module": "LC-004",
+      "depth": "full",
+      "note": "Verified fixed via PendingChecksums (lines 5872-5913), resolve (lines 9023-9034), and attachment (lines 9190-9202): checksum hashing runs asynchronously on FilePool."
+    },
+    {
+      "module": "LC-006",
+      "depth": "full",
+      "note": "Verified fixed in start_hydration (lines 6405-6425) and dispatch_async (lines 6864-6870): remote_full, imports_full, downloads_full, and cache dir preparation are checked before mutating DB rows or spawning jobs."
+    },
+    {
+      "module": "LC-010",
+      "depth": "full",
+      "note": "Verified fixed in resume_uploads (lines 5730-5806) and add_upload (lines 5818-5828) using active pending_uploads count against MAX_PENDING_ATTACHMENTS and per-profile MAX_PROFILE_UPLOADS."
+    },
+    {
+      "module": "SYNC-010",
+      "depth": "full",
+      "note": "Verified fixed in start_hydration (lines 6405-6425) and settle_hydration (lines 4560-4590): rows are not stranded on busy/prep errors and concurrent retirement/eviction or detach resets the row and synchronously removes the downloaded cache file."
+    }
+  ],
+  "checks_run": [
+    "Read-only static audit of src/service.rs lines 4219-12915 in full, plus targeted cross-module call tracing in src/bindings.rs, src/retention.rs, src/profiles.rs, src/messages.rs, src/attachments.rs, src/cli/onboard.rs, src/legacy/import.rs, and review-context/findings.md and evidence.md.",
+    "Schema validation of JSON report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Read-only snapshot audit: did not compile, run cargo test, run clippy, run live Postquay services, or execute runtime fault-injection/performance benchmarks.",
+    "Scope limited to src/service.rs lines 4219-12915 and direct callees/callers needed to trace execution paths; other ranges of src/service.rs and other modules are covered by peer specialist passes."
+  ],
+  "release_blockers": []
+}

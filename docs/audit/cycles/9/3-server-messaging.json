@@ -1,0 +1,310 @@
+{
+  "summary": "The server's messaging area is sound in what I read. Every earlier fix that I followed holds in the current code. One new minor defect: the coordination view and the takeover warning judge an agent by one chosen session, so an agent that works from a second or replaced computer is shown as offline. Reviewed by reading only.",
+  "findings": [
+    {
+      "id": "3SM9-01",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "title": "An agent that works from another computer than the one it joined from is listed as offline, and one older live session is overlooked by the takeover warning",
+      "category": "functional correctness",
+      "location": "src/server/coordination.rs:1788-1830 and session_status_for (2025-2056); src/server/transitions.rs has_open_session (761-792), used at 3180; src/server/coordination.rs latest_live_session (2331-2356)",
+      "evidence": "coordination_view_with reads m.device_id from channel_memberships and passes it to session_status_for, which selects only sessions WHERE s.device_id = that value and returns Offline when there is none. channel_memberships.device_id is written at create, join, redeem and by agents::assign only (grep for UPDATE channel_memberships). Neither create_session nor the replay branch of join_channel, redeem and create_channel (replay_membership) changes it. create_session accepts any connected computer of the agent's account, the unique index agent_sessions_active is per (channel, agent, device), the roster has one row per session, and docs/coordination.md describes the same agent running on two computers. The hostname and device_id of the entry are those of the joining computer as well. has_open_session has a related flaw: it looks at the one session that was started last (ORDER BY started_at DESC LIMIT 1) and ignores another that is still active; latest_live_session chooses in the same way.",
+      "reproduction": "By reading, not run. (1) Computer A of a person joins a team-open channel as agent 'sam'. Later the person connects computer B, joins with the same agent name (the join is answered as a replay with the same agent ID) and works there; A is switched off, or was revoked. B's session gets heartbeats. GET /v1/channels/{id}/coordination lists sam with session_status 'offline' and the hostname of A, while GET /v1/channels/{id}/roster shows sam active on B. (2) sam has an active session on A, and a later one on B that went stale because B sleeps. A takeover preview of sam's work carries the warning predecessor_unavailable although sam is active on A.",
+      "root_cause": "The status of an agent is derived from one session chosen by the computer that joined, or by the latest start, instead of from all open sessions of the agent.",
+      "impact": "The terminal app shows a working agent in red as offline in the list of eligible members and in the choice of a successor, and `agent coordination --json` tells agents the same. People and agents pass over a successor that is there, or believe that a holder is gone when they ask for its work. After a computer is replaced the wrong state lasts until the agent leaves or is assigned again. No data is lost, and consent and leases are still checked, so nothing moves wrongly.",
+      "recommendation": "Let one helper find the best open session of an agent in a channel: not ended or revoked, computer not revoked, newest last_seen. Use it for session_status, hostname and device_id in eligible_members (fall back to the membership's computer when there is none), in has_open_session, and in latest_live_session.",
+      "effort": "small",
+      "regression_risk": "low",
+      "tradeoffs": "device_id and hostname in eligible_members then name the computer in use rather than the one that joined. The snapshot of the terminal app reads only agent_id, agent_name and session_status from these entries.",
+      "verification": "A unit test in coordination.rs: join from computer A, create a session for the same agent from computer B of the same account, and expect 'active' and B's hostname in eligible_members. A test in transitions.rs: an active older session and a stale newer one give no predecessor_unavailable. Both should fail on the present code."
+    }
+  ],
+  "strengths": [
+    "Message, event and receipt are committed in one immediate transaction, and hints go out only after the commit.",
+    "Repeated operations are recognised by a digest, and a changed payload is refused.",
+    "Slow WebSocket and browser readers are bounded in memory and time, and recover from the durable log.",
+    "The server ends when its writer thread ends, so a supervisor can start it again.",
+    "Claims and role leases use counters that only grow, and a lapsed one is not revived."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/messages.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/claims.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/duties.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/roster.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/events.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/work.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/shutdown.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read only where named under an earlier id."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "partial",
+      "note": "Read: readers, writer start, request loop up to the claims and from the trim steps on, hint publishing, shutdown, WriterGuard, and most of the client. Not read: part of the request loop and of the repetitive try_* methods."
+    },
+    {
+      "module": "src/server/schema",
+      "depth": "partial",
+      "note": "001, 006 to 010 and 018 read; the indexes of the others only searched."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "partial",
+      "note": "Read except the last helpers; replay_membership read."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "partial",
+      "note": "The departure transaction read in full; the validation before it was not."
+    },
+    {
+      "module": "src/server/routes",
+      "depth": "partial",
+      "note": "uploads, messages, coordination and sessions read (non-test); channels, claims and transitions nearly complete. admin, invitations, lifecycle, org and retention not read."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "partial",
+      "note": "Only the live feed, for slow readers and stopping."
+    },
+    {
+      "module": "src/threads.rs",
+      "depth": "full",
+      "note": "Rules and their tests."
+    },
+    {
+      "module": "src/server/purge.rs, retention.rs, lifecycle.rs",
+      "depth": "not_read",
+      "note": "Only searched for spawn_blocking, hints and changes of memberships."
+    },
+    {
+      "module": "3SM4-01",
+      "depth": "full",
+      "note": "Cause gone: claims::claim and messages both decide through work::is_open_to_others. returned_work_is_open_to_everybody_but_its_requester checks the refusal while held, the refusal of the requester, and the recipient of a later clarification; it would fail on the old rule."
+    },
+    {
+      "module": "3SM6-01",
+      "depth": "full",
+      "note": "Cause gone: reply_recipient sends the requester's clarification to the present holder. who_holds_the_work_now_asks_back_and_is_asked covers the question and the earlier answer."
+    },
+    {
+      "module": "3SM7-02",
+      "depth": "full",
+      "note": "Cause gone: WriterGuard calls notify_one when the thread ends, also by panic, serve_async waits for writer.ended(), stops and returns writer_down. a_writer_that_ends_by_itself_is_noticed ends the thread with a panic. The exit of the whole server has no test that I saw."
+    },
+    {
+      "module": "3SM8-01",
+      "depth": "full",
+      "note": "Cause gone: with work returned and the author still able to take it, the clarification goes to the author; messages.rs computes author_left with can_take_work. Asserted in the test of reply_recipient."
+    },
+    {
+      "module": "3SM8-02",
+      "depth": "full",
+      "note": "Cause gone: an answer or ack to a message addressed to the requester returns to the requester. Asserted for the former and the present holder."
+    },
+    {
+      "module": "3SM8-03",
+      "depth": "full",
+      "note": "Cause gone: is_uuid takes only 36 characters. an_id_is_taken_only_as_the_tables_keep_it covers the forms without hyphens, in braces and as URN. Remaining uses of parse_str that I saw in routes of my area only precede lookups or a second check with is_uuid."
+    },
+    {
+      "module": "OPS-11",
+      "depth": "full",
+      "note": "validate_objects names events_work_transferred and the other indexes of schema 18."
+    },
+    {
+      "module": "WT-06",
+      "depth": "partial",
+      "note": "Readers are pooled, and streams have a limit for each account. Both named tests exist; not run."
+    },
+    {
+      "module": "PERF-03",
+      "depth": "partial",
+      "note": "The server part holds: requests and feeds borrow pooled readers, and the live feed asks once about a hidden channel. The web app's own reads were not checked."
+    },
+    {
+      "module": "CONC-04",
+      "depth": "partial",
+      "note": "The workers read through spawn_blocking; background tasks are in a JoinSet that is stopped before the writer. Workers searched, not read in full."
+    },
+    {
+      "module": "3SM2-01",
+      "depth": "full",
+      "note": "receipt_id separates the receipts of agent changes."
+    },
+    {
+      "module": "3SM2-03",
+      "depth": "full",
+      "note": "The upload state is read again under the lock."
+    },
+    {
+      "module": "3SM2-04",
+      "depth": "full",
+      "note": "end_claims_of_closed_sessions is in place."
+    },
+    {
+      "module": "3SM2-07",
+      "depth": "full",
+      "note": "Stop order in serve_async: feeds, requests, background work, readers, writer; the writer keeps at least 2 s."
+    },
+    {
+      "module": "3SM3-02",
+      "depth": "full",
+      "note": "A rename by someone who left is refused with MembershipRevoked."
+    },
+    {
+      "module": "3SM3-05",
+      "depth": "full",
+      "note": "require_heard and close_session are in place."
+    },
+    {
+      "module": "3SM4-04",
+      "depth": "full",
+      "note": "Each organisation has its own queue of hints."
+    },
+    {
+      "module": "3SM4-05",
+      "depth": "full",
+      "note": "settle keeps the upload lock until the writer has answered."
+    },
+    {
+      "module": "3SM5-01",
+      "depth": "full",
+      "note": "The chunk route reads the state again under the lock."
+    },
+    {
+      "module": "3SM5-06",
+      "depth": "full",
+      "note": "The roster tells when it is truncated, and the route passes it on."
+    },
+    {
+      "module": "3SM5-07",
+      "depth": "full",
+      "note": "The cursor uses saturating_add."
+    },
+    {
+      "module": "3SM6-02",
+      "depth": "full",
+      "note": "item_to_close is in place."
+    },
+    {
+      "module": "3SM6-03",
+      "depth": "full",
+      "note": "in_order is in place."
+    },
+    {
+      "module": "3SM7-03",
+      "depth": "full",
+      "note": "A clarification on returned work is open to everybody when its author cannot take it."
+    },
+    {
+      "module": "PQ-015",
+      "depth": "full",
+      "note": "Web downloads and the live feed check the browser session again."
+    },
+    {
+      "module": "PQ-052",
+      "depth": "full",
+      "note": "stage_is_over is asked under the lock."
+    },
+    {
+      "module": "PQ-053",
+      "depth": "full",
+      "note": "remove_unrecorded_blobs is in place."
+    },
+    {
+      "module": "PQ-057",
+      "depth": "full",
+      "note": "Create, join, redeem and assign publish members_changed after the commit."
+    }
+  ],
+  "checks_run": [
+    "Read-only shell commands (sed, grep, cat, wc) on the exported snapshot",
+    "Traced writes of channel_memberships.device_id and all callers of the session status helpers",
+    "Read the regression tests named for 3SM4-01, 3SM6-01, 3SM7-02, 3SM8-01, 3SM8-02 and 3SM8-03",
+    "Parsed this report and checked it against the fields of schema.json"
+  ],
+  "limitations": [
+    "Nothing was built or run: no tests, benchmark, server or network. The reproduction of 3SM9-01 comes from the code.",
+    "Of the earlier findings already marked independently verified, only those listed in coverage were looked at again.",
+    "Purge, retention and lifecycle were only searched, and parts of db.rs, membership.rs and some routes were not read; see coverage.",
+    "Performance and behaviour under load were judged from the code only."
+  ],
+  "release_blockers": []
+}

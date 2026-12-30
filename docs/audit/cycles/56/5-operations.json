@@ -1,0 +1,113 @@
+{
+  "summary": "Independent read-only Round 56 specialist audit of Postquay operations and supply chain (5-operations) against /tmp/pq-audit/neon. Audited backup/restore, self-update/rollback/uninstall, release verification, doctor diagnostics, login supervision, legacy share/import/cutover/rollback-export, server --check-config and schema validation, packaging/install.sh, deploy templates/scripts, release/verify/workflow scripts, GitHub Actions workflows, Cargo/npm lockfiles, and release docs. All prior OPS/BUILD/TEST fixes in review-context/findings.md (OPS-01 through OPS-12, BUILD-01, TEST-01, and Cycle 6-50 OPS fixes including C37-OPS-003/004, C38-OPS-001, C39-OPS-001..003, C40-OPS-002, C42-OPS-001..002, C43-OPS-001, C44-OPS-001, C45-OPS-001, C46-OPS-001..002, C48-OPS-001..002, C49-OPS-001..002, C50-OPS-001) were verified in code with zero regressions. One confirmed P2 recovery defect (C56-OPS-001) was found in self_update_command (src/cli.rs:4377-4421): running `postquay self update` or `postquay self update --json` without `--yes` runs read-only network `self_update::update_check()` before `self_update::update()`, which never inspects `updates/pending.json` and short-circuits with exit 0 (`\"current; no changes\"`) whenever `install.json` matches the remote manifest, bypassing `recover_pending_locked()` after an interrupted rollback from `stable`, an update interrupted after `update_install_record`, or when the release host is offline during local staged recovery.",
+  "findings": [
+    {
+      "id": "C56-OPS-001",
+      "title": "`postquay self update` without `--yes` bypasses pending update/rollback recovery when `install.json` matches remote `stable` or when the release host is unreachable",
+      "category": "reliability_and_recovery",
+      "location": "src/cli.rs:4377-4421 (`self_update_command`); src/self_update.rs:1862-1903 (`update_check`), 1908-1965 (`update`), 2780-2795 (`still_in_place`/`still_running`), 2954-2975 (`finish_replacement`), 3212-3365 (`rollback`)",
+      "evidence": "In `src/cli.rs:4377-4399`, `self_update_command` executes `if !yes { match self_update::update_check(&options) { Ok(report) if report.current => { ... return ExitCode::SUCCESS; } ... } }` before calling `self_update::update(&options)` at line 4422. `self_update::update_check` (`src/self_update.rs:1862-1903`) is read-only and network-bound: it reads `install.json` (`line 1864`), fetches the remote manifest (`line 1866`), and computes `current = record.release_version == manifest.version && record.release_seq == manifest.release_seq` (`line 1885`) without ever reading `updates/pending.json` or calling `recover_pending_locked()`. In contrast, `self_update::update` (`src/self_update.rs:1918-1923`) acquires `updates/update.lock`, calls `recover_pending_locked(&root, &state_dir, true)?`, and re-reads `install.json`, and `self_update::rollback_preview` (`src/self_update.rs:3023-3028`, called by `self_rollback_command` at `src/cli.rs:4451`) similarly settles `recover_pending_locked()` before computing its preview. Two real crash/interruption states leave `install.json` matching remote `stable` while `updates/pending.json` is non-terminal: (1) an interrupted `self rollback` from `stable` (`src/self_update.rs:3212-3365` switches `<root>/current` to `previous` or enters `PHASE_ROLLBACK_ABORTING` before `record_rollback` updates `install.json`), and (2) a `self update` interrupted between `update_install_record()` (`src/self_update.rs:2957`) and `write_pending(PHASE_COMMITTED)` / `cleanup_staging` / `remove_old_releases` (`src/self_update.rs:2967-2973`). Additionally, `still_in_place` (`src/self_update.rs:2784`) and `still_running` (`src/self_update.rs:2792`) explicitly instruct operators to `run \\`postquay self update\\` again`, yet without `--yes` the pre-check fails with `download_failed` if the release mirror is temporarily unreachable before `recover_pending_locked()` can run local staged recovery.",
+      "reproduction": "1. Install release 0.1.0 (seq 1) and update to `stable` release 0.1.1 (seq 2) with the local daemon running. 2. Interrupt `self rollback` after `restore_current(&root, \"0.1.0\")` (leaving `<root>/current -> releases/0.1.0`, `install.json` at `0.1.1` seq 2, `updates/pending.json` at `phase = \"requested\"` with `prior_service_state = \"running\"` or `phase = \"rollback_aborting\"`, and the daemon stopped/paused) — or interrupt `self update` between `update_install_record()` and `write_pending(PHASE_COMMITTED)` (leaving `install.json` at `0.1.1` seq 2 and `updates/pending.json` at `phase = \"health_checked\"`). 3. Run `postquay self update` (interactive, without `--yes`) or `postquay self update --json` (without `--yes`). 4. Observe `self_update::update_check()` returns `report.current == true` and `self_update_command` exits 0 printing `\"postquay 0.1.1 is current; no changes.\"` (or JSON `\"outcome\":\"current\",\"installed\":false`) without invoking `recover_pending_locked()`, leaving `updates/pending.json` open, `<root>/current` diverged from `install.json`, and the daemon stopped/paused. 5. Similarly, stage an interrupted update in `PHASE_REPLACED`, make the `base_url` mirror unreachable, and run `postquay self update` (without `--yes`): `update_check` fails with `download_failed` before local recovery runs.",
+      "root_cause": "`self_update_command` reuses the read-only, network-dependent `self_update::update_check()` helper as its pre-confirmation gate when `--yes` is absent, assuming `install.json == remote manifest` implies no pending recovery work and assuming remote metadata must be fetched before settling an existing local `updates/pending.json` journal.",
+      "impact": "An operator following normal interactive `postquay self update` (or the exact `run \\`postquay self update\\` again` recovery instruction in `still_in_place`/`still_running`) or scripted `postquay self update --json` gets a false exit-0 `\"current; no changes\"` response after a cut-off rollback from `stable` or a late-stage interrupted update, leaving `<root>/current` diverged from `install.json`/`updates/state.json`, `updates/pending.json` non-terminal (`doctor` `update_unfinished`), staging/old releases uncleaned, and the local daemon stopped or paused. Local staged recovery also fails unnecessarily when the release mirror is temporarily offline.",
+      "recommendation": "Align `self_update_command` (`!yes`) with `self_rollback_command`/`rollback_preview`: before calling `update_check` in the `!yes` path (or via a dedicated `self_update::recover_pending()` helper called under `updates/update.lock` when a non-terminal `updates/pending.json` exists), settle any open `updates/pending.json` journal first (or refuse to short-circuit as `current` and delegate to `self_update::update` whenever a non-terminal `pending.json` is present), and include any `report.recovered` summary in both JSON and human `outcome == \"current\"` output (`src/cli.rs:4432-4445`). Keep `postquay self update --check` strictly read-only.",
+      "tradeoffs": "Settling an already-in-progress `updates/pending.json` before prompting for a new update matches `self_rollback_command`'s existing `rollback_preview()` contract (`src/self_update.rs:3023-3028`) and S11-R12 restart-journal recovery; it performs local recovery mutations on `self update` (never on `self update --check`) without installing any unconfirmed newer release.",
+      "verification": "Add integration tests in `tests/self_update.rs`: (1) create a cut-off rollback (`PHASE_REQUESTED` with `prior_service_state = \"running\"` and `PHASE_ROLLBACK_ABORTING`) from the current `stable` release, invoke `postquay self update --json` (without `--yes`), and assert recovery completes (`updates/pending.json` removed/terminal, `install.json`/`updates/state.json` match `<root>/current`, daemon restored and unpaused); (2) create a `PHASE_HEALTH_CHECKED` crash after `update_install_record`, invoke `postquay self update --json` without `--yes`, and assert `pending.json` transitions to `committed` and staging is cleaned; (3) assert `postquay self update --check` remains strictly read-only and never modifies `updates/pending.json`.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Cryptographic release verification (`src/release.rs`) uses `ssh-key` Ed25519 verification in-process without shelling out to `ssh-keygen`, enforces strict RFC 3339 timestamps, key validity windows (`not_before`/`not_after`), expiry, revocation, monotonic `rotation_seq`, replay floor (`last_release_seq`), and re-verifies staged archives from disk before extraction.",
+    "Backup and restore (`src/backup.rs`) enforce private 0700/0600 permissions, exclusive `.backup.lock` and expiring `maintenance/lease-<id>.json` coordination (throttled to 60 s renewals with a 30 s Busy/Locked bound), streaming SHA-256 verification of both ciphertext and plaintext, optional `age` encryption without leaking key material, independent deletion-log enforcement, and transactional session/claim/lease cleanup on restore.",
+    "Hardened deployment and packaging (`packaging/install.sh`, `deploy/provision.sh`, `deploy/postquay.service`, `deploy/Caddyfile.template`, `deploy/firewall.nft`, `src/server/check.rs`): candidate binary validation via `serve --check-config` before replacement, preserved `server.toml` settings across upgrades, symlink/overlap-hardened uninstall and fallback-uninstall guards, and URI/header-redacted Caddy logs.",
+    "Supply chain hygiene (`.github/workflows/preview.yml`, `.github/workflows/release.yml`, `deny.toml`, `scripts/release.py`, `scripts/verify.py`): all GitHub Actions pinned by commit SHA, manylinux container images pinned by `@sha256` digest, `rustup-init` and `cargo-deny` verified by SHA-256, `RUST_VERSION` pinned to `1.98.1`, `SOURCE_DATE_EPOCH` set for deterministic tarballs, and release builds gated on the full `preview.yml` suite including `cargo deny` and `web/dist` parity."
+  ],
+  "coverage": [
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-4800) and Cycle 37-48 regression tests (lines 5400-5938). Verified OPS-02 (`doctor_check_bounds` at lines 4004-4041 parses `data.*`, checks `ok`, `protocol_major`, `schema_version`, and non-empty `checks` with no `fail`), OPS-03 (`update` at lines 1923-1953 verifies metadata/rotation before the `current` no-op return), OPS-04 (`login_executable` at lines 134-139 returns `<root>/current/postquay`), OPS-07 (`rollback` at lines 3145-3152 re-reads `install.json` and `updates/state.json` after `recover_pending_locked`), C37-OPS-003 (line 2862 gates `restart_prior_service` on `went_back.is_ok()`), C37-OPS-004 & C38-OPS-001 (lines 2245-2361, 3269, 3290-3385 use `restore_current`, health-check before `record_rollback`, `PHASE_ROLLBACK_ABORTING`, `abort_rollback`, and `records_match_version`), C39-OPS-001..003, C40-OPS-002, C42-OPS-001..002, C43-OPS-001, C44-OPS-001, C45-OPS-001, C46-OPS-001..002 (`path_under_root`, `symlink_under`, `aborted_and_restarted`), and C48-OPS-002 (`purge_paths_overlap`, multi-root `uninstall_for_install`). Identified C56-OPS-001 in interaction with `src/cli.rs::self_update_command`."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read all 1,038 lines. Verified Ed25519 signature verification via `ssh-key`, trust store parsing, rotation sequence/revocation enforcement, replay floor check, expiry/window validation, and archive size/SHA-256 verification."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2700). Verified OPS-08 (`BUSY_LIMIT = 30s`, `LEASE_RENEW_SECONDS = 60s` at lines 64-66, 605-621, 938-958), `.backup.lock` mutual exclusion, maintenance lease lifecycle, `age` encryption/decryption subprocess isolation, independent deletion-log enforcement, revocation replay, and session/claim/coordinator-lease termination on restore."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read all 1,542 lines. Verified OPS-01 (`check_install_and_updates` at lines 298-305, 354 reads `install.json`, `updates/state.json`, and `updates/pending.json` from `self_update::managed_install_root()` rather than `state_dir`), read-only journal header/integrity inspection, and content-free bundle output."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read all 1,160 lines. Verified OPS-04 (lines 72-73 Linux and 173-174 macOS resolve executable via `self_update::login_executable(&exe)`) and C48-OPS-002 (`uninstall_for_install` checks exact managed binary paths across all canonical/lexical roots)."
+    },
+    {
+      "module": "src/server/check.rs & src/server/migrate.rs & src/server/fs.rs",
+      "depth": "partial",
+      "note": "Read `src/server/check.rs` in full (575 lines), `src/server/migrate.rs` lines 600-900 (`validate_objects`), and `src/server/fs.rs` lines 1-350. Verified OPS-09 (`check.rs:113, 152, 159, 173, 198, 207` use `migrate::SCHEMA_VERSION` = 30) and OPS-11 (`migrate.rs:721-829` validates `events_work_transferred` and all schema objects through schema 30)."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "full",
+      "note": "Read all production code across `mod.rs` (18 lines), `protocol.rs` (590 lines), `writer.rs` (336 lines), `share.rs` (353 lines), `inventory.rs` (lines 1-800), `adapter.rs` (lines 1-3200), `cutover.rs` (lines 1-2600), and `import.rs` (lines 1-1600). Verified OPS-05 (`adapter.rs:1018-1024, 1897-1904` `peer_role` maps OWNER<->INFRA for STATUS recipients), read-only share verification, reparse/symlink rejection, parent-first Kahn ordering, idempotency/conflict preservation, and staging verification on rollback export."
+    },
+    {
+      "module": "src/cli.rs & src/service.rs",
+      "depth": "partial",
+      "note": "Read `src/cli.rs` lines 1-5200 (routing, `self_update_command`, `self_rollback_command`, `doctor_command`, `uninstall_command`, `backup_command`, `service_command`, `legacy_command`) and `src/service.rs` lines 1-800 (`run_foreground`, `lock_after_a_stop`, `recover_pending_before_start`, `is_superseded`, `continue_as_current`, `run_daemon` startup). Found C56-OPS-001 at `src/cli.rs:4377-4421`."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read all 1,567 lines. Verified OPS-06 (`preserve_path_edit` at line 871, `check_release_order` at lines 595-626, `BASE_URL` validation at lines 1423-1425), OPS-10 (`DEFAULT_BASE_URL` at line 15), C46-OPS-001 (`remove_owned_login_unit` canonical+lexical matching), C49-OPS-001 (`canonical_path`/`path_contains_or_equals` in `require_purge_consent`), and C49-OPS-002/C50-OPS-001 (`check_fallback_uninstall`, `parse_managed_current_target`, `is_managed_bin_target`, pre-delegation checks in `do_uninstall`)."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Read `provision.sh` (299 lines), `pilot-check.sh` (264 lines), `Caddyfile.template` (83 lines), `postquay.service` (41 lines), `server.toml.template` (35 lines), `firewall.nft` (55 lines), `rollback.md` (111 lines), and `README.md` (278 lines). Verified OPS-09 (`pilot-check.sh:31, 52` defaults `EXPECTED_SCHEMA=\"30\"`), candidate binary `--check-config` gating before install, `server.toml` preservation, and documented restore/deletion-log procedures."
+    },
+    {
+      "module": "scripts/ & .github/workflows/ & build.rs",
+      "depth": "full",
+      "note": "Read `build.rs` (10 lines), `scripts/verify.py` (72 lines), `scripts/release.py` (526 lines), `scripts/host_pilot.py` (578 lines), `scripts/sync_agent_skills.py` (223 lines), `scripts/sprint_workflow.py` (241 lines), `.github/workflows/preview.yml` (128 lines), and `.github/workflows/release.yml` (215 lines). Verified OPS-10, BUILD-01, C6-OPS-003, and TEST-01 (`verify.py` runs `npm test` and checks `web/dist` byte parity; workflows pin actions by SHA, images by digest, `RUST_VERSION: '1.98.1'`, `rustup-init`/`cargo-deny` by SHA-256, set `SOURCE_DATE_EPOCH` and `safe.directory`, and gate `release.yml` on `preview.yml`)."
+    },
+    {
+      "module": "Cargo.toml & Cargo.lock & deny.toml & web/package.json & web/package-lock.json",
+      "depth": "partial",
+      "note": "Read `Cargo.toml` (88 lines), `deny.toml` (30 lines), `Cargo.lock` (all 3,723 lines), `web/package.json` (38 lines), and `web/package-lock.json` (lines 1-300 skimmed). Verified OPS-12 (`tungstenite` deduplicated to single 0.29.0; `keyring` uses `async-secret-service`/`crypto-rust`/`tokio` on Linux so `libdbus-sys` is not compiled into Linux builds; `deny.toml` allow-lists vetted licenses and documents ignored `keyring`/`zbus` advisories RUSTSEC-2026-0370..0372 and RUSTSEC-2026-0724). All Rust packages resolve from `crates.io-index` with SHA-256 checksums."
+    },
+    {
+      "module": "docs/publishing.md & docs/release/ & docs/installation.md & docs/hld/17-keys-and-web-app.md & tests/deploy.rs & tests/test_release.py & tests/self_update.rs",
+      "depth": "partial",
+      "note": "Read `docs/publishing.md`, `docs/release/RELEASE_CANDIDATE.md`, `docs/release/RELEASE_DECISION.md`, `docs/installation.md`, `docs/hld/17-keys-and-web-app.md`, `tests/deploy.rs`, `tests/test_release.py`, and `tests/self_update.rs` (lines 1-280, 1000-2111). Verified C48-OPS-001/BUILD-01 schema 30 / local schema 21 parity across docs and test assertions."
+    },
+    {
+      "module": "review-context/",
+      "depth": "partial",
+      "note": "Read `findings.md` (full, 1,835 lines), `evidence.md` (full), `baseline.md` (full), `coverage.md` (full), and `changes.diff` (lines 1-1600)."
+    }
+  ],
+  "checks_run": [
+    "Static read-only source, configuration, workflow, script, documentation, and lockfile audit inside /tmp/pq-audit/neon only (no commands, builds, tests, linters, or vulnerability scanners executed per strictly read-only sandbox rules)."
+  ],
+  "limitations": [
+    "Strictly read-only offline audit: could not execute `cargo test`, `cargo clippy`, `cargo deny check`, `cargo audit`, `npm audit`, `shellcheck`, `caddy validate`, `systemd-analyze verify`, `scripts/verify.py`, or live install/update/rollback/backup drills.",
+    "`web/package-lock.json` was skimmed (lines 1-300 of 4,564) rather than read line-by-line, and no live CVE/advisory database lookup was possible offline.",
+    "Non-Linux targets (macOS arm64 post-Cycle-40, Intel Mac, Windows cross-lint), GitHub Actions workflow runs (`C6-OPS-003`, `TESTB33-001`, `TESTB35-001`), live DigitalOcean pilot (`S5-O1`), real legacy share layout (`S10-O1`), and production signing key ceremony (`S11-O3`) could not be verified dynamically in this sandbox."
+  ],
+  "release_blockers": [
+    "External operational release gates documented in `docs/release/RELEASE_DECISION.md` and `review-context/evidence.md` remain unexecuted on this host: live DigitalOcean Droplet pilot and restore drill (`S5-O1`), production signing key ceremony and public HTTPS release hosting (`S11-O3`), post-Cycle-40 macOS arm64 / Intel Mac CI runs (`S11-O4`) and Windows cross-lint (`S11-O1`), real legacy share layout verification (`S10-O1`), and GitHub Actions workflow verification (`C6-OPS-003`).",
+    "No P0/P1 defects were found in `5-operations`; C56-OPS-001 is a P2 recovery defect recommended for fix before release."
+  ]
+}

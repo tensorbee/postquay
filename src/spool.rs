@@ -13,7 +13,6 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use uuid::Uuid;
 
 pub const SPOOL_DIR: &str = "spool";
@@ -22,7 +21,6 @@ pub const MAX_FILE_BYTES: u64 = crate::contract::ATTACHMENT_BYTES;
 pub const MAX_MESSAGE_BYTES: u64 = crate::contract::MESSAGE_BYTES;
 pub const MAX_MESSAGE_FILES: usize = crate::contract::ATTACHMENTS_MAX;
 pub const MAX_SCOPE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-pub const DEFAULT_SWEEP_GRACE: Duration = Duration::from_secs(300);
 
 /// One inspected source ready for quota reservation. Inspection is stat-only,
 /// so the digest is only known after the copy; a reservation carries the size.
@@ -258,8 +256,9 @@ pub fn pending_ids(connection: &Connection, ids: &[String]) -> Vec<String> {
     pending
 }
 
-/// Staged rows that no live outbox row, held draft or local message attachment
-/// references. They are the only reclaimable spool files (S5-R4).
+/// Staged rows that no live outbox row, held draft, quarantined send or local
+/// message attachment references. They are the only reclaimable spool files (S5-R4).
+/// A message that ended while it was on its way may be held without its text.
 pub fn unreferenced_staged(connection: &Connection) -> Result<Vec<String>, ErrorBody> {
     let mut statement = connection
         .prepare(
@@ -277,11 +276,18 @@ pub fn unreferenced_staged(connection: &Connection) -> Result<Vec<String>, Error
                AND NOT EXISTS (
                    SELECT 1 FROM held_drafts h
                    WHERE EXISTS (
-                       SELECT 1 FROM json_each(h.payload, '$.staged_files') e
+                       SELECT 1 FROM json_each(
+                           CASE WHEN json_valid(h.payload) THEN h.payload ELSE '{}' END,
+                           '$.staged_files') e
                        WHERE json_extract(e.value, '$.spool_id') = s.spool_id))
                AND NOT EXISTS (
                    SELECT 1 FROM upload_progress up
                    WHERE up.spool_id = s.spool_id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM sync_quarantine q
+                   WHERE EXISTS (
+                       SELECT 1 FROM json_each(q.staged_files) e
+                       WHERE json_extract(e.value, '$.spool_id') = s.spool_id))
              ORDER BY s.spool_id",
         )
         .map_err(|_| journal_error())?;
@@ -292,35 +298,49 @@ pub fn unreferenced_staged(connection: &Connection) -> Result<Vec<String>, Error
         .map_err(|_| journal_error())
 }
 
-/// Pending rows older than the startup grace: a crash mid-copy or mid-reserve.
-pub fn expired_pending(connection: &Connection, grace: Duration) -> Result<Vec<String>, ErrorBody> {
-    let mut statement = connection
-        .prepare(
-            "SELECT spool_id FROM spool_files
-             WHERE state = 'pending'
-               AND created_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)
-             ORDER BY spool_id",
-        )
-        .map_err(|_| journal_error())?;
-    let offset = format!("-{} seconds", grace.as_secs());
-    let rows = statement
-        .query_map(params![offset], |row| row.get::<_, String>(0))
-        .map_err(|_| journal_error())?;
-    rows.collect::<Result<Vec<_>, _>>()
+/// Copies that were not finished. Only at the start does no copy of this service
+/// own one.
+fn interrupted(connection: &Connection) -> Result<Vec<String>, ErrorBody> {
+    connection
+        .prepare("SELECT spool_id FROM spool_files WHERE state = 'pending' ORDER BY spool_id")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        })
         .map_err(|_| journal_error())
 }
 
-/// Delete a spool row and its file on the file pool. The file is only removed
-/// after the rows commit, so a journal failure can never leave a referenced row
-/// pointing at a deleted file; the startup sweep reclaims leftovers.
-pub fn release(connection: &Connection, pool: &FilePool, spool: &Spool, ids: &[String]) {
-    if delete_rows(connection, ids).is_err() {
-        return;
+/// Delete a spool row and its file on the file pool. The row deletes are
+/// wrapped in a `SAVEPOINT` so a transient SQLite failure rolls back atomically
+/// and returns `Err`, preventing callers from clearing `upload_progress` or
+/// unlinking files ahead of committed DB cleanup (SC44-002).
+pub fn release(
+    connection: &Connection,
+    pool: &FilePool,
+    spool: &Spool,
+    ids: &[String],
+) -> Result<(), ErrorBody> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    connection
+        .execute_batch("SAVEPOINT spool_release")
+        .map_err(|_| journal_error())?;
+    if delete_rows(connection, ids).is_err()
+        || connection
+            .execute_batch("RELEASE SAVEPOINT spool_release")
+            .is_err()
+    {
+        let _ = connection
+            .execute_batch("ROLLBACK TO SAVEPOINT spool_release; RELEASE SAVEPOINT spool_release");
+        return Err(journal_error());
     }
     for spool_id in ids {
         pool.remove(&spool.file_path(spool_id));
         pool.remove(&spool.temp_path(spool_id));
     }
+    Ok(())
 }
 
 /// Delete every unreferenced staged row and its file, on the file pool.
@@ -328,27 +348,28 @@ pub fn reclaim(connection: &Connection, pool: &FilePool, spool: &Spool) -> Vec<S
     let Ok(ids) = unreferenced_staged(connection) else {
         return Vec::new();
     };
-    release(connection, pool, spool, &ids);
+    if release(connection, pool, spool, &ids).is_err() {
+        return Vec::new();
+    }
     ids
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SweepReport {
     pub temp_files: usize,
-    pub expired_pending: usize,
+    pub interrupted: usize,
     pub unreferenced_staged: usize,
     pub orphan_files: usize,
 }
 
 /// Remove interrupted staging on service start. Temp files are always
-/// discarded, pending rows older than `grace` are removed with their files, and
+/// discarded, pending rows are removed with their files, and
 /// staged rows with no live reference are removed with their files.
 pub fn sweep(
     connection: &Connection,
     pool: &FilePool,
     ops: &dyn FileOps,
     spool: &Spool,
-    grace: Duration,
 ) -> Result<SweepReport, ErrorBody> {
     let mut report = SweepReport::default();
 
@@ -359,26 +380,24 @@ pub fn sweep(
         }
     }
 
-    let expired = expired_pending(connection, grace)?;
-    if !expired.is_empty() {
-        report.expired_pending = expired.len();
-        release(connection, pool, spool, &expired);
+    let expired = interrupted(connection)?;
+    if !expired.is_empty() && release(connection, pool, spool, &expired).is_ok() {
+        report.interrupted = expired.len();
     }
 
     let unreferenced = unreferenced_staged(connection)?;
-    if !unreferenced.is_empty() {
+    if !unreferenced.is_empty() && release(connection, pool, spool, &unreferenced).is_ok() {
         report.unreferenced_staged = unreferenced.len();
-        release(connection, pool, spool, &unreferenced);
     }
 
-    let known: Vec<String> = {
+    let known: std::collections::HashSet<String> = {
         let mut statement = connection
             .prepare("SELECT spool_id FROM spool_files")
             .map_err(|_| journal_error())?;
         let rows = statement
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|_| journal_error())?;
-        rows.collect::<Result<Vec<_>, _>>()
+        rows.collect::<Result<std::collections::HashSet<_>, _>>()
             .map_err(|_| journal_error())?
     };
     if let Ok(paths) = ops.list(spool.root()) {
@@ -389,7 +408,7 @@ pub fn sweep(
             if name == TMP_DIR {
                 continue;
             }
-            if !known.iter().any(|known| known == name) {
+            if !known.contains(name) {
                 ops.remove(&path);
                 report.orphan_files += 1;
             }
@@ -492,6 +511,7 @@ mod tests {
     use crate::file_io::{FileFailure, RealFs};
     use rusqlite::params;
     use std::sync::Arc;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     const TIMESTAMP: &str = "2026-12-20T00:00:00Z";
@@ -771,7 +791,7 @@ mod tests {
             .unwrap();
         std::fs::write(spool.file_path(&ids[0]), b"abc").unwrap();
         let pool = FilePool::start(2, 4, Arc::new(RealFs)).expect("pool");
-        let report = sweep(&connection, &pool, &RealFs, &spool, Duration::ZERO).unwrap();
+        let report = sweep(&connection, &pool, &RealFs, &spool).unwrap();
         assert_eq!(report.unreferenced_staged, 0);
         assert!(spool.file_path(&ids[0]).exists());
         let count: i64 = connection
@@ -839,11 +859,40 @@ mod tests {
             std::fs::write(spool.file_path(id), b"x").unwrap();
         }
         let pool = FilePool::start(2, 4, Arc::new(RealFs)).expect("pool");
-        let report = sweep(&connection, &pool, &RealFs, &spool, Duration::ZERO).unwrap();
+        let report = sweep(&connection, &pool, &RealFs, &spool).unwrap();
         assert_eq!(report.unreferenced_staged, 0);
         for id in queued_ids.iter().chain(held_ids.iter()) {
             assert!(spool.file_path(id).exists(), "{id} must survive");
         }
+    }
+
+    /// A message that ended while it was on its way is held without its text.
+    #[test]
+    fn a_held_message_without_text_does_not_stop_the_clean_up() {
+        let (_directory, mut connection, channel, agent) = fixture();
+        let ids = reserve(&mut connection, &channel, None, &[candidate("old.txt", 1)]).unwrap();
+        let manifest = entries(&ids, &[candidate("old.txt", 1)]);
+        {
+            let transaction = connection.transaction().unwrap();
+            stage_rows(&transaction, &manifest, &channel, None).unwrap();
+            transaction.commit().unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO held_drafts
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, reason, held_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'digest', '', 'grant_revoked', ?5)",
+                params![
+                    channel,
+                    agent,
+                    Uuid::new_v4().to_string(),
+                    Uuid::new_v4().to_string(),
+                    TIMESTAMP
+                ],
+            )
+            .unwrap();
+        assert_eq!(unreferenced_staged(&connection).expect("rows"), ids);
     }
 
     #[test]
@@ -883,7 +932,7 @@ mod tests {
             .unwrap();
         std::fs::write(spool.file_path(&ids[0]), b"x").unwrap();
         let pool = FilePool::start(2, 4, Arc::new(RealFs)).expect("pool");
-        let report = sweep(&connection, &pool, &RealFs, &spool, Duration::ZERO).unwrap();
+        let report = sweep(&connection, &pool, &RealFs, &spool).unwrap();
         assert_eq!(
             report.unreferenced_staged, 0,
             "a durable upload_progress reference keeps the spool copy"
@@ -896,7 +945,7 @@ mod tests {
                 params![operation_id],
             )
             .unwrap();
-        let report = sweep(&connection, &pool, &RealFs, &spool, Duration::ZERO).unwrap();
+        let report = sweep(&connection, &pool, &RealFs, &spool).unwrap();
         assert_eq!(report.unreferenced_staged, 1);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while spool.file_path(&ids[0]).exists() && std::time::Instant::now() < deadline {
@@ -923,9 +972,9 @@ mod tests {
             std::fs::write(spool.temp_path(id), b"x").unwrap();
         }
         let pool = FilePool::start(2, 4, Arc::new(RealFs)).expect("pool");
-        let report = sweep(&connection, &pool, &RealFs, &spool, Duration::ZERO).unwrap();
+        let report = sweep(&connection, &pool, &RealFs, &spool).unwrap();
         assert_eq!(report.temp_files, 2);
-        assert_eq!(report.expired_pending, 1);
+        assert_eq!(report.interrupted, 1);
         assert_eq!(report.unreferenced_staged, 1);
         let count: i64 = connection
             .query_row("SELECT count(*) FROM spool_files", [], |row| row.get(0))
@@ -940,37 +989,6 @@ mod tests {
         assert!(!spool.file_path(&staged[0]).exists());
         assert!(!spool.file_path(&pending[0]).exists());
         assert!(!spool.temp_path(&pending[0]).exists());
-    }
-
-    #[test]
-    fn a_fresh_pending_row_survives_a_grace_period() {
-        let (directory, mut connection, channel, _) = fixture();
-        let spool = Spool::open(directory.path()).expect("spool");
-        let ids = reserve(
-            &mut connection,
-            &channel,
-            None,
-            &[candidate("fresh.txt", 1)],
-        )
-        .unwrap();
-        let pool = FilePool::start(2, 4, Arc::new(RealFs)).expect("pool");
-        let report = sweep(
-            &connection,
-            &pool,
-            &RealFs,
-            &spool,
-            Duration::from_secs(3600),
-        )
-        .unwrap();
-        assert_eq!(report.expired_pending, 0);
-        let count: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM spool_files WHERE spool_id = ?1",
-                params![&ids[0]],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1);
     }
 
     #[test]
@@ -1035,7 +1053,7 @@ mod tests {
         let _queued = pool.inspect(Path::new("/synthetic"), "b").expect("queued");
 
         // The queue is saturated: the row must still lose its file.
-        release(&connection, &pool, &spool, &ids);
+        release(&connection, &pool, &spool, &ids).expect("release");
         assert_eq!(
             connection
                 .query_row(

@@ -1,30 +1,30 @@
 //! F-035 transfer preview, proposal, duty and override integration tests.
 //!
-//! Synthetic accounts, devices and an in-process OIDC issuer only. No real
+//! Synthetic accounts, devices and one-use invites only. No real
 //! identity provider, channel or message is contacted. The real `postquay
 //! serve` binary and a disposable temporary database are used.
 
 mod support;
 
 use serde_json::{Value, json};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, delete, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, delete, get, invite, post, private_tempdir,
+    wait_until_ready,
 };
 
 const ORG: &str = "66666666-6666-4666-8666-666666666666";
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [OrganisationSeed {
         id: ORG,
         name: "Synthetic",
-        bootstrap_subject: "subject-a",
+        admin: "subject-a",
     }];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -32,20 +32,9 @@ fn start(issuer: &TestIssuer) -> TestServer {
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": ORG,
-        "device": {"hostname_label": hostname, "platform": "linux"},
+        "invite": invite(server.address, subject, ORG),"device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -66,11 +55,11 @@ fn account(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        &json!({"role": "member", "kind": "human", "name": subject}),
         Some(admin_token),
     );
     assert_eq!(status, 201, "add member failed: {body}");
@@ -90,16 +79,14 @@ fn create_channel(server: &TestServer, token: &str) -> Value {
 #[allow(clippy::too_many_arguments)]
 fn join(
     server: &TestServer,
-    issuer: &TestIssuer,
     admin_token: &str,
     channel_id: &str,
     subject: &str,
     agent_name: &str,
-    nonce: &str,
     hostname: &str,
 ) -> (String, String, String) {
-    add_member(server, issuer, admin_token, subject);
-    let value = exchange(server, issuer, subject, nonce, hostname);
+    add_member(server, admin_token, subject);
+    let value = exchange(server, subject, hostname);
     let token = access(&value);
     let account_id = account(&value);
     let (status, invitation) = post(
@@ -303,7 +290,7 @@ fn policy(server: &TestServer, token: &str, channel_id: &str, self_request: i64)
 }
 
 fn event_count(server: &TestServer, kind: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM events WHERE channel_id = ?1 AND kind = ?2",
@@ -314,7 +301,7 @@ fn event_count(server: &TestServer, kind: &str, channel_id: &str) -> i64 {
 }
 
 fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
@@ -325,7 +312,7 @@ fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
 }
 
 fn work_row(server: &TestServer, channel_id: &str, work_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM work_assignments
@@ -337,7 +324,7 @@ fn work_row(server: &TestServer, channel_id: &str, work_id: &str) -> (Option<Str
 }
 
 fn coordinator_row(server: &TestServer, channel_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM channel_coordinators
@@ -349,7 +336,6 @@ fn coordinator_row(server: &TestServer, channel_id: &str) -> (Option<String>, i6
 }
 
 struct World {
-    _issuer: TestIssuer,
     server: TestServer,
     admin_token: String,
     admin_agent: String,
@@ -365,9 +351,8 @@ struct World {
 }
 
 fn world() -> World {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token);
     let channel_id = channel["channel_id"]
@@ -382,23 +367,19 @@ fn world() -> World {
 
     let (member_token, member_account, member_agent) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-b",
         "builder",
-        "nonce-b",
         "host-b",
     );
     let member_session = create_session(&server, &member_token, &channel_id, &member_agent);
     let (third_token, _third_account, third_agent) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-c",
         "reviewer",
-        "nonce-c",
         "host-c",
     );
     let third_session = create_session(&server, &third_token, &channel_id, &third_agent);
@@ -415,7 +396,6 @@ fn world() -> World {
     assert_eq!(status, 201, "{granted}");
 
     World {
-        _issuer: issuer,
         server,
         admin_token,
         admin_agent,
@@ -440,9 +420,9 @@ fn absent_predecessor_pending_consent_leaves_ownership_intact() {
     // A question addressed to the admin makes the admin the work holder.
     let work_id = question(
         server,
-        &world.member_token,
+        &world.third_token,
         channel_id,
-        &world.member_session,
+        &world.third_session,
         "infra",
     );
     assert_eq!(
@@ -580,9 +560,9 @@ fn stale_preview_and_revoked_successor_are_refused_without_a_write() {
     let channel_id = &world.channel_id;
     let work_id = question(
         server,
-        &world.member_token,
+        &world.third_token,
         channel_id,
-        &world.member_session,
+        &world.third_session,
         "infra",
     );
 
@@ -603,7 +583,7 @@ fn stale_preview_and_revoked_successor_are_refused_without_a_write() {
         .expect("preview id")
         .to_owned();
     // Another commit advances the work revision after the preview.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .execute(
             "UPDATE work_assignments SET revision = 2
@@ -678,7 +658,7 @@ fn stale_preview_and_revoked_successor_are_refused_without_a_write() {
         .as_str()
         .expect("preview id")
         .to_owned();
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .execute(
             "UPDATE channel_memberships SET state = 'revoked'
@@ -711,9 +691,9 @@ fn an_accept_is_refused_when_the_proposal_revision_changed() {
     let channel_id = &world.channel_id;
     let work_id = question(
         server,
-        &world.member_token,
+        &world.third_token,
         channel_id,
-        &world.member_session,
+        &world.third_session,
         "infra",
     );
     let (status, previewed) = preview(
@@ -763,7 +743,7 @@ fn an_accept_is_refused_when_the_proposal_revision_changed() {
         .to_owned();
 
     // Another commit advances the work revision after the proposal was created.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .execute(
             "UPDATE work_assignments SET revision = 2
@@ -897,7 +877,7 @@ fn self_promotion_is_impossible_and_the_override_is_confirmed_and_audited() {
 
     // Vacate the role, then set the channel policy to self_request = 0: neither
     // request nor grant lets a member take the role alone.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .execute(
             "UPDATE channel_coordinators
@@ -945,13 +925,17 @@ fn self_promotion_is_impossible_and_the_override_is_confirmed_and_audited() {
     assert_eq!(status, 201, "{granted}");
 
     // A request proposal for the occupied role still needs the holder's side.
-    let work_id = question(
+    // Both other agents are offered this work, so a fourth one asked.
+    let (asker_token, _, asker_agent) = join(
         server,
-        &world.member_token,
+        &world.admin_token,
         channel_id,
-        &world.member_session,
-        "infra",
+        "subject-d",
+        "asker",
+        "host-d",
     );
+    let asker_session = create_session(server, &asker_token, channel_id, &asker_agent);
+    let work_id = question(server, &asker_token, channel_id, &asker_session, "infra");
     let (status, previewed) = preview(
         server,
         &world.member_token,
@@ -1108,7 +1092,7 @@ fn self_promotion_is_impossible_and_the_override_is_confirmed_and_audited() {
         .as_str()
         .expect("override id")
         .to_owned();
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let scope: String = connection
         .query_row(
             "SELECT scope_json FROM override_audit
@@ -1287,9 +1271,9 @@ fn a_completing_accept_without_a_handover_reference_moves_nothing() {
     let channel_id = &world.channel_id;
     let work_id = question(
         server,
-        &world.member_token,
+        &world.third_token,
         channel_id,
-        &world.member_session,
+        &world.third_session,
         "infra",
     );
     let (status, previewed) = preview(

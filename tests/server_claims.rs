@@ -1,30 +1,29 @@
 //! F-033 server claim, lease, fencing, effect and shared-receipt integration
 //! tests.
 //!
-//! Synthetic accounts, devices and an in-process OIDC issuer only. No real
+//! Synthetic accounts, devices and one-use invites only. No real
 //! identity provider, channel or external effect is contacted.
 
 mod support;
 
 use serde_json::{Value, json};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, get, invite, post, private_tempdir, wait_until_ready,
 };
 
 const ORG: &str = "44444444-4444-4444-8444-444444444444";
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [OrganisationSeed {
         id: ORG,
         name: "Synthetic",
-        bootstrap_subject: "subject-a",
+        admin: "subject-a",
     }];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -32,20 +31,9 @@ fn start(issuer: &TestIssuer) -> TestServer {
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": ORG,
-        "device": {"hostname_label": hostname, "platform": "linux"},
+        "invite": invite(server.address, subject, ORG),"device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -66,11 +54,11 @@ fn account(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        &json!({"role": "member", "kind": "human", "name": subject}),
         Some(admin_token),
     );
     assert_eq!(status, 201, "add member failed: {body}");
@@ -90,16 +78,14 @@ fn create_channel(server: &TestServer, token: &str) -> Value {
 #[allow(clippy::too_many_arguments)] // The fixture names each identity explicitly.
 fn join(
     server: &TestServer,
-    issuer: &TestIssuer,
     admin_token: &str,
     channel_id: &str,
     subject: &str,
     agent_name: &str,
-    nonce: &str,
     hostname: &str,
 ) -> (String, String, String) {
-    add_member(server, issuer, admin_token, subject);
-    let value = exchange(server, issuer, subject, nonce, hostname);
+    add_member(server, admin_token, subject);
+    let value = exchange(server, subject, hostname);
     let token = access(&value);
     let account_id = account(&value);
     let (status, invitation) = post(
@@ -222,7 +208,6 @@ fn resolve_effect(
 }
 
 struct World {
-    issuer: TestIssuer,
     server: TestServer,
     admin_token: String,
     admin_agent: String,
@@ -237,9 +222,8 @@ struct World {
 }
 
 fn world() -> World {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token);
     let channel_id = channel["channel_id"]
@@ -254,21 +238,18 @@ fn world() -> World {
 
     let (member_token, member_account, member_agent) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-b",
         "builder",
-        "nonce-b",
         "host-b1",
     );
-    let member_b = exchange(&server, &issuer, "subject-b", "nonce-b2", "host-b2");
+    let member_b = exchange(&server, "subject-b", "host-b2");
     let member_token_b = access(&member_b);
     let member_session = create_session(&server, &member_token, &channel_id, &member_agent);
     let member_session_b = create_session(&server, &member_token_b, &channel_id, &member_agent);
 
     World {
-        issuer,
         server,
         admin_token,
         admin_agent,
@@ -284,7 +265,7 @@ fn world() -> World {
 }
 
 fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
@@ -316,28 +297,22 @@ fn race_two_devices_reject_superseded_replies_and_hold_uncertain_effects() {
     // Two open sessions on two devices race for the same message.
     let first_op = uuid::Uuid::new_v4().to_string();
     let second_op = uuid::Uuid::new_v4().to_string();
-    let (status_a, first) = claim(
-        server,
-        &world.member_token,
-        channel_id,
-        &message_id,
-        &json!({
-            "operation_id": first_op,
-            "session_id": world.member_session,
+    let ready = std::sync::Barrier::new(2);
+    let ask = |token: &str, session: &str, operation_id: &str| {
+        ready.wait();
+        let body = json!({
+            "operation_id": operation_id,
+            "session_id": session,
             "generation": generation,
-        }),
-    );
-    let (status_b, second) = claim(
-        server,
-        &world.member_token_b,
-        channel_id,
-        &message_id,
-        &json!({
-            "operation_id": second_op,
-            "session_id": world.member_session_b,
-            "generation": generation,
-        }),
-    );
+        });
+        claim(server, token, channel_id, &message_id, &body)
+    };
+    let ((status_a, first), (status_b, second)) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| ask(&world.member_token, &world.member_session, &first_op));
+        let second =
+            scope.spawn(|| ask(&world.member_token_b, &world.member_session_b, &second_op));
+        (first.join().expect("first"), second.join().expect("second"))
+    });
     let (winner_status, winner, winner_token, winner_session, loser_token, loser_session) =
         if status_a == 201 {
             (
@@ -373,8 +348,7 @@ fn race_two_devices_reject_superseded_replies_and_hold_uncertain_effects() {
     );
     assert_eq!(loser["expires_at"].as_str(), winner["expires_at"].as_str());
     assert_eq!(count(server, "claims", channel_id), 1);
-    let fencing: i64 = rusqlite::Connection::open(server.database())
-        .expect("database")
+    let fencing: i64 = support::server::open_db(server.database())
         .query_row(
             "SELECT last_fencing FROM claim_fencing_counters
              WHERE channel_id = ?1 AND message_id = ?2",
@@ -530,7 +504,8 @@ fn race_two_devices_reject_superseded_replies_and_hold_uncertain_effects() {
     );
     assert_eq!(blocked_claim["effect_ref"].as_str(), Some("deploy-1234"));
 
-    // The channel admin resolves the uncertain effect.
+    // The channel admin resolves the uncertain effect. A computer that did not
+    // record it names the agent that asks.
     let (status, resolved) = resolve_effect(
         server,
         &world.admin_token,
@@ -538,6 +513,7 @@ fn race_two_devices_reject_superseded_replies_and_hold_uncertain_effects() {
         &effect_id,
         &json!({
             "operation_id": uuid::Uuid::new_v4().to_string(),
+            "agent_id": world.admin_agent,
             "resolution": "not_started",
         }),
     );
@@ -660,7 +636,7 @@ fn a_released_started_effect_holds_and_a_no_lease_reply_needs_the_holding_sessio
         }),
     );
     assert_eq!(status, 200, "{released}");
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let phase: String = connection
         .query_row(
             "SELECT phase FROM claim_effects WHERE channel_id = ?1 AND effect_id = ?2",
@@ -802,7 +778,7 @@ fn entitlement_visibility_replay_and_operation_conflict() {
     );
 
     // A message below the caller's visible_from_seq is the uniform 404.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let visible_after: i64 = connection
         .query_row(
             "SELECT max(seq) + 1 FROM events WHERE channel_id = ?1",
@@ -861,12 +837,10 @@ fn effect_validation_authority_and_operator_receipts() {
     // A third member who records nothing and is not an admin.
     let (carol_token, _carol_account, carol_agent) = join(
         &world.server,
-        &world.issuer,
         &world.admin_token,
         channel_id,
         "subject-c",
         "carol",
-        "nonce-c",
         "host-c",
     );
     let carol_session = create_session(server, &carol_token, channel_id, &carol_agent);
@@ -1025,7 +999,7 @@ fn effect_validation_authority_and_operator_receipts() {
     // An operator-style receipt has an account and no agent and is readable by
     // that account only.
     let operator_operation = uuid::Uuid::new_v4().to_string();
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .execute(
             "INSERT INTO mutation_receipts

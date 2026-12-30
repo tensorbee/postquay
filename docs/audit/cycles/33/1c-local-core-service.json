@@ -1,0 +1,196 @@
+{
+ "summary": "Lines 4172-12947 of src/service.rs were read in full, with the functions they call. The earlier fixes checked here hold, except that LC32C-01 left out the cutover freeze. That is the only finding, P4, and it loses no message.",
+ "findings": [
+  {
+   "id": "LC33C-01",
+   "title": "LC32C-01 is incomplete: a cutover freeze that fails and cannot be written down leaves the old share unread while its channel counts as running",
+   "category": "reliability and recovery",
+   "location": "src/service.rs:10594-10608 stopped_for_cutover; reached from src/service.rs:7645-7661 (legacy_cutover_freeze) and 10687-10697, 10843-10877 (PendingCutover::stopped_error, CutoverAction::Freeze)",
+   "evidence": "legacy_cutover_freeze calls runtime.stop_channel, which removes the adapter, while channels.desired_state is still 'running'. The stop is written later: by freeze_attachment inside the freeze transaction, or, when that fails, by stopped_for_cutover. stopped_for_cutover discards the results of both of its writes (`let _ =` on the UPDATE of legacy_attachments and on bindings::stop_legacy_channel) and still returns an error that says the channel stays stopped. Nothing on this path calls LegacyRuntime::start_when_ready. The detach, stop and start paths got exactly that in LC32C-01 (stop_legacy_share, src/service.rs:9530-9557, and channel_start, 8036-8047). apply_legacy_events cannot repair it, because an adapter that was removed sends no events.",
+   "reproduction": "Traced in the code, not run. 1) Attach a share, start its channel, run `legacy cutover plan`. 2) Make the journal refuse writes (full disk, or in a test a trigger BEFORE UPDATE ON channels that raises ABORT). 3) Run `legacy cutover freeze`: the adapter is stopped, the share is scanned, the freeze transaction fails, and both writes of stopped_for_cutover fail for the same reason. 4) Let writes work again. desired_state and the attachment state are still 'running', but no adapter exists. Messages of the peer are not read and own messages stay 'pending' until somebody runs `channel start` or the service restarts.",
+   "root_cause": "The rule of LC32C-01 (a stop that cannot be written down is taken back) was applied to detach, stop and start, but not to the freeze, which also stops the adapter before it writes.",
+   "impact": "Delivery from and to the old share pauses while the status says that the channel runs. No message is lost: a later start or a restart of the service delivers them. The caller is told to run `channel start`, which does repair it, but the statement that the channel is stopped is false, and a caller who interrupted the command is told nothing. No security impact.",
+   "recommendation": "Write the two updates of stopped_for_cutover in one transaction and look at the result. If it fails, read a StartRequest before the stop, as stop_legacy_share does, hand it to start_when_ready, and return the original error without the claim that the channel is stopped.",
+   "tradeoffs": "The freeze has to carry the start request, or read it before the adapter is stopped. After such a failure the adapter runs on, which agrees with what the journal says.",
+   "verification": "Extend a_share_that_could_not_be_let_go_is_read_on with a planned cutover and the freeze command, using the recording runtime and the trigger on channels: expect 'stop' and then 'start <channel>', and an error without channel_stopped. Keep a_freeze_that_failed_leaves_the_channel_recorded_as_stopped for the case in which the write works.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Uploads never give up a message or its only copy because the journal could not be used.",
+  "Work that may have reached the server is settled by its receipt, not by a guess.",
+  "Downloads settle in one transaction that also checks that the message and the channel still exist.",
+  "Slow file and share work runs away from the service thread, with limits on how much runs at a time."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs lines 4172-12947",
+   "depth": "full",
+   "note": "Every line read, in pieces. Includes the test-only dispatch helpers at 11390-11613."
+  },
+  {
+   "module": "src/service.rs lines 735-1010, 1285-1335, 21700-21885, 22079-22188",
+   "depth": "partial",
+   "note": "Read to follow how the service loop drives the pending work, refused sends, and wait_command."
+  },
+  {
+   "module": "src/service.rs, all other lines",
+   "depth": "not_read",
+   "note": "Belongs to other parts of this pass, except the regression tests named below."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "LegacyRuntime, its command loop, start_adapter, attach_share, publish_failed and the start of pending_publish_jobs."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "open_cutover, latest_cutover, complete_delta, freeze, freeze_attachment, close_on_detach, most of rollback, start of record_parity."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "build_plan, abandon_running_batches and the limits of a run."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Only the outbox state functions used by uploads, discard, addressed_head and addressed_item_above."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "Channel lookup and set_resolved_state only."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "The functions that change the verification state."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "FilePool."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "partial",
+   "note": "release, reclaim, unreferenced_staged and delete_rows."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "Local trim and local_policy_set."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "held_reason, is_passing, archived_refusal and part of remote_failure."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "skimmed",
+   "note": "Only a search of its refusals, to see that the receipt is looked up before most of them."
+  },
+  {
+   "module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/",
+   "depth": "not_read",
+   "note": "Not in this part."
+  },
+  {
+   "module": "LC-003",
+   "depth": "full",
+   "note": "A lost sign-in ends the upload without failing the message, in every phase; a new start is held back by profile_sendable. The test covers a refused reservation, not a refused chunk."
+  },
+  {
+   "module": "LC-004",
+   "depth": "full",
+   "note": "Checksums go through PendingChecksums and the file pool; the test asserts the deferral for `attachment`. `resolve` read in code."
+  },
+  {
+   "module": "LC-005",
+   "depth": "full",
+   "note": "record_unanswered and settle_unanswered mark the send uncertain and schedule the check; the test asserts both."
+  },
+  {
+   "module": "LC-006",
+   "depth": "full",
+   "note": "downloads_full and the cache folders are checked before the row says hydrating; a failed submit resets the row. Read in code, no test."
+  },
+  {
+   "module": "LC-010",
+   "depth": "full",
+   "note": "resume_uploads compares the running uploads with the full limit. Read in code, no test."
+  },
+  {
+   "module": "SYNC-010",
+   "depth": "full",
+   "note": "settle_hydration checks the message and the channel in the transaction that writes; the test asserts the refusal and the removal of the file."
+  },
+  {
+   "module": "LC28C-03",
+   "depth": "full",
+   "note": "Only a file that is gone or changed is marked corrupt; the test covers unreadable and missing files, local and remote."
+  },
+  {
+   "module": "LC29C-01",
+   "depth": "full",
+   "note": "import_in_progress ends a batch that this service does not run and is used at every guard in these lines; the test asserts all three cases."
+  },
+  {
+   "module": "LC30C-02",
+   "depth": "full",
+   "note": "Failed reads end in UploadEnd::Waiting; the test covers the three functions with an unreadable outbox."
+  },
+  {
+   "module": "LC31B-01",
+   "depth": "full",
+   "note": "The old corrupt file is removed only after mark_hydrating succeeded. Read in code."
+  },
+  {
+   "module": "LC31C-01",
+   "depth": "full",
+   "note": "attachment_to_check and evidence_to_check pass the error on, and checksum() answers service_busy; the test asserts these."
+  },
+  {
+   "module": "LC31C-04",
+   "depth": "full",
+   "note": "The detach writes everything in one transaction through stop_legacy_share; the test fails each of three tables in turn."
+  },
+  {
+   "module": "LC32-01",
+   "depth": "full",
+   "note": "The upload path uses reason_to_hold, so such a refusal ends as failed with invalid_parent. The test covers the direct send and the queue, not the upload."
+  },
+  {
+   "module": "LC32C-01",
+   "depth": "partial",
+   "note": "Detach, stop and start are fixed and the test covers detach and stop. The freeze has the same gap: LC33C-01."
+  },
+  {
+   "module": "C32-OPS-001",
+   "depth": "full",
+   "note": "PendingIngest::refuse and the ID conflict both tell the adapter; the test asserts the digest refusal. The conflict was read in code."
+  },
+  {
+   "module": "LC8-05",
+   "depth": "full",
+   "note": "A failed freeze records the stop when the journal can be written. When it cannot, see LC33C-01."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source only. No build, test or program was run."
+ ],
+ "limitations": [
+  "The finding was traced in the code and not reproduced by running it.",
+  "The regression tests were read, not run, so whether they fail without their fix is judged from their text.",
+  "Earlier findings that are not listed in coverage were not verified in this part.",
+  "review-context/changes.diff was not read."
+ ],
+ "release_blockers": []
+}

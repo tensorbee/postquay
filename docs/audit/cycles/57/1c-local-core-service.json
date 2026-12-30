@@ -1,0 +1,56 @@
+{
+  "summary": "Independent Round 57 read-only audit of pass 1c-local-core-service (src/service.rs lines 4520..14077, from struct PendingHydration through fn history_policy_command, plus outgoing paths into daemon_loop, PendingAttach, resolve_deferred, src/sync.rs, src/messages.rs, src/retention.rs, src/workers.rs, src/contract.rs, and src/ipc/mod.rs) at commit 7e3b012 found zero actionable defects. All Cycle 56 fixes in scope (LC56-002 / LC56D-001 across PendingUpload, UploadPhase::MarkHeld, note_upload_end, drain_pending_revoked_holds, resolve_deferred, and sync::ingest_snapshot) and all earlier fixed-pending-review items touching this range were directly verified in the snapshot code.",
+  "findings": [],
+  "strengths": [
+    "PendingUpload state machine enforces S4-R1 and S4-R3 consistently across every phase transition, worker disconnect, FilePool read/chunk error, transient SQLite write error (UploadPhase::MarkUncertain, MarkAccepted, MarkHeld), and daemon shutdown (stop_on_shutdown), with being_sent refreshed immediately after transitions and dispatch.",
+    "Cycle 56 LC56-002 / LC56D-001 observed-archive epoch fencing is wired cleanly through PendingUpload.archived, UploadPhase::MarkHeld { reason, archived }, note_upload_end, and drain_pending_revoked_holds (as well as the sibling resolve_deferred refusal paths and sync::ingest_snapshot's generation < ?3 guard).",
+    "Hydration and evidence checksums stay off the single daemon thread via FilePool (PendingChecksums preserves completed hashes and original deadline across re-defers and drops disconnected callers; settle_hydration atomically verifies non-evicted, attached message state and synchronously unlinks deterministic cache paths on stale completion).",
+    "Bounded concurrency and capacity pre-checks (sync_runtime.remote_full, downloads_full, attachments_full, imports_full, SHARE_SCANS AtomicUsize with Drop guard, MAX_PENDING_WAITS) prevent mutating SQLite or stranding rows before rejecting overloaded callers.",
+    "Legacy import/cutover state machines (PendingImport, PendingCutover, PendingIngest) separate read-only share scans and target validation from channel stop/journal commits, preserve per-channel event order on transient SQLite write errors, and release reserved spool rows cleanly across timeout, disconnect, and chunk-commit races."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:4520-14077 (assigned pass 1c-local-core-service)",
+      "depth": "full",
+      "note": "Read line-by-line from PendingHydration through history_policy_command. Directly verified Cycle 56 LC56-002/LC56D-001: PendingUpload.archived (4837, 4896), UploadPhase::MarkHeld { reason, archived } (4805-4808), PendingUpload::handle_failure passing archived_refusal (5831-5832), PendingUpload::hold setting self.archived = true on hold_draft_archived commit (6149-6177), PendingUpload::stop_on_shutdown handling MarkHeld (5995-6011), note_upload_end calling sync_runtime.bump_epoch(&upload.channel_id) when upload.archived (6441-6443), and drain_pending_revoked_holds bumping channel epoch when hold.archived && (entry.allow_queue || waits_for_files) succeeds (7971-7983). Also verified prior fixed-pending-review items in this range: LC-003/SYNC-001 (5245-5319), LC-004/SYNC-008/CONC-02 (6475-6525, 6643-6782, 6825-7130, 10275-10287, 10390-10409), LC-005/SYNC-005 (7345-7500), LC-006/SYNC-010 (4630-4636, 4865-4897, 7009-7030), LC-010 (6300-6412), LC38C-01 (4796, 5915-5973, 7517-7523), LC39C-01/SC39-001 (4826, 4903-4919, 5170-6259), LC40-002/LC40C-004/LC40D-001/SC40-001 (7396-7500), LC40B-001 (9535-9540, 9611-9614), LC40C-001/SC40-002 (4805-4808, 6149-6177, 7533-7543, 7894-7991), and LC40D-003 (7680-7764, 9865-9895, 9956-9958)."
+    },
+    {
+      "module": "src/service.rs:1-4519 and 16000-25400 (outgoing paths from 1c)",
+      "depth": "partial",
+      "note": "Traced run_daemon startup recovery, daemon_loop polling/shutdown (LC-012 at 1422-1510, PendingUpload/PendingHydration sign_in_lost supersession checks at 879-915, PendingImport/PendingCutover timeout and active_imports cleanup at 790-847, PendingChecksums re-dispatch at 1322-1359), PendingAttach (3970-4500), give_up/rearm_stale_* (1530-1665), apply_worker_status_guarded (17850-17915), resolve_deferred including LC56-001 (18332-18365, 19555-19575, 21380-21400) and LC56-002 sibling archive refusal epoch bumps (19069-19071, 19183, 19344-19346, 19546-19548), profile_barrier_reason, hold_after_revocation, hold_publish_after_revocation, and prepare_queue_entries."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read SyncRuntime fields/helpers (1-650), parse_events_page/parse_snapshot_page/apply_retirements (1200-1700), and ingest_events_notifying/ingest_snapshot (2300-2800), verifying LC56-002/LC56D-001 generation < ?3 guard on archived -> stopped in ingest_snapshot (2659-2662) and queue_revoked_hold_with_archived."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 2200-3800 covering barrier_for, hold_draft, hold_draft_archived, mark_archived_in_transaction, hold_waiting_channel_in_transaction, move_to_held, hold_profile_drafts_with_reason, channel_pending_operation_ids, discard, may_have_arrived, resubmit_source, resubmit_commit, and accept_held."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Read lines 500-900 verifying local_preview_inner exclusion rules and attachments_only verification_state == 'verified' filtering against concurrent hydration."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 900-1500 verifying WorkerStatus, uncertain_status, SignIn/latest_sign_in supersession semantics, and WorkerRegistry::stop vs stop_current."
+    },
+    {
+      "module": "src/contract.rs and src/ipc/mod.rs",
+      "depth": "partial",
+      "note": "Verified WAIT_DEFAULT_SECONDS + WAIT_BUDGET_SLACK_SECONDS (35s) < ipc::DEFERRED_READ_TIMEOUT (80s) confirming wait never consumes a remote slot in needs_a_remote_slot."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code audit and end-to-end control-flow/state-machine verification inside /tmp/pq-audit/neon only; no builds, tests, git commands, file edits, or network operations were executed."
+  ],
+  "limitations": [
+    "Read-only audit sandbox: did not compile, run cargo test/clippy/fmt, execute runtime fault injection, or verify non-Linux platforms (macOS, Windows).",
+    "Audit scope focused on src/service.rs lines 4520..14077 and directly reachable dependencies; unrelated server, web, TUI, CLI, and installer modules were not audited in this pass."
+  ],
+  "release_blockers": []
+}

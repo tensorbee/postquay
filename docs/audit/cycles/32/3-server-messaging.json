@@ -1,0 +1,525 @@
+{
+ "summary": "No finding. The server messaging area was reviewed by reading. The two fixes that were pending review here, 3SM31-01 and CLI31-001, hold, and their tests assert the corrected behaviour. No earlier fix that was checked is wrong or incomplete, and no new defect was found. Nothing was built or run.",
+ "findings": [],
+ "strengths": [
+  "One writer thread with immediate transactions; receipts are written in the same transaction as the change they describe.",
+  "Transfers check every revision and holder again at commit, and unsettled external actions block a handover or a departure.",
+  "Hints carry no content and may be lost; the durable event feed is always the source.",
+  "Uncertain states fail closed: an unreadable maintenance lease keeps files, and a writer that ends stops the server."
+ ],
+ "coverage": [
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "All non-test code: receipts, reply rules, recipients, work rows."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "All non-test code. Both page readers run in one read transaction."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "All non-test code: fencing, expiry, effects, receipts."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "All non-test code; request, release, lease and the bounded view."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "full",
+   "note": "All non-test code (lines 1-4288): previews, proposals, commit, departure, override, read_state. Used previews are kept until a purge, which the comments of schema 014 describe as deliberate."
+  },
+  {
+   "module": "src/server/duties.rs, work.rs, roster.rs, events.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/uploads.rs and routes/uploads.rs",
+   "depth": "full",
+   "note": "All non-test code: staging, completion, sweep, leases."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "All non-test code: bounded hints, re-authentication, send timeout."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Writer, reader pool and command loop read. The repetitive try_* helpers (about lines 1935-2820) were only listed by name."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "001, 004-010, 014 and 018 read. 011, 012, 013, 015, 016 and 017 were not read in full."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "State, start, maintenance sweep and shutdown read; tests not read."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Creation, redemption, join, the access checks and the lookups they use. Invitation creation, preview and the list functions were not read."
+  },
+  {
+   "module": "src/server/routes (messages, sessions, claims, coordination, transitions, channels)",
+   "depth": "partial",
+   "note": "Non-test code of messages, sessions, coordination, transitions and channels; most of claims."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "Only the live feed (live, deliver, next_event, still_visible)."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Only coordination_transition and the start of transition_preview."
+  },
+  {
+   "module": "src/server/purge.rs, retention.rs, lifecycle.rs, tenancy.rs",
+   "depth": "skimmed",
+   "note": "Only searched for calls into this area."
+  },
+  {
+   "module": "3SM31-01",
+   "depth": "full",
+   "note": "Holds. insert_channel answers channel_exists before it counts channels, and create_channel then joins by name. The named test fills the organisation, expects org_limit for a new name and then joins the existing channel, so it would fail without the fix."
+  },
+  {
+   "module": "CLI31-001",
+   "depth": "full",
+   "note": "Holds. can_release depends on the holder being one of the caller's agents, not on a lease. The worker asks for a lease when the view has none, then releases with it. Both named tests assert this. The server refuses the lease if another live session holds one."
+  },
+  {
+   "module": "3SM30-01",
+   "depth": "full",
+   "note": "Holds. active_leases returns an error for an unreadable directory or lease, and apply_sweep and the hourly sweep treat an error as a running backup. The test checks that the file survives."
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "full",
+   "note": "Holds. commit_leave splits returned work into unchecked and checked and writes the mark to separate events. The test has one of each and reads both back."
+  },
+  {
+   "module": "3SM20-01",
+   "depth": "full",
+   "note": "Holds. read_state sorts what waits for the caller first and drops proposals that ran out over a day ago. The test has 25 newer proposals and checks place and count."
+  },
+  {
+   "module": "3SM18-02",
+   "depth": "full",
+   "note": "Holds. commit_transfer and mark_expired tell every recorded holder. The test covers a commit and an expiry with two holders."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "full",
+   "note": "Holds. The claim rule opens returned work to every member except its requester. The test checks holder, requester and helper."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "full",
+   "note": "Holds. deliver ends as soon as the server stops. The test fills the queue first and checks the time."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "full",
+   "note": "Holds. The feed remembers hidden channels until members change or 30 seconds pass, and a send is limited in time. The test checks that a hidden channel is not announced."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "full",
+   "note": "Holds. places_taken counts active agents and pending invitations, with a separate limit for all agents ever. The test covers both limits."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "full",
+   "note": "Holds. Long lists leave the receipt, which names the events that hold them; whole_result reads them back. The start of the test covers 0, 25, 26 and 501 held items."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "partial",
+   "note": "Holds in the code. A receipt key is derived from an operation ID that is no UUID. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "partial",
+   "note": "Holds in the code. Completion and chunks check channel and membership again in the writer. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "partial",
+   "note": "Holds in the code. The upload state is checked again under the lock. The record says that the race has no test. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "partial",
+   "note": "Holds in the code. Closing a session ends its claims and marks interrupted effects. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "partial",
+   "note": "Holds in the code. Each part of the view counts towards the limit, and omissions are counted. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "partial",
+   "note": "Holds in the code. Background tasks end and sockets say goodbye before readers and writer close. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "partial",
+   "note": "Holds in the code. An early completion is refused and keeps the bytes. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "partial",
+   "note": "Holds in the code. Same receipt key as 3SM2-01. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "partial",
+   "note": "Holds in the code. Renaming an agent that left is membership_revoked. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "partial",
+   "note": "Holds in the code. The view and effect resolution cover all agents of the account. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "partial",
+   "note": "Holds in the code. Sessions and claims require an open channel. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "partial",
+   "note": "Holds in the code. A silent session is ended and replaced. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "partial",
+   "note": "Holds in the code. commit_leave and account_leave both check unreconciled_effect_of_agent. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "partial",
+   "note": "Holds in the code. append_transfers names at most 500 items for each event. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "partial",
+   "note": "Holds in the code. An abandoned effect is shown by its derived state and can be resolved. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "partial",
+   "note": "Holds in the code. require_heard guards every session check. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "partial",
+   "note": "Holds in the code. One hint queue for each organisation; a feed that lagged checks its session first. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "partial",
+   "note": "Holds in the code. The channel is checked before bytes are written. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "partial",
+   "note": "Holds in the code. The lock stays with the spawned work until the writer has answered. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "partial",
+   "note": "Holds in the code. A parent that may not be read is replaced by an empty stand-in. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "partial",
+   "note": "Holds in the code. reply_recipient and validate_reply use the current holder. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "partial",
+   "note": "Holds in the code. Abandoned effects come first in the view and the rest are counted. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "partial",
+   "note": "Holds in the code. Answers list at most 500 items beside exact counts. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "partial",
+   "note": "Holds in the code. The roster reports truncated. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "partial",
+   "note": "Holds in the code. The cursor uses saturating arithmetic. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "partial",
+   "note": "Holds in the code. reply_recipient sends a requester's clarification to the current holder. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "partial",
+   "note": "Holds in the code. item_to_close accepts a vacant role or a missing item for decline and cancel. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "partial",
+   "note": "Holds in the code. Requested IDs are sorted before they are compared and digested. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "partial",
+   "note": "Holds in the code. error.rs truncates the items to MAX_NAMED_ITEMS (500). The body of the regression test was not read."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "partial",
+   "note": "Holds in the code. serve_async waits for writer.ended and ends with writer_down. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "partial",
+   "note": "Holds in the code. Returned work leaves the recipient of a follow-up open. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM7-04",
+   "depth": "partial",
+   "note": "Holds in the code. This is about a test only; the code under test sorts as described. The test itself was not read. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "partial",
+   "note": "Holds in the code. author_left decides whether the clarification goes to the author. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "partial",
+   "note": "Holds in the code. An answer to a question addressed to the requester goes back to the requester. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "partial",
+   "note": "Holds in the code. is_uuid takes only the 36-character form. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "partial",
+   "note": "Holds in the code. newest_open is the one rule, also for transfer warnings. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "partial",
+   "note": "Holds in the code. finish_writes flushes and syncs and returns the error. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "partial",
+   "note": "Holds in the code. The index is in the list of the schema check. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "partial",
+   "note": "Holds in the code. hand_over ends a download after four waits of 30 seconds. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "partial",
+   "note": "Holds in the code. Schema 018 has the indexes for uploads by blob and effects by lease. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "partial",
+   "note": "Holds in the code. An effect ID with another lease or reference is refused. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM13-01",
+   "depth": "partial",
+   "note": "Holds in the code. The route reads the view in one transaction. The record says that there is no test. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "partial",
+   "note": "Holds in the code. parse_apply does not allow a lease or number. The record says that there is no test. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM16-01",
+   "depth": "partial",
+   "note": "Holds in the code. Server half only, see 3SM15-02. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM18-01",
+   "depth": "partial",
+   "note": "Holds in the code. The server previews an override for administrators, and the command exists in cli.rs. The rest of the command path was not read. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM21-01",
+   "depth": "partial",
+   "note": "Holds in the code. A rename publishes a hint that members changed. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM22-01",
+   "depth": "partial",
+   "note": "Holds in the code. The receipt query uses the account of the event's actor. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM22-02",
+   "depth": "partial",
+   "note": "Holds in the code. The place of the named receipt is counted before the lists are filled. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM25-01",
+   "depth": "partial",
+   "note": "Holds in the code. stored_receipt checks the kind. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM26-01",
+   "depth": "partial",
+   "note": "Holds in the code. agent_id is an allowed field of effect resolve. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM26-02",
+   "depth": "partial",
+   "note": "Holds in the code. A claim in a resolved thread is refused. The body of the regression test was not read."
+  },
+  {
+   "module": "PQ-009",
+   "depth": "partial",
+   "note": "Holds in the code. Restarting a cancelled upload applies the limits again. The body of the regression test was not read."
+  },
+  {
+   "module": "PQ-010",
+   "depth": "partial",
+   "note": "Holds in the code. An upload survives a failure during completion and can be repeated. The body of the regression test was not read."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "Holds in the code. Receipts are looked up by channel and sender as well as by operation. The body of the regression test was not read."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "partial",
+   "note": "Holds in the code. The sender comes from the session's agent. The body of the regression test was not read."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "partial",
+   "note": "Holds in the code. Claims and effects are checked across the whole thread. The body of the regression test was not read."
+  },
+  {
+   "module": "PQ-044",
+   "depth": "partial",
+   "note": "Holds in the code. A change that changed nothing also leaves a record for its retry. The body of the regression test was not read."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "partial",
+   "note": "Holds in the code. Delivery is marked only for the notices of the page that was read. The body of the regression test was not read."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "partial",
+   "note": "Holds in the code. A page fails when its files cannot be read. The body of the regression test was not read."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "partial",
+   "note": "Holds in the code. The sweep takes the upload's lock and reads its state again. The body of the regression test was not read."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "partial",
+   "note": "Holds in the code. Files without a record are removed after the grace period. The body of the regression test was not read."
+  },
+  {
+   "module": "PQ-054",
+   "depth": "partial",
+   "note": "Holds in the code. Each send has a time limit. The body of the regression test was not read."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "partial",
+   "note": "Holds in the code. A fault of the server closes with a code that does not ask for a new sign-in. The body of the regression test was not read."
+  },
+  {
+   "module": "PQ-057",
+   "depth": "partial",
+   "note": "Holds in the code. A new membership sends a hint to connected streams. The body of the regression test was not read."
+  },
+  {
+   "module": "4SS28-001",
+   "depth": "partial",
+   "note": "Holds in the code. Assignment excludes devices of the platform web. The body of the regression test was not read."
+  },
+  {
+   "module": "3SM19-01",
+   "depth": "partial",
+   "note": "The named test exists and checks the event kinds that make the cached view old. The cache itself in src/service.rs was not read."
+  },
+  {
+   "module": "3SM20-02",
+   "depth": "partial",
+   "note": "The named test exists and checks the event kinds that make the cached view old. The cache itself in src/service.rs was not read."
+  },
+  {
+   "module": "3SM25-02",
+   "depth": "not_read",
+   "note": "A correction in documents; not compared with the code in this pass."
+  }
+ ],
+ "checks_run": [
+  "Read the source with cat, sed, grep and a file reader. No build, test, network, git or docker command was run.",
+  "Searched src, tests and web for every test name of 20 or more characters given in the 3SM rows of findings.md: all exist.",
+  "Read the bodies, or the relevant part, of the tests named under the coverage entries marked full for a finding ID.",
+  "Parsed this report as JSON and checked its fields against schema.json."
+ ],
+ "limitations": [
+  "The product and its tests were not run, because the brief forbids it. That the tests pass is not confirmed here.",
+  "For most earlier fixes only the code was checked, not the body of the regression test; those coverage entries are marked partial.",
+  "Timing, load, crash and disk-failure behaviour was judged from the code only.",
+  "changes.diff, baseline.md and coverage.md were not read. Parts left unread are listed in coverage."
+ ],
+ "release_blockers": []
+}

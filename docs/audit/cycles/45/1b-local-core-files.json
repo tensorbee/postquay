@@ -1,0 +1,135 @@
+{
+  "summary": "Round 45 read-only specialist audit (1b-local-core-files) of snapshot ac2ba3a across src/retention.rs, src/journal.rs, src/bindings.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, and src/ipc/{mod,unix,windows}.rs, with cross-module execution-path tracing into src/service.rs, src/messages.rs, src/sync.rs, src/sync_quarantine.rs, src/attachments.rs, src/snapshot.rs, src/legacy/adapter.rs, and schema migrations. All previously fixed-pending-review findings in this area (LC-002, LC-007, LC-009, LC-011, CONC-01, SYNC-011, LC36D-03, ARCH37-005, ARCH38-002, LC40B-001, LC44B-001, SC44-002) were directly verified against code. No P0-P3 defects or release blockers were found. One confirmed P4 finding (LC45B-001) was identified on the Cycle 44 detach guard path: messages::channel_pending_operation_ids omits the +channel_id = ?1 SQLite planner hint on outbox (partially reopening ARCH37-005/ARCH38-002 on the new LC44B-001 query) and queries an unreachable 'uploading' state.",
+  "findings": [
+    {
+      "id": "LC45B-001",
+      "title": "messages::channel_pending_operation_ids omits +channel_id SQLite planner hint on outbox (and queries unreachable 'uploading' state)",
+      "category": "performance_and_query_plan",
+      "location": "src/messages.rs:2668-2691 (called by channel_detach at src/service.rs:9074-9081)",
+      "evidence": "src/messages.rs:2675-2684 executes: `SELECT operation_id FROM outbox WHERE channel_id = ?1 AND state IN ('queued', 'uploading', 'uncertain') UNION SELECT operation_id FROM held_drafts WHERE channel_id = ?1 UNION SELECT operation_id FROM sync_quarantine WHERE channel_id = ?1`. In src/schema.sql:124-132, `outbox` has `CHECK (state IN ('queued', 'accepted', 'uncertain', 'failed'))`, `PRIMARY KEY (channel_id, sender_agent_id, operation_id)` (`sqlite_autoindex_outbox_1`), and `CREATE INDEX outbox_due ON outbox(state, retry_at)`. Every other channel+active-state `FROM outbox` query fixed under ARCH37-005/ARCH38-002/LC39B-001 — including `WAITING_OF_CHANNEL` immediately above at src/messages.rs:2624-2631, `count_may_have_arrived` at src/messages.rs:3075, `PENDING_COUNTS_SQL` at src/bindings.rs:376-381, `discard_pending_rows` at src/bindings.rs:582, `export_pending` at src/bindings.rs:619, `local_preview_inner` at src/retention.rs:779,783, `leave_local` at src/snapshot.rs:519,521, and `quarantine_rows` at src/sync_quarantine.rs:152,165,171 — uses `WHERE +channel_id = ?1` specifically to prevent SQLite from choosing `sqlite_autoindex_outbox_1` over `outbox_due`.",
+      "reproduction": "1. Populate `outbox` for a single channel with N historical `state = 'accepted'` rows (e.g., 50,000 sends) and 0-1 `queued`/`uncertain` rows. 2. Run `EXPLAIN QUERY PLAN` on the `channel_pending_operation_ids` SQL from src/messages.rs:2676-2683, or invoke `channel_detach` with `--keep-held` or `--discard-pending` (src/service.rs:9074-9081). 3. SQLite selects `SEARCH outbox USING INDEX sqlite_autoindex_outbox_1 (channel_id=?)` and scans all N historical rows for that channel instead of seeking the small active-state subset via `outbox_due`.",
+      "root_cause": "When `messages::channel_pending_operation_ids` was added for LC44B-001 in Cycle 44, its `outbox` branch omitted the unary `+` on `channel_id` (`+channel_id = ?1`) used across the rest of the codebase to steer SQLite onto `outbox_due(state, retry_at)`, and included `'uploading'` which is not a valid `outbox.state` under `src/schema.sql:124`.",
+      "impact": "Low-severity latency regression on the single-threaded daemon event loop during `channel_detach --keep-held` or `channel_detach --discard-pending` on channels with large historical `accepted`/`failed` outbox counts, because the query scans all historical outbox rows for the channel instead of only active queued/uncertain rows. Also performs an unnecessary always-empty `'uploading'` state probe once `+channel_id = ?1` is applied. No correctness or data-integrity impact.",
+      "recommendation": "Change the `outbox` arm of `messages::channel_pending_operation_ids` in src/messages.rs:2676-2677 to `SELECT operation_id FROM outbox WHERE +channel_id = ?1 AND state IN ('queued', 'uncertain')`, and add an `EXPLAIN QUERY PLAN` unit test mirroring `bindings::tests::pending_counts_uses_outbox_due_and_validate_session_preserves_journal_error` (src/bindings.rs:2857-2910) asserting that `channel_pending_operation_ids` uses `outbox_due` rather than `sqlite_autoindex_outbox_1`.",
+      "tradeoffs": "If an installation had many channels with huge numbers of queued/uncertain rows across other channels and almost no historical rows in the target channel, `outbox_due` scans active rows across channels; however, Postquay already standardizes on `+channel_id = ?1` across all active-state `outbox` queries (ARCH37-005/ARCH38-002/LC39B-001) because historical accepted/failed rows grow unboundedly per channel while active queued/uncertain rows remain bounded.",
+      "verification": "Add a unit test in src/messages.rs executing `EXPLAIN QUERY PLAN` on the `channel_pending_operation_ids` query and asserting that the plan references `outbox_due` and does not reference `sqlite_autoindex_outbox_1`, alongside existing LC44B-001 detach tests verifying queued, uncertain, held_drafts, and sync_quarantine operation IDs are all returned.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Journal migration and validation discipline in src/journal.rs is rigorous: every migration runs in its own transaction updating PRAGMA user_version atomically, schema versions 1..21 validate tables/columns/indexes/triggers, nonempty unversioned and future-version databases fail closed, journal files are forced to 0600 on Unix, and diagnose() opens strictly read-only with query_only=1.",
+    "Spool reservation and release invariants in src/spool.rs and src/file_io.rs enforce private 0700/0600 permissions, O_NOFOLLOW/symlink containment, source-identity rechecks (device/inode/size/mtime) before and after copy, atomic temp-to-final rename with parent-dir fsync, and SAVEPOINT-wrapped spool::release (SC44-002) gating upload_progress cleanup in src/service.rs.",
+    "Local retention and cache-trim safety in src/retention.rs and src/service.rs is conservative and crash-safe: whole-thread evaluation protects open work, active claims, in-progress/uncertain effects, queued/uncertain/held/quarantined replies, spool files, resolution/handover evidence, and local-only history without an active legacy share copy; apply_local_rows uses per-thread savepoints in bounded groups and finish_local_trim unlinks deterministic cache paths synchronously after DB commit.",
+    "Detach/reattach and lifecycle state transitions in src/bindings.rs and src/service.rs fail closed on contradictory options, pending work, in-flight being_sent operations across outbox/held_drafts/sync_quarantine (LC44B-001), purged tombstones, and revoked memberships, while synchronously unlinking deterministic cache files on --remove-cache (LC-002/LC37B-001) and resetting SyncRuntime epoch/follow-up state (LC40B-001).",
+    "Unix IPC in src/ipc/unix.rs enforces private 0700 state directories, symlink refusal, O_NOFOLLOW file locking, peer UID verification (SO_PEERCRED/LOCAL_PEERCRED), whole-message read timeouts on accepted sockets (CONC-01), fallback directory recovery from /tmp squatting via private_runtime_dir() (LC-011), and bounded slow-client attendance in src/service.rs."
+  ],
+  "coverage": [
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read lines 1-3717 in full. Verified conservative thread eligibility engine, cutoff/age parsing, HistoryPreviewStore bounds/TTL, local_preview_inner (+channel_id = ?1 at lines 779, 783 confirming ARCH38-002, sync_quarantine protection at lines 789-793, legacy share_in_use/messages_on_share check at lines 711-727), apply_local_rows per-thread savepoints and retained_paths/cached_somewhere guards, local_policy_* audit/pause/due transitions, and abandon_interrupted_trims."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read lines 1-3943 in full. Verified SCHEMA_VERSION = 21, MIGRATIONS 1..21 atomic transaction application, validate() coverage of V1..V21 tables/columns/indexes/triggers, secure_journal_file (0600), and read-only diagnose() with query_only and busy_timeout."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read lines 1-3053 in full. Verified LC-002 (lines 547-560: cache_files and attachments::channel_cache_files unlinked synchronously only when cache_cleared is true), LC-007/SYNC-012 (lines 2010-2069: roster selects m.origin col 9 and binding_count col 10 and emits both fields accurately), LC-009/SYNC-011 (lines 376-400, 569-592, 610-709: pending_counts, discard_pending_rows, and export_pending all cover sync_quarantine with staged_files and may_have_arrived), LC36D-03 (lines 978-1020: set_observed_lifecycle preserves purged/last_error, detached when detached_at IS NOT NULL, and membership_revoked), ARCH37-005/ARCH38-002 (lines 376-381, 582, 619 use +channel_id = ?1), and LC44B-001 (lines 321-339: pub resolve_lifecycle_channel propagates SQLite errors)."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read lines 1-1184 in full. Verified reservation/quota accounting (MAX_FILE_BYTES, MAX_MESSAGE_BYTES, MAX_SPOOL_BYTES, 0o700 private dir), LC-009/SYNC-011 (lines 265-296: unreferenced_staged protects sync_quarantine staged_files alongside outbox, held_drafts, upload_progress, and message_attachments), and SC44-002 (lines 314-343: spool::release wraps delete_rows in SAVEPOINT spool_release, rolls back on error and returns Err(journal_error()) before unlinking files)."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read lines 1-1736 in full. Verified bounded FilePool worker queue and import_copies reservation (ImportPlace Drop), O_NOFOLLOW/symlink escape checks within canonical root, pre/post-copy source identity checks (dev/ino/size/mtime), 0600 file creation, atomic rename + dir fsync, and bounded chunk reads."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read lines 1-1998 in full. Verified Envelope/ErrorBody constructors, exit code mapping, error sanitization/details, and remote_pending read-vs-write classification (lines 923-996)."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read lines 1-469 in full. Verified protocol/limit constants, allowed field lists, capability_block construction, and command/feature exposure."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-203 in full. Verified protocol/size/timeout constants (REQUEST_LIMIT, RESPONSE_LIMIT, ANSWER_TIMEOUT, DEFERRED_READ_TIMEOUT) and platform dispatch."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read lines 1-1067 in full. Verified CONC-01 (lines 43-71: read_message enforces whole-message deadline on accepted connections), LC-011 (lines 456-565: endpoint_path iterates fallback_dirs trying /tmp/pq-{uid}-{hash16} then private_runtime_dir() verified 0o700 owned by geteuid()), peer UID checks, O_NOFOLLOW lock acquisition, and remove_ended_runs."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read lines 1-966 in full (Windows unsupported in this release; reviewed for contract parity and no cross-platform leakage into Unix paths)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Cross-checked daemon loop, Attendants/Seat concurrency bounds (CONC-01, lines 1540-1775), upload settlement SC44-002 (PendingUpload::commit_accepted lines 5741-5748, PendingUpload::fail lines 6096-6104, release_settled_uploads lines 6124-6132 gating messages::clear_progress on spool::release(...).is_ok()), channel_detach/channel_reattach (LC40B-001 lines 9102-9106, 9152-9154; LC44B-001 lines 9072-9085), history_preview/apply/policy/retrieve and finish_local_trim (synchronous cache unlink at lines 13572-13575), apply_retirements_page (lines 21955-22026), and client_read_timeout (lines 3262-3328)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Cross-checked outbox/held_drafts queries, WAITING_OF_CHANNEL (lines 2624-2631, uses +o.channel_id = ?1), count_may_have_arrived (line 3075, uses +channel_id = ?1), and channel_pending_operation_ids (LC44B-001, lines 2668-2691 — verified functional coverage of outbox/held_drafts/sync_quarantine and identified LC45B-001 missing +channel_id = ?1 planner hint)."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read lines 1-605 in full. Verified LC-009/SYNC-011 (lines 133-146 preserving held_drafts $.staged_files) and ARCH38-002 (lines 152, 165, 171 using +channel_id = ?1)."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read lines 1-1339 in full. Verified cache_file path isolation (<state>/cache/attachments/<channel>/<message>/<file_id>), clear_channel_cache_rows, orphan_cache_files, and portable name validation."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800. Verified ARCH38-002 (leave_local at lines 519, 521 uses +channel_id = ?1 and all_outbox_summary pre-aggregates active outbox states)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Cross-checked SyncRuntime fields (being_sent, pending_accepted, pending_revoked_holds) and apply_retirements (lines 1277-1385: detached guard and still_referenced cache check)."
+    },
+    {
+      "module": "src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Cross-checked share_in_use (lines 1650-1659) and messages_on_share (lines 1664-1686) to verify local retention cannot evict unshared or pending legacy messages."
+    },
+    {
+      "module": "src/schema.sql and migrations (schema_007..009, 020..021)",
+      "depth": "partial",
+      "note": "Verified outbox PRIMARY KEY, CHECK (state IN ('queued', 'accepted', 'uncertain', 'failed')), and outbox_due(state, retry_at) index supporting LC45B-001, plus schema_020/021 alignment with journal.rs validate()."
+    }
+  ],
+  "checks_run": [
+    "Static full-file source audit of all 10 assigned files in /tmp/pq-audit/neon (commit ac2ba3a)",
+    "End-to-end execution-path tracing from retention, bindings, spool, file_io, journal, domain, contract, and ipc into service.rs, messages.rs, sync.rs, sync_quarantine.rs, attachments.rs, snapshot.rs, and legacy/adapter.rs",
+    "Direct code verification of all fixed-pending-review findings in scope (LC-002, LC-007, LC-009, LC-011, CONC-01, SYNC-011, LC36D-03, ARCH37-005, ARCH38-002, LC40B-001, LC44B-001, SC44-002)",
+    "Static SQL schema and index-plan analysis against src/schema.sql and migrations"
+  ],
+  "limitations": [
+    "Strictly read-only audit environment: no cargo build, cargo test, clippy, or runtime EXPLAIN QUERY PLAN execution was performed.",
+    "Windows is unsupported in this release and src/ipc/windows.rs was audited statically only.",
+    "macOS-specific syscalls (_CS_DARWIN_USER_TEMP_DIR, LOCAL_PEERCRED) were verified statically without runtime execution.",
+    "Cross-module files outside the assigned 1b set (src/service.rs, src/messages.rs, src/sync.rs, src/snapshot.rs, src/legacy/adapter.rs) were read partially along traced call paths rather than exhaustively."
+  ],
+  "release_blockers": []
+}

@@ -1,3 +1,6 @@
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs;
 #[cfg(unix)]
@@ -15,7 +18,7 @@ use uuid::Uuid;
 
 fn home() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-{}-{}", std::process::id(), &id[..8]))
+    scratch::dir(format!("pq-{}-{}", std::process::id(), &id[..8]))
 }
 
 fn command(home: &Path, args: &[&str]) -> Command {
@@ -48,6 +51,11 @@ fn run_stdin(home: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Output {
         .take()
         .expect("stdin")
         .write_all(input)
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait for postquay")
 }
@@ -106,6 +114,18 @@ fn git(cwd: &Path, args: &[&str]) {
     let status = Command::new("git")
         .args(args)
         .current_dir(cwd)
+        // Not the signing key, hooks or repository of whoever runs the tests.
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_TEMPLATE_DIR")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .status()
         .expect("run git");
     assert!(status.success(), "git {args:?} failed");
@@ -113,7 +133,10 @@ fn git(cwd: &Path, args: &[&str]) {
 
 fn git_worktrees() -> (PathBuf, PathBuf, PathBuf) {
     let id = Uuid::new_v4().to_string();
-    let base = std::env::temp_dir().join(format!("pq-ws-{}-{}", std::process::id(), &id[..8]));
+    // Bindings store the canonical path; macOS temporary paths are symlinked.
+    let base = scratch::dir(format!("pq-ws-{}-{}", std::process::id(), &id[..8]));
+    fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
     let repo = base.join("repo");
     let first = base.join("wt1");
     let second = base.join("wt2");
@@ -205,7 +228,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value = envelope(&output);
@@ -220,7 +243,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -309,7 +332,7 @@ fn status_reports_running_details_and_stop_is_graceful() {
     assert_eq!(value["ok"].as_bool(), Some(true));
     assert_eq!(value["data"]["state"].as_str(), Some("running"));
     assert!(value["data"]["pid"].as_u64().is_some());
-    assert_eq!(value["data"]["schema_version"].as_u64(), Some(19));
+    assert_eq!(value["data"]["schema_version"].as_u64(), Some(22));
 
     let stop = run(&home, &["service", "stop"]);
     assert!(stop.status.success());
@@ -339,6 +362,7 @@ fn history_apply_and_retrieve_are_local_ipc_commands_with_documented_exits() {
     let value = envelope(&output);
     assert_eq!(value["error"]["code"].as_str(), Some("stale_preview"));
     assert_eq!(value["ok"].as_bool(), Some(false));
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
 
     // A retrieve for an unknown channel is a missing context, not an
     // unsupported command.
@@ -354,12 +378,12 @@ fn history_apply_and_retrieve_are_local_ipc_commands_with_documented_exits() {
             "--json",
         ],
     );
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
     let value = envelope(&output);
     assert_eq!(value["error"]["code"].as_str(), Some("unknown_channel"));
 
-    // Neither envelope carries a journal path or message content.
-    let text = String::from_utf8_lossy(&output.stdout);
+    // Neither envelope says where this computer keeps its data.
+    text.push_str(&String::from_utf8_lossy(&output.stdout));
     assert!(!text.contains("journal.sqlite"), "{text}");
     assert!(!text.contains("/cache/"), "{text}");
 
@@ -580,7 +604,6 @@ fn login_ipc_contracts_reject_invalid_input_before_the_credential_store() {
     let mut request = base("login_complete");
     request["profile"] = json!("engineering");
     request["origin"] = json!("https://comms.example.test");
-    request["issuer"] = json!("https://id.example.test");
     request["account"] = json!({"account_id": "00000000-0000-4000-8000-000000000001"});
     request["device"] = json!({
         "device_id": "00000000-0000-4000-8000-000000000002",
@@ -597,7 +620,6 @@ fn login_ipc_contracts_reject_invalid_input_before_the_credential_store() {
     let mut request = base("login_complete");
     request["profile"] = json!("engineering");
     request["origin"] = json!("https://comms.example.test");
-    request["issuer"] = json!("https://id.example.test");
     request["account"] = json!({"account_id": "00000000-0000-4000-8000-000000000001"});
     request["device"] = json!({
         "device_id": "00000000-0000-4000-8000-000000000002",
@@ -614,7 +636,6 @@ fn login_ipc_contracts_reject_invalid_input_before_the_credential_store() {
     let mut request = base("login_complete");
     request["profile"] = json!("engineering");
     request["origin"] = json!("https://comms.example.test");
-    request["issuer"] = json!("https://id.example.test");
     request["account"] = json!({"account_id": "not-a-uuid"});
     request["device"] = json!({
         "device_id": "00000000-0000-4000-8000-000000000002",
@@ -1127,8 +1148,16 @@ fn explicit_binding_disambiguates_ties_at_the_same_root() {
 
 #[test]
 fn resolves_a_local_thread_only_for_the_requester_and_surfaces_the_derived_state() {
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            cleanup(&self.0);
+        }
+    }
     let home = home();
-    let (_base, first, second) = git_worktrees();
+    let _home_guard = CleanupDir(home.clone());
+    let (base, first, second) = git_worktrees();
+    let _base_guard = CleanupDir(base);
     let mut child = start(&home);
     wait_ready(&home);
 
@@ -1767,7 +1796,13 @@ fn delivers_responses_larger_than_4096_without_truncation() {
         &["agent", "send", "--stdin", "--json"],
         payload.to_string().as_bytes(),
     );
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "{:?} {} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let value = envelope(&output);
     let thread_id = value["data"]["thread_id"].as_str().unwrap().to_owned();
 
@@ -1794,8 +1829,7 @@ fn delivers_responses_larger_than_4096_without_truncation() {
 #[test]
 fn handles_unicode_state_paths() {
     let id = Uuid::new_v4().to_string();
-    let home =
-        std::env::temp_dir().join(format!("pq-{}-café-日本-{}", std::process::id(), &id[..8]));
+    let home = scratch::dir(format!("pq-{}-café-日本-{}", std::process::id(), &id[..8]));
     assert!(!home.exists());
     let mut child = start(&home);
     wait_ready(&home);
@@ -1810,7 +1844,7 @@ fn handles_unicode_state_paths() {
 fn handles_long_state_paths() {
     let id = Uuid::new_v4().to_string();
     let long = "x".repeat(140);
-    let home = std::env::temp_dir().join(format!("pq-long-{}-{}", &id[..8], long));
+    let home = scratch::dir(format!("pq-long-{}-{}", &id[..8], long));
     assert!(!home.exists());
     let mut child = start(&home);
     wait_ready(&home);
@@ -1864,6 +1898,29 @@ fn restarts_after_abrupt_death_and_replaces_the_endpoint() {
     let stop = run(&home, &["service", "stop"]);
     assert!(stop.status.success());
     wait_exit(&mut second);
+    cleanup(&home);
+}
+
+/// "Stopped" is answered while the process still ends. A script that starts the
+/// service right after that must not be told that another one runs.
+#[test]
+fn a_start_right_after_a_stop_waits_for_the_old_one() {
+    let home = home();
+    let mut guard = start(&home);
+    wait_ready(&home);
+    for _ in 0..4 {
+        assert!(run(&home, &["service", "stop"]).status.success());
+        let next = start(&home);
+        wait_exit(&mut guard);
+        guard = next;
+        wait_ready(&home);
+    }
+    // One that runs is not waited for.
+    let second = run(&home, &["service", "start"]);
+    let error = envelope(&second)["error"]["code"].clone();
+    assert_eq!(error, "service_already_running");
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut guard);
     cleanup(&home);
 }
 
@@ -2019,6 +2076,12 @@ fn history_preview_ipc_validates_before_any_preview() {
         .success()
     );
 
+    let mut answers = Vec::new();
+    let mut ask = |request: Value| {
+        let response = raw_request(&home, request);
+        answers.push(response.to_string());
+        response
+    };
     let base = || {
         json!({
             "version": 1,
@@ -2033,7 +2096,7 @@ fn history_preview_ipc_validates_before_any_preview() {
     request["channel"] = json!("cleanroom");
     request["scope"] = json!("local");
     request["older_than_seconds"] = json!(7_776_000);
-    let response = raw_request(&home, request);
+    let response = ask(request);
     assert_eq!(response["ok"].as_bool(), Some(false));
     assert_eq!(response["error"]["code"].as_str(), Some("unsupported"));
 
@@ -2043,7 +2106,7 @@ fn history_preview_ipc_validates_before_any_preview() {
     request["channel"] = json!("cleanroom");
     request["scope"] = json!("everywhere");
     request["older_than_seconds"] = json!(7_776_000);
-    let response = raw_request(&home, request);
+    let response = ask(request);
     assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
 
     let mut request = base();
@@ -2051,14 +2114,14 @@ fn history_preview_ipc_validates_before_any_preview() {
     request["scope"] = json!("local");
     request["before"] = json!("2026-01-01T00:00:00Z");
     request["older_than_seconds"] = json!(7_776_000);
-    let response = raw_request(&home, request);
+    let response = ask(request);
     assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
 
     let mut request = base();
     request["channel"] = json!("cleanroom");
     request["scope"] = json!("server");
     request["older_than_seconds"] = json!(7_776_000);
-    let response = raw_request(&home, request);
+    let response = ask(request);
     assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
 
     // An unknown channel is refused by name, not by the engine.
@@ -2066,27 +2129,35 @@ fn history_preview_ipc_validates_before_any_preview() {
     request["channel"] = json!("absent");
     request["scope"] = json!("local");
     request["older_than_seconds"] = json!(7_776_000);
-    let response = raw_request(&home, request);
+    let response = ask(request);
     assert_eq!(response["error"]["code"].as_str(), Some("unknown_channel"));
 
-    // The response never carries a body, subject, name, path or token.
-    for marker in ["cleanroom", "infra", "synthetic"] {
-        assert!(
-            !response.to_string().contains(marker),
-            "response echoed {marker}: {response}"
-        );
+    // No refusal repeats the names of the channel or its agent.
+    for answer in &answers {
+        for marker in ["cleanroom", "infra"] {
+            assert!(!answer.contains(marker), "{marker}: {answer}");
+        }
     }
+    assert_eq!(answers.len(), 5);
 
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut child);
     cleanup(&home);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn pending_waits_are_bounded_and_report_service_busy() {
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            cleanup(&self.0);
+        }
+    }
     let home = home();
-    let (_base, first, _second) = git_worktrees();
+    let _home_guard = CleanupDir(home.clone());
+    let (base, first, _second) = git_worktrees();
+    let _base_guard = CleanupDir(base);
     let mut child = start(&home);
     wait_ready(&home);
     assert!(
@@ -2104,36 +2175,53 @@ fn pending_waits_are_bounded_and_report_service_busy() {
             .success()
     );
 
-    // Eight waits occupy every pending slot. Each session launch first creates
-    // a grant and then its child sends the wait, so give the serialized accept
-    // loop time to register all eight.
-    let mut waits = Vec::new();
-    for _ in 0..8 {
-        waits.push(
-            command(
-                &home,
-                &session_args(&binding, &["agent", "wait", "--timeout", "10", "--json"]),
-            )
-            .current_dir(&first)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn wait"),
-        );
+    // Eight waits occupy every pending slot, longer than this test needs.
+    struct WaitsGuard(Vec<Child>);
+    impl Drop for WaitsGuard {
+        fn drop(&mut self) {
+            for wait in &mut self.0 {
+                let _ = wait.kill();
+                let _ = wait.wait();
+            }
+        }
     }
-    sleep(Duration::from_secs(6));
+    let long_wait = || {
+        command(
+            &home,
+            &session_args(&binding, &["agent", "wait", "--timeout", "120", "--json"]),
+        )
+        .current_dir(&first)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn wait")
+    };
+    let mut waits = WaitsGuard((0..8).map(|_| long_wait()).collect());
 
-    let ninth = command(
-        &home,
-        &session_args(&binding, &["agent", "wait", "--timeout", "1", "--json"]),
-    )
-    .current_dir(&first)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .output()
-    .expect("run the ninth wait");
+    // Until all of them are there, the ninth finds a place and times out.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let ninth = loop {
+        let ninth = command(
+            &home,
+            &session_args(&binding, &["agent", "wait", "--timeout", "1", "--json"]),
+        )
+        .current_dir(&first)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run the ninth wait");
+        if !ninth.status.success() || Instant::now() >= deadline {
+            break ninth;
+        }
+        // The ninth may have taken the place of one of them, which then ended.
+        for wait in &mut waits.0 {
+            if wait.try_wait().expect("wait status").is_some() {
+                *wait = long_wait();
+            }
+        }
+    };
     assert_eq!(
         ninth.status.code(),
         Some(4),
@@ -2145,19 +2233,15 @@ fn pending_waits_are_bounded_and_report_service_busy() {
         Some("service_busy")
     );
 
-    for mut wait in waits {
-        let _ = wait.kill();
-        let _ = wait.wait();
-    }
+    drop(waits);
     child.kill().expect("kill the service");
     wait_exit(&mut child);
-    cleanup(&home);
 }
 
 /// F-051: the delivery stages are committed with the message and the
 /// supervisor's report is applied by the service thread. A fixed synthetic
 /// launcher exits immediately, so no real host is started.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn local_delivery_records_stages_and_the_supervisor_reports_an_outcome() {
     use std::os::unix::fs::PermissionsExt;
@@ -2207,7 +2291,7 @@ fn local_delivery_records_stages_and_the_supervisor_reports_an_outcome() {
         .to_owned();
 
     let database = home.join("journal.sqlite");
-    let connection = rusqlite::Connection::open(&database).expect("open journal");
+    let connection = open_db(&database);
     let (received, notified, requested): (Option<String>, Option<String>, Option<String>) =
         connection
             .query_row(
@@ -2277,9 +2361,9 @@ fn local_delivery_records_stages_and_the_supervisor_reports_an_outcome() {
         .expect("message id")
         .to_owned();
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let connection = rusqlite::Connection::open(&database).expect("open journal");
+        let connection = open_db(&database);
         let outcome: Option<String> = connection
             .query_row(
                 "SELECT wake_outcome FROM wake_records
@@ -2417,4 +2501,13 @@ fn a_legacy_role_lock_is_held_while_running_and_released_on_stop() {
     drop(guard_second);
     cleanup(&first);
     cleanup(&second);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

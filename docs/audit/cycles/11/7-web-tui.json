@@ -1,0 +1,84 @@
+{
+  "summary": "Web app, its routes and the live terminal are in good shape. The cycle 9 and 10 fixes in this area that were still pending hold in the code. Two P3 defects remain, both in web/src/components/recent-sign-in.tsx, the component added for 4SS9-002 and extended for WT10-03: (1) after another person's passkey was used and the server does not answer the next reads, the page keeps showing the first person but acts as the second; (2) the hook has one slot for its question, so a late answer or a second request drops a question without settling it, and that action is lost without a word. Everything here comes from reading the source; nothing was built or run.",
+  "findings": [
+    {
+      "id": "WT11-01",
+      "title": "After somebody else's passkey was used, a page that cannot reload goes on showing the first person and acts as the second",
+      "category": "frontend session identity",
+      "location": "web/src/components/recent-sign-in.tsx:11-28 (usePasskey); web/src/main.tsx:36-60 (refresh, changed); web/src/lib/session.ts:49-62 (tracked)",
+      "evidence": "usePasskey posts /sign-in. That path is in OWN_CHANGE, so on 204 tracked() sets `held = current()`, which is now the token of whoever owns the passkey. It then reads /state. If that read fails, it dispatches IDENTITY_CHANGED with the comment 'Nobody knows for whom this page would act now, so it loads again'. The listener is `if (await refresh()) setVisit(...)`. refresh() catches a failed read, only calls setError and returns undefined; App renders `error` only while `state` is missing, so the old state, with the first person as `me`, stays on screen. From then on held === current(), so changedElsewhere() is false and neither isStale() nor the focus listener notices anything. token() sends the second person's CSRF token with their session cookie, which the server accepts. No test in pages.test.tsx or session.test.ts covers a passkey of another person or a failed /state after it.",
+      "reproduction": "By trace, not run. 1. Person A, with a passkey, has a page open and signed in more than 10 minutes ago; the browser or a security key also offers a passkey of person B on the same server. 2. A presses Connect a computer; the server answers passkey_required. 3. In the prompt, B's passkey is chosen; POST /sign-in answers 204 and sets B's cookies. 4. The connection drops or the server answers 5xx, so GET /state fails in usePasskey and again in refresh(), which runs straight after it. 5. The page still says 'Signed in as A' and shows 'The server did not say who is signed in. Try again.' 6. The connection returns and the person presses Connect a computer again: the request succeeds with B's fresh session and the link shown connects a computer as B.",
+      "root_cause": "The page adopts the new token as its own before it knows whose it is, and the reload that should put this right gives up after one failed read, which is likely in the same outage.",
+      "impact": "Changes are made for another person than the one the page names: a computer link, a script key or a new passkey for the wrong account. It needs two people's passkeys in one browser and a failure at that moment, so it is rare. No server rule is bypassed, because B did sign in.",
+      "recommendation": "In the IDENTITY_CHANGED listener, drop the old state when refresh() fails (setState(undefined)), so the existing 'The server did not answer' page replaces the first person's page, and let it try again. Alternatively, have usePasskey keep the old token until /state has confirmed the same account and organisation, so that isStale() keeps refusing.",
+      "tradeoffs": "Dropping the state loses what was typed in an open form. That already happens on every change of identity.",
+      "verification": "A page test: POST /sign-in answers 204 and changes the CSRF cookie, GET /state fails twice and then names the other person. Expect that the first person's page is gone and that no change is sent before /state has answered.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT11-02",
+      "title": "A late or second 'Confirm it is you' drops the open question, and its action is lost without a word",
+      "category": "frontend state",
+      "location": "web/src/components/recent-sign-in.tsx:62-110 (useRecentSignIn: asked, recently, the onSubmit of PasswordForm and the onDone of PasskeyInstead)",
+      "evidence": "`asked` is one state slot holding the resolve and reject functions of the promise that recently() waits for. (a) The onSubmit handler awaits POST /password/confirm and then calls setAsked(undefined) and asked?.answered(), where `asked` is the question of the render that was submitted. If that question was closed with Esc and a new one opened meanwhile, setAsked(undefined) closes the new one, while answered() settles the old one, which was already rejected. Radix does not call onOpenChange for a close from a prop, so the new promise is never settled. onDone of PasskeyInstead does the same. (b) Two recently() calls whose refusals both arrive before a dialog blocks the page call setAsked twice, and the first promise is overwritten. In People the menu entries are not disabled while an action runs, so this is possible there. The setLeaving, setEnding and setRemoving handlers elsewhere already guard against this with `now === x ? undefined : now`.",
+      "reproduction": "By trace, not run. (a) With a password and an old sign-in on a slow connection: press Connect a computer, type the password, press Continue, press Esc before the answer, then press Connect a computer again. Its request is refused while the first confirmation is still under way, so a second question opens. When the first confirmation answers, that question disappears. The second action never runs, and useAction stays busy, so Connect a computer is disabled until the page is loaded again. (b) In People, choose Make an administrator for one person and, before the answer, for a second person. After the confirmation only the second is changed, and nothing is said about the first.",
+      "root_cause": "One slot for a pending promise is cleared or replaced without checking which question it holds and without settling the one that is dropped.",
+      "impact": "An action silently does not happen, and in case (a) the button stays disabled until a reload. Nothing wrong is written.",
+      "recommendation": "Clear the slot only if it still holds the same question: setAsked((now) => (now === asked ? undefined : now)). In recently(), refuse the earlier question, or let both wait for one shared confirmation, when a new one is asked.",
+      "tradeoffs": "None of note. Sharing one confirmation saves a second question but needs a list of waiters.",
+      "verification": "Two page tests: hold POST /password/confirm, press Esc, ask again, release it, and expect the second question to stay open or its action to finish; and two guarded changes in People at once, expecting both to finish or the first to be reported.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Every web change passes an origin check, a CSRF token and the strong-session rule in one middleware; adding a way in is checked again on the server against the age of the session.",
+    "Messages are rendered as React text under a policy without inline scripts; downloads and API answers carry nosniff and no-store.",
+    "The channel page reads pages of one retention revision only, so a deletion cannot leave old text on screen, and bursts of hints are coalesced.",
+    "The terminal matches every read and preview to the view, channel and request that asked for it, blocks changes until an uncertain one is reconciled, and names the target in its confirmations.",
+    "The page tests use rendered components with axe and hold answers back to test late results."
+  ],
+  "coverage": [
+    {"module": "web/src (lib, components, pages, main.tsx)", "depth": "full", "note": "All source files read except logo.tsx. pages.test.tsx read; session.test.ts, threads.test.ts, approvals.test.ts and clipboard.test.ts not read."},
+    {"module": "web/dist", "depth": "skimmed", "note": "Four recent strings of the source were searched for in app.js and found. Not rebuilt or compared."},
+    {"module": "src/server/web/mod.rs", "depth": "full", "note": "Routes, headers, cookies, origin and session checks, join script."},
+    {"module": "src/server/web/api.rs", "depth": "full", "note": "All handlers and the live feed."},
+    {"module": "src/server/web/sessions.rs", "depth": "partial", "note": "All product code; its tests only in part."},
+    {"module": "src/server/web/passwords.rs", "depth": "partial", "note": "Lines 1-330: rules, hashing, limits and lookup. The rest not read."},
+    {"module": "src/server/web/passkeys.rs", "depth": "not_read", "note": "Signature checks left to the server security pass."},
+    {"module": "src/tui.rs", "depth": "partial", "note": "Read: state, gates, outcome handling, views, forms, workers and run loop, and a few of the tests. The parsers of service answers were mostly only outlined."},
+    {"module": "src/ui.rs", "depth": "partial", "note": "Read: live frame, key bars, help, popups, roster, forms, history, sidebar, summary, threads and messages. Not read: coordinator, handover, transfer, join, departure, detach, lifecycle, updates and wake drawing, the demo, and the tests."},
+    {"module": "docs/guide", "depth": "partial", "note": "Statements about the web app, sign-in, the terminal screen, wake and approvals were searched for and compared with the code; the rest was not read."},
+    {"module": "docs/hld/17-keys-and-web-app.md", "depth": "full", "note": "Its sign-in, step-up and approval rules match the code read."},
+    {"module": "4SS8-001", "depth": "full", "note": "Holds. remove_passkey ends unused computer links, and revoke_device_transaction does so for the browser entry. The named test was not read."},
+    {"module": "4SS9-002", "depth": "full", "note": "The server rule holds: require_recent guards person links, computer links, keys, passkeys and a first password. a_link_or_key_needs_a_recent_sign_in would fail without it. Its web side has WT11-01 and WT11-02."},
+    {"module": "4SS10-001", "depth": "full", "note": "Holds. change_person asks for a recent sign-in for role admin and state active; the parser accepts no other spelling of either. Covered by the same server test and by a People page test."},
+    {"module": "4SS10-003", "depth": "partial", "note": "join_with_password ends browsers and computer links when a password existed. Its test was not read."},
+    {"module": "WT9-01", "depth": "full", "note": "Holds. action_refused clears the waiting mark of each view that sets one, and the test uses a queue without room."},
+    {"module": "WT9-04", "depth": "full", "note": "Holds. A stale policy is read again, typed fields stay, and a change by somebody else is told and clears the phrase. The test covers both outcomes."},
+    {"module": "WT10-01", "depth": "full", "note": "Holds. A refused history preview clears the apply and trim flags. The test checks the apply flag. Pressing F, S and L in quick succession was traced too: the queue of one refuses the last read, which clears the flag."},
+    {"module": "WT10-02", "depth": "full", "note": "Holds. The mark is cleared where the local apply replaces the waiting policy read, and where a policy change ends. No test of its own, as stated."},
+    {"module": "WT10-03", "depth": "full", "note": "The passkey button is there when the person has one, and the test can fail. The added path has WT11-01 and WT11-02."},
+    {"module": "CLI9-001", "depth": "partial", "note": "The wake examples in the operator reference start postquay session launch. The parser test was not read."},
+    {"module": "CLI10-003", "depth": "partial", "note": "The wake examples in the operator reference use an absolute launcher path. The command help was not checked."},
+    {"module": "Other WT, WT2 to WT8 ids", "depth": "partial", "note": "Seen in passing while reading the current code, with no regression noticed; not verified again one by one."}
+  ],
+  "checks_run": [
+    "Reading and searching the source with sed, grep and cat",
+    "A search for four recent source strings in web/dist/app.js: all found",
+    "A parse of this report as JSON"
+  ],
+  "limitations": [
+    "The brief forbids building or running the product and its tests, so no browser, terminal, axe or screen check was made. Both findings are traces through the code.",
+    "Contrast, zoom, layout, screen reader output and latency were not measured; evidence.md was taken as the implementer's statement.",
+    "Some tool output was too long and was saved by the tool under the home directory. Those saved copies were not opened; the parts were read again from the checkout."
+  ],
+  "release_blockers": []
+}

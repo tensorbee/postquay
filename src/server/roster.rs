@@ -9,16 +9,18 @@
 
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
+use crate::server::is_uuid;
 use crate::server::membership;
 use crate::server::sessions::{self, SessionStatus, device_suffix, display_label};
 use rusqlite::{Connection, params};
 use std::time::SystemTime;
-use uuid::Uuid;
 
 /// Display caps for untrusted labels.
 pub const MAX_AGENT_DISPLAY: usize = 32;
 pub const MAX_USERNAME_DISPLAY: usize = 32;
 pub const MAX_HOSTNAME_DISPLAY: usize = 64;
+/// This many sessions fit in one response of the client.
+pub const MAX_SESSIONS: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterRow {
@@ -60,13 +62,25 @@ struct RawRow {
 
 /// One row per open session in a channel the caller can read. Ended and revoked
 /// session rows stay as history but are omitted by default.
+#[cfg(test)]
 pub fn roster(
     connection: &Connection,
     context: &AuthContext,
     channel_id: &str,
     now: SystemTime,
 ) -> Result<Vec<RosterRow>, AuthError> {
-    if Uuid::parse_str(channel_id).is_err() {
+    Ok(roster_part(connection, context, channel_id, now, MAX_SESSIONS)?.0)
+}
+
+/// The newest `limit` sessions, and whether there are more.
+pub fn roster_part(
+    connection: &Connection,
+    context: &AuthContext,
+    channel_id: &str,
+    now: SystemTime,
+    limit: usize,
+) -> Result<(Vec<RosterRow>, bool), AuthError> {
+    if !is_uuid(channel_id) {
         return Err(AuthError::NotFound);
     }
     let channel = membership::resolve_channel(connection, &context.org.org_id, channel_id)?
@@ -97,33 +111,42 @@ pub fn roster(
                  ON om.org_id = s.org_id AND om.account_id = s.account_id
              WHERE s.channel_id = ?1 AND s.org_id = ?2
                AND s.ended_at IS NULL AND s.revoked_at IS NULL
-             ORDER BY n.name, s.device_id, s.session_id",
+             ORDER BY s.last_seen DESC, s.session_id LIMIT ?3",
         )
         .map_err(|_| AuthError::Internal)?;
-    let rows = statement
-        .query_map(params![channel.channel_id, context.org.org_id], |row| {
-            Ok(RawRow {
-                agent_id: row.get(0)?,
-                name: row.get(1)?,
-                agent_state: row.get(2)?,
-                account_id: row.get(3)?,
-                username: row.get(4)?,
-                hostname: row.get(5)?,
-                device_id: row.get(6)?,
-                session_id: row.get(7)?,
-                tool: row.get(8)?,
-                last_seen: row.get(9)?,
-                ended_at: row.get(10)?,
-                revoked_at: row.get(11)?,
-                device_revoked_at: row.get(12)?,
-                kind: row.get(13)?,
-                grant_active: row.get(14)?,
-                membership_active: row.get(15)?,
-            })
-        })
+    let mut rows = statement
+        .query_map(
+            params![channel.channel_id, context.org.org_id, limit as i64 + 1],
+            |row| {
+                Ok(RawRow {
+                    agent_id: row.get(0)?,
+                    name: row.get(1)?,
+                    agent_state: row.get(2)?,
+                    account_id: row.get(3)?,
+                    username: row.get(4)?,
+                    hostname: row.get(5)?,
+                    device_id: row.get(6)?,
+                    session_id: row.get(7)?,
+                    tool: row.get(8)?,
+                    last_seen: row.get(9)?,
+                    ended_at: row.get(10)?,
+                    revoked_at: row.get(11)?,
+                    device_revoked_at: row.get(12)?,
+                    kind: row.get(13)?,
+                    grant_active: row.get(14)?,
+                    membership_active: row.get(15)?,
+                })
+            },
+        )
         .map_err(|_| AuthError::Internal)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| AuthError::Internal)?;
+
+    let truncated = rows.len() > limit;
+    rows.truncate(limit);
+    rows.sort_by(|a, b| {
+        (&a.name, &a.device_id, &a.session_id).cmp(&(&b.name, &b.device_id, &b.session_id))
+    });
 
     let mut name_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -172,7 +195,7 @@ pub fn roster(
             retired: row.agent_state == "retired",
         });
     }
-    Ok(roster)
+    Ok((roster, truncated))
 }
 
 #[cfg(test)]
@@ -186,6 +209,7 @@ mod tests {
     };
     use crate::server::test_support::FixedClock;
     use rusqlite::Connection;
+    use uuid::Uuid;
 
     const ISSUER: &str = "https://id.example.test";
     const T0: u64 = 1_000_000;
@@ -382,6 +406,7 @@ mod tests {
             connection,
             &admin,
             &CreateChannelInput {
+                join_existing: false,
                 name: "infra".to_owned(),
                 display_name: None,
                 visibility: ChannelVisibility::Private,
@@ -504,6 +529,15 @@ mod tests {
             8,
             "the suffix is the first 8 characters of the device ID"
         );
+        // A list that is cut short says so.
+        let part = |limit| {
+            let now = FixedClock::at(T0).now();
+            roster_part(&connection, &fixture.admin, &fixture.channel_id, now, limit)
+                .expect("roster")
+        };
+        let (newest, more) = part(rows.len() - 1);
+        assert_eq!((newest.len(), more), (rows.len() - 1, true));
+        assert!(!part(rows.len()).1);
     }
 
     #[test]

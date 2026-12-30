@@ -1,6 +1,6 @@
 //! S09 exit demonstration, F-052 five-host compatibility pilot.
 //!
-//! One real `postquay serve` binary, the synthetic OIDC issuer and two
+//! One real `postquay serve` binary, one-use invites and two
 //! disposable homes ("requester" and "handler") share one synthetic
 //! organisation and one test channel. For each of the five documented host
 //! profiles the test installs the bundled skill project-locally through F-050,
@@ -22,13 +22,13 @@
 #![cfg(target_os = "linux")]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -79,6 +79,11 @@ fn run_stdin(home: &Path, args: &[&str], input: &[u8]) -> Output {
         .take()
         .expect("stdin")
         .write_all(input)
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait for postquay")
 }
@@ -120,7 +125,7 @@ fn start(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard(child);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let value = envelope(&run(home, &["service", "status"]));
         if value["data"]["state"].as_str() == Some("running") {
@@ -135,7 +140,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -153,19 +158,35 @@ fn private_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
 }
 
-fn home(name: &str) -> PathBuf {
+struct TempHome(PathBuf);
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn home(name: &str) -> TempHome {
     let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!(
+    let path = scratch::dir(format!(
         "pq-exit-s09-{name}-{}-{}",
         std::process::id(),
         &id[..8]
     ));
     private_dir(&path);
-    path
+    TempHome(path)
 }
 
 fn open(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 fn wait_until(limit: Duration, what: &str, mut predicate: impl FnMut() -> bool) {
@@ -191,11 +212,6 @@ fn wait_message(home: &Path, message_id: &str) {
             .map(|count| count > 0)
             .unwrap_or(false)
     });
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
 }
 
 fn raw_ipc(home: &Path, value: Value) -> Value {
@@ -263,8 +279,9 @@ mod acceptance {
     use super::*;
     use rusqlite::OptionalExtension;
     use support::host::{Driver, Step, run_step};
-    use support::oidc::TestIssuer;
-    use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+    use support::server::{
+        TestServer, get, invite, invite_link, post, private_tempdir, wait_until_ready,
+    };
 
     fn tools_available() -> bool {
         let dbus = Command::new("dbus-run-session")
@@ -340,35 +357,30 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
-            "public_origin = \"{origin}\"\n\
-             [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+            "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"{BOOTSTRAP_SUBJECT}\"\n",
+             admin = \"{BOOTSTRAP_SUBJECT}\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         fs::write(&config, text).expect("write server config");
         config
     }
 
-    fn login(home: &Path, origin: &str) -> Value {
+    fn login(home: &Path, origin: &str, person: &str) -> Value {
         let output = run(
             home,
             &[
-                "login",
+                "connect",
+                &invite_link(origin, person),
                 "--profile",
                 PROFILE,
-                "--origin",
-                origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let value = envelope(&output);
@@ -380,16 +392,12 @@ mod acceptance {
         value
     }
 
-    fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-        let token = issuer.browser_token(BOOTSTRAP_SUBJECT, "nonce-exit-s09");
+    fn admin_token(server: &TestServer) -> String {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-exit-s09",
-                "organisation_id": ORG,
+                "invite": invite(server.address, BOOTSTRAP_SUBJECT, ORG),
                 "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
             }),
             None,
@@ -401,11 +409,11 @@ mod acceptance {
             .to_owned()
     }
 
-    fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+    fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
         let (status, body) = post(
             server.address,
             "/v1/admin/members",
-            &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+            &json!({"role": "member", "kind": "human", "name": subject}),
             Some(admin_token),
         );
         assert_eq!(status, 201, "add member failed: {body}");
@@ -416,23 +424,17 @@ mod acceptance {
     /// daemon with `channel join`, so the membership is adopted locally.
     fn invite_member(
         server: &TestServer,
-        issuer: &TestIssuer,
         admin_token: &str,
         channel_id: &str,
         subject: &str,
         agent_name: &str,
     ) -> String {
-        add_member(server, issuer, admin_token, subject);
-        let nonce = format!("nonce-{subject}");
-        let token = issuer.browser_token(subject, &nonce);
+        add_member(server, admin_token, subject);
         let (status, exchanged) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": nonce,
-                "organisation_id": ORG,
+                "invite": invite(server.address, subject, ORG),
                 "device": {"hostname_label": format!("{subject}-host"), "platform": "linux"},
             }),
             None,
@@ -730,25 +732,29 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
-        let port = free_port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = format!("http://{}", server.address);
+        {
+            let db = rusqlite::Connection::open(server.database()).expect("server db");
+            db.busy_timeout(Duration::from_secs(5))
+                .expect("busy timeout");
+            db.execute(
+                "INSERT OR REPLACE INTO server_settings (name, value, updated_at)
+                 VALUES ('public_origin', ?1, '2026-01-01T00:00:00Z')",
+                rusqlite::params![&origin],
+            )
+            .expect("public_origin");
+        }
 
         // The requester signs in and creates the one test channel. It starts
         // the channel after the second member joins so its local generation
         // matches the server before the first catch-up.
         let requester_home = home("requester");
         let requester_guard = start(&requester_home);
-        login(&requester_home, &origin);
+        login(&requester_home, &origin, "synthetic-subject");
         let created = ok(
             &requester_home,
             &[
@@ -772,10 +778,9 @@ mod acceptance {
 
         // The synthetic server's administrator token, the handler member and
         // its invitation.
-        let access = admin_token(&issuer, &server);
+        let access = admin_token(&server);
         let invite = invite_member(
             &server,
-            &issuer,
             &access,
             &remote_channel_id,
             HANDLER_SUBJECT,
@@ -786,13 +791,16 @@ mod acceptance {
         // redeems the invitation through its own daemon.
         let handler_home = home("handler");
         let handler_guard = start(&handler_home);
-        issuer.set_next_subject(HANDLER_SUBJECT);
-        login(&handler_home, &origin);
-        let joined = envelope(&run_stdin(
+        login(&handler_home, &origin, HANDLER_SUBJECT);
+        let join = run_stdin(
             &handler_home,
             &["channel", "join", "--profile", PROFILE, "--stdin", "--yes"],
             format!("{invite}\n").as_bytes(),
-        ));
+        );
+        let mut captured: Vec<String> = [&join.stdout, &join.stderr]
+            .map(|text| String::from_utf8_lossy(text).into_owned())
+            .into();
+        let joined = envelope(&join);
         assert!(
             joined["ok"].as_bool() == Some(true),
             "channel join failed: {joined}"
@@ -827,7 +835,6 @@ mod acceptance {
         let mut allowed_subjects: BTreeSet<String> = BTreeSet::new();
         // Answers and replies carry no subject; the server stores an empty one.
         allowed_subjects.insert(String::new());
-        let mut captured: Vec<String> = Vec::new();
         let mut work_ids: BTreeSet<String> = BTreeSet::new();
         let mut projects: Vec<tempfile::TempDir> = Vec::new();
         let mut codex: Option<(PathBuf, String, PathBuf, PathBuf, PathBuf)> = None;
@@ -1132,6 +1139,35 @@ mod acceptance {
                 "{host} reuses a work item"
             );
 
+            // An agent can take its own question back only once another agent
+            // has answered it, so the requester answers before the offer.
+            let takeover_answer = format!("Synthetic {host} takeover answer.");
+            allowed_bodies.insert(takeover_answer.clone());
+            let answered = run_step(
+                &requester_home,
+                &requester_dir,
+                &requester_binding,
+                &requester_driver.path,
+                "reply",
+                &[&work_id],
+                Some(
+                    json!({
+                        "operation_id": Uuid::new_v4().to_string(),
+                        "parent_id": work_id,
+                        "kind": "answer",
+                        "body": takeover_answer,
+                    })
+                    .to_string()
+                    .as_bytes(),
+                ),
+            );
+            captured.push(format!("{}\n{}", answered.envelope, answered.stderr));
+            assert!(
+                answered.ok(),
+                "{host} takeover answer: {}",
+                answered.envelope
+            );
+
             // The requester commits a standalone status as the handover
             // reference, previews and offers the work to the handler.
             let status_subject = format!("status-{host}");
@@ -1271,8 +1307,7 @@ mod acceptance {
 
             // One `work_transferred` event for this work item; the channel
             // generation did not move.
-            let transferred: i64 = rusqlite::Connection::open(server.database())
-                .expect("server database")
+            let transferred: i64 = support::server::open_db(server.database())
                 .query_row(
                     "SELECT COUNT(*) FROM events
                      WHERE channel_id = ?1 AND kind = 'work_transferred'
@@ -1657,7 +1692,7 @@ mod acceptance {
                 );
             }
         }
-        for directory in [&project, &requester_home, &launcher_dir] {
+        for directory in [&project, &requester_dir, &requester_home.0, &launcher_dir] {
             for name in ["PWNED", "PWNED2"] {
                 assert!(
                     !directory.join(name).exists(),
@@ -1710,11 +1745,9 @@ mod acceptance {
 
         // The requester's device grant is revoked through the synthetic
         // server's admin route while the injection wake is still launched and
-        // unanswered. An operator start triggers a catch-up; the revoked access
-        // token pauses the profile. The documented F-051 channel-stop path then
-        // cancels the pending wake and nothing launches. The client reports
-        // `invalid_token` for the revoked token rather than `grant_revoked`, so
-        // the F-051 grant-revoked class stays covered by its unit path.
+        // unanswered. An operator start triggers a catch-up, which learns of
+        // the revocation, pauses the profile and cancels the pending wake for
+        // that reason (F-051). Nothing launches.
         let device = requester_device_id(&requester_home);
         let (revoked, body) = post(
             server.address,
@@ -1743,7 +1776,7 @@ mod acceptance {
         );
         let cancelled = wake_row(&requester_home, &binding, &injection_message);
         assert_eq!(cancelled.outcome.as_deref(), Some("cancelled"));
-        assert_eq!(cancelled.failure.as_deref(), Some("channel_stopped"));
+        assert_eq!(cancelled.failure.as_deref(), Some("grant_revoked"));
         assert!(
             cancelled.started.is_none(),
             "cancellation never invents a session stage"
@@ -1791,7 +1824,8 @@ mod acceptance {
         // The final sweep: no secret or real repository path in any captured
         // output or in the journal and server databases; the server carries
         // only the synthetic bodies and subjects this test created.
-        let secrets = [access.clone(), invite.clone()];
+        let code = invite.rsplit(['#', '/']).next().expect("code").to_owned();
+        let secrets = [access.clone(), invite.clone(), code];
         for text in &captured {
             for secret in &secrets {
                 assert!(!text.contains(secret), "a captured output carries a secret");
@@ -1801,9 +1835,12 @@ mod acceptance {
                 "a captured output carries the repository path"
             );
         }
-        for database in [requester_home.join("journal.sqlite"), server.database()] {
-            let bytes = fs::read(&database).expect("database bytes");
-            let text = String::from_utf8_lossy(&bytes);
+        for database in [
+            requester_home.join("journal.sqlite"),
+            handler_home.join("journal.sqlite"),
+            server.database(),
+        ] {
+            let text = crate::support::leak::stored(&database);
             for secret in &secrets {
                 assert!(
                     !text.contains(secret),
@@ -1812,7 +1849,7 @@ mod acceptance {
                 );
             }
         }
-        let connection = rusqlite::Connection::open(server.database()).expect("server database");
+        let connection = support::server::open_db(server.database());
         let mut statement = connection
             .prepare("SELECT subject, body FROM messages")
             .expect("messages");

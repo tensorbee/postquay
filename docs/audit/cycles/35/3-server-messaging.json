@@ -1,0 +1,201 @@
+{
+  "summary": "Independent specialist audit of Postquay server messaging (cycle 35, pass 3-server-messaging) covering writer/reader architecture, migrations and schemas, message publication and reply rules, ordered sync/snapshot feeds, live WebSocket hints and slow consumers, agent sessions/roster/rename/assign, resumable uploads and streaming downloads, execution claims/leases/effects, coordination, duties, transfer proposals/leaves, and account leave. Earlier pending fixes in this area (3SM34-01 and SC33-001) were verified complete and well-tested in code. One new confirmed P3 functional defect was found in the shared reply-rule table (`src/threads.rs::validate_reply`, called by `src/server/messages.rs::publish_with_hints`): non-requester channel members cannot send `clarification` or `status` replies to broadcast questions or returned-to-queue questions before posting an `ack` or `answer`, even after acquiring an exclusive execution claim on the question. The rest of the server messaging subsystem is architecturally sound, well-bounded, and consistent across transactions, triggers, and concurrency boundaries.",
+  "findings": [
+    {
+      "id": "3SM35-01",
+      "title": "Non-requester channel members cannot send clarification or status replies on broadcast or returned-to-queue questions, even while holding an active claim",
+      "category": "functional_correctness",
+      "location": "src/threads.rs:244-252,330-355 (threads::validate_reply); called from src/server/messages.rs:416-466 (messages::publish_with_hints) and src/messages.rs:4205-4214",
+      "evidence": "In `src/threads.rs:244-252`, `validate_reply` defines `participant` as `caller_agent == requester_agent || work_holder == Some(caller_agent) || root.recipient_agent_id.as_deref() == Some(caller_agent) || thread.iter().any(|m| m.sender_agent_id == caller_agent || m.recipient_agent_id.as_deref() == Some(caller_agent))`. Both the `CLARIFICATION` branch (`src/threads.rs:335-336`) and `STATUS` branch (`src/threads.rs:348-349`) return `Err(ReplyRuleError::NotRequester)` whenever `!participant`. By contrast, `ACK` (`src/threads.rs:276-288`), `ANSWER` (`src/threads.rs:311-323`), and `claims::claim` (`src/server/claims.rs:854-857`) all allow any active non-requester member when `work_holder` is `None` and `recipient_agent_id` is `None` (a broadcast question or a direct question returned to the queue after departure, where `src/server/messages.rs:432-447` clears `recipient_agent_id` to `None`). On a broadcast or returned question, no member other than the requester satisfies `participant` until they have already sent a message in the thread.",
+      "reproduction": "1. Agent A publishes a broadcast question `Q` (`kind: \"question\"`, `recipient: null`) in a channel where Agent B is an active member (or Agent A asks Agent B, B leaves without a successor so `work_assignments.holder_agent_id` becomes `NULL`, and active member Agent C picks up the returned work). 2. Optionally, Agent B (or C) claims `Q` via `POST /v1/channels/{channel_id}/messages/{Q}/claim` -> `201 Created` with an active lease `(lease_id, fencing)`. 3. Agent B (or C) sends a `clarification` (e.g., asking the requester for missing scope before answering) or a `status` reply (e.g., `subject: \"blocked\"`) with `reply_to: Q` (with or without its active `lease_id`/`fencing`) via `POST /v1/channels/{channel_id}/messages`. 4. `messages::publish_with_hints` invokes `threads::validate_reply`, which evaluates `participant == false` and returns `403 not_requester` (`AuthError::NotRequester`), writing nothing. The same refusal occurs on local channels via `src/messages.rs:4205`.",
+      "root_cause": "`threads::validate_reply` checks explicit naming in `work_holder` or `thread` (`sender_agent_id`/`recipient_agent_id`) to determine `participant`, omitting the case where the root is an unassigned open question (`root.kind == QUESTION && work_holder.is_none() && root.recipient_agent_id.is_none() && parent.recipient_agent_id.is_none()`) that is deliberately open to any active channel member.",
+      "impact": "Agents responding to broadcast questions or unassigned work returned after a departure cannot ask a `clarification` or report `status` (such as `blocked`) before first posting an `ack` or `answer`. Even an agent holding the exclusive execution claim lease on the question is refused with `403 not_requester` when trying to clarify or mark the work blocked, contradicting the claim entitlement and broadcast/returned-work rules.",
+      "recommendation": "In `src/threads.rs::validate_reply`, treat an unassigned open question parent (`root.kind == QUESTION && work_holder.is_none() && root.recipient_agent_id.is_none() && parent.recipient_agent_id.is_none()`) as allowing any active channel member to participate in `CLARIFICATION` and `STATUS` replies (e.g., include `open_question` in `participant`). Direct questions (`root.recipient_agent_id.is_some()`), assigned work (`work_holder.is_some()`), follow-up clarifications explicitly addressed to another active agent (`parent.recipient_agent_id.is_some()`), and standalone `status` threads (`root.kind != QUESTION`) remain restricted to existing participants. Active execution claims continue to exclude other agents from `CLARIFICATION` via `src/server/messages.rs:582-625` (`ClaimHeld`).",
+      "tradeoffs": "Very small change in one shared function (`src/threads.rs::validate_reply`), keeping server and local journal rules identical. Because `parent.recipient_agent_id.is_none()` is also required, a third member still cannot hijack a clarification explicitly addressed to a specific active agent in a broadcast thread, while any active member can clarify or mark blocked on the broadcast/returned question itself.",
+      "verification": "Add unit tests in `src/threads.rs` (extending `a_broadcast_question_accepts_any_active_non_requester`) and `src/server/messages.rs` verifying that: (1) an active non-requester can send `clarification` and `status` (`blocked`) on a broadcast question (with and without an active claim) and that `reply_recipient` addresses the requester; (2) after the original recipient leaves without a successor, another active member can claim and send `clarification` and `status` on the returned question; and (3) a third member is still refused `NotRequester` on a direct/assigned question or on a standalone `status` thread.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer thread (`src/server/db.rs`) with bounded `sync_channel(64)`, `BEGIN IMMEDIATE` transactions, `synchronous=FULL`, WAL mode, pooled read-only `Readers` with autocommit drop guard, and `Writer::ended()` liveness propagation to fail readiness closed and trigger clean restart.",
+    "Database-enforced invariants in SQLite schemas 001-018: strict tables, contiguous per-channel event sequence triggers, immutability triggers narrowly scoped for purge and per-thread trim retirement, durable fencing counters surviving retention (`claim_fencing_counters`, `channel_coordinators.lease_fencing`), and partial unique indexes for active sessions, claims, leases, invitations, and duties.",
+    "Well-bounded live hint streaming (`src/server/stream.rs`): per-organisation bounded broadcast (`HINT_CAPACITY = 64`), per-account connection cap (`MAX_STREAMS_PER_ACCOUNT = 100`), content-free frames, 4 KiB incoming frame limit, 10 s send timeout, periodic 30 s full Tenant re-authorisation, distinct 4001 (token expiry) vs 1008 (revoked/lapsed) vs 1013 (lagged) vs 1012 (restart) close codes, and immediate `members_changed` visibility refresh on channel join/create/assign/rename.",
+    "Resumable attachment transport (`src/server/uploads.rs`, `src/server/routes/uploads.rs`): per-upload async locks that self-prune on drop, file hashing/copying/rename kept off the writer thread, `settle()` task protection against request cancellation during DB commit, streaming download authorisation rechecks every 16 MiB / 30 s including stalled readers (`hand_over` with bounded `PATIENCE`), and fail-closed maintenance lease checks before blob reclamation.",
+    "Consistent idempotency and account-keyed mutation receipts across publish, uploads, claims, coordination, duties, transitions, and departures, including overflow indirection (`whole_result`) for large departures exceeding the 4 KiB receipt JSON bound."
+  ],
+  "coverage": [
+    {
+      "module": "3SM34-01",
+      "depth": "full",
+      "note": "Verified fixed. `src/server/messages.rs:455-464` maps `ReplyRuleError::InvalidParent` to `AuthError::NotAnswerable` only when the parent exists and is visible (preserving plain `invalid_parent` for missing/invisible parents). `src/server/error.rs:694-696` emits HTTP 400 `code: \"invalid_parent\"` with top-level `reason: \"not_answerable\"`. `src/workers.rs:835-848`, `3099-3136`, `4726-4752`, `5067-5082` unify remote refusals into a single `WorkerFailure::Remote(Refusal)` variant with optional `details`, so `queue_pass` fails `not_answerable` replies immediately (`QueueOutcome::Failed`) while holding plain `invalid_parent` replies (`QueueOutcome::Held`). Regression tests `what_stands_behind_a_held_message_is_not_sent`, `an_answer_that_is_refused_for_its_kind_is_not_set_aside`, `enforces_the_kind_parent_and_actor_table_inside_the_commit`, and `tests/server_messages.rs:378` directly exercise both paths and would fail without the fix."
+    },
+    {
+      "module": "SC33-001",
+      "depth": "full",
+      "note": "Verified fixed alongside 3SM34-01 across `src/threads.rs:17`, `src/server/messages.rs:455-464`, `src/server/error.rs:694-696`, `src/workers.rs:4726-4752`, and `tests/server_messages.rs:378`. Plain `invalid_parent` (without `reason: \"not_answerable\"`, e.g., after a server restore) holds the queued answer without deleting its text, while `reason: \"not_answerable\"` fails it cleanly."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1600): WriteRequest dispatch, Readers pool, Writer start/ended/shutdown, WAL checkpoint, and StreamHub hint hooks."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-795): forward-only transactional migrations 1-18, application_id/user_version checks, and schema validation."
+    },
+    {
+      "module": "src/server/schema/*.sql",
+      "depth": "partial",
+      "note": "Read schemas 001, 003, 004, 005, 006, 007, 008, 009, 010, 014, 018 in full; schemas 002, 011, 012, 013, 015, 016, 017 belong primarily to auth/lifecycle/retention passes and were checked via migrate.rs validation."
+    },
+    {
+      "module": "src/server/events.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-254): contiguous BEGIN IMMEDIATE event appends, attribution snapshots, and RFC 3339 formatting."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-673): StreamHub, per-org bounded broadcast, per-account stream cap, slow-consumer lag close, send timeouts, periodic reauth, and token-expiry vs policy close codes."
+    },
+    {
+      "module": "src/server/messages.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-918) plus reply-rule and claim-interaction tests: publish_with_hints, replay receipts, claim/lease checks, evidence validation, and receipt lookups."
+    },
+    {
+      "module": "src/server/routes/messages.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-220): strict payload parsing, identity field rejection, publish and operation receipt routing."
+    },
+    {
+      "module": "src/threads.rs",
+      "depth": "full",
+      "note": "Read production code and tests (lines 1-420, 500-955): shared reply-rule table (`validate_reply`), `derive_state`, and `reply_recipient`; identified finding 3SM35-01."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-676): events_page, snapshot_page, thread filtering, retired-message markers, visibility clamping, and serialized byte budgeting."
+    },
+    {
+      "module": "src/server/work.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-89): work_assignments creation, holder lookup, and is_open_to_others."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-931): session create/heartbeat/end, server-derived status thresholds, attribution snapshots, and device alias updates."
+    },
+    {
+      "module": "src/server/routes/sessions.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-301): session, device alias, rename, and assign route parsers and handlers."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-553): org-admin-only rename and assign, invitation reservation checks, eligible device selection, visibility reset, and idempotency."
+    },
+    {
+      "module": "src/server/roster.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-200): bounded roster query, display-name collision suffixing, and grant/membership-aware status derivation."
+    },
+    {
+      "module": "src/server/duties.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-205): NFC+lowercase folded duty uniqueness, admin checks, and receipts."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1801): reservation idempotency and quotas, chunk commit, completion, cancellation, published attachment binding, download authorisation, stream rechecks, UploadLocks, and maintenance sweep/lease checks."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1008): chunk streaming under UploadLocks, settle() cancellation protection, verify_and_rename, Range handling, Content-Disposition sanitisation, and stalled-reader download stream rechecks."
+    },
+    {
+      "module": "src/server/claims.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1617): exclusive claims, fencing counters, renew/release, effect checkpoints and promotion on lease end, effect resolution, and shared mutation_receipts."
+    },
+    {
+      "module": "src/server/routes/claims.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-343): claim, renew, release, record_effect, and resolve_effect parsers and handlers."
+    },
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2347): coordinator request/release/grant/policy/lease/acknowledge, notice delivery marking, bounded coordination_view_with, and role move/clear helpers."
+    },
+    {
+      "module": "src/server/routes/coordination.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-394): transactional coordination read view and mutation route handlers."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-4289): previews, side-specific consent proposals, atomic commit_transfer, stateless UUIDv7 leave previews, commit_leave, operator overrides, whole_result overflow recovery, and read_state."
+    },
+    {
+      "module": "src/server/routes/transitions.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-323): preview, apply, create_duty, and override_proposal parsers and handlers."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-468): account-level channel departure, last-channel-admin guard, effect checks, work/duty/role/session/claim cleanup, and receipt overflow handling."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-843): AppState, AuthRuntime, DownloadTracker, serve_async startup, maintenance sweep loop, and ordered graceful shutdown."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1263): ROUTES table, per-route body limits and timeouts, drain_unread_body, and request logging."
+    },
+    {
+      "module": "src/server/shutdown.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-85): Unix/non-Unix signal handling."
+    },
+    {
+      "module": "src/server/routes/channels.rs",
+      "depth": "partial",
+      "note": "Read roster, events, and snapshot handlers (lines 180-355) to trace sync and notice-delivery execution paths."
+    },
+    {
+      "module": "src/server/error.rs",
+      "depth": "partial",
+      "note": "Read IntoResponse serialization (lines 630-760) to verify AuthError::NotAnswerable and structured refusal bodies."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read Refusal/WorkerFailure definitions, remote_failure, held_reason, queue_pass, and regression tests (lines 815-920, 3095-3180, 4700-5115, 8340-8480) to trace 3SM34-01 and SC33-001 end-to-end."
+    }
+  ],
+  "checks_run": [
+    "Static source and schema audit across all assigned server messaging modules and cross-module call paths inside /private/tmp/claude-501/s/619143845653/scratchpad/neon.",
+    "Read-only JSON schema validation of the generated report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Per review rules, did not build or run Postquay, cargo test, clippy, or live server/network/concurrency stress tests; all findings and verifications are based on static code tracing and inspection of existing tests and review-context/evidence.md.",
+    "Did not independently audit out-of-scope server passes (auth token issuance internals, web UI/passkeys/passwords, purge/retention worker internals) except where execution paths crossed into server messaging."
+  ],
+  "release_blockers": []
+}

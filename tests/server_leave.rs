@@ -1,6 +1,6 @@
 //! F-037 leave, revoke and hand over integration tests.
 //!
-//! Synthetic accounts, devices, an in-process OIDC issuer and a disposable
+//! Synthetic accounts, devices, one-use invites and a disposable
 //! temporary database only. No real identity provider, channel, message or
 //! credential is contacted. The real `postquay serve` binary is used.
 //!
@@ -12,24 +12,24 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, delete, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, delete, get, invite, post, private_tempdir,
+    wait_until_ready,
 };
 
 const ORG: &str = "88888888-8888-4888-8888-888888888888";
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [OrganisationSeed {
         id: ORG,
         name: "Synthetic",
-        bootstrap_subject: "subject-a",
+        admin: "subject-a",
     }];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -37,20 +37,9 @@ fn start(issuer: &TestIssuer) -> TestServer {
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": ORG,
-        "device": {"hostname_label": hostname, "platform": "linux"},
+        "invite": invite(server.address, subject, ORG),"device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -71,11 +60,11 @@ fn account(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        &json!({"role": "member", "kind": "human", "name": subject}),
         Some(admin_token),
     );
     assert_eq!(status, 201, "add member failed: {body}");
@@ -95,16 +84,14 @@ fn create_channel(server: &TestServer, token: &str, name: &str, agent: &str) -> 
 #[allow(clippy::too_many_arguments)]
 fn join(
     server: &TestServer,
-    issuer: &TestIssuer,
     admin_token: &str,
     channel_id: &str,
     subject: &str,
     agent_name: &str,
-    nonce: &str,
     hostname: &str,
 ) -> (String, String, String) {
-    add_member(server, issuer, admin_token, subject);
-    let value = exchange(server, issuer, subject, nonce, hostname);
+    add_member(server, admin_token, subject);
+    let value = exchange(server, subject, hostname);
     let token = access(&value);
     let account_id = account(&value);
     let (status, invitation) = post(
@@ -323,7 +310,7 @@ fn record_effect(
 }
 
 fn event_count(server: &TestServer, kind: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM events WHERE channel_id = ?1 AND kind = ?2",
@@ -334,7 +321,7 @@ fn event_count(server: &TestServer, kind: &str, channel_id: &str) -> i64 {
 }
 
 fn receipt_count(server: &TestServer, channel_id: &str, kind: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM mutation_receipts WHERE channel_id = ?1 AND kind = ?2",
@@ -345,7 +332,7 @@ fn receipt_count(server: &TestServer, channel_id: &str, kind: &str) -> i64 {
 }
 
 fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
@@ -356,7 +343,7 @@ fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
 }
 
 fn work_row(server: &TestServer, channel_id: &str, work_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM work_assignments
@@ -368,7 +355,7 @@ fn work_row(server: &TestServer, channel_id: &str, work_id: &str) -> (Option<Str
 }
 
 fn duty_row(server: &TestServer, channel_id: &str, duty_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM named_duties
@@ -380,7 +367,7 @@ fn duty_row(server: &TestServer, channel_id: &str, duty_id: &str) -> (Option<Str
 }
 
 fn coordinator_row(server: &TestServer, channel_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM channel_coordinators
@@ -392,7 +379,7 @@ fn coordinator_row(server: &TestServer, channel_id: &str) -> (Option<String>, i6
 }
 
 fn role_leases(server: &TestServer, channel_id: &str) -> Vec<(String, String, String, i64)> {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let mut statement = connection
         .prepare(
             "SELECT lease_id, holder_agent_id, state, fencing FROM coordinator_leases
@@ -409,7 +396,7 @@ fn role_leases(server: &TestServer, channel_id: &str) -> Vec<(String, String, St
 }
 
 fn claim_states(server: &TestServer, channel_id: &str, message_id: &str) -> Vec<String> {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let mut statement = connection
         .prepare(
             "SELECT state FROM claims
@@ -424,7 +411,7 @@ fn claim_states(server: &TestServer, channel_id: &str, message_id: &str) -> Vec<
 }
 
 fn agent_state(server: &TestServer, channel_id: &str, agent_id: &str) -> (String, Option<String>) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let state: String = connection
         .query_row(
             "SELECT state FROM channel_agents WHERE channel_id = ?1 AND agent_id = ?2",
@@ -444,7 +431,7 @@ fn agent_state(server: &TestServer, channel_id: &str, agent_id: &str) -> (String
 }
 
 fn membership_state(server: &TestServer, channel_id: &str, agent_id: &str) -> String {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT state FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
@@ -455,7 +442,7 @@ fn membership_state(server: &TestServer, channel_id: &str, agent_id: &str) -> St
 }
 
 fn open_sessions(server: &TestServer, channel_id: &str, agent_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM agent_sessions
@@ -467,7 +454,7 @@ fn open_sessions(server: &TestServer, channel_id: &str, agent_id: &str) -> i64 {
 }
 
 fn channel_state(server: &TestServer, channel_id: &str) -> (String, i64, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT state, generation, head_seq FROM channels WHERE channel_id = ?1",
@@ -478,7 +465,6 @@ fn channel_state(server: &TestServer, channel_id: &str) -> (String, i64, i64) {
 }
 
 struct World {
-    _issuer: TestIssuer,
     server: TestServer,
     admin_token: String,
     admin_agent: String,
@@ -493,9 +479,8 @@ struct World {
 }
 
 fn world() -> World {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
     let channel_id = channel["channel_id"]
@@ -510,23 +495,19 @@ fn world() -> World {
 
     let (member_token, _member_account, member_agent) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-b",
         "builder",
-        "nonce-b",
         "host-b",
     );
     let member_session = create_session(&server, &member_token, &channel_id, &member_agent);
     let (third_token, _third_account, third_agent) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-c",
         "reviewer",
-        "nonce-c",
         "host-c",
     );
     let third_session = create_session(&server, &third_token, &channel_id, &third_agent);
@@ -551,7 +532,6 @@ fn world() -> World {
     assert_eq!(status, 200, "{leased}");
 
     World {
-        _issuer: issuer,
         server,
         admin_token,
         admin_agent,
@@ -650,6 +630,7 @@ fn leave_without_a_successor_returns_everything_to_unassigned() {
         &world.admin_session,
     );
     assert_eq!(status, 201, "{claimed}");
+    status_message(server, &world.admin_token, channel_id, &world.admin_session);
     let before = channel_state(server, channel_id);
     let leases_before = role_leases(server, channel_id);
 
@@ -748,6 +729,35 @@ fn leave_without_a_successor_returns_everything_to_unassigned() {
         membership_state(server, channel_id, &world.third_agent),
         "active"
     );
+    // What was written to and by the one that left keeps its name.
+    let path = format!("/v1/channels/{channel_id}");
+    for page in ["events", "snapshot"] {
+        let (status, body) = get(
+            server.address,
+            &format!("{path}/{page}?after_seq=0"),
+            Some(&world.member_token),
+        );
+        assert_eq!(status, 200, "{body}");
+        let messages = body[page]
+            .as_array()
+            .or(body["messages"].as_array())
+            .expect("messages");
+        let of = |kind: &str| {
+            messages
+                .iter()
+                .map(|item| {
+                    if item["message"].is_object() {
+                        &item["message"]
+                    } else {
+                        item
+                    }
+                })
+                .find(|message| message["kind"] == kind)
+                .unwrap_or_else(|| panic!("no {kind} in {body}"))
+        };
+        assert_eq!(of("status")["sender"], "infra", "{page}");
+        assert_eq!(of("question")["recipient"], "infra", "{page}");
+    }
 }
 
 #[test]
@@ -860,7 +870,7 @@ fn leave_with_a_consenting_request_moves_work_duty_and_role() {
         membership_state(server, channel_id, &world.member_agent),
         "active"
     );
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let member_role: String = connection
         .query_row(
             "SELECT role FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
@@ -954,9 +964,8 @@ fn leave_with_a_request_without_the_role_clears_the_role() {
 
 #[test]
 fn the_last_agent_can_leave_and_the_channel_stays_open() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token, "solo", "infra");
     let channel_id = channel["channel_id"]
@@ -1174,7 +1183,7 @@ fn a_leave_naming_an_expired_proposal_marks_it_and_refuses_with_proposal_closed(
     let proposal_id = request_proposal(&world, &work_id, &duty_id, false, &handover);
     {
         // A synthetic expiry, so the test never waits 24 hours.
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .execute(
                 "UPDATE transfer_proposals SET expires_at = '2000-01-01T00:00:00Z'
@@ -1205,7 +1214,7 @@ fn a_leave_naming_an_expired_proposal_marks_it_and_refuses_with_proposal_closed(
     // The expired pending proposal is marked in the leave transaction, with
     // one `proposal_closed` event and one receipt per party, and nothing moves.
     let state: String = {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT state FROM transfer_proposals WHERE proposal_id = ?1",
@@ -1217,7 +1226,7 @@ fn a_leave_naming_an_expired_proposal_marks_it_and_refuses_with_proposal_closed(
     assert_eq!(state, "expired");
     assert_eq!(event_count(server, "proposal_closed", channel_id), 1);
     let receipts: i64 = {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT count(*) FROM notice_receipts r
@@ -1246,13 +1255,17 @@ fn a_concurrent_revision_advance_refuses_the_leave() {
     let world = world();
     let server = &world.server;
     let channel_id = &world.channel_id;
-    let work_id = question(
+    // Both other agents ask for this work, so a fourth one asked the question.
+    let (asker_token, _, asker_agent) = join(
         server,
-        &world.third_token,
+        &world.admin_token,
         channel_id,
-        &world.third_session,
-        "infra",
+        "subject-d",
+        "asker",
+        "host-d",
     );
+    let asker_session = create_session(server, &asker_token, channel_id, &asker_agent);
+    let work_id = question(server, &asker_token, channel_id, &asker_session, "infra");
     let duty_id = create_duty(
         server,
         &world.admin_token,
@@ -1435,9 +1448,18 @@ fn two_simultaneous_leaves_commit_once() {
         "action": "leave",
         "session_id": world.admin_session,
     });
-    let (status, left) = apply(server, &world.admin_token, channel_id, &first);
-    assert_eq!(status, 200, "{left}");
-    let (status, refused) = apply(server, &world.admin_token, channel_id, &second);
+    let ready = std::sync::Barrier::new(2);
+    let ask = |body| {
+        ready.wait();
+        apply(server, &world.admin_token, channel_id, body)
+    };
+    let mut answers = std::thread::scope(|scope| {
+        let (first, second) = (scope.spawn(|| ask(&first)), scope.spawn(|| ask(&second)));
+        [first.join().expect("first"), second.join().expect("second")]
+    });
+    answers.sort_by_key(|(status, _)| *status);
+    let [(left, answer), (status, refused)] = answers;
+    assert_eq!(left, 200, "{answer}");
     assert_eq!(status, 409, "{refused}");
     assert_eq!(refused["error"]["code"].as_str(), Some("session_closed"));
     assert_eq!(event_count(server, "member_left", channel_id), 1);
@@ -1565,14 +1587,11 @@ fn a_lost_leave_response_is_recovered_from_the_departure_receipt() {
 #[test]
 fn no_server_migration_is_added() {
     let world = world();
-    let connection = rusqlite::Connection::open(world.server.database()).expect("database");
+    let connection = support::server::open_db(world.server.database());
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(
-        version, 15,
-        "F-048 owns server schema 015; leave adds no table"
-    );
+    assert_eq!(version, 31, "a new server migration must update this check");
     let preview_action: Option<String> = connection
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'transition_previews'",
@@ -1595,4 +1614,123 @@ fn no_server_migration_is_added() {
         )
         .expect("tables");
     assert_eq!(tables, 0);
+}
+
+#[test]
+fn cycle50_leave_preview_route_uses_wal_reader_while_writer_locked() {
+    // ARCH50-003: POST /v1/channels/{id}/transitions/preview with action=leave
+    // must run on the pooled WAL reader, so it succeeds immediately even while
+    // the single SQLite writer thread is actively blocked on a BEGIN IMMEDIATE
+    // write lock held by another connection.
+    let world = world();
+    let locker = support::server::open_db(world.server.database());
+    locker
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("acquire external write lock");
+
+    // Occupy the single SQLite writer thread with a mutating request (duty
+    // creation enters BEGIN IMMEDIATE and blocks on `locker`).
+    let addr = world.server.address;
+    let channel_id = world.channel_id.clone();
+    let admin_token = world.admin_token.clone();
+    let admin_agent = world.admin_agent.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let blocker = std::thread::spawn(move || {
+        let res = post(
+            addr,
+            &format!("/v1/channels/{channel_id}/duties"),
+            &json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "name": "writer-blocker",
+                "holder_agent_id": admin_agent,
+            }),
+            Some(&admin_token),
+        );
+        let _ = done_tx.send(res);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(
+        done_rx.try_recv().is_err(),
+        "mutating duty request must still be blocked on the single writer"
+    );
+
+    // While the single writer is blocked, the stateless `leave` preview must
+    // complete immediately on a pooled WAL reader.
+    let started = std::time::Instant::now();
+    let (status, preview) = post(
+        world.server.address,
+        &format!("/v1/channels/{}/transitions/preview", world.channel_id),
+        &json!({
+            "action": "leave",
+            "session_id": world.admin_session,
+        }),
+        Some(&world.admin_token),
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        done_rx.try_recv().is_err(),
+        "single writer must still be blocked while leave preview completed (elapsed={elapsed:?})"
+    );
+    locker
+        .execute_batch("ROLLBACK;")
+        .expect("release write lock");
+    blocker.join().expect("blocker thread");
+    let _ = done_rx.recv();
+
+    assert_eq!(
+        status, 200,
+        "leave preview must succeed on WAL reader while writer is blocked: {preview}"
+    );
+    assert_eq!(preview["action"].as_str(), Some("leave"));
+    let stale_preview_id = preview["preview_id"].as_str().expect("preview id");
+    // Because the blocked duty creation for `admin_agent` committed only after
+    // `leave` preview finished on the WAL reader, applying the stale token must
+    // fail closed with 409 `stale_revision`.
+    let (stale_status, stale_body) = post(
+        world.server.address,
+        &format!("/v1/channels/{}/transitions", world.channel_id),
+        &json!({
+            "action": "leave",
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "preview_id": stale_preview_id,
+            "session_id": world.admin_session,
+        }),
+        Some(&world.admin_token),
+    );
+    assert_eq!(
+        stale_status, 409,
+        "pre-duty reader preview must be rejected as stale after duty commit: {stale_body}"
+    );
+    assert_eq!(
+        stale_body["error"]["code"].as_str(),
+        Some("stale_revision"),
+        "{stale_body}"
+    );
+    // A fresh leave preview via the WAL reader includes the new duty and applies cleanly.
+    let (fresh_status, fresh_preview) = post(
+        world.server.address,
+        &format!("/v1/channels/{}/transitions/preview", world.channel_id),
+        &json!({
+            "action": "leave",
+            "session_id": world.admin_session,
+        }),
+        Some(&world.admin_token),
+    );
+    assert_eq!(fresh_status, 200, "{fresh_preview}");
+    let fresh_id = fresh_preview["preview_id"].as_str().expect("fresh id");
+    let (apply_status, applied) = post(
+        world.server.address,
+        &format!("/v1/channels/{}/transitions", world.channel_id),
+        &json!({
+            "action": "leave",
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "preview_id": fresh_id,
+            "session_id": world.admin_session,
+        }),
+        Some(&world.admin_token),
+    );
+    assert_eq!(
+        apply_status, 200,
+        "apply after fresh reader preview: {applied}"
+    );
 }

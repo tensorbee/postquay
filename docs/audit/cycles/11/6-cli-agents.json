@@ -1,0 +1,257 @@
+{
+ "summary": "The fixes of cycles 9 and 10 in this area hold. Four findings remain. The main one: the documented wake can start several coding tools at once in one folder, because a wake stops counting for the coalescing window as soon as the woken agent has made its first command. The same assumption keeps a channel stop, logout or lost access from stopping that tool. All findings come from reading the code; nothing was run.",
+ "findings": [
+  {
+   "id": "CLI11-001",
+   "title": "Messages inside the coalescing window start a second coding tool as soon as the first one has read its inbox",
+   "category": "Agent integration",
+   "location": "src/wake.rs:1256 pending_wake, src/wake.rs:1345 request_one, src/wake.rs:755 record_session_started; docs/agents.md 'Wake policy'",
+   "evidence": "request_one coalesces only when pending_wake returns a row, and pending_wake requires `session_started_at IS NULL`. authorize_session (src/service.rs:20858) calls record_session_started on every agent command, so the woken tool's first `postquay agent context` or `inbox` fills session_started_at. From then on pending_wake is None, within_coalesce is never evaluated and only the hourly limit applies. No other gate exists: neither request_one nor supervise() looks at whether a launcher of the binding is still running. docs/agents.md says 'One wake request is allowed per binding: items inside the coalescing window are recorded `coalesced` without a launch'. The existing test coalescing_and_the_rate_limit_are_enforced_before_a_launch passes because its launcher only logs its arguments and never opens a session, unlike every documented launcher since CLI9-001.",
+   "reproduction": "Configure a wake as the guide shows (postquay session launch -- TOOL) with the defaults of 60 s, 6 per hour and 300 s. Send question 1. The tool starts and runs `postquay agent inbox`, which sets session_started_at within seconds. Send question 2 ten seconds after question 1. The pending lookup finds nothing, recent_wakes is 1 of 6, and a second tool starts in the same folder while the first still runs. Up to six can run at once. Traced in the code, not run.",
+   "root_cause": "session_started_at is used as if it meant that the wake is over. It only means that the woken agent has made its first command.",
+   "impact": "Two or more unattended coding tools work in one checkout at the same time and can overwrite each other's edits. Both read the same open inbox. A local channel has no claims, so both may answer the same question. The burst uses up the hourly limit and paid tool runs, after which later messages wake nobody.",
+   "recommendation": "Apply the coalescing window to the newest requested wake of the binding whether or not its session started (keep cancelled and failed wakes out, as now). Better, also do not launch while the supervisor still runs a launcher for that binding, and launch once more after it ends if something arrived meanwhile.",
+   "tradeoffs": "With the window alone, a message that arrives after the tool last read its inbox waits for the next message or a person. The follow-up launch after the run closes that gap at the cost of a little state.",
+   "verification": "In tests/wake.rs, use a launcher that runs `session launch` with a script that calls `agent inbox` and then sleeps. Wait for session_started_at, send a second message inside the window, and assert one launch and coalesced = 1. It must fail on the present code.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "CLI11-002",
+   "title": "Stopping a channel, logging out or losing access does not stop a woken tool that has made its first command",
+   "category": "Agent integration",
+   "location": "src/wake.rs:608 pending_bindings_for_channel, src/wake.rs:625 pending_bindings_for_profile; callers src/service.rs:7900, 7983, 10313, 16223, 18430, 19435, 19458",
+   "evidence": "All these callers hand the supervisor only the bindings that the two functions return, and both functions select `session_started_at IS NULL`. Once the woken tool has run one agent command, its binding is missing from the list, so supervisor.cancel gets an empty list and returns at once. `wake configure --disable` (src/service.rs:6669) and `session revoke` (src/service.rs:6929) pass the binding itself and do kill it. docs/agents.md says that stopping a channel, revoking a grant or membership, logging out and detaching 'stop an in-flight launcher', and docs/system.md says that the supervisor kills the process group promptly. The test a_channel_stop_and_a_session_revoke_kill_an_in_flight_launcher uses a launcher that never opens a session.",
+   "reproduction": "Configure a wake as documented with --max-runtime 3600. Send a message and wait until `wake status` counts session_started 1 while the tool still works. Run `postquay channel stop NAME`. The tool and its children go on until they end or reach the maximum runtime. Traced in the code, not run.",
+   "root_cause": "The query for records that may still become `cancelled` is also used to decide which processes to stop. Same confusion of 'session started' with 'finished' as CLI11-001.",
+   "impact": "The person's stop switch does not stop unattended work: the tool keeps editing files and spending for up to 5 minutes by default and up to an hour if configured. Its Postquay commands are refused, so it cannot send. After a detach or purge the binding is gone, so `wake configure --disable` no longer reaches it either.",
+   "recommendation": "Pass the supervisor every binding of the channel or profile, read before a detach or purge deletes them. supervisor.cancel ignores bindings with nothing running. Keep the journal update limited to pending records.",
+   "tradeoffs": "A tool in the middle of an edit is killed, which is what the documents promise and what disable and session revoke already do.",
+   "verification": "Extend the in-flight test with a launcher that runs `session launch` and `agent inbox` before it sleeps, wait for session_started_at, stop the channel and assert that both processes are gone. Repeat for detach.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI11-003",
+   "title": "A wake that is killed leaves its session open for up to eight hours",
+   "category": "Resource lifecycle",
+   "location": "src/wake.rs:1184 kill_tree, src/cli.rs:5204 session_launch, src/session.rs:155 Sessions::create",
+   "evidence": "kill_tree sends SIGKILL to the whole process group. With the documented launcher that group contains `postquay session launch`, the only process that calls service::session_ended. The grant therefore stays live until its TTL, by default 8 hours. Nothing in apply_report or the cancel paths ends it. Sessions::create makes room only by removing grants that are already revoked, and refuses with session_limit once 256 are live. docs/agents.md says that a session ends when the launched program exits.",
+   "reproduction": "Configure a documented wake whose tool runs longer than --max-runtime. Each timeout leaves one live grant. 256 of them within 8 hours, for example 6 folders that reach the default limit of 6 wakes per hour with every run timing out (288), make `postquay run` answer session_limit in every folder. Traced in the code, not run.",
+   "root_cause": "Only the launcher ends its session, and the supervisor kills it without a chance to do so.",
+   "impact": "Normally only stale grants in memory, whose capability died with the process. In the extreme case all new agent sessions are refused until old ones expire or the service restarts.",
+   "recommendation": "Send SIGTERM to the group first and SIGKILL after a short, non-blocking grace period. The launcher already passes SIGTERM on and then closes its session. Or let the service end grants of the binding that were issued by the killed wake.",
+   "tradeoffs": "The grace period must not block the supervisor thread, and a program that ignores SIGTERM lives a moment longer.",
+   "verification": "A wake whose launcher runs `session launch` around a long sleep with a maximum runtime of 5 s: after the timeout, `session revoke` of its ID must report changed:false or unknown_session.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI11-004",
+   "title": "The help says that turning a server retention policy off needs an approval",
+   "category": "Documentation",
+   "location": "src/cli.rs:5892-5897 help(), `postquay history policy`",
+   "evidence": "The help says that server scope needs 'a profile, a human channel or organisation administrator, a approval and --confirm' and then lists the phrase for --disable, without an exception. src/server/retention.rs:3717 skips the approval for policy_revoke, and docs/agents.md says that revoking needs no approval.",
+   "reproduction": "Run `postquay history policy --help` and compare it with the server code.",
+   "root_cause": "The wording was changed from a fresh sign-in to an approval without the exception (CLI9-003, CLI10-005).",
+   "impact": "Somebody who wants to stop automatic deletion quickly may think that they first need another step.",
+   "recommendation": "Write: 'an approval to enable or update it (turning it off needs none), and --confirm with the exact phrase'.",
+   "tradeoffs": "None.",
+   "verification": "Read the help.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Refusal inside a session covers the operator commands in one place and holds when the launcher cannot be reached",
+  "The session socket relies on what the system says about the peer, not on a secret in the environment",
+  "One rule decides whether anybody may be asked, so --json never waits for an answer",
+  "Skills are written only inside the project, under a lock, and edited files are kept",
+  "Text from the service is cleaned before it reaches a terminal"
+ ],
+ "coverage": [
+  {
+   "module": "src/cli.rs",
+   "depth": "partial",
+   "note": "Read: routing, service, channel, wake, skills, session and agent parsing, command functions, error output and almost all help. Read only in part: self, backup, legacy and history preview parsing, update and uninstall commands, and the module's tests."
+  },
+  {
+   "module": "src/cli/onboard.rs",
+   "depth": "full",
+   "note": "All of it, with its tests"
+  },
+  {
+   "module": "src/cli/server_admin.rs",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "src/skills.rs",
+   "depth": "partial",
+   "note": "Plan inspection, locking, update, uninstall, preflight and diff; part of install and the tests not read"
+  },
+  {
+   "module": "src/main.rs",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "src/session.rs",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "partial",
+   "note": "Transport, run sockets, private folders and peer checks; process lookups per system and tests not read in full"
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "Everything but some unit tests"
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the main loop up to the request dispatch, session launch and revoke, session authorisation, heartbeats and the places that stop wakes"
+  },
+  {
+   "module": "skills/ and prompts/",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "docs/agents.md",
+   "depth": "full",
+   "note": "Read once; only the parts on sessions, wakes, approvals and skills were compared with the code"
+  },
+  {
+   "module": "README.md",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "docs/guide/index.html",
+   "depth": "partial",
+   "note": "Text from the first terminal example onwards; the opening part was not read"
+  },
+  {
+   "module": "docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Sections 6.3 to 7.9"
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "not_read",
+   "note": "Windows is not supported in this release"
+  },
+  {
+   "module": "CLI9-001",
+   "depth": "partial",
+   "note": "Fixed in the help, docs/agents.md and the operator reference: all start `postquay session launch`. The parser test covers the word list. The new launcher exposes CLI11-001 to CLI11-003"
+  },
+  {
+   "module": "CLI9-002",
+   "depth": "full",
+   "note": "Fixed. A private socket per launcher answers only descendants of the launcher with the same user; the test closes the descriptor and also tries a stranger"
+  },
+  {
+   "module": "CLI9-003",
+   "depth": "partial",
+   "note": "The searched help and documents speak of an approval; one leftover inaccuracy is CLI11-004"
+  },
+  {
+   "module": "CLI10-001",
+   "depth": "full",
+   "note": "Fixed. `ended` skips the cancellation; the test ends another session and checks that the launcher goes on"
+  },
+  {
+   "module": "CLI10-002",
+   "depth": "full",
+   "note": "Fixed. A failure before any agent command is `failed` with launch_failed and counts in recent_wakes; the test covers both cases"
+  },
+  {
+   "module": "CLI10-003",
+   "depth": "full",
+   "note": "Fixed in the help, docs/agents.md and the operator reference, with the reason in the reference"
+  },
+  {
+   "module": "CLI10-004",
+   "depth": "full",
+   "note": "Fixed. Any error but 'nobody listens' counts as being in a session; the test takes away the permissions of the socket"
+  },
+  {
+   "module": "CLI10-005",
+   "depth": "partial",
+   "note": "A search of the guides, the main documents, the help and deploy found no leftover demand for a new sign-in in the text I could see; long lines were cut"
+  },
+  {
+   "module": "CLI10-006",
+   "depth": "full",
+   "note": "Fixed. The guide has the step, and tests/onboard.rs runs it"
+  },
+  {
+   "module": "CLI8-002",
+   "depth": "full",
+   "note": "`printable` escapes control characters in what the service returns; its unit test was not read"
+  },
+  {
+   "module": "CLI7-001 and CLI7-002",
+   "depth": "partial",
+   "note": "The leave and join previews print through `shown`; the browser check itself was not read"
+  },
+  {
+   "module": "CLI6-004",
+   "depth": "full",
+   "note": "The skill claims only where context.features.claims is true"
+  },
+  {
+   "module": "CLI5-001",
+   "depth": "full",
+   "note": "current_folder refuses a path that is not text"
+  },
+  {
+   "module": "CLI5-002",
+   "depth": "full",
+   "note": "own_words is used for flags and for --json"
+  },
+  {
+   "module": "CLI4-001",
+   "depth": "full",
+   "note": "wake configure returns the preview with --json and asks only at a terminal"
+  },
+  {
+   "module": "CLI2-005",
+   "depth": "full",
+   "note": "The launcher outlives its program and passes on SIGTERM and SIGHUP. A SIGKILL by the wake supervisor is the remaining case, CLI11-003"
+  },
+  {
+   "module": "Other earlier CLI findings",
+   "depth": "not_read",
+   "note": "Not verified one by one in this pass"
+  }
+ ],
+ "checks_run": [
+  "Read and searched the exported source, tests and documents with shell commands",
+  "Checked that this report parses and has the fields and values the schema asks for"
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief asks: no tests, terminal session, wake or real coding tool",
+  "Regression tests were judged by reading them, not by taking the fixes out",
+  "CLI findings of cycles 1 to 8 were checked only where listed",
+  "Windows code was not reviewed"
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,129 @@
+{
+  "summary": "Round 42 read-only audit of pass 6-cli-agents on commit d69beae verified all prior fixed-pending-review CLI findings (CLI-001 through CLI-012, CLI38-003, CLI39-001, plus CLI36-001 and CLI38-001) directly against code with zero regressions, and uncovered one confirmed P2 cross-process concurrency defect (CLI42-001): live out-of-process `postquay server remove` and `postquay server key revoke` transactions mutate `claims` directly in `server.sqlite3` without advancing `postquay serve`'s in-process `Writer::write_epoch`, allowing concurrent retention preview, trim, and policy commits to accept stale WAL-reader preparations.",
+  "findings": [
+    {
+      "id": "CLI42-001",
+      "title": "Out-of-process `postquay server remove` and `postquay server key revoke` mutate live `claims` without advancing `Writer::write_epoch`, allowing concurrent retention commits to accept stale WAL-reader preparations",
+      "category": "concurrency / CLI-server boundary / retention integrity",
+      "location": "src/cli/server_admin.rs:163-194,214-226,527-544,610-619; src/server/db.rs:596-604,1395-1413,1513,1633-1636; src/server/retention.rs:903-923,1173-1188,2012-2046,4998-5015,5219-5241; src/server/routes/retention.rs:81-101,430-450; src/server/tenancy.rs:547-592,703-726",
+      "evidence": "1) `src/cli/server_admin.rs:4-5` explicitly supports running CLI admin commands concurrently against a live `postquay serve` process; `open()` (`src/cli/server_admin.rs:163-194`) falls back to opening `server.sqlite3` without `DataDirLock` when `postquay serve` holds the lock, checks `migrate::is_current(&connection)`, and `Server::write()` (`src/cli/server_admin.rs:214-226`) commits directly with `TransactionBehavior::Immediate`. 2) `postquay server remove` (`src/cli/server_admin.rs:527-544`) invokes `tenancy::remove_member` -> `end_account_sessions` (`src/server/tenancy.rs:568-592`) -> `claims::end_claims_of_closed_sessions`, updating active rows in `claims` to `state = 'expired'`. `postquay server key revoke` (`src/cli/server_admin.rs:610-619`) invokes `people::revoke_key` -> `tenancy::revoke_device_transaction` -> `end_device_sessions` (`src/server/tenancy.rs:547-565`) -> `claims::end_claims_of_closed_sessions`, also expiring active `claims` rows. 3) In `postquay serve`, Cycle 41 replaced `ChannelStamp` validation on live routes with an in-process `AtomicU64` `Writer::write_epoch` (`src/server/db.rs:596-604`), incremented solely at `src/server/db.rs:1513` after requests handled by `postquay serve`'s writer thread. 4) All three live retention entry points—`routes/retention.rs::preview` (`lines 81-101`), `routes/retention.rs::trim` (`lines 430-450`), and `retention::policy_tick` (`lines 5219-5241`)—capture `runtime.writer.write_epoch()`, prepare on a WAL reader with `Some(writer_epoch)` (omitting `ChannelStamp`), and pass `prepared` to the writer thread. 5) Inside `preview_with_prepared` (`src/server/retention.rs:1173-1188`), `trim_request_with_prepared` (`src/server/retention.rs:2012-2046`), and `policy_run_with_prepared` (`src/server/retention.rs:4998-5015`), `prepared_matches()` (`src/server/retention.rs:903-923`) short-circuits on `if let (Some(prepared_epoch), Some(current_epoch)) = (writer_epoch, current_writer_epoch) { return Ok(prepared_epoch == current_epoch); }` without checking SQLite's cross-process `PRAGMA data_version` or `ChannelStamp`. Because out-of-process CLI commits never increment `postquay serve`'s in-process `AtomicU64`, `prepared_epoch == current_epoch` remains `true`.",
+      "reproduction": "1. Run `postquay serve` against a channel containing two old resolved threads: `T1` (eligible) and `T2` (excluded solely because member `alice` holds an active non-expired claim via a session or script key). 2. Issue a retention preview (`postquay history preview`) so a preview ticket `P` is created whose `eligible_digest` includes only `T1` (`active_claims = 1`). 3. Begin a second retention preview, trim apply (`postquay history apply` for `P`), or scheduled `policy_tick` so the WAL reader calls `prepare_trim_request` / `prepare_preview` / `prepare_policy_run` with `writer_epoch = E` while `alice`'s claim is still active. 4. Before the writer thread executes `BEGIN IMMEDIATE` for that queued write request, run `postquay server remove alice` (or `postquay server key revoke <key_id>`) from the CLI against the same `--data-dir`; it acquires the SQLite write lock, expires `alice`'s active claim on `T2`, and commits. 5. `postquay serve`'s writer thread then enters `BEGIN IMMEDIATE` with `thread_write_epoch` still equal to `E`, so `prepared_matches()` returns `Ok(true)` and reuses the stale WAL-reader preparation instead of re-evaluating against the committed database state.",
+      "root_cause": "Cycle 41's `Writer::write_epoch` optimization assumes every mutation to `server.sqlite3` passes through `postquay serve`'s in-process `Writer` thread, overlooking that `src/cli/server_admin.rs` is explicitly designed to open and write to `server.sqlite3` directly from a separate OS process while `postquay serve` is running.",
+      "impact": "Breaks the Cycle 41 single-writer invalidation invariant and retention candidate-digest consistency across the documented live `postquay server` CLI workflow. In the race window: (a) `trim_request_with_prepared` accepts a stale preparation and bypasses `stale_preview(\"candidate_changed\")` even though the committed eligible candidate set changed (`T2` became eligible), consuming the preview and creating a trim job with a stale `eligible_digest` and incomplete `trim_items`; (b) `preview_with_prepared` persists a preview ticket and audit entry with a stale `active_claims` count and stale `eligible_digest` that immediately disagrees with the committed DB, causing a subsequent `history apply` to fail with `stale_preview(\"candidate_changed\")` despite no writes occurring after the preview returned; (c) `policy_run_with_prepared` evaluates `max_batch_threads` / `max_batch_bytes` and schedules `trim_items` against pre-removal `claims` state. Note that `remove_member` and `revoke_key` only expire active claims (moving excluded threads to eligible rather than protecting eligible threads), so this defect does not cause a newly protected thread to be prematurely trimmed.",
+      "recommendation": "Use SQLite's built-in cross-process `PRAGMA data_version` on the `Writer` thread's connection in `src/server/db.rs`: track the writer connection's last observed `PRAGMA data_version` (u64) and, before handling `RetentionPreview`, `TrimRequest`, or `PolicyRun` (or once per writer loop iteration before reading `thread_write_epoch`), query `PRAGMA data_version` inside the writer's `BEGIN IMMEDIATE` transaction (or just prior to passing `current_writer_epoch`). Because SQLite guarantees `PRAGMA data_version` increments whenever any *other* database connection (including another process such as `postquay server remove` / `key revoke`) commits a change to the database file, bumping `thread_write_epoch` whenever `data_version` changes restores exact O(1) cross-process invalidation with zero schema changes.",
+      "tradeoffs": "Querying `PRAGMA data_version` once per retention commit (or writer iteration) is an O(1) in-memory pager header check in SQLite with negligible latency and zero schema or protocol impact. An alternative—forcing `server_admin.rs` commands through an authenticated server admin socket—would be much more invasive and would change offline-vs-online CLI ergonomics.",
+      "verification": "Add a unit/integration test in `src/server/retention.rs` or `tests/cli.rs` that starts a `Writer` + `Readers` pool against a WAL SQLite file with an active claim on a resolved thread, calls `prepare_preview` / `prepare_trim_request` / `prepare_policy_run` with `Some(writer.write_epoch())`, opens an independent second `rusqlite::Connection` (`db::open_plain`) to simulate `postquay server remove` / `server key revoke` expiring that claim via `tenancy::remove_member` or `people::revoke_key`, and asserts that the subsequent `Writer` commit detects the external commit (rejecting the stale preparation so `trim_request_with_prepared` returns `stale_preview(\"candidate_changed\")`, `preview_with_prepared` reflects `active_claims == 0`, and `policy_run_with_prepared` includes the newly eligible thread).",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Defense-in-depth operator/agent session boundary: `src/cli.rs:766-813` refuses operator-only commands when `POSTQUAY_SESSION` is set, and the daemon enforces an independent allowlist in `src/service.rs:7366-7452` plus peer UID and process-ancestry checks in `src/ipc/unix.rs` and `src/session.rs`.",
+    "Strict CLI argument hygiene and deterministic error mapping: `parse_command_args` (`src/cli.rs:1609-1635`) rejects `--`-prefixed values and duplicate flags, `route_override_preview` (`src/cli.rs:1357-1431`) parses in a single left-to-right pass preventing flag-value smuggling, `service_exit_code` (`src/cli.rs:5565-5567`) delegates directly to `domain::exit_code_for`, and `wants_json` (`src/cli.rs:4024-4039`) uses `own_words` and excludes `run` so child tool arguments are never misinterpreted.",
+    "Clean separation of JSON and human output in confirmation-gated commands (`self update`, `self rollback`, `history preview/apply/status/cancel`, `job status`, `coordination duty/override`), with interactive prompts writing exclusively to stderr and `--json` returning structured `confirmation_required` or `json_required` envelopes.",
+    "Manifest-scoped skill lifecycle (`src/skills.rs:593-610,915,1043,1132`) prevents unmanaged host directories from being overwritten or pruned on `skills update`/`uninstall`, and `tests/guide.rs` mechanically verifies that embedded skill files and operator reference documentation only reference real CLI commands.",
+    "Consistent client IPC read-timeout policy: every `remote_pending` command (`src/domain.rs:942-1007`) aligns with `service::client_read_timeout` (`src/service.rs:3262-3328`), preventing premature client timeouts on server-backed remote operations.",
+    "Safe secret handling across onboarding and diagnostics: masked stdin/TTY readers enforce `MAX_INVITATION` (`src/cli.rs:4684,4717-4733`), `doctor.rs` uses an explicit allowlist when collecting diagnostic bundles, and `web_link` (`src/service.rs:17440-17442`) rejects non-`http`/`https` URLs before opening a browser."
+  ],
+  "coverage": [
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Verified process entry point, CLI dispatch, and ExitCode propagation."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Read all 8420 lines. Verified CLI-001 (lines 766-813, 8090-8103: `device` and `agent rename|assign` return `operator_forbidden` with active session), CLI-005 & CLI38-001 (lines 4447-4475, 4544-4569: `self update/rollback --json` without `--yes` returns `confirmation_required` with no stdout pollution), CLI-006 (lines 5565-5567, 8114-8133: `service_exit_code` delegates to `domain::exit_code_for`), CLI-007 (lines 5367-5368: `session_launch` respects explicit folder override), CLI-008 (lines 2456-2462, 2492-2498, 2691-2697, 7337-7367: `history status/cancel` and `job status` enforce `--json` and validate UUIDs), CLI-009 (lines 1609-1635, 4024-4039, 8106-8111: duplicate/`--`-value rejection and `wants_json` using `own_words` excluding `run`), CLI-011 (lines 4684, 4717-4733: `read_masked_line` returns `InvalidInput` -> `input_too_large` past `MAX_INVITATION`), CLI-012 (help text aligned), and CLI38-003 & CLI39-001 (lines 1357-1499, 8161-8390: single-pass `route_override_preview`, `parse_command_args` for `duty create` and `override`, `json_required`)."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Read all 1058 lines. Verified CLI-007 (lines 965-975: `run_agent` passes explicit folder to `session_launch`) and CLI-010 (lines 274-331, 371-387: `--key-stdin` exchanges first before `free_profile`, and `checked_profiles` only retries on revocation error codes)."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Read all 674 lines. Verified CLI-012 (lines 424-432: `server approve` strips query/fragment and trailing slash before extracting the last path segment). Identified CLI42-001 on live out-of-process `Server::write` paths for `Remove` (lines 527-544) and `KeyRevoke` (lines 610-619) against `postquay serve`'s in-process `Writer::write_epoch`."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Read all 1496 lines. Verified CLI-004 (lines 593-610, 915, 1043, 1132: `managed_roots` restricts `update`/`uninstall` without `--host` to manifest-managed roots)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all 2939 lines. Verified CLI-002 / LC-007 (lines 1987-2055, 2720-2729: `roster` column indices 9=`origin` and 10=`binding_count` match SQL select order and JSON fields)."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1998 lines. Verified `remote_pending` (lines 942-1007) and `exit_code_for` / `ErrorBody::exit_code` (line 1525, CLI-006)."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines. Verified wire contract types, command/response envelopes, and error codes."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Read all 1301 lines. Verified `POSTQUAY_SESSION` generation, run-socket binding, and session-scoped token handling."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read all 489 lines. Verified client URL checks (`is_web_page`) and shared client abstractions."
+    },
+    {
+      "module": "skills/postquay/SKILL.md & skills/postquay-coordinator/SKILL.md & agents/openai.yaml",
+      "depth": "full",
+      "note": "Verified CLI-003 (`skills/postquay-coordinator/SKILL.md:1-40`: line 36 instructs asking the user to run `postquay here`; no `join-preview`, no `action: \"join\"`, no `operation_id` in apply payload)."
+    },
+    {
+      "module": "docs/agents.md, docs/coordination.md, docs/installation.md, docs/guide/operator-reference.html, docs/guide/index.html, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, README.md, prompts/README.md",
+      "depth": "full",
+      "note": "Verified CLI-012 (consistent CLI command/flag documentation across `docs/agents.md`, `README.md`, `docs/installation.md`, and operator reference) and checked release records (both note current server schema 22 and local journal schema 20)."
+    },
+    {
+      "module": "tests/cli.rs, tests/onboard.rs, tests/skills.rs, tests/guide.rs",
+      "depth": "full",
+      "note": "Verified regression coverage for CLI-003 (`tests/guide.rs::skills_name_only_commands_that_exist`), CLI-004 (`tests/skills.rs:1066-1097`), onboarding, and CLI end-to-end paths."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Inspected daemon IPC wrappers, `client_read_timeout` (lines 3262-3328), `dispatch_async` session boundary (lines 7366-7452, verifying CLI-001 daemon-side enforcement), `remote_command` handlers, and `web_link` URL scheme validation (lines 17440-17442, verifying CLI36-001)."
+    },
+    {
+      "module": "src/ipc/unix.rs, src/wake.rs, src/doctor.rs, src/self_update.rs, src/client/http.rs",
+      "depth": "partial",
+      "note": "Traced CLI-reachable paths: Unix peer/descendant checks (`is_from_a_descendant`, `bind_run`, `connect_run`), wake supervisor status/config, doctor allowlist and bundle creation, self-update version/rollback/uninstall state, and onboarding HTTP exchange."
+    },
+    {
+      "module": "src/server/db.rs, src/server/retention.rs, src/server/routes/retention.rs, src/server/routes/lifecycle.rs, src/server/people.rs, src/server/tenancy.rs",
+      "depth": "partial",
+      "note": "Traced live `postquay server` CLI write paths end-to-end into `Writer::write_epoch`, `tenancy::remove_member`, `people::revoke_key`, `prepared_matches`, and retention preview/trim/policy execution, confirming CLI42-001."
+    },
+    {
+      "module": "review-context/{findings.md,baseline.md,coverage.md,evidence.md,changes.diff}",
+      "depth": "partial",
+      "note": "Reviewed all prior findings across Cycles 1-41, baseline status, coverage notes, evidence, and recent diff context to ensure every fixed-pending-review CLI finding was re-verified against current code."
+    }
+  ],
+  "checks_run": [
+    "Static read-only source inspection of all CLI, onboarding, server-admin, skills, bindings, domain, contract, session, client, and documentation files in /tmp/pq-audit/neon (commit d69beae).",
+    "End-to-end manual code-path tracing of all CLI-to-daemon IPC commands, session privilege boundaries, timeout mappings, and out-of-process `postquay server` SQLite transactions against `postquay serve` retention `write_epoch` handling.",
+    "Direct code verification of every `fixed pending review` CLI finding in review-context/findings.md (CLI-001 through CLI-012, CLI38-003, CLI39-001, plus CLI36-001 and CLI38-001).",
+    "No build, test, clippy, git, shell, or network commands were executed (strictly prohibited by read-only audit rules)."
+  ],
+  "limitations": [
+    "Read-only static audit only: no `cargo test`, `cargo clippy`, `scripts/verify.py`, interactive PTY/terminal, macOS, or browser execution was performed.",
+    "Large cross-subsystem files (`src/service.rs`, `src/server/retention.rs`, `src/server/db.rs`, `src/wake.rs`, `src/doctor.rs`, `src/self_update.rs`) were inspected on CLI-reachable and traced paths rather than every unrelated internal helper."
+  ],
+  "release_blockers": []
+}

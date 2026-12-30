@@ -4,6 +4,9 @@
 //! repository or a user-global host directory (S9-R4). No credential, journal
 //! or message is read, and the only content is the bundled skill text.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -35,7 +38,7 @@ fn target(project: &Path, root: &str, skill: &str, file: &str) -> PathBuf {
 /// Run `postquay skills ...` with an explicit `--project` and a disposable
 /// `POSTQUAY_HOME` outside the project.
 fn run(project: &Path, args: &[&str]) -> Output {
-    let home = std::env::temp_dir().join(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
     let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
     command
         .arg("skills")
@@ -386,6 +389,16 @@ fn an_edited_file_blocks_update_and_is_preserved_on_uninstall() {
     assert!(diff.contains("-user edit"));
     assert!(diff.len() <= 16 * 1024);
 
+    // A project from somebody else cannot steer the terminal through it.
+    let steering = "\u{9b}2J\u{202e}reversed\u{7f}\n";
+    let before = fs::read(&edited).expect("skill");
+    fs::write(&edited, [steering.as_bytes(), &before].concat()).expect("edit");
+    let output = run(project.path(), &["plan", "--host", "codex", "--json"]);
+    let printed = String::from_utf8(output.stdout.clone()).expect("text");
+    assert!(!printed.contains(['\u{9b}', '\u{202e}', '\u{7f}']));
+    assert!(success(&output).to_string().contains(steering.trim_end()));
+    fs::write(&edited, before).expect("as before");
+
     // `--force` overwrites the edit and adopts the bundled bytes.
     let data = success(&run(
         project.path(),
@@ -512,7 +525,7 @@ fn missing_escaped_or_non_directory_projects_are_refused() {
         vec!["plan", "--project", "..", "--json"],
         vec!["plan", "--project", "", "--json"],
     ] {
-        let home = std::env::temp_dir().join(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
+        let home = scratch::dir(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
         let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
             .arg("skills")
             .args(&args)
@@ -861,7 +874,7 @@ fn manifest_and_skill_files_are_owner_only_on_unix() {
 #[test]
 fn concurrent_installs_keep_both_roots() {
     let project = TempDir::new().expect("temp project");
-    let home = std::env::temp_dir().join(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
     let spawn = |host: &str| {
         Command::new(env!("CARGO_BIN_EXE_postquay"))
             .args(["skills", "install", "--host", host, "--json"])
@@ -901,6 +914,30 @@ fn concurrent_installs_keep_both_roots() {
     }
 }
 
+/// Another install can hold the project for seconds on a busy computer.
+#[test]
+fn an_install_waits_for_another_one_to_finish() {
+    let project = TempDir::new().expect("temp project");
+    let state = project.path().join(".postquay");
+    fs::create_dir(&state).expect("state folder");
+    let held = fs::File::create(state.join("skills.lock")).expect("lock file");
+    held.lock().expect("lock");
+    // It has begun to write but has not listed its files yet.
+    let skill = target(project.path(), ".agents/skills", SKILLS[0], FILES[0]);
+    fs::create_dir_all(skill.parent().expect("folder")).expect("skill folder");
+    fs::write(&skill, "half").expect("skill");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        fs::remove_file(skill).expect("remove");
+        drop(held);
+    });
+    success(&run(
+        project.path(),
+        &["install", "--host", "codex", "--json"],
+    ));
+    release.join().expect("release");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn skills_are_refused_inside_an_approved_session() {
@@ -922,7 +959,7 @@ fn skills_are_refused_inside_an_approved_session() {
     assert!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } >= 0);
     let raw = handle.as_raw_fd();
 
-    let home = std::env::temp_dir().join(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
     let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
     command
         .args(["skills", "install", "--host", "codex", "--json"])
@@ -1031,6 +1068,59 @@ fn update_rewrites_a_managed_file_whose_bundled_digest_changed() {
         manifest(project.path())["roots"][0]["skills"]["postquay"]["files"]["SKILL.md"].as_str(),
         Some(digest(&bundled("postquay", "SKILL.md")).as_str())
     );
+}
+
+#[test]
+fn update_and_uninstall_leave_another_programs_folder_alone() {
+    let project = TempDir::new().expect("temp project");
+    success(&run(
+        project.path(),
+        &["install", "--host", "codex", "--json"],
+    ));
+    let other = project.path().join(".claude/skills/other/SKILL.md");
+    fs::create_dir_all(other.parent().expect("parent")).expect("folder");
+    fs::write(&other, "someone else's\n").expect("file");
+    let updated = success(&run(project.path(), &["update", "--json"]));
+    assert_eq!(updated["state"].as_str(), Some("unchanged"));
+    let removed = success(&run(project.path(), &["uninstall", "--json"]));
+    assert_eq!(removed["state"].as_str(), Some("uninstalled"));
+    assert_eq!(fs::read_to_string(&other).unwrap(), "someone else's\n");
+}
+
+/// Another host may keep its skills somewhere else, behind a link.
+#[cfg(unix)]
+#[test]
+fn update_and_uninstall_do_not_look_at_folders_that_are_not_ours() {
+    let project = TempDir::new().expect("temp project");
+    let elsewhere = TempDir::new().expect("other folder");
+    success(&run(
+        project.path(),
+        &["install", "--host", "codex", "--json"],
+    ));
+    fs::create_dir(project.path().join(".claude")).expect("folder");
+    std::os::unix::fs::symlink(elsewhere.path(), project.path().join(".claude/skills"))
+        .expect("link");
+    success(&run(project.path(), &["update", "--json"]));
+    success(&run(project.path(), &["uninstall", "--json"]));
+}
+
+/// A first install that stopped halfway goes on when it is run again.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_first_install_can_be_repeated() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = TempDir::new().expect("temp project");
+    // The second skill cannot be written.
+    let blocked = project.path().join(".agents/skills/postquay-coordinator");
+    fs::create_dir_all(&blocked).expect("folder");
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).expect("mode");
+    let install = ["install", "--host", "codex", "--json"];
+    failure(&run(project.path(), &install), 2, "write_failed");
+    let first = project.path().join(".agents/skills/postquay/SKILL.md");
+    assert!(first.exists(), "it had begun");
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).expect("mode");
+    let done = success(&run(project.path(), &install));
+    assert_eq!(done["state"].as_str(), Some("installed"));
 }
 
 #[test]

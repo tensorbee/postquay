@@ -1,0 +1,137 @@
+{
+  "summary": "Round 49 read-only operations and supply-chain audit of commit 8691f52 (/tmp/pq-audit/neon). Independently verified all Cycle 48 and earlier fixed-pending-review operations findings (C48-OPS-001/CLI48-002, C48-OPS-002, OPS-01 through OPS-12, BUILD-01, TEST-01, TESTB33-001, TESTB35-001, and C38-OPS-001) against source code. Found two confirmed defects in packaging/install.sh's fallback --uninstall path: (1) require_purge_consent() compares only lexical paths (missing symlinked-parent/symlink-alias overlaps fixed in Rust by C48-OPS-002) and falsely matches an empty state path against /* when HOME and POSTQUAY_HOME are unset; (2) do_uninstall()/fallback_uninstall() stops the running daemon, removes the login unit, and deletes all owned_files before validating current and bin_link (and before validating owned_files hashes relative to service/login-unit removal), violating the documented refusal contract.",
+  "findings": [
+    {
+      "id": "C49-OPS-001",
+      "title": "packaging/install.sh require_purge_consent misses symlink-aliased state/install overlaps and treats unset HOME/POSTQUAY_HOME as /*",
+      "category": "operations / safety",
+      "location": "packaging/install.sh:971-981 (require_purge_consent) and packaging/install.sh:1054-1064 (fallback_uninstall)",
+      "evidence": "In packaging/install.sh:971-981, require_purge_consent() runs `state=$(state_dir)` and compares only raw lexical strings: `case $INSTALL_ROOT/ in \"${state%/}\"/*)` and `case ${state%/}/ in \"$INSTALL_ROOT\"/*)`. By contrast, src/self_update.rs:419-435 (purge_paths_overlap, fixed in C48-OPS-002) compares lexical and canonical forms of state, root, and recorded_root, and packaging/install.sh:1110 already resolves `real_root=$(cd \"$INSTALL_ROOT\" 2>/dev/null && pwd -P || printf '%s\\n' \"$INSTALL_ROOT\")` for remove_owned_login_unit. Additionally, when both POSTQUAY_HOME and HOME are unset (which parse_args permits when --dir and --bin-dir are passed, lines 1200-1201), state_dir() outputs empty string, turning `\"${state%/}\"/*` into `/*`, which matches every absolute $INSTALL_ROOT.",
+      "reproduction": "1) Create /tmp/pq-test/real/work and symlink /tmp/pq-test/sym -> /tmp/pq-test/real. 2) Install via `sh packaging/install.sh --dir /tmp/pq-test/sym/work/postquay --bin-dir /tmp/pq-test/sym/bin --no-path --yes ...`. 3) Remove `/tmp/pq-test/sym/work/postquay/current/postquay` so `--uninstall` takes the fallback path (packaging/install.sh:1168-1173). 4) Place a sentinel file at `/tmp/pq-test/real/work/keep.txt` and run `POSTQUAY_HOME=/tmp/pq-test/real/work sh packaging/install.sh --dir /tmp/pq-test/sym/work/postquay --uninstall --purge-data --yes`. 5) require_purge_consent compares `/tmp/pq-test/sym/work/postquay/` against `/tmp/pq-test/real/work/*` (no match) and `/tmp/pq-test/real/work/` against `/tmp/pq-test/sym/work/postquay/*` (no match), then fallback_uninstall executes `rm -rf /tmp/pq-test/real/work`, deleting `keep.txt`. (Similarly, `POSTQUAY_HOME=/tmp/pq-test/real/work/postquay` or `.../postquay/state` bypasses the overlap guard, and `env -u HOME -u POSTQUAY_HOME sh packaging/install.sh --dir ... --bin-dir ... --uninstall --purge-data --yes` falsely fails uninstall_conflict.)",
+      "root_cause": "C48-OPS-002 added canonical+lexical overlap detection to Rust's self_update::purge_paths_overlap(), but the parallel POSIX shell guard in packaging/install.sh::require_purge_consent() was left using lexical string matching only and without an empty-string guard on `state`.",
+      "impact": "On systems with symlinked parent directories (e.g., macOS /tmp -> /private/tmp or /var -> /private/var, or Linux symlinked $HOME) or symlinked POSTQUAY_HOME, fallback `install.sh --uninstall --purge-data --yes` bypasses the overlap guard and can recursively `rm -rf` a parent directory containing unrelated user files or an overlapping install tree. When HOME and POSTQUAY_HOME are unset with explicit --dir/--bin-dir, --purge-data falsely fails with uninstall_conflict.",
+      "recommendation": "In packaging/install.sh::require_purge_consent(), return 0 early if `[ -z \"$state\" ]` (matching fallback_uninstall line 1056). Otherwise resolve physical paths for existing directories (`real_root=$(cd \"$INSTALL_ROOT\" 2>/dev/null && pwd -P || printf '%s\\n' \"$INSTALL_ROOT\")` and `real_state=$(cd \"$state\" 2>/dev/null && pwd -P || printf '%s\\n' \"$state\")`) and check overlap across all four combinations of (INSTALL_ROOT, real_root) vs (state, real_state) — including exact equality and prefix containment — failing with uninstall_conflict (6) on any match.",
+      "tradeoffs": "Adds two lightweight POSIX `cd ... && pwd -P` subshells only on the rare `--uninstall --purge-data` fallback path. No external dependencies or non-POSIX syntax required.",
+      "verification": "Add a test in tests/installer.rs (mirroring cycle48_purge_paths_overlap_catches_lexical_vs_canonical_symlink_aliases) exercising fallback `install.sh --dir /sym/work/postquay --uninstall --purge-data --yes` with POSTQUAY_HOME set to the canonical parent `/real/work`, canonical equal `/real/work/postquay`, and canonical child `/real/work/postquay/state`, asserting exit 6 `uninstall_conflict` and that all files remain untouched; also verify unset HOME+POSTQUAY_HOME does not falsely fail.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C49-OPS-002",
+      "title": "packaging/install.sh fallback --uninstall stops daemon, removes login unit, and deletes owned files before validating conflicts",
+      "category": "operations / reliability",
+      "location": "packaging/install.sh:985-1034 (fallback_uninstall) and packaging/install.sh:1168-1173 (do_uninstall)",
+      "evidence": "In packaging/install.sh:1168-1173, do_uninstall() invokes `stop_owned_service` and `remove_owned_login_unit` before `fallback_uninstall()`. Inside `fallback_uninstall()` (lines 991-1033), the first loop validates `owned_files` hashes (lines 991-1007), the second loop immediately runs `rm -f \"$file\"` on every owned file including trust/keys.json and all releases/*/postquay (lines 1008-1013), and ONLY THEN lines 1015-1033 validate `current` and `bin_link` (failing with `uninstall_conflict` if either is unmanaged). Furthermore, line 1001 checks `[ -f \"$file\" ]` without rejecting symlinks (`[ -L \"$file\" ]`), unlike src/self_update.rs:788. This contradicts docs/installation.md:31 ('An unmanaged target or a digest mismatch refuses uninstall_conflict (6) and writes nothing') and diverges from src/self_update.rs:778-848 which performs all conflict checks before stopping the service, removing the login unit, or unlinking any file.",
+      "reproduction": "1) Create a managed install via packaging/install.sh with an owned systemd/launchd login unit and a running daemon (or any install with a missing current/postquay binary). 2) Replace `$BIN_DIR/postquay` with a regular file (an unmanaged binary) OR modify `trust/keys.json` (digest mismatch), and remove `$INSTALL_ROOT/current/postquay` so do_uninstall enters the fallback path. 3) Run `sh packaging/install.sh --dir \"$ROOT\" --uninstall --yes`. 4) Observe exit 6 `uninstall_conflict`, yet the daemon has already been stopped, the login unit has been deleted, and (in the bin_link conflict case) trust/keys.json, releases/*/postquay, and current have all been deleted while install.json remains behind.",
+      "root_cause": "Validation and destructive removal are interleaved in fallback_uninstall(), and side-effecting teardown (stop_owned_service, remove_owned_login_unit) is sequenced ahead of manifest/link validation in do_uninstall().",
+      "impact": "A conflicted fallback uninstall violates the fail-closed 'writes nothing' guarantee, silently deleting trust/keys.json, release binaries, current, and login registration while leaving install.json stranded and breaking the existing installation.",
+      "recommendation": "Split a pure read-only `check_fallback_uninstall()` pre-flight helper in packaging/install.sh that validates all owned_files entries (including rejecting `[ -L \"$file\" ]`), `current`, and `bin_link` before mutating anything. Call `check_fallback_uninstall` right after `require_purge_consent` and BEFORE `stop_owned_service`, `remove_owned_login_unit`, and any `rm -f` calls in `fallback_uninstall`.",
+      "tradeoffs": "Reads install.json and checks link targets once before teardown, adding negligible latency to fallback uninstall with cleaner separation of validation and mutation.",
+      "verification": "Add tests in tests/installer.rs where current/postquay is missing and (a) `$BIN_DIR/postquay` is replaced with an unmanaged file, or (b) `trust/keys.json` is tampered; run `install.sh --uninstall --yes` and assert exit 6 `uninstall_conflict` while verifying owned files, current, install.json, and the login unit all remain intact.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Self-update and rollback state machine in src/self_update.rs is thoroughly hardened across crash points, lock ownership, pause enforcement (C43-OPS-001/C44-OPS-001), symlink-switch safety (C45-OPS-001), health-check-before-record-mutation (C38-OPS-001/C46-OPS-002), and symlinked-parent canonicalization (C46-OPS-001/C48-OPS-002).",
+    "Release and CI supply-chain controls (.github/workflows/preview.yml, release.yml, scripts/release.py, src/release.rs, deny.toml) pin GitHub Actions by commit SHA, container images by digest, rustup-init and cargo-deny by SHA-256, Rust toolchain version, and SOURCE_DATE_EPOCH, and gate publishing behind the full preview workflow.",
+    "Server backup/restore (src/backup.rs) enforces read-only snapshot copies with bounded busy retry (30 s) and 60 s lease renewal, atomic fsynced encrypted sets, retirement exclusion on blobs, full digest/integrity/count verification before swap, and mandatory deletion-log handling.",
+    "Read-only diagnostics (src/doctor.rs and src/server/check.rs) follow strict allowlist/content-free contracts, inspect databases without migrating, and guard schema parity across deploy/pilot-check.sh and release docs via automated tests in tests/deploy.rs.",
+    "Legacy share subsystem (src/legacy/) enforces single-writer role locking, read-only peer traversal with reparse/symlink rejection, bounded attachment/manifest checks, and atomic cutover state transitions."
+  ],
+  "coverage": [
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all 5,938 lines. Verified OPS-02 (doctor_check_bounds parses data.*, lines 3999-4047), OPS-03 (verify_metadata_bytes_with_rotation runs before current no-op, lines 1962-1988), OPS-04 (login_executable returns current/postquay, lines 133-139), OPS-07 (rollback re-reads install record after recover_pending_locked, lines 3113-3117), OPS-10 (DEFAULT_BASE_URL = https://tensorbee.github.io/postquay, line 1324), C38-OPS-001 + C39-OPS-001..003 + C43-OPS-001 + C44-OPS-001 + C45-OPS-001 + C46-OPS-001..002 (health checks precede record_rollback, PHASE_ROLLBACK_ABORTING, abort_rollback, pause enforcement under lock, end_pending on completed health abort), and C48-OPS-002 (purge_paths_overlap at lines 419-435 and uninstall passing [root, record.install_root, root_real] at lines 817, 842-846)."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read all 1,160 lines. Verified OPS-04 (linux::install/macos::install_for route through self_update::login_executable, lines 68, 162) and C48-OPS-002 (candidate_root_strings at lines 119-138 and multi-root lexical+canonical matching in macos::uninstall_for_install_at lines 307-335 and linux::uninstall_for_install_at lines 688-719)."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read all 1,542 lines. Verified OPS-01 (run() reads install.json and updates/* from managed_install_root() rather than state_dir, lines 290-296, 347) and content-free allowlist/bundle safety."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Read lines 1-3200 covering all production code and core tests. Verified OPS-08 (BUSY_LIMIT = 30s, LEASE_RENEW_SECONDS = 60s, Lease::renew throttle lines 59, 61, 650-664, 956-972), C34-OPS-001 (ciphertext sync_all before plaintext unlink lines 1018-1035), and C40-OPS-001 (referenced_blobs retired_at filter lines 1585-1610)."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 covering all production verification, trust-store, rotation, and replay-protection logic (lines 801-1038 are unit tests)."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "full",
+      "note": "Read all 575 lines. Verified OPS-09 (uses migrate::SCHEMA_VERSION constant at lines 17, 114, 151-225, no hardcoded schema 7)."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Read validate_objects and tests (lines 680-900). Verified OPS-11 (events_work_transferred at line 722 and all schema 18-26 indexes validated through version 26, lines 721-808)."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "full",
+      "note": "Read mod.rs, protocol.rs, share.rs, writer.rs, inventory.rs (lines 1-800), adapter.rs (lines 1-3000), import.rs (lines 1-1600), cutover.rs (lines 1-2400). Verified OPS-05 (peer_role maps OWNER<->INFRA in adapter.rs:1070-1077, 1916-1920 and cutover.rs:699-706)."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read all 1,404 lines. Verified OPS-06 (check_release_order reads updates/state.json at lines 644-674, preserve_path_edit at lines 837-847, BASE_URL validation at lines 1227-1229) and C46-OPS-001 (remove_owned_login_unit checks real_root at lines 1108-1135). Identified C49-OPS-001 (require_purge_consent lexical-only check and empty state_dir bug at lines 971-981) and C49-OPS-002 (fallback_uninstall/do_uninstall mutating state before checking conflicts at lines 985-1034, 1168-1173)."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Read provision.sh, pilot-check.sh, Caddyfile.template, postquay.service, server.toml.template, firewall.nft, rollback.md, and README.md (via changes.diff). Verified OPS-09 and C48-OPS-001 (pilot-check.sh defaults to schema 26 at lines 31, 52 and filters journalctl by _SYSTEMD_INVOCATION_ID at line 218)."
+    },
+    {
+      "module": ".github/workflows/",
+      "depth": "full",
+      "note": "Read preview.yml (128 lines) and release.yml (215 lines). Verified OPS-10 and BUILD-01 (SHA-pinned actions, digest-pinned containers, SHA-256-verified rustup-init and cargo-deny, pinned RUST_VERSION 1.98.1, SOURCE_DATE_EPOCH, release.yml check job calling preview.yml, and npm audit + web/dist parity check)."
+    },
+    {
+      "module": "scripts/",
+      "depth": "full",
+      "note": "Read verify.py, release.py, host_pilot.py, sync_agent_skills.py, plus docs/audit/bench.py. Verified TEST-01 (verify.py:12-34,67 runs web Vitest and web/dist parity check) and release.py DEFAULT_LOCAL_SCHEMA_MAX = 21 (line 44)."
+    },
+    {
+      "module": "build.rs, Cargo.toml, Cargo.lock, deny.toml, web/package.json, web/package-lock.json",
+      "depth": "partial",
+      "note": "Read build.rs, Cargo.toml, deny.toml, web/package.json in full; skimmed Cargo.lock diff (in changes.diff) and web/package-lock.json header/dependencies (lines 1-200). Verified OPS-12 (tungstenite unified to 0.29.0, keyring uses async-secret-service/crypto-rust/tokio without libdbus-sys, deny.toml allowlist and documented advisory ignores)."
+    },
+    {
+      "module": "docs/publishing.md, docs/release/, docs/installation.md, docs/system.md, docs/guide/operator-reference.html",
+      "depth": "full",
+      "note": "Read docs/publishing.md, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, docs/installation.md in full, and relevant sections of docs/system.md and docs/guide/operator-reference.html. Verified C48-OPS-001 and CLI48-002 (server schema 26 and local journal schema 21 consistent across RELEASE_CANDIDATE.md:10, RELEASE_DECISION.md:12, operator-reference.html:957, installation.md:32, system.md:45, and guarded by tests/deploy.rs:285-339)."
+    },
+    {
+      "module": "tests/deploy.rs, tests/test_deploy.py, tests/test_portable.py, tests/installer.rs",
+      "depth": "partial",
+      "note": "Read tests/deploy.rs, tests/test_deploy.py, tests/test_portable.py in full and tests/installer.rs lines 1200-1600. Verified TESTB33-001 (UTF-8 enforcement in test_portable.py), TESTB35-001 (.gitattributes *.sh eol=lf and POSIX guards in test_deploy.py:67-93), and C48-OPS-001 schema parity assertions (tests/deploy.rs:285-339)."
+    }
+  ],
+  "checks_run": [
+    "Static code audit only (strictly read-only sandbox; no commands, builds, tests, or network tools executed)."
+  ],
+  "limitations": [
+    "Read-only, offline audit: could not run cargo test, cargo clippy, cargo audit, cargo deny, npm audit, sh -n, shellcheck, or live install/update/backup drills.",
+    "CI-only fixes (C6-OPS-003, TESTB33-001, TESTB35-001, release.yml publish/try jobs) and macOS/Windows native behavior were inspected statically only and remain unproven on GitHub Actions, macOS, and Windows.",
+    "Vulnerability databases for Rust (RustSec) and npm could not be queried offline; dependency security could only be verified against deny.toml and lockfile metadata."
+  ],
+  "release_blockers": [
+    "C49-OPS-001: packaging/install.sh::require_purge_consent() does not canonicalize symlinked parent/state paths (allowing fallback --uninstall --purge-data --yes to rm -rf an overlapping parent or install directory on symlinked paths) and treats unset HOME+POSTQUAY_HOME as /*.",
+    "External operator release conditions documented in docs/release/RELEASE_DECISION.md remain open (native macOS CI evidence S11-O4, production key ceremony and URL S11-O3, live DigitalOcean pilot S5-O1, live coding-host pilot S9-O1, real legacy share inventory S10-O1)."
+  ]
+}

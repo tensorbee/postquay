@@ -1,0 +1,491 @@
+{
+ "summary": "The client side of remote messaging is in good order: cursors, uncertain sends, uploads and downloads recover as designed. Four things still need a change. The most important is that a locked password store has no way back by itself, and that its channels stay stopped for queued work and wakes even after a restart. The others are a channel stored without its own agent after a short server fault, assignments missed by a snapshot rebuild, and a rare stop at an old archive event.",
+ "findings": [
+  {
+   "id": "SC9-001",
+   "severity": "P2",
+   "status": "confirmed",
+   "confidence": "high",
+   "effort": "medium",
+   "regression_risk": "medium",
+   "category": "reliability and recovery",
+   "title": "A keychain that was locked for a moment stops a sign-in until the service restarts, and its queue and wakes even after that (SC8-003 incomplete)",
+   "location": "src/service.rs:18262 (mark_profile_locked), 18505 (channel_running), 8145 and 8257 (login), 8326 (only caller of resume_profile_channels); src/profiles.rs:73, 315-379 (restore); src/wake.rs:1171 (channel_running)",
+   "evidence": "Since SC8-003 a StreamAuth event with credential_store_unavailable, like any job that ends in WorkerFailure::Locked, calls mark_profile_locked: the profile and all its channels get observed_state 'locked' and the worker is stopped. (1) Nothing asks the store again: heartbeats, sync, purge checks, queue passes and uploads skip a LOCKED profile, profile_access answers credential_store_unavailable, and the only store probe is ProfileRuntime::restore at service start. (2) Signing in again is refused: ProfileRow::is_connected is false only for reauth_required, so login_preflight and login_complete answer profile_exists. (3) After a restart with an open store, restore() sets the profile to offline but leaves the channels at 'locked'. resume_profile_channels is called only by login_complete, and set_profile_connected does not touch the channels. service::channel_running needs observed_state = 'running', and wake::channel_running refuses 'locked'.",
+   "reproduction": "1. A profile is connected, a remote channel runs, and a send with allow_queue waits. 2. Lock the login keychain or Secret Service until a token renewal is due (or let the service start at login before the keyring is open: restore() then gives the same state). The profile shows locked. 3. Unlock the store, which is all the guide asks for (docs/guide/index.html:1784). The profile stays locked and nothing is sent or received; a new link is refused with profile_exists. 4. Restart the service. The profile connects and messages arrive, but the channel stays 'locked': prepare_queue_entries skips the queued message, resume_uploads skips its uploads, and request_wake returns at once, until somebody runs channel start by hand.",
+   "root_cause": "'locked' is a state of this computer that ends by itself, but it is stored and handled like a lost sign-in, whose only way back is a new sign-in. The way back for the profile and for its channels was not added when locked was separated from reauth_required.",
+   "impact": "After a short lock of the password store an unattended computer stays offline with no automatic recovery. After the restart that seems to repair it, queued messages expire unsent and agents are not woken, while the profile shows connected.",
+   "recommendation": "Probe the store for LOCKED profiles at a slow interval (for example each minute, off the service thread) and on a user command. When it opens, set the profile to offline, clear the stream pause and start the worker. In every change from locked (or a reauth_required that restore() lifts) to offline or connected, call resume_profile_channels, also in restore().",
+   "tradeoffs": "A probe may show an unlock prompt on some desktops, so it should be a status question and rare. Resuming in restore() must keep the exclusion list of LC-001.",
+   "verification": "Extend a_locked_store_found_by_the_open_connection_ends_no_sign_in: unlock the store, run the probe, and expect the profile not locked and channels 'running'. Add a restore test: locked, then unlocked with the secret stored, and expect the channels resumed. The present test checks only the word 'locked' and restore_fails_closed... has no stored secret, so neither sees this."
+  },
+  {
+   "id": "SC9-002",
+   "severity": "P3",
+   "status": "confirmed",
+   "confidence": "medium",
+   "effort": "small",
+   "regression_risk": "low",
+   "category": "functional correctness",
+   "title": "A channel found while its roster could not be read is stored without the person's own agent, for good",
+   "location": "src/workers.rs:3181-3203 (reconcile), 3567 (remote_agent); src/service.rs:15680; src/bindings.rs (adopt_remote_channel, remote_ids); src/sync.rs:1333 (ensure_actor)",
+   "evidence": "remote_agent turns Unavailable, Remote, InvalidResponse and every status other than 200 into Ok(None). The service still calls adopt_remote_channel with agent None, which inserts the channel with no remote_self membership. The next reconciliation passes the channel in known_remote_ids, so it is 'known' and its roster is never asked for again. Once the channel syncs, ensure_actor stores the person's own agent as remote_peer from its old messages, and a later adopt uses ON CONFLICT DO NOTHING, which does not correct that.",
+   "reproduction": "1. Sign in on a new computer with an account that is already in some channels. 2. Run channel list --all; the channel list answers, but one roster request times out or gets 429 or 503. 3. Run the command again when the server is well: the channel is listed, but bind with the agent's name answers unknown_agent, because bind_resolved wants origin local or remote_self. remote_session_target finds no agent either.",
+   "root_cause": "A failed question and the answer 'no agent' share one value, and 'known' means only that the channel row exists.",
+   "impact": "One short server fault makes a channel unusable on that computer; repeating the command does not repair it, and no message says why.",
+   "recommendation": "Do not adopt a channel whose roster could not be read; leave it for the next list. Also treat a channel without a remote_self membership as unknown, so rows already stored are repaired, and let adoption change remote_peer to remote_self for the agent the roster gives to this account.",
+   "tradeoffs": "The channel is missing from the list until the next attempt; the profile's last_error can say why.",
+   "verification": "A reconcile test with a remote whose roster answers 503 once and then 200: the second pass must leave a remote_self membership, also when messages were ingested in between."
+  },
+  {
+   "id": "SC9-003",
+   "severity": "P3",
+   "status": "confirmed",
+   "confidence": "medium",
+   "effort": "medium",
+   "regression_risk": "low",
+   "category": "messaging integrity",
+   "title": "An agent given to another person is missed when the channel is rebuilt from a snapshot (LC8-04 incomplete)",
+   "location": "src/sync.rs:1295 (follow_assignment), 1603 (its only call), 1727 (ingest_snapshot); src/attachments.rs (clear_channel_cache_rows); src/workers.rs:3178 (known channels)",
+   "evidence": "Who owns an agent is changed only by an agent_assigned event on an events page. A snapshot page carries messages only, and its last page moves the cursor to the snapshot head, so agent_assigned events below it are never read. clear_channel_cache_rows sets the cursor to 'snapshot' but keeps the memberships, and reconciliation does not read the roster of a known channel.",
+   "reproduction": "1. Detach a channel with --remove-cache. 2. Meanwhile an administrator assigns an agent of that channel to this person (or takes one away). 3. Reattach with the agent held before, and start the channel. It is rebuilt from a snapshot. The new agent is unknown or a remote_peer, so binding it answers unknown_agent; an agent that was taken away still counts as remote_self and can be bound, and the server refuses what it does. sync repair rebuilds in the same way and does not help. A rebuild after a server restore has the same gap.",
+   "root_cause": "The state derived from events has no counterpart in the snapshot path.",
+   "impact": "The fault of LC8-04 returns for channels that were rebuilt. The server still enforces ownership, so there is no access gain, but the new owner cannot use the agent on that computer.",
+   "recommendation": "When a snapshot completes, read the channel roster once and set remote_self or remote_peer by account, or carry the caller's agents in the last snapshot page.",
+   "tradeoffs": "One more request for each rebuild, or a small addition to the snapshot answer.",
+   "verification": "A test that rebuilds a channel by snapshot across an agent_assigned event in both directions and checks origin. an_assigned_agent_belongs_to_its_new_person covers events pages only."
+  },
+  {
+   "id": "SC9-004",
+   "severity": "P4",
+   "status": "confirmed",
+   "confidence": "medium",
+   "effort": "small",
+   "regression_risk": "low",
+   "category": "functional correctness",
+   "title": "Reading old history can stop an open channel at an archive that was undone long ago",
+   "location": "src/sync.rs:1640-1690 (lifecycle part of ingest_events_notifying)",
+   "evidence": "A restore event is ignored when its generation is already known, but the archive arm has no such check: it always sets desired_state 'stopped' and observed_state 'archived'. Pages hold at most 100 events, and a computer that joins with full history reads all of them from the first one.",
+   "reproduction": "1. A channel was archived and restored in the past, and the archive event is the last one of a page (100 events or 512 KiB). 2. A new member with full history starts the channel. 3. The page that ends with the archive event stops the channel as archived though it is open. A stopped channel does not sync, so the restore on the next page is not read. The next start reads it and stops the channel again, so two more starts are needed.",
+   "root_cause": "An old archive event is not told from the newest one, although its payload names its generation and the page names the current one.",
+   "impact": "Rare, because both events must fall on different pages. The person sees an open channel as archived, and agents there are refused with channel_not_open.",
+   "recommendation": "Apply an archive event only when its payload generation equals page.generation.",
+   "tradeoffs": "An event without a generation must keep today's behaviour.",
+   "verification": "A test with two pages of the current generation 3: an archive event of generation 2 with has_more, then the restore. The channel must stay running."
+  }
+ ],
+ "strengths": [
+  "A message whose outcome is unknown is settled only by its receipt, in direct sends, queue passes and uploads alike.",
+  "Journal write failures keep the message and its files instead of ending the send.",
+  "Results that arrive after a detach or deletion are checked and written in one transaction.",
+  "The wake supervisor orders launches and cancellations by one sequence and also stops what a launcher left behind."
+ ],
+ "coverage": [
+  {
+   "module": "PQ-017",
+   "depth": "partial",
+   "note": "Read in the present code of the sync, worker and service paths; the cause is gone. The body of its test was not studied."
+  },
+  {
+   "module": "PQ-022",
+   "depth": "partial",
+   "note": "Read in the present code of the sync, worker and service paths; the cause is gone. The body of its test was not studied."
+  },
+  {
+   "module": "PQ-024",
+   "depth": "partial",
+   "note": "Read in the present code of the sync, worker and service paths; the cause is gone. The body of its test was not studied."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "Read in the present code of the sync, worker and service paths; the cause is gone. The body of its test was not studied."
+  },
+  {
+   "module": "SYNC-002",
+   "depth": "partial",
+   "note": "Read in the present code of the sync, worker and service paths; the cause is gone. The body of its test was not studied."
+  },
+  {
+   "module": "SYNC-004",
+   "depth": "partial",
+   "note": "Read in the present code of the sync, worker and service paths; the cause is gone. The body of its test was not studied."
+  },
+  {
+   "module": "SYNC-006",
+   "depth": "partial",
+   "note": "Read in the present code of the sync, worker and service paths; the cause is gone. The body of its test was not studied."
+  },
+  {
+   "module": "SYNC-007",
+   "depth": "partial",
+   "note": "Read in the present code of the sync, worker and service paths; the cause is gone. The body of its test was not studied."
+  },
+  {
+   "module": "SYNC-013",
+   "depth": "partial",
+   "note": "Read in the present code of the sync, worker and service paths; the cause is gone. The body of its test was not studied."
+  },
+  {
+   "module": "SYNC-014",
+   "depth": "partial",
+   "note": "Read in the present code of the sync, worker and service paths; the cause is gone. The body of its test was not studied."
+  },
+  {
+   "module": "SC2-002",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC2-003",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC2-004",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC3-001",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC3-002",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC3-006",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC3-008",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC3-009",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC4-001",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC4-002",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC4-003",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC5-001",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC5-003",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC5-004",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC5-005",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC6-001",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC6-003",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC6-004",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC6-005",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "SC6-006",
+   "depth": "partial",
+   "note": "Read in the present code; the cause is gone and I found no new fault from the fix. The body of its test was not studied."
+  },
+  {
+   "module": "ARCH3-002",
+   "depth": "partial",
+   "note": "Read in the present code; stale background reads are dropped by is_overdue and slots are released. The body of its test was not studied."
+  },
+  {
+   "module": "ARCH8-001",
+   "depth": "partial",
+   "note": "Read in the present code; stale background reads are dropped by is_overdue and slots are released. The body of its test was not studied."
+  },
+  {
+   "module": "LC-001",
+   "depth": "full",
+   "note": "resume and pause keep purged, revoked, archived, detached and provisioning. The test loops over all five and can fail."
+  },
+  {
+   "module": "LC-003",
+   "depth": "partial",
+   "note": "PendingUpload::poll ends for a lost or locked sign-in, and a pause rests 500 ms. The test exists by name."
+  },
+  {
+   "module": "SYNC-001",
+   "depth": "partial",
+   "note": "Same code as LC-003; may_replay is checked before each step."
+  },
+  {
+   "module": "SYNC-003",
+   "depth": "partial",
+   "note": "The target queries filter on origin remote_self."
+  },
+  {
+   "module": "SYNC-009",
+   "depth": "not_read",
+   "note": "The progress handler was not read again for this id."
+  },
+  {
+   "module": "SYNC-010",
+   "depth": "partial",
+   "note": "Every refusal comes before mark_hydrating; settle_hydration checks deletion and detach in one transaction."
+  },
+  {
+   "module": "SYNC-011",
+   "depth": "partial",
+   "note": "The export reads quarantined rows with their staged files."
+  },
+  {
+   "module": "SC2-001",
+   "depth": "partial",
+   "note": "held_reason is applied before failure; not_found starts again once, for an entry and for the publish."
+  },
+  {
+   "module": "SC2-006",
+   "depth": "partial",
+   "note": "sign_in_lost resets the row to remote; the first download goes on after a timeout."
+  },
+  {
+   "module": "SC3-003",
+   "depth": "partial",
+   "note": "add_upload and resume_uploads compare the operation id."
+  },
+  {
+   "module": "SC3-004",
+   "depth": "partial",
+   "note": "poll stops as Uncertain when the row is uncertain and all files are there."
+  },
+  {
+   "module": "SC3-005",
+   "depth": "partial",
+   "note": "UploadEnd::Waiting sets a cooldown; one attempt afterwards."
+  },
+  {
+   "module": "SC3-007",
+   "depth": "partial",
+   "note": "Cancelled bindings are handed to the supervisor, which kills by sequence number."
+  },
+  {
+   "module": "SC4-004",
+   "depth": "partial",
+   "note": "stop_unanswered marks the row uncertain when the publish was on its way."
+  },
+  {
+   "module": "SC5-002",
+   "depth": "not_read",
+   "note": "The server side of the restore numbering was not read."
+  },
+  {
+   "module": "SC5-007",
+   "depth": "full",
+   "note": "The supervisor keeps the process group after the launcher ended and stops it at the limit, on cancel and at shutdown."
+  },
+  {
+   "module": "SC6-002",
+   "depth": "partial",
+   "note": "is_passing leads to resume_after_break."
+  },
+  {
+   "module": "SC7-001",
+   "depth": "partial",
+   "note": "needs_a_sign_in keeps a message that may be queued."
+  },
+  {
+   "module": "SC8-001",
+   "depth": "partial",
+   "note": "Client repeats the same secret; the server test covers a repeat, reuse and the hour, and can fail. The refresh function itself was not read in full."
+  },
+  {
+   "module": "SC8-002",
+   "depth": "full",
+   "note": "An upload status resets the attempts only when the offset grew or the file is complete."
+  },
+  {
+   "module": "SC8-003",
+   "depth": "full",
+   "note": "Incomplete: the state is now right, but nothing leads out of it. See SC9-001."
+  },
+  {
+   "module": "SC8-004",
+   "depth": "partial",
+   "note": "Rehydration respects rows the server retired."
+  },
+  {
+   "module": "LC4-04",
+   "depth": "not_read",
+   "note": "Detach command not read; its test exists by name."
+  },
+  {
+   "module": "LC7-01",
+   "depth": "full",
+   "note": "wait_for_journal is used at every failed journal write of the upload."
+  },
+  {
+   "module": "LC7-03",
+   "depth": "partial",
+   "note": "free_the_name is called in adoption, and one refused channel does not stop the others."
+  },
+  {
+   "module": "LC8-01",
+   "depth": "partial",
+   "note": "channel_create asks for a purge check of the archived holder of the name."
+  },
+  {
+   "module": "LC8-02",
+   "depth": "full",
+   "note": "hold waits when the row cannot be read or the hold cannot be written."
+  },
+  {
+   "module": "LC8-03",
+   "depth": "partial",
+   "note": "FileFailure::Io is retried as a break, other failures end as changed."
+  },
+  {
+   "module": "LC8-04",
+   "depth": "full",
+   "note": "Correct on events pages; missed by a snapshot rebuild. See SC9-003."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Code up to line 2790 read in full; only a few tests read."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "Lines 1-290."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "All code before the tests (1-4890)."
+  },
+  {
+   "module": "src/client/mod.rs",
+   "depth": "partial",
+   "note": "Production code read."
+  },
+  {
+   "module": "src/client/credential.rs",
+   "depth": "partial",
+   "note": "Production code read."
+  },
+  {
+   "module": "src/client/ws.rs",
+   "depth": "partial",
+   "note": "To line 520."
+  },
+  {
+   "module": "src/client/http.rs",
+   "depth": "partial",
+   "note": "1-360, 838-1270, 1600-1758; the rest are signatures and thin wrappers."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "partial",
+   "note": "Production code from 55 to 535, and the tests on restore, pause and resume."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "partial",
+   "note": "All production code; the tests were not read."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Production code from line 80 to 600."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "All production code; the tests were not read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the parts that use the client side: start, daemon loop, uploads, downloads, waits, queue, sync, login, reconciliation and worker events."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "Channel state, session contexts, export, reattach, bind, provisioning and adoption."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "barrier_for only."
+  },
+  {
+   "module": "src/server/",
+   "depth": "skimmed",
+   "note": "Events page, channel list, simple roster and archive generation, as far as the client depends on them."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "skimmed",
+   "note": "Searched for words only."
+  },
+  {
+   "module": "review-context/baseline.md",
+   "depth": "not_read",
+   "note": "Not needed for the area."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching the checkout with sed, grep and awk.",
+  "Looked up by name every test that findings.md names in the SC, SYNC and LC rows; each exists in src or tests.",
+  "The report was parsed as JSON and compared with the required fields and enum values of the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief demands: no finding was reproduced by a test, each was traced in the code.",
+  "For most earlier fixes the test was found by name but its body was not read, so whether it can fail is judged only where the coverage says so.",
+  "The behaviour of real keychains (prompts, lock events) was not observed."
+ ],
+ "release_blockers": []
+}

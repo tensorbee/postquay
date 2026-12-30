@@ -16,9 +16,13 @@
 
 #![cfg(unix)]
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::Value;
 use std::fs;
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -27,11 +31,6 @@ use std::time::{Duration, Instant};
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_postquay")
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
-    listener.local_addr().expect("local addr").port()
 }
 
 fn private_dir(path: &Path) {
@@ -91,24 +90,47 @@ impl Drop for ChildGuard {
     }
 }
 
-fn start_server(config: &Path) -> ChildGuard {
-    let child = Command::new(binary())
-        .args(["serve", "--config"])
-        .arg(config)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn postquay serve");
-    ChildGuard {
-        child,
+fn start_server(config: &Path) -> (ChildGuard, u16) {
+    let mut guard = ChildGuard {
+        child: Command::new(binary())
+            .args(["serve", "--config"])
+            .arg(config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn postquay serve"),
         home: PathBuf::new(),
         stop_command: false,
-    }
+    };
+    let stderr = guard.child.stderr.take().expect("server stderr");
+    let (tx, rx) = std::sync::mpsc::channel::<u16>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        let mut sent = false;
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if !sent && let Some(pos) = line.find("listen=") {
+                let token = line[pos + "listen=".len()..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if let Ok(addr) = token.parse::<SocketAddr>() {
+                    let _ = tx.send(addr.port());
+                    sent = true;
+                }
+            }
+            line.clear();
+        }
+    });
+    let port = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("server did not report bound port");
+    (guard, port)
 }
 
 fn wait_ready(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let livez = ureq::get(&format!("http://127.0.0.1:{port}/livez"))
             .call()
@@ -142,7 +164,7 @@ fn start_client(home: &Path) -> ChildGuard {
         home: home.to_path_buf(),
         stop_command: true,
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         if output.status.success() {
@@ -169,7 +191,7 @@ impl Drop for TempRoot {
 #[test]
 fn fresh_local_deployment_serve_and_client() {
     let started = Instant::now();
-    let root = std::env::temp_dir().join(format!(
+    let root = scratch::dir(format!(
         "pq-f060-repro-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4()
@@ -179,26 +201,18 @@ fn fresh_local_deployment_serve_and_client() {
     let state = root.join("state");
     private_dir(&data);
     private_dir(&state);
-    let port = free_port();
     let config = root.join("server.toml");
     let text = format!(
         "public_origin = \"https://comms.example.invalid\"\n\n\
          [server]\n\
-         listen = \"127.0.0.1:{port}\"\n\
+         listen = \"127.0.0.1:0\"\n\
          data_dir = \"{}\"\n\
          allow_non_loopback = false\n\
          shutdown_timeout_seconds = 30\n\
          log_level = \"info\"\n\n\
          [auth]\n\
-         issuer = \"https://id.example.invalid\"\n\
-         client_id = \"postquay-client\"\n\
-         scopes = [\"openid\", \"profile\", \"email\"]\n\
-         device_code = false\n\
          access_token_ttl_seconds = 900\n\
-         refresh_token_ttl_seconds = 2592000\n\
-         jwks_cache_seconds = 300\n\
-         clock_skew_seconds = 60\n\
-         allow_loopback_issuer = false\n\n\
+         refresh_token_ttl_seconds = 7776000\n\n\
          [lifecycle]\n\
          restore_window_seconds = 604800\n\
          legal_hold = false\n\
@@ -226,7 +240,7 @@ fn fresh_local_deployment_serve_and_client() {
         "the read-only check must not create the database"
     );
 
-    let _server = start_server(&config);
+    let (_server, port) = start_server(&config);
     wait_ready(port);
 
     let _client = start_client(&state);
@@ -273,7 +287,7 @@ fn fresh_local_deployment_serve_and_client() {
 
     let doctor = ok(&state, &["doctor", "--json"]);
     assert_eq!(doctor["data"]["ok"].as_bool(), Some(true), "{doctor}");
-    assert_eq!(doctor["data"]["schema_version"].as_u64(), Some(19));
+    assert_eq!(doctor["data"]["schema_version"].as_u64(), Some(22));
     assert_eq!(doctor["data"]["protocol_major"].as_u64(), Some(1));
     let checks = doctor["data"]["checks"].as_array().expect("checks");
     assert_eq!(checks.len(), 10);

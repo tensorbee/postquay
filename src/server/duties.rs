@@ -13,6 +13,7 @@ use crate::server::coordination::{
 };
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
+use crate::server::is_uuid;
 use crate::server::membership::require_active_member;
 #[cfg(test)]
 use rusqlite::OptionalExtension;
@@ -46,10 +47,6 @@ pub struct DutyOutcome {
     pub revision: i64,
     #[serde(default)]
     pub replayed: bool,
-}
-
-fn is_uuid(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok()
 }
 
 /// NFC plus Unicode lowercase folding, the collision key for active duties.
@@ -129,6 +126,7 @@ pub fn create(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        &[KIND_DUTY],
     )? {
         let mut outcome: DutyOutcome =
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
@@ -149,19 +147,10 @@ pub fn create(
         return Err(AuthError::DutyExists);
     }
 
-    if let Some(holder) = input.holder_agent_id.as_deref() {
-        let active: bool = transaction
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM channel_memberships m
-                 JOIN channel_agents a ON a.agent_id = m.agent_id AND a.state = 'active'
-                 WHERE m.channel_id = ?1 AND m.agent_id = ?2 AND m.state = 'active')",
-                params![channel.channel_id, holder],
-                |row| row.get(0),
-            )
-            .map_err(|_| AuthError::Internal)?;
-        if !active {
-            return Err(AuthError::SuccessorRevoked);
-        }
+    if let Some(holder) = input.holder_agent_id.as_deref()
+        && !crate::server::membership::can_take_work(&transaction, &channel.channel_id, holder)?
+    {
+        return Err(AuthError::SuccessorRevoked);
     }
 
     let duty_id = Uuid::new_v4().to_string();
@@ -377,6 +366,7 @@ mod tests {
             connection,
             &admin,
             &CreateChannelInput {
+                join_existing: false,
                 name: "infra".to_owned(),
                 display_name: None,
                 visibility: ChannelVisibility::Private,

@@ -71,3 +71,21 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-061 | One-command installation from a stable URL | S11 | S | done | - | F-057 |
 | F-062 | Verified client self-update and rollback | S11 | M | done | - | F-057, F-061 |
 | F-060 | Release candidate and operator guide | S11 | M | done | - | F-056, F-057, F-058, F-059, F-061, F-062 |
+| F-066 | Invite links and keys replace OpenID | S12 | L | done | - | F-019, F-020, F-021 |
+| F-067 | Passkeys and approval of deletions | S12 | L | done | - | F-042, F-046, F-066 |
+| F-068 | One-command setup for people and folders | S12 | M | done | - | F-022, F-050, F-066 |
+| F-069 | Server web app | S12 | L | done | - | F-025, F-066, F-067 |
+| F-070 | Durable local task journal | S13 | M | pending | - | F-015, F-049 |
+| F-071 | Resume and parallel worktree progress | S13 | M | pending | - | F-070 |
+| F-072 | Incremental capture and Claude Code–Codex recovery | S13 | L | pending | - | F-071, F-050 |
+| F-073 | Local controls, private preferences and recovery runbook | S13 | M | pending | - | F-071, F-072 |
+| F-074 | Authorised task publication and remote event storage | S14 | L | pending | - | F-070, F-073, F-066 |
+| F-075 | Offline replay, sync state and concurrent edits | S14 | L | pending | - | F-074, F-071 |
+| F-076 | Retention, deletion and backup for shared memory | S14 | L | pending | - | F-074, F-075, F-047 |
+| F-077 | Grok Build, Antigravity, OpenCode, Pi and Oh My Pi adapters | S15 | L | pending | - | F-072, F-050 |
+| F-078 | Optional local MCP bridge | S15 | M | pending | - | F-072, F-074 |
+| F-079 | Seven-host pilot and operator guide | S15 | L | pending | - | F-073, F-075, F-076, F-077, F-078 |
+| F-080 | Request a review of a fixed Git revision | S16 | M | pending | - | F-071, F-075 |
+| F-081 | Findings, verdicts and re-review | S16 | L | pending | - | F-080 |
+| F-082 | Review queue and evidence export | S16 | M | pending | - | F-081 |
+| F-083 | Local and cross-machine review pilot | S16 | M | pending | - | F-082, F-079 |

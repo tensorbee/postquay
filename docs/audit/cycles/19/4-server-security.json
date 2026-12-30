@@ -1,0 +1,283 @@
+{
+ "summary": "The server's identity, authorisation and deletion code and the browser's sign-in and message code were read again, and the earlier findings of this area were checked in the code. Both fixes of cycle 18 remove their cause and have tests that can fail. No way around sign-in, organisation or channel membership was found. One gap remains in the deletion code: a policy cleanup that stopped because its grantor lost their rights continues without a new decision once the rights return, although its policy is still paused. It needs an unusual sequence and does not block the release.",
+ "findings": [
+  {
+   "id": "4SS19-001",
+   "title": "A policy cleanup stopped because its grantor lost their rights goes on by itself when the rights return, although the policy is still paused",
+   "category": "data deletion / authorisation",
+   "location": "src/server/retention.rs: retire_batch (policy branch, the UPDATE that sets reason 'policy_ended'), trim_step (phase \"failed\"), pending_trim_jobs, worker",
+   "evidence": "When the grantor no longer qualifies, retire_batch calls fail_trim_job with operator_revoked. That sets the policy's pause_reason to 'operator_revoked' but leaves the remaining trim_items 'pending' and the job 'failed' with resume phase 'retiring'. The worker lists failed jobs at each wake (include_failed = true): at start, after any trim request in any channel, and after any policy run that made a job. trim_step puts the failed job back to 'retiring'. retire_batch then asks only operator_qualifies, which is true again, and whether the policy is enabled, not revoked, not expired, not granted anew and without a longer age. It never reads pause_reason. docs/removal.md says that a revoked grantor pauses the policy and that 'a paused policy never resumes silently and needs an explicit update or re-grant'. policy_run and policy_tick keep to that; the job does not.",
+   "reproduction": "Traced in code, not run. 1. An administrator, Ann, grants a policy; a run creates a job with more than 50 conversations, or one that still waits behind another job. 2. Before its last batch another administrator turns Ann off or makes her a member. The next step fails the job with operator_revoked; the status shows the policy paused for that reason. 3. Within the life of the grant (30 days by default) Ann is turned on or made an administrator again. Nobody updates or grants the policy, and it still shows as paused. 4. The server restarts, or anybody starts a trim in any channel. The job goes on and deletes the remaining conversations. If the generation of the channel has changed meanwhile, the items are skipped and this does not happen.",
+   "root_cause": "The pause is a state of the policy that only the scheduler respects. A failed job keeps its pending items, and the check before each batch does not look at the pause.",
+   "impact": "Conversations are deleted for everyone, and cannot be brought back, while the status says that the policy is paused. Giving a person their rights back has the side effect of continuing an old deletion that nobody confirmed again. It needs a loss of rights during a run, which is rare, and touches only conversations that the approved policy had already selected and that still qualify.",
+   "recommendation": "In the operator_revoked branches of retire_batch, mark the pending items of the job as skipped with the reason 'operator_revoked' in the same transaction, as trim_step does for a changed generation. What was already removed is still announced and its files are still reclaimed; the next run after an update or a new grant finds the rest again. Doing it for source 'operator' as well gives a manual trim the same rule. Alternatively add \"p.pause_reason IS NOT 'operator_revoked'\" to the policy condition. A check for any pause would be wrong: 'run_failed' is documented to resume.",
+   "tradeoffs": "A policy cleanup that was interrupted this way finishes with a later run instead of the same job. If the skip also covers a manual trim, that one has to be asked for again, and the sentence about failed jobs in docs/retention.md needs that exception.",
+   "verification": "Extend a_running_policy_job_records_the_documented_operator_revoked_class: give the job one pending item for an old settled conversation, let it fail, set the membership back to 'active', run step_to_end, and expect the conversation to be still there, the item skipped and pause_reason still 'operator_revoked'. The test must fail on the present code.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Authority is read again inside the write transaction, also for whether a sign-in is recent.",
+  "Identity always comes from the credential; the bodies read refuse account, device and organisation fields.",
+  "An open download checks token or session, device, organisation and channel membership again every 16 MiB or 30 seconds, also while its reader stands still.",
+  "A restore ends browsers, links, approvals, tickets and invitations, pauses policies and drops pending deletions before the server answers.",
+  "The web app shows message text as plain text and refuses to act once another tab changed who is signed in."
+ ],
+ "coverage": [
+  {
+   "module": "4SS18-001",
+   "depth": "full",
+   "note": "Cause gone. people::redeem_invite calls tokens::forget_device_credentials before it issues new credentials: access tokens and browser sessions of that computer are revoked, its links and all its refresh rows deleted. Nothing refers to refresh_credentials by a foreign key, so the delete cannot fail on one. An old secret is then unknown (invalid_token) and revokes nothing. The test a_computer_that_connects_again_ends_its_old_credential shows both the consumed and the current old secret, then uses the new sign-in and another computer; it fails without either half of the fix."
+  },
+  {
+   "module": "4SS18-002",
+   "depth": "full",
+   "note": "Cause gone. add_member reads kind and created_at of the returning person from the stored row. a_person_who_comes_back_is_shown_as_they_are restores with a different kind and compares account_id, kind and created_at, so it can fail."
+  },
+  {
+   "module": "4SS17-001",
+   "depth": "full",
+   "note": "Gate::check chooses between too_many_attempts and wrong_password by the count of the typed name only. Read in code; its test was not opened."
+  },
+  {
+   "module": "4SS17-002",
+   "depth": "full",
+   "note": "api::check_password counts the source before the slow check and gives it back when it was no guess. Read in code; its test was not opened."
+  },
+  {
+   "module": "4SS16-001",
+   "depth": "full",
+   "note": "Documented under Limits in docs/hld/17-keys-and-web-app.md; the reason holds."
+  },
+  {
+   "module": "4SS16-002, 4SS15-002",
+   "depth": "full",
+   "note": "name_key is used both to find the person and to count the attempts. Read in code."
+  },
+  {
+   "module": "4SS15-001",
+   "depth": "full",
+   "note": "still_recent is checked again inside the transaction for adding a person, a person link, giving rights, a computer link and a key. Read in code."
+  },
+  {
+   "module": "4SS14-001",
+   "depth": "full",
+   "note": "limiter::address makes an IPv4-mapped address canonical; the unit test is in the same file."
+  },
+  {
+   "module": "4SS13-001",
+   "depth": "full",
+   "note": "Exchange and opening an invite answer an invalid code on a reader before they take the writer."
+  },
+  {
+   "module": "4SS11-001, 4SS11-002, 4SS11-003",
+   "depth": "full",
+   "note": "Expired script secrets are removed; key lists and key use consider the key, device and grant; a new sign-in ends the browser session it replaces. Read in code."
+  },
+  {
+   "module": "4SS10-001, 4SS10-002, 4SS10-003",
+   "depth": "full",
+   "note": "Giving rights needs a recent sign-in; expired credentials are removed; a reset with a password ends browsers and computer links. Read in code."
+  },
+  {
+   "module": "4SS9-002, 4SS9-003",
+   "depth": "full",
+   "note": "require_recent, and require_human_member for purge preview, approval and request. Read in code."
+  },
+  {
+   "module": "4SS8-001",
+   "depth": "full",
+   "note": "Removing a passkey and signing out a browser device end the open computer links. Read in code."
+  },
+  {
+   "module": "4SS8-002, 4SS7-001, 4SS7-002, 4SS6-001",
+   "depth": "full",
+   "note": "retire_batch skips what is pending once the policy ended, expired, was granted anew or got a longer age, and the end of a job keeps a pause. a_job_removes_nothing_more_once_its_policy_has_ended covers those five changes. The pause for operator_revoked is not among them: see 4SS19-001."
+  },
+  {
+   "module": "4SS8-003",
+   "depth": "full",
+   "note": "Device lists of previews require a device_org_grants row. Read in code."
+  },
+  {
+   "module": "4SS7-003, 4SS6-005",
+   "depth": "full",
+   "note": "trim_files_done, the sweep and migration 018 replace name and checksum of files of deleted messages; the unit test compares both columns. A trim cancelled early is covered by the sweep."
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "full",
+   "note": "change_password ends open computer links in the same transaction."
+  },
+  {
+   "module": "4SS6-002",
+   "depth": "full",
+   "note": "The restore pauses enabled policies and marks every pending trim item skipped before the server starts, so no old job goes on deleting."
+  },
+  {
+   "module": "4SS6-003, 4SS6-004",
+   "depth": "full",
+   "note": "Names have a limiter of their own that keeps blocked entries; the default age is 90 days."
+  },
+  {
+   "module": "4SS3-001, 4SS3-002, 4SS3-003",
+   "depth": "full",
+   "note": "Approvals are among the purge tables; settled refresh and logout answer on a reader; admin memberships are preferred in both qualification queries."
+  },
+  {
+   "module": "4SS2-002, 4SS2-003, 4SS2-004",
+   "depth": "full",
+   "note": "A trim that ends early announces what it deleted; settled secrets do not take the writer; the web router sends no-store and the common headers."
+  },
+  {
+   "module": "C16-OPS-001, ARCH17-003",
+   "depth": "full",
+   "note": "Deleting files after a purge waits for a backup lease and records what it waits for."
+  },
+  {
+   "module": "src/server/people.rs",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/tenancy.rs",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/invitations.rs",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/approvals.rs",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/limiter.rs",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/config.rs",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/auth/",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/web/ (mod, api, sessions, passkeys, passwords)",
+   "depth": "full",
+   "note": "Code outside the tests read."
+  },
+  {
+   "module": "src/server/routes/{admin,lifecycle,invitations,uploads}.rs",
+   "depth": "full",
+   "note": "Read, with the tests of admin.rs, lifecycle.rs and invitations.rs."
+  },
+  {
+   "module": "src/server/routes/{retention,channels,sessions,messages}.rs",
+   "depth": "partial",
+   "note": "Handlers and most body parsing read."
+  },
+  {
+   "module": "src/server/routes/{claims,coordination,transitions,org}.rs",
+   "depth": "skimmed",
+   "note": "Only accepted fields and handler names were looked at."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "partial",
+   "note": "Reservation, quota, download, repeated access check and sweep read; chunk commit, completion and publishing not."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "skimmed",
+   "note": "Only the first 130 lines."
+  },
+  {
+   "module": "src/server/schema/*.sql",
+   "depth": "partial",
+   "note": "Read: 011 to 018 without the comments of 011 and 012, most of 010, and the credential tables of 003 and the blob tables of 007. 001, 002, 004 to 006, 008 and 009 not."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "Only what a restore changes in credentials, policies, trims and sessions."
+  },
+  {
+   "module": "web/src (sign-in, sessions, approvals, people, computers, settings, channels, router, live feed)",
+   "depth": "full",
+   "note": "All read except components/ui, the styles and the tests. No raw HTML, no eval, no browser storage; codes leave the address bar at once; the page to go to after sign-in must be a path of this app."
+  },
+  {
+   "module": "deploy/",
+   "depth": "partial",
+   "note": "Caddyfile.template and postquay.service read; provision.sh, pilot-check.sh and firewall.nft not."
+  },
+  {
+   "module": "src/server/{check,sync,claims,coordination,transitions,messages,roster,agents,duties,work,db,fs}.rs",
+   "depth": "not_read",
+   "note": "Outside this area; only single functions reached from it were followed."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching the checkout with cat, sed, grep, ls and wc.",
+  "Check that this report parses as JSON and has the required fields."
+ ],
+ "limitations": [
+  "Nothing was built or run, so the finding is traced in code and not reproduced by a test.",
+  "For most fixes older than cycle 18 the code was checked but the regression test was not opened; the notes say where it was.",
+  "Test results in review-context/evidence.md are the implementer's and were not repeated.",
+  "Not read: the routes and files marked so under coverage, the browser tests and components/ui, and the third-party dependencies."
+ ],
+ "release_blockers": []
+}

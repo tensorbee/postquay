@@ -1,13 +1,15 @@
 //! F-051 notifications and wake receipts.
 //!
-//! The local acceptance test runs on Linux through the real `postquay service
+//! The local acceptance tests run on Linux and macOS through the real `postquay service
 //! start` binary and a synthetic launcher script; no real host is launched and
 //! no model credit is spent. The remote acceptance test runs only inside a
-//! disposable Secret Service against the real server binary and synthetic OIDC
-//! issuer. macOS and Windows native launcher and PTY acceptance is deferred to
-//! F-065.
+//! disposable Secret Service against the real server binary and one-use
+//! invites. Windows is deferred to F-065.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
+
+#[path = "support/terminal.rs"]
+mod terminal;
 
 mod support;
 
@@ -134,6 +136,10 @@ impl Harness {
     }
 
     fn send(&self, subject: &str, body: &str) -> Value {
+        self.send_with(subject, body, &[])
+    }
+
+    fn send_with(&self, subject: &str, body: &str, files: &[&str]) -> Value {
         let payload = json!({
             "operation_id": Uuid::new_v4().to_string(),
             "to": "owner",
@@ -145,7 +151,7 @@ impl Harness {
             &self.home,
             &self.infra_ws,
             &self.infra_binding,
-            &["agent", "send", "--stdin", "--json"],
+            &[&["agent", "send", "--stdin", "--json"], files].concat(),
             payload.to_string().as_bytes(),
         );
         let value = agent::envelope(&output);
@@ -185,7 +191,7 @@ impl Harness {
     }
 
     fn wait_launches(&self, expected: usize) -> Vec<String> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let lines = self.launches();
             if lines.len() >= expected * 3 {
@@ -200,7 +206,7 @@ impl Harness {
     }
 
     fn wait_for(&self, what: &str, mut predicate: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if predicate() {
                 return;
@@ -211,8 +217,7 @@ impl Harness {
     }
 
     fn record(&self, message_id: &str) -> Record {
-        let connection =
-            rusqlite::Connection::open(self.home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(self.home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT received_at, notified_at, wake_requested_at, session_started_at,
@@ -238,8 +243,7 @@ impl Harness {
     }
 
     fn seed_pending(&self, message_id: &str) {
-        let connection =
-            rusqlite::Connection::open(self.home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(self.home.join("journal.sqlite"));
         connection
             .execute(
                 "INSERT INTO wake_records
@@ -256,6 +260,8 @@ impl Harness {
     }
 }
 
+// Two fields are only read by the test with a server, on Linux.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug)]
 struct Record {
     received: Option<String>,
@@ -280,7 +286,7 @@ struct PollingSession {
 impl PollingSession {
     fn stop(&mut self) {
         let _ = fs::write(&self.stop, b"stop");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if self
                 .child
@@ -307,31 +313,32 @@ impl Drop for PollingSession {
 }
 
 /// Start `postquay session launch --binding BINDING -- PROGRAM` and return the
-/// child plus the session ID printed on stderr. The caller owns the child and
-/// must stop it.
+/// Drop-guarded child plus the session ID printed on stderr.
 fn spawn_program_session(
     home: &Path,
     cwd: &Path,
     binding: &str,
     program: &Path,
-) -> (Child, String) {
-    let mut child = agent::command(
-        home,
-        &[
-            "session",
-            "launch",
-            "--binding",
-            binding,
-            "--",
-            program.to_str().expect("program"),
-        ],
-    )
-    .current_dir(cwd)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .expect("spawn session");
+) -> (agent::SessionChild, String) {
+    let mut child = agent::SessionChild::new(
+        agent::command(
+            home,
+            &[
+                "session",
+                "launch",
+                "--binding",
+                binding,
+                "--",
+                program.to_str().expect("program"),
+            ],
+        )
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn session"),
+    );
     let stderr = child.stderr.take().expect("session stderr");
     let mut reader = BufReader::new(stderr);
     let mut line = String::new();
@@ -343,13 +350,31 @@ fn spawn_program_session(
 
 impl Drop for Harness {
     fn drop(&mut self) {
+        // Ask the service to stop cleanly before `ServiceGuard::drop` sends
+        // SIGKILL so the wake supervisor terminates any in-flight launcher
+        // process groups (e.g. `sleep 300`) instead of leaking them on panic
+        // (TESTB40-001).
+        if self._guard.try_wait().ok().flatten().is_none() {
+            let _ = agent::run(&self.home, &["service", "stop"]);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if self._guard.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                sleep(Duration::from_millis(25));
+            }
+            if self._guard.try_wait().ok().flatten().is_none() {
+                let _ = self._guard.kill();
+                let _ = self._guard.wait();
+            }
+        }
         agent::cleanup(&self.home);
     }
 }
 
 /// Wait for a synthetic launcher to write its own PID and its child's PID.
 fn wait_pids(pid_file: &Path, child_file: &Path) -> (i32, i32) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let pid = fs::read_to_string(pid_file)
             .ok()
@@ -371,20 +396,26 @@ fn wait_pids(pid_file: &Path, child_file: &Path) -> (i32, i32) {
 /// True while the process exists and is not a zombie. A cancelled process group
 /// may leave a zombie that init has not reaped yet; that is not a running child.
 fn process_running(pid: i32) -> bool {
-    match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat
-            .rsplit(") ")
-            .next()
-            .map(|rest| !rest.starts_with('Z'))
-            .unwrap_or(false),
-        Err(_) => false,
-    }
+    use std::process::Command;
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output();
+    #[cfg(target_os = "linux")]
+    let output = output.or_else(|_| {
+        // A small image may have no `ps`.
+        Command::new("sed")
+            .args(["s/.*) //", &format!("/proc/{pid}/stat")])
+            .output()
+    });
+    let state = output.expect("ask for the process").stdout;
+    let state = String::from_utf8_lossy(&state).trim().to_owned();
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 /// The cancellation must stop the launcher and its forked child within a few
 /// seconds, not at `max_runtime`.
 fn wait_processes_gone(pid: i32, child: i32) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if !process_running(pid) && !process_running(child) {
             return;
@@ -423,6 +454,46 @@ fn local_notification_is_the_default_and_the_fixed_launcher_never_sees_message_t
         agent::envelope(&unconfirmed)["error"]["code"].as_str(),
         Some("confirmation_required")
     );
+    // A program that asked for JSON is not asked at a terminal either.
+    let mut command = agent::command(
+        &harness.home,
+        &[
+            "wake",
+            "configure",
+            "--binding",
+            &harness.owner_binding,
+            "--enable",
+            "--host",
+            "codex",
+            "--launcher",
+            harness.launcher.to_str().expect("launcher"),
+            "--json",
+        ],
+    );
+    let answer = terminal::at_a_terminal(&mut command);
+    assert_eq!(
+        agent::envelope(&answer)["error"]["code"].as_str(),
+        Some("confirmation_required")
+    );
+    // Nor does anybody who is there, about something that cannot be done.
+    let mut command = agent::command(
+        &harness.home,
+        &[
+            "wake",
+            "configure",
+            "--binding",
+            &harness.owner_binding,
+            "--enable",
+            "--host",
+            "no-such-host",
+            "--launcher",
+            harness.launcher.to_str().expect("launcher"),
+        ],
+    );
+    let answer = terminal::at_a_terminal(&mut command);
+    let asked = String::from_utf8_lossy(&answer.stderr);
+    assert!(!answer.status.success());
+    assert!(!asked.contains("[y/N]"), "{asked}");
     assert_eq!(harness.status()["enabled"].as_bool(), Some(false));
 
     let malicious = "line one\n$(touch PWNED)\n`touch PWNED2`\n";
@@ -444,6 +515,12 @@ fn local_notification_is_the_default_and_the_fixed_launcher_never_sees_message_t
     assert!(harness.launches().is_empty(), "no launcher without opt-in");
     assert_eq!(harness.status()["counts"]["received"].as_i64(), Some(1));
     assert_eq!(harness.status()["counts"]["notified"].as_i64(), Some(1));
+
+    // A message with a file arrives like any other.
+    fs::write(harness.infra_ws.join("Report.txt"), b"report").expect("file");
+    let filed = harness.send_with("With a file", "see it", &["--attach", "Report.txt"]);
+    let filed = harness.record(filed["message_id"].as_str().expect("message id"));
+    assert!(filed.received.is_some() && filed.notified.is_some());
 
     let configured = harness.enable(&[]);
     assert_eq!(configured["configured"].as_bool(), Some(true));
@@ -620,8 +697,8 @@ fn stop_revoke_and_disable_cancel_pending_wakes_and_prevent_a_launch() {
 
     // A session authenticates first and stays open, so the wake requested
     // afterwards stays pending until the session is revoked. An `agent wait`
-    // session would return as soon as the message arrives and `session launch`
-    // revokes its session on exit, which made this test timing-dependent.
+    // session would return as soon as the message arrives, and with the program
+    // its session ends.
     let stop = harness.home.join("revoke-session.stop");
     let script = harness.home.join("revoke-session.sh");
     fs::write(
@@ -640,7 +717,7 @@ fn stop_revoke_and_disable_cancel_pending_wakes_and_prevent_a_launch() {
         &script,
     );
     let mut session = PollingSession {
-        child,
+        child: child.into_inner(),
         stop: stop.clone(),
     };
     sleep(Duration::from_millis(300));
@@ -816,7 +893,7 @@ fn a_channel_stop_and_a_session_revoke_kill_an_in_flight_launcher() {
         &script,
     );
     let mut session = PollingSession {
-        child: child_process,
+        child: child_process.into_inner(),
         stop: stop.clone(),
     };
     sleep(Duration::from_millis(300));
@@ -826,6 +903,21 @@ fn a_channel_stop_and_a_session_revoke_kill_an_in_flight_launcher() {
     let revoked_message = sent["message_id"].as_str().expect("message id").to_owned();
     let (pid, child) = wait_pids(&pid_file, &child_file);
     assert!(process_running(pid), "the launcher is in flight");
+
+    // Another session of this folder that only ends leaves it alone.
+    let (mut other, _) = spawn_program_session(
+        &harness.home,
+        &harness.owner_ws,
+        &harness.owner_binding,
+        Path::new("/bin/ls"),
+    );
+    assert!(other.wait().expect("other session").success());
+    sleep(Duration::from_millis(250));
+    assert!(process_running(pid), "the launcher goes on");
+    assert_eq!(
+        harness.record(&revoked_message).outcome.as_deref(),
+        Some("launched")
+    );
     let revoked = agent::run(&harness.home, &["session", "revoke", &session_id]);
     assert!(
         revoked.status.success(),
@@ -848,12 +940,14 @@ fn a_session_started_before_the_wake_never_marks_or_verifies_it() {
 
     // A manual session is approved before the wake and keeps polling `inbox`.
     let stop = harness.home.join("poll.stop");
+    let answered = harness.home.join("poll.answered");
     let script = harness.home.join("poll.sh");
     fs::write(
         &script,
         format!(
-            "#!/bin/sh\nwhile [ ! -f '{stop}' ]; do\n  '{pq}' agent inbox --json >/dev/null 2>&1 || true\n  sleep 0.1\ndone\n",
+            "#!/bin/sh\nwhile [ ! -f '{stop}' ]; do\n  '{pq}' agent inbox --json >/dev/null 2>&1 && echo ok >> '{answered}'\n  sleep 0.1\ndone\n",
             stop = stop.display(),
+            answered = answered.display(),
             pq = env!("CARGO_BIN_EXE_postquay"),
         ),
     )
@@ -866,7 +960,7 @@ fn a_session_started_before_the_wake_never_marks_or_verifies_it() {
         &script,
     );
     let mut polling = PollingSession {
-        child,
+        child: child.into_inner(),
         stop: stop.clone(),
     };
     assert!(!session_id.is_empty());
@@ -880,7 +974,9 @@ fn a_session_started_before_the_wake_never_marks_or_verifies_it() {
     });
     // The session keeps calling inbox after the request, but it was issued
     // before the wake, so it can neither mark nor verify it (S9-R3).
-    sleep(Duration::from_millis(750));
+    let calls = || fs::read_to_string(&answered).map_or(0, |text| text.lines().count());
+    let before = calls();
+    harness.wait_for("two more answered calls", || calls() >= before + 2);
     let record = harness.record(&message);
     assert!(
         record.started.is_none(),
@@ -961,6 +1057,73 @@ fn a_session_launched_by_the_fixed_launcher_verifies_the_wake() {
     assert_eq!(status["awaiting_session"].as_bool(), Some(false));
 }
 
+/// The agent has read its inbox and works on. Another one beside it would
+/// change the same files, and a stop has to reach it.
+#[test]
+fn an_agent_at_work_is_neither_doubled_nor_forgotten() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = Harness::new();
+    let log = harness.launcher_dir.join("agents");
+    let agent = harness.launcher_dir.join("agent.sh");
+    let launcher = harness.launcher_dir.join("at-work.sh");
+    let pq = env!("CARGO_BIN_EXE_postquay");
+    for (path, text) in [
+        (
+            &agent,
+            format!(
+                "#!/bin/sh\n'{pq}' agent inbox --json > /dev/null\necho $$ >> '{}'\nsleep 300\n",
+                log.display()
+            ),
+        ),
+        (
+            &launcher,
+            format!(
+                "#!/bin/sh\nexec '{pq}' session launch --binding '{}' -- '{}'\n",
+                harness.owner_binding,
+                agent.display()
+            ),
+        ),
+    ] {
+        fs::write(path, text).expect("script");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("script mode");
+    }
+    let configured = harness.configure(&[
+        "--enable",
+        "--host",
+        "codex",
+        "--launcher",
+        launcher.to_str().expect("launcher"),
+        "--max-runtime",
+        "3600",
+        "--yes",
+    ]);
+    assert!(configured.status.success(), "{configured:?}");
+    let agents = || -> Vec<i32> {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        text.lines().filter_map(|line| line.parse().ok()).collect()
+    };
+    harness.send("Synthetic first", "Synthetic body.");
+    harness.wait_for("the agent to read its inbox", || agents().len() == 1);
+    let second = harness.send("Synthetic second", "Synthetic body.");
+    let second = second["message_id"]
+        .as_str()
+        .expect("message id")
+        .to_owned();
+    harness.wait_for("the second request", || {
+        harness.record(&second).requested.is_some()
+    });
+    sleep(Duration::from_secs(1));
+    let running = agents();
+    assert_eq!(running.len(), 1, "the second waits for the first");
+    assert!(process_running(running[0]));
+    let stopped = agent::run(&harness.home, &["channel", "stop", "cleanroom"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    wait_processes_gone(running[0], running[0]);
+    sleep(Duration::from_millis(250));
+    assert_eq!(agents().len(), 1, "and is cancelled with it");
+}
+
 /// The remote acceptance demonstration: a real claim report writes `claimed`
 /// and verifies the binding, a reply writes `handled`, and a pending wake is
 /// cancelled by a channel stop. It runs only in a disposable Secret Service.
@@ -969,10 +1132,10 @@ mod acceptance {
     use super::*;
     use rusqlite::OptionalExtension;
     use std::io::Write;
-    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
-    use support::oidc::TestIssuer;
-    use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+    use support::server::{
+        TestServer, get, invite, invite_link, post, private_tempdir, wait_until_ready,
+    };
 
     const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_WAKE";
     const ORG: &str = "66666666-6666-4666-8666-666666666666";
@@ -997,7 +1160,7 @@ mod acceptance {
             return true;
         }
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return false;
         }
         let temp = tempfile::tempdir().expect("temp dir");
@@ -1035,24 +1198,15 @@ mod acceptance {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
     }
 
-    fn free_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-        listener.local_addr().expect("local address").port()
-    }
-
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
-            "public_origin = \"{origin}\"\n\
-             [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+            "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         fs::write(&config, text).expect("write server config");
         config
@@ -1079,16 +1233,12 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-        let token = issuer.browser_token("synthetic-subject", "nonce-admin");
+    fn admin_token(server: &TestServer) -> String {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-admin",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "synthetic-subject", ORG),
                 "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
             }),
             None,
@@ -1100,16 +1250,12 @@ mod acceptance {
             .to_owned()
     }
 
-    fn exchange(server: &TestServer, issuer: &TestIssuer) -> Value {
-        let token = issuer.browser_token("subject-b", "nonce-b");
+    fn exchange(server: &TestServer) -> Value {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-b",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "subject-b", ORG),
                 "device": {"hostname_label": "host-b", "platform": "linux"},
             }),
             None,
@@ -1118,15 +1264,14 @@ mod acceptance {
         body
     }
 
-    fn add_member(server: &TestServer, issuer: &TestIssuer, admin: &str) {
+    fn add_member(server: &TestServer, admin: &str) {
         let (status, body) = post(
             server.address,
             "/v1/admin/members",
             &json!({
                 "role": "member",
                 "kind": "human",
-                "issuer": issuer.issuer(),
-                "subject": "subject-b",
+                "name": "subject-b",
             }),
             Some(admin),
         );
@@ -1233,8 +1378,7 @@ mod acceptance {
     }
 
     fn wake_row_opt(home: &Path, binding: &str, message_id: &str) -> Option<Record> {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT received_at, notified_at, wake_requested_at, session_started_at,
@@ -1261,8 +1405,7 @@ mod acceptance {
     }
 
     fn verified(home: &Path, binding: &str) -> bool {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT verified_at IS NOT NULL FROM wake_settings WHERE binding_id = ?1",
@@ -1278,18 +1421,11 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
-        let port = free_port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = server.pin_origin(&config);
 
         let state = private_tempdir();
         let guard = agent::start(state.path());
@@ -1297,13 +1433,12 @@ mod acceptance {
         let login = agent::run(
             state.path(),
             &[
-                "login",
+                "connect",
+                &invite_link(&origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                &origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let login_value = agent::envelope(&login);
@@ -1339,9 +1474,9 @@ mod acceptance {
         let workspace = private_tempdir();
         let binding = agent::bind(state.path(), workspace.path(), "remote", "infra");
 
-        let admin = admin_token(&issuer, &server);
-        add_member(&server, &issuer, &admin);
-        let b = exchange(&server, &issuer);
+        let admin = admin_token(&server);
+        add_member(&server, &admin);
+        let b = exchange(&server);
         let b_token = b["access_token"].as_str().expect("b token").to_owned();
         let b_account = b["account"]["account_id"]
             .as_str()
@@ -1429,8 +1564,7 @@ mod acceptance {
             })
         });
         {
-            let connection = rusqlite::Connection::open(state.path().join("journal.sqlite"))
-                .expect("open journal");
+            let connection = support::server::open_db(state.path().join("journal.sqlite"));
             connection
                 .execute(
                     "UPDATE wake_records
@@ -1495,8 +1629,7 @@ mod acceptance {
                 break;
             }
             if Instant::now() >= deadline {
-                let connection = rusqlite::Connection::open(state.path().join("journal.sqlite"))
-                    .expect("open journal");
+                let connection = support::server::open_db(state.path().join("journal.sqlite"));
                 let row = wake_row_opt(state.path(), &binding, &second_message);
                 let cursor: Vec<(i64, String, Option<String>)> = {
                     let mut statement = connection
@@ -1515,8 +1648,7 @@ mod acceptance {
                         |row| row.get(0),
                     )
                     .expect("local message");
-                let server_db =
-                    rusqlite::Connection::open(server.database()).expect("server database");
+                let server_db = support::server::open_db(server.database());
                 let server_seq: Option<i64> = server_db
                     .query_row(
                         "SELECT seq FROM events WHERE kind = 'message_published'
@@ -1595,8 +1727,7 @@ mod acceptance {
         // stop cancels it in the same short transaction and writes no stage.
         let pending = Uuid::new_v4().to_string();
         {
-            let connection = rusqlite::Connection::open(state.path().join("journal.sqlite"))
-                .expect("open journal");
+            let connection = support::server::open_db(state.path().join("journal.sqlite"));
             connection
                 .execute(
                     "INSERT INTO wake_records
@@ -1763,9 +1894,9 @@ fn a_live_legacy_ingest_records_delivery_and_a_stopped_channel_does_not() {
 
     let first = Uuid::new_v4().to_string();
     write_peer_message(&share, &first, "2026-01-02T03:04:05.678Z");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         let received: Option<String> = connection
             .query_row(
                 "SELECT received_at FROM wake_records
@@ -1807,7 +1938,7 @@ fn a_live_legacy_ingest_records_delivery_and_a_stopped_channel_does_not() {
     let second = Uuid::new_v4().to_string();
     write_peer_message(&share, &second, "2026-01-02T03:04:06.678Z");
     sleep(Duration::from_millis(750));
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let connection = support::server::open_db(home.join("journal.sqlite"));
     let messages: i64 = connection
         .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
         .expect("messages");

@@ -1,0 +1,77 @@
+{
+  "summary": "The operations area is sound. The fixes of cycles 30 and 31 are in the code. One of them, C31-OPS-001, is incomplete: problems that the service finds after the adapter has handed a message over (a damaged attachment, an ID that is already used with other content) are still forgotten by the status after the next message that goes well, although the message stays missing. That is one minor finding (P4). No release blocker was found by reading. Nothing was built or run.",
+  "findings": [
+    {
+      "id": "C32-OPS-001",
+      "title": "The status of an old share still forgets a message that was refused for its attachment or its ID (C31-OPS-001 is incomplete)",
+      "category": "reliability/recovery",
+      "location": "src/service.rs: PendingIngest::poll (digest_mismatch near line 9929, invalid_attachment_name near 9937), apply_legacy_events (Conflict near 9783, last_error = NULL in Published and Ingested); src/legacy/adapter.rs: scan (seen.insert near 1039), tell_problems_again (951), verify_message",
+      "evidence": "The fix of C31-OPS-001 clears `last_problem` and `invalid_names_reported` in the adapter, so that the next scan tells again what the adapter itself refused. The service finds further lasting problems later. verify_message compares only the size of an attachment, not its SHA-256; the hash is compared after the copy, in PendingIngest::poll, which records `digest_mismatch` with record_legacy_error, releases the copy and returns without a retry. A colliding ID is recorded as `legacy_conflict` in the same way. By then scan has put the message into `adapter.seen` and removed it from `last_problem`. Only Command::Retry takes a name out of `seen`, and these branches do not send it. So tell_problems_again has nothing to tell, while Event::Published and Event::Ingested set `last_error = NULL` for the channel. status_value shows only `last_error` and counts, and none of the counts contains refused peer messages.",
+      "reproduction": "By reading, not run. 1. Attach and start a channel on a share. 2. In the folder of the other role, put a message whose manifest is consistent, with one attachment of the size named there but with other bytes. 3. After the next scan `legacy status` shows last_error `digest_mismatch`, and the message is not in the channel. 4. Send any message of the own role, or let the other side publish a good one. 5. `legacy status` shows last_error null, and later scans do not change it. The first message is still missing. Replies to it wait for their parent, which records no error either. The problem appears again only when the adapter is started again.",
+      "root_cause": "The adapter counts a message as done when it hands it over. The final refusals of the service are not given back to the adapter, so they are not among the problems that it tells again.",
+      "impact": "An operator who looks at the status after the next good message sees a healthy share, although a message of the other side, and every reply to it, never arrived. Nothing is lost on the share, and the parity check of a cutover would still refuse such a share. It affects only channels attached to an old share.",
+      "recommendation": "Let the service tell the adapter about a final refusal (message ID and code), and let the adapter keep it in a small map of refused messages that it tells again after tell_problems_again, without reading the message again. Alternatively, keep such codes in the attachment row until the adapter starts again, instead of clearing them with Published and Ingested.",
+      "tradeoffs": "One more command or a slightly longer rule for clearing. Reading the message again on every scan would also work, but would copy up to 512 MiB each time, so it is not advised.",
+      "verification": "A test that hands over a record whose attachment has the right size and the wrong hash, checks last_error `digest_mismatch`, then applies Published and Ingested for other messages, runs a scan and expects the code to be shown again. The same for a colliding ID.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "An update is written down in phases, checks signature, expiry, sequence and schema limits before it changes anything, and puts the journal back before the program when it has to go back.",
+    "The lock of the service, not its answer, decides whether it has ended, for updates, uninstall and start.",
+    "Release actions and images are pinned by digest, only a pushed tag publishes, and an older release cannot replace a newer one on the download site.",
+    "Cutover steps are compare-and-set transitions in transactions, and imports and cutover steps exclude each other and a channel start through one set of busy channels.",
+    "The old share is only read during a cutover, and the rollback bundle is written aside, verified and then put in place."
+  ],
+  "coverage": [
+    {"module": "C31-OPS-001", "depth": "full", "note": "Incomplete, see C32-OPS-001. The part in the adapter is right: tell_problems_again runs on resume, before Ingested and for every publish job, and Scanned clears only the two role folder codes. Both named tests were read and can fail, but cover only problems the adapter finds itself."},
+    {"module": "C31-OPS-002", "depth": "full", "note": "Cause gone: the publish job runs only for a push event, and the sign job uses another environment for a manual run. test_only_a_pushed_tag_is_published compares the text of the workflow and fails if either line changes."},
+    {"module": "C30-OPS-001", "depth": "full", "note": "Cause gone: enqueue_publication refuses a sender of the other role, and pending_publish_jobs leaves out older ones. The test a_message_of_the_other_role_is_not_for_this_share covers both. The journal upgrade itself was not read."},
+    {"module": "C30-OPS-002", "depth": "full", "note": "Cause gone: scan reports missing_role_dir or unreadable_role_dir once and ends without Scanned. The test was read and can fail."},
+    {"module": "C29-OPS-001", "depth": "full", "note": "Cause gone: run_foreground takes managed_program before the lock, and lock_after_a_stop looks for it before and after taking the lock. The test was read and can fail."},
+    {"module": "LC31C-02, LC31C-03, LC31C-04, LC31C-05 (parts in src/legacy and its service code)", "depth": "partial", "note": "In place: unwritten events are kept in order, a failed step of import-delta is answered as an error and can be repeated, detach is one transaction, parity and activation refuse while an import runs. The tests of 04 and 05 and most of the test of 02 were read, the one of 03 was not."},
+    {"module": "C27-OPS-001, C17-OPS-002, C17-OPS-003, C13-OPS-001, C11-OPS-002, OPS4-02, OPS2-08", "depth": "partial", "note": "Seen in cutover.rs, import.rs and adapter.rs: parents_first is shared by import, activation and export, trimmed messages are compared by what is left, the lock file is explained, reserved names are set aside, a retired attachment queues nothing, and evidence decides what the share already has. Test bodies not read."},
+    {"module": "C28/C27-OPS-002, C26-OPS-001, C25-OPS-001, C25-OPS-002, C23-OPS-001, C23-OPS-002, C22-OPS-001, C21-OPS-001, C21-OPS-003, C19-OPS-001, C18-OPS-001, C17-OPS-001, C15-OPS-001, C14-OPS-001, C14-OPS-002, C12-OPS-003, C11-OPS-001, C11-OPS-003, C10-OPS-001", "depth": "partial", "note": "The fix was seen in self_update.rs, backup.rs, release.rs, release.py or install.sh as described. Of the tests, only test_a_rotation_is_signed_for_every_target was read; for the others only the names were looked at."},
+    {"module": "C20-OPS-001", "depth": "partial", "note": "background_start puts the service in a process group of its own; the updater and the guided setup both use it. Test body not read."},
+    {"module": "C19-OPS-002, C11-OPS-004, C9-OPS-003, C5-OPS-008", "depth": "partial", "note": "provision.sh checks the candidate first, keeps the version before and keeps an existing configuration. tests/test_deploy.py was read; tests/deploy.rs was not."},
+    {"module": "C26-OPS-002, C5-OPS-009, OPS4-05", "depth": "full", "note": "The publish step refuses an older sequence and another build and can be repeated. The test runs the script taken from the workflow with a stand-in for git and can fail."},
+    {"module": "C9-OPS-001, C9-OPS-004, C8-OPS-001 to 005, C7-OPS-001 to 006, C6-OPS-001 to 009, C5-OPS-001 to 007 and 010, OPS2-01 to 07 and 09, OPS3-01 to 05, OPS4-01, 03 and 04", "depth": "partial", "note": "The current code or text was read in the course of the area review and no return of the cause was seen. Most of their tests were not read."},
+    {"module": "C13-OPS-004, C13-OPS-006, C12-OPS-002, C15-OPS-002, C7-OPS-007", "depth": "partial", "note": "Caddy adds Cache-Control only where it is missing, npm audit and cargo-deny are in the checks workflow, the test for the ending thread was read, the installer compares type and data of a key, and the access log leaves out address and headers."},
+    {"module": "C9-OPS-002, C10-OPS-002, C20-OPS-002, C21-OPS-002, C23-OPS-003", "depth": "partial", "note": "The added statements were found in deploy/README.md, deploy/rollback.md and docs/release."},
+    {"module": "OPS-01 to OPS-12, BUILD-01, PQ-078, PQ-081", "depth": "partial", "note": "Seen where the files of the area were read (strict health check, current link for the login item, both peer roles, schema 18 in the pilot check, pinned actions). OPS-11 was not verified again, and of OPS-12 only the lock files were looked at."},
+    {"module": "C9-OPS-005, C9-OPS-006, C10-OPS-003, C12-OPS-001, C13-OPS-002, C13-OPS-003, C13-OPS-005, C14-OPS-003, C16-OPS-001", "depth": "skimmed", "note": "Not verified one by one in this pass. The code of the area around them was read without an objection; C16-OPS-001 lies in the purge code, which was not read."},
+    {"module": "Rejected and deferred: PQ-079, the lock in the install script (C6-OPS-004), the second integrity check (OPS2-06)", "depth": "partial", "note": "The stated reasons are plausible and not challenged. The claim about keyring 5 needs the network and was not checked."},
+    {"module": "src/backup.rs", "depth": "partial", "note": "Production code read (lines 1 to 2629)."},
+    {"module": "src/self_update.rs, src/release.rs, src/lifecycle.rs", "depth": "partial", "note": "Production code read; the tests at the end of self_update.rs were not."},
+    {"module": "src/doctor.rs, src/server/check.rs", "depth": "partial", "note": "Read up to lines 1395 and 352."},
+    {"module": "src/legacy/adapter.rs, cutover.rs, import.rs, writer.rs, share.rs", "depth": "partial", "note": "Production code read in full; of the test modules only the named regression tests."},
+    {"module": "src/legacy/protocol.rs, inventory.rs", "depth": "partial", "note": "Read up to lines 330 and 520."},
+    {"module": "src/service.rs", "depth": "partial", "note": "Only the start of the service, the legacy commands and events, pending imports and cutovers, channel start and stop, and the first part of the main loop."},
+    {"module": "src/supervisor.rs", "depth": "partial", "note": "Read up to line 900."},
+    {"module": "src/journal.rs", "depth": "skimmed", "note": "Only diagnose and the schema number, which agrees with release.py (20). The server number (18) agrees with pilot-check.sh."},
+    {"module": "packaging/install.sh, scripts/release.py, build.rs, Cargo.toml, deny.toml, .github/workflows/", "depth": "full", "note": "Read in full."},
+    {"module": "deploy/", "depth": "full", "note": "All files read."},
+    {"module": "scripts/host_pilot.py, sprint_workflow.py, sync_agent_skills.py, verify.py", "depth": "full", "note": "Read in full; their own tests were not read."},
+    {"module": "Cargo.lock, web/package-lock.json", "depth": "skimmed", "note": "All 376 outside crates come from crates.io with a checksum. All npm packages come from registry.npmjs.org with an integrity value, except six that are bundled inside another package. No advisory database was consulted."},
+    {"module": "docs/publishing.md, docs/release/", "depth": "full", "note": "Read, with the Limits section of docs/hld/17-keys-and-web-app.md. docs/system.md was only searched."},
+    {"module": "tests/test_release.py, tests/test_deploy.py", "depth": "partial", "note": "test_deploy.py in full, test_release.py from line 58 on."},
+    {"module": "tests/self_update.rs, tests/installer.rs", "depth": "skimmed", "note": "Only the names of the tests."},
+    {"module": "tests/legacy_*.rs, tests/deploy.rs, tests/backup.rs, tests/doctor.rs, tests/test_installer.py, tests/test_pipe_install.py", "depth": "not_read", "note": "Not read, apart from one test in tests/legacy_adapter.rs."}
+  ],
+  "checks_run": [
+    "Reading and searching files of the checkout with cat, sed, grep, awk and wc.",
+    "A read-only Python command that listed versions, sources and integrity values in the two lock files.",
+    "The report was parsed as JSON and compared with the field names and allowed values of the schema."
+  ],
+  "limitations": [
+    "Nothing was built or run: no tests, cargo deny, npm audit, workflow, installer, update, backup or deployment. The finding is traced in the code, not reproduced.",
+    "review-context/evidence.md states that the test suites passed on Linux and macOS and that CI has not run on this branch. That is the implementer's statement and was not checked.",
+    "Whether a regression test can fail was judged by reading, and only for the tests named as read.",
+    "The health check of an update gives `doctor` 15 seconds, and `doctor` runs quick_check over the whole journal. Whether a very large journal on a slow disk can exceed this was not measured, so it is not a finding."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,475 @@
+{
+ "checks_run": [
+  "Static code audit only (read-only sandbox with no build, test execution, or network access; could not run cargo test, cargo clippy, or live server integration tests).",
+  "Verified earlier fixes and regression tests by reading source modules, SQLite schemas (001-018), integration tests, and review-context/{findings,evidence,coverage,baseline,changes.diff}."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "src/server/mod.rs",
+   "note": "Read full file (1004 lines): startup/shutdown lifecycle, Signals::listen() before bind/migrate, JoinSet background task shutdown, stream stop and writer drain."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/db.rs",
+   "note": "Read full file (3113 lines): single-writer thread, WRITER_QUEUE_CAPACITY=64, Readers pool (IDLE_READERS=8), autocommit guard, WriteRequest dispatch and StreamHub hint publishing."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/events.rs",
+   "note": "Read full file (531 lines): append_in_transaction, sequence allocation, immutable attribution snapshots."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/stream.rs",
+   "note": "Read full file (1186 lines): StreamHub broadcast, HINT_CAPACITY=64, MAX_STREAMS_PER_ACCOUNT=100, handle_socket, SEND_TIMEOUT=10s, CLOSE_UNAVAILABLE/CLOSE_LAGGED/CLOSE_RESTART, reader borrowing, unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/sync.rs",
+   "note": "Read production code and regression tests (lines 1-800, 900-1045): events_page, snapshot_page, cursor/visibility/retention bounds, attachment error propagation, thread filtering."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/messages.rs",
+   "note": "Read production code and key test sections (lines 1-800, 2101-3190): publish_with_hints, validation, receipt scoping, replay ordering, work_holder/reply rules, thread-wide claim checks, attribution_as, evidence validation."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/sessions.rs",
+   "note": "Read production code and regression tests (lines 1-900, 1350-1632): create_session, heartbeat, end_session, close_session, active_session_id, attribution_as, status/STALE_SECONDS, patch_device_label."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/agents.rs",
+   "note": "Read production code and regression tests (lines 1-800, 1400-1792): rename, assign, receipt_id, org-admin recheck, session/claim/lease teardown on assign."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/claims.rs",
+   "note": "Read production code and key tests (lines 1-1650, 2201-3180): claim, renew, release, record_effect, resolve_effect, promote_abandoned_effects, end_claims_of_closed_sessions, unreconciled_effect_of_agent, work::holder entitlement."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/coordination.rs",
+   "note": "Read production code and key tests (lines 1-2400, 2901-3947): request, release, grant, policy, lease, acknowledge, move_role, clear_role, coordination_view_with byte budget, notice delivery scoping, open_session/open_session_strict/require_recent."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/transitions.rs",
+   "note": "Read production code and key tests (lines 1-4600, 4850-5150, 6150-6585): preview, apply, commit_transfer, commit_leave, override_proposal, close_open_proposals, require_can_answer, approved_sides, unique_outgoing, open_session_lenient, whole_result, read_state."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/duties.rs",
+   "note": "Read full file (580 lines): duty creation, name normalization/uniqueness, open-channel and admin checks."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/work.rs",
+   "note": "Read full file (168 lines): insert_root_question and holder() returning Option<Option<String>>."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/account_leave.rs",
+   "note": "Read full file (467 lines): account-wide channel departure, last-admin transfer, unreconciled_effect_of_agent, unassigning work/duties, compact receipt storage."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/uploads.rs",
+   "note": "Read full file (lines 1-3570): reserve, check_quota, commit_chunk, discard, complete, cancel, sweep/apply_sweep, remove_unrecorded_blobs, recheck_stream, parse_attachments, unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/roster.rs",
+   "note": "Read full file (lines 1-800 of 810): channel roster query with LIMIT 1000 and session status derivation."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/lifecycle.rs",
+   "note": "Read full file (1385 lines): archive/restore preview and commit, closing sessions/claims/proposals/leases, generation bump."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/shutdown.rs",
+   "note": "Read full file (85 lines): Signals::listen() signal registration."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/web/api.rs",
+   "note": "Read full file (1505 lines): web API handlers and SSE /web/api/live (live, deliver, next_event, still_visible)."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/routes/*",
+   "note": "Read routes/{mod,messages,claims,coordination,transitions,sessions,channels,uploads,admin,invitations}.rs in full."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/migrate.rs",
+   "note": "Read production code (lines 1-800 of 2682): schema version 18, migration runner, validate_objects including events_work_transferred. Tests not read."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/membership.rs",
+   "note": "Read production code (lines 1-2000 of 3714): channel resolution, can_take_work, require_active_member, require_channel_admin, caller_channel_agents. Tests not read."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/retention.rs",
+   "note": "Read lines 1-1600 of 6486: preview, load_input exclusion facts, trim_request, announce_retirements/announce_early_end. Trim step execution and tests not read in full."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/purge.rs",
+   "note": "Read lines 1-800 of 4437: purge approve, request, job_status, lifecycle CAS. Deletion worker steps and tests not read in full."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/schema/*.sql",
+   "note": "Read schemas 001, 004, 005, 006, 007, 008, 009, 010, 011, 012, 014, 018 in full."
+  },
+  {
+   "depth": "full",
+   "module": "src/threads.rs",
+   "note": "Read lines 1-800 of 866: thread state derivation, validate_reply, reply_recipient."
+  },
+  {
+   "depth": "full",
+   "module": "src/client/http.rs",
+   "note": "Read full file (2104 lines): response size caps (MAX_RESPONSE_BYTES vs MAX_PAGE_RESPONSE_BYTES), retry/timeout handling, unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "tests/server_{stream,uploads,account_leave,lifecycle}.rs & tests/server.rs",
+   "note": "Read server_stream.rs (full), server_uploads.rs (full), server_account_leave.rs (full), server_lifecycle.rs (lines 1-1600), and server.rs (lines 400-905) to verify regression tests."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-001",
+   "note": "Fixed and verified: Signals::listen() is constructed at the start of serve_async (src/server/mod.rs:581) before bind/migrate/ready output; tests/server.rs::a_signal_right_after_the_ready_line_still_exits_cleanly runs 40 SIGTERM iterations immediately after the ready line."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-009",
+   "note": "Fixed and verified: uploads::reserve passes Some(&existing.upload_id) to check_quota when resetting an expired/cancelled/failed reservation (src/server/uploads.rs:285-291); tested by restarting_a_cancelled_upload_is_held_to_the_limits."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-010",
+   "note": "Fixed and verified: complete_upload restores the stage file if the DB commit fails and calls discard(..., Discard::Expired) on VerifyFailure::Missing returning 410 so the client can restart; tested by tests/server_uploads.rs::an_upload_survives_a_failure_while_it_is_being_completed."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-015",
+   "note": "Fixed and verified: uploads::recheck_stream checks web_sessions via web::sessions::lookup_hash (src/server/uploads.rs:970-972) and download_attachment passes the browser session hash; tested by a_stream_recheck_fails_after_the_browser_signs_out."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-028",
+   "note": "Fixed and verified: agents::rename, agents::assign, membership::require_channel_admin, coordination::caller_is_admin, and sessions::patch_device_label re-check org admin status and require_active_member in the transaction; tested by a_change_waiting_its_turn_is_refused_after_losing_the_right_to_make_it."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-041",
+   "note": "Fixed and verified: messages::receipt filters by ReceiptScope { channel_id, agent_id } and routes/messages.rs only falls back to mutation_receipt when scope.agent_id is None; tested by a_receipt_is_found_by_channel_and_sender_not_by_its_number_alone."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-042",
+   "note": "Fixed and verified: sessions::attribution_as takes explicit actor_agent_id and messages::publish_with_hints passes Some(&agent_id) and explicit session_id; tested by a_message_names_the_agent_that_sent_it."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-043",
+   "note": "Fixed and verified: claims::claim and messages::publish_with_hints inspect all active claims and claim_effects across the whole thread (m.thread_id = ?2); tested in claims.rs and messages.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-044",
+   "note": "Fixed and verified: agents::rename and assign record durable mutation_receipts for no-op mutations using receipt_id(); tested by a_late_retry_of_a_change_that_changed_nothing_still_changes_nothing."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-045",
+   "note": "Fixed and verified: lifecycle::archive and restore call transitions::close_open_proposals (expiring proposals and consuming previews) and bump generation (invalidating leave tokens); tested by nothing_agreed_before_an_archive_can_be_completed_after_it."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-046",
+   "note": "Fixed and verified: membership::can_take_work and transitions::approved_sides both join org_memberships requiring state = 'active'; tested in messages.rs and transitions.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-047",
+   "note": "Fixed and verified: transitions::require_can_answer checks visible_from_seq and refuses assigning an unanswered question back to its requester; tested by work_goes_only_to_somebody_who_can_answer_it."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-048",
+   "note": "Fixed and verified: commit_leave chunks work_transferred events at 500 items and stores revision_events seqs when >25 items, reconstructed by whole_result; account_leave stores agents_event when >50 agents; client uses MAX_PAGE_RESPONSE_BYTES."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-049",
+   "note": "Fixed and verified: coordination_view_with bounds entries with bounded_push under MAX_VIEW_BYTES (60 KiB) accounting for transitions size, prioritizes caller/unassigned work and unacked notices, supports ?event_id=, reports omitted counts, and uses schema 018 events_work_transferred index."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-050",
+   "note": "Fixed and verified: coordination::{has_undelivered_notice, mark_notices_delivered} filter by returned page event_ids via json_each; tested by a_page_without_a_notice_never_marks_it_delivered."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-051",
+   "note": "Fixed and verified: sync::events_page and snapshot_page propagate attachments_for_message errors via ?; tested by a_page_fails_when_its_files_cannot_be_read."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-052",
+   "note": "Fixed and verified: uploads::apply_sweep acquires per-upload lock via UploadLocks and rechecks stage_is_over before deleting stage files."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-053",
+   "note": "Fixed and verified: uploads::remove_unrecorded_blobs reclaims unrecorded UUID blob files past the 24h grace window."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-054",
+   "note": "Fixed and verified: stream.rs wraps all WS writes in SEND_TIMEOUT (10s) via send_within; tested in stream.rs and tests/server_stream.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-055",
+   "note": "Fixed and verified: stream.rs maps internal DB errors in close_reason and per-hint recheck to CLOSE_UNAVAILABLE (1011) instead of CLOSE_POLICY (1008)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-056",
+   "note": "Fixed and verified: roster.rs caps rows at LIMIT 1000 and src/client/http.rs uses MAX_PAGE_RESPONSE_BYTES for list_channels and channel_roster; tested by the_largest_channel_list_and_roster_are_accepted."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-057",
+   "note": "Fixed and verified: db.rs publishes hints.publish_members_changed on CreateChannel, JoinChannel, RedeemInvitation, and AssignAgent, and stream.rs refreshes visible channels on members_changed."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-11",
+   "note": "Fixed and verified: src/server/migrate.rs:475 validates events_work_transferred for schema version >= 18."
+  },
+  {
+   "depth": "full",
+   "module": "WT-06",
+   "note": "Fixed and verified: db::Readers pools up to 8 idle read connections, StreamHub::open caps live streams at 100 per account, and /web/api/live uses pooled readers and hidden-channel caching."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-03",
+   "note": "Fixed and verified: pooled Readers eliminate per-request/per-hint SQLite opens; stream.rs borrows readers per check."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-04",
+   "note": "Fixed and verified: background tasks tracked in JoinSet, stopped before readers.close() and writer.shutdown(); upload directory/headroom checks run via spawn_blocking."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-01",
+   "note": "Fixed and verified: agents::receipt_id derives a deterministic UUID when operation_id is not a valid UUID; tested by a_late_retry_of_a_change_that_changed_nothing_still_changes_nothing."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-02",
+   "note": "Partially fixed: uploads::commit_chunk and complete now check require_active_member and require_open_channel (tested by a_finished_file_is_only_accepted_while_the_channel_and_the_person_are_active), but uploads::cancel and uploads::discard still omit require_open_channel and routes/uploads.rs performs filesystem writes/hashing before checking channel state or expiry (reported as 3SM4-05)."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-03",
+   "note": "Fixed and verified: routes/uploads.rs::upload_chunk re-reads upload status and calls takes_chunk under the per-upload UploadLocks guard before opening the stage file."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-04",
+   "note": "Fixed and verified: claims::end_claims_of_closed_sessions is called from sessions::close_session, agents::assign, tenancy device/account revocation, and lifecycle::archive; tested by a_closed_session_ends_its_claims_and_holds_its_effects."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-05",
+   "note": "Fixed and verified: coordination_view_with counts transitions.to_string().len() against MAX_VIEW_BYTES (60 KiB); worst-case 50 duties + 20 proposals (~27 KiB) plus bounded lists stays under 64 KiB; tested by a_crowded_view_still_fits_what_a_client_reads."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-06",
+   "note": "Fixed and verified: transitions::whole_result reconstructs work/duty revisions from revision_events and revoked_agents from agents_event; tested by leaving_works_however_much_is_held_and_replays_exactly and a_person_with_many_agents_can_leave."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-07",
+   "note": "Fixed and verified: serve_async calls state.stream().stop(), background.shutdown().await, waits up to 500ms for open streams, closes readers, and shuts down writer; tested by a_stopping_server_says_goodbye_to_open_sockets."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-08",
+   "note": "Partially fixed: web/api.rs::deliver bounds slow readers with SEND_TIMEOUT and live.hidden avoids repeated DB queries for hidden channels, but next_event skips session revalidation and hidden.clear() on RecvError::Lagged (reported in 3SM4-04)."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-09",
+   "note": "Fixed and verified: complete_upload rejects status.offset != status.size_bytes with UploadSizeMismatch before touching stage files; tested in tests/server_uploads.rs::an_upload_survives_a_failure_while_it_is_being_completed."
+  },
+  {
+   "depth": "full",
+   "module": "3SM3-01",
+   "note": "Fixed and verified: agents::receipt_id verifies both length and Uuid::parse_str before accepting raw operation_id; tested by any_accepted_operation_id_can_be_remembered."
+  },
+  {
+   "depth": "full",
+   "module": "3SM3-02",
+   "note": "Fixed and verified: agents::rename checks agent_state != \"active\" and returns AuthError::MembershipRevoked instead of Internal; tested by an_agent_that_left_keeps_its_name."
+  },
+  {
+   "depth": "full",
+   "module": "3SM3-03",
+   "note": "Fixed and verified: coordination_view_with queries all caller_channel_agents (OWN_AGENTS) and claims::resolve_effect checks agents.contains(&holder_agent_id); tested by the_view_covers_every_agent_the_account_runs and any_agent_of_an_account_resolves_what_it_recorded_itself."
+  },
+  {
+   "depth": "full",
+   "module": "3SM3-04",
+   "note": "Fixed for sessions, claims, and archive cleanup: sessions::{heartbeat,end_session} and claims::{claim,renew,release,record_effect,resolve_effect} require open channels; archive closes open sessions and active claims; publish_with_hints checks replay receipt before lifecycle checks; verified in unit tests and tests/server_lifecycle.rs. Remaining archived-channel upload cancel/discard gap reported in 3SM4-05."
+  },
+  {
+   "depth": "full",
+   "module": "3SM3-05",
+   "note": "Partially fixed: sessions::create_session closes offline sessions instead of reviving them and coordination::{request,lease,move_role} enforce require_recent, verified in sessions.rs and coordination.rs; however, messages::publish_with_hints, claims::*, uploads::reserve, transitions::*, and coordination::acknowledge still accept offline (>300s silent) sessions (reported as 3SM4-03)."
+  },
+  {
+   "depth": "full",
+   "module": "3SM3-06",
+   "note": "Fixed for blocking departure on non-held unsettled effects: transitions::commit_leave and account_leave::leave call claims::unreconciled_effect_of_agent (tested in transitions.rs and tests/server_account_leave.rs). However, expired leases' intent/started effects are not durably promoted on refusal and cannot be resolved via resolve_effect, creating a recovery deadlock (reported as 3SM4-02)."
+  },
+  {
+   "depth": "full",
+   "module": "3SM3-07",
+   "note": "Fixed and verified: transitions::append_transfers chunks work_transferred events at TRANSFER_EVENT_ITEMS = 500 and client uses MAX_PAGE_RESPONSE_BYTES; tested by leaving_works_however_much_is_held_and_replays_exactly."
+  },
+  {
+   "depth": "full",
+   "module": "3SM3-08",
+   "note": "Fixed and verified: web/api.rs::deliver selects on stopping.wait_for(...) against SEND_TIMEOUT; tested by a_stopping_server_does_not_wait_for_a_slow_browser."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH3-004",
+   "note": "Fixed and verified: stream.rs borrows pooled readers per check via runtime.read(...); rejection of a server-wide stream cap is reasonable given invited org accounts and MAX_STREAMS_PER_ACCOUNT = 100."
+  }
+ ],
+ "findings": [
+  {
+   "category": "Functional correctness and contracts",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "src/server/work.rs:53-67 defines work::holder() returning Option<Option<String>> specifically so Some(None) (an unassigned work row) is distinct from None (no work row). However, both src/server/claims.rs:817 (`let work_holder = work::holder(&transaction, &channel.channel_id, &thread_id)?.flatten();`) and src/server/messages.rs:394 (`let work_holder = work::holder(&transaction, &channel.channel_id, &parent_thread)?.flatten();`) collapse Some(None) into None. In claims::claim (claims.rs:818-836), None falls back to messages.recipient_agent_id (the immutable retired departing agent). In messages::publish_with_hints -> threads::validate_reply (src/threads.rs:253-312), work_holder == None sets `assigned = false` and enforces root/parent recipient_agent_id == caller_agent. Meanwhile, transitions::preview(action=\"request\") (src/server/transitions.rs:3013-3018) calls unique_outgoing() (transitions.rs:701-714), which rejects any item with item.holder == None with AuthError::InvalidPayload (400), blocking requests for both unassigned work and unassigned duties. The unit test claims::tests::an_unassigned_work_row_uses_the_message_recipient (claims.rs:2989-3004) tests only the original recipient claiming rather than another active member after the recipient retired.",
+   "id": "3SM4-01",
+   "impact": "Every open directed question returned to the unassigned queue when an agent leaves without a successor (transitions::commit_leave) or when a human runs account-leave becomes permanently unclaimable (403 Forbidden), unacknowledgeable/unanswerable (400 invalid_parent / 403 not_requester), and unrequestable (400 invalid_payload) by all remaining active agents. Unassigned duties are likewise unrequestable. Although coordination_view_with explicitly surfaces unassigned work first as needing action, no agent-level path can pick it up; the only workaround is an operator-only admin override per item (forbidden inside agent sessions and requiring manual confirmation with reconcile_required: true).",
+   "location": "src/server/claims.rs:817-839 (claims::claim), src/server/messages.rs:394-404 (messages::publish_with_hints), src/threads.rs:253-312 (threads::validate_reply), src/server/transitions.rs:701-714, 3013-3018 (unique_outgoing, transitions::preview)",
+   "recommendation": "Preserve the tri-state distinction from work::holder() instead of calling .flatten(): distinguish Assigned(agent_id), Unassigned (work row exists with holder_agent_id IS NULL), and NoWorkRow (legacy/informational thread). For Unassigned work rows, allow any active channel member other than the thread requester/sender to claim, acknowledge, and answer (matching broadcast work rules while preserving S4-R5 requester exclusion and S4-R6 requester-only resolution). In transitions, either allow a self-assignment/claim flow for unassigned work and duties or permit explicit takeover of unassigned items with appropriate policy/consent rules rather than returning 400 invalid_payload from unique_outgoing. Update claims::tests::an_unassigned_work_row_uses_the_message_recipient to cover another active member taking unassigned work after recipient departure.",
+   "regression_risk": "medium",
+   "reproduction": "1. Agent A publishes a directed question Q1 addressed to Agent B (`messages.recipient_agent_id = B`, `work_assignments.holder_agent_id = B`).\n2. Agent B leaves the channel without a successor (`POST /v1/channels/{id}/transitions` `action: \"leave\"`, or `account-leave`): `work_assignments.holder_agent_id` becomes NULL (`revision = 2`) and Agent B is retired/revoked.\n3. Active Agent C (not A) tries to pick up Q1 from the unassigned queue:\n   - `POST /v1/channels/{id}/messages/{Q1}/claim` -> 403 `forbidden` (falls back to `recipient_agent_id == B`).\n   - `POST /v1/channels/{id}/messages` with `kind: \"ack\"` or `\"answer\"`, `reply_to: Q1` -> 400 `invalid_parent` / 403 `not_requester`.\n   - `POST /v1/channels/{id}/transitions/preview` with `action: \"request\"`, `work_ids: [Q1]` -> 400 `invalid_payload` from `unique_outgoing`.",
+   "root_cause": "Calling .flatten() on work::holder() discards the documented difference between \"work row exists with NULL holder (unassigned)\" and \"no work row exists\", causing claim and reply validation to revert to the immutable original message recipient; unique_outgoing() also assumes every requested transition item has a non-NULL holder.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Directed work returned to the unassigned queue after departure cannot be claimed, answered, or requested by remaining agents",
+   "tradeoffs": "Treating Some(None) as open to any non-requester active member changes claims::tests::an_unassigned_work_row_uses_the_message_recipient; if an org wants unassigned work to require coordinator/admin assignment rather than self-claim, that requires an explicit channel policy or takeover action instead of silently stranding items on a retired agent ID.",
+   "verification": "Add integration tests where Agent B leaves without a successor (both agent leave and account-leave) while holding a directed question Q1 and a duty, then verify Agent C can claim, ack, and answer Q1 (while requester A still cannot ack/answer and still retains sole resolution rights)."
+  },
+  {
+   "category": "Messaging integrity and durability",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "In src/server/transitions.rs:1244-1255 (commit_transfer), src/server/transitions.rs:2457-2473 (commit_leave), and src/server/account_leave.rs:229-248 (leave), promote_abandoned_effects_for_work runs inside a transaction that immediately returns Err(AuthError::EffectUncertain { effect_id, effect_ref }) without committing, rolling back the UPDATE that promoted intent/started rows to phase = 'uncertain'. Furthermore, for non-held work (e.g. a broadcast question where holder_agent_id IS NULL), commit_leave and account_leave do not call promote_abandoned_effects_for_work at all before unreconciled_effect_of_agent (added in 3SM3-06) refuses with 409 effect_uncertain. Meanwhile, src/server/coordination.rs:1787-1792 (coordination_view_with) queries only `WHERE phase = 'uncertain' AND resolution IS NULL`, and src/server/claims.rs:1435-1450 (resolve_effect) checks `if phase != PHASE_UNCERTAIN || resolution.is_some() { return Err(AuthError::InvalidEffectState); }` without checking whether the backing claim lease has already expired or ended. Finally, src/server/claims.rs:817-839 enforces work-holder entitlement before reaching promote_abandoned_effects_for_work (line 899), so neither a channel admin nor a prospective successor can trigger durable promotion by claiming directed work held by the crashed agent.",
+   "id": "3SM4-02",
+   "impact": "A crashed or unreachable agent with an expired 120 s claim lease and an intent/started effect deadlocks recovery: (1) a channel admin overriding and transferring the crashed agent's directed work gets 409 effect_uncertain (which rolls back promotion), sees an empty uncertain_effects list in GET /coordination, gets 409 invalid_effect_state when calling resolve_effect on that effect_id, and gets 403 forbidden if attempting to claim the work to trigger promotion (and cannot reassign/revoke org devices); (2) a human user running account-leave or agent leave after a crashed lease on a broadcast/unassigned question gets 409 effect_uncertain (rolled back) and 409 invalid_effect_state on resolve_effect, permanently blocking departure until someone else claims that unrelated message. This breaks the documented crashed-holder recovery contract in docs/coordination.md.",
+   "location": "src/server/claims.rs:1435-1450 (claims::resolve_effect), src/server/transitions.rs:1244-1255, 2457-2473 (commit_transfer, commit_leave), src/server/account_leave.rs:229-248 (account_leave::leave), src/server/coordination.rs:1787-1792 (coordination_view_with)",
+   "recommendation": "1) In claims::resolve_effect, join claim_effects with claims; if phase is 'intent' or 'started' and the backing claim is non-active or has expires_at <= now_text, lazily mark the expired claim 'expired' and promote the effect to 'uncertain' (or allow resolving it directly in the same transaction) instead of returning InvalidEffectState.\n2) In coordination_view_with, include effects whose phase is 'uncertain' OR whose phase is 'intent'/'started' under a claim where state <> 'active' OR expires_at <= now_text (deriving phase = 'uncertain' in the read view without writing).\n3) Persist lazy lease expiry + effect promotion on EffectUncertain refusals in commit_transfer, commit_leave, and account_leave (mirroring claims::claim at claims.rs:914), including promoting abandoned effects for all claims held by the departing agent before unreconciled_effect_of_agent.",
+   "regression_risk": "low",
+   "reproduction": "Case A (directed work, crashed holder):\n1. Agent A asks directed question Q1 to Agent B (`holder_agent_id = B`).\n2. Agent B claims Q1 (lease L1, expires T0+120s) and records effect E1 with `phase = \"started\"`.\n3. Agent B crashes/disconnects; clock advances to T0+125s (L1 is expired by timestamp, `claims.state` is still `'active'`, E1 is still `'started'`).\n4. Channel admin runs `override` to transfer Q1 to Agent C; Agent C runs `accept` -> `commit_transfer` returns 409 `effect_uncertain { effect_id: E1 }` and rolls back promotion.\n5. Channel admin checks `GET /v1/channels/{id}/coordination` -> `uncertain_effects` is `[]`.\n6. Channel admin calls `POST /v1/channels/{id}/effects/{E1}/resolve` -> 409 `invalid_effect_state`.\n7. Channel admin or Agent C calls `claim(Q1)` -> 403 `forbidden` (B is still holder).\nCase B (broadcast work + 3SM3-06 departure):\n1. Agent B claims broadcast question Q2 (`holder_agent_id = NULL`), records E2 (`started`), lease expires at T0+120s.\n2. At T0+125s, Agent B (or its account) calls `leave` / `account-leave` -> 409 `effect_uncertain { effect_id: E2 }` (no promotion committed).\n3. Agent B or channel admin calls `resolve_effect(E2)` -> 409 `invalid_effect_state`.",
+   "root_cause": "Lazy claim expiry only persists effect promotion inside claims::claim/renew/release/record_effect; commit_transfer, commit_leave, and account_leave roll back their promotion on refusal, coordination_view_with ignores expired-lease intent/started rows, and resolve_effect refuses any phase != 'uncertain' even when the backing lease has already expired.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Abandoned intent/started effects under expired leases deadlock transfers, departure, and admin resolution",
+   "tradeoffs": "Persisting lazy lease expiry and promotion on commit_transfer/leave refusals means an EffectUncertain refusal commits only expired-lease housekeeping (identical to claims::claim at claims.rs:914) rather than writing zero rows; alternatively, having resolve_effect and coordination_view_with recognize expired-lease intent/started rows solves the deadlock even without mutating on transfer/leave refusals.",
+   "verification": "Add tests for both Case A (channel admin overrides directed work of crashed holder after lease expiry, sees E1 in coordination view, resolves E1 via resolve_effect, and commits transfer) and Case B (holder with expired lease on broadcast question gets effect_uncertain on leave/account-leave and can immediately resolve E2 via resolve_effect and then leave)."
+  },
+  {
+   "category": "Functional correctness and contracts",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "docs/coordination.md states \"Expired sessions cannot act\", and sessions::status marks a session Offline once `elapsed > STALE_SECONDS` (300 s). While 3SM3-05 fixed sessions::create_session (src/server/sessions.rs:351) and coordination::{request, lease, move_role} (src/server/coordination.rs:647, 875, 1397, 2174) to reject silent/offline sessions, all other session-bearing mutation paths only check `ended_at IS NULL AND revoked_at IS NULL` and ignore `last_seen`:\n- src/server/messages.rs:281-319, 366 (publish_with_hints) does not query or check `last_seen`.\n- src/server/claims.rs:416-470 (open_session, used by claim, renew, release, record_effect) does not query or check `last_seen`.\n- src/server/sessions.rs:584-599 (active_session_id, used by claims::resolve_effect at claims.rs:1455 to verify a \"live session\") does not check `last_seen`.\n- src/server/uploads.rs:380-405 (require_session_agent, used by reserve) does not check `last_seen`.\n- src/server/coordination.rs:437-540 (open_session / open_session_strict, used by coordination::acknowledge and transitions::preview/apply for offer, request, decline, cancel, leave) and src/server/transitions.rs:799-838 (open_session_lenient, used by accept) fetch `last_seen` but never compare it against `STALE_SECONDS`.\nNone of these routes update `last_seen`, so a session remains `status: \"offline\"` on the roster while continuing to act.",
+   "id": "3SM4-03",
+   "impact": "A session that stopped heartbeating for >300 seconds is reported as `offline` in roster and coordination views and refused with 409 `session_closed` by `heartbeat` and coordinator `request`/`lease`, yet can still publish new messages, acquire fresh 120 s execution claims, record and resolve uncertain effects, reserve uploads, and create/accept transfer proposals indefinitely. This violates the documented \"Expired sessions cannot act\" invariant (and leaves the 3SM3-05 fix incomplete across the server messaging surface).",
+   "location": "src/server/messages.rs:281-319, 366 (publish_with_hints), src/server/claims.rs:416-470, 1455 (open_session, resolve_effect), src/server/sessions.rs:584-599 (active_session_id), src/server/uploads.rs:380-405 (require_session_agent), src/server/coordination.rs:437-540, 1485 (open_session, open_session_strict, acknowledge), src/server/transitions.rs:799-838 (open_session_lenient)",
+   "recommendation": "Apply the same `STALE_SECONDS` offline check (`sessions::status_at(now, &last_seen, ...) == SessionStatus::Offline -> Err(AuthError::SessionClosed)`) uniformly in a shared session validation helper used by messages::publish_with_hints (after the idempotent replay check so retries still return their receipt), claims::open_session, sessions::active_session_id (when checking for a live session in resolve_effect), uploads::require_session_agent, coordination::open_session / open_session_strict, and transitions::open_session_lenient. Keep idempotent replay lookup before the offline check where already supported (e.g. publish_with_hints and leave).",
+   "regression_risk": "medium",
+   "reproduction": "1. Create session S1 at T0 (`last_seen = T0`).\n2. Advance clock to T0 + 301s without heartbeating.\n3. `GET /v1/channels/{id}/roster` shows S1 as `status: \"offline\"`; `POST /v1/sessions/{S1}/heartbeat` returns 409 `session_closed`.\n4. Call `POST /v1/channels/{id}/messages`, `POST /v1/channels/{id}/messages/{msg}/claim`, `POST /v1/channels/{id}/uploads`, or `POST /v1/channels/{id}/transitions/preview` with `session_id: S1`.\n5. All succeed (201/200) instead of returning 409 `session_closed`, while S1 remains `offline` on the roster.",
+   "root_cause": "3SM3-05 added `require_recent` only to coordinator role lease acquisition (`coordination::request`, `lease`, `move_role`) and `sessions::create_session`, leaving the other five session-lookup helpers checking only explicit `ended_at`/`revoked_at` columns.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Offline sessions (>300 s silent) are still accepted on publish, claims, uploads, and transitions (incomplete 3SM3-05)",
+   "tradeoffs": "Enforcing the 300 s silence expiry on all mutation routes requires existing unit tests that advance FakeClock past 300 s (e.g., proposal-expiry tests in transitions.rs) to heartbeat or create a fresh session, and ensures clients reconnect/re-register sessions cleanly on 409 session_closed as they already do for heartbeat.",
+   "verification": "Add unit tests at T0 + STALE_SECONDS + 1 confirming 409 session_closed on messages::publish (for fresh sends while replays still succeed), claims::claim/renew/record_effect, claims::resolve_effect (for non-admin recorder), uploads::reserve, and transitions::preview/apply."
+  },
+  {
+   "category": "Resource lifecycle and concurrency",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "1. In src/server/web/api.rs:1410-1452 (`next_event`), when `live.receiver.recv()` returns `Ok(Err(RecvError::Lagged(_)))`, line 1425-1427 immediately executes `return Some(Event::default().event(\"reload\").data(\"{}\"));`. This returns before `if live.checked.elapsed() >= stream::REAUTH_INTERVAL { live.hidden.clear(); }` (line 1430) and before `still_visible(live, channel.clone()).await?` (line 1441). Once `live.checked.elapsed() >= 30s`, `quiet` becomes `Duration::ZERO`, yet `tokio::time::timeout(Duration::ZERO, live.receiver.recv())` still resolves immediately to `Ok(Err(RecvError::Lagged(_)))` whenever the receiver lags, looping forever without revalidating the browser session or clearing `live.hidden`.\n2. In src/server/stream.rs:105, 134, 170-189, `StreamHub` holds a single process-wide `broadcast::Sender<Hint>` with `HINT_CAPACITY = 64` shared across all organisations. In `handle_socket` (stream.rs:588-595), `Err(RecvError::Lagged(_))` immediately closes the WebSocket with `CLOSE_LAGGED` (1013). Because org filtering happens only after `recv()` (`admits_hint` at line 528), a burst of >64 commits in Org B evicts unread slots in the global ring buffer before Org A's sockets or SSE tasks poll, causing `RecvError::Lagged` on Org A's connections.",
+   "id": "3SM4-04",
+   "impact": "First, a signed-out, revoked, or disabled browser session on `/web/api/live` can remain open past the 30 s `REAUTH_INTERVAL` and keep receiving `reload` events under sustained hint bursts, and valid browser sessions that lag across a `members_changed` hint keep stale entries in `live.hidden` for up to 30 s, missing live updates for newly joined channels (gap in 3SM2-08). Second, in a multi-organisation deployment, a burst of 65 commits in one organisation forcibly disconnects unrelated organisations' WebSockets with 1013 (triggering reconnect and `ready` DB-read storms) and triggers spurious `reload` SSE events in unrelated organisations' browsers (also leaking cross-tenant burst timing).",
+   "location": "src/server/web/api.rs:1410-1452 (next_event), src/server/stream.rs:105, 134, 170-189, 588-595 (StreamHub, HINT_CAPACITY, handle_socket)",
+   "recommendation": "1) In web/api.rs::next_event, on RecvError::Lagged(_): always clear `live.hidden`, run `still_visible(live, None).await?` (and reset `live.checked = Instant::now()`) before emitting the `reload` event so a revoked/signed-out session closes immediately and newly visible channels are never masked by stale `hidden` entries.\n2) Partition `StreamHub` broadcast channels per `org_id` (e.g., `Mutex<HashMap<String, broadcast::Sender<Hint>>>`, pruning empty org entries when `receiver_count() == 0` or on drop) so hints from Org B can never evict slots or cause lag disconnects/reloads for Org A.",
+   "regression_risk": "low",
+   "reproduction": "Part 1 (web/api.rs):\n1. Open `/web/api/live` with a valid browser session, then sign out (`web_sessions.revoked_at` set).\n2. Publish >64 hints (from any org) before the next poll (or every cycle after 30 s).\n3. `next_event` hits `RecvError::Lagged(_)` and returns `event: reload` without calling `still_visible`, keeping the revoked SSE stream open.\nPart 2 (cross-org lag):\n1. Connect a WebSocket and an SSE client in Org A; pause reading or have Org A's socket busy in a DB recheck/send.\n2. Publish 65 messages/events in Org B.\n3. Org A's WebSocket hits `RecvError::Lagged` and closes with `1013 lagged`; Org A's SSE receives `event: reload`.",
+   "root_cause": "`next_event` short-circuits on `RecvError::Lagged` before session revalidation and `hidden` cache invalidation, and `StreamHub` multiplexes all organisations through a single 64-slot global broadcast channel.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Shared 64-slot StreamHub causes cross-org lag storms, and /web/api/live skips session revalidation on lag",
+   "tradeoffs": "Per-org broadcast senders add a small HashMap lookup on subscribe/publish (negligible compared to SQLite commit latency) and require pruning idle org senders to prevent unbounded map growth across deleted orgs. Running `still_visible` on `Lagged` adds one pooled SQLite read per lag event, which is already bounded by `REAUTH_INTERVAL` and `deliver` backpressure.",
+   "verification": "Add unit/integration tests: (1) a revoked browser session on `/web/api/live` closes instead of emitting `reload` when its broadcast receiver lags past `HINT_CAPACITY`, and a live session clears `hidden` on lag; (2) publishing >64 hints in Org B never lags or closes an open WebSocket in Org A."
+  },
+  {
+   "category": "Reliability and recovery",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "1. In src/server/uploads.rs:766-795 (`uploads::cancel`) and src/server/uploads.rs:644-671 (`uploads::discard`), neither function calls `require_open_channel(&transaction, context, &row)`, unlike `commit_chunk` (uploads.rs:622) and `complete` (uploads.rs:716) fixed in 3SM2-02.\n2. In src/server/routes/uploads.rs:150-248 (`upload_chunk`) and 329-430 (`complete_upload`), `read_status` / `takes_chunk` check only `status.state` and `status.offset` \u2014 not channel state, channel generation, or timestamp expiry (`status.expires_at <= now_text`).\n   - In `complete_upload`, when a channel is archived (or generation bumped, or upload expired by timestamp), if `offset == size_bytes`, the handler runs `prepare_channel_dirs`, creates an empty stage file for 0-byte uploads, and calls `verify_and_rename` (streaming/hashing up to 256 MiB and renaming stage -> files/<channel>/<blob_id>). If `verify_and_rename` hits Size/Digest/Missing, it deletes the stage file and calls `uploads::discard`, mutating `uploads.state` to `'failed'`/`'expired'` in an archived channel and returning 400/410 instead of `409 channel_not_open`. If verification succeeds on a 0-byte upload, the writer rejects `409 channel_not_open` and `restore()` renames the newly created empty blob back to `stage/`, leaving a brand-new stage file in the archived channel.\n   - In `upload_chunk`, on an archived, stale-generation, or timestamp-expired upload, the handler opens/creates `stage/<channel>/<upload_id>`, writes and fsyncs up to 1 MiB, and on writer refusal calls `truncate_stage(..., status.offset)` (leaving a newly created 0-byte stage file when `offset == 0`).",
+   "id": "3SM4-05",
+   "impact": "Violates the archive freeze contract (3SM2-02 / 3SM3-04: every write on an archived channel must return `409 channel_not_open` before any write): `DELETE /v1/uploads/{id}` and `POST /v1/uploads/{id}/complete` (with bad digest/missing stage) mutate `uploads.state` and delete stage files in archived or stale-generation channels, while `PATCH /v1/uploads/{id}` and `POST /v1/uploads/{id}/complete` perform up to 1 MiB disk writes/fsyncs or 256 MiB SHA-256 hashing + renames and can create 0-byte orphan stage files in archived channels before the writer rejects them.",
+   "location": "src/server/uploads.rs:644-671, 766-795 (uploads::discard, uploads::cancel), src/server/routes/uploads.rs:150-248, 329-430 (upload_chunk, complete_upload)",
+   "recommendation": "1) Call `require_open_channel(&transaction, context, &row)?` inside both `uploads::cancel` and `uploads::discard` (before mutating `uploads.state`).\n2) Extend `UploadStatus` (or add a pre-flight reader check) to include `channel_state`, `channel_generation`, and `upload_generation`, and check `channel_state == Open`, `channel_generation == upload_generation`, and `expires_at > now_text` in `takes_chunk` and `complete_upload` before calling `prepare_channel_dirs`, creating/writing stage files, or running `verify_and_rename`.\n3) In `upload_chunk`, when `status.offset == 0` and a newly created stage file fails commit, remove the empty stage file instead of truncating it to 0 bytes.",
+   "regression_risk": "low",
+   "reproduction": "1. Reserve upload U1 (4 KiB) in open channel C (generation 1); upload 4 KiB with a wrong digest (or reserve a 0-byte upload U2 with no chunks).\n2. Archive channel C (state = 'archived', generation = 2).\n3. Call `DELETE /v1/uploads/{U2}` -> returns 204 and mutates `uploads.state = 'cancelled'` instead of 409 `channel_not_open`.\n4. Call `POST /v1/uploads/{U1}/complete` -> runs `verify_and_rename`, deletes stage file, calls `uploads::discard`, mutates `uploads.state = 'failed'`, and returns 400 `upload_digest_mismatch` instead of 409 `channel_not_open`.\n5. Reserve/hold an upload U3 at offset 0 before archive, archive C, then `PATCH /v1/uploads/{U3}?offset=0` -> creates `stage/<C>/<U3>`, writes and fsyncs 1 MiB, fails writer commit with 409, and truncates to 0 bytes, leaving a newly created stage file in archived channel C.",
+   "root_cause": "3SM2-02 added `require_open_channel` to `commit_chunk` and `complete`, but omitted it from `cancel` and `discard`, and left `routes/uploads.rs` pre-writer status checks unaware of channel state, generation, and timestamp expiry.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Upload cancel and discard mutate archived channels, and upload routes write/hash stage files before checking channel state or expiry (incomplete 3SM2-02/3SM3-04)",
+   "tradeoffs": "Requiring an open channel for `cancel` means an archived channel's in-flight uploads are reclaimed by the 24-hour expiry sweep (or purge) rather than manual cancellation, which matches the documented freeze-all-writes archive contract and avoids mutating archived/purging channels.",
+   "verification": "Extend `uploads::tests::a_finished_file_is_only_accepted_while_the_channel_and_the_person_are_active` and `tests/server_lifecycle.rs::archive_freezes_writes_and_keeps_the_coordinator` to assert `409 channel_not_open` with zero DB or filesystem mutations for `cancel`, `discard`, `upload_chunk`, and `complete_upload` (both valid and bad-digest/0-byte cases) on an archived channel."
+  }
+ ],
+ "limitations": [
+  "Read-only sandbox with no shell, build, test, or network access: findings and fix verifications are based on static inspection of source code, SQL schemas, and tests rather than live execution or benchmarking.",
+  "src/server/retention.rs (lines 1601-6486) and src/server/purge.rs (lines 801-4437) were only partially read (focusing on messaging table interactions); full retention/purge worker step logic and tests belong primarily to other passes.",
+  "src/server/migrate.rs, membership.rs, and tenancy.rs test suites were not read in full; production code paths relevant to messaging were read and verified."
+ ],
+ "release_blockers": [
+  "3SM4-01 (P1): Directed questions returned to the unassigned queue after agent or account departure are permanently unclaimable, unanswerable, and unrequestable by remaining active agents.",
+  "3SM4-02 (P1): Crashed/expired claim leases with intent/started effects deadlock channel-admin recovery, work transfers, and departure because refusals roll back promotion and resolve_effect refuses non-uncertain rows."
+ ],
+ "strengths": [
+  "Earlier cycle 1-3 fixes in server messaging were verified thoroughly in code: single-writer serialization with pooled Readers (WT-06/PERF-03/ARCH3-004), structured shutdown draining workers/sockets before closing SQLite (PQ-001/3SM2-07/3SM3-08), thread-wide claim enforcement (PQ-043), session-close claim/effect teardown (3SM2-04), bounded coordination views with omitted counts and schema-18 partial index (PQ-049/3SM2-05/OPS-11), chunked large-leave events and receipt reconstruction (PQ-048/3SM2-06/3SM3-07), and per-upload lock serialization with crash-safe completion restore (PQ-009/PQ-010/PQ-052/PQ-053/3SM2-03/3SM2-09).",
+  "Strong SQLite transaction discipline: every server mutation uses BEGIN IMMEDIATE, re-validates active org/channel membership and admin roles inside the transaction (PQ-028/PQ-046), uses monotonic durable fencing counters, enforces immutable attribution snapshots (PQ-042), and keeps file I/O outside the single writer thread.",
+  "Consistent tenant isolation across REST routes (uniform 404 for cross-org and non-member lookups) and content-free hints, receipts, and audit rows."
+ ],
+ "summary": "Cycle 4 specialist pass (3-server-messaging) verified all earlier cycle 1-3 fixes in the server messaging, coordination, claims, transitions, uploads, sync, and streaming subsystems, and performed a fresh end-to-end audit. Nearly all earlier fixes are sound and backed by solid regression tests, though three earlier fixes (3SM2-02/3SM3-04, 3SM2-08, 3SM3-05) have concrete remaining gaps. Five confirmed findings remain, including two P1 release blockers: (1) 3SM4-01 (P1): directed questions returned to the unassigned queue on agent/account departure are stranded because claims::claim and messages::publish_with_hints flatten work::holder()'s Some(None) and fall back to the retired original recipient, while transitions::preview(request) rejects NULL holders; (2) 3SM4-02 (P1): expired claim leases with intent/started effects deadlock transfers, departure (including 3SM3-06), and channel-admin recovery because refusals roll back promotion, coordination_view omits them, and resolve_effect rejects phase != 'uncertain'; (3) 3SM4-03 (P2): offline sessions (>300 s silent) are still accepted by publish, claims, uploads::reserve, transitions, and acknowledge; (4) 3SM4-04 (P2): StreamHub's single global 64-slot broadcast channel allows cross-organisation bursts to force 1013 lag disconnects and reload storms, and /web/api/live skips session revalidation and hidden-cache clearing on RecvError::Lagged; (5) 3SM4-05 (P2): uploads::cancel and discard omit require_open_channel, and upload routes write/hash stage files before checking channel state, generation, or expiry."
+}

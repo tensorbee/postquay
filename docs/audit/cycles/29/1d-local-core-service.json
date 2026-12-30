@@ -1,0 +1,67 @@
+{
+  "summary": "Lines 13022-22121 of src/service.rs were read in full: command handlers for history, lifecycle, claims and coordination, the settling of remote answers, the profile state changes, background jobs, sync pages and queue reconciliation. The code is consistent and the earlier fixes that belong here are in place, except that the fix of SC28-001 is incomplete: the service still reorders the queue after it was read in order, by putting a send that got no answer behind all others. A reply can therefore again arrive after the resolution of its thread, be refused, and lose its text. No release blocker was found.",
+  "findings": [
+    {
+      "id": "LC29D-01",
+      "title": "A queued reply that got no answer is sent after the resolution of its own thread, is refused, and its text is deleted (SC28-001 is incomplete)",
+      "category": "messaging integrity",
+      "location": "src/service.rs:21457 background_queue_reconcile (sort by SyncRuntime.unanswered); src/service.rs:21522 note_queue_pass; src/workers.rs queue_pass and Blocked::refuse; src/messages.rs:1120 mark_state",
+      "evidence": "messages::reconciliation_entries reads the rows ORDER BY o.rowid (the fix of SC28-001), but background_queue_reconcile then runs `checked.sort_by_key(|entry| sync_runtime.unanswered.get(&entry.operation_id).copied())`. None sorts before Some, so every row without an entry in `unanswered` goes before the one that got no answer, also rows of the same thread. The comment on the field in src/sync.rs:333 says so: 'They go last, so that one of them does not keep the others waiting.' queue_pass ends a pass after PublishAttempt::Ambiguous with Uncertain for that row, Retry for the rest and again = QUEUE_BACKOFF (30 s); note_queue_pass inserts only the uncertain row in `unanswered`. threads::validate_reply, which the server uses (src/server/messages.rs:447), refuses every reply to a resolved thread with thread_resolved. queue_pass turns that into QueueOutcome::Failed, because held_reason has no entry for it, and apply_queue_outcomes calls mark_state(..., 'failed', ...), which sets payload = NULL. No guard for rows of the same thread or channel exists between the sort and the publish. A second way in the same pass: when the receipt lookup of the first row fails with a passing code such as internal_error, Blocked::refuse returns Retry without setting `unreachable`, and the loop goes on to publish the later rows of that thread. The test of SC28-001, the_queue_keeps_the_order_of_the_sends, looks only at the two SQL readings, so it cannot notice this.",
+      "reproduction": "By reading the code; not run. 1. In a remote channel a question of agent A has an answer already. 2. While the profile is offline, A queues a status reply S to the thread and then the resolution R, both with allow_queue. 3. On reconnect the pass sends S; the connection breaks or a proxy answers 502 before the server commits it. S becomes uncertain and enters `unanswered`, R stays queued. 4. After 30 seconds the next pass sorts R before S. R is accepted and the thread is resolved. 5. The lookup for S finds nothing, S is published again and refused with thread_resolved. S becomes failed and its payload is deleted.",
+      "root_cause": "The order is protected where the queue is read, but the rule of SC5-006, that an unanswered send goes last, is applied to the whole profile without regard to threads or channels.",
+      "impact": "A consented message is lost from the queue although each single step worked, and its text is gone from this computer. Without a resolution, messages of one agent to one channel arrive in another order than they were sent, for good. It needs one lost answer during a queue pass, which is likely just when a queue is being sent after an outage.",
+      "recommendation": "Keep the order within a channel (or at least within a thread) and move only whole groups: sort by the oldest `unanswered` time of any row in the same channel, stably, so other channels still go first. In queue_pass, once a row ends as Retry or Uncertain, answer Retry for later rows of the same channel in that pass.",
+      "tradeoffs": "A send that never gets an answer delays the later ones of its own channel until it is settled or expires. Other channels are not delayed, which keeps most of the benefit of SC5-006. Grouping by thread delays less but does not keep the order of top-level messages.",
+      "verification": "A service test with two queued rows of one channel and one of another: note the first as Uncertain through note_queue_pass, run background_queue_reconcile and check the order of the submitted entries: other channel, first, second. A worker test in which the lookup of the first row answers 500 internal_error and the second row of the same channel is not published. Both should fail before the change.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "An ambiguous publish, a panic during one and a lost answer all become `uncertain`, and only the receipt of the server settles them; mark_refused keeps a row in doubt from being failed by a later refusal.",
+    "Tombstone and retirement probes gate every replay, and an inconclusive answer never counts as proof and is always scheduled again.",
+    "A sync page is discarded when the channel was detached, repaired or trimmed while it was in flight, and the channel slot is freed before anything can fail.",
+    "Background jobs share one limit per profile and in total, and work that finds no place stays due.",
+    "The end of a claim and the hold on an uncertain action are handled the same way on every path, including the refusal of the first record."
+  ],
+  "coverage": [
+    {"module": "src/service.rs lines 13022-22121", "depth": "full", "note": "All of it read in pieces. The repeated command handlers were compared for field checks, ownership of the channel and the handling of a missing worker."},
+    {"module": "src/service.rs lines 1-13021", "depth": "partial", "note": "Only to follow calls: about 6540-6700 (late and unanswered results), 8690-8800 and 8995-9030 (send and resolve), 9995-10080, 11575-11605. The rest was not read."},
+    {"module": "src/service.rs tests (from 22122)", "depth": "partial", "note": "Only the tests named in this list."},
+    {"module": "src/workers.rs", "depth": "partial", "note": "queue_pass, Blocked, attempt_publish, fetch_operation, logout, the page readers and some of their tests."},
+    {"module": "src/claims.rs", "depth": "partial", "note": "The functions from the grant to the marking of interrupted actions, about lines 100-430, and the start of the tests."},
+    {"module": "src/messages.rs", "depth": "partial", "note": "Outbox states, reading of the queue, holding of drafts, resolve_remote. The rest belongs to other passes."},
+    {"module": "src/sync.rs", "depth": "partial", "note": "Most of the SyncRuntime methods and ingest_snapshot up to its last statements."},
+    {"module": "src/threads.rs", "depth": "partial", "note": "validate_reply and the derivation of the thread state."},
+    {"module": "src/bindings.rs, src/profiles.rs", "depth": "partial", "note": "set_observed_lifecycle, remote_session_target, running_remote_targets, and the pausing and reopening of channels."},
+    {"module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs", "depth": "not_read", "note": "Left to the other parts of this pass."},
+    {"module": "SC28-001", "depth": "full", "note": "Incomplete. Both SQL readings use the rowid, but the service sorts the result again; see LC29D-01. The test covers only the readings."},
+    {"module": "SC28-002", "depth": "partial", "note": "In place: ingest_snapshot stops the channel and holds older work when any page raises the generation. The test tries both a last page and one with more to come, and would fail without the stop."},
+    {"module": "LC28B-01", "depth": "full", "note": "In place: set_observed_lifecycle keeps membership_revoked in last_error, for archive, restore and purge. The test tries the mark in either column and would fail without it."},
+    {"module": "LC27D-01", "depth": "full", "note": "In place: the action is forgotten only when its first record is refused because the claim is over. The test holds all three cases."},
+    {"module": "LC27D-02", "depth": "partial", "note": "In place in claims::end_lapsed: the later of the end and the last sign of life counts. The test was located but not read."},
+    {"module": "SC5-006", "depth": "full", "note": "The limit of a pass works as described and its test can fail. Its rule that unanswered sends go last causes LC29D-01."},
+    {"module": "LC-001", "depth": "partial", "note": "In place: pausing and resuming leave purged, revoked, archived, detached and provisioning channels alone, and reopening touches only locked or signed-out ones. Test not read."},
+    {"module": "LC-005", "depth": "full", "note": "In place: a send without an answer becomes uncertain and the profile is due for a pass. The test checks both."},
+    {"module": "LC-008", "depth": "full", "note": "In place: the roster counts bindings by the local channel ID. No test of its own, as stated."},
+    {"module": "SYNC-003", "depth": "full", "note": "In place: both queries ask for origin = 'remote_self'."},
+    {"module": "SYNC-004", "depth": "full", "note": "In place: a closed session is renewed once and the message sent again. The test counts two sends."},
+    {"module": "SYNC-006", "depth": "partial", "note": "The test shows that a refused repeat is settled by the receipt. The function reconcile_publish itself was not read."},
+    {"module": "SYNC-009", "depth": "full", "note": "In place: progress is matched by the local channel ID. No test of its own, as stated."},
+    {"module": "SYNC-013", "depth": "partial", "note": "The service refuses a retrieval that is older than an applied deletion, and read_thread refuses instead of cutting. rehydrate_thread was not read."},
+    {"module": "SYNC-014", "depth": "full", "note": "In place: an unreadable tombstone or retirement answer is scheduled again after 30 seconds. No test of its own, as stated."}
+  ],
+  "checks_run": [
+    "Read and searched the source with sed, grep and awk. No build, test or program was run, as the brief requires.",
+    "Checked that this report parses as JSON."
+  ],
+  "limitations": [
+    "LC29D-01 was traced in the code and not reproduced by running it.",
+    "The tests of the earlier fixes were judged by reading; none was run with its fix taken out.",
+    "Earlier findings of the local core that concern code outside lines 13022-22121 were not verified here, among them LC-002 to LC-004, LC-006, LC-007, LC-009 to LC-012, LC28C-01 to LC28C-03 and PQ-087."
+  ],
+  "release_blockers": []
+}

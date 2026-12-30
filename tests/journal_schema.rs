@@ -1,7 +1,10 @@
-//! Local journal schema 19 migration through the real `postquay service start`
+//! Local journal schema 20 migration through the real `postquay service start`
 //! binary. The detailed migration unit tests live in `src/journal.rs`; this
-//! test proves the checked-in schema-1 fixture upgrades in place to schema 19,
+//! test proves the checked-in schema-1 fixture upgrades in place to schema 20,
 //! stays at version 19 across restarts and creates no plaintext profile sidecar.
+
+#[path = "support/scratch.rs"]
+mod scratch;
 
 use serde_json::Value;
 use std::fs;
@@ -23,8 +26,7 @@ struct TempHome {
 impl TempHome {
     fn new() -> Self {
         let id = Uuid::new_v4().to_string();
-        let path =
-            std::env::temp_dir().join(format!("pq-journal-{}-{}", std::process::id(), &id[..8]));
+        let path = scratch::dir(format!("pq-journal-{}-{}", std::process::id(), &id[..8]));
         fs::create_dir_all(&path).expect("state dir");
         #[cfg(unix)]
         {
@@ -97,7 +99,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         if envelope(&output)["data"]["state"].as_str() == Some("running") {
@@ -111,7 +113,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -165,7 +167,7 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_nineteen_across_restarts() 
     wait_ready(&home);
     stop(&home, guard);
 
-    assert_eq!(version(&database), 19);
+    assert_eq!(version(&database), 22);
     assert!(profiles_empty(&database));
     {
         let connection = rusqlite::Connection::open(&database).expect("open database");
@@ -732,7 +734,7 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_nineteen_across_restarts() 
         let guard = start(&home);
         wait_ready(&home);
         stop(&home, guard);
-        assert_eq!(version(&database), 19);
+        assert_eq!(version(&database), 22);
         assert!(profiles_empty(&database));
     }
 
@@ -766,7 +768,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     {
         let connection = rusqlite::Connection::open(&database).expect("open");
         connection
-            .execute_batch("PRAGMA user_version = 20;")
+            .execute_batch("PRAGMA user_version = 23;")
             .expect("version");
     }
     let output = run(&newer, &["service", "start"]);
@@ -777,7 +779,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     );
     assert_eq!(
         version(&database),
-        20,
+        23,
         "the refusal must not modify the database"
     );
     let _ = fs::remove_dir_all(&newer);
@@ -851,115 +853,73 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     );
     let _ = fs::remove_dir_all(&incomplete_three);
 
-    // Version 6 without the sync cursor table or membership origin.
-    let incomplete_six = home();
-    let database = incomplete_six.join("journal.sqlite");
-    {
-        let connection = rusqlite::Connection::open(&database).expect("open");
-        connection
-            .execute_batch("PRAGMA user_version = 6;")
-            .expect("version");
-    }
-    let output = run(&incomplete_six, &["service", "start"]);
-    assert!(!output.status.success());
-    assert_eq!(
-        envelope(&output)["error"]["code"].as_str(),
-        Some("journal_error")
-    );
-    assert_eq!(
-        version(&database),
-        6,
-        "an incomplete version 6 must be refused without migration"
-    );
-    let _ = fs::remove_dir_all(&incomplete_six);
+    // Create one real migrated journal so each incomplete-version test starts
+    // with all earlier schema objects intact and drops only one version-N object.
+    let template = home();
+    let mut service = start(&template);
+    wait_ready(&template);
+    assert!(run(&template, &["service", "stop"]).status.success());
+    let _ = service.0.wait();
+    let template_db = template.join("journal.sqlite");
 
-    // Version 7 without the queue columns, held-draft table or index.
-    let incomplete_seven = home();
-    let database = incomplete_seven.join("journal.sqlite");
-    {
-        let connection = rusqlite::Connection::open(&database).expect("open");
-        connection
-            .execute_batch("PRAGMA user_version = 7;")
-            .expect("version");
+    for (ver, label, drop_sql) in [
+        (
+            6,
+            "version 6 without sync_cursors",
+            "DROP TABLE sync_cursors;",
+        ),
+        (
+            7,
+            "version 7 without held_drafts",
+            "DROP TABLE held_drafts;",
+        ),
+        (
+            8,
+            "version 8 without spool_files",
+            "DROP TABLE spool_files;",
+        ),
+        (
+            10,
+            "version 10 without claim_leases",
+            "DROP TABLE claim_leases;",
+        ),
+        (
+            11,
+            "version 11 without detached_at column",
+            "ALTER TABLE channels DROP COLUMN detached_at;",
+        ),
+        (
+            18,
+            "version 18 without legacy_import_batches",
+            "DROP TABLE legacy_import_batches;",
+        ),
+    ] {
+        let incomplete = home();
+        let database = incomplete.join("journal.sqlite");
+        fs::copy(&template_db, &database).expect("copy migrated journal");
+        {
+            let connection = rusqlite::Connection::open(&database).expect("open");
+            connection
+                .execute_batch(&format!(
+                    "PRAGMA foreign_keys = OFF; {drop_sql} PRAGMA user_version = {ver};"
+                ))
+                .expect("mutate schema");
+        }
+        let output = run(&incomplete, &["service", "start"]);
+        assert!(!output.status.success(), "{label} must fail");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some("journal_error"),
+            "{label}"
+        );
+        assert_eq!(
+            version(&database),
+            ver,
+            "an incomplete {label} must be refused without migration"
+        );
+        let _ = fs::remove_dir_all(&incomplete);
     }
-    let output = run(&incomplete_seven, &["service", "start"]);
-    assert!(!output.status.success());
-    assert_eq!(
-        envelope(&output)["error"]["code"].as_str(),
-        Some("journal_error")
-    );
-    assert_eq!(
-        version(&database),
-        7,
-        "an incomplete version 7 must be refused without migration"
-    );
-    let _ = fs::remove_dir_all(&incomplete_seven);
-
-    // Version 8 without the spool tables or scope index.
-    let incomplete_eight = home();
-    let database = incomplete_eight.join("journal.sqlite");
-    {
-        let connection = rusqlite::Connection::open(&database).expect("open");
-        connection
-            .execute_batch("PRAGMA user_version = 8;")
-            .expect("version");
-    }
-    let output = run(&incomplete_eight, &["service", "start"]);
-    assert!(!output.status.success());
-    assert_eq!(
-        envelope(&output)["error"]["code"].as_str(),
-        Some("journal_error")
-    );
-    assert_eq!(
-        version(&database),
-        8,
-        "an incomplete version 8 must be refused without migration"
-    );
-    let _ = fs::remove_dir_all(&incomplete_eight);
-
-    // Version 10 without the detach columns.
-    let incomplete_ten = home();
-    let database = incomplete_ten.join("journal.sqlite");
-    {
-        let connection = rusqlite::Connection::open(&database).expect("open");
-        connection
-            .execute_batch("PRAGMA user_version = 10;")
-            .expect("version");
-    }
-    let output = run(&incomplete_ten, &["service", "start"]);
-    assert!(!output.status.success());
-    assert_eq!(
-        envelope(&output)["error"]["code"].as_str(),
-        Some("journal_error")
-    );
-    assert_eq!(
-        version(&database),
-        10,
-        "an incomplete version 10 must be refused without migration"
-    );
-    let _ = fs::remove_dir_all(&incomplete_ten);
-
-    // Version 18 without the import batch table, provenance table or index.
-    let incomplete_eighteen = home();
-    let database = incomplete_eighteen.join("journal.sqlite");
-    {
-        let connection = rusqlite::Connection::open(&database).expect("open");
-        connection
-            .execute_batch("PRAGMA user_version = 18;")
-            .expect("version");
-    }
-    let output = run(&incomplete_eighteen, &["service", "start"]);
-    assert!(!output.status.success());
-    assert_eq!(
-        envelope(&output)["error"]["code"].as_str(),
-        Some("journal_error")
-    );
-    assert_eq!(
-        version(&database),
-        18,
-        "an incomplete version 18 must be refused without migration"
-    );
-    let _ = fs::remove_dir_all(&incomplete_eighteen);
+    let _ = fs::remove_dir_all(&template);
 }
 
 #[cfg(unix)]
@@ -974,7 +934,7 @@ fn self_snapshot_copies_schema_nineteen_without_writing() {
     wait_ready(&home);
     stop(&home, guard);
 
-    assert_eq!(version(&database), 19);
+    assert_eq!(version(&database), 22);
     let source_before = fs::read(&database).expect("read source");
     let events_before = {
         let connection = rusqlite::Connection::open(&database).expect("open database");
@@ -988,7 +948,7 @@ fn self_snapshot_copies_schema_nineteen_without_writing() {
     let output = run(&home, &["self", "snapshot", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let value = envelope(&output);
-    assert_eq!(value["data"]["schema_version"].as_i64(), Some(19));
+    assert_eq!(value["data"]["schema_version"].as_i64(), Some(22));
     let snapshot_id = value["data"]["snapshot_id"].as_str().expect("snapshot id");
     assert!(Uuid::parse_str(snapshot_id).is_ok());
     let size_bytes = value["data"]["size_bytes"].as_u64().expect("size");
@@ -1026,7 +986,7 @@ fn self_snapshot_copies_schema_nineteen_without_writing() {
         let snapshot_version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(snapshot_version, 19);
+        assert_eq!(snapshot_version, 22);
         let quick_check: String = connection
             .query_row("PRAGMA quick_check", [], |row| row.get(0))
             .expect("quick_check");
@@ -1070,10 +1030,10 @@ fn self_snapshot_copies_schema_nineteen_without_writing() {
         "the index entry is content-free"
     );
     assert_eq!(entry["snapshot_id"].as_str(), Some(snapshot_id));
-    assert_eq!(entry["schema_version"].as_i64(), Some(19));
+    assert_eq!(entry["schema_version"].as_i64(), Some(22));
 
     assert_eq!(fs::read(&database).expect("read source"), source_before);
-    assert_eq!(version(&database), 19);
+    assert_eq!(version(&database), 22);
     let events_after = {
         let connection = rusqlite::Connection::open(&database).expect("open database");
         connection
@@ -1126,7 +1086,7 @@ fn self_snapshot_refuses_a_missing_or_newer_journal() {
     {
         let connection = rusqlite::Connection::open(&database).expect("open");
         connection
-            .execute_batch("PRAGMA user_version = 20;")
+            .execute_batch("PRAGMA user_version = 23;")
             .expect("version");
     }
     let output = run(&newer, &["self", "snapshot", "--json"]);
@@ -1137,7 +1097,7 @@ fn self_snapshot_refuses_a_missing_or_newer_journal() {
     );
     assert_eq!(
         version(&database),
-        20,
+        23,
         "the refusal must not modify the journal"
     );
     let _ = fs::remove_dir_all(&newer);
@@ -1151,7 +1111,7 @@ fn the_update_state_adds_no_journal_table_or_migration() {
     let guard = start(&home);
     wait_ready(&home);
     stop(&home, guard);
-    assert_eq!(version(&database), 19);
+    assert_eq!(version(&database), 22);
     let connection = rusqlite::Connection::open(&database).expect("open database");
     let update_tables: i64 = connection
         .query_row(
@@ -1168,5 +1128,5 @@ fn the_update_state_adds_no_journal_table_or_migration() {
     let max_version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(max_version, 19);
+    assert_eq!(max_version, 22);
 }

@@ -28,7 +28,9 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 Restart=on-failure
 RestartSec=5s
-TimeoutStopSec=30
+# Longer than shutdown_timeout_seconds in server.toml, or systemd kills the
+# server while it closes its database. Raise both together.
+TimeoutStopSec=45
 KillSignal=SIGTERM
 ExecStart=/usr/local/bin/postquay serve --config /etc/postquay/server.toml
 LimitNOFILE=65536

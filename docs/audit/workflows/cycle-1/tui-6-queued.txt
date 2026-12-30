@@ -1,0 +1,30 @@
+  POSTQUAY LIVE    LOCAL DAEMON    live operator view
+● Live   1 channels   updated 0s ago   profile: acme · offline · stream: polling
+ ╭ CHANNELS  1/1 ─────────────────╮ ╭ CHANNEL  checkout ──────────────────────────────────────────╮
+ │ PROFILE  acme · offline        │ │ # checkout   running · generation 1                         │
+ │ › checkout  running            │ │ Bindings  1/1   Observed  running                           │
+ │   running · g1 · 1/1 binds · q │ │ Queue  1 queued · 0 uncertain · 0 held   Oldest  0s         │
+ │                                │ │ Profile  acme · offline   Visible from  1                   │
+ │                                │ │ Sync  blocked · lag 0   Cursor  6                           │
+ │                                │ ╰─────────────────────────────────────────────────────────────╯
+ │                                │ ╭ THREADS  1/1 ───────────────────────────────────────────────╮
+ │                                │ │ › Which port does web use?   2/2 msgs  @api @web            │
+ │                                │ │                                                             │
+ │                                │ │                                                             │
+ │                                │ │                                                             │
+ │                                │ │                                                             │
+ │                                │ │                                                             │
+ │                                │ │                                                             │
+ │                                │ ╰─────────────────────────────────────────────────────────────╯
+ │                                │ ╭ MESSAGES  2/2  Which port does web use?  · answered · reques╮
+ │                                │ │ @api · Sam Lee@39d0dd6fbe31 → @web   question               │
+ │                                │ │ 2026-12-27T11:40:43Z   response needed                      │
+ │                                │ │   Which port does web use?                                  │
+ │                                │ │   Which port does web use? Please say.                      │
+ │                                │ │                                                             │
+ │                                │ │ @web · Maya Ortiz@39d0dd6fbe31 → @api   answer              │
+ │                                │ │ 2026-12-27T11:40:43Z                                        │
+ ╰────────────────────────────────╯ ╰─────────────────────────────────────────────────────────────╯
+  ↑↓ Channel  ←→ Thread  PgUp/PgDn  Home/End  I Roster  R Refresh  ? Help  , Settings  Q Detach
+  N New channel   B Bind workspace   S Start channel   X Stop channel   P Pause   U Resume   C H T J
+  Closed · no changes

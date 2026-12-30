@@ -1,0 +1,137 @@
+{
+  "summary": "Round 48 read-only operations and supply-chain audit of commit 883e9bf verified all 18 prior operations/supply-chain fixes marked fixed pending review and confirmed two new defects: C48-OPS-002 (P2), where self_update::uninstall omits lexical/canonical alias handling when removing owned login units (line 845) and omits canonicalizing root in the --purge-data overlap guard (lines 798-808) — leaving macOS symlinked-parent uninstalls able to orphan LaunchAgents or bypass the state/install overlap refusal — and C48-OPS-001 (P3), where three release/operator documents (docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, docs/guide/operator-reference.html) still report server schema 24 after Cycle 47 bumped SCHEMA_VERSION to 25. Backup/restore leases and integrity checks, forward-only schema-25 migrations and --check-config read-only header inspection, signed/hash-pinned CI and release packaging, legacy cutover/import, and deployment templates remain strong. No new P0/P1 code release blockers were found; pre-existing external conditional release gates (S5-O1 live Droplet pilot, S9-O1 five-host pilot, S10-O1 legacy share pilot, S11-O3 key ceremony/release host, S11-O4 native macOS CI) remain operator-owned.",
+  "findings": [
+    {
+      "id": "C48-OPS-002",
+      "title": "Incomplete C46-OPS-001 symlinked-parent canonicalization in self_update::uninstall orphans login units and weakens the --purge-data overlap guard",
+      "category": "operations/lifecycle",
+      "location": "src/self_update.rs:798-808, src/self_update.rs:845, src/supervisor.rs:252-275, src/supervisor.rs:636-677",
+      "evidence": "In Cycle 46 (C46-OPS-001), parse_install_record (src/self_update.rs:235-248), symlink_under (src/self_update.rs:905-933), and packaging/install.sh::remove_owned_login_unit (packaging/install.sh:1150-1174) were updated to match both the lexical record.install_root and the canonicalized real root. However, two sites in self_update::uninstall still assume root is the single canonical spelling: (1) src/self_update.rs:845 calls crate::supervisor::uninstall_for_install(&root) passing only &root, and both macos::uninstall_for_install_at (src/supervisor.rs:252-275) and linux::uninstall_for_install_at (src/supervisor.rs:636-677) perform exact substring matching against that single install_root without checking record.install_root or fs::canonicalize(&root); (2) src/self_update.rs:798-808 computes state_real = fs::canonicalize(&state) and tests state_real.starts_with(&root) || root.starts_with(&state_real) without computing root_real = fs::canonicalize(&root). On macOS, std::env::current_exe() (_NSGetExecutablePath) does not canonicalize parent directory symlinks (such as /tmp -> /private/tmp, /var -> /private/var, or a symlinked --dir parent), and install_root_for_exe (src/self_update.rs:154-166) intentionally preserves the lexical parent path. Meanwhile tests/installer.rs:1525-1688 (cycle46_symlinked_parent_dir_install_update_and_uninstall) is gated #[cfg(target_os = \"linux\")], where /proc/self/exe always returns the canonical path.",
+      "reproduction": "1. Login-unit orphaning (macOS or lexical-unit Linux): Install under a symlinked parent directory (e.g., --dir /tmp/sym/postquay on macOS where /tmp -> /private/tmp, or a custom symlinked parent). Register the login item via $BIN_DIR/postquay service install-at-login so dev.postquay.service.plist records <string>/tmp/sym/postquay/current/postquay</string>. Invoke uninstall via the canonical binary path (/private/tmp/sym/postquay/current/postquay uninstall --yes) — or register via canonical path and uninstall via $BIN_DIR/postquay uninstall --yes. parse_install_record and symlink_under succeed via same_path/recorded_root, uninstall deletes the binary and install directory, and supervisor::uninstall_for_install(&root) returns Ok(None) (login_unit_removed: false), leaving the owned plist pointing at a deleted binary. 2. --purge-data overlap bypass (macOS): With root resolved lexically as /tmp/sym/postquay and record.install_root = /tmp/sym/postquay, set POSTQUAY_HOME=/private/tmp/sym (canonical ancestor of root) or /private/tmp/sym/postquay/data (canonical child of root) and run postquay uninstall --purge-data --yes. All seven checks at src/self_update.rs:799-807 evaluate false because root is never canonicalized, allowing fs::remove_dir_all(&state) at line 888 to delete the overlapping directory.",
+      "root_cause": "The Cycle 46 fix for symlinked parent directories assumed managed_install_root() is always canonical (true on Linux via /proc/self/exe, false on macOS via _NSGetExecutablePath and install_root_for_exe) and updated packaging/install.sh::remove_owned_login_unit to check both lexical and canonical roots without updating src/self_update.rs:798-808, src/self_update.rs:845, or src/supervisor.rs::uninstall_for_install_at.",
+      "impact": "On macOS under a symlinked parent directory (including /tmp, /var, or symlinked home/install prefixes) when install-at-login and uninstall are invoked through different path aliases — or on Linux if a login unit uses the lexical install_root from install.json — binary uninstall leaves an orphaned LaunchAgent plist or systemd user unit referencing a deleted executable. Additionally, on macOS when root is lexical and POSTQUAY_HOME uses the canonical path of an ancestor or subdirectory of the install root, the uninstall_conflict overlap guard is bypassed and --purge-data deletes the overlapping tree.",
+      "recommendation": "In self_update::uninstall, compute root_real = fs::canonicalize(&root).unwrap_or_else(|_| root.clone()) and pass all distinct spellings (&root, &record.install_root, &root_real) to supervisor::uninstall_for_install (or have supervisor::uninstall_for_install_at accept a slice of candidate roots and also canonicalize each). In the purge_data overlap guard at src/self_update.rs:798-808, additionally check state_real.starts_with(&root_real) || root_real.starts_with(&state_real). Add unit tests in src/supervisor.rs (both macOS and Linux modules) and src/self_update.rs covering lexical-vs-canonical root mismatches for login-unit removal and purge_data overlap refusal.",
+      "tradeoffs": "Minimal API widening on an internal crate helper (uninstall_for_install taking &[&Path] or two roots) with zero external CLI or format impact; matching only owned Postquay units against the install's own lexical and canonical roots preserves isolation from other installs.",
+      "verification": "Add unit tests in src/supervisor.rs verifying macos::uninstall_for_install_at and linux::uninstall_for_install_at remove an owned unit written with the lexical root when called with the canonical root (and vice versa) while still preserving another install's unit, plus a unit test in src/self_update.rs verifying --purge-data refuses when state is a canonical ancestor/descendant of a lexical root. Run cargo test --locked --bin postquay and cargo test --locked --test installer on Linux and macOS CI (F-065).",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C48-OPS-001",
+      "title": "Release records and operator reference still state server schema 24 after the Cycle 47 bump to schema 25",
+      "category": "operations/documentation-parity",
+      "location": "docs/release/RELEASE_CANDIDATE.md:9, docs/release/RELEASE_DECISION.md:12, docs/guide/operator-reference.html:957",
+      "evidence": "Cycle 47 bumped the server schema from 24 to 25 (src/server/migrate.rs:14 pub const SCHEMA_VERSION: i64 = 25; src/server/schema/025_auth_and_web_indexes.sql) and updated deploy/pilot-check.sh:31,52 (EXPECTED_SCHEMA=\"25\") and docs/system.md:45. However, three current release/operator documents still report server schema 24: (1) docs/release/RELEASE_CANDIDATE.md:9 reads '**Since this record:** the server schema is now 24 and the local journal schema 21 (see [system.md](../system.md)).'; (2) docs/release/RELEASE_DECISION.md:12 reads '**Since this record:** the server schema is now 24 and the local journal schema 21 (see [system.md](../system.md)).'; (3) docs/guide/operator-reference.html:957 reads 'migration gate (server schema 24 and local journal 21)'.",
+      "reproduction": "Compare src/server/migrate.rs:14 (SCHEMA_VERSION = 25) and deploy/pilot-check.sh:31 (EXPECTED_SCHEMA=\"25\") against docs/release/RELEASE_CANDIDATE.md:9, docs/release/RELEASE_DECISION.md:12, and docs/guide/operator-reference.html:957.",
+      "root_cause": "tests/deploy.rs:285-315 enforces SCHEMA_VERSION parity for deploy/pilot-check.sh only, so the Cycle 47 schema-25 bump missed the 'Since this record' headers in RELEASE_CANDIDATE.md and RELEASE_DECISION.md and the migration-gate citation in operator-reference.html.",
+      "impact": "Operators consulting the release candidate record, release decision, or offline operator reference during an upgrade or live pilot check see a stale expected server schema (24) that conflicts with docs/system.md, deploy/pilot-check.sh, and serve --check-config (25).",
+      "recommendation": "Update the three lines to state server schema 25 and extend tests/deploy.rs (or tests/guide.rs) to assert that the 'Since this record' lines in RELEASE_CANDIDATE.md and RELEASE_DECISION.md and the migration-gate line in docs/guide/operator-reference.html match migrate::SCHEMA_VERSION so future schema bumps cannot drift.",
+      "tradeoffs": "Adding a static parity assertion couples three doc strings to SCHEMA_VERSION, which is desirable because those lines explicitly advertise the live current schema version.",
+      "verification": "Update the three documents to schema 25, add the parity test, and run cargo test --locked --test deploy and cargo test --locked --test guide.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Self-update and rollback state machine (src/self_update.rs) enforces detached Ed25519 signature and key-rotation verification before acting on manifests, refuses plain HTTP/downgrades/replays/symlinked archives, uses a persisted restart journal with atomic renames, verifies target binary health before recording rollback, and handles incomplete rollback recovery safely (C37-OPS-003, C37-OPS-004, C38-OPS-001, C46-OPS-002).",
+    "Backup and restore (src/backup.rs) coordinates safely with live blob reclamation via bounded-TTL maintenance leases (renewed every 60s, bounded 30s Busy/Locked spin), verifies SQLite integrity, archive checksums, referenced blobs, independent deletion logs, and optional age encryption, and stages restores atomically before renaming into place.",
+    "Server readiness check (src/server/check.rs) reads SQLite header bytes directly without opening SQLite, creating WAL sidecars, mutating files, or binding sockets, while enforcing permissions, symlink refusals, and schema-version compatibility.",
+    "Supply-chain hygiene in .github/workflows/preview.yml, .github/workflows/release.yml, and scripts/release.py pins GitHub Actions by full commit SHA, manylinux containers by digest, rustup-init and cargo-deny by SHA-256, sets SOURCE_DATE_EPOCH for reproducible archives, enforces --locked builds, and gates release builds on the preview check job.",
+    "Server schema migrations (src/server/migrate.rs) run forward-only inside transactions, validate expected tables/indexes/triggers across all 25 versions (including all 10 schema-25 indexes), and are parity-tested against deploy/pilot-check.sh in tests/deploy.rs.",
+    "Deployment package (deploy/) is hardened with default-drop nftables, loopback-only server binding, strict systemd sandboxing, body/URI/header-redacted Caddy logs, idempotent config-preserving provisioning, and zero live-host side effects in automated tests."
+  ],
+  "coverage": [
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2650). Verified OPS-08 (BUSY_LIMIT = 30s at line 68, bounded busy loop at lines 955-971; LEASE_RENEW_SECONDS = 60 at line 66, rate-limited Lease::renew at lines 629-642) and C45-OPS-001 interaction with src/server/uploads.rs (sweep_plan clears blob_id = NULL on expired completed uploads so referenced_blobs does not false-fail with backup_source_corrupt). Checked lease locking, atomic staging, SHA-256 verification, deletions replay, and age encryption/decryption."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-4520). Verified OPS-02 (doctor_check_bounds at lines 3982-4027), OPS-03 (verify_metadata_bytes_with_rotation before current check at lines 1966-1988), OPS-04 (login_executable at lines 138-144), OPS-07 (re-read record/state after recover_pending_locked at lines 3111-3115), C37-OPS-003 (restart_prior_service guarded by went_back.is_ok() at lines 2784-2786), C37-OPS-004/C38-OPS-001/C46-OPS-002 (rollback health verification before record_rollback, PHASE_ROLLBACK_ABORTING, aborted_and_restarted at lines 2192-2335 and 3249-3365), and C46-OPS-001 (partial: found remaining macOS/alias gaps in uninstall at lines 798-808 and 845 -> C48-OPS-002)."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read full file (1061 lines). Verified OPS-04 (login_executable used at lines 75 and 152) and traced macos::uninstall_for_install_at (lines 252-275) and linux::uninstall_for_install_at (lines 636-677) confirming exact single-root string matching (C48-OPS-002)."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read full file (1542 lines). Verified OPS-01 (managed install metadata, pending.json, and updates/state.json read from self_update::managed_install_root() at lines 301-306 and 1280-1315 rather than state_dir)."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read full file (1038 lines). Verified Ed25519 manifest/rotation verification, key-rotation chaining, expiry/replay checks, target/version validation, and strict archive extraction."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "full",
+      "note": "Read full file (575 lines). Verified OPS-09 (uses migrate::SCHEMA_VERSION = 25 at lines 16, 120, 164-243), read-only SQLite header inspection, disk headroom reporting, and permission/symlink checks."
+    },
+    {
+      "module": "src/server/migrate.rs & src/server/schema/025_auth_and_web_indexes.sql",
+      "depth": "full",
+      "note": "Read migrate.rs production code (lines 1-850) and 025_auth_and_web_indexes.sql (37 lines). Verified OPS-11 (events_work_transferred validated at lines 720-733) and ARCH47-001 (SCHEMA_VERSION = 25 at line 14, migration 25 at line 48, all 10 schema-25 indexes validated at lines 764-782)."
+    },
+    {
+      "module": "src/legacy/*",
+      "depth": "full",
+      "note": "Read mod.rs, protocol.rs, share.rs, writer.rs, inventory.rs (prod lines 1-800), adapter.rs (prod lines 1-2400), import.rs (prod lines 1-1350), and cutover.rs (prod lines 1-2500). Verified OPS-05 (peer_role at adapter.rs:1013-1019 and cutover.rs:703-709; STATUS recipient uses peer_role at adapter.rs:1927-1972)."
+    },
+    {
+      "module": "packaging/install.sh & tests/installer.rs",
+      "depth": "full",
+      "note": "Read packaging/install.sh (1404 lines) and tests/installer.rs (lines 1400-1688). Verified OPS-06 (preserve_path_edit key-order-independent match at lines 848-856; check_release_order reads updates/state.json at lines 646-663; --base-url validation at lines 1278-1280), BUILD-01 (DEFAULT_BASE_URL at line 15), and C46-OPS-001 (remove_owned_login_unit checks both INSTALL_ROOT and pwd -P at lines 1150-1174; tests/installer.rs:1525-1688 is Linux-only)."
+    },
+    {
+      "module": "deploy/* & tests/deploy.rs",
+      "depth": "full",
+      "note": "Read Caddyfile.template, postquay.service, server.toml.template, firewall.nft, provision.sh, pilot-check.sh, rollback.md, README.md, and tests/deploy.rs (554 lines). Verified OPS-09 and ARCH47-001 schema-25 parity in deploy/pilot-check.sh:31,52 and tests/deploy.rs:285-315."
+    },
+    {
+      "module": ".github/workflows/preview.yml & .github/workflows/release.yml",
+      "depth": "full",
+      "note": "Read both workflow files in full (128 and 215 lines). Verified OPS-10 and BUILD-01 (SHA-pinned actions, digest-pinned manylinux containers, SHA-256 verified rustup-init and cargo-deny, RUST_VERSION 1.98.1, SOURCE_DATE_EPOCH, release.yml build gated on needs: check calling preview.yml)."
+    },
+    {
+      "module": "scripts/verify.py, scripts/release.py, scripts/host_pilot.py, scripts/sync_agent_skills.py",
+      "depth": "full",
+      "note": "Read verify.py (72 lines), release.py (526 lines), host_pilot.py (578 lines), and sync_agent_skills.py (223 lines). Verified TEST-01 (verify.py:12-34 runs npm test, npm run build, and web/dist equality check when npm/node_modules exist) and TESTB37-002 (host_pilot.py:486-494 calls require_service before prepare_project)."
+    },
+    {
+      "module": "build.rs, Cargo.toml, deny.toml, Cargo.lock, web/package.json, web/package-lock.json",
+      "depth": "partial",
+      "note": "Read build.rs, Cargo.toml, deny.toml, and web/package.json in full; read Cargo.lock (lines 1-800, 1200-3300) and skimmed web/package-lock.json (lines 1-120). Verified OPS-12 (single tungstenite 0.29 in Cargo.toml:32 and Cargo.lock:3006; keyring uses async-secret-service on Linux at Cargo.toml:39-45; dbus-secret-service/libdbus-sys remain only as uncompiled optional dependency metadata under keyring in Cargo.lock:1556-1570)."
+    },
+    {
+      "module": "docs/publishing.md, docs/release/*, docs/system.md, docs/guide/operator-reference.html, docs/guide/index.html",
+      "depth": "partial",
+      "note": "Read docs/publishing.md, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, and docs/guide/operator-reference.html in full; read docs/system.md (lines 1-176) and docs/guide/index.html (lines 1600-1813). Confirmed C48-OPS-001 (stale server schema 24 in RELEASE_CANDIDATE.md:9, RELEASE_DECISION.md:12, and operator-reference.html:957 vs schema 25 in system.md:45)."
+    },
+    {
+      "module": "review-context/* & src/server/uploads.rs",
+      "depth": "partial",
+      "note": "Read review-context/findings.md, baseline.md, coverage.md, and evidence.md in full; skimmed changes.diff (lines 1-800); read src/server/uploads.rs (lines 800-1599) to verify C45-OPS-001 blob sweep / backup coordination."
+    }
+  ],
+  "checks_run": [
+    "Static source audit of all operations, packaging, deployment, CI/CD, migration, backup, self-update, supervisor, doctor, release, and legacy modules under /tmp/pq-audit/neon (commit 883e9bf)",
+    "Direct line-by-line verification of all 18 prior operations/supply-chain findings marked fixed pending review in review-context/findings.md (OPS-01 through OPS-12, BUILD-01, TEST-01, C37-OPS-003, C37-OPS-004, C38-OPS-001, C45-OPS-001, C46-OPS-001, C46-OPS-002, TESTB37-002, and ARCH47-001 schema-25 ops parity)",
+    "Cross-file consistency verification of SCHEMA_VERSION (25), DEFAULT_BASE_URL, Rust toolchain pin (1.98.1), GitHub Action/container/binary pins, and symlinked-parent path handling across Rust and POSIX shell code"
+  ],
+  "limitations": [
+    "Strictly read-only offline audit per brief rules: no cargo build, cargo test, python3 scripts/verify.py, cargo audit, cargo deny, npm audit, shellcheck, caddy validate, or systemd-analyze verify commands were executed.",
+    "Dependency vulnerability scanning against live advisory databases (RustSec / npm) could not be performed offline; Cargo.lock and web/package-lock.json were inspected statically only.",
+    "Native macOS (S11-O4), live DigitalOcean Droplet pilot (S5-O1), five-host pilot (S9-O1), legacy share cutover pilot (S10-O1), and operator key ceremony/release host (S11-O3) remain unexecuted external conditions outside this read-only audit."
+  ],
+  "release_blockers": []
+}

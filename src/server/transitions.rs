@@ -27,9 +27,11 @@ use crate::server::claims;
 use crate::server::context::AuthContext;
 use crate::server::coordination::{
     self, caller_is_admin, digest, resolve_open_channel, stored_receipt, write_receipt,
+    write_receipt_if_absent,
 };
 use crate::server::error::AuthError;
 use crate::server::events::{self, AppendedEvent, append_in_transaction, rfc3339_utc};
+use crate::server::is_uuid;
 use crate::server::membership::{append_error, caller_channel_agent, require_active_member};
 use crate::server::sessions;
 use crate::server::stream::StreamHub;
@@ -71,6 +73,13 @@ pub const KIND_OVERRIDE: &str = "override";
 pub const KIND_TRANSFER: &str = "transfer";
 /// F-037: the committed departure receipt, readable by the departing account.
 pub const KIND_LEAVE: &str = "leave";
+/// What applying a preview may have recorded. Its digest names the action.
+const APPLIED_KINDS: &[&str] = &[KIND_PROPOSAL, KIND_TRANSFER, KIND_LEAVE];
+/// The most items a departure's receipt lists itself.
+const MAX_RECEIPT_ITEMS: usize = 25;
+/// How many items an answer lists. The counts beside them are always exact, and
+/// the events of a departure name every item.
+const MAX_LISTED_ITEMS: usize = 500;
 
 /// The notice word for a work change (schema 009's fixed vocabulary).
 pub const NOTICE_WORK_CHANGED: &str = "work_changed";
@@ -146,6 +155,9 @@ pub struct PreviewOutcome {
     /// F-037: work and duty IDs that return to the unassigned queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub will_be_unassigned: Option<Vec<String>>,
+    /// How many there are, also when the list above is cut short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unassigned_count: Option<i64>,
     /// F-037: the coordinator disposition, present only when the caller holds
     /// the role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,8 +175,6 @@ pub struct ApplyInput {
     pub action: String,
     pub session_id: Option<String>,
     pub proposal_id: Option<String>,
-    pub lease_id: Option<String>,
-    pub fencing: Option<i64>,
     /// F-037: the successor named by a departure (leave only).
     pub successor_agent_id: Option<String>,
     /// F-037: the transfer scope a departure applies (leave only).
@@ -218,6 +228,11 @@ pub struct ApplyOutcome {
     /// F-037: `transfer` or `vacant` when the caller held the role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator_disposition: Option<String>,
+    /// F-037: how much a departure returned or moved. `revisions` may list less.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duty_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,10 +325,6 @@ struct ProposalRow {
     state: String,
     expires_at: String,
     override_id: Option<String>,
-}
-
-fn is_uuid(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok()
 }
 
 fn is_agent_action(action: &str) -> bool {
@@ -441,16 +452,7 @@ pub fn validate_apply_input(input: &ApplyInput) -> Result<(), AuthError> {
                 return Err(AuthError::InvalidPayload);
             }
         }
-        ACTION_LEAVE => {
-            if input.lease_id.is_some() || input.fencing.is_some() {
-                return Err(AuthError::InvalidPayload);
-            }
-        }
-        _ => return Err(AuthError::InvalidPayload),
-    }
-    match (input.lease_id.as_deref(), input.fencing) {
-        (None, None) => {}
-        (Some(lease_id), Some(fencing)) if is_uuid(lease_id) && fencing >= 1 => {}
+        ACTION_LEAVE => {}
         _ => return Err(AuthError::InvalidPayload),
     }
     Ok(())
@@ -505,8 +507,10 @@ fn apply_digest(input: &ApplyInput) -> String {
         input.session_id.clone().unwrap_or_default(),
         input.proposal_id.clone().unwrap_or_default(),
         input.successor_agent_id.clone().unwrap_or_default(),
-        input.lease_id.clone().unwrap_or_default(),
-        input.fencing.unwrap_or(0).to_string(),
+        // Two fields that no longer exist. An operation that was recorded
+        // before an upgrade must still be recognised when it is repeated.
+        String::new(),
+        "0".to_owned(),
     ];
     parts.extend(work);
     parts.extend(duty);
@@ -701,18 +705,50 @@ fn target_active(
     channel_id: &str,
     agent_id: &str,
 ) -> Result<bool, AuthError> {
-    transaction
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM channel_memberships m
-             JOIN channel_agents a ON a.agent_id = m.agent_id AND a.state = 'active'
-             WHERE m.channel_id = ?1 AND m.agent_id = ?2 AND m.state = 'active')",
-            params![channel_id, agent_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| AuthError::Internal)
+    crate::server::membership::can_take_work(transaction, channel_id, agent_id)
 }
 
-type SessionAvailabilityRow = (String, Option<String>, Option<String>, Option<String>);
+/// Refuse to hand over work its new holder could not finish. An agent cannot
+/// answer its own question, and can close it only once somebody else has
+/// answered. Nor can it read a question or a handover note from before its
+/// history in the channel begins.
+fn require_can_answer<'a>(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    target: &str,
+    work_ids: impl Iterator<Item = &'a str>,
+    handover_ref: Option<&str>,
+) -> Result<(), AuthError> {
+    let hidden = |message_id: &str, own_counts: bool| -> Result<bool, AuthError> {
+        transaction
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM message_receipts r
+                     JOIN channel_memberships m
+                       ON m.channel_id = r.channel_id AND m.agent_id = ?3
+                     WHERE r.channel_id = ?1 AND r.message_id = ?2
+                       AND (r.seq < m.visible_from_seq
+                            OR (?4 AND r.sender_agent_id = ?3 AND NOT EXISTS(
+                                SELECT 1 FROM messages a
+                                WHERE a.channel_id = ?1 AND a.thread_id = ?2
+                                  AND a.kind = 'answer' AND a.sender_agent_id <> ?3))))",
+                params![channel_id, message_id, target, own_counts],
+                |row| row.get(0),
+            )
+            .map_err(|_| AuthError::Internal)
+    };
+    for work_id in work_ids {
+        if hidden(work_id, true)? {
+            return Err(AuthError::SuccessorCannotAnswer);
+        }
+    }
+    if let Some(reference) = handover_ref
+        && hidden(reference, false)?
+    {
+        return Err(AuthError::SuccessorCannotAnswer);
+    }
+    Ok(())
+}
 
 fn has_open_session(
     transaction: &Transaction<'_>,
@@ -720,31 +756,11 @@ fn has_open_session(
     agent_id: &str,
     now: SystemTime,
 ) -> Result<bool, AuthError> {
-    let row: Option<SessionAvailabilityRow> = transaction
-        .query_row(
-            "SELECT s.last_seen, s.ended_at, s.revoked_at, d.revoked_at
-             FROM agent_sessions s
-             LEFT JOIN devices d ON d.device_id = s.device_id
-             WHERE s.channel_id = ?1 AND s.agent_id = ?2
-             ORDER BY s.started_at DESC, s.session_id LIMIT 1",
-            params![channel_id, agent_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()
-        .map_err(|_| AuthError::Internal)?;
-    let Some((last_seen, ended_at, revoked_at, device_revoked_at)) = row else {
-        return Ok(false);
-    };
-    Ok(matches!(
-        sessions::status_at(
-            now,
-            &last_seen,
-            ended_at.as_deref(),
-            revoked_at.as_deref(),
-            device_revoked_at.as_deref(),
-        ),
-        sessions::SessionStatus::Active
-    ))
+    let open = sessions::newest_open(transaction, channel_id, agent_id)?;
+    Ok(open.is_some_and(|open| {
+        sessions::status_at(now, &open.last_seen, None, None, None)
+            == sessions::SessionStatus::Active
+    }))
 }
 
 fn is_committed_status(
@@ -775,6 +791,7 @@ fn open_session_lenient(
     context: &AuthContext,
     channel_id: &str,
     session_id: &str,
+    now: SystemTime,
 ) -> Result<coordination::SessionRow, AuthError> {
     let row: Option<(String, String, String, String, String)> = transaction
         .query_row(
@@ -803,6 +820,7 @@ fn open_session_lenient(
     {
         return Err(AuthError::NotFound);
     }
+    sessions::require_heard(now, &last_seen)?;
     Ok(coordination::SessionRow {
         agent_id,
         device_id,
@@ -877,6 +895,8 @@ fn load_proposal(
     row.ok_or(AuthError::NotFound)
 }
 
+/// The sides whose consent still counts. Consent is a person's: it ends when
+/// the agent is given to somebody else or its owner leaves the organisation.
 fn approved_sides(
     connection: &Connection,
     channel_id: &str,
@@ -884,8 +904,16 @@ fn approved_sides(
 ) -> Result<Vec<String>, AuthError> {
     let mut statement = connection
         .prepare(
-            "SELECT side FROM proposal_approvals
-             WHERE channel_id = ?1 AND proposal_id = ?2 ORDER BY side",
+            "SELECT p.side FROM proposal_approvals p
+             WHERE p.channel_id = ?1 AND p.proposal_id = ?2
+               AND (p.kind = 'override' OR EXISTS(
+                    SELECT 1 FROM channel_agents a
+                    JOIN channels c ON c.channel_id = a.channel_id
+                    JOIN org_memberships o
+                      ON o.org_id = c.org_id AND o.account_id = a.account_id
+                     AND o.state = 'active'
+                    WHERE a.agent_id = p.agent_id AND a.account_id = p.account_id))
+             ORDER BY p.side",
         )
         .map_err(|_| AuthError::Internal)?;
     statement
@@ -959,36 +987,55 @@ fn reload_item(
     }
 }
 
+/// An item of a proposal that is to be closed. Nothing moves, so it may be gone
+/// or held by nobody by now; then it is shown as it was recorded.
+fn item_to_close(
+    connection: &Connection,
+    channel_id: &str,
+    stored: &StoredItem,
+) -> Result<ItemSnapshot, AuthError> {
+    match reload_item(connection, channel_id, stored) {
+        Err(AuthError::CoordinatorVacant | AuthError::NotFound) => Ok(ItemSnapshot {
+            kind: stored.kind.clone(),
+            id: stored.id.clone(),
+            revision: stored.revision,
+            holder: None,
+            name: None,
+        }),
+        current => current,
+    }
+}
+
 fn proposal_outgoing(
     connection: &Connection,
     channel_id: &str,
     proposal_id: &str,
 ) -> Result<Option<String>, AuthError> {
+    let mut holders = proposal_holders(connection, channel_id, proposal_id)?;
+    // Several of them cannot consent as one side.
+    Ok(holders.pop().filter(|_| holders.is_empty()))
+}
+
+/// Everyone who held an item when the proposal was made. An override may take
+/// items from several agents.
+fn proposal_holders(
+    connection: &Connection,
+    channel_id: &str,
+    proposal_id: &str,
+) -> Result<Vec<String>, AuthError> {
     // The outgoing side is the holder recorded when the proposal was created.
     // A party that acquires an item later is never treated as its approver.
-    let mut statement = connection
+    connection
         .prepare(
-            "SELECT holder_agent_id FROM proposal_items
-             WHERE channel_id = ?1 AND proposal_id = ?2
-             ORDER BY item_kind, item_id",
+            "SELECT DISTINCT holder_agent_id FROM proposal_items
+             WHERE channel_id = ?1 AND proposal_id = ?2 AND holder_agent_id IS NOT NULL
+             ORDER BY holder_agent_id",
         )
-        .map_err(|_| AuthError::Internal)?;
-    let holders = statement
-        .query_map(params![channel_id, proposal_id], |row| {
-            row.get::<_, Option<String>>(0)
-        })
         .map_err(|_| AuthError::Internal)?
-        .collect::<Result<Vec<Option<String>>, _>>()
-        .map_err(|_| AuthError::Internal)?;
-    let mut holder: Option<String> = None;
-    for current in holders.into_iter().flatten() {
-        match holder.as_deref() {
-            None => holder = Some(current),
-            Some(existing) if existing == current => {}
-            Some(_) => return Ok(None),
-        }
-    }
-    Ok(holder)
+        .query_map(params![channel_id, proposal_id], |row| row.get(0))
+        .map_err(|_| AuthError::Internal)?
+        .collect::<Result<Vec<String>, _>>()
+        .map_err(|_| AuthError::Internal)
 }
 
 fn terminal_state(state: &str) -> Option<&'static str> {
@@ -1110,6 +1157,82 @@ fn agent_account(
         .map_err(|_| AuthError::Internal)
 }
 
+/// The most items one `work_transferred` event names. An agent may leave more
+/// work than one event can hold; then the channel gets several.
+const TRANSFER_EVENT_ITEMS: usize = 500;
+
+/// Say in the channel what a departing agent handed over, or gave back when
+/// there is no successor, and tell everybody it concerns.
+#[allow(clippy::too_many_arguments)]
+fn append_transfers(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    attribution: &events::AttributionSnapshot,
+    from_agent_id: &str,
+    to_agent_id: Option<&str>,
+    work: &[WorkRevisionView],
+    duties: &[DutyRevisionView],
+    coordinator_revision: Option<i64>,
+    reconcile_required: bool,
+    now_text: &str,
+    seqs: &mut Vec<i64>,
+) -> Result<(), AuthError> {
+    let items: Vec<(&str, &str, i64)> = work
+        .iter()
+        .map(|item| (ITEM_WORK, item.work_id.as_str(), item.revision))
+        .chain(
+            duties
+                .iter()
+                .map(|item| (ITEM_DUTY, item.duty_id.as_str(), item.revision)),
+        )
+        .collect();
+    for items in items.chunks(TRANSFER_EVENT_ITEMS) {
+        let payload = json!({
+            "to_agent_id": to_agent_id,
+            "items": items
+                .iter()
+                .map(|(kind, id, revision)| json!({
+                    "kind": kind,
+                    "id": id,
+                    "revision": revision,
+                }))
+                .collect::<Vec<Value>>(),
+            "coordinator_revision": coordinator_revision,
+            "reconcile_required": reconcile_required,
+        })
+        .to_string();
+        let event = append_in_transaction(
+            transaction,
+            channel_id,
+            events::WORK_TRANSFERRED,
+            &payload,
+            Some(attribution),
+            now_text,
+        )
+        .map_err(append_error)?;
+        seqs.push(event.seq);
+        let mut recipients: Vec<String> = to_agent_id.map(str::to_owned).into_iter().collect();
+        recipients.push(from_agent_id.to_owned());
+        for (_, work_id, _) in items.iter().filter(|(kind, _, _)| *kind == ITEM_WORK) {
+            if let Some(sender) = root_sender(transaction, channel_id, work_id)?
+                && !recipients.contains(&sender)
+            {
+                recipients.push(sender);
+            }
+        }
+        for recipient in recipients {
+            insert_work_notice(
+                transaction,
+                channel_id,
+                &event.event_id,
+                &recipient,
+                now_text,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn insert_work_notice(
     transaction: &Transaction<'_>,
     channel_id: &str,
@@ -1215,6 +1338,14 @@ fn commit_transfer(
         }
     }
 
+    require_can_answer(
+        transaction,
+        channel_id,
+        &proposal.target_agent_id,
+        work_ids.iter().map(String::as_str),
+        proposal.handover_ref.as_deref(),
+    )?;
+
     // An external action that may still be running holds the moved work: first
     // promote every abandoned `intent`/`started` effect in each moved thread
     // (the crashed-holder safety net), then refuse the whole bundle while any
@@ -1240,9 +1371,17 @@ fn commit_transfer(
         let updated = transaction
             .execute(
                 "UPDATE work_assignments
-                 SET holder_agent_id = ?1, revision = revision + 1, updated_at = ?2
-                 WHERE channel_id = ?3 AND work_id = ?4 AND revision = ?5",
-                params![target, now_text, channel_id, work_id, expected],
+                 SET holder_agent_id = ?1, revision = revision + 1,
+                     reconcile_required = ?2, updated_at = ?3
+                 WHERE channel_id = ?4 AND work_id = ?5 AND revision = ?6",
+                params![
+                    target,
+                    i64::from(reconcile_required),
+                    now_text,
+                    channel_id,
+                    work_id,
+                    expected
+                ],
             )
             .map_err(|_| AuthError::Internal)?;
         if updated != 1 {
@@ -1339,7 +1478,8 @@ fn commit_transfer(
             "reconcile_required": reconcile_required,
         })
         .to_string();
-        let attribution = sessions::attribution_for(transaction, context, channel_id)?;
+        let attribution =
+            sessions::attribution_as(transaction, context, channel_id, Some(&session.agent_id))?;
         let event = append_in_transaction(
             transaction,
             channel_id,
@@ -1353,10 +1493,10 @@ fn commit_transfer(
         event_id = Some(event.event_id.clone());
 
         let mut recipients = vec![target.clone()];
-        if let Some(outgoing) = proposal_outgoing(transaction, channel_id, &proposal.proposal_id)?
-            && !recipients.contains(&outgoing)
-        {
-            recipients.push(outgoing);
+        for outgoing in proposal_holders(transaction, channel_id, &proposal.proposal_id)? {
+            if !recipients.contains(&outgoing) {
+                recipients.push(outgoing);
+            }
         }
         for work_id in &work_ids {
             if let Some(sender) = root_sender(transaction, channel_id, work_id)?
@@ -1382,6 +1522,7 @@ fn commit_transfer(
             transaction,
             context,
             channel_id,
+            Some(&session.agent_id),
             from,
             &target,
             role_old_revision,
@@ -1413,6 +1554,8 @@ fn commit_transfer(
         agent_id: None,
         successor_agent_id: None,
         coordinator_disposition: None,
+        work_count: None,
+        duty_count: None,
     };
     let result = json!({
         "proposal_id": outcome.proposal_id,
@@ -1429,25 +1572,37 @@ fn commit_transfer(
     if let Some(account) = agent_account(transaction, channel_id, &target)? {
         accounts.push(account);
     }
-    if let Some(outgoing) = proposal_outgoing(transaction, channel_id, &proposal.proposal_id)?
-        && let Some(account) = agent_account(transaction, channel_id, &outgoing)?
-    {
-        accounts.push(account);
+    for outgoing in proposal_holders(transaction, channel_id, &proposal.proposal_id)? {
+        accounts.extend(agent_account(transaction, channel_id, &outgoing)?);
     }
     accounts.sort();
     accounts.dedup();
     for account in accounts {
-        write_receipt(
-            transaction,
-            channel_id,
-            &account,
-            Some(&session.agent_id),
-            &input.operation_id,
-            digest,
-            KIND_TRANSFER,
-            &result,
-            now_text,
-        )?;
+        if account == context.account_id {
+            write_receipt(
+                transaction,
+                channel_id,
+                &account,
+                Some(&session.agent_id),
+                &input.operation_id,
+                digest,
+                KIND_TRANSFER,
+                &result,
+                now_text,
+            )?;
+        } else {
+            write_receipt_if_absent(
+                transaction,
+                channel_id,
+                &account,
+                Some(&session.agent_id),
+                &input.operation_id,
+                digest,
+                KIND_TRANSFER,
+                &result,
+                now_text,
+            )?;
+        }
     }
 
     Ok((outcome, seqs))
@@ -1460,6 +1615,7 @@ fn mark_expired(
     transaction: &Transaction<'_>,
     context: &AuthContext,
     channel_id: &str,
+    actor_agent_id: Option<&str>,
     proposal: &ProposalRow,
     now_text: &str,
 ) -> Result<i64, AuthError> {
@@ -1471,7 +1627,7 @@ fn mark_expired(
             params![now_text, channel_id, proposal.proposal_id],
         )
         .map_err(|_| AuthError::Internal)?;
-    let attribution = sessions::attribution_for(transaction, context, channel_id)?;
+    let attribution = sessions::attribution_as(transaction, context, channel_id, actor_agent_id)?;
     let payload = json!({
         "proposal_id": proposal.proposal_id,
         "state": "expired",
@@ -1491,11 +1647,10 @@ fn mark_expired(
     if target_active(transaction, channel_id, &proposal.target_agent_id)? {
         recipients.push(proposal.target_agent_id.clone());
     }
-    if let Some(outgoing) = proposal_outgoing(transaction, channel_id, &proposal.proposal_id)?
-        && target_active(transaction, channel_id, &outgoing)?
-        && !recipients.contains(&outgoing)
-    {
-        recipients.push(outgoing);
+    for outgoing in proposal_holders(transaction, channel_id, &proposal.proposal_id)? {
+        if !recipients.contains(&outgoing) && target_active(transaction, channel_id, &outgoing)? {
+            recipients.push(outgoing);
+        }
     }
     for recipient in recipients {
         transaction
@@ -1515,6 +1670,43 @@ fn mark_expired(
             .map_err(|_| AuthError::Internal)?;
     }
     Ok(event.seq)
+}
+
+/// End every open transfer when a channel is archived or restored. Consent and
+/// previews were given for the channel as it was; nothing agreed before may be
+/// completed after it reopens. The parties are told, as for any expiry.
+pub(crate) fn close_open_proposals(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+    channel_id: &str,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    let open: Vec<String> = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT proposal_id FROM transfer_proposals
+                 WHERE channel_id = ?1 AND state IN ('pending', 'approved')
+                 ORDER BY created_at, proposal_id",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        statement
+            .query_map(params![channel_id], |row| row.get(0))
+            .map_err(|_| AuthError::Internal)?
+            .collect::<Result<_, _>>()
+            .map_err(|_| AuthError::Internal)?
+    };
+    for proposal_id in open {
+        let proposal = load_proposal(transaction, channel_id, &proposal_id)?;
+        mark_expired(transaction, context, channel_id, None, &proposal, now_text)?;
+    }
+    transaction
+        .execute(
+            "UPDATE transition_previews SET consumed_at = ?2
+             WHERE channel_id = ?1 AND consumed_at IS NULL",
+            params![channel_id, now_text],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(())
 }
 
 fn publish_if_event(
@@ -1661,7 +1853,8 @@ fn leave_scope(
         let mut statement = transaction
             .prepare(
                 "SELECT work_id, revision FROM work_assignments
-                 WHERE channel_id = ?1 AND holder_agent_id = ?2 ORDER BY work_id",
+                 WHERE channel_id = ?1 AND holder_agent_id = ?2 AND holder_agent_id IS NOT NULL
+                 ORDER BY work_id",
             )
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
@@ -1730,6 +1923,13 @@ fn item_ids(items: &[StoredItem], kind: &str) -> Vec<String> {
         .collect()
 }
 
+/// The same IDs in the order the database lists them.
+fn in_order(ids: &[String]) -> Vec<String> {
+    let mut ids = ids.to_vec();
+    ids.sort();
+    ids
+}
+
 /// Resolve the approved transfer proposal a departure completes. A named
 /// successor must be backed by an approved, unexpired proposal whose work and
 /// duty items exactly cover the requested transfer scope; a proposal may also
@@ -1747,17 +1947,18 @@ fn resolve_leave_proposal(
     scope: &LeaveScope,
     now_text: &str,
 ) -> Result<Option<LeaveProposal>, AuthError> {
+    let (requested_work, requested_duty) = (in_order(requested_work), in_order(requested_duty));
     let held_work: Vec<String> = scope.work.iter().map(|item| item.id.clone()).collect();
     let held_duty: Vec<String> = scope.duty.iter().map(|item| item.id.clone()).collect();
     let wanted_work = if requested_work.is_empty() {
         held_work.clone()
     } else {
-        requested_work.to_vec()
+        requested_work.clone()
     };
     let wanted_duty = if requested_duty.is_empty() {
         held_duty.clone()
     } else {
-        requested_duty.to_vec()
+        requested_duty.clone()
     };
 
     let proposal = match proposal_id {
@@ -1834,6 +2035,14 @@ fn resolve_leave_proposal(
     } else if proposal_work != wanted_work || proposal_duty != wanted_duty {
         return Err(AuthError::ConsentRequired);
     }
+
+    require_can_answer(
+        transaction,
+        channel_id,
+        &proposal.target_agent_id,
+        proposal_work.iter().map(String::as_str),
+        proposal.handover_ref.as_deref(),
+    )?;
 
     let mut stale = Vec::new();
     for item in &items {
@@ -1944,6 +2153,7 @@ fn find_matching_leave_proposal(
 #[allow(clippy::too_many_arguments)]
 fn leave_binding_digest(
     channel_id: &str,
+    generation: i64,
     session_id: &str,
     agent_id: &str,
     proposal_id: Option<&str>,
@@ -1959,6 +2169,7 @@ fn leave_binding_digest(
     let mut parts = vec![
         channel_id.to_owned(),
         ACTION_LEAVE.to_owned(),
+        generation.to_string(),
         session_id.to_owned(),
         agent_id.to_owned(),
         proposal_id.unwrap_or_default().to_owned(),
@@ -1980,8 +2191,63 @@ fn leave_binding_digest(
     digest(&refs)
 }
 
-fn leave_preview(
-    connection: &mut Connection,
+/// A receipt's result with the lists that were too long to store in it. Such a
+/// receipt names the events that hold them. An event that retention has since
+/// removed leaves its items out.
+pub(crate) fn whole_result(
+    connection: &Connection,
+    channel_id: &str,
+    result_json: &str,
+) -> Result<Value, AuthError> {
+    let mut result: Value = serde_json::from_str(result_json).map_err(|_| AuthError::Internal)?;
+    let event = |seq: i64| -> Result<Value, AuthError> {
+        let payload: Option<String> = connection
+            .query_row(
+                "SELECT payload FROM events WHERE channel_id = ?1 AND seq = ?2",
+                params![channel_id, seq],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| AuthError::Internal)?;
+        Ok(payload
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default())
+    };
+    let Some(fields) = result.as_object_mut() else {
+        return Ok(result);
+    };
+    if let Some(seq) = fields.remove("agents_event").and_then(|seq| seq.as_i64()) {
+        let agents = event(seq)?["agent_ids"].take();
+        if agents.is_array() {
+            result["revoked_agents"] = agents;
+        }
+        return Ok(result);
+    }
+    if let Some(Value::Array(seqs)) = fields.remove("revision_events") {
+        let (mut work, mut duties) = (Vec::new(), Vec::new());
+        for seq in seqs.iter().filter_map(Value::as_i64) {
+            for item in event(seq)?["items"].as_array().into_iter().flatten() {
+                let (id, revision) = (&item["id"], &item["revision"]);
+                if item["kind"] == ITEM_WORK {
+                    work.push(json!({ "work_id": id, "revision": revision }));
+                } else {
+                    duties.push(json!({ "duty_id": id, "revision": revision }));
+                }
+            }
+        }
+        work.truncate(MAX_LISTED_ITEMS);
+        duties.truncate(MAX_LISTED_ITEMS);
+        result["revisions"]["work"] = work.into();
+        result["revisions"]["duties"] = duties.into();
+    }
+    Ok(result)
+}
+
+/// Stateless read-only voluntary departure preview (F-037, ARCH50-003).
+/// Runs on a pooled WAL reader inside an `unchecked_transaction()` snapshot so
+/// leave previews never queue behind or contend with the single SQLite writer.
+pub fn leave_preview(
+    connection: &Connection,
     context: &AuthContext,
     input: &PreviewInput,
     now: SystemTime,
@@ -1989,7 +2255,7 @@ fn leave_preview(
     validate_preview_input(input)?;
     let now_text = rfc3339_utc(now);
     let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unchecked_transaction()
         .map_err(|_| AuthError::Internal)?;
     require_active_member(&transaction, context)?;
     let channel = resolve_open_channel(&transaction, context, &input.channel_id)?;
@@ -1997,8 +2263,13 @@ fn leave_preview(
         .session_id
         .as_deref()
         .ok_or(AuthError::InvalidPayload)?;
-    let session =
-        coordination::open_session_strict(&transaction, context, &channel.channel_id, session_id)?;
+    let session = coordination::open_session_strict(
+        &transaction,
+        context,
+        &channel.channel_id,
+        session_id,
+        now,
+    )?;
     let agent_id = session.agent_id.clone();
     let scope = leave_scope(&transaction, &channel.channel_id, &agent_id)?;
     let resolved = resolve_leave_proposal(
@@ -2034,6 +2305,8 @@ fn leave_preview(
         )
         .collect();
     will_be_unassigned.sort();
+    let unassigned_count = will_be_unassigned.len() as i64;
+    will_be_unassigned.truncate(MAX_LISTED_ITEMS);
 
     let coordinator = scope.coordinator.as_ref().map(|item| {
         let transfer = proposal.is_some_and(|value| value.proposal.include_coordinator);
@@ -2064,6 +2337,7 @@ fn leave_preview(
 
     let binding = leave_binding_digest(
         &channel.channel_id,
+        channel.generation,
         session_id,
         &agent_id,
         proposal.map(|value| value.proposal.proposal_id.as_str()),
@@ -2079,6 +2353,7 @@ fn leave_preview(
         .work
         .iter()
         .chain(scope.duty.iter())
+        .take(MAX_LISTED_ITEMS)
         .chain(scope.coordinator.iter())
         .map(|item| PreviewItem {
             kind: item.kind.clone(),
@@ -2109,6 +2384,7 @@ fn leave_preview(
         },
         agent_id: Some(agent_id),
         will_be_unassigned: Some(will_be_unassigned),
+        unassigned_count: Some(unassigned_count),
         coordinator,
         proposal_id: proposal.map(|value| value.proposal.proposal_id.clone()),
     };
@@ -2199,6 +2475,7 @@ fn commit_leave(
     }
     let binding = leave_binding_digest(
         channel_id,
+        channel.generation,
         input.session_id.as_deref().unwrap_or_default(),
         agent_id,
         proposal.map(|value| value.proposal.proposal_id.as_str()),
@@ -2238,6 +2515,14 @@ fn commit_leave(
             });
         }
     }
+    if let Some((effect_id, effect_ref)) =
+        claims::unreconciled_effect_of_agent(transaction, channel_id, agent_id)?
+    {
+        return Err(AuthError::EffectUncertain {
+            effect_id,
+            effect_ref,
+        });
+    }
 
     let reconcile_required = proposal
         .and_then(|value| value.proposal.override_id.as_deref())
@@ -2267,7 +2552,10 @@ fn commit_leave(
                 .execute(
                     "INSERT INTO proposal_approvals
                      (channel_id, proposal_id, side, agent_id, account_id, kind, approved_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'self', ?6)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'self', ?6)
+                         ON CONFLICT(channel_id, proposal_id, side) DO UPDATE SET
+                             agent_id = excluded.agent_id, account_id = excluded.account_id,
+                             kind = excluded.kind, approved_at = excluded.approved_at",
                     params![
                         channel_id,
                         value.proposal.proposal_id,
@@ -2301,9 +2589,17 @@ fn commit_leave(
             let updated = transaction
                 .execute(
                     "UPDATE work_assignments
-                     SET holder_agent_id = ?1, revision = revision + 1, updated_at = ?2
-                     WHERE channel_id = ?3 AND work_id = ?4 AND revision = ?5",
-                    params![target, now_text, channel_id, work_id, expected],
+                     SET holder_agent_id = ?1, revision = revision + 1,
+                         reconcile_required = ?2, updated_at = ?3
+                     WHERE channel_id = ?4 AND work_id = ?5 AND revision = ?6",
+                    params![
+                        target,
+                        i64::from(reconcile_required),
+                        now_text,
+                        channel_id,
+                        work_id,
+                        expected
+                    ],
                 )
                 .map_err(|_| AuthError::Internal)?;
             if updated != 1 {
@@ -2435,115 +2731,55 @@ fn commit_leave(
     }
 
     let mut seqs = Vec::new();
-    let attribution = sessions::attribution_for(transaction, context, channel_id)?;
-    if !transferred_work.is_empty() || !transferred_duty.is_empty() {
-        let items: Vec<Value> = work_transfer_revisions
-            .iter()
-            .map(|item| {
-                json!({
-                    "kind": ITEM_WORK,
-                    "id": item.work_id,
-                    "revision": item.revision,
-                })
-            })
-            .chain(duty_transfer_revisions.iter().map(|item| {
-                json!({
-                    "kind": ITEM_DUTY,
-                    "id": item.duty_id,
-                    "revision": item.revision,
-                })
-            }))
-            .collect();
-        let payload = json!({
-            "to_agent_id": successor,
-            "items": items,
-            "coordinator_revision": coordinator_revision.as_ref().map(|value| value.revision),
-            "reconcile_required": reconcile_required,
-        })
-        .to_string();
-        let event = append_in_transaction(
-            transaction,
-            channel_id,
-            events::WORK_TRANSFERRED,
-            &payload,
-            Some(&attribution),
-            now_text,
-        )
-        .map_err(append_error)?;
-        seqs.push(event.seq);
-        let mut recipients: Vec<String> = successor.iter().cloned().collect();
-        recipients.push(agent_id.to_owned());
-        for work_id in &transferred_work_ids {
-            if let Some(sender) = root_sender(transaction, channel_id, work_id)?
-                && !recipients.iter().any(|id| id == &sender)
-            {
-                recipients.push(sender);
-            }
-        }
-        for recipient in recipients {
-            insert_work_notice(
-                transaction,
-                channel_id,
-                &event.event_id,
-                &recipient,
-                now_text,
-            )?;
+    let attribution = sessions::attribution_as(transaction, context, channel_id, Some(agent_id))?;
+    let role_revision = coordinator_revision.as_ref().map(|value| value.revision);
+    append_transfers(
+        transaction,
+        channel_id,
+        &attribution,
+        agent_id,
+        successor.as_deref(),
+        &work_transfer_revisions,
+        &duty_transfer_revisions,
+        role_revision,
+        reconcile_required,
+        now_text,
+        &mut seqs,
+    )?;
+    // Nobody has checked the work that this agent took over and did not finish.
+    // Whoever takes it next still has to.
+    let mut unchecked = Vec::new();
+    let mut checked = Vec::new();
+    for item in work_unassign_revisions.iter().cloned() {
+        // This return advanced the revision by one.
+        let moved_before = item.revision > crate::server::work::INITIAL_REVISION + 1;
+        if moved_before && reconcile_required_for_work(transaction, channel_id, &item.work_id)? {
+            unchecked.push(item);
+        } else {
+            checked.push(item);
         }
     }
-    if !unassigned_work.is_empty() || !unassigned_duty.is_empty() {
-        let items: Vec<Value> = work_unassign_revisions
-            .iter()
-            .map(|item| {
-                json!({
-                    "kind": ITEM_WORK,
-                    "id": item.work_id,
-                    "revision": item.revision,
-                })
-            })
-            .chain(duty_unassign_revisions.iter().map(|item| {
-                json!({
-                    "kind": ITEM_DUTY,
-                    "id": item.duty_id,
-                    "revision": item.revision,
-                })
-            }))
-            .collect();
-        let payload = json!({
-            "to_agent_id": Value::Null,
-            "items": items,
-            "coordinator_revision": coordinator_revision.as_ref().map(|value| value.revision),
-            "reconcile_required": false,
-        })
-        .to_string();
-        let event = append_in_transaction(
+    let no_duties: &[DutyRevisionView] = &[];
+    for (returned, duties, reconcile_required) in [
+        (&unchecked, no_duties, true),
+        (&checked, duty_unassign_revisions.as_slice(), false),
+    ] {
+        append_transfers(
             transaction,
             channel_id,
-            events::WORK_TRANSFERRED,
-            &payload,
-            Some(&attribution),
+            &attribution,
+            agent_id,
+            None,
+            returned,
+            duties,
+            role_revision,
+            reconcile_required,
             now_text,
-        )
-        .map_err(append_error)?;
-        seqs.push(event.seq);
-        let mut recipients = vec![agent_id.to_owned()];
-        for work_id in unassigned_work.iter().map(|(id, _)| id) {
-            if let Some(sender) = root_sender(transaction, channel_id, work_id)?
-                && !recipients.iter().any(|id| id == &sender)
-            {
-                recipients.push(sender);
-            }
-        }
-        for recipient in recipients {
-            insert_work_notice(
-                transaction,
-                channel_id,
-                &event.event_id,
-                &recipient,
-                now_text,
-            )?;
-        }
+            &mut seqs,
+        )?;
     }
 
+    let transfer_events = seqs.len();
     if let Some(disposition) = coordinator_disposition.as_deref()
         && let Some(revision) = coordinator_revision.as_ref()
     {
@@ -2552,6 +2788,7 @@ fn commit_leave(
                 transaction,
                 context,
                 channel_id,
+                Some(agent_id),
                 agent_id,
                 successor.as_deref().ok_or(AuthError::Internal)?,
                 role_old_revision,
@@ -2563,6 +2800,7 @@ fn commit_leave(
                 transaction,
                 context,
                 channel_id,
+                Some(agent_id),
                 agent_id,
                 role_old_revision,
                 revision.revision,
@@ -2612,6 +2850,7 @@ fn commit_leave(
         )
         .map_err(|_| AuthError::Internal)?;
 
+    let transfer_seqs = seqs[..transfer_events].to_vec();
     let member_payload = json!({
         "agent_id": agent_id,
         "successor_agent_id": successor,
@@ -2673,8 +2912,8 @@ fn commit_leave(
         approvals: None,
         expires_at: None,
         revisions: Some(TransferRevisions {
-            work: work_revisions,
-            duties: duty_revisions,
+            work: work_revisions.into_iter().take(MAX_LISTED_ITEMS).collect(),
+            duties: duty_revisions.into_iter().take(MAX_LISTED_ITEMS).collect(),
             coordinator: coordinator_revision,
         }),
         event_id: Some(member_event.event_id.clone()),
@@ -2683,8 +2922,10 @@ fn commit_leave(
         agent_id: Some(agent_id.to_owned()),
         successor_agent_id: successor.clone(),
         coordinator_disposition: coordinator_disposition.clone(),
+        work_count: Some(scope.work.len() as i64),
+        duty_count: Some(scope.duty.len() as i64),
     };
-    let result = json!({
+    let mut result = json!({
         "proposal_id": outcome.proposal_id,
         "state": outcome.state,
         "preview_id": outcome.preview_id,
@@ -2699,6 +2940,13 @@ fn commit_leave(
         "coordinator_cleared": coordinator_disposition.as_deref() == Some("vacant"),
         "coordinator_transferred": coordinator_disposition.as_deref() == Some("transfer"),
     });
+    if scope.work.len() + scope.duty.len() > MAX_RECEIPT_ITEMS {
+        // A long list does not fit in a receipt. The events of this departure
+        // hold it, so the receipt names them and a retry reads it back.
+        result["revisions"]["work"] = json!([]);
+        result["revisions"]["duties"] = json!([]);
+        result["revision_events"] = json!(transfer_seqs);
+    }
     write_receipt(
         transaction,
         channel_id,
@@ -2745,15 +2993,24 @@ pub fn preview(
             .session_id
             .as_deref()
             .ok_or(AuthError::InvalidPayload)?;
-        Some(open_session_lenient(&transaction, context, &channel.channel_id, session_id)?.agent_id)
+        Some(
+            open_session_lenient(&transaction, context, &channel.channel_id, session_id, now)?
+                .agent_id,
+        )
     } else {
         let session_id = input
             .session_id
             .as_deref()
             .ok_or(AuthError::InvalidPayload)?;
         Some(
-            coordination::open_session(&transaction, context, &channel.channel_id, session_id)?
-                .agent_id,
+            coordination::open_session(
+                &transaction,
+                context,
+                &channel.channel_id,
+                session_id,
+                now,
+            )?
+            .agent_id,
         )
     };
 
@@ -2781,6 +3038,7 @@ pub fn preview(
                 &transaction,
                 context,
                 &channel.channel_id,
+                actor_agent.as_deref(),
                 &proposal,
                 &now_text,
             )?);
@@ -2825,7 +3083,11 @@ pub fn preview(
         let stored = load_proposal_items(&transaction, &channel.channel_id, &proposal.proposal_id)?;
         let mut items = Vec::with_capacity(stored.len());
         for item in stored {
-            let current = reload_item(&transaction, &channel.channel_id, &item)?;
+            let current = if input.action == ACTION_ACCEPT {
+                reload_item(&transaction, &channel.channel_id, &item)?
+            } else {
+                item_to_close(&transaction, &channel.channel_id, &item)?
+            };
             // Accepting binds to the exact scope and revisions the proposal
             // recorded. Decline and cancel may still close a drifted proposal.
             if input.action == ACTION_ACCEPT && current.revision != item.revision {
@@ -2904,6 +3166,17 @@ pub fn preview(
         .filter(|item| item.kind == ITEM_WORK)
         .map(|item| item.id.clone())
         .collect();
+    if !matches!(input.action.as_str(), ACTION_DECLINE | ACTION_CANCEL)
+        && let Some(target) = target_agent_id.as_deref()
+    {
+        require_can_answer(
+            &transaction,
+            &channel.channel_id,
+            target,
+            work_ids.iter().map(String::as_str),
+            handover_ref.as_deref(),
+        )?;
+    }
     let handover_ok = match handover_ref.as_deref() {
         Some(reference) => {
             is_committed_status(&transaction, &channel.channel_id, reference, &work_ids)?
@@ -2994,6 +3267,7 @@ pub fn preview(
         },
         agent_id: None,
         will_be_unassigned: None,
+        unassigned_count: None,
         coordinator: None,
         proposal_id: None,
     };
@@ -3046,9 +3320,11 @@ pub fn apply(
             &context.account_id,
             &input.operation_id,
             &expected_digest,
+            APPLIED_KINDS,
         )? {
+            let result = whole_result(&transaction, &input.channel_id, &result_json)?;
             let mut outcome: ApplyOutcome =
-                serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
+                serde_json::from_value(result).map_err(|_| AuthError::Internal)?;
             outcome.replayed = true;
             transaction.commit().map_err(|_| AuthError::Internal)?;
             return Ok(outcome);
@@ -3061,11 +3337,17 @@ pub fn apply(
         .as_deref()
         .ok_or(AuthError::InvalidPayload)?;
     let session = if input.action == ACTION_ACCEPT {
-        open_session_lenient(&transaction, context, &channel.channel_id, session_id)?
+        open_session_lenient(&transaction, context, &channel.channel_id, session_id, now)?
     } else if input.action == ACTION_LEAVE {
-        coordination::open_session_strict(&transaction, context, &channel.channel_id, session_id)?
+        coordination::open_session_strict(
+            &transaction,
+            context,
+            &channel.channel_id,
+            session_id,
+            now,
+        )?
     } else {
-        coordination::open_session(&transaction, context, &channel.channel_id, session_id)?
+        coordination::open_session(&transaction, context, &channel.channel_id, session_id, now)?
     };
 
     if let Some(result_json) = stored_receipt(
@@ -3074,6 +3356,7 @@ pub fn apply(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        APPLIED_KINDS,
     )? {
         let mut outcome: ApplyOutcome =
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
@@ -3098,6 +3381,7 @@ pub fn apply(
                     &transaction,
                     context,
                     &channel.channel_id,
+                    Some(&session.agent_id),
                     &proposal,
                     &now_text,
                 )?;
@@ -3157,7 +3441,12 @@ pub fn apply(
     // and holder, so a scope that drifted after the accept preview is reported
     // as `stale_revision` with the item IDs (F-036). Offer, request, decline and
     // cancel keep the F-035 preview snapshot rule.
-    if input.action != ACTION_ACCEPT {
+    if matches!(input.action.as_str(), ACTION_DECLINE | ACTION_CANCEL) {
+        // The proposal decides here, not what became of its items since.
+        for item in &stored {
+            items.push(item_to_close(&transaction, &channel.channel_id, item)?);
+        }
+    } else if input.action != ACTION_ACCEPT {
         for item in &stored {
             let current = reload_item(&transaction, &channel.channel_id, item)?;
             if current.revision != item.revision {
@@ -3195,6 +3484,16 @@ pub fn apply(
                         reason: "revision_changed",
                     })?;
             }
+            require_can_answer(
+                &transaction,
+                &channel.channel_id,
+                &target,
+                items
+                    .iter()
+                    .filter(|item| item.kind == ITEM_WORK)
+                    .map(|item| item.id.as_str()),
+                preview.handover_ref.as_deref(),
+            )?;
             let proposal_id = Uuid::new_v4().to_string();
             let expires_at = rfc3339_utc(
                 UNIX_EPOCH
@@ -3282,6 +3581,8 @@ pub fn apply(
                 agent_id: None,
                 successor_agent_id: None,
                 coordinator_disposition: None,
+                work_count: None,
+                duty_count: None,
             };
             write_receipt(
                 &transaction,
@@ -3318,6 +3619,7 @@ pub fn apply(
                     &transaction,
                     context,
                     &channel.channel_id,
+                    Some(&session.agent_id),
                     &proposal,
                     &now_text,
                 )?;
@@ -3355,7 +3657,10 @@ pub fn apply(
                     .execute(
                         "INSERT INTO proposal_approvals
                          (channel_id, proposal_id, side, agent_id, account_id, kind, approved_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 'self', ?6)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'self', ?6)
+                         ON CONFLICT(channel_id, proposal_id, side) DO UPDATE SET
+                             agent_id = excluded.agent_id, account_id = excluded.account_id,
+                             kind = excluded.kind, approved_at = excluded.approved_at",
                         params![
                             channel.channel_id,
                             proposal.proposal_id,
@@ -3441,6 +3746,8 @@ pub fn apply(
                 agent_id: None,
                 successor_agent_id: None,
                 coordinator_disposition: None,
+                work_count: None,
+                duty_count: None,
             };
             write_receipt(
                 &transaction,
@@ -3478,6 +3785,7 @@ pub fn apply(
                     &transaction,
                     context,
                     &channel.channel_id,
+                    Some(&session.agent_id),
                     &proposal,
                     &now_text,
                 )?;
@@ -3535,6 +3843,8 @@ pub fn apply(
                 agent_id: None,
                 successor_agent_id: None,
                 coordinator_disposition: None,
+                work_count: None,
+                duty_count: None,
             };
             write_receipt(
                 &transaction,
@@ -3588,6 +3898,7 @@ pub fn override_proposal(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        &[KIND_OVERRIDE],
     )? {
         let mut outcome: OverrideOutcome =
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
@@ -3638,6 +3949,16 @@ pub fn override_proposal(
         return Err(AuthError::ConfirmationRequired);
     }
 
+    require_can_answer(
+        &transaction,
+        &channel.channel_id,
+        &target,
+        items
+            .iter()
+            .filter(|item| item.kind == ITEM_WORK)
+            .map(|item| item.id.as_str()),
+        preview.handover_ref.as_deref(),
+    )?;
     let override_id = Uuid::new_v4().to_string();
     let proposal_id = Uuid::new_v4().to_string();
     let expires_at = rfc3339_utc(
@@ -3786,39 +4107,41 @@ pub fn override_proposal(
 /// The bounded read additions for `GET .../coordination`. Returns the pending
 /// proposals, active duties, per-work `reconcile_required` and proposal
 /// permissions without any reason, handover body or free text.
-/// The latest synthetic or committed `work_transferred` event for one work item
-/// decides whether the successor must reconcile before acting (S6-R8). The
-/// lookup is exact per work item and bounded by the caller's assignment page,
-/// so an old transfer is never hidden by a fixed event window.
+/// Whether the successor must reconcile before acting on one work item
+/// (S6-R8), read in O(1) directly from `work_assignments.reconcile_required`
+/// without scanning append-only `work_transferred` event payloads (ARCH51-002).
+const RECONCILE_REQUIRED_SQL: &str = "SELECT reconcile_required FROM work_assignments
+     WHERE channel_id = ?1 AND work_id = ?2";
+
 pub(crate) fn reconcile_required_for_work(
     connection: &Connection,
     channel_id: &str,
     work_id: &str,
 ) -> Result<bool, AuthError> {
-    let payload: Option<String> = connection
+    let required: Option<i64> = connection
         .query_row(
-            "SELECT payload FROM events
-             WHERE channel_id = ?1 AND kind = ?2
-               AND payload LIKE '%\"' || ?3 || '\"%'
-             ORDER BY seq DESC LIMIT 1",
-            params![channel_id, events::WORK_TRANSFERRED, work_id],
+            RECONCILE_REQUIRED_SQL,
+            params![channel_id, work_id],
             |row| row.get(0),
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    Ok(payload
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|payload| payload.get("reconcile_required").and_then(Value::as_bool))
-        .unwrap_or(false))
+    Ok(required == Some(1))
 }
 
+/// How long the coordination view lists a proposal after it ran out.
+const EXPIRED_SHOWN: std::time::Duration = std::time::Duration::from_secs(86_400);
+
+/// The duties and open proposals of a channel for its coordination view, and how
+/// many proposals did not fit.
 pub(crate) fn read_state(
     connection: &Connection,
     channel_id: &str,
-    caller_agent: Option<&str>,
+    caller_agents: &[String],
     now: SystemTime,
-) -> Result<Value, AuthError> {
+) -> Result<(Value, i64), AuthError> {
     let now_text = rfc3339_utc(now);
+    let own = json!(caller_agents).to_string();
 
     let mut duties = Vec::new();
     {
@@ -3826,11 +4149,14 @@ pub(crate) fn read_state(
             .prepare(
                 "SELECT duty_id, name, holder_agent_id, revision FROM named_duties
                  WHERE channel_id = ?1 AND state = 'active'
-                 ORDER BY name_key, duty_id LIMIT 50",
+                 -- The caller's own come first.
+                 ORDER BY holder_agent_id IS NULL
+                              OR holder_agent_id NOT IN (SELECT value FROM json_each(?2)),
+                          name_key, duty_id LIMIT 50",
             )
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![channel_id], |row| {
+            .query_map(params![channel_id, own], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -3852,21 +4178,49 @@ pub(crate) fn read_state(
 
     let mut proposals = Vec::new();
     let mut can_accept = false;
+    let mut total = 0;
+    // One that ran out is shown for a day, so that nobody wonders where it went.
+    let shown_since = rfc3339_utc(now - EXPIRED_SHOWN);
     {
         let mut statement = connection
             .prepare(
                 "SELECT p.proposal_id, p.action, p.target_agent_id, p.include_coordinator,
                         p.state, p.expires_at, p.handover_ref, p.override_id,
                         (SELECT count(*) FROM proposal_items i
-                         WHERE i.channel_id = p.channel_id AND i.proposal_id = p.proposal_id)
+                         WHERE i.channel_id = p.channel_id AND i.proposal_id = p.proposal_id),
+                        count(*) OVER ()
                  FROM transfer_proposals p
                  WHERE p.channel_id = ?1
                    AND p.state IN ('pending', 'approved', 'expired')
-                 ORDER BY p.created_at DESC, p.proposal_id LIMIT 20",
+                   AND p.expires_at > ?4
+                 -- What waits for the caller, what is the caller's, what is
+                 -- still open, and then what ran out.
+                 ORDER BY CASE
+                     WHEN p.state = 'expired' OR p.expires_at <= ?2 THEN 3
+                     WHEN (p.target_agent_id IN (SELECT value FROM json_each(?3))
+                           AND NOT EXISTS(
+                               SELECT 1 FROM proposal_approvals a
+                               WHERE a.channel_id = p.channel_id
+                                 AND a.proposal_id = p.proposal_id AND a.side = 'incoming'))
+                       OR (EXISTS(
+                               SELECT 1 FROM proposal_items i
+                               WHERE i.channel_id = p.channel_id
+                                 AND i.proposal_id = p.proposal_id
+                                 AND i.holder_agent_id IN (SELECT value FROM json_each(?3)))
+                           AND NOT EXISTS(
+                               SELECT 1 FROM proposal_approvals a
+                               WHERE a.channel_id = p.channel_id
+                                 AND a.proposal_id = p.proposal_id AND a.side = 'outgoing'))
+                         THEN 0
+                     WHEN p.target_agent_id IN (SELECT value FROM json_each(?3))
+                       OR p.created_by_agent_id IN (SELECT value FROM json_each(?3)) THEN 1
+                     ELSE 2 END,
+                     p.created_at DESC, p.proposal_id LIMIT 20",
             )
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![channel_id], |row| {
+            .query_map(params![channel_id, now_text, own, shown_since], |row| {
+                total = row.get(9)?;
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -3924,21 +4278,17 @@ pub(crate) fn read_state(
                 derived.as_str(),
                 "expired" | "declined" | "cancelled" | "committed" | "superseded"
             );
-            let caller_side = caller_agent.and_then(|caller| {
-                if caller == target_agent_id {
-                    Some(SIDE_INCOMING)
-                } else if outgoing.as_deref() == Some(caller) {
-                    Some(SIDE_OUTGOING)
-                } else {
-                    None
-                }
+            // One account may stand on both sides with different agents.
+            let answers = [
+                (SIDE_INCOMING, Some(&target_agent_id)),
+                (SIDE_OUTGOING, outgoing.as_ref()),
+            ]
+            .into_iter()
+            .any(|(side, agent)| {
+                agent.is_some_and(|agent| caller_agents.contains(agent))
+                    && !approved.iter().any(|existing| existing == side)
             });
-            if live
-                && let Some(side) = caller_side
-                && !approved.iter().any(|existing| existing == side)
-            {
-                can_accept = true;
-            }
+            can_accept |= live && answers;
             proposals.push(json!({
                 "proposal_id": proposal_id,
                 "action": action,
@@ -3955,14 +4305,16 @@ pub(crate) fn read_state(
         }
     }
 
-    Ok(json!({
+    let omitted = total - proposals.len() as i64;
+    let state = json!({
         "pending_proposals": proposals,
         "duties": duties,
         "permissions": {
-            "can_offer": caller_agent.is_some(),
+            "can_offer": !caller_agents.is_empty(),
             "can_accept": can_accept,
         },
-    }))
+    });
+    Ok((state, omitted))
 }
 
 #[cfg(test)]
@@ -4123,6 +4475,7 @@ mod tests {
             connection,
             &admin,
             &CreateChannelInput {
+                join_existing: false,
                 name: "infra".to_owned(),
                 display_name: None,
                 visibility: ChannelVisibility::Private,
@@ -4319,8 +4672,6 @@ mod tests {
             action: action.to_owned(),
             session_id: Some(fixture.member_session.session_id.clone()),
             proposal_id: proposal_id.map(str::to_owned),
-            lease_id: None,
-            fencing: None,
             successor_agent_id: None,
             work_ids: Vec::new(),
             duty_ids: Vec::new(),
@@ -4486,6 +4837,16 @@ mod tests {
         assert_eq!(proposals, 0);
     }
 
+    /// As if the session had sent its heartbeats all along.
+    fn heard_until(connection: &Connection, session_id: &str, now: SystemTime) {
+        connection
+            .execute(
+                "UPDATE agent_sessions SET last_seen = ?1 WHERE session_id = ?2",
+                params![rfc3339_utc(now), session_id],
+            )
+            .expect("heartbeats");
+    }
+
     #[test]
     fn an_expired_preview_is_refused_without_a_write() {
         let mut connection = migrated_connection();
@@ -4508,11 +4869,14 @@ mod tests {
             None,
         )
         .expect("preview");
+        let later = FixedClock::at(T0 + 20 + PREVIEW_SECONDS + 1).now();
+        let session = &fixture.member_session.session_id;
+        heard_until(&connection, session, later);
         let error = apply(
             &mut connection,
             &fixture.member,
             &apply_input(&fixture, ACTION_REQUEST, &preview.preview_id, None),
-            FixedClock::at(T0 + 20 + PREVIEW_SECONDS + 1).now(),
+            later,
             None,
         )
         .expect_err("expired");
@@ -5134,6 +5498,79 @@ mod tests {
         );
     }
 
+    /// Whoever has to answer finds the proposal, however many came after it.
+    #[test]
+    fn a_proposal_that_waits_for_the_caller_is_listed_first() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let add = |target: &str, state: &str, created: u64, expires: u64| {
+            let id = Uuid::new_v4().to_string();
+            connection
+                .execute(
+                    "INSERT INTO transfer_proposals
+                     (channel_id, proposal_id, action, created_by_agent_id,
+                      created_by_account_id, target_agent_id, include_coordinator, state,
+                      created_at, expires_at)
+                     VALUES (?1, ?2, 'offer', ?3, ?4, ?5, 1, ?6, ?7, ?8)",
+                    params![
+                        fixture.channel_id,
+                        id,
+                        fixture.admin_agent,
+                        fixture.admin.account_id,
+                        target,
+                        state,
+                        rfc3339_utc(FixedClock::at(created).now()),
+                        rfc3339_utc(FixedClock::at(expires).now()),
+                    ],
+                )
+                .expect("proposal");
+            id
+        };
+        let day = 86_400;
+        let now = T0 + 10 * day;
+        let waiting = add(&fixture.member_agent, "pending", now - 50, now + 100);
+        for index in 0..25 {
+            add(&fixture.admin_agent, "pending", now - 40 + index, now + 100);
+            add(&fixture.member_agent, "expired", T0 + index, T0 + day);
+        }
+        add(&fixture.member_agent, "expired", now - 60, now - 10);
+        let read = |agents: &[String]| {
+            read_state(
+                &connection,
+                &fixture.channel_id,
+                agents,
+                FixedClock::at(now).now(),
+            )
+            .expect("read")
+        };
+        let (view, omitted) = read(std::slice::from_ref(&fixture.member_agent));
+        assert_eq!(view["pending_proposals"][0]["proposal_id"], waiting);
+        assert_eq!(view["permissions"]["can_accept"], true);
+        assert_eq!(view["pending_proposals"].as_array().map(Vec::len), Some(20));
+        // 26 are open, one ran out today, and the old ones are history.
+        assert_eq!(omitted, 7);
+
+        for index in 0..60 {
+            connection
+                .execute(
+                    "INSERT INTO named_duties
+                     (channel_id, duty_id, name, name_key, holder_agent_id, revision, state,
+                      created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?3, ?4, 1, 'active',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    params![
+                        fixture.channel_id,
+                        Uuid::new_v4().to_string(),
+                        format!("duty-{index:02}"),
+                        (index == 59).then_some(&fixture.member_agent),
+                    ],
+                )
+                .expect("duty");
+        }
+        let (view, _) = read(std::slice::from_ref(&fixture.member_agent));
+        assert_eq!(view["duties"][0]["name"], "duty-59");
+    }
+
     #[test]
     fn an_expired_proposal_reads_expired_without_a_write_and_is_marked_on_touch() {
         let mut connection = migrated_connection();
@@ -5188,6 +5625,8 @@ mod tests {
             )
             .expect("state");
         assert_eq!(stored, "pending", "a read never writes");
+        let session = &fixture.member_session.session_id;
+        heard_until(&connection, session, later.now());
         let events_before: i64 = connection
             .query_row(
                 "SELECT count(*) FROM events WHERE channel_id = ?1",
@@ -5972,6 +6411,13 @@ mod tests {
         )
         .expect("proposal");
         // A synthetic F-036 transfer event marks the work for reconciliation.
+        // A transfer always advances the revision and persists reconcile_required.
+        connection
+            .execute(
+                "UPDATE work_assignments SET revision = 2, reconcile_required = 1",
+                [],
+            )
+            .expect("revision");
         let event_connection = connection.transaction().expect("transaction");
         append_in_transaction(
             &event_connection,
@@ -6010,5 +6456,814 @@ mod tests {
         );
         assert_eq!(view["permissions"]["can_offer"].as_bool(), Some(true));
         assert_eq!(view["permissions"]["can_accept"].as_bool(), Some(false));
+    }
+
+    /// Preview and apply one step as one party.
+    fn step(
+        connection: &mut Connection,
+        fixture: &Fixture,
+        who: (&AuthContext, &SessionRecord),
+        input: &PreviewInput,
+    ) -> Result<ApplyOutcome, AuthError> {
+        let (context, session) = who;
+        let session_id = Some(session.session_id.clone());
+        let input = PreviewInput {
+            session_id: session_id.clone(),
+            ..input.clone()
+        };
+        let now = FixedClock::at(T0 + 20).now();
+        let shown = make_preview(connection, context, &input, now, None)?;
+        let proposal = input.proposal_id.as_deref();
+        let apply_as = ApplyInput {
+            session_id,
+            ..apply_input(fixture, &input.action, &shown.preview_id, proposal)
+        };
+        apply(connection, context, &apply_as, now, None)
+    }
+
+    fn respond(fixture: &Fixture, action: &str, proposal_id: &str) -> PreviewInput {
+        PreviewInput {
+            proposal_id: Some(proposal_id.to_owned()),
+            ..preview_input(fixture, action, None, vec![], vec![], false, None)
+        }
+    }
+
+    /// The third agent asks for the member's work, which the member may give.
+    fn asked(connection: &mut Connection, fixture: &Fixture, work_id: &str) -> String {
+        let handover = status_message(connection, fixture);
+        let work = vec![work_id];
+        let target = Some(fixture.third_agent.as_str());
+        let input = preview_input(
+            fixture,
+            ACTION_REQUEST,
+            target,
+            work,
+            vec![],
+            false,
+            Some(&handover),
+        );
+        let asking = (&fixture.third, &fixture.third_session);
+        step(connection, fixture, asking, &input)
+            .expect("request")
+            .proposal_id
+            .expect("proposal")
+    }
+
+    fn holder_of(connection: &Connection, work_id: &str) -> Option<String> {
+        connection
+            .query_row(
+                "SELECT holder_agent_id FROM work_assignments WHERE work_id = ?1",
+                params![work_id],
+                |row| row.get(0),
+            )
+            .expect("holder")
+    }
+
+    #[test]
+    fn consent_ends_with_the_person_who_gave_it() {
+        for change in [
+            "UPDATE org_memberships SET state = 'removed' WHERE account_id = ?1",
+            "UPDATE channel_agents SET account_id =
+                 (SELECT account_id FROM accounts WHERE username = 'alex') WHERE account_id = ?1",
+        ] {
+            let mut connection = migrated_connection();
+            let fixture = fixture(&mut connection);
+            let work_id = question(&mut connection, &fixture, Some(&fixture.member_agent));
+            let proposal_id = asked(&mut connection, &fixture, &work_id);
+            let (sql, asker) = (change, &fixture.third.account_id);
+            connection.execute(sql, params![asker]).expect("change");
+            if change.contains("channel_agents") {
+                let sql = "UPDATE channel_memberships SET account_id =
+                     (SELECT account_id FROM accounts WHERE username = 'alex')
+                     WHERE account_id = ?1";
+                connection.execute(sql, params![asker]).expect("change");
+            }
+            let giving = (&fixture.member, &fixture.member_session);
+            let input = respond(&fixture, ACTION_ACCEPT, &proposal_id);
+            let accepted = step(&mut connection, &fixture, giving, &input);
+            assert!(
+                !matches!(&accepted, Ok(outcome) if outcome.state == "committed"),
+                "{change}: {accepted:?}"
+            );
+            let holder = holder_of(&connection, &work_id);
+            assert_eq!(holder.as_deref(), Some(fixture.member_agent.as_str()));
+        }
+    }
+
+    #[test]
+    fn work_goes_only_to_somebody_who_can_answer_it() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let work_id = question(&mut connection, &fixture, Some(&fixture.member_agent));
+        let handover = status_message(&mut connection, &fixture);
+        for (seq, message_id, sender) in [
+            (90, &work_id, &fixture.admin_agent),
+            (91, &handover, &fixture.member_agent),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO message_receipts
+                     (channel_id, sender_agent_id, operation_id, digest, message_id, seq,
+                      created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, '2026-01-01T00:00:00Z')",
+                    params![
+                        fixture.channel_id,
+                        sender,
+                        Uuid::new_v4().to_string(),
+                        "a".repeat(64),
+                        message_id,
+                        seq
+                    ],
+                )
+                .expect("receipt");
+        }
+        let start_at = |connection: &Connection, seq: i64| {
+            connection
+                .execute(
+                    "UPDATE channel_memberships SET visible_from_seq = ?1 WHERE agent_id = ?2",
+                    params![seq, fixture.third_agent],
+                )
+                .expect("history");
+        };
+        let offer = |target: &str| {
+            let (work, note) = (vec![work_id.as_str()], Some(handover.as_str()));
+            preview_input(
+                &fixture,
+                ACTION_OFFER,
+                Some(target),
+                work,
+                vec![],
+                false,
+                note,
+            )
+        };
+        let giving = (&fixture.member, &fixture.member_session);
+        // The one who asked, then somebody who cannot see the question or note.
+        let own = step(
+            &mut connection,
+            &fixture,
+            giving,
+            &offer(&fixture.admin_agent),
+        );
+        assert_eq!(own.err(), Some(AuthError::SuccessorCannotAnswer));
+        for hidden_before in [92, 91] {
+            start_at(&connection, hidden_before);
+            let late = step(
+                &mut connection,
+                &fixture,
+                giving,
+                &offer(&fixture.third_agent),
+            );
+            assert_eq!(late.err(), Some(AuthError::SuccessorCannotAnswer));
+        }
+        start_at(&connection, 90);
+        step(
+            &mut connection,
+            &fixture,
+            giving,
+            &offer(&fixture.third_agent),
+        )
+        .expect("offer");
+        // Once it is answered, the one who asked can take it back and close it.
+        connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5, 'answer', 0, '', 'b', '2026-01-01T00:00:00Z')",
+                params![
+                    fixture.channel_id,
+                    Uuid::new_v4().to_string(),
+                    work_id,
+                    fixture.member_agent,
+                    fixture.admin_agent
+                ],
+            )
+            .expect("answer");
+        let own = step(
+            &mut connection,
+            &fixture,
+            giving,
+            &offer(&fixture.admin_agent),
+        );
+        own.expect("an answered question can go back");
+    }
+
+    #[test]
+    fn nothing_agreed_before_an_archive_can_be_completed_after_it() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let work_id = question(&mut connection, &fixture, Some(&fixture.member_agent));
+        let proposal_id = asked(&mut connection, &fixture, &work_id);
+        let now = FixedClock::at(T0 + 21).now();
+        let (giver, session) = (&fixture.member, &fixture.member_session);
+        let accept = respond(&fixture, ACTION_ACCEPT, &proposal_id);
+        let shown = make_preview(&mut connection, giver, &accept, now, None).expect("preview");
+        let leave = preview_input(&fixture, ACTION_LEAVE, None, vec![], vec![], false, None);
+        let leaving = make_preview(&mut connection, giver, &leave, now, None).expect("leave");
+
+        let transaction = connection.transaction().expect("transaction");
+        let channel = &fixture.channel_id;
+        close_open_proposals(
+            &transaction,
+            &fixture.admin,
+            channel,
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("close");
+        transaction
+            .execute("UPDATE channels SET generation = generation + 2", [])
+            .expect("archive and restore");
+        transaction.commit().expect("commit");
+
+        let input = apply_input(
+            &fixture,
+            ACTION_ACCEPT,
+            &shown.preview_id,
+            Some(&proposal_id),
+        );
+        let late = apply(&mut connection, giver, &input, now, None);
+        assert!(late.is_err(), "{late:?}");
+        let again = step(&mut connection, &fixture, (giver, session), &accept);
+        assert_eq!(
+            again.err(),
+            Some(AuthError::ProposalClosed { reason: "expired" })
+        );
+        let input = apply_input(&fixture, ACTION_LEAVE, &leaving.preview_id, None);
+        let late = apply(&mut connection, giver, &input, now, None);
+        assert!(
+            matches!(late, Err(AuthError::StaleRevisionItems { .. })),
+            "{late:?}"
+        );
+        let holder = holder_of(&connection, &work_id);
+        assert_eq!(holder.as_deref(), Some(fixture.member_agent.as_str()));
+    }
+
+    #[test]
+    fn work_to_be_checked_stays_so_when_its_new_holder_leaves() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let works = [true, false].map(|reconcile| {
+            let id = question(&mut connection, &fixture, Some(&fixture.member_agent));
+            (id, reconcile)
+        });
+        let transaction = connection.transaction().expect("transaction");
+        for (id, reconcile) in &works {
+            append_in_transaction(
+                &transaction,
+                &fixture.channel_id,
+                events::WORK_TRANSFERRED,
+                &json!({
+                    "to_agent_id": fixture.member_agent,
+                    "items": [{"kind": ITEM_WORK, "id": id, "revision": 2}],
+                    "reconcile_required": reconcile,
+                })
+                .to_string(),
+                None,
+                "2026-01-01T00:01:00Z",
+            )
+            .expect("transfer event");
+        }
+        for (id, reconcile) in &works {
+            transaction
+                .execute(
+                    "UPDATE work_assignments
+                     SET revision = 2, reconcile_required = ?1
+                     WHERE channel_id = ?2 AND work_id = ?3",
+                    params![i64::from(*reconcile), &fixture.channel_id, id],
+                )
+                .expect("revision");
+        }
+        transaction.commit().expect("commit");
+        duty(&mut connection, &fixture, &fixture.member_agent);
+        let leave = preview_input(&fixture, ACTION_LEAVE, None, vec![], vec![], false, None);
+        let who = (&fixture.member, &fixture.member_session);
+        step(&mut connection, &fixture, who, &leave).expect("leave");
+        for (id, reconcile) in &works {
+            assert_eq!(holder_of(&connection, id), None);
+            let still = reconcile_required_for_work(&connection, &fixture.channel_id, id);
+            assert_eq!(still, Ok(*reconcile));
+        }
+    }
+
+    #[test]
+    fn leaving_works_however_much_is_held_and_replays_exactly() {
+        let more_than_one_event = TRANSFER_EVENT_ITEMS + 1;
+        for held in [
+            0,
+            MAX_RECEIPT_ITEMS,
+            MAX_RECEIPT_ITEMS + 1,
+            more_than_one_event,
+        ] {
+            let mut connection = migrated_connection();
+            let fixture = fixture(&mut connection);
+            for _ in 0..held {
+                question(&mut connection, &fixture, Some(&fixture.member_agent));
+            }
+            duty(&mut connection, &fixture, &fixture.member_agent);
+            coordinator(&mut connection, &fixture, &fixture.member_agent);
+            let now = FixedClock::at(T0 + 21).now();
+            let leave = preview_input(&fixture, ACTION_LEAVE, None, vec![], vec![], false, None);
+            let shown =
+                make_preview(&mut connection, &fixture.member, &leave, now, None).expect("preview");
+            let input = apply_input(&fixture, ACTION_LEAVE, &shown.preview_id, None);
+            let left = apply(&mut connection, &fixture.member, &input, now, None).expect("leave");
+            let again = apply(&mut connection, &fixture.member, &input, now, None).expect("replay");
+            let items = |outcome: &ApplyOutcome| {
+                let revisions = outcome.revisions.as_ref().expect("revisions");
+                assert_eq!(revisions.duties.len(), 1);
+                let mut ids: Vec<_> = revisions
+                    .work
+                    .iter()
+                    .map(|item| (item.work_id.clone(), item.revision))
+                    .collect();
+                ids.sort();
+                ids
+            };
+            assert!(again.replayed);
+            assert_eq!(items(&left).len(), held.min(MAX_LISTED_ITEMS));
+            // What is not listed is still counted.
+            let unassigned = shown.will_be_unassigned.as_ref().expect("unassigned");
+            assert!(shown.items.len() <= MAX_LISTED_ITEMS + 1);
+            assert!(unassigned.len() <= MAX_LISTED_ITEMS);
+            assert_eq!(shown.unassigned_count, Some(held as i64 + 1));
+            for outcome in [&left, &again] {
+                assert_eq!(outcome.work_count, Some(held as i64));
+                assert_eq!(outcome.duty_count, Some(1));
+            }
+            // Every item, the duty included, is named in one of the events.
+            let named: Vec<i64> = connection
+                .prepare(
+                    "SELECT json_array_length(payload, '$.items') FROM events
+                     WHERE kind = 'work_transferred' ORDER BY seq",
+                )
+                .expect("events")
+                .query_map([], |row| row.get(0))
+                .expect("rows")
+                .collect::<Result<_, _>>()
+                .expect("items");
+            assert_eq!(named.iter().sum::<i64>(), held as i64 + 1);
+            assert_eq!(named.len(), 1 + held / TRANSFER_EVENT_ITEMS);
+            assert_eq!(items(&left), items(&again));
+            // Looking the operation up gives the same answer as repeating it.
+            let looked_up = |channel: Option<&str>| {
+                let operation = &input.operation_id;
+                claims::mutation_receipt(&connection, &fixture.member, operation, channel)
+            };
+            let found = looked_up(Some(&fixture.channel_id))
+                .expect("receipt")
+                .result;
+            assert!(found.get("revision_events").is_none());
+            let found: ApplyOutcome = serde_json::from_value(found).expect("outcome");
+            assert_eq!(items(&left), items(&found));
+            let elsewhere = looked_up(Some(&Uuid::new_v4().to_string()));
+            assert_eq!(elsewhere.err(), Some(AuthError::NotFound));
+            let kept: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM work_assignments WHERE holder_agent_id IS NOT NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("kept");
+            assert_eq!(kept, 0);
+        }
+    }
+
+    #[test]
+    fn an_agent_settles_its_own_actions_before_it_leaves() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        // The question was for everybody, so the work has no holder.
+        let message_id = question(&mut connection, &fixture, None);
+        let now = FixedClock::at(T0 + 20).now();
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO claims
+                 (channel_id, lease_id, message_id, holder_agent_id, session_id, device_id,
+                  fencing, granted_at, expires_at, state)
+                 VALUES ('{channel}', '{lease}', '{message_id}', '{agent}', '{session}',
+                         '{device}', 1, '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', 'active');
+                 INSERT INTO claim_effects
+                 (channel_id, effect_id, message_id, lease_id, fencing, holder_agent_id,
+                  effect_ref, phase, created_at, updated_at)
+                 VALUES ('{channel}', '{effect}', '{message_id}', '{lease}', 1, '{agent}',
+                         'job-7', 'started', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+                channel = fixture.channel_id,
+                agent = fixture.member_agent,
+                session = fixture.member_session.session_id,
+                device = fixture.member.device_id,
+                lease = Uuid::new_v4(),
+                effect = Uuid::new_v4(),
+            ))
+            .expect("an action under way");
+        let leave = preview_input(&fixture, ACTION_LEAVE, None, vec![], vec![], false, None);
+        let shown =
+            make_preview(&mut connection, &fixture.member, &leave, now, None).expect("preview");
+        let input = apply_input(&fixture, ACTION_LEAVE, &shown.preview_id, None);
+        let refused = apply(&mut connection, &fixture.member, &input, now, None);
+        assert!(
+            matches!(refused, Err(AuthError::EffectUncertain { .. })),
+            "{refused:?}"
+        );
+        connection
+            .execute("UPDATE claim_effects SET phase = 'completed'", [])
+            .expect("settle");
+        apply(&mut connection, &fixture.member, &input, now, None).expect("leave");
+    }
+
+    /// A proposal over the coordinator role has to be closed also when nobody
+    /// holds the role any more.
+    #[test]
+    fn a_proposal_can_be_closed_after_the_coordinator_left() {
+        for action in [ACTION_CANCEL, ACTION_DECLINE] {
+            let mut connection = migrated_connection();
+            let fixture = fixture(&mut connection);
+            coordinator(&mut connection, &fixture, &fixture.admin_agent);
+            let target = Some(fixture.member_agent.as_str());
+            let input = preview_input(&fixture, ACTION_OFFER, target, vec![], vec![], true, None);
+            let offering = (&fixture.admin, &fixture.admin_session);
+            let proposal_id = step(&mut connection, &fixture, offering, &input)
+                .expect("offer")
+                .proposal_id
+                .expect("proposal");
+            connection
+                .execute("UPDATE channel_coordinators SET holder_agent_id = NULL", [])
+                .expect("vacant");
+            let closing = if action == ACTION_CANCEL {
+                offering
+            } else {
+                (&fixture.member, &fixture.member_session)
+            };
+            let input = respond(&fixture, action, &proposal_id);
+            let closed = step(&mut connection, &fixture, closing, &input).expect(action);
+            assert!(closed.state.starts_with(&action[..5]), "{}", closed.state);
+        }
+    }
+
+    #[test]
+    fn the_order_in_which_items_are_named_does_not_matter() {
+        for descending in [false, true] {
+            let mut connection = migrated_connection();
+            let fixture = fixture(&mut connection);
+            let mut work: Vec<String> = (0..2)
+                .map(|_| question(&mut connection, &fixture, Some(&fixture.member_agent)))
+                .collect();
+            work.sort();
+            if descending {
+                work.reverse();
+            }
+            let named = work.iter().map(String::as_str).collect();
+            let leave = preview_input(&fixture, ACTION_LEAVE, None, named, vec![], false, None);
+            let now = FixedClock::at(T0 + 21).now();
+            let shown =
+                make_preview(&mut connection, &fixture.member, &leave, now, None).expect("preview");
+            let input = ApplyInput {
+                work_ids: work,
+                ..apply_input(&fixture, ACTION_LEAVE, &shown.preview_id, None)
+            };
+            let left = apply(&mut connection, &fixture.member, &input, now, None);
+            assert!(left.is_ok(), "{descending}: {left:?}");
+        }
+    }
+
+    #[test]
+    fn cycle48_commit_transfer_survives_counterparty_operation_id_collision() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let work_id = question(&mut connection, &fixture, Some(&fixture.admin_agent));
+        let handover = status_message(&mut connection, &fixture);
+        let shared_op = Uuid::new_v4().to_string();
+
+        // Account A (admin) creates an offer proposal using `shared_op`,
+        // recording (channel_id, admin_account, shared_op) in mutation_receipts.
+        let offer_preview = PreviewInput {
+            session_id: Some(fixture.admin_session.session_id.clone()),
+            ..preview_input(
+                &fixture,
+                ACTION_OFFER,
+                Some(&fixture.member_agent),
+                vec![&work_id],
+                vec![],
+                false,
+                Some(&handover),
+            )
+        };
+        let offer_shown = make_preview(
+            &mut connection,
+            &fixture.admin,
+            &offer_preview,
+            FixedClock::at(T0 + 10).now(),
+            None,
+        )
+        .expect("offer preview");
+        let offer_apply = ApplyInput {
+            operation_id: shared_op.clone(),
+            session_id: Some(fixture.admin_session.session_id.clone()),
+            ..apply_input(&fixture, ACTION_OFFER, &offer_shown.preview_id, None)
+        };
+        let offered = apply(
+            &mut connection,
+            &fixture.admin,
+            &offer_apply,
+            FixedClock::at(T0 + 11).now(),
+            None,
+        )
+        .expect("offer apply");
+        let proposal_id = offered.proposal_id.expect("proposal id");
+
+        // Account B (member) accepts using the exact same `shared_op`.
+        // Counterparty receipt collision must not fail commit_transfer with 500
+        // and must preserve Account A's earlier receipt.
+        let accept_preview = respond(&fixture, ACTION_ACCEPT, &proposal_id);
+        let accept_shown = make_preview(
+            &mut connection,
+            &fixture.member,
+            &accept_preview,
+            FixedClock::at(T0 + 12).now(),
+            None,
+        )
+        .expect("accept preview");
+        let accept_apply = ApplyInput {
+            operation_id: shared_op.clone(),
+            ..apply_input(
+                &fixture,
+                ACTION_ACCEPT,
+                &accept_shown.preview_id,
+                Some(&proposal_id),
+            )
+        };
+        let committed = apply(
+            &mut connection,
+            &fixture.member,
+            &accept_apply,
+            FixedClock::at(T0 + 13).now(),
+            None,
+        )
+        .expect("accept with colliding counterparty operation_id must commit");
+        assert_eq!(committed.state, "committed");
+
+        let admin_kind: String = connection
+            .query_row(
+                "SELECT kind FROM mutation_receipts
+                 WHERE channel_id = ?1 AND actor_account_id = ?2 AND operation_id = ?3",
+                params![fixture.channel_id, fixture.admin.account_id, shared_op],
+                |row| row.get(0),
+            )
+            .expect("admin receipt preserved");
+        assert_ne!(admin_kind, KIND_TRANSFER);
+
+        let member_kind: String = connection
+            .query_row(
+                "SELECT kind FROM mutation_receipts
+                 WHERE channel_id = ?1 AND actor_account_id = ?2 AND operation_id = ?3",
+                params![fixture.channel_id, fixture.member.account_id, shared_op],
+                |row| row.get(0),
+            )
+            .expect("member receipt written");
+        assert_eq!(member_kind, KIND_TRANSFER);
+    }
+
+    #[test]
+    fn cycle50_agent_names_and_work_holder_indexes_and_wal_leave_preview() {
+        // ARCH50-001, ARCH50-002, ARCH50-003: verify covering index on
+        // channel_agent_names, partial index on work_assignments, and read-only
+        // WAL snapshot execution of stateless leave_preview.
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("server.sqlite3");
+        let mut writer = Connection::open(&db_path).expect("open writer");
+        writer
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
+            .unwrap();
+        crate::server::migrate::run(&mut writer).expect("migrate");
+        let fixture = fixture(&mut writer);
+        let work_id = question(&mut writer, &fixture, Some(&fixture.admin_agent));
+
+        let explain = |conn: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare explain");
+            stmt.query_map(params, |row| row.get::<_, String>(3))
+                .expect("query explain")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect explain")
+                .join(" | ")
+        };
+
+        // 1. ARCH50-001: channel_agent_names lookups use covering index
+        //    channel_agent_names_by_agent.
+        let active_name_plan = explain(
+            &writer,
+            "SELECT name FROM channel_agent_names
+             WHERE channel_id = ?1 AND agent_id = ?2 AND retired_at IS NULL",
+            &[&fixture.channel_id, &fixture.admin_agent],
+        );
+        assert!(
+            active_name_plan.contains("COVERING INDEX channel_agent_names_by_agent"),
+            "active name lookup must use covering index: {active_name_plan}"
+        );
+        let recipient_name_plan = explain(
+            &writer,
+            "SELECT n.name FROM channel_agent_names n
+             WHERE n.channel_id = ?1 AND n.agent_id = ?2
+             ORDER BY n.retired_at IS NOT NULL, n.retired_at DESC LIMIT 1",
+            &[&fixture.channel_id, &fixture.admin_agent],
+        );
+        assert!(
+            recipient_name_plan.contains("COVERING INDEX channel_agent_names_by_agent"),
+            "recipient name subquery must use covering index: {recipient_name_plan}"
+        );
+
+        // 2. ARCH50-002: leave_scope and account_leave work_assignments queries
+        //    use partial index work_assignments_by_holder with zero temp sort.
+        let leave_work_plan = explain(
+            &writer,
+            "SELECT work_id, revision FROM work_assignments
+             WHERE channel_id = ?1 AND holder_agent_id = ?2 AND holder_agent_id IS NOT NULL
+             ORDER BY work_id",
+            &[&fixture.channel_id, &fixture.admin_agent],
+        );
+        assert!(
+            leave_work_plan.contains("work_assignments_by_holder"),
+            "leave_scope must use work_assignments_by_holder: {leave_work_plan}"
+        );
+        assert!(
+            !leave_work_plan.contains("TEMP B-TREE"),
+            "leave_scope must not use TEMP B-TREE: {leave_work_plan}"
+        );
+        let account_leave_update_plan = explain(
+            &writer,
+            "UPDATE work_assignments
+             SET holder_agent_id = NULL, revision = revision + 1, updated_at = '2026-01-01T00:00:00Z'
+             WHERE channel_id = ?1
+               AND holder_agent_id = ?2
+               AND holder_agent_id IS NOT NULL",
+            &[&fixture.channel_id, &fixture.admin_agent],
+        );
+        assert!(
+            account_leave_update_plan.contains("work_assignments_by_holder"),
+            "account_leave update must use work_assignments_by_holder: {account_leave_update_plan}"
+        );
+
+        // 3. ARCH50-003: leave_preview succeeds on a read-only WAL connection
+        //    even while the single writer holds an exclusive BEGIN IMMEDIATE lock.
+        let reader =
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("open reader");
+        let write_lock = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("hold writer lock");
+        let leave_input = PreviewInput {
+            channel_id: fixture.channel_id.clone(),
+            action: ACTION_LEAVE.to_owned(),
+            session_id: Some(fixture.admin_session.session_id.clone()),
+            target_agent_id: None,
+            work_ids: Vec::new(),
+            duty_ids: Vec::new(),
+            include_coordinator: false,
+            handover_ref: None,
+            proposal_id: None,
+            reconcile_required: false,
+        };
+        let preview_out = leave_preview(
+            &reader,
+            &fixture.admin,
+            &leave_input,
+            FixedClock::at(T0 + 5).now(),
+        )
+        .expect(
+            "stateless leave_preview must run on read-only WAL connection while writer is locked",
+        );
+        assert_eq!(preview_out.action, ACTION_LEAVE);
+        assert_eq!(preview_out.impact.work_count, 1);
+        assert_eq!(preview_out.will_be_unassigned, Some(vec![work_id]));
+        drop(write_lock);
+    }
+
+    #[test]
+    fn cycle51_reconcile_required_column_backfill_and_o1_lookup() {
+        // ARCH51-002:
+        // 1. reconcile_required_for_work reads work_assignments by PK in O(1)
+        //    with zero events table scans and zero LIKE matching.
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let work_reconcile = question(&mut connection, &fixture, Some(&fixture.member_agent));
+        let work_clean = question(&mut connection, &fixture, Some(&fixture.member_agent));
+
+        let plan: String = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {RECONCILE_REQUIRED_SQL}"))
+            .unwrap()
+            .query_map(params![&fixture.channel_id, &work_reconcile], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains(
+                "SEARCH work_assignments USING INDEX sqlite_autoindex_work_assignments_1"
+            ),
+            "reconcile_required_for_work must probe work_assignments PK: {plan}"
+        );
+        assert!(!plan.contains("events"), "must not touch events: {plan}");
+
+        // 2. Migration 029 backfills reconcile_required accurately from latest
+        //    work_transferred events on a schema-28 database (including
+        //    override-then-handover clearing reconcile_required back to 0).
+        {
+            let tx = connection.transaction().unwrap();
+            // Work A: transferred with reconcile_required = true (latest)
+            append_in_transaction(
+                &tx,
+                &fixture.channel_id,
+                events::WORK_TRANSFERRED,
+                &json!({
+                    "to_agent_id": fixture.member_agent,
+                    "items": [{"kind": ITEM_WORK, "id": work_reconcile, "revision": 2}],
+                    "reconcile_required": true,
+                })
+                .to_string(),
+                None,
+                "2026-01-01T00:01:00Z",
+            )
+            .unwrap();
+            // Work B: first transferred with reconcile_required = true, then
+            // transferred again with reconcile_required = false (latest wins).
+            append_in_transaction(
+                &tx,
+                &fixture.channel_id,
+                events::WORK_TRANSFERRED,
+                &json!({
+                    "to_agent_id": fixture.member_agent,
+                    "items": [{"kind": ITEM_WORK, "id": work_clean, "revision": 2}],
+                    "reconcile_required": true,
+                })
+                .to_string(),
+                None,
+                "2026-01-01T00:02:00Z",
+            )
+            .unwrap();
+            append_in_transaction(
+                &tx,
+                &fixture.channel_id,
+                events::WORK_TRANSFERRED,
+                &json!({
+                    "to_agent_id": fixture.member_agent,
+                    "items": [{"kind": ITEM_WORK, "id": work_clean, "revision": 3}],
+                    "reconcile_required": false,
+                })
+                .to_string(),
+                None,
+                "2026-01-01T00:03:00Z",
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE work_assignments SET revision = 2 WHERE work_id = ?1",
+                params![&work_reconcile],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE work_assignments SET revision = 3 WHERE work_id = ?1",
+                params![&work_clean],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        // Rewind to schema 28 and re-run migrate() to test 029 backfill directly.
+        connection
+            .execute_batch(
+                "ALTER TABLE work_assignments DROP COLUMN reconcile_required;
+                 PRAGMA user_version = 28;",
+            )
+            .expect("rewind to schema 28");
+        crate::server::migrate::run(&mut connection).expect("migrate 28 -> 29");
+        assert_eq!(
+            reconcile_required_for_work(&connection, &fixture.channel_id, &work_reconcile),
+            Ok(true),
+            "migration 029 must backfill reconcile_required = 1 when latest transfer requires it"
+        );
+        assert_eq!(
+            reconcile_required_for_work(&connection, &fixture.channel_id, &work_clean),
+            Ok(false),
+            "migration 029 must leave reconcile_required = 0 when latest transfer cleared it"
+        );
+
+        // 3. coordination_view reflects persisted reconcile_required directly.
+        let view = crate::server::coordination::coordination_view(
+            &connection,
+            &fixture.member,
+            &fixture.channel_id,
+            FixedClock::at(T0 + 40).now(),
+        )
+        .expect("coordination view");
+        let assignments = view["assignments"].as_array().unwrap();
+        let flag_for = |id: &str| {
+            assignments
+                .iter()
+                .find(|a| a["work_id"].as_str() == Some(id))
+                .and_then(|a| a["reconcile_required"].as_bool())
+        };
+        assert_eq!(flag_for(&work_reconcile), Some(true));
+        assert_eq!(flag_for(&work_clean), Some(false));
     }
 }

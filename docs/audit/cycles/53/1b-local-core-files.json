@@ -1,0 +1,138 @@
+{
+  "summary": "Read-only Round 53 local-core files audit (1b-local-core-files) of snapshot c45349a across src/retention.rs, src/journal.rs, src/bindings.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, and src/ipc/{mod,unix,windows}.rs, tracing execution paths into src/messages.rs, src/service.rs, src/sync.rs, src/attachments.rs, src/sync_quarantine.rs, and SQLite schemas. Verified LC52B-001 (Cycle 52) as partially fixed for generation > 0 lifecycle actions and allow_queue = true uploads, and identified two confirmed incomplete-fix defects: (1) LC53B-001 (P1): channel-scoped archived transitions with generation == 0 (bindings::set_observed_lifecycle(..., \"archived\", 0) and messages::hold_draft_archived) and membership_revoked transitions (messages::record_membership_revoked and messages::hold_draft(..., \"membership_revoked\")) stop the channel and record the channel barrier without atomically holding remaining queued/uncertain outbox rows, exposing consented plain and attachment rows to permanent queue_expired payload wipe and spool deletion via expire_queued_excluding; (2) LC53B-002 (P2): prepare_queue_entries checks only entry.allow_queue (omitting default allow_queue = false queued attachment sends) when applying barrier_for, stranding barred attachment sends in outbox on stopped channels and blocking/spinning reconciliation for later items in the same thread.",
+  "findings": [
+    {
+      "id": "LC53B-001",
+      "title": "Incomplete LC52B-001 fix: archived (generation == 0) and membership_revoked transitions stop the channel without atomically holding remaining pending outbox rows, exposing them to queue_expired data loss and spool deletion",
+      "category": "data-integrity",
+      "location": "src/bindings.rs:1017-1064; src/messages.rs:2268-2297, 2316-2327, 2391-2400; src/service.rs:6094-6113, 19051-19071, 19535-19551, 24702-24713",
+      "evidence": "1) bindings::set_observed_lifecycle (src/bindings.rs:1017-1064) updates channels to desired_state = 'stopped', observed_state = ?2, then only calls messages::hold_older_generation_in_transaction(&transaction, channel_id, generation) when `if generation > 0` (lines 1056-1062). Both DeferredKind::Publish (src/service.rs:19065-19071) and held DeferredKind::Resubmit (src/service.rs:19545-19551) call bindings::set_observed_lifecycle(journal.connection_mut(), &channel_id, \"archived\", 0) on channel_not_open (and LifecycleAction falls back to generation = 0 if missing at src/service.rs:20653), skipping the hold even though messages::barrier_for (src/messages.rs:2256) treats observed_state == 'archived' as an unconditional stale_generation barrier regardless of generation. 2) messages::hold_draft_archived (src/messages.rs:2391-2400), called from PendingUpload::hold (src/service.rs:6099), hold_refused (src/service.rs:24709), and drain_pending_revoked_holds (src/service.rs:7862), moves only the single refused entry to held_drafts and marks the channel stopped/archived, leaving all other queued/uncertain rows on that channel in outbox. 3) messages::record_membership_revoked (src/messages.rs:2316-2327, called from non-consented Publish at src/service.rs:19054 and held Resubmit at src/service.rs:19540) and messages::hold_draft(..., \"membership_revoked\") (src/messages.rs:2268-2297) demote the agent and—when !has_other—stop the channel as observed_state = 'membership_revoked' without moving the channel's other queued/uncertain rows (or the demoted agent's other queued rows when has_other is true) to held_drafts. 4) Once desired_state = 'stopped', sync::running_targets and resume_uploads (src/service.rs:6275) skip the channel; none of non-consented Publish, held Resubmit, or PendingUpload::hold (UploadEnd::Settled -> note_upload_end at src/service.rs:6391) schedule reconcile_due; and for membership_revoked, note_membership_revoked (src/service.rs:23978-24014) only schedules a tombstone probe (if purge_held, background_queue_reconcile skips the channel in reconcile_waiting). 5) messages::expire_queued_excluding (src/messages.rs:1958-2020) runs before prepare_queue_entries in queue_list (src/service.rs:8192), login_complete (src/service.rs:9899), and background_queue_reconcile (src/service.rs:24292), wiping expired queued rows to state = 'failed', result = 'queue_expired', payload = NULL, staged_files = '[]', followed by release_settled_uploads and spool::reclaim deleting upload_progress and staged spool files.",
+      "reproduction": "1) On a running remote channel C at generation 1, stage a consented queued plain send or attachment send M1 (outbox state = 'queued', allow_queue = 1, expires_at = T + 24h, plus upload_progress/spool_files if attached). 2) Trigger a channel_not_open refusal on a separate non-consented send (DeferredKind::Publish) or already-held resubmit (DeferredKind::Resubmit) -> calls bindings::set_observed_lifecycle(conn, C, \"archived\", 0), OR trigger channel_not_open on another upload M2 -> calls messages::hold_draft_archived(conn, &M2). Alternatively, trigger membership_revoked on a non-consented send / held resubmit / another upload when this account has no other remote_self agent in C -> calls record_membership_revoked or hold_draft(..., \"membership_revoked\"). 3) Observe channels.desired_state = 'stopped', channels.observed_state IN ('archived', 'membership_revoked'), while M1 remains in outbox (state = 'queued') instead of held_drafts. 4) Advance time past M1.expires_at and invoke queue_list, login_complete, or background_queue_reconcile. 5) expire_queued_excluding marks M1 state = 'failed', result = 'queue_expired', payload = NULL, staged_files = '[]', and release_settled_uploads + spool::reclaim permanently delete M1's upload_progress rows and spool files.",
+      "root_cause": "Cycle 52's LC52B-001 fix gated atomic holding inside bindings::set_observed_lifecycle on `generation > 0`, missing the generation == 0 archived-refusal callers and the parallel single-row / status-only channel-barrier transitions in messages::hold_draft_archived, messages::record_membership_revoked, and messages::hold_draft(..., \"membership_revoked\"), while expire_queued_excluding operates unconditionally on outbox rows without first holding rows barred by persisted channel state.",
+      "impact": "Consented queued messages and staged attachments on channels already observed archived or membership_revoked are permanently lost (payload wiped, upload progress cleared, spool files deleted on disk) after the 24-hour queue expiry window instead of being preserved indefinitely in held_drafts as required by S4-R3, F-037, and F-040. Before expiry, queue list also misreports barred drafts as queued rather than held.",
+      "recommendation": "1) In bindings::set_observed_lifecycle (src/bindings.rs:1056), when observed_state == \"archived\" (and the channel is not already purged/detached), atomically hold all waiting channel rows as \"stale_generation\" via messages::hold_channel_in_transaction(&transaction, channel_id, \"stale_generation\") even when generation == 0 (keeping hold_older_generation_in_transaction for observed_state == \"stopped\" with generation > 0). 2) In messages::hold_draft_archived (src/messages.rs:2391), after mark_archived_in_transaction, call hold_channel_in_transaction(&transaction, &entry.channel_id, \"stale_generation\") in the same transaction. 3) In messages::record_membership_revoked (src/messages.rs:2316) and messages::hold_draft (src/messages.rs:2268, when reason == \"membership_revoked\"), mirror messages::hold_agent_drafts inside the same transaction: if !has_other, call hold_channel_in_transaction(&transaction, channel_id, \"membership_revoked\"); if has_other, hold all queued/uncertain rows of the demoted agent_id plus any queued replies answering them (via hold_answer). Note: filter or follow existing channel-scoped hold semantics carefully so non-consented plain rows currently in-flight remain reconciled cleanly via LC41D-004's mark_accepted/mark_state held_drafts fallback.",
+      "tradeoffs": "Holding all waiting rows of the channel inside the barrier transaction adds a small indexed scan of WAITING_OF_CHANNEL (outbox rows in queued/uncertain for one channel) inside an existing short SQLite write transaction. This matches the exact pattern already used by detach, hold_channel_drafts, hold_agent_drafts, sync::ingest_events_notifying, and set_observed_lifecycle (generation > 0), with minimal lock hold time and zero schema migrations.",
+      "verification": "Add unit and service tests asserting that: (a) bindings::set_observed_lifecycle(conn, channel_id, \"archived\", 0) atomically moves queued consented plain sends and queued attachment sends (both allow_queue = 0 and allow_queue = 1) into held_drafts as stale_generation and preserves payload, upload_progress, and spool files across expire_queued + release_settled_uploads; (b) messages::hold_draft_archived holds sibling queued rows on the same channel; (c) messages::record_membership_revoked and messages::hold_draft(..., \"membership_revoked\") hold remaining channel rows (when !has_other) or remaining agent rows and dependent answers (when has_other) so expire_queued cannot wipe them.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC53B-002",
+      "title": "Incomplete LC52B-001 fix in prepare_queue_entries: default attachment sends (allow_queue = false) skip hold_draft on active S4-R3 barriers, stranding them in outbox and stalling/spinning reconciliation for same-thread items",
+      "category": "correctness",
+      "location": "src/service.rs:23760-23836 (prepare_queue_entries, specifically lines 23794-23821)",
+      "evidence": "Default remote attachment sends (`postquay send --attach` / `reply --attach` without `--allow-queue`) are committed into outbox with state = 'queued', allow_queue = 0, expires_at = NULL, staged_files != '[]', and upload_progress rows (src/messages.rs:768-805). Everywhere else in the codebase, queued attachment sends are treated as consented to outlive the command and therefore held on S4-R3 barriers: PendingUpload::poll (src/service.rs:5290), messages::hold_profile_drafts_with_reason (src/messages.rs:2597: `let waits_for_files = entry.state == \"queued\" && entry.staged_files != \"[]\"; if (entry.allow_queue || waits_for_files) ...`), messages::hold_answer (src/messages.rs:2306), drain_pending_revoked_holds (src/service.rs:7825, 7859), and hold_after_revocation (src/service.rs:24596). However, in prepare_queue_entries (src/service.rs:23801-23815), when messages::barrier_for returns Ok(Some(reason)), only `if entry.allow_queue` calls messages::hold_draft; a default attachment send (allow_queue == false, has_pending_upload == true) falls through to `if has_pending_upload { waiting.insert(entry.thread_id); continue; }` without holding the row. Because resume_uploads (src/service.rs:6275) skips stopped channels (`!channel_running`), PendingUpload::poll never runs for that row either.",
+      "reproduction": "1) Stage a default remote attachment send M1 (`allow_queue = false`, `state = 'queued'`, `staged_files != '[]'`, `expires_at = NULL`, `upload_progress` reserved/uploading) on channel C in thread T, plus an uncertain non-consented reply M2 in the same thread T (or inspect queue state directly). 2) Stop channel C with an S4-R3 barrier recorded in SQLite (e.g., observed_state = 'archived' via generation == 0 or hold_draft_archived, observed_state = 'membership_revoked', channel_detached, or a profile-level barrier while C is stopped). 3) Run background_queue_reconcile -> prepare_queue_entries for M1's profile. 4) Observe M1 is skipped at line 23812 (`waiting.insert(entry.thread_id); continue;`) instead of being moved to held_drafts; M1 stays in outbox (state = 'queued') indefinitely while holding spool quota, and M2 hits line 23764 (`waiting.contains(&entry.thread_id)`) setting `again = true`, causing background_queue_reconcile to spin on reconcile_soon indefinitely without ever reconciling M2's receipt.",
+      "root_cause": "Cycle 52's LC52B-001 update to prepare_queue_entries moved messages::barrier_for ahead of the has_pending_upload skip but conditioned messages::hold_draft solely on `entry.allow_queue`, overlooking that queued attachment sends with `allow_queue == false` (`entry.state == \"queued\" && entry.staged_files != \"[]\"`) also carry implicit outlive-command consent and are held across all other barrier paths.",
+      "impact": "Default remote attachment sends on barred stopped channels are never moved to held_drafts by reconciliation, remaining stranded indefinitely in outbox (since expires_at is NULL), pinning spool quota and upload_progress, and blocking receipt reconciliation (while causing an infinite reconcile_soon retry loop) for any subsequent row in the same thread.",
+      "recommendation": "In prepare_queue_entries (src/service.rs:23801), match hold_profile_drafts_with_reason / drain_pending_revoked_holds / hold_after_revocation by computing `let waits_for_files = entry.state == \"queued\" && entry.staged_files != \"[]\";` and holding on `if entry.allow_queue || waits_for_files` inside the `Ok(Some(reason))` arm of messages::barrier_for.",
+      "tradeoffs": "None; aligns prepare_queue_entries with the existing S4-R3/S5-R2 invariant already enforced in PendingUpload::poll, hold_profile_drafts_with_reason, drain_pending_revoked_holds, and hold_after_revocation. Uncertain rows with complete uploads (`state == \"uncertain\"`) and non-consented plain rows remain receipt-only as intended.",
+      "verification": "Add a service unit test with a default (`allow_queue = false`) queued attachment send M1 and a same-thread uncertain reply M2 on a stopped channel with an archived or membership_revoked barrier; run prepare_queue_entries and assert M1 moves to held_drafts with its staged manifest and upload_progress intact, M2 is returned as a receipt-only QueueReconcileEntry, and `again` is false.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Journal schema validation (src/journal.rs) exhaustively verifies tables, columns, indexes, and triggers across all 21 schema versions, enables foreign_keys and WAL mode, enforces 0600 permissions on journal and WAL/SHM files, and refuses future or incomplete schemas cleanly.",
+    "File I/O and spool accounting (src/file_io.rs, src/spool.rs) isolate all file hashing/copying/chunking onto a bounded FilePool off the service thread, enforce per-file and total spool quotas atomically inside SQLite transactions, verify canonical source identity before and after copy (detecting mid-copy changes), reject symlinks/FIFOs/non-regular files, and write through temp files with fsync and atomic rename.",
+    "Unix IPC (src/ipc/unix.rs) enforces peer-UID verification via SO_PEERCRED/LOCAL_PEERCRED, bounded whole-message read deadlines on server-accepted connections (preventing slowloris reset-per-chunk), bounded response sizes, and owner-only 0700 socket directory fallback when state paths exceed sun_path limits.",
+    "Local retention (src/retention.rs) computes conservative thread eligibility in a single transaction, protects open/waiting/held/quarantined/handover-evidence/spool-backed threads, enforces preview TTL and generation/revision match on apply, and removes deterministic attachment cache paths synchronously to avoid async-delete races with re-hydration.",
+    "Bindings export_pending (src/bindings.rs:647-684) opens targets with O_NOFOLLOW | O_NONBLOCK, verifies regular-file type and effective UID ownership, sets 0600 permissions before truncating and writing, and covers outbox, held_drafts, and sync_quarantine uniformly."
+  ],
+  "coverage": [
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all 3,380 lines. Verified LC52B-001 (set_observed_lifecycle lines 1017-1064 holds older-generation rows atomically when generation > 0, tested at 3284-3379), but found incomplete-fix gap LC53B-001 when observed_state == 'archived' with generation == 0. Also verified prior fixes LC-002 (441-505), LC-007 (2058-2110, 2853-2864), LC-009 (535-690), LC35D-04/LC36D-03 (1033-1051), LC36C-01/LC37B-001 (489-504 synchronous remove_file), LC46B-001 (647-684 O_NOFOLLOW/O_NONBLOCK + uid + 0600), and LC48B-001 (248-287 SAVEPOINT set_resolved_state)."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all 3,717 lines. Audited local_preview_inner, thread protection sets (open, waiting, outbox, held_drafts, sync_quarantine, spool_files, handover_evidence), apply_local_rows/trim_thread, and local_policy_set/due scheduling; no defects found."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all 1,184 lines. Audited quota reservation, staging, unreferenced_staged sweep, SAVEPOINT-protected release, manifest merging, and reclaim; no defects found."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all 1,736 lines. Audited RealFs inspect/copy/chunk/checksum/append_cache/quarantine, symlink/non-regular rejection, post-copy stat/inode/mtime change verification, and FilePool bounded worker queue & ImportPlace accounting; no defects found."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1,998 lines. Audited ErrorBody constructors, SERVER_ERRORS mapping, exit_code_for, remote_pending, and JSON envelope invariants; no defects found."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines. Audited command/field allowlists, caps, and payload validation helpers; no defects found."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read all 203 lines. Audited IPC timeout constants, framing limits, and platform dispatch; no defects found."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1,067 lines. Audited Listener/Connection, peer-UID checks, descendant process lookup, run socket pathing, CONC-01 whole-message read deadline on accepted connections (lines 45-70, 120-124), and LC-011 fallback_dirs /tmp + private runtime dir with 0700 verification (lines 490-544); no defects found."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read all 966 lines. Reviewed named-pipe DACL and framing logic (Windows is explicitly unsupported in this release); no release-blocking defects found."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-915) plus test coverage through line 1,600, and read src/schema.sql plus schema_008..021.sql in full. Audited open/configure/migrate/validate, permission hardening, schema 20 triggers and held_drafts rowid migration, and schema 21 drain_pending; no defects found."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3,200 (all send/reply/resolve, remote attachment staging, upload_progress, mark_accepted/mark_state/mark_refused/mark_unanswered, expire_queued_excluding, barrier_for, hold_draft, hold_draft_archived, record_membership_revoked, hold_agent_drafts, hold_channel_drafts, hold_older_generation_in_transaction, move_to_held, hold_profile_drafts_with_reason, and channel_queue_entries). Confirmed LC53B-001 in hold_draft_archived (2391-2400), record_membership_revoked (2316-2327), and hold_draft (2268-2297), and verified waits_for_files invariants for LC53B-002 (768-805, 2306, 2597)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Traced all execution paths out of assigned modules (daemon loop, PendingAttach, PendingHydration, PendingUpload, resume_uploads, note_upload_end, drain_pending_revoked_holds, queue_list, login_complete, LifecycleAction, Publish, Resubmit, QueueReconcile, prepare_queue_entries, background_queue_reconcile, note_membership_revoked, hold_refused, history_* commands). Verified LC52B-001's prepare_queue_entries fix for allow_queue = true (23794-23811) and LC36C-01/LC37B-001 synchronous cache unlinks (502, 4581, 6913, 7035, 13984); confirmed LC53B-001 callers and LC53B-002 in prepare_queue_entries (23801-23815)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2,900 covering SyncRuntime, parsers, apply_retirements, ingest_events_notifying, and ingest_snapshot to verify archive/generation holding and handover_evidence/event payload parity."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-800 of 1,339) to verify cache/quarantine pathing, verification state transitions, and evidence digest helpers."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read all 605 lines to verify regression/purge quarantine semantics and interaction with bindings::apply_purged and retention."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source audit of /tmp/pq-audit/neon (commit c45349a) against Round 53 brief /tmp/pq-audit/rev/c53-1b-local-core-files.md and schema /tmp/pq-audit/neon/docs/audit/briefs/schema.json.",
+    "End-to-end static call-graph and SQL transaction tracing across assigned modules and downstream callers in src/messages.rs, src/service.rs, src/sync.rs, src/attachments.rs, and src/sync_quarantine.rs.",
+    "Direct code-level verification of LC52B-001 (fixed pending review) and prior local-core fixes recorded in /tmp/pq-audit/neon/review-context/findings.md."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no cargo build, cargo test, clippy, runtime execution, or mutation testing was performed.",
+    "Supporting modules outside the assigned list (src/service.rs, src/messages.rs, src/sync.rs, src/attachments.rs) were read selectively along traced execution paths rather than line-by-line across their test suites.",
+    "Windows IPC (src/ipc/windows.rs) is out of scope for this release per brief."
+  ],
+  "release_blockers": [
+    "LC53B-001 (P1): Incomplete LC52B-001 fix leaves queued consented messages and staged attachments in outbox after archived (generation == 0) and membership_revoked channel transitions, allowing expire_queued_excluding and release_settled_uploads to permanently wipe message payloads and delete spool files instead of moving them atomically to held_drafts."
+  ]
+}

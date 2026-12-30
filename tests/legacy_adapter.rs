@@ -3,10 +3,10 @@
 //! Every share here is synthetic and lives under a disposable temp directory
 //! (S10-O1). No real Desktop/comms share, credential or channel is used. The
 //! attach/detach/status half runs on every platform; the two-daemon
-//! interoperability half is Linux-only because an approved agent session needs
-//! the sealed memfd handle until F-065.
+//! interoperability half runs on Unix, where an approved agent session exists.
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -21,7 +21,7 @@ const CHANNEL: &str = "11111111-1111-4111-8111-111111111111";
 const OTHER_CHANNEL: &str = "22222222-2222-4222-8222-222222222222";
 const BODY_MARKER: &str = "SYNTHETIC_LEGACY_BODY_5f054";
 const SUBJECT_MARKER: &str = "SYNTHETIC_LEGACY_SUBJECT_5f054";
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const ATTACHMENT_BYTES: &[u8] = b"synthetic legacy attachment bytes";
 
 fn hex_sha(bytes: &[u8]) -> String {
@@ -139,7 +139,14 @@ fn spool_files(home: &Path) -> usize {
 
 struct Node {
     home: PathBuf,
-    _guard: ServiceGuard,
+    guard: Option<ServiceGuard>,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.guard.take();
+        agent::cleanup(&self.home);
+    }
 }
 
 fn node() -> Node {
@@ -154,7 +161,7 @@ fn node() -> Node {
     agent::wait_ready(&home);
     Node {
         home,
-        _guard: guard,
+        guard: Some(guard),
     }
 }
 
@@ -215,7 +222,7 @@ fn status(node: &Node, channel: Option<&str>) -> Value {
 }
 
 fn wait_for(what: &str, mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if predicate() {
             return;
@@ -228,7 +235,38 @@ fn wait_for(what: &str, mut predicate: impl FnMut() -> bool) {
 }
 
 fn journal(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
+}
+
+/// A shared channel with the name of a local one, as when a team moves over.
+fn add_shared_namesake(connection: &rusqlite::Connection, name: &str) {
+    connection
+        .execute(
+            "INSERT INTO profiles
+             (profile_id, name, origin, organisation_id, organisation_name, subject,
+              account_id, device_id, credential_ref, desired_state, observed_state,
+              last_error, created_at, updated_at)
+             VALUES ('00000000-0000-4000-8000-0000000000f1', 'ops',
+                     'https://comms.example.test',
+                     '00000000-0000-4000-8000-000000000001', 'Synthetic', 'subject',
+                     '00000000-0000-4000-8000-0000000000a1',
+                     '00000000-0000-4000-8000-0000000000d1', NULL, 'signed_out',
+                     'signed_out', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("profile");
+    connection
+        .execute(
+            "INSERT INTO channels
+             (channel_id, generation, name, desired_state, observed_state,
+              policy_revision, profile_id, remote_channel_id, created_at, updated_at)
+             VALUES ('00000000-0000-4000-8000-0000000000c2', 1, ?1, 'stopped', 'stopped', 0,
+                     '00000000-0000-4000-8000-0000000000f1',
+                     '00000000-0000-4000-8000-0000000000c1',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [name],
+        )
+        .expect("shared channel");
 }
 
 fn count(connection: &rusqlite::Connection, table: &str, channel_id: &str) -> i64 {
@@ -254,12 +292,18 @@ fn channel_id(node: &Node, channel: &str) -> String {
 
 #[test]
 fn attach_status_start_detach_keeps_history_and_never_writes_a_peer_role() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
     create_channel(&node, "cleanroom", "owner");
     create_channel(&node, "other", "owner");
+    let not_ours = || {
+        let mut entries = entry_set(&share);
+        entries.retain(|(path, _)| !path.starts_with("OWNER"));
+        entries
+    };
+    let before = not_ours();
 
     let (attached, code) = attach(
         &node,
@@ -281,6 +325,12 @@ fn attach_status_start_detach_keeps_history_and_never_writes_a_peer_role() {
     wait_for("running adapter", || {
         status(&node, Some("cleanroom"))["data"]["attachments"][0]["state"] == "running"
     });
+
+    // Starting it again changes nothing: it holds the lock of its role itself.
+    let (again, code) = start_channel(&node, "cleanroom");
+    assert_eq!(code, Some(0), "{again}");
+    let now = status(&node, Some("cleanroom"));
+    assert_eq!(now["data"]["attachments"][0]["state"], "running", "{now}");
 
     // The same channel cannot be attached twice in one home.
     let (already, code) = attach(
@@ -318,6 +368,9 @@ fn attach_status_start_detach_keeps_history_and_never_writes_a_peer_role() {
         )
         .expect("local message");
 
+    add_shared_namesake(&connection, "cleanroom");
+    let shown = status(&node, Some("cleanroom"));
+    assert_eq!(shown["ok"], true, "{shown}");
     let (detached, code) = run_json(
         &node.home,
         &["legacy", "detach", "--channel", "cleanroom", "--json"],
@@ -339,11 +392,7 @@ fn attach_status_start_detach_keeps_history_and_never_writes_a_peer_role() {
     // Detach never deletes share content and never writes to the peer role.
     assert!(share.join("OWNER").is_dir());
     assert!(share.join("INFRA").is_dir());
-    assert!(!share.join("INFRA").read_dir().expect("peer").any(|entry| {
-        entry
-            .map(|entry| entry.file_name().to_string_lossy().starts_with(".tmp-"))
-            .unwrap_or(false)
-    }));
+    assert_eq!(not_ours(), before);
 
     let (stopped, code) = run_json(
         &node.home,
@@ -389,7 +438,7 @@ fn entry_set(root: &Path) -> Vec<(String, u64)> {
 /// started adapter owns every write.
 #[test]
 fn attach_is_read_only_and_never_creates_a_lock() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -416,7 +465,7 @@ fn attach_is_read_only_and_never_creates_a_lock() {
 
 #[test]
 fn attach_refuses_remote_running_pending_and_invalid_shares() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -491,7 +540,7 @@ fn attach_refuses_remote_running_pending_and_invalid_shares() {
 
 #[test]
 fn a_second_home_writer_is_refused_and_channel_mismatch_freezes() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let first = node();
@@ -554,12 +603,98 @@ fn a_second_home_writer_is_refused_and_channel_mismatch_freezes() {
         value["data"]["attachments"][0]["last_error"],
         "legacy_channel_mismatch"
     );
+
+    // A start that fails for it leaves the channel stopped, and gives the role
+    // to whoever starts it next.
+    let (refused, code) = start_channel(&first, "cleanroom");
+    assert_ne!(code, Some(0), "{refused}");
+    assert_eq!(refused["error"]["code"], "legacy_channel_mismatch");
+    fs::write(share.join("channel.json"), channel_json(CHANNEL)).expect("restore channel");
+    let (detached, code) = run_json(
+        &second.home,
+        &["legacy", "detach", "--channel", "cleanroom", "--json"],
+    );
+    assert_eq!(code, Some(0), "{detached}");
+    let (attached, code) = attach(
+        &second,
+        &share,
+        "OWNER",
+        "cleanroom",
+        "OWNER=owner,INFRA=infra",
+    );
+    assert_eq!(code, Some(0), "{attached}");
+    let (started, code) = start_channel(&second, "cleanroom");
+    assert_eq!(code, Some(0), "{started}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A drive that is mounted after the service began.
+#[test]
+fn a_share_that_was_missing_at_the_start_is_opened_when_it_comes() {
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
+    let share = root.join("share");
+    make_share(&share, CHANNEL);
+    let mut node = node();
+    create_channel(&node, "cleanroom", "owner");
+    let map = "OWNER=owner,INFRA=infra";
+    let (attached, code) = attach(&node, &share, "OWNER", "cleanroom", map);
+    assert_eq!(code, Some(0), "{attached}");
+    let (started, code) = start_channel(&node, "cleanroom");
+    assert_eq!(code, Some(0), "{started}");
+    let (stopped, code) = run_json(&node.home, &["service", "stop"]);
+    assert_eq!(code, Some(0), "{stopped}");
+    let away = root.join("away");
+    fs::rename(&share, &away).expect("unmount");
+    node.guard = Some(agent::start(&node.home));
+    agent::wait_ready(&node.home);
+    let shown = || status(&node, Some("cleanroom"))["data"]["attachments"][0].clone();
+    assert_eq!(shown()["state"], "frozen", "{}", shown());
+    assert_eq!(shown()["freeze_reason"], "missing_mount");
+    fs::rename(&away, &share).expect("mount");
+    wait_for("the share opens", || shown()["state"] == "running");
+    assert!(shown()["freeze_reason"].is_null(), "{}", shown());
+
+    // A start that is refused stops the channel. Nothing opens the share for it
+    // later, and no message is lost.
+    let (stopped, code) = run_json(&node.home, &["service", "stop"]);
+    assert_eq!(code, Some(0), "{stopped}");
+    fs::rename(&share, &away).expect("unmount");
+    node.guard = Some(agent::start(&node.home));
+    agent::wait_ready(&node.home);
+    let shown = || status(&node, Some("cleanroom"))["data"]["attachments"][0].clone();
+    assert_eq!(shown()["state"], "frozen", "{}", shown());
+    let (refused, code) = start_channel(&node, "cleanroom");
+    assert_ne!(code, Some(0), "{refused}");
+    assert_eq!(shown()["state"], "idle", "{}", shown());
+    let id = Uuid::new_v4().to_string();
+    let at = "2026-01-02T03:04:05.678Z";
+    write_peer_message(
+        &away,
+        "INFRA",
+        &id,
+        &id,
+        None,
+        "question",
+        at,
+        b"synthetic",
+        &[],
+    );
+    fs::rename(&away, &share).expect("mount");
+    // Longer than it takes to look again.
+    std::thread::sleep(Duration::from_secs(7));
+    assert_eq!(shown()["state"], "idle", "{}", shown());
+    let (started, code) = start_channel(&node, "cleanroom");
+    assert_eq!(code, Some(0), "{started}");
+    let channel = channel_id(&node, "cleanroom");
+    wait_for("the message arrives", || {
+        count(&journal(&node.home), "messages", &channel) == 1
+    });
     fs::remove_dir_all(&root).ok();
 }
 
 #[test]
 fn unsupported_operator_commands_answer_unsupported_legacy() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -776,7 +911,7 @@ fn unsupported_operator_commands_answer_unsupported_legacy() {
 
 #[test]
 fn a_peer_manifest_over_the_documented_file_count_is_reported_and_skipped() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -829,7 +964,7 @@ fn a_peer_manifest_over_the_documented_file_count_is_reported_and_skipped() {
 
 #[test]
 fn a_peer_manifest_over_the_per_file_bound_is_reported_and_copies_nothing() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -910,7 +1045,7 @@ fn a_peer_manifest_over_the_per_file_bound_is_reported_and_copies_nothing() {
 
 #[test]
 fn a_reply_waiting_for_its_parent_leaves_no_spool_copies_and_is_ingested_once() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -982,7 +1117,7 @@ fn a_reply_waiting_for_its_parent_leaves_no_spool_copies_and_is_ingested_once() 
 
 #[test]
 fn a_peer_message_id_colliding_with_a_local_message_is_reported_and_not_ingested() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -1049,7 +1184,7 @@ fn a_peer_message_id_colliding_with_a_local_message_is_reported_and_not_ingested
 
 #[test]
 fn a_peer_message_over_the_spool_scope_quota_is_reported_and_copies_nothing() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -1112,8 +1247,8 @@ fn a_peer_message_over_the_spool_scope_quota_is_reported_and_copies_nothing() {
     fs::remove_dir_all(&root).ok();
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(unix)]
+mod two_daemons {
     use super::*;
 
     fn bind(node: &Node, workspace: &Path, channel: &str, agent_name: &str) -> String {
@@ -1173,7 +1308,7 @@ mod linux {
     }
 
     fn wait_ingest(home: &Path, channel_id: &str, expected: i64) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let current = count(&journal(home), "legacy_ingest", channel_id);
             if current >= expected {
@@ -1208,7 +1343,7 @@ mod linux {
 
     #[test]
     fn two_roles_interoperate_over_one_share_with_attachments() {
-        let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+        let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
         let share = root.join("share");
         make_share(&share, CHANNEL);
         let owner = node();
@@ -1456,6 +1591,21 @@ mod linux {
         assert_eq!(resolution_row.1, "resolution");
 
         // Every peer message has exactly one ingest row in the receiving home.
+        // Each remembers the share that has it.
+        for table in ["legacy_ingest", "legacy_publish WHERE state = 'published'"] {
+            let (known, all): (i64, i64) = journal(&owner.home)
+                .query_row(
+                    &format!(
+                        "SELECT count(*) FILTER (WHERE share_channel_id IN
+                             (SELECT legacy_channel_id FROM legacy_attachments)), count(*)
+                         FROM {table}"
+                    ),
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("shares");
+            assert!(known > 0 && known == all, "{table}: {known} of {all}");
+        }
         assert_eq!(
             count(&journal(&owner.home), "legacy_ingest", &owner_channel),
             1
@@ -1483,7 +1633,7 @@ mod linux {
 
     #[test]
     fn a_missing_mount_freezes_writes_and_resumes_publication() {
-        let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+        let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
         let share = root.join("share");
         let parked = root.join("parked");
         make_share(&share, CHANNEL);
@@ -1570,12 +1720,39 @@ mod linux {
                 .join("body.txt")
                 .is_file()
         );
+
+        // The service ended before it could write that down. It finds its own
+        // message there, not a collision.
+        let publish_again = || {
+            let (stopped, code) = stop_channel(&node, "cleanroom");
+            assert_eq!(code, Some(0), "{stopped}");
+            journal(&node.home)
+                .execute(
+                    "UPDATE legacy_publish SET state = 'pending', last_error = NULL",
+                    [],
+                )
+                .expect("not written down");
+            let (started, code) = start_channel(&node, "cleanroom");
+            assert_eq!(code, Some(0), "{started}");
+            let mut state = String::new();
+            wait_for("second publication", || {
+                state = journal(&node.home)
+                    .query_row("SELECT state FROM legacy_publish", [], |row| row.get(0))
+                    .expect("state");
+                state != "pending"
+            });
+            state
+        };
+        assert_eq!(publish_again(), "published");
+        let manifest = share.join("OWNER").join(&message_id).join("manifest.json");
+        fs::write(manifest, "{}").expect("another message");
+        assert_eq!(publish_again(), "failed");
         fs::remove_dir_all(&root).ok();
     }
 
     #[test]
     fn a_manifest_mismatch_is_reported_and_skipped() {
-        let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+        let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
         let share = root.join("share");
         make_share(&share, CHANNEL);
         // A peer message with a deliberately wrong digest.

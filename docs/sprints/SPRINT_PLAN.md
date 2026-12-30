@@ -13,6 +13,7 @@ The [backlog](BACKLOG.md) owns state, assignments and dependencies. Read the [ac
 | Operations | S07–S08 | Channel removal and selective retention with recovery tests |
 | Agent integration | S09 | Host-by-host results for the five coding tools |
 | Release | S10–S11 | Migration rehearsal, native packages and operational sign-off |
+| Simple setup | S12 | One link to join, no identity provider, and a web app |
 
 ## Release boundaries
 
@@ -214,3 +215,76 @@ Design: [docs/delivery.md](../delivery.md) and [installation requirements](../in
 - F-061 · One-command installation from a stable URL (S)
 - F-062 · Verified client self-update and rollback (M)
 - F-060 · Release candidate and operator guide (M)
+
+## S12, Links, keys and the web app
+
+Milestone: Simple setup
+
+Goal: Let a team start and join a server without an identity provider or a configuration file.
+
+Exit: Set up a server in a browser, add a second person with one link, exchange a message, then approve an archive with a passkey.
+
+Design: [docs/hld/17-keys-and-web-app.md](../hld/17-keys-and-web-app.md)
+
+- F-066 · Invite links and keys replace OpenID (L)
+- F-067 · Passkeys and approval of deletions (L)
+- F-068 · One-command setup for people and folders (M)
+- F-069 · Server web app (L)
+
+## S13, Local task memory and recovery
+
+Milestone: Resume after an abrupt restart
+
+Goal: Resume a task with another bound local agent without server setup.
+
+Exit: In a disposable checkout, record a brief and decision, edit a file and kill the agent and daemon. Resume in another authorised harness, recover the saved context, find the edit through Git and identify the outstanding check. Verify the local setup and recovery HTML examples.
+
+Design: [docs/hld/18-task-memory-and-reviews.md](../hld/18-task-memory-and-reviews.md)
+
+- F-070 · Durable local task journal (M)
+- F-071 · Resume and parallel worktree progress (M)
+- F-072 · Incremental capture and Claude Code–Codex recovery (L)
+- F-073 · Local controls, private preferences and recovery runbook (M)
+
+## S14, Opt-in cross-machine task memory
+
+Milestone: Resume while the origin device is offline
+
+Goal: Share task memory explicitly and retrieve an authorised, confirmed version on another device.
+
+Exit: Use two disposable homes and a loopback server. Resume a synced decision with the origin offline. Save an update on the offline origin, reconnect and verify ordered replay and deduplication. Verify the sharing, sync and recovery HTML examples.
+
+Design: [docs/hld/18-task-memory-and-reviews.md](../hld/18-task-memory-and-reviews.md)
+
+- F-074 · Authorised task publication and remote event storage (L)
+- F-075 · Offline replay, sync state and concurrent edits (L)
+- F-076 · Retention, deletion and backup for shared memory (L)
+
+## S15, Seven-harness rollout
+
+Milestone: One resume contract across seven harnesses
+
+Goal: Make task discovery, save and resume usable across the supported harnesses.
+
+Exit: Record per-harness local resume, explicit save, automatic capture where supported and manual fallback. Run a cross-device handoff using different harnesses and identify every unverified host or OS. Verify the per-host and MCP HTML instructions.
+
+Design: [docs/hld/18-task-memory-and-reviews.md](../hld/18-task-memory-and-reviews.md)
+
+- F-077 · Grok Build, Antigravity, OpenCode, Pi and Oh My Pi adapters (L)
+- F-078 · Optional local MCP bridge (M)
+- F-079 · Seven-host pilot and operator guide (L)
+
+## S16, Revision-linked review requests
+
+Milestone: Verify a fix at its exact revision
+
+Goal: Make requests, findings, re-review and verdict history easy to follow locally and across devices.
+
+Exit: Request review at A, record a finding, fix at B and verify B in a new pass. Repeat across two disposable homes and a loopback server, with an unavailable commit and reconnect retry. Verify the review, recovery and export HTML examples.
+
+Design: [docs/hld/18-task-memory-and-reviews.md](../hld/18-task-memory-and-reviews.md)
+
+- F-080 · Request a review of a fixed Git revision (M)
+- F-081 · Findings, verdicts and re-review (L)
+- F-082 · Review queue and evidence export (M)
+- F-083 · Local and cross-machine review pilot (M)

@@ -1,0 +1,180 @@
+{
+  "summary": "Round 43 independent read-only audit of Postquay commit 6a1de57 (2-sync-client) across src/sync.rs, src/workers.rs, src/client/*, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, and their integration in src/service.rs, src/messages.rs, src/bindings.rs, src/sync_quarantine.rs, src/spool.rs, src/file_io.rs, src/journal.rs, and src/schema_021.sql. Most Cycle 42 fixes (SC42-001 drain_pending, LC42-003/LC42D-003 stop_current, LC42C-001 may_have_arrived fail guard, LC42B-001 adopt_remote_channel, LC42-002 Logout pending_stream_auth check, LC42-004/SC42-002 pending_accepted, and LC42-001/SC42-003 outbox-vs-quarantine reconciliation) are properly implemented on their primary code paths, but four proven residual/parallel defects remain: three P2 S4-R3 revocation-durability defects under transient SQLite errors (SC43-001 in drain_worker_events StreamAuth, SC43-002 in login_complete, SC43-003 in resolve_deferred/preserve_failed_queue_outcomes) and one P3 sync_quarantine reconciliation gap in messages::accept_held during queue resubmit (SC43-004).",
+  "findings": [
+    {
+      "id": "SC43-001",
+      "title": "WorkerEvent::StreamAuth clobbers or erases queued revocations in pending_stream_auth and omits revocation_epoch bump on transient SQLite error (incomplete LC42C-004 / LC39D-03 fix)",
+      "category": "reliability",
+      "location": "src/service.rs:22316-22354 (drain_worker_events WorkerEvent::StreamAuth arm) vs src/service.rs:7345-7388 (apply_or_queue_sign_in_lost)",
+      "evidence": "In src/service.rs:22327-22346, WorkerEvent::StreamAuth calls apply_worker_status directly and on Err executes `sync_runtime.pending_stream_auth.insert(profile_id.clone(), error)` without bumping `revocation_epoch` and without checking whether `pending_stream_auth` already holds a revocation error; on Ok it unconditionally executes `sync_runtime.pending_stream_auth.remove(&profile_id)`. By contrast, LC42C-004's `apply_or_queue_sign_in_lost` (src/service.rs:7373-7387) bumps `revocation_epoch` with `\"grant_revoked\"` when `profiles::is_revoked` is true and guards insertion with `if incoming_revoked || !existing_revoked`. Furthermore, `daemon_loop` calls `drain_worker_events` at src/service.rs:880 before polling `PendingAttach` (line 887), `PendingUpload` (line 947), and `resolve_deferred` (line 1020).",
+      "reproduction": "Case A (revocation clobber/erasure): (1) Profile P has a queued revocation `pending_stream_auth[P] = \"device_revoked\"` (e.g., from apply_or_queue_sign_in_lost or an earlier StreamAuth whose SQLite write failed while P stayed CONNECTED in SQLite). (2) On the next tick, the top-of-drain_worker_events retry (lines 22211-22234) fails transiently on SQLite, leaving `\"device_revoked\"` in `pending_stream_auth`. (3) In the same `events.try_recv()` loop, a same-sign-in non-revocation `WorkerEvent::StreamAuth { error: \"invalid_token\" }` (or `\"credential_store_unavailable\"`) is processed at lines 22316-22354: if SQLite is still failing, line 22340 overwrites `\"device_revoked\"` with `\"invalid_token\"`; if SQLite recovers before line 22327, `apply_worker_status` succeeds for `\"invalid_token\"` against the still-CONNECTED row and line 22343 deletes `\"device_revoked\"` from `pending_stream_auth`. Case B (missed same-tick barrier): A `WorkerEvent::StreamAuth` carrying `\"grant_revoked\"` / `\"membership_lapsed\"` fails transiently on SQLite at line 22327; `revocation_epoch` is not bumped, and later in the same `daemon_loop` tick SQLite recovers so in-flight `PendingAttach`/`PendingUpload`/`resolve_deferred` sees an unchanged `revocation_epoch` and a CONNECTED DB row.",
+      "root_cause": "LC42C-004 added revocation-precedence and immediate `revocation_epoch` bumping in `apply_or_queue_sign_in_lost` for PendingUpload/PendingHydration, but left `drain_worker_events`'s `WorkerEvent::StreamAuth` arm using raw `apply_worker_status` + unconditional insert/remove on `pending_stream_auth`.",
+      "impact": "An administrator revocation (`device_revoked`/`grant_revoked`/`membership_lapsed`) can be silently downgraded to `invalid_token`/`credential_store_unavailable` or completely erased from `pending_stream_auth` under transient SQLite contention, allowing pre-revocation drafts to escape S4-R3 holding and auto-replay on subsequent re-login, or allowing in-flight sends/attaches on the same tick to bypass the revocation barrier.",
+      "recommendation": "Route `WorkerEvent::StreamAuth` through a shared sign-in-loss helper (matching `apply_or_queue_sign_in_lost`): (1) if `pending_stream_auth` already holds a revocation and the incoming `StreamAuth` is non-revocation, do not apply the non-revocation status over it and do not overwrite or remove the queued revocation; (2) when an incoming `StreamAuth` is a revocation and SQLite fails transiently, immediately call `sync_runtime.bump_revocation_epoch_with_reason(&profile_id, \"grant_revoked\")` before queueing in `pending_stream_auth`.",
+      "tradeoffs": "Minimal complexity: reuses the existing helper pattern and keeps non-revocation stream auth errors from racing ahead of pending revocations.",
+      "verification": "Add daemon unit tests injecting transient SQLite errors during `drain_worker_events`: (1) assert a queued `device_revoked` in `pending_stream_auth` survives a subsequent `WorkerEvent::StreamAuth { error: \"invalid_token\" }` both when SQLite stays busy and when SQLite recovers mid-drain; (2) assert a transiently failing `WorkerEvent::StreamAuth { error: \"grant_revoked\" }` bumps `revocation_epoch` immediately so same-tick `PendingAttach`/`PendingUpload`/`Publish` holds pre-revocation drafts.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC43-002",
+      "title": "login_complete ignores pending revocations in sync_runtime.pending_stream_auth, clearing them and auto-replaying pre-revocation drafts (parallel gap to LC42-002)",
+      "category": "reliability",
+      "location": "src/service.rs:9320-9348,9394-9415 (dispatch_async login_complete arm) vs src/service.rs:17726-17745 (DeferredKind::Logout)",
+      "evidence": "In `login_complete` (src/service.rs:9322-9348), `was_revoked` inspects only the persisted SQLite row: `previous.as_ref().is_some_and(|row| profiles::is_revoked(row.last_error.as_deref()))`. It does not check `sync_runtime.pending_stream_auth.get(&profile_id)`. Then at line 9394 it unconditionally executes `sync_runtime.pending_stream_auth.remove(&row.profile_id)` and at line 9415 schedules `sync_runtime.reconcile_due.insert(row.profile_id.clone())`. By contrast, LC42-002 fixed this exact omission in `DeferredKind::Logout` (src/service.rs:17732-17738) by checking `sync_runtime.pending_stream_auth.get(&row.profile_id).is_some_and(|e| profiles::is_revoked(Some(e.as_str())))`.",
+      "reproduction": "(1) Profile P is in `reauth_required` with non-revocation `last_error = \"invalid_token\"` (so `row.is_connected() == false`, permitting `login_preflight` + `login_complete`) and has a consented draft D queued in `outbox`. (2) Per LC42-003 (`stop_current`), a same-sign-in `PendingUpload` or `PendingHydration` returns `WorkerStatus::ReauthRequired { error: \"device_revoked\" }` on tick T (lines 960/985, after `drain_worker_events` at line 880). `apply_or_queue_sign_in_lost` encounters a transient SQLite error, bumps `revocation_epoch`, and stores `(P, \"device_revoked\")` in `sync_runtime.pending_stream_auth`, while SQLite still holds `last_error = \"invalid_token\"`. (3) Before `drain_worker_events` commits the pending revocation (e.g. on the same tick T at line 1143 when `dispatch_async` handles `login_complete`), `login_complete` reads `previous.last_error == Some(\"invalid_token\")`, computes `was_revoked = false`, skips `hold_profile_drafts_with_reason`, deletes `(P, \"device_revoked\")` from `pending_stream_auth` at line 9394, and inserts P into `reconcile_due` at line 9415. Draft D is silently auto-replayed under the new sign-in, violating S4-R3.",
+      "root_cause": "LC42-002 added the `sync_runtime.pending_stream_auth` revocation check to `DeferredKind::Logout` when a pending revocation had not yet flushed to SQLite, but did not apply the same check to `login_complete`.",
+      "impact": "Under transient SQLite contention during re-login after a non-revocation reauth pause escalated to device/grant revocation, queued pre-revocation drafts are never moved to `held_drafts` and are automatically replayed under the new sign-in, violating S4-R3.",
+      "recommendation": "In `login_complete` (src/service.rs:9324), compute `was_revoked` as `previous.as_ref().is_some_and(|row| profiles::is_revoked(row.last_error.as_deref())) || sync_runtime.pending_stream_auth.get(&profile_id).is_some_and(|e| profiles::is_revoked(Some(e.as_str())))` so pending revocations hold pre-revocation drafts with `\"grant_revoked\"` and bump `revocation_epoch` before `pending_stream_auth.remove` and `reconcile_due.insert`.",
+      "tradeoffs": "None; a one-line runtime map check with zero extra DB or network cost.",
+      "verification": "Add a unit test where a profile in `reauth_required` (`invalid_token`) has a queued consented draft and `sync_runtime.pending_stream_auth` contains `\"device_revoked\"`, invoke `login_complete`, and verify the draft moves to `held_drafts` with `reason = 'grant_revoked'` instead of remaining in `outbox` for replay.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC43-003",
+      "title": "resolve_deferred drops ReauthRequired and Locked worker statuses on transient SQLite errors in apply_worker_status_guarded, causing Publish and QueueReconcile to miss GrantRevoked barriers",
+      "category": "reliability",
+      "location": "src/service.rs:17854-17896 (DeferredKind::Publish), src/service.rs:18330-18389 (DeferredKind::QueueReconcile), src/service.rs:23265-23379 (preserve_failed_queue_outcomes), and all resolve_deferred arms calling apply_worker_status_guarded",
+      "evidence": "LC42C-004 introduced `apply_or_queue_sign_in_lost` only for `PendingUpload` (src/service.rs:956-967) and `PendingHydration` (src/service.rs:981-992). Every arm in `resolve_deferred` still calls `apply_worker_status_guarded` directly. When a worker returns `WorkerStatus::ReauthRequired { error: \"device_revoked\" }` (or `\"invalid_token\"` / `WorkerStatus::Locked`) and `apply_worker_status_guarded` fails transiently on SQLite: (1) neither `revocation_epoch` nor `pending_stream_auth` is updated, so the profile remains `connected` in SQLite and background arms (`Sync`, `Tombstone`, `Retirements`, `Session`, `ChannelList`, `ReconcileBackground`) discard the error with `let _ = apply_worker_status_guarded(...)`; (2) in `DeferredKind::Publish` (lines 17854-17895), if `report.outcome` is `WorkerOutcome::Failed(WorkerFailure::GrantRevoked)` and `apply_worker_status_guarded` fails, `profile_barrier_reason` at line 17884 returns `None` (neither DB nor `revocation_epoch` changed), skipping `queue_revoked_hold` and scheduling `reconcile_due.insert(profile_id)` at line 17892; (3) in `DeferredKind::QueueReconcile` (lines 18330-18345), `preserve_failed_queue_outcomes` calls `profile_barrier_reason` (returns `None`), and line 23332 only preserves `QueueOutcome::Held` when `reason == \"membership_revoked\"` (ignoring `\"grant_revoked\"`), so neither `pending_stream_auth` nor `pending_revoked_holds` captures the grant revocation.",
+      "reproduction": "(1) Start a remote `Publish` (with `allow_queue = true`) or `QueueReconcile` on a connected profile P. (2) The server revokes the device/grant and returns HTTP 401/403 `device_revoked`, so the worker replies with `status = WorkerStatus::ReauthRequired { error: \"device_revoked\" }` and `outcome = WorkerOutcome::Failed(WorkerFailure::GrantRevoked)` (or `QueueOutcome::Held { reason: \"grant_revoked\", .. }`). (3) Inject a transient SQLite busy/write error during `apply_worker_status_guarded` in `resolve_deferred`. (4) Observe that `profiles` stays `connected`, `pending_stream_auth` stays empty, `revocation_epoch` is not bumped, `pending_revoked_holds` is not populated, channels and wakes remain running, and `Publish` schedules `reconcile_due.insert(P)` while dropping the revocation completely.",
+      "root_cause": "Transient SQLite error fallback to `pending_stream_auth` + `revocation_epoch` bump was implemented in `apply_or_queue_sign_in_lost` for uploads and hydrations only, not inside `apply_worker_status_guarded` (or a shared wrapper called by `resolve_deferred`), and `preserve_failed_queue_outcomes` only handled `QueueOutcome::Held` for `\"membership_revoked\"` rather than `\"grant_revoked\"`.",
+      "impact": "A transient SQLite error while resolving any deferred worker reply carrying `ReauthRequired` (`device_revoked`/`invalid_token`/`credential_not_found`) or `Locked` drops the sign-in loss transition completely, leaving the profile falsely `connected` with running channels/wakes, failing to hold pre-revocation drafts under S4-R3, and re-scheduling queue reconciliation on a revoked grant.",
+      "recommendation": "Inside `apply_worker_status_guarded` (or a shared helper called by all `resolve_deferred` arms), when `apply_worker_status` returns `Err` and `status` is `WorkerStatus::ReauthRequired { error }` or `WorkerStatus::Locked`, immediately bump `revocation_epoch` if `profiles::is_revoked(Some(&error))` and queue into `sync_runtime.pending_stream_auth` with revocation precedence (`incoming_revoked || !existing_revoked`). Because `revocation_epoch` is bumped before `Err` returns, `profile_barrier_reason` in `DeferredKind::Publish` and `preserve_failed_queue_outcomes` will automatically observe `Some(\"grant_revoked\")` and queue `pending_revoked_holds`; also allow `QueueOutcome::Held { reason: \"grant_revoked\", .. }` in `preserve_failed_queue_outcomes`.",
+      "tradeoffs": "Centralizing sign-in-loss queuing in `apply_worker_status_guarded` eliminates three divergent call-site implementations (`PendingUpload`/`PendingHydration`, `resolve_deferred`, `drain_worker_events`) and ensures uniform S4-R3 handling.",
+      "verification": "Add unit tests for `resolve_deferred` (`Publish`, `QueueReconcile`, and `Sync`) injecting a transient SQLite failure when `report.status` is `WorkerStatus::ReauthRequired { error: \"device_revoked\" }` and `WorkerStatus::Locked`: verify `pending_stream_auth` records the status, `revocation_epoch` increments on revocation, `pending_revoked_holds` captures queued operations, and the next `drain_worker_events` tick durably pauses the profile and holds drafts.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC43-004",
+      "title": "messages::accept_held omits sync_quarantine cleanup when queue resubmit discovers a committed receipt after concurrent regression/purge quarantine (parallel gap to LC42-001 / SC42-003)",
+      "category": "data-integrity",
+      "location": "src/messages.rs:3536-3597 (accept_held), called from src/service.rs:18480-18495 (DeferredKind::Resubmit WorkerOutcome::OperationFound)",
+      "evidence": "LC42-001 / SC42-003 updated `messages::mark_accepted` (src/messages.rs:1110-1185) to delete from both `held_drafts` and `sync_quarantine` before recording an `accepted` outbox receipt. However, `messages::accept_held` (src/messages.rs:3536-3597), called by `DeferredKind::Resubmit` when `source.held == true` and the server returns `WorkerOutcome::OperationFound { seq }`, deletes only from `held_drafts` (lines 3550-3561) and then executes `INSERT INTO outbox ... VALUES (..., 'accepted', ...)` (lines 3562-3594) without deleting any matching row from `sync_quarantine`.",
+      "reproduction": "(1) Channel C has a held draft H (`held_drafts` row with `operation_id = O`). (2) Operator runs `queue resubmit` for O, which loads `ResubmitSource { held: true, .. }` and dispatches `FetchOperation` (`DeferredKind::Resubmit`). (3) While `FetchOperation` is in flight, a concurrent `Sync` regression (`sync_quarantine::quarantine_regression`) or `Tombstone` purge (`sync_quarantine::apply_purged`) moves H from `held_drafts` into `sync_quarantine`. (4) `FetchOperation` returns `WorkerOutcome::OperationFound { seq }` (the message had committed before the regression/purge or on the surviving branch). (5) `DeferredKind::Resubmit` calls `messages::accept_held`: `DELETE FROM held_drafts` affects 0 rows (`place = None`), `INSERT INTO outbox` inserts O with `state = 'accepted'`, and the row for O remains permanently in `sync_quarantine`.",
+      "root_cause": "LC42-001 / SC42-003 reconciled `sync_quarantine` in `mark_accepted`, `mark_state`, `mark_unanswered`, and `doubt_operation`, but missed `accept_held`, which handles the `source.held == true` branch of `DeferredKind::Resubmit`.",
+      "impact": "The same `operation_id` exists simultaneously as `accepted` in `outbox` and quarantined in `sync_quarantine`: `queue list` continues reporting the committed message as quarantined, `detach --remove-cache` is blocked by `pending.quarantined > 0`, and `spool::unreferenced_staged` retains spool files referenced by the stale `sync_quarantine` row.",
+      "recommendation": "Inside `messages::accept_held`'s transaction (src/messages.rs:3549-3595), execute `DELETE FROM sync_quarantine WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3` in addition to `DELETE FROM held_drafts` before inserting the `accepted` outbox row (and reuse the deleted quarantine `rowid` if `place` is `None`, or leave `NEXT_PLACE`).",
+      "tradeoffs": "Single extra indexed DELETE inside an existing transaction; negligible overhead.",
+      "verification": "Add a unit test in `src/messages.rs` (or `src/service.rs`) that creates a `ResubmitSource` with `held: true`, moves the row from `held_drafts` to `sync_quarantine` via `quarantine_regression`, calls `messages::accept_held`, and asserts `sync_quarantine` contains 0 rows for the operation while `outbox` holds the single `accepted` row.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Schema 21 `sync_cursors.drain_pending` (SC42-001) is cleanly plumbed across schema_021.sql, journal.rs validation, sync.rs (note_snapshot_incomplete, mark_drain_pending, apply_page, running_targets, cursor), bindings.rs (all adopt/attach/join/create paths), attachments.rs (evict_cache), messages.rs (reconcile_cursors), and service.rs (startup scheduling), preventing post-eviction/post-join snapshot pagination from stranding across restarts or idle windows.",
+    "Per-profile worker isolation (`WorkerRegistry`, `WorkerReply.sign_in`, `has_newer`, `stop_current`, `while_current`) cleanly separates network/credential/stream I/O from the service event loop and prevents stale-sign-in replies from clobbering a newer login while still allowing same-sign-in revocations to escalate a non-revocation StreamAuth pause (LC42-003 / LC42D-003).",
+    "Strict HTTP/WS client security boundaries in src/client/{mod,credential,http,ws}.rs: HTTPS enforcement (except loopback), redirect disabled, bounded response/stream frame/JSON sizes, origin/host validation, single-flight token refresh with revocation distinction, and content-free error bodies.",
+    "Attachment spooling, chunked upload, and download hydration (`src/attachments.rs`, `src/spool.rs`, `src/file_io.rs`, `PendingUpload`/`PendingHydration` in `src/service.rs`) enforce SHA-256 verification, atomic spool staging, `may_have_arrived` fail-safe protection (LC42C-001), bounded concurrent worker pools, and deterministic cleanup on failure or settlement.",
+    "Durable retry sets (`SyncRuntime::pending_accepted`, `pending_uncertain`, `pending_revoked_holds`, `pending_stream_auth`) coupled with `refresh_being_sent` protect server-committed and in-doubt operations against premature expiry (`expire_queued_excluding`) and user discard during transient SQLite faults."
+  ],
+  "coverage": [
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-489 (complete). Verified invitation parsing, origin/profile validation, URL rules, and content-free error mapping."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read lines 1-274 (complete). Verified OS credential store abstraction, ref naming, and CredentialError mapping (NotFound vs Unavailable)."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read lines 1-2189 (complete). Verified HTTP transport bounds, disabled redirects, timeout budgets, single-flight token refresh, idempotency headers, status classification (401/403 revocation vs invalid_token, 409 generation/conflict, 410/404 tombstone, 429 retry-after), and streaming upload/download chunking."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read lines 1-800 (all production code + test start). Verified WebSocket hint stream handshake, TLS/loopback rules, 1008 / 401 / 403 auth classification, bounded frame parsing, and capped reconnect backoff."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read lines 1-800 (all production code). Verified observed/desired state transitions, `is_revoked` classification, `set_observed_and_pause_channels` preservation of revocation reasons (`LC40D-003`), and `upsert_signed_in`."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read lines 1-800 (all production snapshot, CoordinationCache, queue_summary, leave_local, and roster code). Verified content-free status aggregation and quarantine/held/uncertain counters."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read lines 1-800 (all production code). Verified `evict_cache` setting `sync_cursors.drain_pending = 1` (SC42-001), download offset/state transitions, and verified-cache path hygiene."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read lines 1-1600 (all production code). Verified opt-in wake settings, coalescing, rate limiting, `cancel_profile` / `cancel_channel` on revocation/stop/detach, and supervisor lifecycle."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read lines 1-3800 (all production code). Verified SC42-001 (`drain_pending` in `SyncCursor`, `SyncTarget`, `note_snapshot_incomplete`, `mark_drain_pending`, `apply_page`, `running_targets`), SC42-002 (`PendingAccepted`), SC40-001..SC40-004, SC41-001..SC41-004, SYNC-001..SYNC-014, cursor/generation monotonicity, regression detection, and refusal backoff."
+    },
+    {
+      "module": "src/schema_021.sql & src/journal.rs",
+      "depth": "full",
+      "note": "Read src/schema_021.sql (lines 1-8) and src/journal.rs (lines 1-920). Verified SC42-001 schema 21 migration (`ALTER TABLE sync_cursors ADD COLUMN drain_pending INTEGER NOT NULL DEFAULT 0`), `SCHEMA_VERSION = 21`, and `validate()` checking `drain_pending`."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read lines 1-5500 (all production code). Verified LC42-003/LC42D-003 (`WorkerRegistry::stop_current` at lines 1505-1510), SC41-002/LC41-001/LC41D-001 (`WorkerReply.sign_in`, `has_newer`, `while_current`), SC41-004/LC41-004/LC41C-003/LC41D-004, queue_pass ordering/status_rank, HistoryRetrieve pagination, upload/download worker loops, and stream event emission."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2400, 3201-10400, 11500-14900, 16001-23800 (covering full daemon_loop, remote_command, login_complete, PendingAttach, PendingUpload, PendingHydration, apply_or_queue_sign_in_lost, resolve_deferred, drain_worker_events, preserve_failed_queue_outcomes, and background schedulers; skipped unrelated legacy share/TUI/local-only handlers and unit test blocks). Verified SC42-001 (631-633, 21807-21814), LC42-002/LC42C-003 (17726-17745), LC42-003/LC42D-003 (9361, 22352), LC42C-001 (6098-6112), LC42-004/LC42C-002/LC42D-002/SC42-002 (7390-7470, 17854-17920, 18330-18389, 23285-23379), LC42C-004 (956-992, 7345-7388), and earlier SC39-001, LC39D-03, LC40-002, LC40B-001, LC40C-001, LC40D-003, SC41-003/LC41-002/LC41C-001/LC41D-002, LC41-003/LC41C-002, LC41D-003, PERF-02. Identified confirmed defects SC43-001, SC43-002, and SC43-003."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 880-3800 (upload progress, pending_upload_operations, mark_accepted, mark_state, mark_refused, mark_unanswered, waiting_upload, operation_target, queue_entry, replay_fields, expire_queued_excluding, doubt_operation, barrier_for, hold_draft*, hold_profile_drafts_with_reason, discard, resubmit_source, resubmit_commit, accept_held, inbox). Verified SC42-001 (2496-2501) and SC42-003/LC42-001/LC42D-001 (`operation_target` and `sync_quarantine` cleanup in `mark_accepted`/`mark_state`/`mark_unanswered`/`doubt_operation`). Identified confirmed parallel gap SC43-004 in `accept_held` (lines 3536-3597)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read lines 1-2200 (all production code). Verified SC42-001 (`drain_pending = 1` on initial remote sync cursors at lines 344-351, 575-580, 860-865, 941-947) and LC42B-001 (`adopt_remote_channel` at lines 1809-1834)."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read lines 1-605 (complete). Verified `quarantine_regression`, `apply_purged`, `list`, `discard`, and interaction with `outbox` and `held_drafts`."
+    },
+    {
+      "module": "src/spool.rs & src/file_io.rs",
+      "depth": "full",
+      "note": "Read src/spool.rs (lines 1-800, all production code) and src/file_io.rs (lines 1-800, all production RealFs and FilePool code). Verified spool reservation, staging, `unreferenced_staged` reference checking (including `sync_quarantine`), release, reclaim, and bounded file pool."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code path audit of commit 6a1de57 in /tmp/pq-audit/neon across all assigned sync/client modules and dependent journal/message/binding/quarantine/spool paths (strictly read-only; no build, test, git, or network commands executed).",
+    "Direct line-by-line verification against code of all Cycle 39-42 `fixed pending review` items in scope (SC42-001, SC42-002/LC42-004/LC42C-002/LC42D-002, SC42-003/LC42-001/LC42D-001, LC42-002/LC42C-003, LC42-003/LC42D-003, LC42C-001, LC42C-004, LC42B-001, SC41-001..SC41-004, LC41-001..LC41-004, LC41C-001..LC41C-003, LC41D-001..LC41D-004, SC40-001..SC40-004, LC40-002, LC40B-001, LC40C-001, LC40D-003, SC39-001, LC39D-03, PERF-02, SYNC-001..SYNC-014)."
+  ],
+  "limitations": [
+    "Read-only audit environment without build, test execution (`cargo test`), git, or network access; findings are proven by static execution-path tracing rather than runtime fault-injection execution.",
+    "Platform-specific OS keyring backends (macOS Keychain, Windows Credential Manager, Linux Secret Service) and live network/TLS/WebSocket interoperability were not dynamically executed.",
+    "In src/service.rs and src/messages.rs, test blocks and unrelated local-only/legacy-share/TUI command handlers were not read in full."
+  ],
+  "release_blockers": [
+    "SC43-001: WorkerEvent::StreamAuth can clobber or erase queued revocations in pending_stream_auth and omits revocation_epoch bump on transient SQLite error, breaking S4-R3 revocation holding.",
+    "SC43-002: login_complete ignores pending revocations in sync_runtime.pending_stream_auth, clearing them and auto-replaying pre-revocation drafts on re-login (S4-R3 violation).",
+    "SC43-003: resolve_deferred drops ReauthRequired/Locked worker statuses on transient SQLite errors in apply_worker_status_guarded, leaving revoked profiles falsely connected and bypassing S4-R3 GrantRevoked holds in Publish/QueueReconcile."
+  ]
+}

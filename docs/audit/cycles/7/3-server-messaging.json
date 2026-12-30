@@ -1,0 +1,477 @@
+{
+ "summary": "Reviewed the server's messaging by reading the current code. The earlier fixes of this area are in place. Two of them need a small addition: broadcast questions that an administrator assigned are missed by the rule for returned work (3SM7-03), and the test for 3SM6-03 cannot fail (3SM7-04). Two findings are new: agents that left use up a channel's 100 places for good (3SM7-01, P2), and a server whose writer thread has stopped stays up instead of being restarted (3SM7-02). No P0 or P1 was found.",
+ "findings": [
+  {
+   "id": "3SM7-01",
+   "title": "Agents that left still use up the 100 places of a channel, so a long-lived channel becomes full for ever",
+   "category": "reliability",
+   "location": "src/server/membership.rs:1709 places_taken (used at 680, 960 and 1108)",
+   "evidence": "places_taken counts `SELECT count(*) FROM channel_agents WHERE channel_id = ?1` without a condition on `state`. A departure only sets `channel_agents.state = 'retired'` (transitions.rs commit_leave, account_leave.rs), and no code deletes a row of that table short of purging the channel. join_channel and redeem always insert a new agent row, because the old name stays reserved. The two tests that fill a channel (membership.rs, the_simple_bounds_apply_to_creation_and_joining and an_invitation_keeps_its_name_and_place_from_people_joining_directly) insert only 'active' rows, so neither covers this.",
+   "reproduction": "1. Create a team-open channel. 2. Let a member join under a new name and leave again (agent leave or account-leave), 99 times. 3. The channel now has one active agent and 99 retired ones. 4. The next join, invitation or redemption that needs a place is refused with 409 `channel_full`. Traced by reading; not run.",
+   "root_cause": "The limit is on every agent that ever joined, not on agents in the channel. The comment on places_taken and the error text (\"The channel reached the maximum number of agents\") describe the second.",
+   "impact": "Nobody new can join, and somebody who left cannot come back (which PQ-034 set out to allow), although the channel is nearly empty. An administrator has no way to free a place: retired agents cannot be reassigned or removed, so the only way out is a new channel, without the history.",
+   "recommendation": "Count only agents with `state = 'active'`, plus the pending invitations. If the total number of rows must stay bounded as well, use a separate and much higher limit with its own message.",
+   "tradeoffs": "The number of retired agents and reserved names in a channel is then no longer bounded by this limit. They are small rows, and the views of the area list active agents or open sessions.",
+   "verification": "A test that fills a channel with retired agents and expects a join to succeed, beside the existing one with active agents that expects `channel_full`.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "3SM7-02",
+   "title": "When the writer thread stops, the server keeps running without being able to write until a person restarts it",
+   "category": "reliability",
+   "location": "src/server/mod.rs serve_async (the select on `signals.recv()` and `server_task`); src/server/db.rs WriterGuard; deploy/postquay.service",
+   "evidence": "No writer job is run under catch_unwind (there is none in src/server), so a panic in any job ends the thread. WriterGuard then sets writer_up to false, `/readyz` answers 503 and each write is refused as WriterDown. serve_async waits only for a signal or for the HTTP server to end; nothing there watches writer_up. The process therefore stays alive, and `Restart=on-failure` in the systemd unit, which reacts only to an exit, does nothing. No watchdog in deploy/ uses /readyz; only the manual pilot check reads it.",
+   "reproduction": "Make any job of the writer panic (for example a test job given to WriterClient::run). The process goes on, reads are answered, and every later write fails until the process is restarted by hand. I found no input that makes a current job panic: the slices and `expect` calls in the non-test code of the messaging modules are all guarded by earlier checks. The trigger is therefore a future fault, or one in a dependency.",
+   "root_cause": "The loss of the only writer is treated as a readiness state, but it is permanent for this process.",
+   "impact": "One faulty request can stop messages, sessions, claims and sign-in renewal for every organisation until somebody notices. A restart would repair it at once.",
+   "recommendation": "Let serve_async also wait for the writer to end (for example a oneshot or Notify fired by WriterGuard). Then log it, run the ordered shutdown and return an error, so that the service manager starts the server again.",
+   "tradeoffs": "If the same request is retried and panics each time, the server restarts repeatedly, held back by RestartSec. That is visible, unlike the present state. Catching the panic per job is an alternative, but it needs care that the open transaction is rolled back.",
+   "verification": "A test that sends a panicking job to the writer and expects the serve future to end with an error within a short time.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "3SM7-03",
+   "title": "A broadcast question that an administrator assigned and that went back to the queue keeps follow-ups nobody can answer (3SM4-01 and 3SM6-01 incomplete)",
+   "category": "functional correctness",
+   "location": "src/server/messages.rs:418-432 (`returned && root.recipient_agent_id.is_some()`); src/server/claims.rs:855 (`returned = ... && root_recipient.flatten().is_some()`)",
+   "evidence": "Both places treat returned work as open to everybody only if the root question named a recipient. A broadcast question has none, but its work can still get a holder: `transitions` accepts an override for a work row without holder (select_items and load_work allow it, only `request` and `offer` refuse it, and commit_transfer compares NULL with NULL). While X holds it, reply_recipient addresses the requester's clarification to X. Once X leaves, the holder is NULL again and the root has no recipient, so the stored recipient X of the clarification is applied: validate_reply gives InvalidParent for an ack or answer by anybody else, and claim gives Forbidden.",
+   "reproduction": "1. A asks a question of everybody. 2. A channel administrator overrides it to X with reconcile_required, and X accepts. 3. A sends a clarification on the question; it is stored with recipient X. 4. X leaves without a successor. 5. B tries to claim, acknowledge or answer the clarification: refused. For a question that first named X, the same steps work. Traced by reading; not run.",
+   "root_cause": "The condition asks how the question started and not whether work that had a holder went back to the queue.",
+   "impact": "A follow-up question is left without anyone who may take it. It is limited: B can still claim and answer the root question, which also moves the thread to answered.",
+   "recommendation": "Apply the rule for returned work also to a broadcast root, for messages addressed to an agent other than the requester. The test for `root.recipient_agent_id` can go in both places; keep the recipient of messages that are addressed to the requester.",
+   "tradeoffs": "In a broadcast thread that never had a holder, an older follow-up addressed to one helper would become open to the other helpers as well. That matches how such follow-ups are stored now (without a recipient).",
+   "verification": "Extend returned_work_is_open_to_everybody_but_its_requester with a question to everybody that is given a holder, gets a clarification, and loses the holder again; then claim and answer the clarification as another agent.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "3SM7-04",
+   "title": "The test for 3SM6-03 does not notice when the fix is taken out",
+   "category": "tests",
+   "location": "src/server/transitions.rs:6726 the_order_in_which_items_are_named_does_not_matter",
+   "evidence": "The fix itself is right: resolve_leave_proposal puts the requested IDs in order before it compares them. The test only calls the helper: `assert_eq!(in_order(&[\"b\",\"a\",\"c\"]), [\"a\",\"b\",\"c\"])`. It never previews or applies a departure.",
+   "reproduction": "Compare the unsorted `requested_work` in resolve_leave_proposal again and keep in_order. The old fault is back and this test still passes.",
+   "root_cause": "The test checks that a sort sorts, not that a departure accepts items in any order.",
+   "impact": "The fault could return unseen.",
+   "recommendation": "Preview and apply a departure that names two held questions in descending order, once without a proposal and once with one.",
+   "tradeoffs": "None of note; the fixtures for this exist in the same module.",
+   "verification": "Run the new test with the old comparison put back; it must fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Every change checks membership, session, revision and receipt inside one immediate transaction of the single writer, so a request that waited in the queue is judged by the current state.",
+  "Retries are answered from receipts, also after a departure that ended the caller's own session.",
+  "Live events carry no content and only say where to look, so a slow or lost connection loses no message.",
+  "File clean-up looks again under the upload's lock and re-reads the backup leases before it deletes."
+ ],
+ "coverage": [
+  {
+   "module": "3SM6-01",
+   "depth": "full",
+   "note": "reply_recipient uses the current holder, and None once the work went back; the test in src/threads.rs asserts all three cases and can fail. A related gap for broadcast questions is 3SM7-03."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "full",
+   "note": "item_to_close is used in preview and apply for decline and cancel; the test does both with a vacant role and can fail."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "full",
+   "note": "resolve_leave_proposal orders both lists before comparing; the fix is right. Its test cannot fail for the fault: 3SM7-04."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "full",
+   "note": "error.rs cuts the named items of StaleRevisionItems at MAX_NAMED_ITEMS = 500. No test is named for it."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "full",
+   "note": "routes/uploads.rs settles the request before the lock is given up. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "full",
+   "note": "src/sync.rs inserts an empty stand-in for the root and the parent, and only a stand-in is replaced later; the test asserts both and can fail."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "full",
+   "note": "The holder may ask back, and the requester's question goes to the holder; tests in src/threads.rs and claims.rs read."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "full",
+   "note": "Uncertain and abandoned effects come first, at most 100, and the rest is counted. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "full",
+   "note": "Lists end after 500 with exact counts, and events name every item; the test covers 0 up to more than one event, replay and lookup."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "full",
+   "note": "roster_part asks for one more than the limit and the route returns `truncated`. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "full",
+   "note": "The cursor uses a saturating addition. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "full",
+   "note": "claim and publish treat returned work that named a recipient as open; the test covers claim, ack, clarification and answer. Broadcast work that got a holder by override is left out: 3SM7-03."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "full",
+   "note": "abandoned_effect is used by the view and by resolve. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "full",
+   "note": "require_heard is on every session check I found in the area. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "full",
+   "note": "One broadcast queue per organisation; a page that fell behind is checked before `reload`. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "full",
+   "note": "The channel is checked before bytes are written. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "partial",
+   "note": "receipt_id hashes everything that is not a UUID of 36 characters. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "partial",
+   "note": "rename refuses an agent that is not active with membership_revoked, after the replay lookup. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "partial",
+   "note": "The view and resolve use every active agent of the account. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "partial",
+   "note": "Sessions, claims and uploads check that the channel is open. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "partial",
+   "note": "A session that was not heard is closed and replaced. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "full",
+   "note": "commit_leave and account_leave both ask unreconciled_effect_of_agent for each agent; the test for agents was read and can fail."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "full",
+   "note": "Transfer events are split and receipts name the events; test read."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "partial",
+   "note": "deliver() ends on a stop or after SEND_TIMEOUT. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "partial",
+   "note": "Same change as 3SM3-01; both rename and assign use receipt_id. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "partial",
+   "note": "Completion and chunks check the channel and the person inside the writer transaction. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "partial",
+   "note": "The state is read again under the upload lock. No test, as the ledger says."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "partial",
+   "note": "end_claims_of_closed_sessions is called when sessions end and on reassignment. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "partial",
+   "note": "Every part of the view counts towards the limit. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "full",
+   "note": "whole_result rebuilds long lists from events, for leave and account leave; the test for leave was read."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "partial",
+   "note": "serve_async stops the workers and sockets, closes the readers and only then the writer. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "partial",
+   "note": "Hidden channels are remembered and each send has a time limit. The named test exists; I did not read its body."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "partial",
+   "note": "An early completion is refused and keeps the bytes. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-009",
+   "depth": "partial",
+   "note": "check_quota also runs for an upload that is started again. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-010",
+   "depth": "partial",
+   "note": "A failed completion leaves an upload that can go on. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "partial",
+   "note": "recheck_stream asks about the browser session. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "partial",
+   "note": "rename and assign read the administrator role inside the transaction (is_org_admin). The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-034",
+   "depth": "partial",
+   "note": "channel_membership and load_channel_access put active rows first; replay_membership ignores ended ones. The named test exists; I did not read its body. A related way to be shut out is 3SM7-01."
+  },
+  {
+   "module": "PQ-035",
+   "depth": "partial",
+   "note": "join_channel respects reserved names and counts pending invitations as places. The named test exists; I did not read its body. The same count includes agents that left: 3SM7-01."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "A receipt is looked up with its channel and agent. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "partial",
+   "note": "Messages and transitions name the agent of the session. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "partial",
+   "note": "Claims and effects hold the whole thread. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-044",
+   "depth": "partial",
+   "note": "A rename or assignment that changes nothing writes a receipt, which is read before anything else. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "partial",
+   "note": "Open proposals are closed by an archive. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "partial",
+   "note": "can_take_work and approved_sides ask for an active organisation membership and the same account. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-047",
+   "depth": "partial",
+   "note": "require_can_answer runs at preview, apply, override and commit. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-048",
+   "depth": "full",
+   "note": "Large departures use events for their lists; test read."
+  },
+  {
+   "module": "PQ-049",
+   "depth": "partial",
+   "note": "Omitted notices are counted and transfers have an index. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "partial",
+   "note": "Only notices whose events are in the page are marked. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "partial",
+   "note": "An error while reading attachments fails the page. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "partial",
+   "note": "apply_sweep looks again under the upload lock (stage_is_over). The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "partial",
+   "note": "remove_unrecorded_blobs removes files without a row after the grace period. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-054",
+   "depth": "partial",
+   "note": "Each socket send has a time limit. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "partial",
+   "note": "A fault of the server closes with its own code. The named test exists; I did not read its body."
+  },
+  {
+   "module": "PQ-056",
+   "depth": "partial",
+   "note": "The roster has a limit of 1,000 sessions. The named test exists; I did not read its body. The client's limit in src/client/http.rs was not read."
+  },
+  {
+   "module": "PQ-057",
+   "depth": "partial",
+   "note": "Create, join, redeem and assign publish members_changed; stream.rs and web/api.rs act on it. The named test exists; I did not read its body."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "partial",
+   "note": "The four indexes of schema 18 are in validate_objects."
+  },
+  {
+   "module": "WT-06",
+   "depth": "partial",
+   "note": "Readers are pooled and used again; sockets are limited per account. The named test exists; I did not read its body."
+  },
+  {
+   "module": "CONC-04",
+   "depth": "partial",
+   "note": "Reads run on blocking threads and shutdown is ordered; see 3SM2-07."
+  },
+  {
+   "module": "src/server/messages.rs, sync.rs, sessions.rs, stream.rs, claims.rs, uploads.rs, coordination.rs",
+   "depth": "full",
+   "note": "All non-test code. Test bodies were not read except where said above."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "full",
+   "note": "All non-test code, and six of its tests."
+  },
+  {
+   "module": "src/server/agents.rs, duties.rs, roster.rs, account_leave.rs, work.rs, events.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "full",
+   "note": "All non-test code: queue, writer thread and readers."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "full",
+   "note": "All non-test code, and the two tests on the limit of agents."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/schema/*.sql",
+   "depth": "partial",
+   "note": "007 and 018 in full, the head of 004, and the index statements of all files."
+  },
+  {
+   "module": "src/server/mod.rs, shutdown.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/routes/{messages,sessions,uploads}.rs",
+   "depth": "full",
+   "note": "Handlers and parsers."
+  },
+  {
+   "module": "src/server/routes/{channels,claims,coordination,transitions}.rs",
+   "depth": "partial",
+   "note": "Most handlers and parsers; the last handlers of each follow the same pattern and were not all read."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "partial",
+   "note": "All rules, and the tests on who is addressed."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "Only the live feed."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "partial",
+   "note": "Only how a trim treats uploads and blobs."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "skimmed",
+   "note": "The first half of the route table and the health routes."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Only insert_unreadable and part of insert_message, for 3SM5-02."
+  },
+  {
+   "module": "src/server/lifecycle.rs, purge.rs, tenancy.rs, people.rs, approvals.rs, invitations.rs, auth/",
+   "depth": "not_read",
+   "note": "Searched for calls that can panic, otherwise left to other passes."
+  },
+  {
+   "module": "review-context/changes.diff, baseline.md, coverage.md",
+   "depth": "not_read",
+   "note": "The current code was read instead of the diff."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with sed, grep, cat and a file viewer. No check with a pass or fail result was run on the product.",
+  "Searched for the test names given in the ledger for this area; each one searched for exists in src/ or tests/.",
+  "Checked the structure of this report with a small script."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires: no tests, server, network, git or docker. All reproductions are traced by reading.",
+  "Most regression tests were found by name only; whether they fail without their fix was judged only for the tests marked as read.",
+  "No performance was measured. The cost of the coordination view and the hourly sweep with long histories was read but not judged.",
+  "The review was made in two parts; the notes on the first part (messages, sync, sessions, stream, claims, uploads, coordination) come from a summary of my own reading."
+ ],
+ "release_blockers": []
+}

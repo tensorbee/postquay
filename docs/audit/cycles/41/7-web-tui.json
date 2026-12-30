@@ -1,0 +1,94 @@
+{
+  "summary": "Independent Round 41 read-only audit of the Postquay web application (web/src/, web/dist/, src/server/web/, src/server/routes/uploads.rs, src/server/stream.rs), terminal UI (src/tui.rs, src/ui.rs, src/terminal.rs), and user guides (docs/guide/). All three Cycle 40 fixes (WT40-001, WT40-002, WT40-003), WT39-01, and Cycle 1 fixes WT-01..WT-13 were verified directly against the snapshot code. One P4 defect was confirmed (WT41-001), reopening an uncovered gap in WT38-03: after a HistoryTrim, HistoryPolicy, or HistoryCancel mutation succeeds while the pinned channel was renamed in a concurrent snapshot, LiveState::apply_action schedules a follow-up server HistoryPolicyStatus RPC using the stale channel name without checking pinned_channel_error, querying a sibling channel that reused the name and loading its policy into the open History view. No P0-P3 release blockers were found.",
+  "findings": [
+    {
+      "id": "WT41-001",
+      "title": "WT38-03 incomplete: History follow-up HistoryPolicyStatus reads after HistoryTrim, HistoryPolicy, and HistoryCancel omit pinned_channel_error and can query a sibling channel",
+      "category": "tui-state-integrity",
+      "location": "src/tui.rs:4110-4215 (LiveState::apply_action arms for HistoryTrim, HistoryPolicy, and HistoryCancel; also HistoryApply at src/tui.rs:4096-4103)",
+      "evidence": "In LiveState::apply_action, OperatorAction::LifecycleAction (src/tui.rs:4013-4022) filters self.lifecycle_target with self.pinned_channel_error(channel_id, channel).is_none() before scheduling a follow-up LifecycleStatus RPC (WT38-03), and schedule_coordination_read/schedule_receipt_read (src/tui.rs:4376-4391) apply the same guard (WT39-01). By contrast, three History follow-up read dispatches in LiveState::apply_action omit pinned_channel_error: (1) OperatorAction::HistoryTrim (src/tui.rs:4117-4130) sets self.pending_action = Some(OperatorAction::HistoryPolicyStatus { channel, profile, scope }) whenever self.history_policy.is_some(); (2) OperatorAction::HistoryPolicy (src/tui.rs:4149-4161) unconditionally sets self.pending_action = Some(OperatorAction::HistoryPolicyStatus { channel, profile, scope }); (3) OperatorAction::HistoryCancel (src/tui.rs:4198-4210) sets self.pending_action = Some(OperatorAction::HistoryPolicyStatus { channel, profile, scope }) whenever self.history_policy.is_some(). When scope == \"server\", all three pass the stale channel name from self.history_target to service::history_policy_status(Some(profile), channel). LiveState::is_where_asked (src/tui.rs:3727-3744) only compares self.selected_channel (which stays on channel_id c1 across a rename because resolve_selection keeps existing IDs), block_for (src/tui.rs:3315) does not gate reads, and awaits(HistoryPolicyStatus) (src/tui.rs:3698-3711) matches the stale (id, name, owner) tuple in self.history_target, so the sibling channel's response is accepted and overwrites self.history_policy. (HistoryApply at src/tui.rs:4096-4103 also omits pinned_channel_error, though local scope passes immutable channel_id with profile: None so it cannot hit a sibling.)",
+      "reproduction": "1. Open LiveView::History (Z) on remote channel c1 (name \"ops\", profile \"p\"), switch to server scope (S) so history_target is Some((\"c1\", \"ops\", \"p\")), history_scope is \"server\", and history_policy is populated.\n2. Submit HistoryTrim, HistoryPolicy, or HistoryCancel (action_started records asked_from = Some((LiveView::History, Some(\"c1\")))).\n3. Before the RPC completes, apply a snapshot in which c1 is renamed to \"ops-old\" and sibling channel c2 on profile \"p\" is now named \"ops\". LiveState::apply/resolve_selection retains selected_channel = Some(\"c1\").\n4. Complete the in-flight mutation with outcome.ok = true. LiveState::apply_action passes awaits and is_where_asked and schedules pending_action = Some(OperatorAction::HistoryPolicyStatus { channel: \"ops\", profile: Some(\"p\"), scope: \"server\" }).\n5. The run loop submits HistoryPolicyStatus to service::history_policy_status(Some(\"p\"), \"ops\"), querying sibling c2. When it returns, awaits matches history_target (\"ops\", \"p\") and overwrites self.history_policy in c1's History view with c2's retention policy.",
+      "root_cause": "WT38-03 added pinned_channel_error guards to LifecycleAction's follow-up read, History's R refresh, and preview_history, but missed the post-mutation HistoryPolicyStatus follow-up read branches inside LiveState::apply_action for HistoryTrim, HistoryPolicy, and HistoryCancel (and HistoryApply for vanished channels).",
+      "impact": "When a channel is renamed while a server-scope HistoryTrim, HistoryPolicy, or HistoryCancel mutation is in flight, the TUI issues an unpinned server HistoryPolicyStatus RPC against whatever sibling channel now holds the old name and renders that sibling channel's retention policy inside the original channel's History view. Subsequent policy mutations remain blocked by submit_coord_form's pinned_channel_error check (src/tui.rs:6190), so the impact is bounded to an unintended read RPC and cross-channel policy display confusion.",
+      "recommendation": "Extract a small helper (e.g. schedule_history_policy_read(&mut self, scope: &str)) that checks self.history_target and requires self.pinned_channel_error(&channel_id, &channel).is_none() before setting self.history_policy_loading = true and self.pending_action = Some(OperatorAction::HistoryPolicyStatus { ... }), mirroring LifecycleAction (src/tui.rs:4013-4022) and schedule_coordination_read (src/tui.rs:4376-4382). Call it from the HistoryApply, HistoryTrim, HistoryPolicy, and HistoryCancel arms of LiveState::apply_action. Also guard awaits(HistoryPolicyStatus) against a renamed target when profile.is_some().",
+      "tradeoffs": "If a channel is renamed during a History mutation, the operator must press Esc and reopen History to view the updated policy under the new channel name, matching the existing pinned-channel contract already enforced in Lifecycle, Coordination, and Wake views.",
+      "verification": "Add a unit test in src/tui.rs modeled on detach_r_never_fires_coordination_rpc_and_pinned_views_do_not_query_sibling: open LiveView::History on c1 (\"ops\", profile \"p\") in server scope with history_policy loaded, call action_started for HistoryTrim/HistoryPolicy/HistoryCancel, apply a snapshot renaming c1 to \"ops-old\" and adding sibling c2 (\"ops\", profile \"p\"), call apply_action with outcome.ok = true, and assert state.pending_action.is_none() and state.history_policy_loading == false for all three mutations.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Web session and CSRF defenses are layered and consistent: __Host- cookies on HTTPS with SameSite=Strict/HttpOnly, per-session CSRF token held per tab in web/src/lib/session.ts so cross-tab sign-ins cannot act on stale pages, strict Origin validation in src/server/web/mod.rs, per-request CSP nonce with default-src 'none' and form-action 'none', and in-transaction session revalidation (sessions::goes_on / still_recent) on mutating routes.",
+    "Browser password and passkey security is thorough: Argon2id/scrypt-class password hashing behind a bounded Gate with per-IP and per-account rate limiting, WebAuthn origin/RP-ID/challenge/sign-count verification in src/server/web/passkeys.rs, and recent-sign-in re-authentication (including wrong-passkey identity switch detection) in web/src/components/recent-sign-in.tsx.",
+    "Live SSE (/web/api/live) shares StreamHub per-account caps (MAX_STREAMS_PER_ACCOUNT = 100), uses pooled readers (runtime.read), revalidates session/channel visibility on hints and REAUTH_INTERVAL, sends content-free hints only, and aborts promptly on shutdown or stalled readers.",
+    "Attachment downloads enforce X-Content-Type-Options: nosniff, sanitized Content-Disposition: attachment with bidi stripping (matching web/src/lib/utils.ts fileName), pre-open DownloadTracker registration, and periodic auth rechecks during streaming.",
+    "Cycle 40 TUI fixes (WT40-001 wake_target pinning, WT40-002 RollbackPreview update_block/settling_block gate, WT40-003 pinned_coordination_block in view_handover) and terminal lifecycle cleanup (src/terminal.rs panic hook + async-signal-safe self-pipe) are cleanly implemented with direct regression tests."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-485). Verified CSP nonce injection matching web/dist/index.html (__NONCE__), common security headers, static asset ETag caching, require_origin, require_session (CSRF header + strong session enforcement), __Host- cookie flags, and /join/{code} shell script quoting validated via people::is_code and client::validate_origin."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-1677). Verified all open, session, and live routes, WT-02 (GET /web/api/state uses address(&state, &runtime).await and runtime.public_origin().await.is_some() at lines 285-288), WT-05 (?thread_id= support at lines 1375-1404), WT-06 (StreamHub open cap at line 1503 and pooled runtime.read in still_visible at line 1602), approval endpoints, password/passkey flows, and in-transaction session/admin checks."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1600; tests 1601-1892). Verified session creation/replacement, lookup/lookup_hash, recent sign-in window, single-use challenge spending, passkey registration/sign-in/approval, and password change session revocation."
+    },
+    {
+      "module": "src/server/web/passkeys.rs & src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Read both files in full (passkeys.rs 1-393, passwords.rs 1-652). Verified WebAuthn CBOR/COSE/origin/RP-ID/challenge verification, password strength checks, concurrency gate, and per-account lockout/forget logic."
+    },
+    {
+      "module": "src/server/routes/uploads.rs, src/server/stream.rs, src/server/people.rs, src/server/tenancy.rs, src/client/mod.rs",
+      "depth": "partial",
+      "note": "Traced all web-facing execution paths end-to-end. Verified WT-12 (uploads.rs:661-699 nosniff + sanitized Content-Disposition with bidi stripping), WT-06 (stream.rs MAX_STREAMS_PER_ACCOUNT = 100, REAUTH_INTERVAL, SEND_TIMEOUT), people::setup/may_make_link/create_invite, tenancy::patch_member_if, and client::validate_origin shell-safe domain rules."
+    },
+    {
+      "module": "web/src/ (all pages, components, lib, config) & web/dist/index.html",
+      "depth": "full",
+      "note": "Read all production TypeScript/TSX/CSS/HTML files in web/src/, web/index.html, web/dist/index.html, web/package.json, web/vite.config.ts, and test suites (pages.test.tsx, session.test.ts, threads.test.ts). Verified WT-05 (channels.tsx:100-118,332), WT-10 (welcome.tsx:96-103, api.ts:138-167), WT-11 (live.ts:10,22, channels.tsx:222,232,247,338, dialog.tsx:55), WT35-01/WT37-01 (people.tsx:76-82,136,142 and computers.tsx:287-302), WT38-01 (people.tsx:31-37), thread state parity with src/threads.rs, and open-redirect/XSS/accessibility defenses."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-7502) and Cycle 38-40 regression tests (lines 11600-12219). Verified WT-01 (lines 628-654, 3315), WT-03 (lines 3443-3481), WT-04 (lines 4909-4915, 5257), WT-07 (lines 6725-6735), WT-13 (line 6743), WT39-01 (coord_target at lines 3044, 4376-4391, 4428-4457, 4485-4503, 4908, 4958, 5028, 5133, 5826-5843, 6165-6177), WT40-001 (wake_target at lines 3047, 4464-4475, 4959, 5192, 6048, 6071, test 12092-12126), WT40-002 (RollbackPreview update_block/settling_block at lines 618, 3300, 3315-3320, test 12128-12145), WT40-003 (pub pinned_coordination_block at lines 4449-4457, test 12147-12218). Partially verified WT38-03 and reopened remaining gap as WT41-001 (lines 4110-4215)."
+    },
+    {
+      "module": "src/ui.rs & src/terminal.rs",
+      "depth": "full",
+      "note": "Read src/ui.rs in full (lines 1-3447) and src/terminal.rs (lines 1-400). Verified WT-08 (ui.rs:2607-2685), WT-09 (ui.rs:444-466), WT-13 (ui.rs:637), WT40-001 (view_wake ui.rs:2149, draw_coord_form ui.rs:2480), WT40-003 (view_handover ui.rs:950), help overlay accuracy (ui.rs:334-396), narrow-terminal layout, and terminal raw-mode/signal/panic restoration."
+    },
+    {
+      "module": "docs/guide/index.html, docs/guide/operator-reference.html, docs/hld/17-keys-and-web-app.md",
+      "depth": "partial",
+      "note": "Read docs/hld/17-keys-and-web-app.md in full (1-121), docs/guide/operator-reference.html in full (1-965), and all prose/command sections of docs/guide/index.html (skipping embedded base64 WebP image payloads). Checked documented flows, limits, keys, and web setup/join instructions against implementation with no factual drift found."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read lines 1-1600 of 1641 to verify HTTP integration coverage of web sessions, CSRF, Origin, passkeys, passwords, approvals, attachments, setup, and SSE."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code inspection of all files in web/src/, web/dist/index.html, src/server/web/, src/tui.rs, src/ui.rs, src/terminal.rs, docs/guide/, and supporting server/client modules under /tmp/pq-audit/neon.",
+    "Direct code-level verification of all prior fixed-pending-review WT findings (WT-01..WT-13, WT38-03, WT39-01, WT40-001, WT40-002, WT40-003) against current source lines and regression tests.",
+    "End-to-end trace of all TUI live views, confirmation forms, pinned channel targets, async action results, and update/rollback gates.",
+    "End-to-end trace of all web API routes, browser session/CSRF/Origin middleware, React hooks/pages, SSE live stream, and attachment download headers."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no builds, cargo test, vitest, playwright, axe-core, or live PTY/browser runtime checks were executed.",
+    "Compiled bundle web/dist/app.js and web/dist/app.css were not diffed against a fresh Vite build (only web/dist/index.html and web/src/ were inspected).",
+    "macOS and Windows terminal/browser runtime behavior was not executed."
+  ],
+  "release_blockers": []
+}

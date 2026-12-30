@@ -1,0 +1,110 @@
+{
+ "summary": "The earlier fixes in this area hold by code reading, with one exception. The fix of C11-OPS-001 is incomplete: when a resumed update does not know what the journal looked like before the new release wrote to it, it records an empty fingerprint. The reader of the update state turns that into 'no fingerprint', and a rollback then assumes that nothing was written since the update. A later `self rollback` puts the old copy over all newer messages, although its preview says that there are none. Two smaller points: the service can hang for ever on stop when many messages wait for a legacy share, and old release programs are never removed. Nothing was built or run.",
+ "findings": [
+  {
+   "id": "C12-OPS-001",
+   "title": "After a resumed update, `self rollback` can put the old journal over newer messages (C11-OPS-001 is incomplete)",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "reliability and recovery",
+   "location": "src/self_update.rs:2508-2514 (finish_replacement), 1353-1374 (UpdateState::from_json), 2654-2658 (rollback_preview), 2735-2754 and 2787-2802 (rollback)",
+   "evidence": "finish_replacement writes pending.new_journal only when !resumed and only after wait_service_running succeeded (2433-2439). With resumed && snapshot_id.is_some() it records `pending.new_journal.clone().unwrap_or_default()`, so an unknown fingerprint is written to updates/state.json as \"\". UpdateState::from_json reads the field with string_field, which has `.filter(|value| !value.is_empty())`, so \"\" comes back as None. Both rollback_preview and rollback compute newer_writes with `journal_fingerprint.as_deref().is_some_and(|recorded| recorded != fingerprint)`, which is false for None. The second look under the lock compares only with the fingerprint taken a moment earlier in the same command, so it does not notice writes made since the update. With schema > previous_schema_max the code then calls restore_snapshot, which removes the -wal and -shm files and renames the old copy over journal.sqlite. No other guard was found. The same applies to the branch in which put_previous_back answers false because new_journal is missing: the release is kept 'because it has written messages', and then the same empty fingerprint is recorded.",
+   "reproduction": "Case 1. (1) The local service runs with schema N; update to a release with schema N+1, so a copy is taken. (2) The computer loses power, or the updater is killed, after phase `replaced` is written and before the new service answered. (3) The service starts, for example at login: recover_pending_before_start calls finish_replacement(spawn_service=false, resumed=true), the checks pass, state.json gets journal_fingerprint \"\" and the phase becomes committed. (4) The service migrates the journal to N+1 and takes messages for days. (5) `postquay self rollback`: the preview shows newer_writes false, and after the confirmation the copy from before the update replaces the journal. Case 2, the situation of C11-OPS-001 itself: the new service does not answer within the limit and does not stop within 30 s either. The update stays open with new_journal null and the service works on later. `self rollback` alone is then enough, because it first finishes the open update, records \"\" and continues with the restore if that succeeded. Traced in code, not run.",
+   "root_cause": "'Unknown' is stored as an empty string, which the reader treats as absent, and absent means 'nothing newer' to a rollback.",
+   "impact": "Loss of every local message, queued send and receipt written since the update, without a warning and against the documented promise that a rollback is refused after new writes. It needs an update with a schema change that was cut off or left open, followed by a rollback. The old journal file is overwritten and no copy of the newer one is made.",
+   "recommendation": "Treat an unknown fingerprint as newer writes. In rollback and rollback_preview, set newer_writes when the fingerprint is missing or empty and a restore would be needed (state.snapshot_id is set and the schema is outside the range of the previous release). Keep a rollback that needs no restore possible. In addition, store the unknown state as an explicit value that survives reading, and do the same for the other `journal_fingerprint(..).unwrap_or_default()` results that are recorded.",
+   "tradeoffs": "A rollback after a resumed update with a schema change is then refused even when nothing was written. This is the safe direction, and the message already names the explicit way to restore the copy. Recording new_journal before the service starts would not replace this, since the migration changes the fingerprint.",
+   "verification": "Unit test: write an UpdateState whose fingerprint is unknown, read it back, and expect newer_writes to be true when a restore is needed. Integration test on the basis of interrupt_an_update in tests/self_update.rs: use a second release with a newer schema, finish the update through `service start`, send a message, and expect `self rollback` to answer rollback_would_lose_writes with the message still there. The existing test messages_written_since_an_update_are_not_given_up covers put_previous_back only, and an_interrupted_update_can_be_rolled_back has no schema change.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C12-OPS-002",
+   "title": "The service hangs on stop when more than 256 messages still wait to be written to a legacy share",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "reliability and recovery",
+   "location": "src/legacy/adapter.rs:363 (sync_channel(256)), 441-453 (shutdown and drop), 1108-1158 (process_publishes); src/service.rs:535-558 (end of the daemon)",
+   "evidence": "The legacy thread reports each result with the blocking `events.send` on a channel of 256 places. Only apply_legacy_events, called from daemon_loop, empties it. After daemon_loop returns, service.rs:554 drops the runtime; shutdown sends Command::Shutdown and joins the thread. The receiver is still alive as a field of the struct, so send blocks instead of failing. process_publishes works through its whole list without looking at the command channel. With more jobs left than free places the thread blocks in send and the join never returns. `accept.stop`, `ANSWERING.finish` and `workers.stop_all` come after it, and the service lock stays held. No time limit or forced exit was found. scan has the same blocking sends, one per newly found bad entry.",
+   "reproduction": "(1) Attach a legacy share and let clearly more than 256 messages wait: a share that was away for a while, or a cutover that is taken back, which queues every message since the activation (cutover::queue_messages_since). (2) The share comes back or the channel starts, and process_publishes begins. (3) Run `postquay service stop` while more than 256 jobs are left. The command answers at once, but the process stays. Traced in code, not run.",
+   "root_cause": "The thread is joined while nobody reads the bounded channel on which it blocks, and the publishing loop cannot be interrupted.",
+   "impact": "The service does not end by itself. A following `service start` finds the lock taken, and `self update` and `self rollback` give up after 30 s with service_still_running. The user must kill the process. No message is lost: the rows stay pending, and a message that is already on the share is recognised at the next start.",
+   "recommendation": "In LegacyRuntime::shutdown, drop the event receiver before the join (for example hold it in an Option), so that a blocked send returns an error, and leave process_publishes and scan when a send fails. Results that are not applied are found again at the next start.",
+   "tradeoffs": "Up to 256 results are not recorded at a stop and are repeated at the next start, which the comparison of the manifests already allows. Ending the loop at the first failed send also makes the stop faster.",
+   "verification": "Test: start a LegacyRuntime with a synthetic share, hand it 600 jobs, do not read events, drop the runtime in a thread and expect the drop to return within a few seconds. Then start again and expect every message on the share once.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C12-OPS-003",
+   "title": "Programs of old releases are never removed after updates",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "operations",
+   "location": "src/self_update.rs:2568-2582 (end of finish_replacement), 3742-3782 (update_install_record), 954-990 (remove_unrecorded_release)",
+   "evidence": "Each update adds releases/<version>/postquay and an entry in owned_files. The clean-up after a commit covers the staging folder and old journal copies (remove_old_copies, C11-OPS-003), not the programs. remove_unrecorded_release is used only for a release that failed and at an uninstall. A rollback can only use the one previous release that state.json names.",
+   "reproduction": "Update from version 1 to 2, 3 and 4. releases/1 and releases/2 stay, although no command can use them any more. Traced in code, not run.",
+   "root_cause": "There is no step that removes releases older than the previous one.",
+   "impact": "The install folder grows by one program per update until the uninstall. No size was measured.",
+   "recommendation": "After a commit, remove release folders that are neither the current nor the previous one and whose digest matches owned_files, and drop their entries from the record in the same step. Otherwise state in docs/installation.md that they stay and may be removed only by an uninstall.",
+   "tradeoffs": "A reinstall of an older pinned version must download it again. A program that is still running from an old folder must not be affected; on Linux and macOS removing the file is safe for it.",
+   "verification": "Test with three successive updates: only two release folders and two owned_files entries for programs remain, `self rollback` still works and an uninstall leaves nothing behind.",
+   "effort": "small",
+   "regression_risk": "medium"
+  }
+ ],
+ "strengths": [
+  "An update writes its journal before each step, verifies the staged files again when it continues, and proves by the service lock that the old process is gone before anything is replaced.",
+  "A failed update touches neither the program nor the journal while the service may still run.",
+  "A restore checks every digest and the database in a folder beside the target and replaces the target only at the end.",
+  "Every package in Cargo.lock comes from crates.io and has a checksum; every resolved entry in web/package-lock.json comes from registry.npmjs.org and has an integrity value."
+ ],
+ "coverage": [
+  {"module": "C11-OPS-001", "depth": "full", "note": "put_previous_back is right and its test can fail. The other half is incomplete: an unknown fingerprint is lost when the state is read. See C12-OPS-001."},
+  {"module": "C11-OPS-002", "depth": "full", "note": "A retired attachment returns early in enqueue_publication; going back queues the messages since the activation. The test covers both directions."},
+  {"module": "C11-OPS-003", "depth": "full", "note": "Only copies marked for_update are removed, except the kept one. The test covers it."},
+  {"module": "C11-OPS-004", "depth": "full", "note": "keep_previous skips identical files; the test runs the real function twice and expects the old content."},
+  {"module": "C10-OPS-001", "depth": "full", "note": "Nothing changes when the stop fails. The test checks journal, link and phase."},
+  {"module": "C6-OPS-004", "depth": "full", "note": "cannot_resume gives up when another release is active; table test present. Not having a lock in the install script is an acceptable, recorded limit."},
+  {"module": "LC11B-01", "depth": "skimmed", "note": "Only its entry in the findings list and the cutover export were seen; the check of the relative folder in the command and its test were not traced."},
+  {"module": "C5-OPS-001, 004, 006, 007, 008, 009, 010", "depth": "partial", "note": "Looked at in the present code; the causes are gone. Not every test was opened."},
+  {"module": "C6-OPS-001, 002, 003, 005, 006, 007, 008", "depth": "partial", "note": "Looked at in the present code; in place. The safe.directory step of C6-OPS-003 can be proven only on GitHub."},
+  {"module": "C7-OPS-001, 002, 003, 005, 006, 007", "depth": "partial", "note": "In place by code reading. Not every test was opened."},
+  {"module": "C8-OPS-001, 003, 004", "depth": "partial", "note": "In place by code reading."},
+  {"module": "C9-OPS-001 to 006, C10-OPS-002", "depth": "partial", "note": "In place by code reading (holds_state, ran_here, same_manifest, record_rollback)."},
+  {"module": "OPS-01, 02, 03, 04, 07, OPS2-03, OPS4-05", "depth": "partial", "note": "In place by code reading. The other earlier ids of this area were not checked one by one."},
+  {"module": "src/self_update.rs", "depth": "partial", "note": "Nearly all product code; lines 1050-1255 and the tests only in part."},
+  {"module": "src/backup.rs", "depth": "partial", "note": "Create, verify, restore, snapshot reading and most helpers; lines 1-540 and the tests not in full."},
+  {"module": "src/doctor.rs", "depth": "partial", "note": "Lines 1-1330."},
+  {"module": "src/supervisor.rs", "depth": "partial", "note": "Lines 1-900."},
+  {"module": "src/service.rs", "depth": "partial", "note": "Start, recovery, daemon loop, stop and the handling of legacy events."},
+  {"module": "src/server/check.rs, src/server/shutdown.rs", "depth": "full", "note": "No finding."},
+  {"module": "src/legacy/adapter.rs", "depth": "partial", "note": "Most of the product code. See C12-OPS-002."},
+  {"module": "src/legacy/writer.rs", "depth": "full", "note": "No finding."},
+  {"module": "src/legacy/cutover.rs", "depth": "partial", "note": "Lines 172-2335."},
+  {"module": "src/legacy/import.rs, inventory.rs, protocol.rs, share.rs", "depth": "skimmed", "note": "Outline only."},
+  {"module": "packaging/install.sh, deploy/, .github/workflows/", "depth": "full", "note": "No finding."},
+  {"module": "scripts/release.py, scripts/verify.py, build.rs, Cargo.toml, deny.toml", "depth": "full", "note": "No finding. The schema numbers match the constants."},
+  {"module": "scripts/host_pilot.py, sprint_workflow.py, sync_agent_skills.py", "depth": "not_read", "note": "Apart from the schema number of the pilot script."},
+  {"module": "Cargo.lock, web/package-lock.json", "depth": "partial", "note": "Sources and checksums counted by search; no check against advisories."},
+  {"module": "docs/publishing.md, docs/release/", "depth": "full", "note": "No finding."}
+ ],
+ "checks_run": [
+  "Reading and searching with cat, sed, grep, find, ls and wc in the reviewed directory",
+  "Counts in the lock files: 376 packages with a source on crates.io and 376 checksums; 243 npm entries with a resolved address and 243 integrity values",
+  "The report was parsed and its keys were compared with the schema"
+ ],
+ "limitations": [
+  "Nothing was built, tested or run, and there was no network, docker or service. All findings are traced in the code, not reproduced.",
+  "The results claimed in review-context/evidence.md were not repeated.",
+  "One `git log` command was typed inside the reviewed directory by mistake, against the brief. It printed nothing and changed nothing.",
+  "No check of dependencies against advisories, and no check of the workflows on GitHub.",
+  "Earlier findings marked partial were checked against the code, but not every regression test was opened."
+ ],
+ "release_blockers": [
+  "C12-OPS-001: should be fixed before the first release whose update changes the local schema, because it can lose messages without a warning."
+ ]
+}

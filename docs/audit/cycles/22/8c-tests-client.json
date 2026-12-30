@@ -1,0 +1,248 @@
+{
+ "summary": "The tests in this area are strong and isolated: real signed releases, a real server, disposable homes and key stores. No P0, P1 or P2 was found, and no product defect. Six points remain: two leak checks that miss the write-ahead log, skipped Linux flows that look like passes, three test files left out on macOS for an outdated reason, and three smaller ones. All findings come from reading; nothing was run.",
+ "findings": [
+  {
+   "id": "TESTB22-001",
+   "title": "Two secret-leak checks read the database file without its write-ahead log, so a fresh leak passes",
+   "severity": "P3",
+   "category": "test effectiveness / security",
+   "confidence": "high",
+   "status": "confirmed",
+   "location": "tests/exit_s09.rs:1805-1825; tests/profiles.rs:1010-1036",
+   "evidence": "Both tests read only `journal.sqlite` and the server database file with fs::read and assert that no token or invitation secret is in them. Both databases run in WAL mode (src/journal.rs:897, src/server/db.rs:476,498). New pages stay in the `-wal` file until a checkpoint, and the server truncates it only on shutdown (src/server/db.rs:1491). The server and a service still run when the files are read. Other tests read the `-wal` too: tests/auth.rs:347, tests/server_membership.rs:948, tests/server_tenancy.rs:725, tests/credential_store.rs:322. In exit_s09 the invitation is also searched only as the whole link (`invite`), so the bare secret after `#` would not be found; profiles.rs does split it.",
+   "reproduction": "By reading: let the product write an access token to a journal row late in the flow. The row is in `journal.sqlite-wal`; `journal.sqlite` does not contain it yet, so the assertion holds. For the second part, store only the fragment of the link: the search for the whole link finds nothing.",
+   "root_cause": "The sweep was written for a single file and the later, correct form was not shared.",
+   "impact": "These are the checks that hold the promise that no credential reaches the journal or the server database in the profile and exit flows. A regression there can pass. No leak in the product was found.",
+   "recommendation": "Put one helper in tests/support that reads the database, `-wal` and, if there, `-shm`, and use it in both tests. In exit_s09 also search for the part after `#`.",
+   "tradeoffs": "None of note.",
+   "verification": "Temporarily write a marker into a journal row just before the sweep: the test must fail.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB22-002",
+   "title": "Without a disposable Secret Service the credential and remote flows count as passed, and nothing visible says so",
+   "severity": "P3",
+   "category": "test effectiveness / CI",
+   "confidence": "high",
+   "status": "confirmed",
+   "location": "tests/credential_store.rs:5-8; tests/operational_drills.rs:10-12; tests/queue.rs (kill_during_and_before_a_send) and 20 more files; scripts/verify.py:46; .github/workflows/preview.yml:30",
+   "evidence": "23 test files do `eprintln!(\"SKIPPED: no disposable Secret Service\"); return` when dbus-run-session or gnome-keyring-daemon is missing. The Rust test runner hides the output of tests that pass, and scripts/verify.py runs plain `cargo test --locked`, so the run shows `ok`. credential_store.rs says it `never silently passes`; operational_drills.rs says it is recorded `pending, never passed`. verify.py does announce skipped web checks, but not these. exit_s09.rs has no skip path.",
+   "reproduction": "By reading: on a Linux computer without gnome-keyring, run scripts/verify.py. Every one of these tests returns early and is reported as ok, and the script ends successfully.",
+   "root_cause": "The skip is a normal return, and its message goes to captured output.",
+   "impact": "A Linux run recorded as `the full test suite passes` may not have run any login, queue, sync, leave, wake or profile flow against a server. CI installs the packages today, but if a tool stopped being found, CI would stay green.",
+   "recommendation": "Let one shared helper decide: fail when an environment variable such as POSTQUAY_REQUIRE_SECRET_SERVICE is set, and set it in preview.yml. Let verify.py look for the two programs on Linux and print clearly that these flows were not run.",
+   "tradeoffs": "Developers without the tools keep a passing local run, now with a notice.",
+   "verification": "With the variable set and the tools hidden from PATH, `cargo test --test credential_store` must fail; verify.py without the variable must print the notice.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB22-003",
+   "title": "The agent contract, agent wait and attachment tests are left out on macOS for a reason that no longer holds",
+   "severity": "P3",
+   "category": "test coverage / platform",
+   "confidence": "medium",
+   "status": "confirmed",
+   "location": "tests/agent_contract.rs:1-5; tests/agent_wait.rs:1-5; tests/attachments.rs:1-11; src/session.rs:46-48,364,432,490,608; README.md:94",
+   "evidence": "agent_contract.rs and agent_wait.rs are Linux-only `because an approved session needs the sealed memfd handle`, and attachments.rs says `Session launch is implemented only on Linux (F-065 defers macOS and Windows)`. src/session.rs has a macOS implementation, tests/session.rs is `#![cfg(unix)]` and launches approved sessions, and README.md says that macOS works including agent sessions and that the full suite passes. docs/sprints/BACKLOG.md:67 lists F-065 as done.",
+   "reproduction": "By reading: `cargo test --test agent_contract --test agent_wait --test attachments` on a Mac compiles empty targets and reports 0 tests.",
+   "root_cause": "The files were written before session launch existed on macOS, and their gate was not revisited.",
+   "impact": "On a supported platform, no integration test holds the documented output contract, the bounded wait or the attachment send and save rules. A macOS-only regression there would not be seen, although the README points to a full passing suite. Unit tests cover part of the attachment rules.",
+   "recommendation": "Change the gate of these three files to `cfg(unix)`, fix what is truly Linux-specific in them, and correct the comments. Then look at the other Linux-only files that do not need a Secret Service or a Linux pseudo-terminal (exit_s10, legacy_import, legacy_cutover, the local test in wake.rs).",
+   "tradeoffs": "Longer macOS CI time. Some helpers may need small changes; this was not compiled.",
+   "verification": "The three targets report a non-zero number of tests on macOS and pass.",
+   "effort": "medium",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB22-004",
+   "title": "The large-copy test does not check that the copy was still running",
+   "severity": "P4",
+   "category": "test effectiveness",
+   "confidence": "high",
+   "status": "confirmed",
+   "location": "tests/attachments.rs:629-690 (a_large_copy_does_not_block_status_inbox_or_a_second_send)",
+   "evidence": "The loop that waits for a file in spool/tmp ends without an error at its 60-second limit. After it, status, inbox, a second send and `BEGIN IMMEDIATE` are timed as `during a 256 MiB copy`, but the test never asserts that the file was seen or that `large_send` had not finished.",
+   "reproduction": "By reading: if the copy ends before the first or a later measurement (fast disk, or a sparse copy that becomes cheap), or its temporary file moves elsewhere, all four checks run against an idle service and pass.",
+   "root_cause": "The overlap is assumed and not asserted.",
+   "impact": "The promise that a large attachment does not block other work could break while the test stays green.",
+   "recommendation": "Assert after the loop that the temporary file was seen, and after the measurements that `!large_send.is_finished()`. If the copy is too quick on some computers, use a larger file.",
+   "tradeoffs": "An overlap assertion can fail on very fast disks unless the file is large enough.",
+   "verification": "Make the service hold its lock during the copy: the test must fail. Shrink the file to a few bytes: it must fail with a clear message.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB22-005",
+   "title": "The host pilot tests can find and start a really installed coding host",
+   "severity": "P4",
+   "category": "test isolation",
+   "confidence": "high",
+   "status": "confirmed",
+   "location": "scripts/test_host_pilot.py:198-206,327-345; scripts/host_pilot.py:311-323",
+   "evidence": "setUp says the real PATH is excluded `so an installed codex or claude can never be resolved by a test`, but the PATH it builds includes the whole folder of the Python interpreter. Homebrew, npm global installs and system packages often put `codex` in that same folder. host_pilot.py then runs `<path> --version`.",
+   "reproduction": "By reading: with python3 and codex both in /opt/homebrew/bin, run scripts/test_host_pilot.py. The two missing-host tests find codex, start it with --version, and fail because the step is not blocked.",
+   "root_cause": "A shared program folder is added to PATH only to find python3.",
+   "impact": "Two false failures on such a computer, and a real host program is started against the test's own rule. Only `--version` is run, so no message or model credit is involved.",
+   "recommendation": "Link only the interpreter as `python3` into the stub folder, or write sys.executable into the first line of the stubs, and drop the interpreter folder from PATH.",
+   "tradeoffs": "A link to a virtual-environment interpreter can change its prefix; the stubs use only the standard library.",
+   "verification": "Put an executable called codex beside the interpreter used for the test: the two tests must still pass and must not start it.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB22-006",
+   "title": "The session expiry test must start a session and use it within one second",
+   "severity": "P4",
+   "category": "test reliability",
+   "confidence": "medium",
+   "status": "suspected",
+   "location": "tests/session.rs:720-738; src/session.rs:200",
+   "evidence": "`SessionHandle::launch(&home, &binding, 1)` asks for a one-second session. Its time runs from issue in the service. The test then waits for the launcher to start /bin/sh, reads the handle and the session line, sends a raw request and asserts that `context` succeeds.",
+   "reproduction": "By reading: when more than one second passes between issue and the context request, the answer is `session_expired` and the first assertion fails. This was not observed.",
+   "root_cause": "The valid and the expired state are both tested against one very short real-time limit.",
+   "impact": "A possible random failure on a busy CI computer, which costs trust in the suite.",
+   "recommendation": "Use a lifetime of about 5 seconds, or keep one second for the expired check and prove the valid state with the 60-second session that the test starts anyway.",
+   "tradeoffs": "A longer lifetime adds a few seconds to one test.",
+   "verification": "Run the test while all processors are loaded: it must pass repeatedly.",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Homes, key stores, servers and signing keys in the tests read are disposable; no use of a real login item or keychain was seen.",
+  "Install, update, rollback and interruption are tested with real signed archives.",
+  "Tests of the release workflow and deployment scripts run the actual text of those files.",
+  "GitHub actions are pinned by commit.",
+  "The guide and the skills are checked against the real --help output."
+ ],
+ "coverage": [
+  {
+   "module": "scripts/ and .github/workflows/",
+   "depth": "full",
+   "note": "Read in full: verify.py, release.py, sprint_workflow.py, sync_agent_skills.py, host_pilot.py, their three test files, preview.yml, release.yml."
+  },
+  {
+   "module": "Python tests in tests/",
+   "depth": "full",
+   "note": "Read in full: test_release, test_preview, test_pipe_install, test_installer, test_deploy, linux_reboot/test_linux_reboot.py and guest/init. Not read: linux_reboot README.md and snapshot.c."
+  },
+  {
+   "module": "tests/support",
+   "depth": "partial",
+   "note": "mod, host, terminal, agent and server read in full; only the first 60 lines of proxy.rs."
+  },
+  {
+   "module": "Rust tests read in full",
+   "depth": "full",
+   "note": "onboard, operational_drills, credential_store, exit_s11, self_update, release, release_reproduction, restore_regression, deploy, cli_retention, guide."
+  },
+  {
+   "module": "Rust tests read in part",
+   "depth": "partial",
+   "note": "exit_s09, profiles, service, skills, wake, tui_lifecycle, tui_retention, purge_job, attachments, agent_wait, cli, native_macos, journal_schema, sync, doctor, legacy_adapter, lifecycle, session, installer, queue, leave."
+  },
+  {
+   "module": "Rust tests searched by pattern",
+   "depth": "skimmed",
+   "note": "claims, cli_lifecycle, coordination, detach, exit_s07, exit_s08, exit_s10, legacy_cutover, legacy_import, legacy_inventory, lifecycle_admin, local_trim, retention_eligibility, retention_policy, retirement_convergence, threads, transitions, trim_job, tui, tui_coordination, tui_wake, agent_contract, attribution, backup. Searched for skips, early returns, weak assertions, fixed waits, database reads and use of the real home folder; not read line by line."
+  },
+  {
+   "module": "tests/server*.rs, tests/web.rs, tests/auth.rs, fixtures",
+   "depth": "not_read",
+   "note": "Server and web tests belong to other reviewers; fixtures were not opened."
+  },
+  {
+   "module": "PQ-002",
+   "depth": "partial",
+   "note": "Cause removed in agent.rs, onboard, cli, release and the drill helper: a closed input pipe is tolerated. A few helpers still insist on the write (tests/support/host.rs:147, detach.rs, exit_s09.rs, native_macos.rs). Their input fits in the pipe buffer, so a failure needs the child to end first; no concrete failure was shown, so this is not a finding."
+  },
+  {
+   "module": "PQ-001, PQ-004",
+   "depth": "full",
+   "note": "files_sent_to_another_computer_arrive (onboard.rs) is a real end-to-end check."
+  },
+  {
+   "module": "BUILD-01, OPS-10",
+   "depth": "full",
+   "note": "release.yml calls preview.yml first; toolchain pinned; steps chained check, build, sign, try, publish. A test in src/release.rs ties the schema limit in release.py to the journal schema."
+  },
+  {
+   "module": "TEST-01",
+   "depth": "full",
+   "note": "verify.py runs the web tests and build and compares the result, and says so when it skips them. The Rust skips have no such notice: TESTB22-002."
+  },
+  {
+   "module": "OPS4-05",
+   "depth": "full",
+   "note": "rotation.json is kept; the test runs the actual workflow line."
+  },
+  {
+   "module": "C5-OPS-009",
+   "depth": "full",
+   "note": "Publishing can be repeated; the test runs the actual script text."
+  },
+  {
+   "module": "C14-OPS-002",
+   "depth": "full",
+   "note": "Rotation signs in a temporary folder; relative paths are tested."
+  },
+  {
+   "module": "C19-OPS-002",
+   "depth": "full",
+   "note": "a_repeated_setup_keeps_the_settings runs that part of provision.sh."
+  },
+  {
+   "module": "C8-OPS-002, C19-OPS-001",
+   "depth": "full",
+   "note": "Covered by the interrupted update, reinstall and failed update tests in self_update.rs."
+  },
+  {
+   "module": "C20-OPS-001",
+   "depth": "full",
+   "note": "the_service_starts_in_a_process_group_of_its_own compares the group with the process id; it can fail."
+  },
+  {
+   "module": "C21-OPS-001",
+   "depth": "full",
+   "note": "a_failed_update_leaves_no_pause_when_the_service_does_not_start makes the old program unusable and checks the pause; it can fail."
+  },
+  {
+   "module": "CLI19-001, CLI19-002, CLI19-003",
+   "depth": "full",
+   "note": "Regression tests in onboard.rs read; they can fail."
+  },
+  {
+   "module": "CLI20-002, CLI20-003",
+   "depth": "full",
+   "note": "two_folders_with_one_name_are_two_agents read; it can fail."
+  },
+  {
+   "module": "CLI21-002",
+   "depth": "full",
+   "note": "connecting_another_server_asks_before_it_moves_the_folder covers no, yes and a local channel; it can fail."
+  },
+  {
+   "module": "Other fixed ids in findings.md",
+   "depth": "skimmed",
+   "note": "Every regression test named there exists in src/ or tests/. Apart from the ids above, their content was not judged."
+  },
+  {
+   "module": "ARCH-01 (deferred)",
+   "depth": "skimmed",
+   "note": "Putting off the split of service.rs seems reasonable."
+  }
+ ],
+ "checks_run": [
+  "Read and searched files with cat, sed, grep, ls and wc.",
+  "Compared the test names in review-context/findings.md with the definitions in src/ and tests/.",
+  "Checked that this report parses and has the required fields."
+ ],
+ "limitations": [
+  "No build, test, product, network, git or docker run, as the brief requires; no finding was reproduced by running it.",
+  "24 Rust test files were only searched by pattern, and 21 were read in part, so weak assertions in the unread parts may remain.",
+  "The three files in TESTB22-003 were not compiled for macOS; how much must change is an estimate."
+ ],
+ "release_blockers": []
+}

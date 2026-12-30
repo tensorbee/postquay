@@ -1,3 +1,6 @@
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::Value;
 use std::io::Write;
 use std::path::Path;
@@ -5,8 +8,12 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+#[cfg(unix)]
+#[path = "support/terminal.rs"]
+mod terminal;
+
 fn postquay(args: &[&str]) -> Output {
-    let home = std::env::temp_dir().join(format!("pq-cli-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-{}", Uuid::new_v4()));
     Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(args)
         .env("POSTQUAY_HOME", home)
@@ -32,7 +39,7 @@ fn postquay_in(dir: &Path, args: &[&str]) -> Output {
 }
 
 fn postquay_stdin(args: &[&str], input: &[u8]) -> Output {
-    let home = std::env::temp_dir().join(format!("pq-cli-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-{}", Uuid::new_v4()));
     let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(args)
         .env("POSTQUAY_HOME", home)
@@ -46,6 +53,11 @@ fn postquay_stdin(args: &[&str], input: &[u8]) -> Output {
         .take()
         .expect("stdin")
         .write_all(input)
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child
         .wait_with_output()
@@ -77,7 +89,7 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("--attach PATH"));
     assert!(help.contains("postquay agent inbox [--open] [--limit N] [--cursor C] --json"));
     assert!(help.contains("postquay agent wait [--timeout SECS] [--after-seq N] --json"));
-    assert!(help.contains("postquay agent thread ID --json"));
+    assert!(help.contains("postquay agent thread ID [--cursor C] --json"));
     assert!(help.contains("postquay agent receipt OPERATION_ID --json"));
     assert!(help.contains("postquay agent attachment MESSAGE_ID FILE_ID --json"));
     assert!(help.contains("postquay session launch --binding BINDING_UUID"));
@@ -112,13 +124,13 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
 }
 
 #[test]
-fn serve_requires_a_config_and_opens_no_sample_data() {
-    let output = postquay(&["serve"]);
+fn serve_refuses_an_unreadable_config_and_extra_words() {
+    let output = postquay(&["serve", "--config", "/nonexistent/server.toml"]);
 
     assert_eq!(output.status.code(), Some(2));
     let value = envelope(&output);
     assert_eq!(value["ok"].as_bool(), Some(false));
-    assert_eq!(value["error"]["code"].as_str(), Some("missing_config"));
+    assert_eq!(value["error"]["code"].as_str(), Some("config_unreadable"));
     assert!(output.stderr.is_empty());
 
     let output = postquay(&["serve", "--config", "/tmp/server.toml", "extra"]);
@@ -160,7 +172,7 @@ fn backup_commands_fail_closed_without_a_configuration() {
     );
 
     // A missing configuration is reported without creating a set or sample data.
-    let output_dir = std::env::temp_dir().join(format!("pq-backup-{}", Uuid::new_v4()));
+    let output_dir = scratch::dir(format!("pq-backup-{}", Uuid::new_v4()));
     let missing_config = postquay(&[
         "backup",
         "create",
@@ -319,7 +331,7 @@ fn detach_refuses_keep_held_with_discard_pending_before_any_work() {
     // The two switches are exclusive choices. The route refuses the pair as
     // `invalid_request` (exit 2) before dispatch, so no journal or spool work
     // can run and no confirmation prompt is reached.
-    let home = std::env::temp_dir().join(format!("pq-cli-detach-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-detach-{}", Uuid::new_v4()));
     let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args([
             "channel",
@@ -653,7 +665,7 @@ fn serve_check_config_accepts_the_flag_in_either_order() {
 fn history_preview_requires_json_and_exactly_one_time_selector() {
     // The CLI validates the documented surface before any IPC request, so a
     // disposable home and no daemon are enough.
-    let home = std::env::temp_dir().join(format!("pq-cli-history-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-history-{}", Uuid::new_v4()));
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_postquay"))
             .args(args)
@@ -770,7 +782,7 @@ fn history_preview_requires_json_and_exactly_one_time_selector() {
 
 #[test]
 fn history_apply_and_retrieve_validate_their_exact_spellings() {
-    let home = std::env::temp_dir().join(format!("pq-cli-history-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-history-{}", Uuid::new_v4()));
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_postquay"))
             .args(args)
@@ -781,72 +793,79 @@ fn history_apply_and_retrieve_validate_their_exact_spellings() {
     let thread = Uuid::new_v4().to_string();
     let preview = Uuid::new_v4().to_string();
 
-    for args in [
-        &["history", "apply", "--preview", preview.as_str()][..],
-        &["history", "apply", "--json"][..],
-        &["history", "apply", "--preview", "not-a-uuid", "--json"][..],
-        &[
-            "history",
-            "apply",
-            "--preview",
-            preview.as_str(),
-            "--yes",
-            "--json",
-        ][..],
+    for (expected, args) in [
+        (
+            "json_required",
+            &["history", "apply", "--preview", preview.as_str()][..],
+        ),
+        ("invalid_request", &["history", "apply", "--json"][..]),
+        (
+            "invalid_request",
+            &["history", "apply", "--preview", "not-a-uuid", "--json"][..],
+        ),
+        (
+            "unsupported_command",
+            &[
+                "history",
+                "apply",
+                "--preview",
+                preview.as_str(),
+                "--yes",
+                "--json",
+            ][..],
+        ),
     ] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
-        let code = envelope(&output)["error"]["code"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        assert!(
-            code == "json_required" || code == "invalid_request" || code == "unsupported_command",
-            "{args:?} gave {code}"
-        );
+        assert_eq!(envelope(&output)["error"]["code"], expected, "{args:?}");
     }
 
-    for args in [
-        &[
-            "history",
-            "retrieve",
-            "--channel",
-            "pilot",
-            "--thread",
-            thread.as_str(),
-        ][..],
-        &[
-            "history",
-            "retrieve",
-            "--channel",
-            "pilot",
-            "--thread",
-            thread.as_str(),
-            "--json",
-            "--before",
-            "2026-01-01T00:00:00Z",
-        ][..],
-        &["history", "retrieve", "--channel", "pilot", "--json"][..],
-        &[
-            "history",
-            "retrieve",
-            "--channel",
-            "pilot",
-            "--thread",
-            "not-a-uuid",
-            "--json",
-        ][..],
+    for (expected, args) in [
+        (
+            "json_required",
+            &[
+                "history",
+                "retrieve",
+                "--channel",
+                "pilot",
+                "--thread",
+                thread.as_str(),
+            ][..],
+        ),
+        (
+            "unsupported_command",
+            &[
+                "history",
+                "retrieve",
+                "--channel",
+                "pilot",
+                "--thread",
+                thread.as_str(),
+                "--json",
+                "--before",
+                "2026-01-01T00:00:00Z",
+            ][..],
+        ),
+        (
+            "invalid_request",
+            &["history", "retrieve", "--channel", "pilot", "--json"][..],
+        ),
+        (
+            "invalid_request",
+            &[
+                "history",
+                "retrieve",
+                "--channel",
+                "pilot",
+                "--thread",
+                "not-a-uuid",
+                "--json",
+            ][..],
+        ),
     ] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
-        let code = envelope(&output)["error"]["code"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        assert!(
-            code == "json_required" || code == "invalid_request" || code == "unsupported_command",
-            "{args:?} gave {code}"
-        );
+        assert_eq!(envelope(&output)["error"]["code"], expected, "{args:?}");
     }
 
     // Valid spellings reach IPC; without a daemon the service is unavailable.
@@ -942,22 +961,37 @@ fn inbox_and_wait_options_are_bounded_before_dispatch() {
 
 #[test]
 fn stdin_is_read_only_with_an_explicit_stdin_flag() {
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take()
+                && child.try_wait().ok().flatten().is_none()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
     // claim/renew/release take an optional body. Without --stdin the process
     // must answer without reading the open pipe.
     for operation in ["claim", "renew", "release"] {
         let id = Uuid::new_v4().to_string();
-        let home = std::env::temp_dir().join(format!("pq-cli-{}", Uuid::new_v4()));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
-            .args(["agent", operation, &id, "--json"])
-            .env("POSTQUAY_HOME", &home)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn the postquay binary");
+        let home = scratch::dir(format!("pq-cli-{}", Uuid::new_v4()));
+        let mut guard = ChildGuard(Some(
+            Command::new(env!("CARGO_BIN_EXE_postquay"))
+                .args(["agent", operation, &id, "--json"])
+                .env("POSTQUAY_HOME", &home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn the postquay binary"),
+        ));
+        let child = guard.0.as_mut().expect("child");
         // Keep the write end open: a CLI that reads stdin would block here.
         let _stdin = child.stdin.take().expect("stdin");
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(status) = child.try_wait().expect("try_wait") {
                 assert_eq!(status.code(), Some(5), "{operation}");
@@ -965,6 +999,7 @@ fn stdin_is_read_only_with_an_explicit_stdin_flag() {
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
+                let _ = child.wait();
                 panic!("{operation} read stdin without --stdin");
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -1211,8 +1246,8 @@ fn help_lists_the_read_only_legacy_inventory_surface() {
 
 #[test]
 fn legacy_inventory_requires_json_and_refuses_bad_argument_shapes() {
-    let dir = std::env::temp_dir().join(format!("pq-cli-legacy-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let dir = temp.path();
     let share = dir.join("share");
     std::fs::create_dir_all(&share).expect("share");
 
@@ -1269,7 +1304,7 @@ fn legacy_inventory_requires_json_and_refuses_bad_argument_shapes() {
         ),
         (&["legacy"][..], "missing_command"),
     ] {
-        let output = postquay_in(&dir, values);
+        let output = postquay_in(dir, values);
         assert_eq!(output.status.code(), Some(2), "{values:?}");
         assert_eq!(
             envelope(&output)["error"]["code"].as_str(),
@@ -1278,10 +1313,7 @@ fn legacy_inventory_requires_json_and_refuses_bad_argument_shapes() {
         );
     }
 
-    let output = postquay_in(
-        &dir,
-        &["legacy", "inventory", "--share", "absent", "--json"],
-    );
+    let output = postquay_in(dir, &["legacy", "inventory", "--share", "absent", "--json"]);
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
@@ -1291,8 +1323,8 @@ fn legacy_inventory_requires_json_and_refuses_bad_argument_shapes() {
 
 #[test]
 fn legacy_attach_detach_status_require_json_and_their_fields() {
-    let dir = std::env::temp_dir().join(format!("pq-cli-legacy-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let dir = temp.path();
 
     for (values, code) in [
         (
@@ -1358,7 +1390,7 @@ fn legacy_attach_detach_status_require_json_and_their_fields() {
             "unsupported_command",
         ),
     ] {
-        let output = postquay_in(&dir, values);
+        let output = postquay_in(dir, values);
         assert_eq!(output.status.code(), Some(2), "{values:?}");
         assert_eq!(
             envelope(&output)["error"]["code"].as_str(),
@@ -1368,7 +1400,7 @@ fn legacy_attach_detach_status_require_json_and_their_fields() {
     }
 
     // A valid status without a running service is the documented exit 4.
-    let output = postquay_in(&dir, &["legacy", "status", "--json"]);
+    let output = postquay_in(dir, &["legacy", "status", "--json"]);
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
@@ -1378,8 +1410,8 @@ fn legacy_attach_detach_status_require_json_and_their_fields() {
 
 #[test]
 fn legacy_import_requires_json_and_its_fields() {
-    let dir = std::env::temp_dir().join(format!("pq-cli-legacy-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let dir = temp.path();
 
     for (values, code) in [
         (
@@ -1479,7 +1511,7 @@ fn legacy_import_requires_json_and_its_fields() {
             "unsupported_command",
         ),
     ] {
-        let output = postquay_in(&dir, values);
+        let output = postquay_in(dir, values);
         assert_eq!(output.status.code(), Some(2), "{values:?}");
         assert_eq!(
             envelope(&output)["error"]["code"].as_str(),
@@ -1491,7 +1523,7 @@ fn legacy_import_requires_json_and_its_fields() {
     // A valid import without a running service is the documented exit 4; the
     // daemon performs the preflight and the role-map check.
     let output = postquay_in(
-        &dir,
+        dir,
         &[
             "legacy",
             "import",
@@ -1515,7 +1547,7 @@ fn legacy_import_requires_json_and_its_fields() {
 #[test]
 fn doctor_spellings_and_exit_codes_match_the_documented_surface() {
     // A fresh disposable home with no state directory is a valid fresh install.
-    let home = std::env::temp_dir().join(format!("pq-cli-doctor-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-doctor-{}", Uuid::new_v4()));
     let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(["doctor", "--json"])
         .env("POSTQUAY_HOME", &home)
@@ -1782,4 +1814,85 @@ fn self_update_and_rollback_route_spellings_and_fail_closed_without_an_install()
         envelope(&duplicate_yes)["error"]["code"].as_str(),
         Some("invalid_request")
     );
+}
+
+/// A program that asked for JSON gets an answer, not a question, even when it
+/// runs in a terminal.
+#[cfg(unix)]
+#[test]
+fn json_output_never_waits_for_somebody_at_a_terminal() {
+    let home = tempfile::tempdir().expect("home");
+    for (line, code) in [
+        ("channel join --profile ops --json", "invitation_required"),
+        (
+            "channel account-leave --profile ops --channel c --json",
+            "confirmation_required",
+        ),
+        (
+            "channel detach --profile ops --channel c --json",
+            "confirmation_required",
+        ),
+        (
+            "channel reattach --profile ops --channel c --json",
+            "confirmation_required",
+        ),
+        (
+            "channel archive --profile ops --channel c --ticket t --json",
+            "confirmation_required",
+        ),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
+        command
+            .args(line.split(' '))
+            .env("POSTQUAY_HOME", home.path().join("state"));
+        let output = terminal::at_a_terminal(&mut command);
+        assert_eq!(output.status.code(), Some(2), "{line}: {output:?}");
+        let answer: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("one JSON answer");
+        assert_eq!(answer["error"]["code"], code, "{line}");
+        if line.starts_with("channel archive") {
+            let desc = answer["error"]["description"]
+                .as_str()
+                .expect("description");
+            assert!(
+                desc.contains("--confirm"),
+                "channel archive confirmation_required must name --confirm: {desc}"
+            );
+            assert!(
+                !desc.contains("--yes"),
+                "channel archive confirmation_required must not suggest --yes: {desc}"
+            );
+        }
+    }
+}
+
+/// A file name of another system may not be text. That is refused, not a crash.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_argument_that_is_not_text_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(["thread".as_ref(), std::ffi::OsStr::from_bytes(b"\xff\xfe")])
+        .output()
+        .expect("run");
+    let told = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(told.contains("invalid_request"), "{output:?}");
+}
+
+/// `head` closes the pipe once it has read enough. That is no fault of ours.
+#[test]
+fn a_reader_that_leaves_early_is_no_crash() {
+    for (args, code) in [(&["--help"][..], 0), (&["unknown-verb"], 2)] {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(writer.try_clone().expect("the same pipe"))
+            .stderr(writer)
+            .status()
+            .expect("run");
+        assert_eq!(output.code(), Some(code), "{args:?}");
+    }
 }

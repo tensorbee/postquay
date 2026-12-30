@@ -1,0 +1,345 @@
+{
+  "summary": "Independent Cycle 38 read-only audit of pass 8b-tests-server covering tests/server*.rs, tests/exit_*.rs, tests/web.rs, tests/sync.rs, tests/operational_drills.rs, tests/backup.rs, tests/support/*, and web/src/**/*.test.* against snapshot /private/tmp/claude-501/s/619143845653/scratchpad/neon. Most prior Cycle 35-37 fixes in scope (PQ-074, WT35-01, WT36-01, WT37-01, TESTA36-02, TESTA36-03, TESTA37-02, C37-OPS-002) are verified sound, and the server, backup, sync, exit, and Vitest suites generally have strong, specific assertions and clean isolation. Three genuine defects remain: (1) TESTB37-003 introduced TestServer::pin_origin_as without a SQLite busy_timeout while silently swallowing DB/config write errors via `if let Ok`/`let _ =`, racing the server's concurrent startup maintenance upload sweep (BEGIN IMMEDIATE) across 16+ suites (with the same missing busy_timeout in four inline copies); (2) TESTA37-01's Kill Point 2 gated shell wrapper in tests/exit_s11.rs spins indefinitely if a panic occurs before `gate_go` is written and neither kill-point updater child has a Drop kill guard; and (3) tests/web.rs has zero HTTP integration coverage for three documented web security surfaces (/web/api/approvals*, /web/api/channels/.../attachments/..., and /web/api/setup), leaving web-router extension wiring (WebSession into download_attachment), view-only session refusal on approvals, and setup-code rate-limiting/clearing unexercised over HTTP (underlying server code was inspected and matches documented contracts). No release blockers were found.",
+  "findings": [
+    {
+      "id": "TESTA38-001",
+      "title": "TESTB37-003 incomplete: TestServer::pin_origin_as writes server_settings with 0 ms SQLite busy_timeout and silently discards write errors while the server's startup sweep runs BEGIN IMMEDIATE",
+      "category": "testing",
+      "location": "tests/support/server.rs:116-132 (TestServer::pin_origin_as); also inline duplicates in tests/exit_s07.rs:444-451, tests/exit_s08.rs:711-718, tests/exit_s09.rs:724-731, tests/operational_drills.rs:703-710",
+      "evidence": "In tests/support/server.rs:116-132 (added for TESTB37-003 and called by 16 integration suites via pin_origin/pin_origin_as), TestServer::pin_origin_as opens `rusqlite::Connection::open(self.database())` without setting `busy_timeout` (default 0 ms) and wraps both the config rewrite and the `INSERT OR REPLACE INTO server_settings` statement in `if let Ok(...) { let _ = ...; }`. Meanwhile, src/server/mod.rs:660-687 spawns the attachment maintenance sweep immediately at server startup concurrently with axum::serve becoming ready; that task invokes `sweep_client.try_sweep_uploads` -> `uploads::sweep_plan` (src/server/uploads.rs:1371-1373), which acquires `TransactionBehavior::Immediate` (`BEGIN IMMEDIATE`) on `server.sqlite3`. Furthermore, tests/support/server.rs:121 (`if updated.contains(\"public_origin\") { updated }`) leaves any pre-existing `public_origin` line in `server.toml` stale while updating `server_settings`, creating a config/DB split after `TestServer::restart()`. The four inline post-startup `server_settings` writes in tests/exit_s07.rs:444-451, tests/exit_s08.rs:711-718, tests/exit_s09.rs:724-731, and tests/operational_drills.rs:703-710 likewise open `server.sqlite3` without `busy_timeout`.",
+      "reproduction": "1. Start a test server via `TestServer::start(&config, server_dir)` and call `wait_until_ready(server.address)` followed immediately by `server.pin_origin(&config)` (or the inline `rusqlite::Connection::open(server.database())` in exit_s07/s08/s09/operational_drills). 2. Under CPU load or scheduling delay where the server's startup maintenance sweep (`uploads::sweep_plan`, src/server/uploads.rs:1371) holds the SQLite `BEGIN IMMEDIATE` write lock when `pin_origin_as` executes `INSERT OR REPLACE INTO server_settings`, SQLite immediately returns `SQLITE_BUSY` because `busy_timeout` is 0 ms. 3. In `pin_origin_as`, `let _ = db.execute(...)` silently swallows the error, leaving `server_settings.public_origin` unset so subsequent invitation creation (`POST /v1/channels/{id}/invitations`) fails later with HTTP 503 `unavailable`; in the four inline copies, `.expect(\"public_origin\")` panics directly with `database is locked`.",
+      "root_cause": "TestServer::pin_origin_as omitted `Connection::busy_timeout` before writing to a live server SQLite database that runs a concurrent startup `BEGIN IMMEDIATE` sweep, and used `if let Ok` / `let _ =` instead of asserting that the config and `server_settings` updates succeeded.",
+      "impact": "Introduces a latent, load-dependent test flakiness race across 16+ integration suites migrated in TESTB37-003 (plus exit_s07, exit_s08, exit_s09, and operational_drills) and masks failures by swallowing `SQLITE_BUSY` and file I/O errors silently in the shared harness.",
+      "recommendation": "In `TestServer::pin_origin_as` (tests/support/server.rs:116-132), call `db.busy_timeout(Duration::from_secs(5)).expect(\"busy timeout\")`, unwrap/expect all file read/write and `db.execute` calls instead of discarding errors, and replace any existing `public_origin = ...` line in `server.toml` rather than skipping the update when `public_origin` is already present. Update the four inline copies in tests/exit_s07.rs, tests/exit_s08.rs, tests/exit_s09.rs, and tests/operational_drills.rs to set `busy_timeout(Duration::from_secs(5))` (or call `pin_origin` after reading `data_dir` from config).",
+      "tradeoffs": "None; setting a 5 s busy timeout matches existing server DB helpers across the test suite and failing loudly on unexpected write errors prevents misdiagnosed downstream failures.",
+      "verification": "Hold a `BEGIN IMMEDIATE` transaction briefly on `server.sqlite3` in a scratch test before calling `pin_origin`, confirm `pin_origin` waits for commit instead of failing or swallowing `SQLITE_BUSY`, and confirm calling `pin_origin_as` on a config containing an initial `public_origin` replaces it cleanly. Re-run the affected integration suites.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA38-002",
+      "title": "TESTA37-01 incomplete: Kill Point 2 gated shell wrapper in tests/exit_s11.rs loops forever if the test panics before writing gate_go, and neither kill-point updater child has a Drop guard",
+      "category": "testing",
+      "location": "tests/exit_s11.rs:536-565 and tests/exit_s11.rs:619-684 (verified_update_preserves_queue_and_stopped_channels_and_rolls_back)",
+      "evidence": "In tests/exit_s11.rs:626-630 (added for TESTA37-01), the Kill Point 2 wrapper script `gated_013` runs `if [ ! -e '{go}' ]; then touch '{hit}'; while [ ! -e '{go}' ]; do sleep 0.02; done; fi`. The updater `child` spawned at lines 536-543 (Kill Point 1) and lines 649-656 (Kill Point 2) is held as a plain `std::process::Child` without a `Drop` guard, and `gate_go` is written only on the happy path at line 676 (`fs::write(&gate_go, \"go\")`) after `wait_for_update_lock_free(&home)` at line 675. While Kill Point 1 guarded `SIGSTOP` with `ResumeOnDrop` (line 535), Kill Point 2 has no equivalent `Drop` guard to release the gate or terminate `child`.",
+      "reproduction": "1. Run `tests/exit_s11.rs::verified_update_preserves_queue_and_stopped_channels_and_rolls_back`. 2. Suppose a panic occurs after `gated_013` runs `touch '{hit}'` and enters `while [ ! -e '{go}' ]; do sleep 0.02; done`, and before line 676 writes `gate_go` (for instance, `wait_for_update_lock_free(&home)` at line 675 times out, or the `while !gate_hit.exists()` assertion at line 664 trips just as `touch` completes). 3. Stack unwinding drops `TempHome` (lines 51-55), removing `home` without ever creating `gate_go`. 4. Because `'{go}'` can never exist once its parent directory is deleted, the orphaned `/bin/sh` grandchild loops `sleep 0.02` indefinitely on the test host (the same orphan-shell failure mode previously tracked in PQ-091).",
+      "root_cause": "The gated wrapper loop checks only `[ ! -e '{go}' ]` with no check that its gate directory or `'{hit}'` file still exists, and neither kill-point `Child` nor `gate_go` is cleaned up via a `Drop` guard.",
+      "impact": "On a test failure or timeout at Kill Point 2, an orphaned `/bin/sh` process remains running indefinitely after the test binary exits, burning CPU until manually killed; similarly, a panic inside Kill Point 1's wait loop can leave the updater child running while `TempHome::drop` deletes its home directory.",
+      "recommendation": "Change the Kill Point 2 shell loop to `while [ ! -e '{go}' ] && [ -e '{hit}' ]; do sleep 0.02; done` so removing `home` immediately exits the wrapper, and wrap both kill-point updater `Child` handles (and `gate_go` release) in a small RAII `Drop` guard that kills/waits `child` and creates `gate_go` on unwind.",
+      "tradeoffs": "Minimal extra test boilerplate (~15 lines) in tests/exit_s11.rs; zero production impact.",
+      "verification": "Force a panic right before line 676 (`fs::write(&gate_go, \"go\")`) in a scratch run of `tests/exit_s11.rs` and confirm with `ps` that zero `gated-0.1.3` / `sh` or `postquay self update` processes survive test exit.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA38-003",
+      "title": "Zero HTTP integration test coverage in tests/web.rs for documented web security surfaces: /web/api/approvals*, /web/api/channels/.../attachments/..., and /web/api/setup",
+      "category": "testing",
+      "location": "tests/web.rs (missing coverage for src/server/web/api.rs:38,73-82,290-327,1360-1474)",
+      "evidence": "Cross-checking all 33 routes in src/server/web/api.rs against tests/web.rs (and the full tests/ and src/ trees) shows zero HTTP tests hitting: (1) `GET /web/api/approvals`, `GET /web/api/approvals/{approval_id}`, `POST /web/api/approvals/{approval_id}`, and `POST /web/api/approvals/{approval_id}/start` (src/server/web/api.rs:76-84,1360-1474); (2) `GET /web/api/channels/{channel_id}/messages/{message_id}/attachments/{attachment_index}` (src/server/web/api.rs:73-74, routing to src/server/routes/uploads.rs:524-660 where `session: Option<Extension<WebSession>>` is optional); and (3) `POST /web/api/setup` (src/server/web/api.rs:38,290-327). All three are explicit security promises in docs/hld/17-keys-and-web-app.md ('The person running the server', 'Approving deletions', 'Security rules') and docs/system.md (view-only `postquay web` sessions cannot approve; only the requester in the same org can view/approve; browser downloads carry `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, enforce cross-org 404, and abort on browser sign-out per PQ-015; first-run web setup validates/rate-limits/clears the one-time setup code). Note: `tests/web.rs::a_browser_link_works_once_and_only_lets_you_look` only probes `/web/api/people`, `/web/api/keys`, and `/web/api/passkeys/start` (lines 194-198). Direct inspection of src/server/web/api.rs, src/server/web/mod.rs:335-355, src/server/web/sessions.rs:739-765,930-960, and src/server/routes/uploads.rs:524-660 confirms the product implementation currently matches these contracts, but no HTTP test holds them.",
+      "reproduction": "Search the entire repository for `/web/api/approvals`, `/web/api/setup`, and `/web/api/channels/.*attachments`: they appear only in src/server/web/api.rs route definitions. For example, if a future refactor removed `request.extensions_mut().insert(session)` from `src/server/web/mod.rs:354`, `download_attachment` (which accepts `session: Option<Extension<WebSession>>` at src/server/routes/uploads.rs:527) would silently receive `None` and skip browser sign-out rechecks (regressing PQ-015) with zero test failures.",
+      "root_cause": "Integration tests in tests/web.rs tested browser sign-in, CSRF, password changes, and admin routes, while relying only on lower-level DB unit tests (`sessions.rs:1622`, `approvals.rs:384-425`, `uploads.rs:2979`, `routes/uploads.rs:1106`) for approvals, browser attachment downloads, and setup.",
+      "impact": "Regressions in axum route wiring, middleware ordering (`require_session`, `WebSession` extension injection, `Guard` rate-limiting), HTTP headers (`Content-Disposition`, `nosniff`, `no-store`), or cross-user/cross-org 404 parity on these three security-sensitive web endpoints would go undetected by the entire test suite.",
+      "recommendation": "Add real-binary HTTP integration tests in tests/web.rs covering: (1) triggering a pending archive approval via `/v1/admin/channels/{id}/archive`, listing/fetching/approving it via `GET /web/api/approvals`, `GET /web/api/approvals/{id}`, and `POST /web/api/approvals/{id}` with password (then completing the archive), asserting 403 `passkey_required` for a `postquay web` view-only session on `POST /web/api/approvals/{id}` and `/start`, and asserting uniform 404 for another member and another organisation; (2) downloading a committed attachment via `GET /web/api/channels/{id}/messages/{msg}/attachments/1` through a browser cookie session, asserting `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, cross-org 404, and 401 after browser sign-out; and (3) exercising `POST /web/api/setup` on an unconfigured server (wrong code -> 404 and rate-limit, valid code read from startup stderr/state -> 200 join link, replay -> `already_set_up`).",
+      "tradeoffs": "Adds ~100-150 lines and ~1-2 seconds to `tests/web.rs`, closing the remaining untested HTTP security routes on the web server.",
+      "verification": "Run `cargo test --test web`; verify each new test fails when the corresponding guard in `src/server/web/mod.rs`, `src/server/web/api.rs`, or `src/server/routes/uploads.rs` is temporarily disabled in a scratch copy.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Server integration tests (tests/server*.rs) consistently run the real `postquay serve` binary against isolated temporary directories (0700) with zero `free_port()` helpers remaining across `tests/` after TESTB37-003.",
+    "Authorization, cross-tenant uniform-404 byte-identity, secret non-leakage (database, WAL, logs, events, deletion logs), crash/restart recovery, and backup/restore deletion-log reconciliation are thoroughly verified across backup.rs, server_tenancy.rs, server_membership.rs, server_purge.rs, server_deletions.rs, and exit_s07/s08/s09.",
+    "The Vitest suite (web/src/lib/*.test.ts and web/src/pages/pages.test.tsx) uses strict per-test state cleanup (`cleanup()`, `vi.restoreAllMocks()`, `vi.unstubAllGlobals()`, `history.replaceState`), axe-core accessibility assertions, and strong regression tests for cross-tab session changes (PQ-033) and disabled-account / passkey re-auth error attribution (WT35-01, WT36-01, WT37-01).",
+    "Cycle 37 fixes for PQ-074 (deterministic channel synchronization in `hanging_up_does_not_start_more_slow_work_than_allowed`) and TESTA37-02 / C37-OPS-002 (24-byte millisecond timestamps, `state.json` parity, and explicit message/attachment count assertions in `tests/exit_s10.rs`) are clean and directly address their prior findings.",
+    "Secret Service acceptance tests isolate HOME, XDG_*, and dbus sessions via `dbus-run-session` and fail closed under `POSTQUAY_REQUIRE_SECRET_SERVICE` (tests/support/skip.rs), never touching real developer credentials or keychains."
+  ],
+  "coverage": [
+    {
+      "module": "PQ-074",
+      "depth": "full",
+      "note": "Verified fixed in src/server/web/passwords.rs:604-637 (`hanging_up_does_not_start_more_slow_work_than_allowed`). Blocking tasks now synchronize deterministically via an `mpsc::channel` (`(finish, wait)`) instead of wall-clock timing, holding permits until `drop(finish)` regardless of host load."
+    },
+    {
+      "module": "WT35-01",
+      "depth": "full",
+      "note": "Verified in web/src/pages/pages.test.tsx:1058-1105 and web/src/pages/people.tsx:71. Disabled accounts (both `Maya` with sign-in and `Lee` with neither computer nor sign-in) hide 'Make a new join link' and 'Reset sign-in', and concurrent `account_disabled` names the target person."
+    },
+    {
+      "module": "WT36-01",
+      "depth": "full",
+      "note": "Verified in web/src/pages/pages.test.tsx:1117-1138 and web/src/pages/computers.tsx:302. Test exercises concurrent workload `account_disabled` attribution ('CI runner is turned off...') and confirms closing/reopening the dialog resets 'Acts as' to `me.account_id`."
+    },
+    {
+      "module": "WT37-01",
+      "depth": "full",
+      "note": "Verified in web/src/pages/pages.test.tsx:1158-1216. Tests passkey re-authentication `account_disabled` on both People ('Reset sign-in' for Sam) and Computers ('Create key' for CI runner) and asserts the active admin sees 'Your access is turned off. Ask an administrator.' without misattributing to Sam or CI runner."
+    },
+    {
+      "module": "TESTA36-02",
+      "depth": "full",
+      "note": "Superseded by TESTA37-01 in tests/exit_s11.rs; post-kill `pending.json[\"phase\"]` and recovery branch assertions are present at lines 569-592 and 677-703."
+    },
+    {
+      "module": "TESTA36-03",
+      "depth": "full",
+      "note": "Verified zero `free_port()` helpers remain in tests/server_messages.rs, tests/server_transfers.rs, tests/exit_s07.rs, tests/exit_s08.rs, tests/exit_s09.rs, and tests/operational_drills.rs; follow-up in TESTB37-003 has a remaining SQLite busy_timeout/error-swallowing flaw reported as TESTA38-001."
+    },
+    {
+      "module": "TESTA37-01",
+      "depth": "full",
+      "note": "Partially verified in tests/exit_s11.rs:527-707. Deterministic synchronization (SIGSTOP + ResumeOnDrop for Kill Point 1 `verified`, gated wrapper blocking `run_version` before `spawn_daemon` for Kill Point 2 `replaced`) works on the happy path, but Kill Point 2's wrapper script loops forever if a panic occurs before `gate_go` is written and neither kill-point updater child has a Drop guard (reported as TESTA38-002)."
+    },
+    {
+      "module": "TESTA37-02",
+      "depth": "full",
+      "note": "Verified fixed in tests/exit_s10.rs:341-409 (`verify_bundle`). Asserts 24-byte millisecond RFC3339 timestamps on `channel.json` and both role `state.json` files, `dir_ids == processed` parity, and explicit `expected_messages` / `expected_attachments` counts."
+    },
+    {
+      "module": "C37-OPS-002",
+      "depth": "partial",
+      "note": "Verified the tests/exit_s10.rs regression checks (24-byte millisecond RFC3339 `created_at` and `updated_at` assertions in `verify_bundle`); production `cutover.rs`/`adapter.rs` internals belong to pass 5-operations."
+    },
+    {
+      "module": "TESTB37-003",
+      "depth": "full",
+      "note": "Verified zero `free_port()` helpers remain anywhere in `tests/` and inspected `TestServer::pin_origin` / `pin_origin_as` in tests/support/server.rs:109-132 and its 16 callers. Incomplete: `pin_origin_as` omits `busy_timeout` and silently discards DB/config write errors via `if let Ok`/`let _ =` while the server's startup upload sweep runs `BEGIN IMMEDIATE` (reported as TESTA38-001)."
+    },
+    {
+      "module": "TESTB37-004",
+      "depth": "partial",
+      "note": "Verified the `tests/exit_s11.rs` half alongside TESTA37-01 (see TESTA38-002); `tests/self_update.rs` belongs to pass 8c-tests-client and was not audited here."
+    },
+    {
+      "module": "tests/support/mod.rs",
+      "depth": "full",
+      "note": "Read in full (11 lines). Clean module exports."
+    },
+    {
+      "module": "tests/support/agent.rs",
+      "depth": "full",
+      "note": "Read in full (220 lines). Sound daemon/session helpers, BrokenPipe-tolerant stdin write, ServiceGuard Drop cleanup."
+    },
+    {
+      "module": "tests/support/host.rs",
+      "depth": "full",
+      "note": "Read in full (191 lines). Fixed POSIX shell driver with argv isolation and exit-code parity assertions."
+    },
+    {
+      "module": "tests/support/leak.rs",
+      "depth": "full",
+      "note": "Read in full (14 lines). Reads both SQLite database and `-wal` sidecar."
+    },
+    {
+      "module": "tests/support/proxy.rs",
+      "depth": "full",
+      "note": "Read in full (443 lines). Supports `from_listener` (ephemeral port), drop/hold/cut modes, and request logging."
+    },
+    {
+      "module": "tests/support/scratch.rs",
+      "depth": "full",
+      "note": "Read in full (30 lines). Thread-local Drop cleanup removes temporary test directories on both pass and panic."
+    },
+    {
+      "module": "tests/support/server.rs",
+      "depth": "full",
+      "note": "Read in full (512 lines). Found TESTA38-001 in `TestServer::pin_origin_as` (missing `busy_timeout`, swallowed errors, stale `public_origin` handling). Rest of harness (readiness checks, log-draining thread, Drop kill, approved_run) is sound."
+    },
+    {
+      "module": "tests/support/skip.rs",
+      "depth": "full",
+      "note": "Read in full (15 lines). Fails closed when `POSTQUAY_REQUIRE_SECRET_SERVICE` is set."
+    },
+    {
+      "module": "tests/support/terminal.rs",
+      "depth": "full",
+      "note": "Read in full (54 lines). PTY helper for interactive prompts; sound for short-output CLI commands."
+    },
+    {
+      "module": "web/src/lib/approvals.test.ts",
+      "depth": "full",
+      "note": "Read in full (33 lines). Tests duration formatting and retention_policy approval summary."
+    },
+    {
+      "module": "web/src/lib/clipboard.test.ts",
+      "depth": "full",
+      "note": "Read in full (17 lines). Tests plain-HTTP fallback copy and cleans up globals in afterEach."
+    },
+    {
+      "module": "web/src/lib/session.test.ts",
+      "depth": "full",
+      "note": "Read in full (156 lines). Thorough cross-tab CSRF/session identity-change, cookie precedence, and uncertain-mutation message tests."
+    },
+    {
+      "module": "web/src/lib/threads.test.ts",
+      "depth": "full",
+      "note": "Read in full (85 lines). Thorough state derivation, thread grouping, message merging, and partial-thread detection tests."
+    },
+    {
+      "module": "web/src/lib/utils.test.ts",
+      "depth": "full",
+      "note": "Read in full (13 lines). Tests bidi filename stripping and clock formatting."
+    },
+    {
+      "module": "web/src/pages/pages.test.tsx",
+      "depth": "full",
+      "note": "Read in full (1,216 lines). Strong page, accessibility (axe-core), focus management, concurrent-action, and WT35-01/WT36-01/WT37-01 regression tests with complete afterEach cleanup."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "full",
+      "note": "Read in full (1,072 lines). End-to-end archive/restore/purge/backup/returning-laptop drill; noted missing `busy_timeout` on post-startup `server_settings` write at line 444 (included in TESTA38-001)."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "full",
+      "note": "Read in full (1,220 lines). End-to-end local/server trim, backup restore with deletions, and returning-laptop drill; noted missing `busy_timeout` on post-startup `server_settings` write at line 711 (included in TESTA38-001)."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "full",
+      "note": "Read in full (1,872 lines). Five-host pilot, skills install, refusals, opt-in wake, shell-injection, and secret-leak sweep; noted missing `busy_timeout` on post-startup `server_settings` write at line 724 (included in TESTA38-001)."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read in full (572 lines). Verified TESTA37-02 and C37-OPS-002 fixes; sound read-only share invariants and bundle checks."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read in full (813 lines). Verified TESTA36-02/TESTA37-01/TESTB37-004; found panic-path orphan shell loop and missing child Drop guards (TESTA38-002)."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "Read in full (1,383 lines). Verified TESTA35-01 fix, encryption round-trip, wrong-key failure, schema-6 migration, and independent deletion-log enforcement."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "Read in full (1,340 lines). 25-channel two-profile drill, concurrent 150 MiB transfers, login expiry, disk/spool bounds, and backup recovery; noted missing `busy_timeout` on post-startup `server_settings` write at line 703 (included in TESTA38-001)."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "full",
+      "note": "Read in full (1,472 lines). Sync status/repair, restart ingestion, multipage snapshot rebuild across kill/restart, and retired-marker placeholder tests."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read in full (1,245 lines). Strong CSP, CSRF, password, rate-limit, SSE, cache-control, and non-writer refusal tests; found complete absence of HTTP integration tests for `/web/api/approvals*`, `/web/api/channels/.../attachments/...`, and `/web/api/setup` (TESTA38-003)."
+    },
+    {
+      "module": "tests/server.rs",
+      "depth": "full",
+      "note": "Read in full (905 lines). Readiness, invalid config, DB rejection, body limit, log redaction, locks, SIGTERM, and `--check-config` read-only tests are sound."
+    },
+    {
+      "module": "tests/server_stream.rs",
+      "depth": "full",
+      "note": "Read in full (494 lines). WebSocket auth, frame-drop, 1008/4001/1012 close codes, cross-org isolation, live-join hints, and FD-cap checks are sound."
+    },
+    {
+      "module": "tests/server_sync.rs",
+      "depth": "full",
+      "note": "Read in full (415 lines). Exclusive events pagination, fixed-head snapshot, stale generation, cross-org 404, and serialized 1 MiB page bound with maximal escaped body are sound."
+    },
+    {
+      "module": "tests/server_retention.rs",
+      "depth": "full",
+      "note": "Read in full (737 lines). Preview auth, empty preview, thread filter, resolved-thread eligibility, workload-admin refusal, and legal-hold block are sound."
+    },
+    {
+      "module": "tests/server_deletions.rs",
+      "depth": "full",
+      "note": "Read in full (736 lines). Purge tombstone backup/restore reconciliation and member-only retirement feed backup/restore reconciliation are sound."
+    },
+    {
+      "module": "tests/server_tenancy.rs",
+      "depth": "full",
+      "note": "Read in full (766 lines). Multi-tenant isolation, pre-provisioning, revocation, cross-tenant byte-identical 404, last-admin guard, concurrent demotion, bootstrap, and secret-leak checks are sound."
+    },
+    {
+      "module": "tests/server_account_leave.rs",
+      "depth": "partial",
+      "note": "Read all 8 test functions in full (lines 505-968) plus automated scan of lines 1-504; traced `src/server/account_leave.rs:140-230` to verify disabled-member guard. Sound."
+    },
+    {
+      "module": "tests/server_claims.rs",
+      "depth": "partial",
+      "note": "Read lines 275-380 and 540-1035 covering all 4 test functions (including Barrier-synchronized concurrent claim race) plus automated scan of full file. Sound."
+    },
+    {
+      "module": "tests/server_coordination.rs",
+      "depth": "partial",
+      "note": "Read lines 470-520 and 580-1126 covering all 5 test functions (including Barrier-synchronized coordinator race) plus automated scan of full file. Sound."
+    },
+    {
+      "module": "tests/server_leave.rs",
+      "depth": "partial",
+      "note": "Read lines 680-735, 835-890, 1420-1475 (checking `.all(...)` sites and Barrier-synchronized concurrent leaves) plus automated catalog/pattern scan of all 13 tests. No defects found."
+    },
+    {
+      "module": "tests/server_lifecycle.rs",
+      "depth": "partial",
+      "note": "Read lines 1320-1812 (ticket expiry/revision, demoted-admin refusal, restore fencing, approvals, status, schema check) plus automated catalog/pattern scan of all 8 tests. No defects found."
+    },
+    {
+      "module": "tests/server_membership.rs",
+      "depth": "partial",
+      "note": "Read lines 250-972 covering all 8 test functions in full (helpers L1-249 skimmed). Sound."
+    },
+    {
+      "module": "tests/server_messages.rs",
+      "depth": "partial",
+      "note": "Read lines 275-1687 covering 7 of 8 test functions in full including TESTA36-05 fix and proxy acceptance test (L1-274 skimmed/scanned). Sound."
+    },
+    {
+      "module": "tests/server_purge.rs",
+      "depth": "partial",
+      "note": "Read lines 675-1385 and 1400-2093 covering 12 of 14 test functions in full (L1-674 helpers and first test scanned). Sound."
+    },
+    {
+      "module": "tests/server_transfers.rs",
+      "depth": "partial",
+      "note": "Read lines 2235-2350 and 2645-2700 plus automated catalog/pattern scan of all 20 tests (verified non-vacuous claim check and concurrent accepts). No defects found."
+    },
+    {
+      "module": "tests/server_transitions.rs",
+      "depth": "partial",
+      "note": "Read lines 414-1373 covering all 8 test functions in full (helpers L1-413 skimmed). Sound."
+    },
+    {
+      "module": "tests/server_trim.rs",
+      "depth": "partial",
+      "note": "Read lines 180-989 covering all 5 test functions in full (helpers L1-179 skimmed). Sound."
+    },
+    {
+      "module": "tests/server_uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 378-468, 965-1190, and 1450-1563 (including TESTA36-06 fix and broken-link 150 MiB resume) plus automated catalog/pattern scan of all 6 tests. Sound."
+    }
+  ],
+  "checks_run": [
+    "Read-only static audit of 42 test files (36,089 total lines across tests/server*.rs, tests/exit_*.rs, tests/web.rs, tests/sync.rs, tests/operational_drills.rs, tests/backup.rs, tests/support/*, and web/src/**/*.test.*), with targeted call-path tracing into src/server/ and docs/.",
+    "Automated read-only Python pattern scans across all 36 Rust test files in scope for #[ignore], skip paths, fixed sleep() calls, vacuous .all() assertions, permissive multi-status checks, env mutation, wall-clock assertions, hardcoded ports, early returns, Command::new environment isolation, and free_port() remnants.",
+    "Automated route cross-check of all 72 /v1 routes (src/server/http.rs) and 33 /web/api routes (src/server/web/api.rs) against tests/ and src/ unit tests.",
+    "JSON schema validation of this report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Per audit rules, Postquay binaries and tests were not compiled or executed, and neither git, docker, network, nor host processes were invoked; all findings are established by static code and execution-path analysis.",
+    "Tests outside this pass's assigned prefix list (e.g., tests/self_update.rs, tests/tui*.rs, tests/journal_schema.rs, tests/native_macos.rs, tests/deploy.rs) belong to pass 8c-tests-client and were not audited (except verifying `pin_origin` call sites in response to TESTB37-003).",
+    "Some large server integration test files (server_leave.rs, server_lifecycle.rs, server_transfers.rs, server_uploads.rs) were read partially around key tests and pattern-scan hits rather than line-by-line across every helper and test body."
+  ],
+  "release_blockers": []
+}

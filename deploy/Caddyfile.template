@@ -11,6 +11,18 @@
 
 	# ACME account email. Replace the placeholder before starting Caddy.
 	email {$POSTQUAY_ACME_EMAIL}
+
+	# While the server is down, Caddy reports each failed request here, not in
+	# the access log below. The address of a join link is its one-time code.
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request>uri delete
+				request>headers delete
+			}
+		}
+	}
 }
 
 {$POSTQUAY_DOMAIN} {
@@ -41,7 +53,10 @@
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
-		Cache-Control "no-store"
+		# The server says itself how long an answer may be kept: nothing private
+		# is, and a browser asks again before it uses its copy of the app. This
+		# is only for an answer without such a line.
+		?Cache-Control "no-store"
 		-Server
 	}
 
@@ -52,15 +67,17 @@
 	# and latency.
 	log {
 		output file /var/log/caddy/postquay-access.log {
-			mode 0600
+			# New versions of Caddy let only their own user read this file.
+			# Old ones do not, so the folder keeps others out (0750).
 			roll_size 100MiB
 			roll_keep 5
 		}
 		format filter {
 			wrap json
-			request>uri delete
-			request>headers>Authorization delete
-			request>headers>Cookie delete
+			fields {
+				request>uri delete
+				request>headers delete
+			}
 		}
 	}
 }

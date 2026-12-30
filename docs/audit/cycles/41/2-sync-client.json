@@ -1,0 +1,174 @@
+{
+  "summary": "Round 41 read-only audit of the Postquay sync client (src/sync.rs, src/workers.rs, src/client/*, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, and their orchestration in src/service.rs, src/messages.rs, src/bindings.rs, src/file_io.rs, src/sync_quarantine.rs). Verified all Cycle 40 fixed-pending-review items in this area: SC40-001, SC40-003, LC40-001, LC40-002, LC40B-001, LC40C-002, LC40C-003, LC40C-004, LC40D-001, LC40D-002, LC40D-003, and LC40D-004 are solid; SC40-004 regressed by introducing an infinite retry loop in attachment downloads (reopened as SC41-001); SC40-002/LC40C-001 left one transient SQLite hold-failure gap in DeferredKind::Publish (reopened as SC41-003). Also uncovered two new defects: stale WorkerReport status updates from an earlier sign-in are not filtered by sign-in epoch across regular jobs, uploads, and downloads and can immediately revoke or mark offline a freshly reconnected profile (SC41-002), and snapshot_targets_in_progress/follow_up_target auto-sync stopped reattached (--remove-cache) or repaired channels on daemon restart (SC41-004).",
+  "findings": [
+    {
+      "id": "SC41-001",
+      "title": "SC40-004 regression: Range-ignoring 200 OK mid-body drop triggers an infinite retry loop that wedges the profile download thread",
+      "category": "reliability",
+      "location": "src/workers.rs:4595-4639, src/workers.rs:4703-4716, src/service.rs:1012-1017",
+      "evidence": "In src/workers.rs::download_attachment, when a Range request (next > 0) receives 200 OK, lines 4595-4601 set next = 0 and reset_done = true on the first chunk, then append chunk bytes so next >= 1. Line 4634 checks `if next > written || reset_done { token_renewed = false; attempts = 0; }`. When the stream drops or times out (Err(ClientError::ServiceUnavailable)), line 4707 updates `written = next`, line 4708 increments `attempts += 1` (from 0 to 1, below MAX_DOWNLOAD_ATTEMPTS = 3), and sleeps 250 ms. On the next iteration `written > 0` sends Range again, the server again replies 200 OK with >= 1 byte and drops, setting `reset_done = true` and resetting `attempts = 0` again indefinitely. Even without `|| reset_done`, `written = next` shrinks `written` on a shorter 200-fallback drop, so oscillating drop offsets (e.g. 64 KiB then 32 KiB then 64 KiB) satisfy `next > written` and reset `attempts = 0` forever.",
+      "reproduction": "1. Queue an attachment hydration (e.g. expected_size = 128 KiB) against an HTTP server or proxy that ignores the Range header and always returns 200 OK, streaming 16 KiB and then closing the TCP connection before EOF. 2. On attempt 1 (written = 0), 16 KiB are written; next (16384) > written (0) resets attempts = 0, then attempts becomes 1 and written becomes 16384. 3. On every subsequent attempt, written > 0 sends Range: bytes=16384-; the server returns 200 OK, streams 16 KiB (setting reset_done = true and next = 16384), and closes the connection. 4. Line 4634 sees reset_done == true, resets attempts = 0, and line 4708 increments attempts to 1 (< 3), looping forever every 250 ms without ever reaching MAX_DOWNLOAD_ATTEMPTS.",
+      "root_cause": "Cycle 40 fix SC40-004 conflated performing a 200 OK truncation reset (reset_done) with making forward byte progress toward completion, and tracked progress against mutable `written` instead of a monotonic high-water mark.",
+      "impact": "Permanently wedges the profile's single dedicated postquay-downloads-<profile> worker thread, starving all attachment downloads for that profile until daemon restart; hammers the server every 250 ms; leaves the message_attachments row stuck in hydrating; and permanently pins a PendingHydration slot (MAX_PENDING_ATTACHMENTS = 16) because PendingHydration::answer_timeout keeps the entry alive until the worker thread answers (src/service.rs:1012-1017).",
+      "recommendation": "Track a monotonic `high_water = offset` before the loop in download_attachment, remove `|| reset_done` from line 4634, and reset `token_renewed = false; attempts = 0;` only when `next > high_water` (updating `high_water = next`). Ensure an empty-200 or shorter-200 fallback never decreases `high_water`.",
+      "tradeoffs": "If a server ignores Range and drops repeatedly before passing the highest offset already reached, the download now fails after MAX_DOWNLOAD_ATTEMPTS (3) retries instead of retrying forever, which matches the documented bounded-retry design and releases the download thread.",
+      "verification": "Add a unit test in src/workers.rs where a mock RemoteApi always returns 200 OK with a 16 KiB partial chunk followed by ClientError::ServiceUnavailable (and a second case with alternating 16 KiB / 8 KiB partial 200 responses) and assert download_attachment returns Ok(DownloadOutcome::Failed) after bounded calls (at most MAX_DOWNLOAD_ATTEMPTS + 1) and removes the temp file.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC41-002",
+      "title": "Stale WorkerReport statuses from a prior sign-in are not filtered by sign-in epoch and can revoke or mark offline a freshly reconnected profile",
+      "category": "correctness",
+      "location": "src/workers.rs:3043-3100, src/workers.rs:3125-3140, src/workers.rs:4663-4684, src/service.rs:3585-3590, src/service.rs:4361-4375, src/service.rs:4844-4870, src/service.rs:16856-16883",
+      "evidence": "SyncRuntime::sign_ins (src/sync.rs:321) and SignIn::while_current (src/workers.rs:3043) are intended to prevent a stopped worker from an earlier sign-in from affecting a newer sign-in. However: (1) sign_in epoch filtering is only checked in DeferredKind::Logout (src/service.rs:17492) and WorkerEvent::Stream/StreamAuth (src/service.rs:21825-21840), whereas resolve_deferred (src/service.rs:17480+), PendingUpload (src/service.rs:5195-5215), and PendingHydration (src/service.rs:4510-4525) unconditionally pass report.status to apply_worker_status_guarded without checking sync_runtime.sign_in(&profile_id) or workers.has_newer(&profile_id, sign_in); (2) SignIn::while_current is called only inside workers::refresh (src/workers.rs:3009, 3025, 3043), not in call_with_token (line 3092 `if renewed`), remote_failure (line 3133 `403 account_disabled`), download_attachment (line 4675 `401`), or WorkerReport::panicked(); (3) even when refresh catches while_current and returns WorkerFailure::Unavailable, the resulting WorkerStatus::Offline { error: \"remote_unavailable\" } is still applied to the new sign-in by apply_worker_status_guarded.",
+      "reproduction": "1. Profile P has an in-flight Sync, Publish, QueueReconcile, PendingUpload, or PendingHydration request on worker W1 (either already past refresh with renewed == true, or returning 403 account_disabled, or panicking, or hitting 401/403 in refresh). 2. StreamAuth marks P reauth_required, and the user runs `postquay connect` (login_complete, src/service.rs:9099-9230), which stops W1, updates P to signed_in/connected, starts new worker W2, and bumps sync_runtime.sign_ins[P]. 3. W1's in-flight HTTP call finishes and delivers its WorkerReport on the old receiver. 4. resolve_deferred / PendingUpload / PendingHydration passes W1's WorkerStatus::ReauthRequired { error: \"device_revoked\" } (or WorkerStatus::Offline) directly to apply_worker_status_guarded, which revokes the newly connected sign-in (pausing all channels, cancelling wakes, bumping revocation_epoch, and holding new drafts) or flips the freshly connected profile to offline.",
+      "root_cause": "WorkerReport and the pending reply/upload/hydration state machines do not carry the sign-in generation (SignIn.number / sync_runtime.sign_in) to apply_worker_status_guarded, and worker error paths outside refresh() do not guard status emission with while_current.",
+      "impact": "A normal reconnect after revocation, logout, or credential expiry while an older HTTP request or attachment transfer is still unwinding can immediately revoke the brand-new valid sign-in (forcing another manual login, pausing all channels, cancelling wakes, and moving new drafts into held_drafts) or falsely mark the freshly connected profile offline (refusing non-consented sends).",
+      "recommendation": "Record the profile's sign-in epoch (sync_runtime.sign_in(&profile_id) or SignIn.number on WorkerReport) on PendingReply, PendingUpload, and PendingHydration. Skip apply_worker_status_guarded whenever the report's sign-in epoch no longer matches the current sign-in (sync_runtime.sign_in(&profile_id) != report_sign_in). In workers.rs, also guard renewed 401/403 revocation classification in call_with_token and download_attachment with cache.shared.while_current so a stopped worker never emits revocation status.",
+      "tradeoffs": "None; status reports belonging to a superseded sign-in are by definition stale and must not mutate the newer sign-in's runtime or database status, while the individual request outcome still settles cleanly for its caller.",
+      "verification": "Add a service unit test in src/service.rs that starts an in-flight Sync/Publish/PendingUpload request under sign-in 1, completes login_complete for sign-in 2 (bumping sign_ins), then delivers a WorkerReport with WorkerStatus::ReauthRequired { error: \"device_revoked\" } and another with WorkerStatus::Offline from sign-in 1, and asserts the profile remains connected, channels stay running, and revocation_epoch is unchanged.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC41-003",
+      "title": "SC40-002/LC40C-001 partial gap: DeferredKind::Publish hold_refused error path omits pending_revoked_holds and note_membership_revoked",
+      "category": "data_integrity",
+      "location": "src/service.rs:17771-17791",
+      "evidence": "In resolve_deferred for DeferredKind::Publish, the Uncertain arm (src/service.rs:17695-17707) and the passing/needs_a_sign_in arm (src/service.rs:17741-17753) both record `(operation_id, barrier_reason)` into `sync_runtime.pending_revoked_holds` when SQLite transiently fails while holding a pre-revocation or pre-logout draft. Immediately below at lines 17771-17779, the `WorkerOutcome::Failed(worker_failure) if allow_queue` arm handles `held_reason(&worker_failure)` (covering GrantRevoked, membership_revoked, stale_generation, channel_archived) by calling `hold_refused(journal, &operation_id, reason, archived)`; on `Err(error)`, line 17776 only runs `sync_runtime.reconcile_due.insert(profile_id.clone())` and returns early without inserting into `sync_runtime.pending_revoked_holds` and without calling `note_membership_revoked` when `reason == \"membership_revoked\"`.",
+      "reproduction": "1. Queue a consented send (allow_queue = true) as DeferredKind::Publish under revocation_epoch = 0. 2. While the publish is in flight, the device grant is revoked or the profile logs out (bumping revocation_epoch and/or returning WorkerFailure::GrantRevoked to the in-flight publish), and a transient SQLite error (e.g., temporary write failure) causes hold_refused at src/service.rs:17774 to return Err. 3. resolve_deferred adds profile_id to reconcile_due and returns without adding operation_id to pending_revoked_holds. 4. On the next tick refresh_being_sent drops operation_id from being_sent; after the operator reconnects, background_queue_reconcile replays the pre-revocation/pre-logout queued row automatically (violating S4-R3). In the membership_revoked case, returning early also leaves wakes uncancelled and purge_due unset.",
+      "root_cause": "Cycle 40 (SC40-002 / LC40C-001) wired pending_revoked_holds into apply_worker_status_guarded, Uncertain, passing/needs_a_sign_in, Panicked, QueueReconcile, and settle_unanswered, but missed the third consented Publish arm (held_reason -> hold_refused Err).",
+      "impact": "Under a transient SQLite write failure during hold_refused, a pre-revocation or pre-logout consented draft can escape pending_revoked_holds protection and be replayed automatically after re-login (S4-R3 violation), or a membership_revoked refusal can skip wake cancellation and purge-check scheduling.",
+      "recommendation": "In src/service.rs:17774-17778, when hold_refused returns Err(error), compute `let barrier = profile_barrier_reason(journal, sync_runtime, &profile_id, revocation_epoch).or_else(|| (reason == \"grant_revoked\").then_some(\"grant_revoked\"));` and insert `(operation_id.clone(), barrier)` into `sync_runtime.pending_revoked_holds` whenever a barrier applies (keeping reconcile_due only when no profile barrier applies). When `reason == \"membership_revoked\"`, also call `note_membership_revoked` (or record a pending membership-revoked hold) before returning the error.",
+      "tradeoffs": "Minimal; aligns the held_reason error path with the exact pending_revoked_holds retry mechanism already used by every other consented Publish arm.",
+      "verification": "Extend cycle40_local_service_regressions in src/service.rs to simulate a transient SQLite failure during hold_refused for a consented DeferredKind::Publish failing with WorkerFailure::GrantRevoked (after revocation/re-login) and verify operation_id is added to sync_runtime.pending_revoked_holds, stays protected in being_sent, and is moved to held_drafts by drain_pending_revoked_holds instead of replaying.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC41-004",
+      "title": "Daemon restart auto-syncs stopped reattached (--remove-cache) and repaired channels and records wake delivery on stopped channels",
+      "category": "correctness",
+      "location": "src/sync.rs:2994-3031, src/service.rs:444-446, src/service.rs:21688-21694, src/attachments.rs:568-576, src/bindings.rs:832-838, src/sync.rs:3264-3277",
+      "evidence": "Both bindings::detach --remove-cache (via attachments::clear_channel_cache_rows, src/attachments.rs:568-576) and sync::repair (src/sync.rs:3264-3277) set `sync_cursors.state = 'snapshot'` with `snapshot_head = NULL`. bindings::reattach (src/bindings.rs:832-838) clears `detached_at = NULL` and sets `desired_state = 'stopped', observed_state = 'stopped'` under the explicit contract 'It leaves the channel stopped and never contacts the server'; similarly sync_repair (src/service.rs:8912-8924) deliberately calls `sync::target` (requiring `desired_state = 'running'`) so repairing a stopped channel does not sync while stopped. However, on daemon startup (src/service.rs:444-446), `sync::snapshot_targets_in_progress` (src/sync.rs:3013-3031) selects all signed-in non-detached channels with `sc.state IN ('snapshot', 'catching_up')` without checking `sc.snapshot_head IS NOT NULL`, queueing them into `sync_runtime.more`. On the first tick, `follow_up_sync` calls `sync::follow_up_target` (src/sync.rs:2994-3009), which likewise matches `sc.state IN ('snapshot', 'catching_up')` without `sc.snapshot_head IS NOT NULL`, and submits `WorkerRequest::FetchSnapshot`. When the snapshot returns, `apply_snapshot_page` (src/service.rs:21693) passes `notify = !paused` without checking `channel_running`, writing `wake_records` with `notified_at` populated on the stopped channel.",
+      "reproduction": "1. Detach a remote channel with `--remove-cache` (setting sync_cursors.state = 'snapshot', snapshot_head = NULL) and run `channel reattach` (setting detached_at = NULL, desired_state = 'stopped', observed_state = 'stopped') — OR run `postquay sync repair` on a manually stopped remote channel. 2. Restart the postquay service daemon. 3. run_daemon calls snapshot_targets_in_progress, which returns the stopped channel and calls sync_runtime.continue_with(&channel_id). 4. follow_up_sync calls follow_up_target (which returns Some(target)) and submit_sync, fetching snapshot pages and tail events from the server and ingesting them while desired_state remains 'stopped'.",
+      "root_cause": "snapshot_targets_in_progress and follow_up_target check `sc.state IN ('snapshot', 'catching_up')` as a proxy for 'an active multi-page drain interrupted by a generation bump', overlooking that `state = 'snapshot'` with `snapshot_head IS NULL` is also the resting state of an unstarted stopped channel after detach --remove-cache + reattach or sync repair on a stopped channel.",
+      "impact": "Violates the stopped-channel and reattach contracts after any daemon restart: stopped channels silently contact the remote server, download and ingest snapshot history, and mark wake_records as notified while desired_state = 'stopped'.",
+      "recommendation": "In both sync::snapshot_targets_in_progress and sync::follow_up_target, require `(sc.state = 'snapshot' AND sc.snapshot_head IS NOT NULL)` for stopped channels (since an in-progress multi-page snapshot always pins snapshot_head on page 1 at src/sync.rs:2216-2222), and for `catching_up` require `sc.last_seq > 0` or only resume when a generation bump stopped an active catch-up rather than an unstarted channel. Also gate `notify` in apply_snapshot_page (src/service.rs:21693) and apply_events_page on `!paused && wake::channel_running(...)` so a generation-stopped drain never stamps `notified_at` on a stopped channel.",
+      "tradeoffs": "A multi-page snapshot that completed page 1 (pinning snapshot_head) and was stopped by a generation bump continues draining across restarts as intended, while an unstarted stopped channel after reattach or sync repair stays quiet until explicitly started.",
+      "verification": "Add a unit/integration test that (a) detaches a channel with --remove-cache, reattaches it (leaving desired_state = 'stopped'), and asserts snapshot_targets_in_progress and follow_up_target exclude it, and (b) runs sync::repair on a stopped channel and asserts snapshot_targets_in_progress and follow_up_target exclude it, while a mid-snapshot channel with snapshot_head IS NOT NULL is still returned.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Cycle 40 fixes SC40-001/LC40-002/LC40C-004/LC40D-001 (settle_unanswered revocation-epoch holding on shutdown and timeout), SC40-003 (WebSocket upgrade Postquay revocation error_code classification vs non-Postquay proxy 401/403), LC40-001/LC40C-002 (intra-tick refresh_being_sent), LC40C-003 (UploadPhase::SendChunk pre-submit revalidation), LC40D-002 (atomic membership_revoked demotion, wake cancel, and purge check), LC40D-003 (logout draft holding and reason preservation), and LC40D-004 (targeted credential_store_unavailable clear on reopen_profile) are well-structured and hold up under code inspection.",
+    "HTTP/WS client boundary hardening is thorough: HTTPS-only (except loopback), no redirects, no proxy env leakage, bounded response/stream/frame sizes, sanitized error/header handling (no bearer/secret echo, client-built approval_url only), and strict Postquay error.code checks preventing reverse-proxy 401/403/404 pages from revoking profiles or stopping channels.",
+    "Attachment staging and caching enforce strict canonical path validation, O_NOFOLLOW|O_NONBLOCK with fstat (dev, ino) TOCTOU verification on copies, streaming SHA-256 verification before atomic rename to deterministic cache paths, synchronous unlink of deterministic cache paths on detach/startup sweep, and off-thread FilePool I/O.",
+    "Sync cursor integrity enforces monotonic sequence progression (never moving backwards on ingest), gap detection/backoff, regression quarantine (S7-R7), retirement-revision barriers before snapshot/event ingest (F-047), and bounded snapshot() queries without per-channel table scans."
+  ],
+  "coverage": [
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-5600) and Cycle 40 tests (lines 9500-10077). Verified SC40-004 happy-path 200 fallback and empty-200 FileFailure::Io check (lines 4595-4601, 4651-4665), but reopened SC40-004 as SC41-001 due to `|| reset_done` at line 4634 causing an infinite retry loop on mid-body drops. Found missing sign-in epoch / while_current guards outside refresh() (SC41-002, lines 3043-3140, 4663-4684). Verified token rotation, single-flight SignIn mutex, bounded backoff, and download/upload worker isolation."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read all daemon loop, startup, shutdown, timeout, attachment staging/hydration/upload, sync, worker-event, revocation/logout/relogin, detach/reattach, sync_repair, and queue reconciliation paths (lines 1-2400, 3200-11400, 12800-13600, 14400-15200, 16000-24000). Verified fixed: SC40-001/LC40-002/LC40C-004/LC40D-001 (settle_unanswered lines 1492-1511, 1553-1575, 7240-7315), LC40-001/LC40C-002 (refresh_being_sent lines 902, 965, 989, 1051, 1065, 1118, 1187, 1307, 7345), LC40C-003 (UploadPhase::SendChunk lines 4822-4825, 5044-5055, 5315-5335), LC40D-002 (stop_departed_channel & note_membership_revoked lines 22416-22493), LC40D-003 (DeferredKind::Logout lines 17513-17565 & login_complete lines 9145-9168), LC40D-004 (reopen_profile lines 20110-20117), LC39-01/LC39C-01..03/LC39D-01..04/LC38C-01/LC38D-01/LC37C-002. Reopened SC40-002/LC40C-001 partial gap in DeferredKind::Publish hold_refused error path (SC41-003, lines 17771-17791), found stale-sign-in WorkerStatus application (SC41-002, lines 16856-16883), and traced startup snapshot resume + apply_snapshot_page notify on stopped channels (SC41-004, lines 444-446, 8912-8924, 21688-21694)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-3400) and Cycle 38-40 tests (lines 6350-6641). Verified LC40B-001 (reset_channel lines 514-537; ingest_events_notifying preserving state == 'snapshot' lines 1984-2005), LC40D-003 (revocation_reasons lines 334-336), SC38-001, SC38-003. Identified SC41-004 in follow_up_target and snapshot_targets_in_progress (lines 2994-3031) interacting with sync::repair (lines 3264-3277) and detach --remove-cache + reattach."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-489). Verified profile/origin/label validation, HTTPS enforcement, and ClientError mapping."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-2189). Verified reqwest client configuration (no redirects, no proxy env, timeouts), bounded response reads, proxy status handling (from_a_proxy), streaming download callback (SC40-004 DownloadSink), and chunked upload handling."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read production code and tests (lines 1-800). Verified SC40-003 fix: error_code (lines 285-305) maps device_revoked/grant_revoked/refresh_reuse/account_disabled to StreamFailure::Auth { code: \"grant_revoked\" }, other Postquay auth errors to \"invalid_token\", and non-Postquay 401/403 responses to StreamFailure::Transport. Verified frame size cap, close code handling (1008 vs 4001), and backoff jitter."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-274). Verified SecretString/Zeroizing handling, OS keychain/file store abstraction, and error taxonomy."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-800). Verified atomic IMMEDIATE transactions (upsert_signed_in, set_observed_and_pause_channels, set_observed_and_reopen_channels), revocation error classification (is_revoked), and profile runtime status transitions."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-1600). Verified bounded queries (all_spool_bytes, all_channel_bindings, all_outbox_summary), SC38-002 wake summary integration, and SC37-003 CoordinationCache invalidation."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-800). Verified filename/path validation, deterministic cache path layout, and clear_channel_cache_rows cursor reset (lines 568-576, contributing to SC41-004)."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-1900). Verified SC38-002 (channel_summary_for_bindings) and SC38-003 (stop_closed remote_peer join, cancel_agent, delivery gating)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-100 and 2000-3600 covering outbox/held_drafts/resubmit/discard/revocation helpers. Verified LC40D-002 (hold_draft give_up_agent lines 2022-2030, mark_membership_revoked desired_state='stopped' lines 2335-2351) and LC40D-003 (hold_profile_drafts_with_reason)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 350-1600 covering detach, export_pending, reattach, channel_purged, lifecycle state transitions, and session context validation. Verified detach --remove-cache + reattach interaction (SC41-004, lines 463-473, 832-838)."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-800). Verified append_cache offset == 0 truncation (lines 283-285), finalize_cache streaming SHA-256 verification and atomic rename, and LC38B-002 O_NOFOLLOW|O_NONBLOCK source validation."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-300). Verified quarantine insertion, counting, export, and settlement paths."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "partial",
+      "note": "Read lines 1-450 (plus src/server/error.rs lines 1-250) strictly to cross-check all auth error codes returned on GET /v1/events handshake against SC40-003 client mapping in src/client/ws.rs."
+    }
+  ],
+  "checks_run": [
+    "Static read-only source inspection and end-to-end execution path tracing across /tmp/pq-audit/neon/src/{sync,workers,profiles,snapshot,attachments,wake,service,messages,bindings,file_io,sync_quarantine}.rs and src/client/{mod,http,ws,credential}.rs.",
+    "Line-by-line verification of all Cycle 40 (and earlier pending-review) fixes in the sync-client area against /tmp/pq-audit/neon/review-context/findings.md."
+  ],
+  "limitations": [
+    "Strictly read-only audit: no compiler, cargo test, live daemon/server execution, or platform-specific keychain/OS runtime checks were executed.",
+    "Non-remote / legacy-adapter and unrelated local-only IPC branches inside src/service.rs were not read in full beyond their interaction with remote sync, uploads, hydrations, and daemon_loop scheduling."
+  ],
+  "release_blockers": []
+}

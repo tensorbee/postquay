@@ -1,0 +1,528 @@
+{
+ "summary": "The messaging part of the server is sound. All earlier fixes of the area are present in the code and none was found wrong or incomplete. One new defect needs a change: a download whose reader stands still is never ended or rechecked, and it can hold up all channel purges. It was traced in the code and not run.",
+ "findings": [
+  {
+   "id": "3SM11-01",
+   "title": "A download whose reader stands still is never ended, survives the loss of access, and stops every channel purge",
+   "category": "reliability, security and privacy (domains 2, 5, 9)",
+   "location": "src/server/routes/uploads.rs:665-766 (DownloadState, download_stream), used at 590-601; src/server/purge.rs:2577-2608 (run_job, PurgeStepAction::Drain) and 2690-2723 (worker); src/server/mod.rs:737 (axum::serve)",
+   "evidence": "download_stream is a futures unfold: its recheck (16 MiB or RECHECK_INTERVAL) runs only when the connection asks for the next piece. While the peer accepts no bytes nobody polls it, so neither the recheck nor the end of the stream happens, and the DownloadGuard in its state stays counted. No other limit ends it: the route TimeoutLayer covers the handler until the response head, axum::serve is used without a write limit, and deploy/Caddyfile.template sets no limit for the client side and turns the upstream ones off (read_timeout 0, write_timeout 0). In purge.rs the Drain step loops while state.downloads().count(channel) is not 0, sleeping 250 ms, with no deadline and nothing that ends the streams; revoke_all has already run by then but reaches a stream only through the recheck that is not polled. worker runs `for job_id in &jobs { run_job(..).await }`, so one job that waits holds all later ones, of every organisation. Each turn also queues try_purge_step and try_purge_drain_wait, two writer transactions about four times a second. The two sibling streams have this guard: stream::send_within (PQ-054) and deliver in web/api.rs (3SM2-08, 3SM3-08). docs/system.md line 73 promises that an open download is rechecked at least every 16 MiB or 30 s and that active streams are cancelled on revocation; docs/digitalocean.md line 180 says only that a purge waits for the count to reach zero, not that a client can prevent it.",
+   "reproduction": "By reading, not run. 1. A member requests a committed attachment larger than the socket buffers on the way (up to 150 MiB is allowed), reads the head, then stops reading but keeps the TCP connection open. 2. Remove the member, or archive the channel and request its purge after the restore deadline. 3. The purge revokes the memberships and enters draining with waiting_on streams, open_streams 1. It stays there for as long as the peer keeps the connection. 4. Request a purge of another channel: its job stays in requested, because the worker is still inside the first run_job. Only the client closing, or a server restart, ends it.",
+   "root_cause": "The limit on an open download is tied to progress of the download itself. Nothing that runs independently of the reader ends a stalled one, and the purge treats the count as something that always reaches zero.",
+   "impact": "Somebody who has lost access can hold up the permanent deletion of a channel's messages and files without a time limit, and with it every other purge on the server. The purging channel is closed to everybody meanwhile, and restore is refused. A stalled reader also keeps a file handle and a connection, and downloads have no limit per account. No message content is disclosed by the stall beyond what was already in buffers. The job status does report what it waits for, and a restart clears it.",
+   "recommendation": "Produce the pieces in a task of their own behind a small bounded channel, as the live feed does, and give each hand-over a limit, for example 30 s without progress; let the task run the recheck by time as well. When it ends, drop the file and the DownloadGuard there, so that the count falls even if the connection itself lingers. The body must then end with an error, so that the client sees a broken download and resumes it by range. Add a deadline to the drain only as a second safeguard.",
+   "tradeoffs": "A client that pauses longer than the limit has to resume with a range request, which the server supports. The extra task and channel hold a few pieces of up to DOWNLOAD_CHUNK_BYTES for each download. A limit on progress, not on total time, leaves slow but moving downloads alone.",
+   "verification": "Unit test: build the stream with a short limit, take one piece, stop polling, and expect DownloadTracker::count to return to 0. Integration test in tests/server_purge.rs: open a download of a large attachment on a raw socket, read the head only, purge that channel and a second one, and expect both to complete. Both must fail on the present code. tests/purge_job.rs covers the drain only for a backup lease, with open_streams 0.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "medium"
+  }
+ ],
+ "strengths": [
+  "Every change runs in one immediate transaction on a single writer, and receipts are answered before the state of the channel is checked.",
+  "Membership, role, session and lease are read again inside the write.",
+  "Hints carry no content and are separate for each organisation; sockets and the live feed end slow readers.",
+  "The three fixes that were pending review have tests that would fail without them."
+ ],
+ "coverage": [
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "code read in full; tests by name, a few read"
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "code read in full; tests by name"
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "code read in full; stalled-peer and fault tests read"
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "code read in full"
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "code read in full; tests by name"
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "code read in full"
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "code read in full; the no-op receipt test read"
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "read in full"
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "code read in full; tests of closed and silent sessions read in part"
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "code read in full; the 3SM9-01 test read"
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "code read in full"
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "full",
+   "note": "code read in full; the order test read"
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "code read in full; the restarted-upload and orphan-file tests read"
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "code read in full; the index test read"
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "full",
+   "note": "read in full"
+  },
+  {
+   "module": "src/server/shutdown.rs",
+   "depth": "full",
+   "note": "read in full"
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "full",
+   "note": "code read in full"
+  },
+  {
+   "module": "src/server/routes/uploads.rs",
+   "depth": "full",
+   "note": "code read in full, with its tests"
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "writer start and end, readers, dispatch and hints read; the repeated try_* wrappers only listed"
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "lists, channel lookup, membership and work checks, place limits read; creation, invitations and joining not read in this pass"
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "messages route, channel route and live feed read; the rest belongs to another pass"
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "partial",
+   "note": "steps, drain, failure record and worker read"
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "partial",
+   "note": "limits, timeouts and body drain read"
+  },
+  {
+   "module": "src/server/routes/{messages,channels,coordination}.rs",
+   "depth": "partial",
+   "note": "publish, receipt, events and snapshot handlers, first part of coordination"
+  },
+  {
+   "module": "src/server/routes/{sessions,claims,transitions}.rs",
+   "depth": "not_read",
+   "note": "at most the function list was seen"
+  },
+  {
+   "module": "src/server/schema_*.sql",
+   "depth": "partial",
+   "note": "001, 003 to 011 and 018 read; 002 and 012 to 017 not read"
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "not_read",
+   "note": "only its state updates were searched"
+  },
+  {
+   "module": "PQ-009",
+   "depth": "partial",
+   "note": "Fix present in the code: limits are checked again when an upload restarts."
+  },
+  {
+   "module": "PQ-010",
+   "depth": "partial",
+   "note": "Fix present in the code: completion puts the file back or can be repeated."
+  },
+  {
+   "module": "PQ-012",
+   "depth": "partial",
+   "note": "Fix present in the code: the feed reports only the published revision; test read."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "partial",
+   "note": "Fix present in the code: recheck_stream looks up the browser session; it runs only while the reader makes progress, see 3SM11-01."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "partial",
+   "note": "Fix present in the code: the role is read inside the write."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "Fix present in the code: receipt scope by channel and sender."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "partial",
+   "note": "Fix present in the code: sender comes from the session's agent."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "partial",
+   "note": "Fix present in the code: claims and effects are looked up for the whole thread."
+  },
+  {
+   "module": "PQ-044",
+   "depth": "partial",
+   "note": "Fix present in the code: a change without effect keeps a receipt; test read."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "partial",
+   "note": "Fix present in the code: proposals end with the archive."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "partial",
+   "note": "Fix present in the code: can_take_work asks for an active organisation membership."
+  },
+  {
+   "module": "PQ-047",
+   "depth": "partial",
+   "note": "Fix present in the code: work goes only to who can answer."
+  },
+  {
+   "module": "PQ-048",
+   "depth": "partial",
+   "note": "Fix present in the code: receipt of a large leave stays within its size."
+  },
+  {
+   "module": "PQ-049",
+   "depth": "partial",
+   "note": "Fix present in the code: bounded queries and counts, indexes of schema 18."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "partial",
+   "note": "Fix present in the code: only a page that holds the notice marks it."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "partial",
+   "note": "Fix present in the code: an unreadable file list fails the page."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "partial",
+   "note": "Fix present in the code: the sweep looks again under the lock; test read."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "partial",
+   "note": "Fix present in the code: files without a record go after the grace period; test read."
+  },
+  {
+   "module": "PQ-054",
+   "depth": "partial",
+   "note": "Fix present in the code: send_within limits sockets; test read. Downloads lack the same guard, see 3SM11-01."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "partial",
+   "note": "Fix present in the code: internal faults close as a transport failure; test read."
+  },
+  {
+   "module": "PQ-056",
+   "depth": "partial",
+   "note": "Fix present in the code: roster bound seen; client test read."
+  },
+  {
+   "module": "PQ-057",
+   "depth": "partial",
+   "note": "Fix present in the code: members_changed hint after joining."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "partial",
+   "note": "Fix present in the code: receipt_id derives the key."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "partial",
+   "note": "Fix present in the code: growing and require_open_channel."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "partial",
+   "note": "Fix present in the code: state read again under the lock; still no test of the race."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "partial",
+   "note": "Fix present in the code: end_claims_of_closed_sessions; test read in part."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "partial",
+   "note": "Fix present in the code: bounded view with omitted counts."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "partial",
+   "note": "Fix present in the code: shortened lists with counts."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "partial",
+   "note": "Fix present in the code: streams and workers stop before the database closes; socket test read."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "partial",
+   "note": "Fix present in the code: 10 s limit in deliver, hidden channels remembered."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "partial",
+   "note": "Fix present in the code: an early completion is refused and keeps the bytes."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "partial",
+   "note": "Fix present in the code: the receipt key accepts any allowed ID."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "partial",
+   "note": "Fix present in the code: refused as membership_revoked."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "partial",
+   "note": "Fix present in the code: caller_channel_agents covers all active agents."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "partial",
+   "note": "Fix present in the code: closed channels refuse session and claim changes."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "partial",
+   "note": "Fix present in the code: a silent session is replaced."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "partial",
+   "note": "Fix present in the code: unreconciled_effect_of_agent."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "partial",
+   "note": "Fix present in the code: 500 limit in events."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "partial",
+   "note": "Fix present in the code: deliver ends when the server stops; test read."
+  },
+  {
+   "module": "ARCH3-004",
+   "depth": "partial",
+   "note": "Fix present in the code: a reader is borrowed for each check; test read."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "partial",
+   "note": "Fix present in the code: is_open_to_others."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "partial",
+   "note": "Fix present in the code: abandoned_effect."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "partial",
+   "note": "Fix present in the code: require_heard; test read."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "partial",
+   "note": "Fix present in the code: one queue per organisation, session checked before reload."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "partial",
+   "note": "Fix present in the code: channel checked before any byte is written."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "partial",
+   "note": "Fix present in the code: settle keeps the lock until the writer answered; test read."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "partial",
+   "note": "Fix present in the code: client-side stand-in; test read, client code not."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "partial",
+   "note": "Fix present in the code: reply_recipient uses the holder."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "partial",
+   "note": "Fix present in the code: unsettled actions first, up to 100, rest counted."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "partial",
+   "note": "Fix present in the code: 500 limit with exact counts."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "partial",
+   "note": "Fix present in the code: truncated is reported."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "partial",
+   "note": "Fix present in the code: saturating cursor."
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "partial",
+   "note": "Fix present in the code: reply_recipient."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "partial",
+   "note": "Fix present in the code: item_to_close."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "partial",
+   "note": "Fix present in the code: in_order; test read."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "partial",
+   "note": "Fix present in the code: MAX_NAMED_ITEMS in error.rs."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "partial",
+   "note": "Fix present in the code: places_taken counts active agents and pending invitations, 10,000 ever."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "partial",
+   "note": "Fix present in the code: writer.ended ends the server."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "partial",
+   "note": "Fix present in the code: is_open_to_others."
+  },
+  {
+   "module": "3SM7-04",
+   "depth": "partial",
+   "note": "Fix present in the code: the test names the items in both orders and would fail for one of them without the fix."
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "partial",
+   "note": "Fix present in the code: reply_recipient, author_left."
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "partial",
+   "note": "Fix present in the code: reply_recipient, parent addressed to the requester."
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "partial",
+   "note": "Fix present in the code: is_uuid takes only the hyphenated form of 36."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "full",
+   "note": "Fix present in the code: newest_open is used by the view, latest_live_session and has_open_session. The test has a silent later session on another computer and checks view and live session; it does not call has_open_session, which uses the same function."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "full",
+   "note": "Fix present in the code: finish_writes flushes, then syncs, before the commit; the test fails if flush is left out."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "full",
+   "note": "Fix present in the code: events_work_transferred and the other schema 18 indexes are listed; the test drops every index in turn."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "partial",
+   "note": "Fix present in the code: same list as 3SM10-02."
+  },
+  {
+   "module": "WT-06",
+   "depth": "partial",
+   "note": "Fix present in the code: readers are pooled, 100 connections per account."
+  },
+  {
+   "module": "PERF-03",
+   "depth": "partial",
+   "note": "Fix present in the code: readers are pooled."
+  },
+  {
+   "module": "CONC-04",
+   "depth": "partial",
+   "note": "Fix present in the code: file and database reads of the workers run on blocking threads."
+  }
+ ],
+ "checks_run": [
+  "Read-only search and reading of the exported source",
+  "Checked that every regression test named in the earlier findings of the area exists",
+  "Checked that this report parses and has the fields the schema requires"
+ ],
+ "limitations": [
+  "Nothing was built, run or measured, as the brief requires; results in review-context/evidence.md were not repeated.",
+  "The stalled download was not reproduced on a running server.",
+  "For most earlier findings the fix was read in the code, and the test was found by name but not read. Those entries are marked partial.",
+  "Schemas 002 and 012 to 017, several route files, account_leave.rs and parts of membership.rs were not read."
+ ],
+ "release_blockers": []
+}

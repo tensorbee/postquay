@@ -1,0 +1,121 @@
+{
+ "summary": "Lines 12984-22084 of src/service.rs were read in full and the calls that matter were followed into claims, messages, sync, workers and the server's claim code. The earlier fixes that belong to this part hold in the current code. No defect was found that could be proven from the code, so the list is empty.",
+ "findings": [],
+ "strengths": [
+  "A publish is called refused only after a definitive server answer. An unreadable 2xx, a 5xx without a definitive code and a worker panic all become uncertain and are settled by receipt.",
+  "Operations on their way are tracked (being_sent), so neither a queue pass, a resubmit nor a repeated send starts a second attempt.",
+  "Every kind of remote work is listed without a default in changes_the_server and operation_of, so a new kind has to be decided.",
+  "Pages in flight during a detach, a repair or a retirement are discarded and asked for again instead of being applied.",
+  "Background work is bounded per profile and in total, and what found no place stays due."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs:12984-22084",
+   "depth": "full",
+   "note": "Every line of the assigned range was read."
+  },
+  {
+   "module": "src/service.rs, other lines",
+   "depth": "partial",
+   "note": "Only what calls led to: the pending loop, PendingWait, changes_the_server, record_unanswered, operations_being_sent, the start sequence, channel stop, agent send, and the named tests. The rest belongs to other passes."
+  },
+  {
+   "module": "src/claims.rs",
+   "depth": "partial",
+   "note": "All non-test code, and one test."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Outbox state changes, holds, barriers, resubmit, receipts, addressed head and cursor. Not the rest."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Scheduling state of SyncRuntime and the beginning of apply_retirements. Not the ingest code."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Failure classes, publish and its recovery, submit, stop, read_secrets. Not the rest."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "partial",
+   "note": "record_effect in full, and the first part of resolve_effect."
+  },
+  {
+   "module": "src/journal.rs, src/bindings.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Outside this part, except single functions of bindings.rs."
+  },
+  {
+   "module": "LC27D-01",
+   "depth": "full",
+   "note": "A first note refused because the lease is over removes the intent before the lease is ended; other failures and later notes keep it. The test covers all three cases and would fail without the removal. What is kept can be settled, because not_found settles an uncertain entry here."
+  },
+  {
+   "module": "LC27D-02",
+   "depth": "full",
+   "note": "end_lapsed uses the later of the server's end and the last local sign of life, plus 600 seconds, and a lease lasts 120. The test covers a clock far ahead and one slightly off."
+  },
+  {
+   "module": "LC26D-01",
+   "depth": "full",
+   "note": "end_lapsed runs at the start, with each heartbeat and before the decision. The decision is tested; the call with the heartbeat was only read."
+  },
+  {
+   "module": "LC26D-02",
+   "depth": "full",
+   "note": "cut_off adds the operation and may_have_happened. The test covers the answer, not the stop itself."
+  },
+  {
+   "module": "LC25D-01",
+   "depth": "full",
+   "note": "A refusal with invalid_effect_state keeps the lock while the lease is live and drops it otherwise; tested in both directions. The server accepts intent to uncertain."
+  },
+  {
+   "module": "LC24D-01",
+   "depth": "full",
+   "note": "The uncertain entry is dropped once no live lease holds it; tested."
+  },
+  {
+   "module": "LC23D-01",
+   "depth": "full",
+   "note": "A refused record ends the lease here and makes the effect uncertain; tested."
+  },
+  {
+   "module": "LC23D-02",
+   "depth": "partial",
+   "note": "An unknown effect is sent to the server with the agent named. The test was not read."
+  },
+  {
+   "module": "LC23D-03",
+   "depth": "full",
+   "note": "The policy change is a CoordinatorTransition, whose operation is named on a timeout and an uncertain outcome. The test was not read."
+  },
+  {
+   "module": "LC22D-01",
+   "depth": "partial",
+   "note": "The mark is copied when a row moves to held_drafts and back. The discard command was not read."
+  },
+  {
+   "module": "LC27-01",
+   "depth": "partial",
+   "note": "PendingWait answers position_lost when the addressed head is below the given number, and the inbox refuses such a cursor. tests/agent_wait.rs has an assertion for it."
+  },
+  {
+   "module": "LC24-02",
+   "depth": "partial",
+   "note": "move_to_held leaves a row that expired meanwhile. The test was not read."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching the checkout with sed, grep and awk only."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief demands; the tests were judged by reading.",
+  "Interleavings of the service loop were judged by reading. The order of worker answers and of the pending list is what keeps a published message from being held first; no test of that order was looked for."
+ ],
+ "release_blockers": []
+}

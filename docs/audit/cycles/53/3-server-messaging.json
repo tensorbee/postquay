@@ -1,0 +1,160 @@
+{
+  "summary": "Completed a full, read-only adversarial audit (Round 53, 3-server-messaging) of commit c45349a across the Postquay server messaging, sync, streaming, session, agent, claim, coordination, transition, duty, account-leave, upload, retention, purge, lifecycle, migration, schema, and writer/reader modules and HTTP routes. Zero proven defects or release blockers were found. All six fixed-pending-review findings in this area (OPS-11, PERF-03, CONC-04, ARCH38-003, ARCH40-001, ARCH40-002) and recent Cycle 50-51 server-messaging fixes were verified directly in the code.",
+  "findings": [],
+  "strengths": [
+    "Single-writer SQLite WAL architecture (src/server/db.rs) with pooled read-only readers (IDLE_READERS = 8, non-autocommit drop guard) cleanly isolates writes from reads and prevents per-WebSocket connection exhaustion.",
+    "Strict linearization between WAL-reader precomputations and writer commits in retention (src/server/retention.rs, src/server/routes/retention.rs): Acquire load of writer.write_epoch() precedes WAL snapshot reads, Release fetch_add follows every writer request, and PRAGMA data_version inside BEGIN IMMEDIATE catches cross-process commits alongside earliest_open_expiry and lossless ChannelStamp fallback.",
+    "Shared reply/state machine (src/threads.rs) and message publish commit (src/server/messages.rs) enforce requester/assignee/resolution invariants, active-claim fencing, committed evidence validation, and content-free retirement refusals atomically in one transaction.",
+    "Purge and retention deletion paths (src/server/purge.rs, src/server/retention.rs, src/server/schema/012_purge.sql, 014_retention_jobs.sql) use leaf-before-parent rowid-descending thread deletion, scoped delete triggers, FK-cycle breaking, content-free tombstones/retirements, and bounded batch checkpoints.",
+    "Coordination, transfers, departures, and account leave (src/server/coordination.rs, transitions.rs, account_leave.rs, claims.rs) maintain atomic revisions, fencing monotonicity via dedicated counters, abandoned-effect promotion before lease/transfer/leave transitions, and persisted work_assignments.reconcile_required (schema 29) for O(1) reads.",
+    "WebSocket live stream (src/server/stream.rs) subscribes before ready snapshot, rechecks token/device/org/channel authorization on pooled readers before emitting any hint frame, bounds per-account streams and broadcast buffers, and drains cleanly on shutdown."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/mod.rs",
+      "depth": "full",
+      "note": "Verified AppState, AuthRuntime, DownloadTracker, startup pending-deletion reconciliation, JoinSet background worker lifecycle, and graceful shutdown ordering (HTTP -> streams -> background.shutdown().await -> readers.close() -> writer.shutdown). Verified CONC-04 fixed pending review at src/server/mod.rs:569-610,680-750,811."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "full",
+      "note": "Verified WAL setup, Readers pool (IDLE_READERS = 8, non-autocommit guard, shutdown close), dedicated Writer thread, Acquire/Release write_epoch protocol, PRAGMA data_version tracking, and bounded shutdown WAL checkpoint. Verified PERF-03 fixed pending review at src/server/db.rs:536-604."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "full",
+      "note": "Verified SCHEMA_VERSION = 29, forward-only single-transaction migrations 1..=29, and object validation across all schema versions. Verified OPS-11 fixed pending review at src/server/migrate.rs:721-732 (events_work_transferred and all schema 18-29 objects validated) and ARCH40-001 index validation at src/server/migrate.rs:743 (message_retirements_by_job)."
+    },
+    {
+      "module": "src/server/events.rs",
+      "depth": "full",
+      "note": "Verified contiguous per-channel sequence allocation, attribution snapshot persistence, idempotent append_once, and rfc3339_utc formatting."
+    },
+    {
+      "module": "src/server/messages.rs",
+      "depth": "full",
+      "note": "Verified validate_input, load_thread, publish_with_hints, claim/fencing enforcement, validate_evidence, receipt lookup across reassigned agents, request_digest, and post-commit hint publication."
+    },
+    {
+      "module": "src/threads.rs",
+      "depth": "full",
+      "note": "Verified shared thread state derivation, requester-agent vs requester-identity resolution rules, work_holder transfer overrides, open-question participation, and reply_recipient routing."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "full",
+      "note": "Verified atomic WAL snapshot reads for events_page and snapshot_page, visible_from_seq and retained_from_seq clamping, optional thread_id filtering via events_by_thread, 512 KiB serialized page budget with single-maximal-message guarantee, retired content-free markers, and own_agents reporting."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "full",
+      "note": "Verified StreamHub bounded channels, per-account stream caps, OpenStream RAII drop, subscribe-before-ready ordering, chunked ready frames, periodic reauth and expiry timers, and per-hint pooled-reader recheck before frame send. Verified PERF-03 fixed pending review at src/server/stream.rs:433-539."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "full",
+      "note": "Verified session creation, strict RFC3339 calendar/digit validation, heartbeat lease extension, session close/end claim/lease teardown, attribution snapshots, newest_open, and display label sanitization."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "full",
+      "note": "Verified rename and assign authorization, non-web eligible device check, visible_from_seq reset, session/lease/claim teardown, mutation_receipts recording, and indexed legacy replay via events_agent_ops."
+    },
+    {
+      "module": "src/server/claims.rs",
+      "depth": "full",
+      "note": "Verified claim entitlement, thread-wide active claim exclusivity, monotonic fencing counters, lease renewal/release, effect state transitions, abandoned-effect promotion on lease end/claim/transfer/leave/resolve, and account-keyed mutation_receipts."
+    },
+    {
+      "module": "src/server/work.rs",
+      "depth": "full",
+      "note": "Verified root question work_assignments initialization, returned-to-queue checks, and holder lookups."
+    },
+    {
+      "module": "src/server/duties.rs",
+      "depth": "full",
+      "note": "Verified NFC+lowercase duty name folding, active uniqueness, and admin-only creation."
+    },
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "full",
+      "note": "Verified coordinator request/release/grant/policy/lease/acknowledge state machine, notice_receipts delivery/acknowledgement, atomic coordination_view_with (run inside unchecked_transaction in routes/coordination.rs:153-157), O(1) reconcile_required read (schema 29), and indexed device/account/session lease teardown."
+    },
+    {
+      "module": "src/server/roster.rs",
+      "depth": "full",
+      "note": "Verified per-session roster construction using covering channel_agent_names_by_agent index and bounded display labels."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "full",
+      "note": "Verified stateless WAL-reader leave_preview, preview/apply/override_proposal, commit_transfer, commit_leave, stale revision/holder detection, handover and effect barriers, reconcile_required propagation, and read_state proposal prioritization."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Verified human account departure last-channel-admin guard, active human successor check, per-agent work_assignments_by_holder lookups, uncertain-effect checks, work/duty unassignment, coordinator clearing, claim revocation, session/membership/agent retirement, and receipt overflow handling."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "full",
+      "note": "Verified reservation validation, uploads_in_flight quota checks, sliding 24h expiry, chunk commit, completion, cancellation, published attachment binding, range parsing, download rechecks, UploadLocks cancellation-safe RAII reservation, and sweep_plan/apply_sweep/reclaim_disk_blobs. Verified ARCH38-003 fixed pending review at src/server/uploads.rs:1365-1755."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "full",
+      "note": "Verified load_input BY_RECEIPT path, WAL-reader prepare_preview/prepare_trim_request/prepare_policy_run with WriterEpochGuard and lossless ChannelStamp, trim_request/trim_cancel/retire_thread/retire_batch/reclaim_batch/verify_trim, retirements_feed, and standing policy_change/policy_status/policy_run/policy_scheduler. Verified CONC-04, ARCH40-001 (lines 2975-3030,3429), and ARCH40-002 (lines 170-210,580-980,1070-1310,4950-5230) fixed pending review."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Verified purge approve/request/job_status, revoke_all FK-cycle breaking, batched keyset inventory, FK-safe DELETE_TABLES ordering with leaf-before-parent thread message deletion, drain cache and non-blocking yields, verify/tombstone commit, legal_hold gating, and backup reconcile_channel_purge/reconcile_message_retired. Verified CONC-04 and ARCH40-001 (lines 2740-2790) fixed pending review."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "full",
+      "note": "Verified WAL-reader prepare_preview and preview_with_prepared, archive/restore generation fencing and coordinator/invitation handling, status/purged_status using purge_jobs_by_channel, and honest null-preserving residual_from_report."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "full",
+      "note": "Verified channel creation, team_open join with multi-agent idempotent replay, invitation create/preview/redeem/list, channel listing/detail, active member/admin/human guards, and purging-channel gating."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "full",
+      "note": "Verified approval request/spend/record, bounded expired-approval pruning, passkey/password/server approval, and preview ticket expiry extension."
+    },
+    {
+      "module": "src/server/error.rs",
+      "depth": "partial",
+      "note": "Reviewed AuthError variants, error codes, HTTP status codes, retryability, and fixed descriptions across all messaging, coordination, upload, retention, purge, and lifecycle paths."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "partial",
+      "note": "Reviewed route table, per-route timeouts, body limits, unread-body drain, and writer error mapping for messaging/admin routes."
+    },
+    {
+      "module": "src/server/routes/{mod,messages,uploads,sessions,channels,invitations,claims,coordination,transitions,retention,lifecycle}.rs",
+      "depth": "full",
+      "note": "Reviewed payload parsing, identity-field rejection, operator_forbidden session_id guards, WAL-reader precomputation ordering, upload lock and settle wrappers, and response shaping across all messaging and admin route handlers."
+    },
+    {
+      "module": "src/server/schema/{004,006,007,008,009,010,011,012,013,014,015,018,019,020,021,022,023,024,026,027,028,029}_*.sql",
+      "depth": "full",
+      "note": "Verified STRICT schemas, foreign keys, CHECK constraints, immutability and scoped delete triggers, and partial/composite indexes against production queries."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code-path audit of all server messaging, coordination, transfer, claim, session, upload, retention, purge, lifecycle, sync, streaming, migration, and DB concurrency modules in /tmp/pq-audit/neon (commit c45349a).",
+    "Direct source verification of all fixed-pending-review findings in scope from review-context/findings.md (OPS-11, PERF-03, CONC-04, ARCH38-003, ARCH40-001, ARCH40-002) and regression verification of Cycle 50-51 server-messaging fixes.",
+    "Cross-checked SQL queries, foreign-key deletion orders, delete triggers, and partial index predicates against schema migrations 004 through 029.",
+    "Verified atomic memory ordering and WAL-snapshot linearization for WriterEpochGuard (Acquire load before WAL read vs Release increment after writer step) and upload sweep vs active trim/complete-rename grace windows."
+  ],
+  "limitations": [
+    "Read-only static audit only: no compilation, cargo test execution, SQLite EXPLAIN QUERY PLAN runtime execution, fuzzing, or live load/concurrency benchmarks were run.",
+    "Modules outside the 3-server-messaging scope (authentication/passkeys/web UI, local client journal/sync, CLI, TUI, deployment scripts) were not audited beyond their direct boundary interfaces."
+  ],
+  "release_blockers": []
+}

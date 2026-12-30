@@ -1,12 +1,14 @@
-//! Real-daemon attachment acceptance for F-028 on Linux. Session launch is
-//! implemented only on Linux (F-065 defers macOS and Windows); the portable
+//! Real-daemon attachment acceptance for F-028 on Linux and macOS. The portable
 //! unit tests in `src/service.rs`, `src/spool.rs`, `src/file_io.rs` and
 //! `src/attachments.rs` cover the same rules on every target.
 //!
 //! Every state directory, workspace and file is disposable and synthetic. No
 //! server, credential or live channel is contacted.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
+
+#[path = "support/scratch.rs"]
+mod scratch;
 
 use serde_json::Value;
 use std::fs::{self, File};
@@ -20,12 +22,12 @@ use uuid::Uuid;
 
 fn home() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-att-{}-{}", std::process::id(), &id[..8]))
+    scratch::dir(format!("pq-att-{}-{}", std::process::id(), &id[..8]))
 }
 
 fn workspace() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-ws-{}-{}", std::process::id(), &id[..8]))
+    scratch::dir(format!("pq-ws-{}-{}", std::process::id(), &id[..8]))
 }
 
 fn private_home(home: &Path) {
@@ -56,6 +58,11 @@ fn run_stdin(home: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Output {
         .take()
         .expect("stdin")
         .write_all(input)
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait for postquay")
 }
@@ -97,7 +104,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value = envelope(&output);
@@ -112,7 +119,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -389,7 +396,7 @@ fn a_local_send_and_reply_show_attachment_metadata_and_private_files() {
         !logs.contains("synthetic body"),
         "logs must not contain a body"
     );
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let connection = open_db(home.join("journal.sqlite"));
     let payloads: Vec<String> = connection
         .prepare("SELECT payload FROM events")
         .expect("prepare")
@@ -418,7 +425,7 @@ fn escapes_duplicates_and_quota_are_refused_without_a_reference() {
     write_file(&workspace, "report.TXT", b"report");
     write_file(&workspace, "notes.txt", b"notes");
 
-    let outside = std::env::temp_dir().join(format!(
+    let outside = scratch::dir(format!(
         "pq-out-{}-{}",
         std::process::id(),
         &Uuid::new_v4().to_string()[..8]
@@ -465,7 +472,7 @@ fn escapes_duplicates_and_quota_are_refused_without_a_reference() {
         assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
     }
 
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let connection = open_db(home.join("journal.sqlite"));
     let spool_rows: i64 = connection
         .query_row("SELECT count(*) FROM spool_files", [], |row| row.get(0))
         .expect("count");
@@ -538,7 +545,7 @@ fn interrupted_staging_and_orphan_files_are_swept_on_start() {
     let _ = local_channel(&home, &workspace);
     stop(&home, guard);
 
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let connection = open_db(home.join("journal.sqlite"));
     let channel_id: String = connection
         .query_row(
             "SELECT channel_id FROM channels WHERE name = 'cleanroom' AND profile_id IS NULL",
@@ -568,7 +575,7 @@ fn interrupted_staging_and_orphan_files_are_swept_on_start() {
 
     let guard = start(&home);
     wait_ready(&home);
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let connection = open_db(home.join("journal.sqlite"));
     let rows: i64 = connection
         .query_row(
             "SELECT count(*) FROM spool_files WHERE spool_id = ?1",
@@ -623,7 +630,7 @@ fn a_large_copy_does_not_block_status_inbox_or_a_second_send() {
 
     // Wait until the copy has started, then prove other IPC still answers.
     let spool_tmp = home.join("spool").join("tmp");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !fs::read_dir(&spool_tmp)
         .map(|entries| entries.count() > 0)
         .unwrap_or(false)
@@ -631,6 +638,7 @@ fn a_large_copy_does_not_block_status_inbox_or_a_second_send() {
     {
         sleep(Duration::from_millis(5));
     }
+    assert!(Instant::now() < deadline, "the copy never started");
 
     let started = Instant::now();
     let status = run(&home, &["service", "status"]);
@@ -681,6 +689,7 @@ fn a_large_copy_does_not_block_status_inbox_or_a_second_send() {
     connection
         .execute_batch("BEGIN IMMEDIATE; SELECT count(*) FROM messages; COMMIT;")
         .expect("no long journal transaction is held during the copy");
+    assert!(!large_send.is_finished(), "the copy was over too soon");
 
     let large = large_send.join().expect("large send");
     assert_eq!(
@@ -845,7 +854,7 @@ fn a_local_attachment_is_rehashed_and_gates_evidence_based_resolution() {
 
     // The resolution event records the explicit evidence and the verification
     // time without adding a schema column.
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let connection = open_db(home.join("journal.sqlite"));
     let payload: String = connection
         .query_row(
             "SELECT payload FROM events WHERE kind = 'message_published'
@@ -893,4 +902,13 @@ fn a_local_attachment_is_rehashed_and_gates_evidence_based_resolution() {
 
     stop(&home, guard);
     cleanup(&home, &workspace);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

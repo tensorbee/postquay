@@ -31,19 +31,12 @@ fn private_tempdir() -> tempfile::TempDir {
 }
 
 fn render_server_template(data_dir: &Path) -> String {
-    let mut rendered = SERVER_TEMPLATE
-        .replace("__POSTQUAY_ISSUER__", "https://id.example.test")
-        .replace("__POSTQUAY_CLIENT_ID__", "postquay-client")
+    SERVER_TEMPLATE
         .replace("__POSTQUAY_PUBLIC_ORIGIN__", "https://comms.example.test")
         .replace(
             "data_dir = \"/var/lib/postquay\"",
             &format!("data_dir = '{}'", data_dir.display()),
-        );
-    rendered.push_str(&format!(
-        "\n[[organisations]]\nid = \"{}\"\nname = \"Engineering\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"subject-alex\"\n",
-        uuid::Uuid::new_v4()
-    ));
-    rendered
+        )
 }
 
 fn check_config(config: &Path) -> Output {
@@ -87,7 +80,8 @@ fn the_caddyfile_template_keeps_streaming_and_redacts_access_logs() {
         "format filter",
         "wrap json",
         "request>uri delete",
-        "request>headers>Authorization delete",
+        "request>headers delete",
+        "log default",
         "output file /var/log/caddy/postquay-access.log",
     ] {
         assert!(
@@ -125,7 +119,7 @@ fn the_systemd_unit_is_hardened_and_runs_unprivileged() {
         "LockPersonality=yes",
         "Restart=on-failure",
         "RestartSec=5s",
-        "TimeoutStopSec=30",
+        "TimeoutStopSec=45",
         "KillSignal=SIGTERM",
         "ExecStart=/usr/local/bin/postquay serve --config /etc/postquay/server.toml",
         "LimitNOFILE=65536",
@@ -152,13 +146,8 @@ fn the_server_template_carries_placeholders_and_the_exact_keys() {
         "allow_non_loopback = false",
         "shutdown_timeout_seconds = 30",
         "log_level = \"info\"",
-        "issuer = \"__POSTQUAY_ISSUER__\"",
-        "client_id = \"__POSTQUAY_CLIENT_ID__\"",
         "public_origin = \"__POSTQUAY_PUBLIC_ORIGIN__\"",
-        "# [[organisations]]",
-        "# id = \"__POSTQUAY_ORG_ID__\"",
-        "# name = \"__POSTQUAY_ORG_NAME__\"",
-        "# bootstrap_admin_subject = \"__POSTQUAY_BOOTSTRAP_SUBJECT__\"",
+        "postquay server setup",
     ] {
         assert!(
             SERVER_TEMPLATE.contains(directive),
@@ -217,17 +206,7 @@ fn the_provision_script_is_explicit_and_never_provisions_from_the_network() {
     assert!(PROVISION.contains("id -u"));
     assert!(PROVISION.contains("--yes"));
     assert!(PROVISION.contains("[ \"$YES\" -eq 1 ]"));
-    for flag in [
-        "--domain",
-        "--acme-email",
-        "--issuer",
-        "--client-id",
-        "--org-id",
-        "--org-name",
-        "--bootstrap-subject",
-        "--admin-cidr",
-        "--binary",
-    ] {
+    for flag in ["--domain", "--acme-email", "--admin-cidr", "--binary"] {
         assert!(PROVISION.contains(flag), "missing provision flag {flag}");
     }
     assert!(PROVISION.contains("install -d -m 0700 -o postquay -g postquay /var/lib/postquay"));
@@ -237,7 +216,7 @@ fn the_provision_script_is_explicit_and_never_provisions_from_the_network() {
         "the script must enable the unit"
     );
     let check_at = PROVISION
-        .find("runuser -u postquay -- /usr/local/bin/postquay serve --config")
+        .find("runuser -u postquay -- \"$candidate\" serve --config")
         .expect("the script must run the diagnostic as the service user");
     let enable_at = PROVISION
         .find("systemctl enable --now postquay.service")
@@ -245,6 +224,16 @@ fn the_provision_script_is_explicit_and_never_provisions_from_the_network() {
     assert!(
         check_at < enable_at,
         "--check-config must run before the unit is enabled"
+    );
+    let replaced_at = PROVISION
+        .find("mv -f \"$candidate\" \"$installed\"")
+        .expect("the script must replace the program");
+    let unit_at = PROVISION
+        .find("refusing to overwrite an unrelated unit")
+        .expect("the script must keep an unrelated unit");
+    assert!(
+        check_at < replaced_at && unit_at < replaced_at,
+        "a refused candidate must leave the program in use alone"
     );
     for forbidden in [
         "api.digitalocean.com",
@@ -286,6 +275,70 @@ fn the_pilot_check_script_is_read_only_and_never_provisions() {
     ] {
         assert!(PILOT.contains(step), "missing pilot step {step}");
     }
+    assert!(
+        PILOT.contains("_SYSTEMD_INVOCATION_ID"),
+        "an earlier server must not answer for the one that runs"
+    );
+    let migrate_rs = include_str!("../src/server/migrate.rs");
+    let schema_line = migrate_rs
+        .lines()
+        .find(|line| {
+            line.trim_start()
+                .starts_with("pub const SCHEMA_VERSION: i64 = ")
+        })
+        .expect("SCHEMA_VERSION constant in src/server/migrate.rs");
+    let expected = schema_line
+        .trim_start()
+        .strip_prefix("pub const SCHEMA_VERSION: i64 = ")
+        .and_then(|rest| rest.strip_suffix(';'))
+        .expect("parse SCHEMA_VERSION");
+    assert!(
+        PILOT.contains(&format!("EXPECTED_SCHEMA=\"{expected}\"")),
+        "deploy/pilot-check.sh EXPECTED_SCHEMA default must match migrate::SCHEMA_VERSION ({expected})"
+    );
+    assert!(
+        PILOT.contains(&format!("(default {expected})")),
+        "deploy/pilot-check.sh help text must match migrate::SCHEMA_VERSION ({expected})"
+    );
+    let journal_rs = include_str!("../src/journal.rs");
+    let local_expected = journal_rs
+        .lines()
+        .find(|line| {
+            line.trim_start()
+                .starts_with("pub const SCHEMA_VERSION: i64 = ")
+        })
+        .expect("SCHEMA_VERSION constant in src/journal.rs")
+        .trim_start()
+        .strip_prefix("pub const SCHEMA_VERSION: i64 = ")
+        .and_then(|rest| rest.strip_suffix(';'))
+        .expect("parse local SCHEMA_VERSION");
+    let release_candidate = include_str!("../docs/release/RELEASE_CANDIDATE.md");
+    let release_decision = include_str!("../docs/release/RELEASE_DECISION.md");
+    let operator_ref = include_str!("../docs/guide/operator-reference.html");
+    let installation = include_str!("../docs/installation.md");
+    let since_phrase = format!(
+        "the server schema is now {expected} and the local journal schema {local_expected}"
+    );
+    assert!(
+        release_candidate.contains(&since_phrase),
+        "docs/release/RELEASE_CANDIDATE.md must match server schema {expected} / local schema {local_expected}"
+    );
+    assert!(
+        release_decision.contains(&since_phrase),
+        "docs/release/RELEASE_DECISION.md must match server schema {expected} / local schema {local_expected}"
+    );
+    assert!(
+        operator_ref.contains(&format!(
+            "(server schema {expected} and local journal {local_expected})"
+        )),
+        "docs/guide/operator-reference.html must match server schema {expected} / local schema {local_expected}"
+    );
+    assert!(
+        installation.contains(&format!(
+            "`journal.sqlite` presence and 0600 mode, schema {local_expected},"
+        )),
+        "docs/installation.md must match local journal schema {local_expected}"
+    );
     assert!(
         !PILOT.contains("systemctl enable"),
         "the pilot script must not enable a service"
@@ -460,8 +513,11 @@ fn the_rendered_template_refuses_a_non_loopback_listener_without_opt_in() {
 fn the_rendered_template_refuses_a_blank_organisation_name() {
     let directory = private_tempdir();
     let config_path = directory.path().join("server.toml");
-    let rendered =
-        render_server_template(directory.path()).replace("name = \"Engineering\"", "name = \"  \"");
+    let mut rendered = render_server_template(directory.path());
+    rendered.push_str(&format!(
+        "\n[[organisations]]\nid = \"{}\"\nname = \"  \"\nadmin = \"Alex\"\n",
+        uuid::Uuid::new_v4()
+    ));
     std::fs::write(&config_path, rendered).expect("write config");
 
     let output = check_config(&config_path);
@@ -471,4 +527,67 @@ fn the_rendered_template_refuses_a_blank_organisation_name() {
         check(&value, "config")["code"].as_str(),
         Some("invalid_config")
     );
+}
+
+/// A legal hold must not end because somebody installs a new version.
+#[cfg(unix)]
+#[test]
+fn a_repeated_setup_keeps_the_settings() {
+    let from = PROVISION.find("# The address in a server").expect("start");
+    let part = &PROVISION[from..];
+    let part = &part[..part.find("\n# The unprivileged").expect("end")];
+    let directory = private_tempdir();
+    let config = directory.path().join("server.toml");
+    let part = part.replace("/etc/postquay/server.toml", config.to_str().expect("path"));
+    let keeps = |domain: &str, replace: u8| {
+        let script = format!(
+            "die() {{ echo \"$*\"; exit 1; }}; DOMAIN={domain}; REPLACE_CONFIG={replace}
+             {part}
+             printf %s \"$keep_config\""
+        );
+        let output = Command::new("bash").args(["-euc", &script]).output();
+        let output = output.expect("bash");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    };
+    assert_eq!(keeps("comms.example.test", 0), (true, "0".to_owned()));
+    let rendered = render_server_template(directory.path());
+    std::fs::write(&config, rendered).expect("config");
+    let own = std::fs::read_to_string(&config).expect("config");
+    let own = own
+        .lines()
+        .find_map(|line| line.strip_prefix("public_origin = \"https://"))
+        .and_then(|rest| rest.split('"').next())
+        .expect("address");
+    assert_eq!(keeps(own, 0), (true, "1".to_owned()));
+    assert_eq!(keeps(own, 1), (true, "0".to_owned()));
+    let (went_on, told) = keeps("other.example.test", 0);
+    assert!(!went_on && told.contains("names another address"), "{told}");
+    assert!(PROVISION.contains("cat \"$config\" >\"$tmp_config\""));
+}
+
+/// A setup that stopped half-way is run again. What it replaced has to survive.
+#[cfg(unix)]
+#[test]
+fn a_repeated_setup_keeps_the_version_before() {
+    let from = PROVISION.find("keep_previous() {").expect("function");
+    let function = &PROVISION[from..];
+    let function = &function[..function.find("\n}\n").expect("end") + 3];
+    let directory = private_tempdir();
+    let script = format!(
+        "{function}
+         printf old > installed; printf new > candidate
+         keep_previous candidate installed; cp candidate installed
+         keep_previous candidate installed
+         cat installed.previous"
+    );
+    let output = Command::new("bash")
+        .args(["-ec", &script])
+        .current_dir(directory.path())
+        .output()
+        .expect("bash");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"old");
 }

@@ -1,0 +1,313 @@
+{
+ "summary": "No finding still needs a change in the files of this pass. The earlier fixes listed in coverage are present in the code. Suspicions about trims with unpublished messages, quarantined replies, reused operation IDs in exports and late lifecycle replies were followed and dropped, because a guard exists or no realistic trigger was found.",
+ "findings": [],
+ "strengths": [
+  "A local trim commits one thread per transaction, reports a partial stop, and deletes files only after the rows are committed.",
+  "Migrations run in one transaction each, and tests cover upgrades from real older schemas, incomplete schemas and failed migrations.",
+  "An operation ID is checked against outbox, held drafts and quarantine in all channels, so exports and discards by ID name one send.",
+  "Detach, purge and quarantine keep unsent work until the operator decides."
+ ],
+ "coverage": [
+  {
+   "module": "src/retention.rs",
+   "depth": "full",
+   "note": "Read in full. Tests included."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "full",
+   "note": "Read in full. Tests included."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "Read in full. Tests included."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "full",
+   "note": "Read in full. Read only; Windows is not supported in this release."
+  },
+  {
+   "module": "src/schema_020.sql",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only to follow calls: startup, hydration start, detach command, history preview/apply/policy commands and the policy runner, tombstone and lifecycle replies."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Only to follow calls: operation ID check, prepared send, discard, may_have_arrived, hold and membership helpers."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Lines 1-640, to follow cache and verification state."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "Non-test code, to follow purge and regression handling."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Only share_in_use and messages_on_share."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Only free_agent_name."
+  },
+  {
+   "module": "src/schema_008.sql to src/schema_015.sql",
+   "depth": "partial",
+   "note": "Some of the migrations, to check constraints; not every file."
+  },
+  {
+   "module": "tests/detach.rs",
+   "depth": "partial",
+   "note": "Only the purged-channel test and its neighbour."
+  },
+  {
+   "module": "docs/retention.md",
+   "depth": "partial",
+   "note": "Sections on local trims, policies and the spool."
+  },
+  {
+   "module": "docs/removal.md",
+   "depth": "partial",
+   "note": "Paragraphs on detach."
+  },
+  {
+   "module": "review-context/findings.md",
+   "depth": "partial",
+   "note": "Rows about this area and cycles 20 to 22, mostly the start of each row."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "not_read",
+   "note": "The current code was read instead."
+  },
+  {
+   "module": "PQ-014",
+   "depth": "full",
+   "note": "Local-only threads get the reason local_only_history; apply and the policy both refuse when no share is in use."
+  },
+  {
+   "module": "LC20B-02",
+   "depth": "full",
+   "note": "share_in_use excludes a retired attachment; preview, apply and policy use it. a_local_policy_stops_when_its_share_is_out_of_use covers the pause, the refusal to enable and disabling."
+  },
+  {
+   "module": "LC21B-01",
+   "depth": "full",
+   "note": "messages_on_share counts only messages read from, imported from or published to the share attached now. The test moves the attachment to another share and expects all three threads to be kept. A pending publication is not counted as shared."
+  },
+  {
+   "module": "PQ-016",
+   "depth": "full",
+   "note": "read_message waits in 100 ms slices, so a missed wake-up cannot hold it; test present."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "Detach collects cache files only when the cache is cleared."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "Roster columns are read in the right order; test present."
+  },
+  {
+   "module": "LC-008",
+   "depth": "full",
+   "note": "Same query as LC-007; the test tells a remote peer from this computer's agent."
+  },
+  {
+   "module": "SYNC-012",
+   "depth": "full",
+   "note": "Covered by the same roster code and test."
+  },
+  {
+   "module": "CLI-002",
+   "depth": "full",
+   "note": "Covered by the same roster code and test."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Discard removes quarantined rows, the export includes them, and the spool sweep keeps files they still name."
+  },
+  {
+   "module": "SYNC-011",
+   "depth": "full",
+   "note": "Same code as LC-009."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "Service and client try the same fallback folders in the same order; test present."
+  },
+  {
+   "module": "LC2-07",
+   "depth": "full",
+   "note": "set_resolved_state keeps purged, detached, archived, provisioning and revoked states and returns the stored one; test present."
+  },
+  {
+   "module": "LC3-05",
+   "depth": "full",
+   "note": "Same statement as LC2-07."
+  },
+  {
+   "module": "LC7-03",
+   "depth": "full",
+   "note": "A name held by another agent is freed before adoption; tests present."
+  },
+  {
+   "module": "LC16B-001",
+   "depth": "full",
+   "note": "adopt_remote_channel uses the same name release; tests present."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "full",
+   "note": "is_gone uses a non-blocking zero-byte send; test present."
+  },
+  {
+   "module": "LC10-04",
+   "depth": "full",
+   "note": "Every exported file is synced, then the folder and those above it."
+  },
+  {
+   "module": "LC11-03",
+   "depth": "full",
+   "note": "Same export code as LC10-04."
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "full",
+   "note": "Pending spool rows are removed at start before any request; tests present."
+  },
+  {
+   "module": "LC12B-001",
+   "depth": "full",
+   "note": "One table holds the server error codes; the test compares it with server/error.rs and checks exit code 4 against retryable."
+  },
+  {
+   "module": "LC12B-002",
+   "depth": "full",
+   "note": "Reattach accepts only this computer's own agent."
+  },
+  {
+   "module": "LC13B-02",
+   "depth": "full",
+   "note": "Same check as LC12B-002 where the agent is chosen automatically."
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "full",
+   "note": "apply_local_rows reports what was removed before it stopped; the caller deletes those files and records a failure. a_trim_that_stops_tells_what_it_removed uses a refusing trigger, so it can fail."
+  },
+  {
+   "module": "LC14B-01",
+   "depth": "full",
+   "note": "Only newly created export folders get mode 0700; the test checks both cases."
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "full",
+   "note": "bind_resolved refuses a detached channel inside its transaction."
+  },
+  {
+   "module": "LC17B-01",
+   "depth": "full",
+   "note": "trim_thread clears staged_files of accepted and failed sends, and schema 20 does so for messages evicted earlier; both are tested."
+  },
+  {
+   "module": "LC17B-02",
+   "depth": "full",
+   "note": "Policy set, run record and pause each use one transaction. The test with an aborting trigger covers the set path only; the other two were checked by reading."
+  },
+  {
+   "module": "LC18B-01",
+   "depth": "full",
+   "note": "The document now says cited files are kept on an attached legacy share only, as the code does."
+  },
+  {
+   "module": "LC19-01",
+   "depth": "full",
+   "note": "The legacy lookup prefers the local channel."
+  },
+  {
+   "module": "LC19B-01",
+   "depth": "full",
+   "note": "Interrupted trims are closed at service start and at import."
+  },
+  {
+   "module": "LC20B-01",
+   "depth": "full",
+   "note": "Detach on a detached channel is allowed to remove the cache."
+  },
+  {
+   "module": "LC22B-01",
+   "depth": "full",
+   "note": "Purged state and reason survive detach and stop, and reattach is refused; a_purged_channel_stays_purged_after_a_detach_and_a_stop asserts each step."
+  },
+  {
+   "module": "LC22B-02",
+   "depth": "full",
+   "note": "Detach counts discarded messages that may have arrived and each exported file says so; test present."
+  },
+  {
+   "module": "LC22-01",
+   "depth": "partial",
+   "note": "Schema 20 stores may_have_arrived on outbox, held drafts and quarantine, moves carry it, and uncertain rows are backfilled. Only the storage side was checked in this pass."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search in the checkout only.",
+  "The report was parsed as JSON and its fields compared with the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires; whether a regression test can fail was judged by reading.",
+  "No measurements were taken.",
+  "Windows code was read but not exercised.",
+  "Files outside this pass were read only where a call led there."
+ ],
+ "release_blockers": []
+}

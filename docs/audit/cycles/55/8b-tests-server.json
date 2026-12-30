@@ -1,0 +1,185 @@
+{
+  "summary": "Independent read-only audit (Cycle 55, pass 8b-tests-server) of all 44 files in the assigned server integration, exit-drill, support-harness, and web-UI test suites (18 tests/server*.rs files, 5 tests/exit_*.rs files, 6 named standalone suites, 9 tests/support/*.rs modules, and 6 web/src/**/*.test.* files), plus verification of Cycle 54 and prior pending-review test fixes (ARCH54-001, TEST-01, PQ-074, LC-009, WT-12, TESTB37-003, TESTB37-004, TESTA37-01..02, TESTA38-001..003, TESTA39-001, TESTA40-001..004, TESTB40-002, TESTA41-001..003, TESTA42-001..002, TESTA48-001, TESTA49-001, TESTA50-001, ARCH50-003). Zero proven defects were found.",
+  "findings": [],
+  "strengths": [
+    "Consistent SQLite concurrency discipline across all 38 audited Rust test files: every connection opened against a running server either uses support::server::open_db (5s busy_timeout) or configures busy_timeout(5s) explicitly, and multi-statement fixture writes use TransactionBehavior::Immediate where appropriate (e.g. tests/server_sync.rs seed_escaped_message).",
+    "Elimination of ephemeral port bind-drop-reuse races via TestServer::pin_origin / pin_origin_as (tests/support/server.rs:116-147) and DroppingProxy::from_listener / DroppingProxy::start(..., 0) (tests/support/proxy.rs).",
+    "Strong RAII process, signal, and filesystem cleanup guards across crash/kill/permission drills: SpawnGuard and TestServer::drop (tests/support/server.rs), SessionChild (tests/support/agent.rs), StepGuard (tests/support/host.rs), PTY slave-FD drop + concurrent drain + kill/reap (tests/support/terminal.rs), TempHome/Node guards (tests/exit_s07..s11.rs, tests/sync.rs, tests/purge_job.rs), SIGSTOP ResumeOnDrop + KillChildOnDrop (tests/exit_s11.rs), UploadLauncher PGID SIGKILL (tests/operational_drills.rs), and UnlockOnDrop restoring 0o700 permissions before TempDir cleanup (tests/server_purge.rs:1562-1575).",
+    "Deterministic concurrency synchronization using std::sync::Barrier::new(2) across all server race tests (tests/server_tenancy.rs, tests/server_membership.rs, tests/server_claims.rs, tests/server_coordination.rs, tests/server_leave.rs, tests/server_transfers.rs, tests/server_purge.rs) and deterministic channel-gated async concurrency testing in src/server/web/passwords.rs (PQ-074).",
+    "Comprehensive schema-version parity assertions matching server schema 30 (ARCH54-001) across tests/support/server.rs, tests/server.rs, tests/backup.rs, tests/server_account_leave.rs, tests/server_leave.rs, tests/server_transfers.rs, and tests/server_lifecycle.rs, and local journal schema 21 in tests/sync.rs.",
+    "High-signal web component test harness in web/src/pages/pages.test.tsx (90 tests across 6 Vitest files) featuring a global beforeEach fetch guard rejecting NaN or undefined query parameters, Frame integration rendering, pagination cursor checks, and 403 account_disabled handling, backed by scripts/verify.py web test and web/dist parity gates (TEST-01)."
+  ],
+  "coverage": [
+    {
+      "module": "tests/support/ (mod.rs, scratch.rs, terminal.rs, agent.rs, leak.rs, proxy.rs, skip.rs, host.rs, server.rs)",
+      "depth": "full",
+      "note": "All 9 support modules read in full. Verified TESTB37-003 (pin_origin/pin_origin_as at server.rs:116-147; DroppingProxy::from_listener in proxy.rs), TESTA38-001/TESTA39-001/TESTA41-002 (open_db 5s busy_timeout and SpawnGuard in server.rs), ARCH54-001 (schema 30 at server.rs:231), TESTB40-002 (terminal.rs drops parent slave FD, drains streams concurrently, kills+reaps on timeout), TESTA41-001 (agent.rs SessionChild drop guard and BrokenPipe handling), TESTA41-003 (host.rs StepGuard and BrokenPipe tolerance)."
+    },
+    {
+      "module": "tests/server.rs",
+      "depth": "full",
+      "note": "954 lines read in full. Verified TESTA40-001, TESTA40-002, TESTA41-002, and ARCH54-001 (PRAGMA user_version == 30 at L96 and L478)."
+    },
+    {
+      "module": "tests/server_tenancy.rs",
+      "depth": "full",
+      "note": "770 lines read in full. Verified TESTA40-004 (Barrier::new(2) at L629), tenancy isolation, and open_db usage."
+    },
+    {
+      "module": "tests/server_membership.rs",
+      "depth": "full",
+      "note": "986 lines read in full. Verified TESTA40-004 (three Barrier::new(2) race tests) and open_db usage."
+    },
+    {
+      "module": "tests/server_messages.rs",
+      "depth": "full",
+      "note": "1686 lines read in full. Verified DroppingProxy::from_listener, open_db usage, and BrokenPipe tolerance."
+    },
+    {
+      "module": "tests/server_sync.rs",
+      "depth": "full",
+      "note": "412 lines read in full. Verified TESTA42-002 (seed_escaped_message uses support::server::open_db and TransactionBehavior::Immediate)."
+    },
+    {
+      "module": "tests/server_stream.rs",
+      "depth": "full",
+      "note": "494 lines read in full. Verified TESTA22-03 and WebSocket stream timeout/auth/backpressure assertions."
+    },
+    {
+      "module": "tests/server_uploads.rs",
+      "depth": "full",
+      "note": "1672 lines read in full. Verified WT-12 (a_file_name_cannot_change_the_header checks Content-Disposition: attachment and X-Content-Type-Options: nosniff), TESTA22-05, 3SM38-02, and 5s busy_timeout on all DB opens."
+    },
+    {
+      "module": "tests/server_claims.rs",
+      "depth": "full",
+      "note": "1034 lines read in full. Verified Barrier::new(2) concurrency race, fencing/effect assertions, and open_db usage."
+    },
+    {
+      "module": "tests/server_coordination.rs",
+      "depth": "full",
+      "note": "1123 lines read in full. Verified Barrier::new(2) concurrency race, lease/notice assertions, and open_db usage."
+    },
+    {
+      "module": "tests/server_transitions.rs",
+      "depth": "full",
+      "note": "1373 lines read in full. Verified preview/proposal/override state transitions and open_db usage."
+    },
+    {
+      "module": "tests/server_account_leave.rs",
+      "depth": "full",
+      "note": "964 lines read in full. Verified ARCH54-001 (schema 30 at L951), TESTA25-01, TESTA26-01, and open_db usage."
+    },
+    {
+      "module": "tests/server_deletions.rs",
+      "depth": "full",
+      "note": "736 lines read in full. Verified deletion-log export/reconciliation assertions and open_db usage."
+    },
+    {
+      "module": "tests/server_retention.rs",
+      "depth": "full",
+      "note": "736 lines read in full. Verified server retention policy/trim assertions and open_db usage."
+    },
+    {
+      "module": "tests/server_trim.rs",
+      "depth": "full",
+      "note": "988 lines read in full. Verified set_role 5s busy_timeout, open_db usage, and trim job oracles."
+    },
+    {
+      "module": "tests/server_leave.rs",
+      "depth": "full",
+      "note": "1736 lines read in full. Verified TESTA40-004 (two_simultaneous_leaves_commit_once Barrier::new(2) at L1387), ARCH54-001 (schema 30 at L1568), and ARCH50-003 (cycle50_leave_preview_route_uses_wal_reader_while_writer_locked at L1596-1736)."
+    },
+    {
+      "module": "tests/server_transfers.rs",
+      "depth": "full",
+      "note": "2805 lines read in full. Verified TESTA40-004 (two_simultaneous_accepts_commit_exactly_once Barrier::new(2) at L2681), ARCH54-001 (schema 30 at L2790), DroppingProxy::start(..., 0) at L996, and open_db usage throughout."
+    },
+    {
+      "module": "tests/server_lifecycle.rs",
+      "depth": "full",
+      "note": "1807 lines read in full. Verified ARCH54-001 (schema 30 at L1780), set_role 5s busy_timeout at L628, open_db usage, and archive/restore/generation-fencing/approval oracles."
+    },
+    {
+      "module": "tests/server_purge.rs",
+      "depth": "full",
+      "note": "2108 lines read in full. Verified TESTA40-001 (tombstone at L468-484 uses 5s busy_timeout and .optional().expect(...); read-only DB at L589-597, direct open at L772-775, and set_role at L1116-1126 all set 5s busy_timeout), TESTA40-003 (UnlockOnDrop at L1562-1575 restores 0o700 before server TempDir drops), and TESTA40-004 (restore_and_purge_cannot_both_win Barrier::new(2) at L937)."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "full",
+      "note": "1089 lines read in full. Verified TESTA38-001 (5s busy_timeout at L475-498), TESTA50-001 (TempHome cleanup), and LC-009 (a_quarantined_send_is_exported_and_discarded_with_the_channel)."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "full",
+      "note": "1234 lines read in full. Verified TESTA38-001 (5s busy_timeout at L722-745), TESTA50-001 (TempHome cleanup), and TESTB27-006."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "full",
+      "note": "1889 lines read in full. Verified TESTA38-001 (5s busy_timeout at L754-764), TESTA50-001 (TempHome cleanup), and TESTA33-01."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "577 lines read in full. Verified TESTA37-02 and TESTA50-001 (Drop for Node + TempDir cleanup)."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "851 lines read in full. Verified TESTA37-01, TESTB37-004, and TESTA38-002 (SIGSTOP+ResumeOnDrop for Kill Point 1; KillChildOnDrop + gate_go wrapper for Kill Point 2; TempHome::drop calls stop_any_service)."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "1641 lines read in full. Verified TESTA38-003 (approvals, attachments, PTY setup with StopChild) and 5s busy_timeout / open_db on all live DB opens."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "full",
+      "note": "1478 lines read in full. Verified TESTA50-001 (TempHome), local schema 21 assertion (L213), DroppingProxy::from_listener, and open_db usage."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "1355 lines read in full. Verified TESTA24-01, TESTA38-001 (L710-733), TESTA40-001, and TESTA42-001 (UploadLauncher PGID SIGKILL + BrokenPipe tolerance)."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "1390 lines read in full. Verified ARCH54-001 (schema 30 parity at L497, L564, L909, L1120) and support::server::open_db usage."
+    },
+    {
+      "module": "tests/purge_job.rs",
+      "depth": "full",
+      "note": "517 lines read in full. Verified TESTA50-001 (TempHome), pin_origin, and open_db usage."
+    },
+    {
+      "module": "tests/retention_policy.rs",
+      "depth": "full",
+      "note": "805 lines read in full. Verified open_db usage and traced src/server/retention.rs to confirm the last_seen_at fixture at L424 is consistent with policy_run."
+    },
+    {
+      "module": "web/src/**/*.test.* (approvals.test.ts, clipboard.test.ts, session.test.ts, threads.test.ts, utils.test.ts, pages.test.tsx)",
+      "depth": "full",
+      "note": "All 6 Vitest test files read in full (matching evidence.md 90/90 across 6 files). Verified TESTA48-001 and TESTA49-001 in pages.test.tsx (Frame rendering, GET /channels/c-bidi/messages?after_seq=0, 403 account_disabled, and beforeEach NaN/undefined query guard)."
+    },
+    {
+      "module": "scripts/verify.py, src/server/coordination.rs (unit tests), src/server/web/passwords.rs (unit tests), src/server/retention.rs",
+      "depth": "partial",
+      "note": "Cross-checked supporting production/harness code to verify TEST-01 (scripts/verify.py:23-35 runs Vitest and web/dist parity), ARCH54-001 (src/server/coordination.rs:4477-4565 EXPLAIN QUERY PLAN regression test), PQ-074 (src/server/web/passwords.rs:596-625 channel-gated concurrency test), and retention policy_run behavior for tests/retention_policy.rs:424."
+    }
+  ],
+  "checks_run": [
+    "Static adversarial code audit (read-only file inspection) of all 44 files across tests/server*.rs, tests/exit_*.rs, tests/web.rs, tests/sync.rs, tests/operational_drills.rs, tests/backup.rs, tests/purge_job.rs, tests/retention_policy.rs, tests/support/, and web/src/**/*.test.* in /tmp/pq-audit/neon.",
+    "Verification of all pending-review test and schema-parity fixes referenced in review-context/findings.md and Cycle 54 against the actual source files in /tmp/pq-audit/neon.",
+    "No shell commands, builds, cargo tests, or Vitest executions were run (read-only specialist audit constraint)."
+  ],
+  "limitations": [
+    "Strictly read-only static inspection: cargo test, Vitest, clippy, and runtime flake/stress repetitions were not executed by this auditor; runtime pass counts rely on review-context/evidence.md.",
+    "Without shell/directory listing tools, test-file discovery relied on review-context/evidence.md (77 Rust suites, 6 web test files), tests/support/mod.rs, Cargo.toml, and exhaustive filename probing; all 6 web test files and 9 support modules are exact matches, and all 18 tests/server*.rs, 5 tests/exit_*.rs, and 6 named suites were read in full.",
+    "Non-Linux platforms (macOS arm64/Intel, Windows x86-64) and CI-only workflows are outside the static Linux-focused server/web test audit scope."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,69 @@
+{
+"summary": "Operations and supply chain, cycle 16, by reading only. The earlier fixes of this area that were still pending (C15-OPS-001, C15-OPS-002, C14-OPS-003, C13-OPS-002, OPS-01 to OPS-11, ARCH13-001) are present in the code, and the named tests I read would fail without them. One new finding, P4: a purge looks for a running backup only before it starts deleting rows, so a backup that starts during the deletion fails and says that the server data is damaged. No release blocker found by reading.",
+"findings": [
+{
+"id": "C16-OPS-001",
+"title": "A backup that starts while a channel is being purged fails and reports damaged server data",
+"category": "reliability/recovery",
+"severity": "P4",
+"confidence": "high",
+"status": "confirmed",
+"location": "src/server/purge.rs run_job (PurgeStepAction::DeleteFiles, about line 2608) and advance_deleting; src/backup.rs create_set and copy_file (about lines 975 and 2432)",
+"evidence": "run_job reads the backup leases only for PurgeStepAction::Drain. After drain_clear the job goes through inventory and deleting, table by table in many short transactions, and then DeleteFiles calls delete_channel_files without reading the leases again. Lease::acquire looks only at backup.lock and other leases, not at purges. referenced_blobs selects every blob that message_attachments still names. If the snapshot is taken before the message_attachments rows are deleted, the backup later copies files that the purge has removed; copy_file turns the missing file into backup_source_corrupt, which is marked not retryable. The hourly sweep does re-read the leases just before it unlinks a file, for this reason. docs/digitalocean.md says that the purge drains any in-progress backup before deletion. Established by tracing the code; not run.",
+"reproduction": "1. Purge an archived channel that has messages with files; no backup runs, so the drain clears. 2. While the job is in phase deleting, before the message_attachments rows are gone, start `postquay backup create`. It takes its lease and its snapshot, which still names the files. 3. The purge reaches the table marker `files` and removes files/<channel>/ although the lease is active. 4. The backup opens the first of these files and ends with backup_source_corrupt.",
+"root_cause": "The lease is checked once at the start of the purge, while the files are removed in a later step.",
+"impact": "That backup is not made, its partial set is removed, and the operator is told that live data is missing or failed a consistency check. No live data is lost, and a backup started after the purge works. The chance is small: a backup has to start during the row deletion of a purge.",
+"recommendation": "In the DeleteFiles branch of run_job, read lease_state first. While a backup holds a lease, wait 250 ms as the drain does and continue the loop; the checkpoint already stands at `files`, so step returns DeleteFiles again. A trim has a much smaller window of the same kind, between removing a batch of files and trim_files_done; making a missing file a retryable error with its own text would cover both.",
+"tradeoffs": "A purge may wait for one more backup, at most until its lease ends. The job status should then name the backup as the reason, or it looks stuck in deleting.",
+"verification": "A test that puts a purge job at the `files` checkpoint with an unexpired lease file present: the channel's files must stay until the lease is removed, and the job must then complete.",
+"effort": "small",
+"regression_risk": "low"
+}
+],
+"strengths": [
+"One rotation file beside the stable release is used by the check, the confirmed update and the update with --yes, and a test covers a named version from rotation to refusal of the old key.",
+"The hourly sweep clears references in the same transaction as its choice and re-reads the leases before it unlinks a file.",
+"A client snapshot replaces the journal only after its checksum was compared.",
+"The legacy export verifies every manifest before the bundle is moved into place and leaves out what the older client cannot hold, with a reason.",
+"Every registry crate in Cargo.lock has a checksum, and every resolved web package comes from registry.npmjs.org. The external actions in both workflows are pinned by commit."
+],
+"coverage": [
+{"module": "C15-OPS-001", "depth": "full", "note": "Fixed. fetch_rotation always reads stable/rotation.json, for the check and the update. The test runs --check and --yes with --version 0.1.1 after release.py rotate; it would fail if a pinned version looked elsewhere. The typed confirmation itself is not driven by that test, but cli.rs only sets the same version option."},
+{"module": "C15-OPS-002", "depth": "full", "note": "Fixed. Key type and data are compared. The test changes the comment both in the store and in the supplied key and expects the install to succeed. The built-in-keys path uses the same function and has no own test, as the list says."},
+{"module": "C14-OPS-001", "depth": "full", "note": "Still fixed; a_computer_that_knows_the_new_key_updates_past_its_rotation covers both kinds of computer."},
+{"module": "C14-OPS-002", "depth": "full", "note": "Still fixed; the test checks that a failed signature leaves no folder and that relative paths work."},
+{"module": "C14-OPS-003", "depth": "full", "note": "Fixed. docs/publishing.md explains --trust-key with the old public key and the limit of self update --version; this agrees with the installer and updater code."},
+{"module": "C13-OPS-002", "depth": "full", "note": "Fixed. rotate exists, is documented with its one-file limit, and the self_update test uses it from start to end."},
+{"module": "OPS-01 to OPS-06", "depth": "partial", "note": "Fixes present. I read the named tests for OPS-01 to OPS-05, and each would fail on the old behaviour. For OPS-06 I read the installer code, not the body of its test."},
+{"module": "OPS-07 to OPS-11", "depth": "partial", "note": "Read in code: record read again after recovery, 30 second busy limit and renewal once a minute, schema 18 expected by the pilot script, pinned actions, events_work_transferred in the checked list. OPS-07 and OPS-08 have no test of their own, as the list says."},
+{"module": "ARCH13-001", "depth": "full", "note": "Fix present in src/legacy/adapter.rs; its three named tests read."},
+{"module": "ARCH13-002", "depth": "not_read", "note": "The shutdown path of src/service.rs was not traced for this one."},
+{"module": "C10-OPS-001 to C13-OPS-006, C5-OPS-007, C6-OPS-003, C6-OPS-006, C7-OPS-001, C8-OPS-004, C9-OPS-006", "depth": "partial", "note": "Seen present in the code where they touch my files; their tests were not read again. C6-OPS-003 can only be shown on GitHub."},
+{"module": "src/self_update.rs", "depth": "partial", "note": "All product code read apart from possible small gaps at chunk borders; only some of its unit tests."},
+{"module": "src/backup.rs", "depth": "partial", "note": "Product code read in full, unit tests not."},
+{"module": "src/release.rs", "depth": "partial", "note": "Lines 60 to 760."},
+{"module": "src/doctor.rs, src/supervisor.rs, src/server/check.rs", "depth": "partial", "note": "Product code read in full, unit tests not."},
+{"module": "src/legacy/", "depth": "partial", "note": "Product code of cutover, import, share and writer read in full, and of protocol; adapter nearly in full; inventory.rs lines 1 to 440 of 932. Unit tests only where named above."},
+{"module": "src/server/uploads.rs, purge.rs, retention.rs, mod.rs", "depth": "partial", "note": "Only the sweep, the purge job, the removal of trimmed files and the start of the sweep, to compare them with the backup lease."},
+{"module": "src/service.rs, src/cli.rs", "depth": "partial", "note": "Only the recovery of an update at service start and the self update and rollback commands."},
+{"module": "packaging/install.sh, scripts/release.py, scripts/host_pilot.py, scripts/verify.py", "depth": "full", "note": ""},
+{"module": "scripts/sprint_workflow.py, scripts/sync_agent_skills.py and the tests in scripts/", "depth": "not_read", "note": "Development helpers."},
+{"module": "deploy/, .github/workflows/, build.rs, Cargo.toml, deny.toml", "depth": "full", "note": ""},
+{"module": "Cargo.lock, web/package-lock.json", "depth": "skimmed", "note": "Sources, checksums, install scripts and agreement with web/package.json checked by command. Six nested packages of @tailwindcss/oxide-wasm32-wasi have no integrity value of their own. Versions were not compared with advisories."},
+{"module": "docs/publishing.md, docs/release/", "depth": "full", "note": "The release records are dated and say that the schema numbers have changed since."},
+{"module": "tests/self_update.rs, tests/installer.rs, tests/test_release.py", "depth": "partial", "note": "The tests named above and their neighbours; the other test files of the area were only listed."},
+{"module": "review-context/", "depth": "partial", "note": "evidence.md and cycles 10 to 15 of findings.md read; earlier cycles by search; coverage.md and baseline.md partly; of changes.diff only the list of files."}
+],
+"checks_run": [
+"Read-only sed, grep, ls, wc and cat in the exported folder",
+"A read-only Python one-off over web/package-lock.json and web/package.json: registry, integrity, install scripts, matching dependency lists",
+"awk over Cargo.lock: sources and missing checksums",
+"The report was parsed as JSON and its keys were compared with the schema"
+],
+"limitations": [
+"Nothing was built or run: no tests, no installer, no backup, no Caddy, no systemd, no GitHub workflow. The finding comes from tracing the code.",
+"No network, so no advisory database was asked about the locked versions and the pinned commits were not compared with their tags.",
+"An earlier part of this review was condensed before the report was written; the notes on files read then come from that summary."
+],
+"release_blockers": []
+}

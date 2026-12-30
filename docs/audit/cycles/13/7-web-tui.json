@@ -1,0 +1,246 @@
+{
+ "summary": "The web app, its routes and the terminal are in good order. The earlier fixes that were verified hold. Four small defects remain: a grant in the terminal can name another agent than the marked one, dialogs of the web app lose the keyboard focus, an update confirmed in the terminal is not tied to the version shown, and two pages blame the link or the request when the server did not answer. None blocks a release.",
+ "findings": [
+  {
+   "id": "WT13-01",
+   "title": "In the terminal, G can offer the coordinator role to another agent than the marked one",
+   "category": "UI, UX, usability and accessibility",
+   "location": "src/tui.rs open_grant_form (5447), selected_successor (5007), marked_id (4975); src/ui.rs draw_coord_form (Grant falls into `_ => {}`)",
+   "evidence": "The coordinator view lists every eligible member, the own agent included and marked `(you)`. open_grant_form takes selected_successor(), which returns None when the marked row is the own agent, and then falls back to `coord.eligible.first()`. The server orders that list by agent name (src/server/coordination.rs:1796), so the first row is any member. The server accepts a grant to oneself (`grant` checks only can_take_work), so the choice is legitimate. The form has no typed phrase and draw_coord_form adds no name for Grant: only channel, profile and the agent's UUID are shown. Besides, marked_id returns nothing for this view, so each new reading moves the mark back to the first row.",
+   "reproduction": "As a channel administrator whose agent is `web`, in a channel with `api` and `web` and a vacant role: press C, Down to `web (you)`, G, Enter. The field was filled with the UUID of `api`, and `api` becomes coordinator. Second way: press R, then Down to another member, let the reading arrive (the mark returns to the first row), press G and Enter.",
+   "root_cause": "A helper made for choosing a successor, which leaves out the own agent, is reused for grants, and its None is replaced by the first member. The mark is kept over a reading only for the handover and departure views.",
+   "impact": "The role goes to the wrong agent and every member is notified. The only sign is a UUID. Undoing it needs that agent to release or hand over the role.",
+   "recommendation": "For a grant use `coord.eligible.get(self.selection)` without the filter and without a fallback; show the member's name in the confirmation, looked up from the UUID in the field; keep the mark by agent ID in the coordinator view as in the handover view.",
+   "tradeoffs": "None of note. The name must follow the field, because the UUID can be edited.",
+   "verification": "A unit test with two members where the own agent is the second: mark it, press G and check the field; render the form and check for the name; apply a second CoordinationRead and check that the mark stays.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT13-02",
+   "title": "The keyboard focus is lost when any dialog of the web app closes",
+   "category": "Web accessibility (WCAG 2.2 SC 2.4.3)",
+   "location": "web/src/components/ui/dialog.tsx (Dialog); all its users in people, computers, settings, confirm and recent-sign-in",
+   "evidence": "Dialog is a controlled Radix dialog without a Radix Trigger. The built web/dist/app.js contains Radix's modal content with `onCloseAutoFocus: e => { e.preventDefault(), n.triggerRef.current?.focus() }`. With no trigger the reference is empty, so nothing gets the focus, and preventDefault also stops FocusScope from returning it (`n.defaultPrevented || fl(a ?? o.body)`). Nothing in web/src sets onCloseAutoFocus or restores the focus. axe does not test this, and no page test looks at document.activeElement.",
+   "reproduction": "On Computers, use Tab to reach `Disconnect` of a computer far down the list, press Enter, then Escape. The dialog closes and document.activeElement is the body. The same follows from Add person, Change password, Remove passkey, Create key and the dialogs opened from the Change menu. Derived from the source and the built bundle, not run in a browser.",
+   "root_cause": "The library returns the focus only to its own trigger, and the shared component does not replace that.",
+   "impact": "People who use a keyboard or a screen reader lose their place after every dialog and must find it again, for each person, key or computer they manage.",
+   "recommendation": "In Dialog, remember the element that had the focus when it opened and return to it in onCloseAutoFocus with preventDefault. For dialogs opened from the Change menu that element must be the menu's button, because the menu item is gone. When the element no longer exists, focus the page heading.",
+   "tradeoffs": "A few lines in one component. Opening from the menu needs its own case.",
+   "verification": "A page test that opens and closes a dialog from a button and from the menu and checks document.activeElement; the same in the Chrome check.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT13-03",
+   "title": "The terminal may install another release than the one that was confirmed",
+   "category": "UI correctness, updates",
+   "location": "src/tui.rs execute, UpdateApply (6772); submit_coord_form, UpdateConfirm (6225); src/self_update.rs update (1771)",
+   "evidence": "The confirmation shows `From` and `To` from the last check. UpdateApply carries no version, and execute calls `self_update::update(&UpdateOptions::default())`, which fetches the metadata of the newest release again. Neither the form nor update compares the version with the checked one. The action is documented as `Install the checked release after the typed UPDATE phrase`. The form has no age limit.",
+   "reproduction": "Open Settings with `,`, press U and leave the question for release A open. Release B is published. Type UPDATE and press Enter: B is installed, although the window names A. Derived from the source, not run.",
+   "root_cause": "The confirmed version is not part of the action.",
+   "impact": "The person agreed to one release and its notes and gets another. The other one is still signed and checked, so this is no way in for an attacker.",
+   "recommendation": "Carry available_version (and its sequence) in UpdateApply and refuse with `a newer release exists, check again` when the fetched manifest differs, or pin it through UpdateOptions.version.",
+   "tradeoffs": "Pinning may install a release that was just replaced; refusing and checking again avoids that.",
+   "verification": "A test that changes the stable manifest between the check and the confirmation and expects no installation of the second release.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT13-04",
+   "title": "A server that did not answer is shown as a bad link or as nothing to approve",
+   "category": "UI, UX, error states",
+   "location": "web/src/pages/welcome.tsx Join; web/src/pages/approve.tsx Approve",
+   "evidence": "Join puts every failure of POST /invite under the title `This link does not work`, and Approve puts every failure of its reading under `Nothing to approve`. Both include ApiError `offline` and server errors. Neither offers to try again or reads again by itself. The first page of the app does this correctly: `The server did not answer` with a `Try again` button (main.tsx).",
+   "reproduction": "Open a join link, and let the request to /web/api/invite fail while the page itself loaded, for example during a restart of the server or on a poor connection. The page says that the link does not work. The same holds for /approve/ID.",
+   "root_cause": "The title does not depend on the kind of failure.",
+   "impact": "A new person may ask for another link although theirs is good. Somebody with a deletion waiting for approval reads that there is none. Loading the page again helps.",
+   "recommendation": "Use these titles only for a refusal of the server (isWithdrawn, invite_*). For anything else say that the server did not answer and offer `Try again`.",
+   "tradeoffs": "None.",
+   "verification": "Page tests with a rejected fetch for both pages: the title does not blame the link, and `Try again` loads it.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The page holds on to the sign-in it was loaded with, and the server checks origin, CSRF token and session strength in one place.",
+  "Message text is rendered as plain text under a strict content security policy.",
+  "Late answers in the terminal are matched to the open view, and changes wait for a settled snapshot.",
+  "Reading of messages is serialised and starts again when a deletion happens between pages."
+ ],
+ "coverage": [
+  {
+   "module": "web/src (main, lib, components, pages)",
+   "depth": "full",
+   "note": "All source files read except test bodies, which were read in part."
+  },
+  {
+   "module": "web/dist",
+   "depth": "skimmed",
+   "note": "Searched app.js for the focus handling of dialogs. Not compared with a build."
+  },
+  {
+   "module": "src/server/web/mod.rs, api.rs, sessions.rs, passwords.rs, passkeys.rs",
+   "depth": "full",
+   "note": "Product code read; tests only in part."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "full",
+   "note": "Product code (lines 1 to 7203) read; of the tests only those named here."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "full",
+   "note": "Read, including the demo views."
+  },
+  {
+   "module": "docs/guide",
+   "depth": "partial",
+   "note": "index.html searched as text for web, sign-in and terminal statements and compared with the code; operator-reference.html only its section on the terminal."
+  },
+  {
+   "module": "docs/hld/17-keys-and-web-app.md",
+   "depth": "full",
+   "note": "Read from the start to Limits."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "not_read",
+   "note": "The current code was read instead."
+  },
+  {
+   "module": "WT-01",
+   "depth": "full",
+   "note": "block_for covers HistoryApply, updates and rollback, and submit_action applies it to follow-up actions too. The test can fail."
+  },
+  {
+   "module": "WT-02",
+   "depth": "partial",
+   "note": "state and address read the saved origin. The test exists; its body was not read."
+  },
+  {
+   "module": "WT-03",
+   "depth": "full",
+   "note": "Start, stop and bind carry the profile. The test checks all three."
+  },
+  {
+   "module": "WT-04",
+   "depth": "full",
+   "note": "Departure reads the coordination first and numbers the list with `no successor` as row 0."
+  },
+  {
+   "module": "WT-05",
+   "depth": "full",
+   "note": "Threads without a start are read on their own; only channel hints cause a reading."
+  },
+  {
+   "module": "WT-06",
+   "depth": "partial",
+   "note": "The feed borrows a reader for each check and the hub refuses too many streams for one account. The hub itself was not read in full."
+  },
+  {
+   "module": "WT-07",
+   "depth": "full",
+   "note": "handle_key gives every key to the open roster. The test can fail."
+  },
+  {
+   "module": "WT-08",
+   "depth": "full",
+   "note": "The list counts two rows for each channel and keeps both on screen."
+  },
+  {
+   "module": "WT-09",
+   "depth": "full",
+   "note": "All windows use draw_popup, which measures wrapped lines. The test checks phrase, error and keys."
+  },
+  {
+   "module": "WT-10",
+   "depth": "full",
+   "note": "goTo and clear drop old errors; a wrong setup code returns to the code question."
+  },
+  {
+   "module": "WT-11",
+   "depth": "full",
+   "note": "Live is shown only after onopen; headings and the description of dialogs are there."
+  },
+  {
+   "module": "WT-12",
+   "depth": "partial",
+   "note": "Content-Disposition and nosniff are set in routes/uploads.rs."
+  },
+  {
+   "module": "WT-13",
+   "depth": "full",
+   "note": "Footer and help match the keys."
+  },
+  {
+   "module": "WT12-01",
+   "depth": "full",
+   "note": "replace records the successor only for the same person and organisation, goes_on follows the line to its newest session, and recheck_stream uses it. Sign-out ends it. The test covers a line of four, sign-out and another person."
+  },
+  {
+   "module": "WT11-01",
+   "depth": "full",
+   "note": "changed() removes the state when the reading fails."
+  },
+  {
+   "module": "WT11-02",
+   "depth": "full",
+   "note": "One shared question; close compares the question it belongs to."
+  },
+  {
+   "module": "WT10-01",
+   "depth": "full",
+   "note": "action_refused clears both follow-up marks."
+  },
+  {
+   "module": "WT9-02",
+   "depth": "full",
+   "note": "The policy form reads again when stale and compares the terms."
+  },
+  {
+   "module": "WT7-01",
+   "depth": "full",
+   "note": "awaits compares the whole body of the transfer with what is asked now."
+  },
+  {
+   "module": "WT6-05",
+   "depth": "full",
+   "note": "The answer to a proposal is typed and the mark is kept there. The coordinator view did not get the same: WT13-01."
+  },
+  {
+   "module": "WT6-03",
+   "depth": "full",
+   "note": "Confirmations name their object, except the grant, which shows only a UUID: WT13-01."
+  },
+  {
+   "module": "WT5-01",
+   "depth": "full",
+   "note": "SignedIn is keyed by person, organisation and visit."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search only. No build, test, browser or terminal session was run, as the brief requires."
+ ],
+ "limitations": [
+  "Findings come from reading the source and the built bundle; nothing was reproduced in a running program.",
+  "Contrast, layout, zoom and screen reader output were not seen.",
+  "Earlier findings of this area without a coverage entry were not verified one by one.",
+  "That regression tests fail without their fix was judged by reading, not by running them.",
+  "One directory listing showed the file names of other reports. None was opened."
+ ],
+ "release_blockers": []
+}

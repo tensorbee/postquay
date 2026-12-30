@@ -1,0 +1,282 @@
+{
+ "summary": "The command line, the skills and the session handling hold up well. The problems that remain are in host wake, now that every documented wake starts `postquay session launch` (the fix of CLI9-001). That command revokes its session whenever its program ends, and the service treats every revoke as an operator's cancellation: it kills other running wakes of the same folder, records the wrong failure, and leaves the wake outside the hourly limit. The guide's bare tool names also depend on a PATH that a service started at login does not have. Three smaller points concern a refusal that fails open, leftover sign-in wording and a guide section that stops too early. Everything was found by reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "CLI10-001",
+   "title": "The normal end of any session kills the running wake of the same folder",
+   "category": "Agent integration / reliability",
+   "location": "src/cli.rs:5205 (session_launch); src/service.rs `session_revoke` command (about 6898-6917); src/wake.rs:542 (cancel_binding) and 931-1026 (cancel, supervise)",
+   "evidence": "`session_launch` always calls `service::session_revoke(session_id)` after `run_to_end`, also when the program ended normally. `postquay run` uses the same function. The service's `session_revoke` command makes no difference between this and an operator's revoke: when the grant was live it calls `wake::cancel_binding(.., CLASS_SESSION_REVOKED)` and `supervisor.cancel([binding])`. The supervisor then sends SIGKILL to the process group of every running child of that binding submitted before the cancellation, whichever session the child uses. It sends no report. `cancel_binding` skips records whose session has started, so those keep outcome `launched` and no failure class. The comment in tests/wake.rs:655-658 already notes that `session launch` revokes on exit and made that test timing-dependent; the test avoids it with a session that stays open.",
+   "reproduction": "Two ways, from the code. (1) Configure the documented wake with the defaults (60 s coalescing, 300 s runtime). Message A wakes a tool that works for three minutes. Message B arrives after 70 s and starts a second wake. When A's tool ends, its launcher revokes A's session and B's tool is killed in the middle of its work. (2) A person has `postquay run claude` open in the folder while a wake works there. Closing that tool kills the wake.",
+   "root_cause": "Ending one's own session and an operator's revocation share one command, and wake cancellation is keyed by binding, not by the session that ended.",
+   "impact": "A woken agent is stopped at an arbitrary point, possibly with half-written files or a claim it still holds. No failure appears in `wake status` when its session had started, and the wake is not repeated. With CLI9-001 every documented wake ends in such a revoke, so overlapping wakes hit this in ordinary use.",
+   "recommendation": "Let the launcher end its session in a way that only invalidates that grant, for example a `reason: ended` field on the command or a separate `session_end`. Keep cancellation and killing for `postquay session revoke` by an operator.",
+   "tradeoffs": "Once a normal end no longer cancels, a wake whose tool never used its session stays `launched` and awaiting a session. That is better handled by the launcher's exit status, see CLI10-002.",
+   "verification": "In tests/wake.rs: start a wake whose launcher keeps running, open and normally end a second session of the same binding, and assert that the launcher still runs and its record is not cancelled. Keep the existing test that an explicit revoke kills it.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "CLI10-002",
+   "title": "A wake whose tool fails or never reads its message is recorded as revoked and escapes the hourly limit",
+   "category": "Agent integration / cost control and diagnostics",
+   "location": "src/wake.rs:1062-1072 (supervise, `Ok(Some(_))`), 1227-1245 (pending_wake), 1261-1277 (recent_wakes), 542-558 (cancel_binding); src/cli.rs:5204-5210",
+   "evidence": "Consequence of the fix of CLI9-001. When the tool cannot be started, or ends without one successful `postquay agent` command, `session_started_at` is empty. `session_launch` then revokes its session, and `cancel_binding` turns the record into `cancelled` with `session_revoked`. `recent_wakes`, which enforces the hourly limit, excludes `cancelled` records, and `pending_wake`, which coalesces, accepts only an empty or `launched` outcome. Independently, `supervise` ignores the exit status of the launcher and reports `launched` for any exit; its null output drops the `session_launch_failed` message. Before the fix, with the tool itself as launcher, a missing tool failed in `spawn` or at the `is_file` check and was recorded as `launch_failed`, which counts towards the limit.",
+   "reproduction": "From the code: configure the documented wake with a tool that is not allowed to run `postquay`, so that it answers in text and ends. Send more than six addressed messages in an hour, each after the previous run ended. Each one starts the tool: neither the 60 s window nor the limit of 6 applies, because each earlier record is `cancelled`. `wake status` lists `session_revoked` although nobody revoked anything. With a tool name that does not exist the listed class is the same.",
+   "root_cause": "The launcher's own clean-up is recorded as a cancellation, cancelled wakes are assumed never to have run, and the launcher's exit status is not looked at.",
+   "impact": "The documented protection against repeated paid runs does not work in the case where it matters most, a misconfigured wake. The operator is pointed to a revocation instead of a tool that is missing or lacks permission.",
+   "recommendation": "Fix CLI10-001 first, so that a normal end does not cancel. Count every wake that was really started towards the limit, whatever its later outcome. Report a launcher that ends with a failure status as `failed` with `launch_failed`, or with a class of its own added to docs/agents.md.",
+   "tradeoffs": "Some tools return a failure status after useful work. Setting the failure only while no session has started avoids a false alarm.",
+   "verification": "Tests in tests/wake.rs with `session launch` as launcher: one with a missing program expects `launch_failed`; one with a program that ends at once and a limit of 1 expects the second message to be `rate_limited`.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "CLI10-003",
+   "title": "The wake examples name the tool without its path, which a service started at login may not find",
+   "category": "CLI and agent documentation",
+   "location": "docs/guide/operator-reference.html:597-657; docs/agents.md:36; src/cli.rs:5925-5945 (help); src/supervisor.rs (launchd plist about 411-416, systemd unit about 845-860)",
+   "evidence": "CLI9-001 is fixed as far as the session goes, but all examples now pass a bare name after `--`, such as `codex exec` or `claude -p`. The daemon passes its own environment on unchanged. The login units set only POSTQUAY_HOME, so PATH is the system's default for login services. The guide itself installs postquay into `$HOME/.local/bin`, and coding tools are commonly in such user folders too. A search of the operator reference, docs/agents.md, docs/host-pilot.md and the help found no advice on PATH for wake. The tool also needs to find `postquay`, because the skills call it by name.",
+   "reproduction": "Not run. Install the service at login, log in again, configure the documented wake for a tool that is only in `~/.local/bin`, and send an addressed message. By reading, `session launch` starts, cannot start the tool, and ends.",
+   "root_cause": "The absolute path that `--launcher` demands used to be the tool's. It is now postquay's, and the tool's name is looked up in the service's PATH.",
+   "impact": "The documented set-up can work while the service was started from a terminal and stop after the next login. CLI10-002 then hides the reason.",
+   "recommendation": "Use the tool's absolute path in every example and in the help, and say that the service has the PATH of a login service, so the tool must also be able to find `postquay`. Optionally let `wake configure` warn when the word after `--` is not an absolute path.",
+   "tradeoffs": "The examples become longer. Recording the user's PATH in the login unit would also work, but it goes stale.",
+   "verification": "Extend the parser test of the guide's command to require an absolute tool path, and try one wake from a service started at login on macOS and Linux.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI10-004",
+   "title": "A session's command counts as the operator's when the launcher's socket cannot be reached",
+   "category": "Agent integration / operator boundary",
+   "location": "src/session.rs:389-401 (ask_launcher); src/ipc/unix.rs:232-245 (connect_to); src/cli.rs:481-483",
+   "evidence": "Remaining gap in the fix of CLI9-002. `connect_run(..).ok()?` turns every error into `None`. The comment says that no answer means the session is over, but `connect_to` returns `Unavailable` only for a missing or refusing socket; a denied connection is another error. With `None`, `route(&args, false)` handles the command as an operator's. docs/agents.md says that a launched command line rejects operator commands whichever way the session reaches it.",
+   "reproduction": "From the code: a tool closes descriptor 3 and runs its commands in a sandbox that denies the connection to the socket. POSTQUAY_SESSION_PID is set, but `postquay skills uninstall --json` is not refused with `operator_forbidden`. Commands that need the service fail anyway, because its socket is denied as well.",
+   "root_cause": "Different connection errors are treated as the one that means the session has ended.",
+   "impact": "Small. Only operator commands that need no service are affected, such as those for skills, and only with such a tool. It is not a security boundary against a program of the same user, which can unset the variable.",
+   "recommendation": "Return `None` only for `Error::Unavailable`. For any other error return `Some(Inherited { capability: None })`, so that operator commands are refused.",
+   "tradeoffs": "A stale variable together with an unusual error would refuse an operator's command until the variable is removed.",
+   "verification": "Test: with the variable set and the socket's mode changed so that connecting is denied, `skills plan --json` answers `operator_forbidden`; with the socket missing it still works.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI10-005",
+   "title": "Some guides still ask for a new sign-in where the server asks for an approval",
+   "category": "Documentation",
+   "location": "docs/digitalocean.md:184; docs/removal.md:23; docs/experience.md:138; docs/release/RELEASE_CANDIDATE.md:145; docs/guide/operator-reference.html:887",
+   "evidence": "CLI9-003 was corrected in the help and five documents, but not everywhere. docs/digitalocean.md says archive and restore require a fresh sign-in and that `refresh_credentials.authenticated_at` enforces it. In src/server that column is now only stored and carried along by auth/tokens.rs and the migrations; archiving calls `approvals::require` (src/server/lifecycle.rs:714), as do purge and trim. Restoring asks for neither an approval nor a new sign-in, only for the ticket and the phrase (lifecycle.rs:892-901). docs/removal.md step 2 names `interactive reauthentication` while its own table says a person's approval. docs/experience.md and RELEASE_CANDIDATE.md say `a fresh sign-in` for purge and trim. The exit code table gives `Sign in again` for code 5, which is also the code of `approval_required`.",
+   "reproduction": "Compare the listed lines with `approvals::require` in src/server/lifecycle.rs, purge.rs and retention.rs, and with `approval_required => 5` in src/domain.rs:1371.",
+   "root_cause": "The change from recent sign-in to approvals was not carried into every text.",
+   "impact": "An operator who gets `approval_required` signs in again, which does not help, instead of opening the approval link. The deployment runbook describes a safeguard that no longer works that way.",
+   "recommendation": "Replace the wording with a person's approval in the web app for archive, purge and trim, state that restore needs only the preview ticket and the phrase, drop the sentence about `authenticated_at`, and add `approve the request at the link` to the action for exit code 5.",
+   "tradeoffs": "None.",
+   "verification": "Search docs/ for `fresh sign-in`, `reauthentication` and `Sign in again`; only historical notes marked as such should remain.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI10-006",
+   "title": "The guide's private channel section leaves out the step that connects the folder",
+   "category": "Documentation / first use",
+   "location": "docs/guide/index.html:1654-1659",
+   "evidence": "The section shows `postquay channel create secrets --profile acme --agent api` and `postquay channel join --profile acme`, then ends. Neither command binds a folder, and a created channel is stored with desired state `stopped` (src/bindings.rs, pending_remote_channel). `postquay run` needs a folder binding. The step that works is `postquay here --channel secrets --agent api`: it gets `channel_exists`, binds the folder and starts the channel (src/cli/onboard.rs, run_here). The section also tells the reader to invite people but names no command for it.",
+   "reproduction": "Follow the section in a new folder, then run `postquay run claude`. By reading, it answers `This folder is not set up yet. Run: postquay here`. A plain `postquay here` suggests a channel named after the folder and opens it to the whole organisation.",
+   "root_cause": "The section ends at the creation of the channel.",
+   "impact": "A reader who follows the hint and accepts the suggestion works in an open channel instead of the private one.",
+   "recommendation": "Add `postquay here --channel secrets --agent api` for both people, each with their own agent name, and the command that creates the invitation.",
+   "tradeoffs": "None.",
+   "verification": "Follow the finished section with two test homes and check that both folders are bound to the private channel.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Argument handling is strict and consistent: unknown, repeated and ineffective arguments are refused, and one table decides the exit codes.",
+  "The launcher's socket gives the capability only to processes that descend from the launcher, and its test covers strangers, a missing variable and the end of the session.",
+  "The skills installer checks every target before writing, takes a lock, checks again, and keeps files that a person changed.",
+  "JSON output is escaped before it reaches a terminal, and wake status never shows the launcher, its arguments or message text."
+ ],
+ "coverage": [
+  {
+   "module": "src/cli.rs",
+   "depth": "partial",
+   "note": "Routes, command bodies and help were read, apart from possible small gaps in option parsing. Most of its tests were seen only by name."
+  },
+  {
+   "module": "src/cli/onboard.rs",
+   "depth": "full",
+   "note": "Read, including the path through channel_open for channels that already exist."
+  },
+  {
+   "module": "src/cli/server_admin.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/main.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/session.rs",
+   "depth": "full",
+   "note": "Read, including its tests."
+  },
+  {
+   "module": "src/skills.rs",
+   "depth": "partial",
+   "note": "Read up to the middle of the diff code. The end of the diff code and the tests were not read."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "Status, configuration, stages, cancellation, supervisor and requests were read; of the tests, only some."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "partial",
+   "note": "Connecting, listening, peer checks and the launcher's socket."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the commands reached from this area: sessions, wake, transitions, folder set-up and channel creation."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "partial",
+   "note": "Envelope, exit codes and some error texts."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "partial",
+   "note": "Lines 1-325."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "partial",
+   "note": "The contents of the login units."
+  },
+  {
+   "module": "tests/session.rs, tests/wake.rs",
+   "depth": "partial",
+   "note": "The tests of the launcher's socket, revocation and wake sessions."
+  },
+  {
+   "module": "skills/, prompts/",
+   "depth": "full",
+   "note": "Both skills, their openai.yaml files and prompts/README.md were read."
+  },
+  {
+   "module": "docs/agents.md, README.md, docs/guide/",
+   "depth": "full",
+   "note": "Read as text and compared with the code at the points named here; not every statement was checked."
+  },
+  {
+   "module": "CLI-001",
+   "depth": "partial",
+   "note": "The refusal inside a session is in the routes. See CLI10-004 for one remaining gap."
+  },
+  {
+   "module": "CLI-002",
+   "depth": "not_read",
+   "note": "Same as LC-007, which belongs to another area; not checked."
+  },
+  {
+   "module": "CLI-003",
+   "depth": "full",
+   "note": "Fixed. The skills no longer name join-preview, and the test in tests/guide.rs compares every command in both skills with the help. It checks commands and flags, not the JSON fields a skill names."
+  },
+  {
+   "module": "CLI-004",
+   "depth": "partial",
+   "note": "managed_roots is used for update and uninstall; tests not read."
+  },
+  {
+   "module": "CLI-005",
+   "depth": "partial",
+   "note": "JSON use without consent answers confirmation_required; test not read."
+  },
+  {
+   "module": "CLI-006",
+   "depth": "full",
+   "note": "One table decides the exit codes, with a test."
+  },
+  {
+   "module": "CLI-007",
+   "depth": "partial",
+   "note": "run_agent passes the current folder; test not read."
+  },
+  {
+   "module": "CLI-008",
+   "depth": "partial",
+   "note": "The invalid_payload answer is there; test not read."
+  },
+  {
+   "module": "CLI-009",
+   "depth": "full",
+   "note": "Shared parsing of command arguments, with a test."
+  },
+  {
+   "module": "CLI-010",
+   "depth": "partial",
+   "note": "checked_profiles and free_profile are there; test not read."
+  },
+  {
+   "module": "CLI-011",
+   "depth": "partial",
+   "note": "The too_long check is there; test not read."
+  },
+  {
+   "module": "CLI-012",
+   "depth": "partial",
+   "note": "Parsing of approval links is there; test not read."
+  },
+  {
+   "module": "CLI9-001",
+   "depth": "full",
+   "note": "The examples and help open a session, and the parser test has the guide's command. The new launcher has side effects: CLI10-001, CLI10-002 and CLI10-003."
+  },
+  {
+   "module": "CLI9-002",
+   "depth": "full",
+   "note": "Fixed. By reading, the test would fail without the fix. One gap remains: CLI10-004."
+  },
+  {
+   "module": "CLI9-003",
+   "depth": "full",
+   "note": "Fixed in the help and docs/agents.md, incomplete elsewhere: CLI10-005."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching of the checkout with shell commands only.",
+  "Parsing of this report as JSON and a comparison of its fields with the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires. All findings rest on reading, and none was reproduced.",
+  "No real coding tool, terminal, sandbox or login service was used. The behaviour of launchd and systemd is judged from the unit files and general knowledge.",
+  "changes.diff and baseline.md of the review context were not read.",
+  "Findings of earlier cycles between the first and the ninth were looked at in the list, but most were not verified again in the code."
+ ],
+ "release_blockers": []
+}

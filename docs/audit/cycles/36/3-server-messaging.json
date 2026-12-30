@@ -1,0 +1,245 @@
+{
+  "summary": "Independent read-only audit pass 3-server-messaging for Cycle 36 across the server messaging, sync, sessions, agents, claims, coordination, transitions, duties, uploads, roster, DB writer/reader, migrations/schema, and live event streaming subsystems in /private/tmp/claude-501/s/619143845653/scratchpad/neon. All Cycle 35 fixes in scope (3SM35-01, ARCH35-001, and adjacent 4SS35-001) were verified in the current snapshot and confirmed complete with effective regression tests. Two genuine P3 defects remain: (1) coordination::coordination_view_with lists disabled and removed organisation members in eligible_members and counts them in omitted.eligible_members even though membership::can_take_work rejects them on every assignment/transfer/grant route; (2) membership::join_channel only inspects a single LIMIT 1 membership row per account, rejecting idempotent team-open joins for a second active agent owned by the same account with 409 agent_name_taken. No P0-P2 defects or release blockers were found in this area.",
+  "findings": [
+    {
+      "id": "3SM36-01",
+      "title": "coordination_view_with lists disabled and removed organisation members in eligible_members and omitted.eligible_members",
+      "category": "functional_correctness",
+      "location": "src/server/coordination.rs:1819-1869, 1995-2000 (coordination::coordination_view_with)",
+      "evidence": "In src/server/coordination.rs:1819-1834, the eligible_members query joins channel_memberships m, channel_agents a, channel_agent_names n, and accounts ac with WHERE m.channel_id = ?1 AND m.state = 'active' and a.state = 'active', but never joins org_memberships to require o.state = 'active'. Similarly, lines 1995-2000 compute omitted.eligible_members from channel_memberships WHERE state = 'active' AND agent_id IN (SELECT agent_id FROM channel_agents WHERE state = 'active') without filtering org_memberships.state = 'active'. When an admin disables or removes a member via tenancy::patch_member (src/server/tenancy.rs:410-427) or tenancy::delete_member (src/server/tenancy.rs:703-710), org_memberships.state becomes 'disabled' or 'removed' while channel_memberships.state and channel_agents.state remain 'active'. By contrast, membership::can_take_work (src/server/membership.rs:1763-1782) joins org_memberships o ON o.org_id = c.org_id AND o.account_id = m.account_id AND o.state = 'active', and every mutation route (coordination::grant, duties::create, transitions::preview/apply/override_proposal/resolve_leave_proposal, messages::publish_with_hints) enforces can_take_work.",
+      "reproduction": "1. Create an active channel with members A (admin), B, and C. 2. Disable or remove member B from the organisation via PATCH /v1/admin/members/{B} (state: 'disabled') or DELETE /v1/admin/members/{B}. 3. Call GET /v1/channels/{channel_id}/coordination as member A. 4. Observe that B's agent is still returned inside eligible_members (and appears in the TUI Coordinator/Transfer/Departure pickers via src/tui.rs::transfer_targets and src/ui.rs:796-815, 1077-1085, 1309-1318). 5. Attempting to grant coordinator to B, assign a duty to B, or preview/offer/override a transfer to B fails with 404 not_found or 409 successor_revoked because membership::can_take_work returns false.",
+      "root_cause": "PQ-046 introduced membership::can_take_work (joining org_memberships with state = 'active') to block removed/disabled organisation members from receiving work, duties, roles, or transfers, but coordination::coordination_view_with's eligible_members query and its omitted.eligible_members count were not updated to apply the same org_memberships.state = 'active' predicate.",
+      "impact": "Disabled and removed organisation members are advertised as eligible coordinator/transfer/departure targets in the API and TUI, causing operator actions targeting them to fail with successor_revoked or not_found. On busy channels constrained by MAX_VIEW_BYTES (60 KiB), ineligible disabled/removed accounts sorted earlier alphabetically by agent name also consume response budget and push genuinely eligible active members into omitted.eligible_members.",
+      "recommendation": "Join org_memberships om ON om.org_id = ?2 AND om.account_id = m.account_id AND om.state = 'active' (and match a.account_id = m.account_id) in both the eligible_members query (src/server/coordination.rs:1819-1834) and the omitted.eligible_members count (src/server/coordination.rs:1995-2000), matching membership::can_take_work.",
+      "tradeoffs": "If a currently seated coordinator's organisation account is disabled, their agent will no longer appear in eligible_members, so clients that look up holder_agent_name from eligible_members (src/tui.rs:866-874, src/snapshot.rs:108-120) will fall back to displaying holder_agent_id; this fallback already exists for omitted and retired holders and accurately reflects that the account is ineligible.",
+      "verification": "Add a unit test in src/server/coordination.rs that disables and removes organisation members who hold active channel memberships, calls coordination_view_with, and asserts they are excluded from eligible_members and not counted in omitted.eligible_members while re-enabling a disabled member restores them to eligible_members.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "3SM36-02",
+      "title": "membership::join_channel rejects idempotent replay for an account's non-primary active agent in a team_open channel",
+      "category": "functional_correctness",
+      "location": "src/server/membership.rs:1093-1114 (membership::join_channel)",
+      "evidence": "In src/server/membership.rs:1093-1114, join_channel checks whether the caller already belongs to the team_open channel by calling channel_membership(&transaction, &channel.channel_id, &context.account_id)?, which executes SELECT ... FROM channel_memberships ... ORDER BY state = 'active' DESC, role = 'admin' DESC, joined_at, agent_id LIMIT 1 (src/server/membership.rs:1548-1567). join_channel then looks up only that single agent's current name (existing_name) and returns Err(AuthError::AgentNameTaken) if existing_name != input.agent_name. However, an account can legitimately own multiple active agents in the same channel (via agents::assign or invitation redemption; explicitly supported by caller_channel_agents at src/server/membership.rs:1813-1828). When such an account calls POST /v1/channels/{id}/join or POST /v1/channels with join_existing: true naming one of its other active agents, join_channel compares against the first/admin agent only and refuses with 409 agent_name_taken instead of returning replay_membership for the matching owned agent.",
+      "reproduction": "1. Account A creates a team_open channel 'ops' with agent 'alpha' (channel role 'admin'). 2. Account B joins 'ops' with agent 'beta' (channel role 'member'). 3. An organisation admin reassigns 'beta' to Account A via POST /v1/channels/{id}/agents/{beta_id}/assign (or Account A redeems a channel invitation for 'beta'). Account A now owns active agents 'alpha' and 'beta' in 'ops'. 4. On a second device or retry, Account A calls POST /v1/channels/{id}/join with {\"agent_name\": \"beta\"} (or POST /v1/channels with {\"name\": \"ops\", \"agent\": \"beta\", \"visibility\": \"team_open\", \"join_existing\": true}). 5. channel_membership returns 'alpha' (LIMIT 1, admin first), 'alpha' != 'beta', and join_channel returns 409 agent_name_taken instead of 200 OK with beta's replayed membership.",
+      "root_cause": "join_channel reused the single-row channel_membership helper (LIMIT 1) instead of checking whether any active membership of context.account_id in the channel matches input.agent_name.",
+      "impact": "An account that owns more than one active agent in a team_open channel cannot idempotently join or re-bind its non-primary agent via POST /v1/channels/{id}/join or POST /v1/channels (join_existing: true); retries or second-workstation setups for that agent fail with 409 agent_name_taken.",
+      "recommendation": "In membership::join_channel, first query whether context.account_id already has an active membership in channel.channel_id whose active channel_agent_names.name equals input.agent_name; if found, return replay_membership for that agent_id. Only if no owned active agent matches input.agent_name, check whether the account already holds any active membership in the channel and return Err(AuthError::AgentNameTaken).",
+      "tradeoffs": "Preserves the documented invariant that an account cannot create a second agent name via team_open join while restoring idempotent replay for every active agent the account already legitimately owns in the channel.",
+      "verification": "Add a unit test in src/server/membership.rs where Account A owns two active agents ('alpha' and 'beta') in a team_open channel (e.g. via agents::assign or invite redemption) and verify join_channel (and create_channel with join_existing: true) returns replayed: true for both 'alpha' and 'beta', while still returning AgentNameTaken for an unowned third name 'gamma'.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single dedicated writer thread (src/server/db.rs) with bounded SyncSender queue (capacity 64), BEGIN IMMEDIATE transactions, WAL + synchronous=FULL, and pooled query_only read-only connections (Readers) with autocommit check on return cleanly separates reads from writes and prevents reader-writer lock starvation.",
+    "Content-free WebSocket hint streaming (src/server/stream.rs) isolates per-organisation bounded broadcast queues (HINT_CAPACITY=64), closes lagging consumers with 1013 rather than growing memory, enforces per-account stream caps (MAX_STREAMS_PER_ACCOUNT=100), bounds frame sends with SEND_TIMEOUT (10s), distinguishes token expiry (4001) from auth lapse (1008) and server faults (1011), and re-authorizes on connect, every 30s, and on every admitted hint.",
+    "Resumable attachment transport (src/server/uploads.rs and src/server/routes/uploads.rs) keeps all stage/hash/rename/fsync I/O outside writer transactions, serialises per-upload file operations with leak-free RAII UploadLocks (verified ARCH35-001), uses settle() to preserve locks across HTTP timeouts while commits finish, enforces 16 MiB / 30 s mid-download auth rechecks with stalled-reader timeout (hand_over), and fail-closed maintenance lease re-checks before blob reclamation.",
+    "Immutable event log and message/attachment/blob triggers (src/server/schema/001..018*.sql, src/server/events.rs, src/server/migrate.rs) enforce contiguous per-channel sequence numbers, scoped purge/trim delete gates, and receipt/fencing survival across history trims.",
+    "Coordination, work claims, external-effect uncertainty promotion, and transfer/departure transactions (src/server/claims.rs, coordination.rs, transitions.rs, account_leave.rs) enforce fencing monotonicity, side-specific consent invalidated on reassignment or org removal, whole-thread claim/effect protection, and bounded response sizing with explicit omitted counts."
+  ],
+  "coverage": [
+    {
+      "module": "3SM35-01",
+      "depth": "full",
+      "note": "Verified fixed in src/threads.rs:244-255, 336-360, 975-1036, src/server/messages.rs:425-483, and src/server/work.rs:48-68. validate_reply includes open_question in participant so non-requester members can send clarification and status replies on open broadcast and returned-to-queue questions while assigned, direct, and specifically addressed follow-ups remain restricted. Regression test non_requester_can_clarify_or_update_status_on_open_broadcast_question covers all four branches and fails if open_question is removed."
+    },
+    {
+      "module": "ARCH35-001",
+      "depth": "full",
+      "note": "Verified fixed in src/server/uploads.rs:1162-1255, 3164-3185 and src/server/routes/uploads.rs:86, 182, 336-340, 497-501. LockReservation RAII drop runs after the lock_owned future or OwnedMutexGuard drops, removing unused per-upload mutex entries even on waiter cancellation; complete and cancel_upload validate Uuid::parse_str before locking (upload_chunk already checks DB first). Regression test upload_locks_are_removed_when_a_contending_waiter_is_cancelled exercises the cancelled-waiter path."
+    },
+    {
+      "module": "4SS35-001",
+      "depth": "full",
+      "note": "Verified fixed in src/server/web/sessions.rs:1014-1065, 1821-1892 (checked as adjacent sessions code). redeem_link verifies active people::org_context and active device+device_org_grants before minting a browser session, and end_account_sessions deletes web_links. Regression test redeem_link_refuses_disabled_account_and_revoked_device covers all three cases."
+    },
+    {
+      "module": "ARCH3-001",
+      "depth": "partial",
+      "note": "Checked prior rejection with evidence: SQLite reverse index lookup and sync queries remain sound; no reason to challenge rejection."
+    },
+    {
+      "module": "ARCH4-004",
+      "depth": "partial",
+      "note": "Checked prior rejection with evidence in src/server/sync.rs: snapshot_page per-message attachment queries are bounded by MAX_EVENT_PAGE and MAX_PAGE_SERIALIZED_BYTES; rejection remains reasonable."
+    },
+    {
+      "module": "src/server/events.rs",
+      "depth": "full",
+      "note": "Read all 531 lines including unit and crash-recovery tests."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1600): WriteRequest dispatch, Readers pool, Writer lifecycle, WAL checkpoint on shutdown, and hint publication."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "full",
+      "note": "Read all 1219 lines: StreamHub per-org broadcast, lag handling, per-account caps, ready chunking, periodic/per-hint auth rechecks, send timeout, and tests."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "full",
+      "note": "Read all production migration and schema validation code (lines 1-786) plus schema files 003_tenancy.sql, 014_retention_jobs.sql, and 018_transfer_index.sql."
+    },
+    {
+      "module": "src/server/messages.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-920): input validation, session/membership checks, receipt replay, thread loading, returned-to-queue opening, claim enforcement, evidence validation, attachment binding, and receipt lookup."
+    },
+    {
+      "module": "src/server/routes/messages.rs",
+      "depth": "full",
+      "note": "Read all 220 lines: strict field rejection, publish and operation receipt routing."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-680): events_page, snapshot_page, thread filtering, visibility clamping, retired markers, serialized size capping, and attachment joins."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-935): session creation, heartbeat, lease extension, close_session, attribution snapshots, status derivation, and device labels."
+    },
+    {
+      "module": "src/server/routes/sessions.rs",
+      "depth": "full",
+      "note": "Read all 445 lines including parser tests."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-555): admin-only rename and assign, receipt/event replay, session/lease/claim teardown, and visible_from_seq reset."
+    },
+    {
+      "module": "src/server/work.rs",
+      "depth": "full",
+      "note": "Read all 196 lines: insert_root_question, is_open_to_others, and holder."
+    },
+    {
+      "module": "src/server/claims.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1620): claim, renew, release, record_effect, resolve_effect, abandoned-effect promotion, supersede/revoke helpers, and mutation_receipt."
+    },
+    {
+      "module": "src/server/routes/claims.rs",
+      "depth": "full",
+      "note": "Read all 343 lines."
+    },
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2350): request, release, grant, policy, lease, acknowledge, notice delivery marking, coordination_view_with (found 3SM36-01), and role move/clear helpers."
+    },
+    {
+      "module": "src/server/routes/coordination.rs",
+      "depth": "full",
+      "note": "Read all 434 lines."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-4300): preview, apply, commit_transfer, leave_preview, commit_leave, override_proposal, approved_sides, whole_result, reconcile_required_for_work, and read_state."
+    },
+    {
+      "module": "src/server/routes/transitions.rs",
+      "depth": "full",
+      "note": "Read all 323 lines."
+    },
+    {
+      "module": "src/server/duties.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-225)."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1815): reserve, check_quota, commit_chunk, discard, complete, cancel, insert_published_attachments, download_record, recheck_stream, parse_range, UploadLocks, sweep_plan, apply_sweep, and remove_unrecorded_blobs."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Read all 1117 lines: chunk streaming, settle(), verify_and_rename, download_stream, hand_over, disposition, and unit tests."
+    },
+    {
+      "module": "src/server/roster.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-210)."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Read all 468 lines."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "full",
+      "note": "Read production paths for create_channel, create_invitation, preview, redeem, join_channel (found 3SM36-02), list_channels, channel_detail, channel_membership, can_take_work, and replay_membership."
+    },
+    {
+      "module": "src/server/routes/channels.rs",
+      "depth": "full",
+      "note": "Read all 811 lines."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "full",
+      "note": "Read all 1043 lines: startup, DownloadTracker, background workers, hourly sweep loop, and graceful shutdown ordering."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 covering ROUTES table, per-route body limits, timeouts, drain_unread_body, and Tenant middleware wiring; did not read pre-auth/web helper tail beyond line 800."
+    },
+    {
+      "module": "src/server/limiter.rs",
+      "depth": "full",
+      "note": "Read all 233 lines."
+    },
+    {
+      "module": "src/threads.rs",
+      "depth": "partial",
+      "note": "Read lines 170-450 and 970-1037 to verify validate_reply, reply_recipient, and 3SM35-01 regression test."
+    },
+    {
+      "module": "src/server/tenancy.rs",
+      "depth": "partial",
+      "note": "Read patch_member and delete_member (lines 400-440, 695-745) to confirm org_memberships state changes leave channel_memberships and channel_agents active."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "skimmed",
+      "note": "Searched and checked messaging/proposal/claim/hint interactions on archive and restore; full lifecycle/purge/retention audit belongs to other specialist passes."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "skimmed",
+      "note": "Searched and checked interactions with uploads, blobs, events, retirements, and open_streams."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "skimmed",
+      "note": "Searched and checked interactions with message_retirements, uploads, blobs, and hints."
+    }
+  ],
+  "checks_run": [
+    "Read-only static inspection and cross-module call-path tracing of /private/tmp/claude-501/s/619143845653/scratchpad/neon using read_file and rg.",
+    "Parsed review-context/findings.md and review-context/evidence.md to identify all Cycle 35 fixes and prior rejections in scope.",
+    "Validated JSON output against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Per audit rules, no builds, unit/integration tests, live servers, git commands, network calls, or runtime performance/stress benchmarks were executed; all findings and fix verifications are based on static inspection of the read-only snapshot.",
+    "src/server/lifecycle.rs, src/server/purge.rs, and src/server/retention.rs were only skimmed for messaging/upload/hint intersections outside this pass's primary scope."
+  ],
+  "release_blockers": []
+}

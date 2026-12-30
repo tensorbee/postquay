@@ -1,36 +1,35 @@
 //! F-024 server events page and fixed-head snapshot integration tests.
 //!
-//! Synthetic accounts, devices and an in-process OIDC issuer only.
+//! Synthetic accounts, devices and one-use invites only.
 
 mod support;
 
 use serde_json::{Value, json};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, get, invite, post, private_tempdir, wait_until_ready,
 };
 
 const ORG_A: &str = "33333333-3333-4333-8333-333333333333";
 const ORG_B: &str = "44444444-4444-4444-8444-444444444444";
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [
         OrganisationSeed {
             id: ORG_A,
             name: "Synthetic A",
-            bootstrap_subject: "subject-a",
+            admin: "subject-a",
         },
         OrganisationSeed {
             id: ORG_B,
             name: "Synthetic B",
-            bootstrap_subject: "subject-b",
+            admin: "subject-b",
         },
     ];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -38,20 +37,9 @@ fn start(issuer: &TestIssuer) -> TestServer {
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    organisation: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, organisation: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": organisation,
-        "device": {"hostname_label": "host-synthetic", "platform": "linux"},
+        "invite": invite(server.address, subject, organisation),"device": {"hostname_label": "host-synthetic", "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -118,9 +106,8 @@ fn publish_question(
 
 #[test]
 fn events_page_is_exclusive_and_snapshot_pins_the_head() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange(&server, &issuer, "subject-a", "nonce-a", ORG_A);
+    let server = start();
+    let a = exchange(&server, "subject-a", ORG_A);
     let a_token = access(&a);
 
     let channel = create_channel(&server, &a_token);
@@ -223,7 +210,7 @@ fn events_page_is_exclusive_and_snapshot_pins_the_head() {
     assert_eq!(invalid["error"]["code"].as_str(), Some("invalid_request"));
 
     // Cross-tenant parity: another organisation sees the uniform 404.
-    let b = exchange(&server, &issuer, "subject-b", "nonce-b", ORG_B);
+    let b = exchange(&server, "subject-b", ORG_B);
     let b_token = access(&b);
     for path in [
         format!("/v1/channels/{channel_id}/events"),
@@ -238,12 +225,9 @@ fn events_page_is_exclusive_and_snapshot_pins_the_head() {
 /// Insert one synthetic message and its `message_published` event directly.
 /// Used only for a body whose escaped JSON exceeds the documented request cap.
 fn seed_escaped_message(server: &TestServer, channel_id: &str, agent_id: &str, body: &str) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
-    connection
-        .busy_timeout(std::time::Duration::from_secs(5))
-        .expect("busy timeout");
+    let mut connection = support::server::open_db(server.database());
     let transaction = connection
-        .unchecked_transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .expect("write transaction");
     let head: i64 = transaction
         .query_row(
@@ -295,9 +279,8 @@ fn seed_escaped_message(server: &TestServer, channel_id: &str, agent_id: &str, b
 /// many medium messages spans several pages that all ingest without a gap.
 #[test]
 fn pages_are_serialized_bounded_and_a_maximal_escaped_message_fits() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange(&server, &issuer, "subject-a", "nonce-a", ORG_A);
+    let server = start();
+    let a = exchange(&server, "subject-a", ORG_A);
     let token = access(&a);
     let channel = create_channel(&server, &token);
     let channel_id = channel["channel_id"]
@@ -359,8 +342,10 @@ fn pages_are_serialized_bounded_and_a_maximal_escaped_message_fits() {
         assert!(next > after, "a page must advance: {after} -> {next}");
         after = next;
     }
+    let read = seen.len();
     seen.sort();
     seen.dedup();
+    assert_eq!(read, seen.len(), "no page repeats a message");
     assert_eq!(
         seen.len(),
         13,
@@ -413,8 +398,10 @@ fn pages_are_serialized_bounded_and_a_maximal_escaped_message_fits() {
         }
         after = page["next_after_seq"].as_i64().expect("next");
     }
+    let read = rebuilt.len();
     rebuilt.sort();
     rebuilt.dedup();
+    assert_eq!(read, rebuilt.len(), "no page repeats a message");
     assert_eq!(
         rebuilt.len(),
         13,

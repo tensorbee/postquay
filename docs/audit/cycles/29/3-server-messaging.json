@@ -1,0 +1,536 @@
+{
+ "summary": "Review of the server messaging code for cycle 29. The earlier fixes listed under coverage are present in the current code, and the regression tests whose bodies were read can fail. The fresh reading of messages, sync, live events, sessions, claims, coordination, transfers, uploads, writer and migrations gave no defect that could be proven, so nothing is reported.",
+ "findings": [],
+ "strengths": [
+  "Each mutation is one immediate transaction on one writer thread, with rights read again inside it and a receipt bound to a digest and kind.",
+  "The upload path keeps its lock until the queued commit is answered, and the sweep looks again under the same lock before it deletes.",
+  "Hints carry no content and are sent only after the commit; a slow socket is closed rather than waited for.",
+  "The server ends when its writer thread ends, so it does not stay up refusing every change.",
+  "The schema check is held by a test that drops every index in turn."
+ ],
+ "coverage": [
+  {
+   "module": "PQ-009",
+   "depth": "full",
+   "note": "reserve() calls check_quota on a restart, excluding only the restarted row. Test body read: it fills the channel after a cancel and fails without the check."
+  },
+  {
+   "module": "PQ-010",
+   "depth": "full",
+   "note": "complete() puts the stage back when the commit fails, and a missing stage is discarded as expired so the file can start again. Named regression test exists; its body was not read unless said so."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "full",
+   "note": "recheck_stream calls web::sessions::goes_on for a browser session. Named regression test exists; its body was not read unless said so."
+  },
+  {
+   "module": "PQ-039",
+   "depth": "partial",
+   "note": "sign_in_starts limiter is asked at both passkey start routes and IPv6 is reduced to its /64. Belongs mainly to the security pass."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "full",
+   "note": "apply_sweep takes the upload lock and re-reads the state before unlinking. Test body read; it fails without the second look."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "full",
+   "note": "remove_unrecorded_blobs removes only old files without a blobs row and leaves channels under purge. Test body read, including a stopped purge."
+  },
+  {
+   "module": "PQ-056",
+   "depth": "full",
+   "note": "Client reads these lists with the 1 MiB page limit. Test body read; it uses a 700 KiB answer."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "full",
+   "note": "complete, commit_chunk, discard and cancel check organisation membership; complete and chunks also check channel state and generation. Test body read."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "full",
+   "note": "State is read again under the upload lock before the stage is opened. The finding table states that the race has no test."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "partial",
+   "note": "Send timeout and still_visible located in web/api.rs by search; the module was not read in full. Named regression test exists; its body was not read unless said so."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "full",
+   "note": "An early completion returns upload_size_mismatch before the stage is touched. Named regression test exists; its body was not read unless said so."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "partial",
+   "note": "Send in the web feed is bounded by stream::SEND_TIMEOUT; stop path not read in full. Named regression test exists; its body was not read unless said so."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "full",
+   "note": "growing() checks the channel before any write and cancel() refuses an archived channel. Test body read."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "full",
+   "note": "settle() keeps the lock and the commit in a spawned task. Test body read; it fails if the lock goes with the request."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "full",
+   "note": "places_taken counts active agents and pending invitations, with 10,000 for all there ever were."
+  },
+  {
+   "module": "TESTA28-02",
+   "depth": "full",
+   "note": "The bounds test now inserts 10,000 retired agents, expects channel_full, then succeeds after removing them. It can fail."
+  },
+  {
+   "module": "TESTA28-01",
+   "depth": "full",
+   "note": "The test calls reserve with 14 and 30 percent free and counts the rows. It can fail."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "full",
+   "note": "WriterGuard notifies on drop and serve_async stops with writer_down. Test body read; it panics a job and waits for the notice."
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "full",
+   "note": "is_uuid needs 36 characters. Test body read. Some route parsers still use Uuid::parse_str, but their values are only looked up as text and find nothing."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "full",
+   "note": "finish_writes flushes before sync_all. Test body read."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "full",
+   "note": "Version 18 indexes are in validate_objects. Test body read; it drops every index in turn."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "full",
+   "note": "hand_over waits four times 30 s with an access check each time, then drops the file and its guard. Test body read."
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "partial",
+   "note": "Both indexes are in schema 018 and in the schema check; their use in retention.rs was not traced. Named regression test exists; its body was not read unless said so."
+  },
+  {
+   "module": "3SM13-01",
+   "depth": "full",
+   "note": "The coordination route reads the whole view in one transaction. No test, as recorded."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "full",
+   "note": "parse_apply has no lease or fencing field, so both are unknown fields. No test, as recorded."
+  },
+  {
+   "module": "3SM18-01",
+   "depth": "partial",
+   "note": "The command exists in cli.rs; the preview and override server paths were read in full. Named regression test exists; its body was not read unless said so."
+  },
+  {
+   "module": "4SS28-001",
+   "depth": "full",
+   "note": "assign excludes devices with platform 'web'. assign_transfers_access_and_ends_sessions sets the platform and expects no_eligible_device; it can fail."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "full",
+   "note": "The administrator role is read again inside the writer transaction. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM-04",
+   "depth": "full",
+   "note": "The administrator role is read again inside the writer transaction. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "full",
+   "note": "Receipt lookup is scoped by channel and agent. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM-01",
+   "depth": "full",
+   "note": "Receipt lookup is scoped by channel and agent. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "full",
+   "note": "Sender and attribution come from the session. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "full",
+   "note": "Claims and uncertain actions are looked up for the whole thread. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-044",
+   "depth": "full",
+   "note": "A rename or assignment that changes nothing writes a receipt. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "full",
+   "note": "A rename or assignment that changes nothing writes a receipt. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "full",
+   "note": "A rename or assignment that changes nothing writes a receipt. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "full",
+   "note": "close_open_proposals is called in the archive and the restore transaction. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "full",
+   "note": "Approvals count only for the current account with active membership, and the successor must be able to answer. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-047",
+   "depth": "full",
+   "note": "Approvals count only for the current account with active membership, and the successor must be able to answer. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-048",
+   "depth": "full",
+   "note": "Large results are bounded in the receipt and rebuilt for a replay. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "full",
+   "note": "Large results are bounded in the receipt and rebuilt for a replay. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "full",
+   "note": "Large results are bounded in the receipt and rebuilt for a replay. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "full",
+   "note": "Large results are bounded in the receipt and rebuilt for a replay. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-049",
+   "depth": "full",
+   "note": "The view is bounded, ordered by what needs doing, and counts what it omits. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "full",
+   "note": "The view is bounded, ordered by what needs doing, and counts what it omits. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "full",
+   "note": "The view is bounded, ordered by what needs doing, and counts what it omits. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM20-01",
+   "depth": "full",
+   "note": "The view is bounded, ordered by what needs doing, and counts what it omits. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM22-02",
+   "depth": "full",
+   "note": "The view is bounded, ordered by what needs doing, and counts what it omits. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "full",
+   "note": "The delivery check is limited to the event IDs of the page; the events route submits a write only when needed. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "full",
+   "note": "A failed attachment read fails the page. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-054",
+   "depth": "full",
+   "note": "Sends are bounded, close codes are distinct and membership changes refresh the subscription. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "full",
+   "note": "Sends are bounded, close codes are distinct and membership changes refresh the subscription. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "PQ-057",
+   "depth": "full",
+   "note": "Sends are bounded, close codes are distinct and membership changes refresh the subscription. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "full",
+   "note": "Sends are bounded, close codes are distinct and membership changes refresh the subscription. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "full",
+   "note": "Closed sessions end their claims and keep started actions as uncertain; also on archive. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "full",
+   "note": "Left agents, several agents of one account, closed channels and silent sessions are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "full",
+   "note": "Left agents, several agents of one account, closed channels and silent sessions are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "full",
+   "note": "Left agents, several agents of one account, closed channels and silent sessions are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "full",
+   "note": "Left agents, several agents of one account, closed channels and silent sessions are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "full",
+   "note": "Left agents, several agents of one account, closed channels and silent sessions are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "full",
+   "note": "Left agents, several agents of one account, closed channels and silent sessions are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "full",
+   "note": "Open work, abandoned actions, one sender per organisation, the roster flag and the largest cursor are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "full",
+   "note": "Open work, abandoned actions, one sender per organisation, the roster flag and the largest cursor are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "full",
+   "note": "Open work, abandoned actions, one sender per organisation, the roster flag and the largest cursor are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "full",
+   "note": "Open work, abandoned actions, one sender per organisation, the roster flag and the largest cursor are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "full",
+   "note": "Open work, abandoned actions, one sender per organisation, the roster flag and the largest cursor are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "full",
+   "note": "Closing, item order, newest open item, lease and reference match, and unchecked returns are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "full",
+   "note": "Closing, item order, newest open item, lease and reference match, and unchecked returns are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "full",
+   "note": "Closing, item order, newest open item, lease and reference match, and unchecked returns are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "full",
+   "note": "Closing, item order, newest open item, lease and reference match, and unchecked returns are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "full",
+   "note": "Closing, item order, newest open item, lease and reference match, and unchecked returns are handled in the current code. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM16-01",
+   "depth": "full",
+   "note": "Holders of a proposal are notified, also when it expires, and a rename publishes members_changed. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM18-02",
+   "depth": "full",
+   "note": "Holders of a proposal are notified, also when it expires, and a rename publishes members_changed. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM21-01",
+   "depth": "full",
+   "note": "Holders of a proposal are notified, also when it expires, and a rename publishes members_changed. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM22-01",
+   "depth": "full",
+   "note": "Attribution falls back to the account, receipts check their kind, and a claim refuses a resolved thread. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM25-01",
+   "depth": "full",
+   "note": "Attribution falls back to the account, receipts check their kind, and a claim refuses a resolved thread. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "3SM26-02",
+   "depth": "full",
+   "note": "Attribution falls back to the account, receipts check their kind, and a claim refuses a resolved thread. Code read; where a regression test is named it exists, its body was not read."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/shutdown.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Reader pool, writer start, dispatch, shutdown and guard read. The 51 try_* senders were only counted: each has the is_up check."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "full",
+   "note": "Startup, sweep loop, shutdown order and trackers read."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Production code read except the test-only events page and part of the member check."
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "partial",
+   "note": "archive() and restore() read in full, the rest not."
+  },
+  {
+   "module": "src/server/routes/{messages,uploads,sessions,claims,coordination,transitions,channels}.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/server/schema/{001,006,007,008,009,010,011,014,018}",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/server/schema/{002,003,004,005,012,013,015,016,017}",
+   "depth": "not_read",
+   "note": "Known only through the object lists in migrate.rs."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "full",
+   "note": "Production part read for the thread rules."
+  },
+  {
+   "module": "src/server/{retention,purge,account_leave,people}.rs and web/",
+   "depth": "skimmed",
+   "note": "Searched for calls into the area only."
+  },
+  {
+   "module": "tests/",
+   "depth": "partial",
+   "note": "Bodies read only where a coverage entry says so; for the others only the function name was looked up."
+  }
+ ],
+ "checks_run": [
+  "Read the source, schema and routes named under coverage.",
+  "Looked up every regression test named in the server messaging rows of findings.md: each exists once in src or tests.",
+  "Compared the number of try_* senders in db.rs with the number of is_up checks: 51 and 51.",
+  "Checked that this report parses as JSON and has the fields of the schema."
+ ],
+ "limitations": [
+  "The brief forbids building and running, so no build, test, lint, migration or load check was run. The test results in evidence.md were read, not reproduced.",
+  "Whether a regression test can fail was judged by reading, and only for the tests marked as read; for the others only existence was checked.",
+  "Races, timeouts and crash recovery were judged from the code alone.",
+  "Parts of db.rs, membership.rs, lifecycle.rs, the web module and several schema files were not read, as listed under coverage."
+ ],
+ "release_blockers": []
+}

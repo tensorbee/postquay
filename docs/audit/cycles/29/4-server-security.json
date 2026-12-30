@@ -1,0 +1,71 @@
+{
+  "summary": "Static review of server identity, authorisation, retention and deletion, and the browser sign-in and message code. The four fixes still awaiting review (4SS23-001, 4SS25-001, 4SS28-001, 4SS28-002) are in place, and their tests would fail without them. One small defect remains, of the same kind as 4SS15-001 and 4SS21-001: a `postquay web` link that waits in the writer queue behind a sign-out is still made. No release blocker was found in this area.",
+  "findings": [
+    {
+      "id": "4SS29-001",
+      "title": "A web link that waited behind the computer's sign-out is still made and opens a browser session",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "category": "identity and authorisation",
+      "location": "src/server/web/sessions.rs:965-991 (create_link); src/server/http.rs:936-958 (web_link); src/server/auth/tokens.rs:448-467 (logout)",
+      "evidence": "The access token is checked by the extractor on a reader. web_link then reads the address and queues create_link on the writer. create_link checks only is_script_device before it inserts the web_links row; it does not look at the token row (context.token_hash is available), the grant or the membership again. logout revokes the refresh credentials, access tokens and web_sessions of the device and deletes its web_links, but deliberately leaves the device grant active. redeem_link checks only the code and its expiry, and lookup_hash checks the device, grant and membership, all of which are still good after a sign-out. A link inserted after logout is therefore accepted. Disconnecting the computer, disabling the person and refresh reuse all change the grant or membership, so lookup_hash refuses the session in those cases. Connecting the same computer again (tokens::forget_device_credentials, called at src/server/people.rs:622) ends the old credentials the same way and leaves the grant active, so it has the same gap.",
+      "reproduction": "By reading, not run: 1. A program holding the computer's access token sends the web-link request; the extractor accepts the token. 2. Before its job runs, the logout job for the same device commits. 3. create_link runs next and inserts a link. 4. Within 60 seconds POST /web/api/link with that code opens a session. As a unit test: connect a device, build its AuthContext, call tokens::logout with its refresh secret, then create_link, redeem_link and lookup; all three succeed today.",
+      "root_cause": "The writer relies on the check made when the request arrived. The rule added for 4SS15-001, 4SS20-002, 4SS21-001 and 4SS22-001 (check again in the same transaction) was not applied to this route.",
+      "impact": "Whoever holds the access token and asks at the moment of sign-out can keep a view-only browser session for up to 12 hours, reading the person's channels. This contradicts 'Signing a computer out also closes the browser that postquay web opened from it' in docs/hld/17-keys-and-web-app.md. The window is only the time a request waits in the queue, and the session cannot change or approve anything.",
+      "recommendation": "Do create_link in one immediate transaction that first requires the access token row of context.token_hash to be unrevoked and unexpired, and calls require_active_member. Refuse with invalid_token otherwise.",
+      "tradeoffs": "One or two indexed reads more for a rare request. The existing unit test builds a context without a token hash and would need a real one.",
+      "effort": "small",
+      "regression_risk": "low",
+      "verification": "Add a test that signs the computer out between building the context and create_link and expects a refusal and no web_links row. Keep a_link_from_the_command_line_opens_a_view_only_session_once passing."
+    }
+  ],
+  "strengths": [
+    "Tenant isolation is uniform: the organisation comes from the credential, and foreign or unknown channels, uploads and jobs give the same 404.",
+    "Deletions bind the actor, channel, generation, revision, high-water mark, candidate digest, typed phrase and a person's approval, and each trim batch checks the operator and the candidates again.",
+    "The web app renders message text only as React text nodes; no dangerouslySetInnerHTML or innerHTML was found in web/src. Attachments are sent as downloads with nosniff and a filtered name.",
+    "The application log records method, route template, status and latency only, and the Caddy template deletes the URI and headers from its logs."
+  ],
+  "coverage": [
+    {"module": "4SS23-001", "depth": "full", "note": "purge::step returns Held for requested, revoking, draining, inventory and deleting, also for a failed job resuming there. The unit test covers four held cases (requested, draining, deleting, failed resuming at deleting), two that must go on, and the resume after the hold; the process test sets the hold during draining. Both would fail without the check."},
+    {"module": "4SS25-001", "depth": "full", "note": "retention::devices uses lifecycle::computers, which leaves out platform web. The preview test in tests/server_retention.rs adds a browser with an active grant and still expects two entries."},
+    {"module": "4SS28-001", "depth": "full", "note": "agents::assign leaves out platform web when it picks the device. The test first makes the target's device a browser and expects NoEligibleDevice."},
+    {"module": "4SS28-002", "depth": "full", "note": "limiter::address takes the last entry of the last X-Forwarded-For line, and only from a loopback peer. The test covers joined and separate lines."},
+    {"module": "4SS24-001", "depth": "full", "note": "sweep_plan and remove_unrecorded_blobs leave a channel alone until its purge job is completed. docs/retention.md states the behaviour of a trim under a hold."},
+    {"module": "4SS26-001", "depth": "partial", "note": "parse_exchange refuses the platform web; code read, test not read."},
+    {"module": "4SS23-002", "depth": "partial", "note": "config::parse refuses periods above 100 years; code read, test not read."},
+    {"module": "4SS19-001", "depth": "partial", "note": "fail_trim_job marks pending items skipped on operator_revoked; code read, test not read."},
+    {"module": "4SS20-001", "depth": "partial", "note": "record_policy_job_outcome requires the same job and a grant no newer than the job; code read, test not read."},
+    {"module": "4SS20-002", "depth": "partial", "note": "require_active_member checks the device and grant in the transaction; code read, test not read."},
+    {"module": "4SS21-001", "depth": "partial", "note": "goes_on is called inside the transactions for browser changes; code read, test not read. The bearer route for web links lacks an equivalent, see 4SS29-001."},
+    {"module": "4SS22-001", "depth": "partial", "note": "The same check is in remove_person; code read, test not read."},
+    {"module": "4SS15-001", "depth": "partial", "note": "still_recent is read in the transaction for links, keys and changes of rights; code read, test not read."},
+    {"module": "4SS18-001", "depth": "partial", "note": "forget_device_credentials runs when a computer connects again; code read, test not read."},
+    {"module": "4SS13-001", "depth": "partial", "note": "Readers answer settled refresh, logout, invite and key requests before the writer; code read, test not read."},
+    {"module": "4SS12-001", "depth": "partial", "note": "sweep_plan takes from an archive only blobs whose uploads all belong to retired messages; code read, test not read."},
+    {"module": "4SS27-001", "depth": "partial", "note": "The server configuration and join script use client::validate_origin; the function itself and its test were not read."},
+    {"module": "4SS16-001", "depth": "full", "note": "Documented under Limits in docs/hld/17-keys-and-web-app.md with what to check afterwards. The reason holds."},
+    {"module": "src/server/auth, src/server/web", "depth": "full", "note": "Non-test code read: tokens, extractor, sessions, passkeys, passwords, API and page serving."},
+    {"module": "src/server/people.rs, tenancy.rs, membership.rs, invitations.rs, approvals.rs, limiter.rs", "depth": "full", "note": "Non-test code read."},
+    {"module": "src/server/lifecycle.rs, purge.rs, retention.rs", "depth": "full", "note": "Non-test code read, including workers and the policy scheduler. Of the tests, only those named above."},
+    {"module": "src/server/http.rs, config.rs, account_leave.rs, agents.rs (assign)", "depth": "full", "note": "Non-test code read; of agents.rs only the assign path and its first test."},
+    {"module": "src/server/error.rs", "depth": "skimmed", "note": "Searched for status mapping and formatted text only."},
+    {"module": "src/server/routes", "depth": "partial", "note": "Read admin, invitations, org, retention, lifecycle, sessions, channels and most of uploads. Not read: claims, coordination, transitions, messages."},
+    {"module": "src/server/uploads.rs, sync.rs, stream.rs, sessions.rs, messages.rs, mod.rs, fs.rs, check.rs", "depth": "partial", "note": "Followed for authorisation, visibility, file paths, sweeps and resource limits."},
+    {"module": "web/src", "depth": "partial", "note": "Read the pages, lib/api, session, live, router, threads, passkeys, approvals and the sign-in components. Not read: layout and basic UI components, tests, the built files in web/dist."},
+    {"module": "deploy, packaging, dependencies", "depth": "partial", "note": "Read the Caddyfile, service unit, firewall, configuration template, provision.sh, deny.toml and Cargo.toml. install.sh was read in part. All 376 external crates name the crates.io index as source and no npm entry resolves outside registry.npmjs.org. Versions were not checked against advisories."},
+    {"module": "docs", "depth": "partial", "note": "Read docs/hld/17-keys-and-web-app.md in full and the legal-hold passages of retention.md and removal.md. docs/release and the rest of docs/system.md were not read."}
+  ],
+  "checks_run": [
+    "Static reading and text search of the exported tree only.",
+    "Parsed this report as JSON and compared its fields with schema.json."
+  ],
+  "limitations": [
+    "Nothing was built, run or tested, as the brief requires. Statements that a test would fail without its fix come from reading it.",
+    "The finding was traced in code and not reproduced on a running server.",
+    "Earlier findings of this area that are not listed in coverage were not individually checked again.",
+    "One git log command was included by mistake in an early directory listing, although the brief forbids git. It printed nothing.",
+    "The shell tool saved some long outputs to its own results folder outside the reviewed directory."
+  ],
+  "release_blockers": []
+}

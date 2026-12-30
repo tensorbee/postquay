@@ -1,0 +1,253 @@
+{
+ "summary": "The three fixes of the last cycles in this area hold where they were made. SC25-001 is incomplete: the same kind of foreign refusal on a token renewal still ends the sign-in (SC26-001). A related fault is new: a 404 that Postquay did not write stops a channel as if the person had been removed (SC26-002). Both are P3, need an unusual answer from something in front of the server, and lose no message. Nothing else in ordering, delivery, queueing, uploads or recovery needs a change.",
+ "findings": [
+  {
+   "id": "SC26-001",
+   "title": "A 401 or 403 without a Postquay error code on a token renewal still signs the computer out for good (SC25-001 is fixed for the live connection only)",
+   "category": "reliability and recovery",
+   "location": "src/workers.rs: refresh (the `401 | 403` arm, about lines 2975-2982) and refused_twice; src/profiles.rs: ended_by_server",
+   "evidence": "`remote_failure` returns `InvalidResponse` for a 401 or 403 whose body has no `error.code`. The `401 | 403` arm of `refresh` passes on only `Unavailable` and `GrantRevoked`; `_ => Err(WorkerFailure::ReauthRequired)` catches the rest. `status_for` makes that `ReauthRequired { error: \"invalid_token\" }`, `mark_profile_reauth` writes it to the journal and pauses the channels, and `ended_by_server` counts `invalid_token` as ended by the server, so a restart does not try again. src/client/http.rs `read_body_with_limit` returns `Null` for an empty body and accepts any JSON, so both get this far. An HTML page does not: it fails to parse and becomes `Unavailable`. The fix of SC25-001 (`names_an_error` in src/client/ws.rs) is used only for the WebSocket upgrade.",
+   "reproduction": "By reading, not run. 1. A signed-in computer runs a channel. 2. A proxy or gateway in front of the server starts to refuse this computer's address with 403 and an empty body, or with JSON such as {\"message\":\"Forbidden\"}, for example because a VPN is off. 3. The access token runs out and the worker posts to /v1/auth/refresh. 4. The profile becomes `reauth_required`. 5. The refusal ends. The stored secret was never used and is still valid, but nothing tries it again, also not after a restart of the daemon.",
+   "root_cause": "The renewal treats the status alone as the server's verdict on the sign-in. Whether Postquay wrote the answer is checked in one of the two places that need it.",
+   "impact": "A short refusal by something between the computer and the server stops all channels of the profile until a person signs in again. Agents that work unattended receive nothing meanwhile. No message is lost: queued ones wait for the next sign-in.",
+   "recommendation": "In `refresh`, end the sign-in only when the answer names a Postquay code. Map `InvalidResponse` to `Unavailable` there, so that it is tried again with the usual pauses. Decide the same for `refused_twice`, where a codeless 401 follows a renewal that worked.",
+   "tradeoffs": "If a server ever refused a renewal without a code, the profile would show as offline and keep trying instead of asking for a sign-in. The server's own refusals carry codes.",
+   "verification": "A unit test of `refresh` with a stored secret and the answers 403 with an empty body, 403 with JSON without `error.code`, and 401 with `invalid_token`. The first two must give `Unavailable` and leave the secret, the third `ReauthRequired`. The first two fail with the present code.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "SC26-002",
+   "title": "A 404 that Postquay did not write makes the daemon stop a channel as if the person had been removed",
+   "category": "reliability and recovery",
+   "location": "src/service.rs: apply_tombstone (the `404` arm, about line 20157), reached from apply_events_page (about line 20342) and apply_snapshot_page (about line 20483); src/workers.rs: fetch_tombstone",
+   "evidence": "`fetch_tombstone` hands every status to the service. The `404` arm of `apply_tombstone` never looks at `page.body`: it calls `hold_channel_drafts(.., \"membership_revoked\")`, cancels wakes and their launchers, sets `desired_state = 'stopped'` and calls `mark_purge_held`. An events page with status 404 calls `require_purge_check` whatever its body says, so the same foreign answer first causes the question and then answers it. An empty body arrives as `null` and JSON without `error.code` as it is; only text that is not JSON is stopped earlier, as `Unavailable`. Elsewhere such an answer decides nothing: `remote_failure` makes it `InvalidResponse`, which `is_passing` tries again. The existing test `a_tombstone_only_proves_a_purge_and_a_404_holds_replay` uses only a body with the code `not_found`.",
+   "reproduction": "By reading, not run. 1. A channel runs and its access token is still good. 2. The gateway in front of the server loses its route for a moment, as during a reload, and answers 404 with an empty body or with JSON such as {\"message\":\"no Route matched with those values\"}. 3. A poll of the events gets that 404 and asks for the tombstone. 4. That gets the same 404. 5. The channel is stopped as `membership_revoked`. When the route is back, the channel stays stopped.",
+   "root_cause": "The uniform 404 of the server is recognised by its status and not by its code `not_found`.",
+   "impact": "All running channels of the profile can stop within one such interruption, their waiting messages become held drafts, and agents started for them are ended. Somebody has to list the channels, start each again and send the held drafts again. Nothing is deleted.",
+   "recommendation": "Treat a 404 as `membership_revoked` only when the body has `error.code` = `not_found`. Any other 404 takes the inconclusive arm, which asks again after 30 seconds and keeps replay closed.",
+   "tradeoffs": "A person who was removed is told a little later if a proxy replaces the body of the server's 404. Replay stays closed meanwhile, so nothing is sent.",
+   "verification": "Extend `a_tombstone_only_proves_a_purge_and_a_404_holds_replay` with a 404 whose body is `null` and one whose JSON has no code. Both must return `inconclusive`, leave `desired_state` at `running` and keep the channel in `purge_due`. Both fail with the present code.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Only the service thread writes the journal, and a page that was planned against a repaired cursor is discarded.",
+  "A send whose outcome is unknown is settled by its receipt and never by guessing.",
+  "Replay stays closed until the tombstone and the removals of a channel were answered.",
+  "Uploads and publishes already treat answers without a code as passing."
+ ],
+ "coverage": [
+  {
+   "module": "SC25-001",
+   "depth": "full",
+   "note": "Incomplete. The WebSocket upgrade is right: a 403 without a code is a broken connection and polling goes on; the test covers empty, HTML and own bodies and would fail without the check. The token renewal has the same fault: SC26-001."
+  },
+  {
+   "module": "SC25-002",
+   "depth": "full",
+   "note": "Cause gone: the query in src/snapshot.rs uses the own agents first, as sync::first_visible does. The test stores a colleague with 1 and the own agent with 500, so it can fail. No other place in the area computes the value for itself."
+  },
+  {
+   "module": "SC24-001",
+   "depth": "full",
+   "note": "Cause gone: rehydrate_thread counts only stored messages and refuses with content_unavailable. The test checks both the refusal and the count for a whole conversation."
+  },
+  {
+   "module": "SC22-001",
+   "depth": "partial",
+   "note": "quarantine_rows copies may_have_arrived for queued and held rows and sets it for uncertain ones. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC17-001",
+   "depth": "partial",
+   "note": "reserve_upload opens a new session once; a closed session during a transfer is tried again. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC18-002",
+   "depth": "partial",
+   "note": "record_arrival skips what was retired. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC16-001",
+   "depth": "partial",
+   "note": "Stream events carry the number of the sign-in, and drain_worker_events drops those of an older one. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC15-001",
+   "depth": "partial",
+   "note": "first_visible decides in sync, quarantine and cache removal. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC13-002",
+   "depth": "partial",
+   "note": "follow_rename read; it is applied with the page. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC12-001",
+   "depth": "partial",
+   "note": "follow_departure and follow_assignment read; applied with the page. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC11-002 and SC17-002",
+   "depth": "partial",
+   "note": "The Blocked handling in the worker was read and is as described. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC10-001",
+   "depth": "partial",
+   "note": "cache.renewed tells a token renewed by this thread from one of another thread. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC10-002",
+   "depth": "partial",
+   "note": "The counters start again when bytes arrive. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC10-003",
+   "depth": "partial",
+   "note": "An overdue job is answered. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC9-002",
+   "depth": "partial",
+   "note": "Without own_agents in the page the step is skipped. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC9-003",
+   "depth": "partial",
+   "note": "follow_owners read. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC9-004",
+   "depth": "partial",
+   "note": "is_undone read. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC6-001",
+   "depth": "partial",
+   "note": "A failed fetch is asked for again through retry_fetch in every arm of the Sync result. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC6-005",
+   "depth": "partial",
+   "note": "IPv6 brackets are handled. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC5-004 and SC4-002",
+   "depth": "partial",
+   "note": "refused_twice, and 5xx and 429 as a broken link, read. The codeless answers of a renewal are SC26-001. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "partial",
+   "note": "The limits of a queue pass are there. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC3-002 and SC2-002",
+   "depth": "partial",
+   "note": "Access to the store runs under while_current; logout stops the worker before it deletes the secret. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC3-006",
+   "depth": "partial",
+   "note": "The starting lock and renew_session read. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC3-009",
+   "depth": "partial",
+   "note": "note_ready read; a reconnect owes one fetch. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SYNC-002, SYNC-007 and SYNC-013",
+   "depth": "partial",
+   "note": "The fixes were seen in the worker and in sync. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SYNC-014",
+   "depth": "partial",
+   "note": "A page that cannot be read schedules another try after 30 seconds, for tombstones and for removals. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "PQ-004, PQ-017, PQ-022 and PQ-024",
+   "depth": "partial",
+   "note": "The fixes were seen in the code. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "CLI23-001",
+   "depth": "partial",
+   "note": "refusal keeps the status of an error page for the statuses in from_a_proxy. Production code read; its test was not judged in this cycle."
+  },
+  {
+   "module": "SC2 to SC20, the other rows; SYNC-003 to SYNC-012, the other rows; PQ-005, PQ-006, PQ-018, PQ-041; LC24-02; LC25-01",
+   "depth": "skimmed",
+   "note": "The code these rows concern was read with the area and showed no return of the faults, but they were not checked one by one."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Production code read in full; of the tests only those on refused sign-ins."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Production code read in full; of the tests those for SC24-001, first_visible and the regressions."
+  },
+  {
+   "module": "src/client/",
+   "depth": "partial",
+   "note": "ws.rs, http.rs, mod.rs and credential.rs production code read in full; tests of credential.rs and the proxy test of ws.rs read."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "partial",
+   "note": "Production code read in full; tests not read."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "partial",
+   "note": "Production code read in full; of the tests only that for SC25-002."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Production code read in full; tests not read."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "Production code read in full; tests not read."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "full",
+   "note": "Read with its tests."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: the daemon loop, uploads and downloads, application of all worker results, sync scheduling, purge and removal checks, queue passes. Command parsing and local commands were not read."
+  }
+ ],
+ "checks_run": [
+  "Read the brief, the schema, review-context/findings.md and evidence.md",
+  "Read the production code listed under coverage",
+  "Read the regression tests for SC24-001, SC25-001, SC25-002 and the test of the tombstone answers",
+  "Searched the code for uses of the 401, 403 and 404 answers, first_visible and the lifecycle changes",
+  "Checked that this report parses and has the required fields"
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires; both findings come from reading the code.",
+  "The gateway answers in the reproductions are examples; no real gateway was tried.",
+  "review-context/changes.diff was not read.",
+  "Most tests in the area were not read, and earlier rows marked partial or skimmed were not proven one by one."
+ ],
+ "release_blockers": []
+}

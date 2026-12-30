@@ -1,0 +1,66 @@
+{
+ "summary": "The server, exit, web, sync, operational and backup tests, tests/support and the web app's own tests are sound: they drive the real binary, check the refusal code as well as the status, and check the stored rows after a refusal. The fixes of cycle 22 in this part are in place. One small point remains: a test that runs on every desktop starts the real service with a signed-in profile and so asks the real credential store of the person who runs it, although its header says that no credential store is involved.",
+ "findings": [
+  {
+   "id": "TESTA23-01",
+   "title": "A sync test asks the real login keychain of whoever runs the tests",
+   "category": "tests",
+   "location": "tests/sync.rs:193 (`sync_status_and_repair_preserve_receipts_across_a_restart`), seed at tests/sync.rs:103-120; src/service.rs:271 and 350; src/profiles.rs:322-353",
+   "evidence": "The test is not limited to Linux and does not enter the disposable Secret Service that the other tests of the file use. `seed` writes a profile with desired_state 'signed_in' and credential_ref 'postquay/synthetic'. The test then runs `postquay service start` twice on that journal with only POSTQUAY_HOME replaced. `run_daemon` gets `KeyringStore`, and `ProfileRuntime::restore` calls `store.status()` (a lookup of `__postquay_status_probe`) and then `store.load(\"postquay/synthetic\")` for every signed-in row. `KeyringStore` has no test override, so both lookups go to the person's login keychain on macOS or their Secret Service on a Linux desktop. The file header says that no credential is contacted. docs/native-macos.md says of its own checks never to read a real keyring, and tests/credential_store.rs says that the automated suite never touches the developer keyring. The same seed is in tests/tui.rs:1667 and tests/tui_retention.rs:133; those files belong to the other part of this review and I read only the seed there, not how their service is started.",
+   "reproduction": "By reading, not run: on a Mac, run `cargo test --test sync sync_status_and_repair`. Each start after `seed` performs the two lookups above under the service name of the product. With a locked keychain the system may ask the person to unlock it, and the start then waits on that answer, while `wait_ready` gives up after 60 seconds.",
+   "root_cause": "The test counts on the secret being missing, but the service must ask the real store to find that out.",
+   "impact": "No secret is read, changed or deleted: the names asked for are synthetic. But the suite breaks its own stated rule, may show an unlock prompt, and the profile state inside the test (locked or sign-in needed) depends on the computer.",
+   "recommendation": "Do not let this test reach a real store. On Linux, run it in the disposable Secret Service like the rest of the file, or give the service a session bus address that leads nowhere. On macOS, seed the profile as signed out if the two commands under test allow it; otherwise limit the test to Linux. If the read-only lookup is accepted on purpose, correct the header of tests/sync.rs and the sentence in tests/credential_store.rs. Check the two TUI files for the same.",
+   "tradeoffs": "Limiting it to Linux loses the only macOS run of `sync status` and `sync repair` in this file. Correcting the comments costs nothing but keeps the lookup.",
+   "verification": "Start the service of this test with a store that records its calls, or on Linux with DBUS_SESSION_BUS_ADDRESS set to a path that does not exist, and see that the test still passes and that no call reaches a real store.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Refusals are checked by error code and by the stored rows after them, so a refusal that still writes would be noticed.",
+  "Lost answers are really lost: a proxy cuts the connection after the server committed, and the test then recovers through the receipt.",
+  "The transfer test compares whole tables (sessions, devices, grants, credentials, tokens, uploads, blobs, accounts) before and after.",
+  "The S08 exit test follows one deletion through two devices, a held reply, a backup from before it and a restore.",
+  "Tests that sign in run in a disposable Secret Service with their own HOME, and CI on Linux fails when that is missing.",
+  "The search for secrets reads the database's write-ahead log too."
+ ],
+ "coverage": [
+  {"module": "TEST-01", "depth": "partial", "note": "The web tests with axe exist, and the CI job `web` runs them and compares the committed build. I did not check scripts/verify.py itself."},
+  {"module": "TESTA22-01", "depth": "full", "note": "Fixed. The four tests start both sides behind a Barrier and accept either winner: server_claims.rs, server_coordination.rs, server_leave.rs, server_purge.rs. Other races (server_membership.rs, server_tenancy.rs, server_transfers.rs) start two threads one after the other without a barrier and also accept either winner; not reported."},
+  {"module": "TESTA22-02", "depth": "full", "note": "Fixed in server_sync.rs: counts are compared before repeats are removed, in both loops."},
+  {"module": "TESTA22-03", "depth": "full", "note": "Fixed in server_stream.rs: any text before the close fails the test."},
+  {"module": "TESTA22-04", "depth": "full", "note": "Fixed in web.rs: the log is read after the stop, must not be empty, and is searched."},
+  {"module": "TESTA22-05", "depth": "full", "note": "Fixed in server_uploads.rs: the owner gets the real file first, then the other organisation gets 404 on it and on the upload routes, and the upload is unchanged."},
+  {"module": "TESTB22-001", "depth": "partial", "note": "tests/support/leak.rs reads the write-ahead log. Its callers outside this part were not read."},
+  {"module": "TESTB22-002", "depth": "full", "note": "Fixed: tests/support/skip.rs fails when POSTQUAY_REQUIRE_SECRET_SERVICE is set, and preview.yml sets it on Linux."},
+  {"module": "TESTB22-003 to TESTB22-006", "depth": "not_read", "note": "They belong to the other tests part."},
+  {"module": "tests/support", "depth": "full", "note": "All eight files."},
+  {"module": "web/src/**/*.test.*", "depth": "full", "note": "Five files in lib and pages.test.tsx."},
+  {"module": "tests/web.rs, tests/operational_drills.rs, tests/exit_s10.rs, tests/exit_s11.rs", "depth": "full", "note": "Read in full. Install and uninstall at login only write files and print commands: src/supervisor.rs never runs launchctl or systemctl."},
+  {"module": "tests/sync.rs", "depth": "full", "note": "Read in full; see TESTA23-01."},
+  {"module": "tests/server.rs, server_messages.rs, server_stream.rs, server_sync.rs", "depth": "full", "note": "Read except for some opening helper lines. In server_messages.rs the check of delivered notices would also pass on empty lists; server_coordination.rs checks that the rows exist, so it is not reported."},
+  {"module": "tests/exit_s07.rs, exit_s08.rs, exit_s09.rs", "depth": "partial", "note": "All tests read; the opening helpers (about 60, 145 and 205 lines) not."},
+  {"module": "tests/server_tenancy.rs, server_retention.rs, server_trim.rs, server_account_leave.rs, server_claims.rs, server_membership.rs", "depth": "partial", "note": "All tests read; the opening helpers (60 to 200 lines) not."},
+  {"module": "tests/server_coordination.rs, server_leave.rs, server_lifecycle.rs, server_transitions.rs, server_transfers.rs", "depth": "partial", "note": "All tests read; the opening helpers (180 to 640 lines) not."},
+  {"module": "tests/server_deletions.rs, server_uploads.rs, server_purge.rs, backup.rs", "depth": "partial", "note": "Read from lines 180, 195, 380 and 150 on. In backup.rs the last step for a non-empty target stops at the missing manifest; a unit test in src/backup.rs holds that refusal, so it is not reported."},
+  {"module": "src (product code)", "depth": "skimmed", "note": "Followed only from the tests: parts of server/coordination.rs, threads.rs, client/credential.rs, profiles.rs (restore), service.rs (start), workers.rs (refresh), supervisor.rs, server/retention.rs (file deletion)."},
+  {"module": "remaining tests", "depth": "not_read", "note": "Read by others; only searched for the profile seed and for port reservation."}
+ ],
+ "checks_run": [
+  "Read and searched the files named under coverage with sed, grep and awk.",
+  "Searched the tests for checks that pass on empty lists, fixed waits, reserved ports, threads and barriers.",
+  "Followed the start of the service from tests/sync.rs to the credential store.",
+  "Checked that this report parses as JSON and has the fields of the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires: no test, no product, no network, no git. The finding rests on reading.",
+  "Whether a test would fail without the behaviour it guards was judged from the code, not tried.",
+  "Several tests reserve a free port, release it and bind it later. Another process could take it in between; that would fail loudly, and I did not measure how often it could happen.",
+  "Opening helpers of many files were not read, as listed under coverage."
+ ],
+ "release_blockers": []
+}

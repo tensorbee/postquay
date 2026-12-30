@@ -1,0 +1,121 @@
+{
+  "summary": "Round 43 independent read-only audit of Postquay server messaging, sync, sessions, agents, claims, coordination, transitions, duties, uploads, roster, retention, lifecycle, purge, SQLite writer/reader architecture, schema migrations (v1-v23), and live streams (WebSocket + web SSE) at commit 6a1de57. Verified all Cycle 41-42 retention CAS fixes (4SS42-001, CLI42-001, 3SM41-001, 4SS41-001, ARCH41-001, 3SM41-002, ARCH41-002, ARCH40-001, ARCH40-002) and confirmed the ARCH42-001 rejection is valid. Reopening Cycle 42 finding ARCH42-002 with two confirmed P3 defects in src/server/purge.rs: (1) insert_inventory_batch uses InventoryPage::Rowid with ORDER BY rowid on 10 multi-row tables lacking a (channel_id, rowid) index (including high-cardinality blobs, uploads, coordinator_leases, transfer_proposals, transition_previews, and invitations), forcing O(N) full-channel index scans and TEMP B-TREE sorts on every 500-row writer transaction (O(N^2 / 500) total); and (2) purge deleting, verifying, and revoking still execute O(N)-per-transaction writer work via ORDER BY rowid DESC on messages without a (channel_id) index, SELECT COUNT(*) in remaining() after every 500-row batch purely for a > 0 check, triple-scanning message_retirements plus re-aggregating purge_inventory on every chunked verifying step, and unbounded single-transaction updates in revoke_all. No P0/P1/P2 defects or release blockers were found.",
+  "findings": [
+    {
+      "id": "3SM43-001",
+      "title": "ARCH42-002 incomplete: purge insert_inventory_batch executes O(N) scan + TEMP B-TREE sort per 500-row writer transaction on 10 Rowid-paged tables",
+      "category": "performance-and-writer-contention",
+      "location": "src/server/purge.rs:1060-1231",
+      "evidence": "INVENTORY_TABLES (src/server/purge.rs:1060-1155) assigns InventoryPage::Rowid to 10 multi-row tables—blobs, uploads, coordinator_leases, named_duties, transfer_proposals, transition_previews, override_audit, channel_memberships, invitations, and lifecycle_tickets. insert_inventory_batch executes `SELECT rowid, {item_expr} AS item_id, {size_expr} AS size_bytes FROM {table} WHERE channel_id = ?1 AND rowid > ?2 ORDER BY rowid LIMIT ?3` (src/server/purge.rs:1194-1204). None of these 10 tables has a single-column index on (channel_id) (which in SQLite implicitly orders by (channel_id, rowid)); only channel_agents received channel_agents_by_channel(channel_id) in src/server/schema/023_purge_channel_indexes.sql:3-4. Specifically: blobs has UNIQUE(channel_id, blob_id) (007_uploads.sql:61); uploads has uploads_by_channel(channel_id, state) and UNIQUE(channel_id, sender_agent_id, operation_id, manifest_index) (007_uploads.sql:48-52); coordinator_leases has PK(channel_id, lease_id) and (channel_id, state) (009_coordination.sql:52-57); named_duties, transfer_proposals, transition_previews, override_audit all have PK(channel_id, <id>) (010_transitions.sql:54,78,122,140); channel_memberships has PK(channel_id, agent_id) (004_membership.sql:66); invitations has invitations_by_channel(channel_id, state) (004_membership.sql:93); lifecycle_tickets has lifecycle_tickets_by_actor(channel_id, actor_account_id, created_at) (011_lifecycle.sql:62). Cycle 42 regression test cycle42_purge_inventory_and_retirements_are_chunked (src/server/purge.rs:5362-5576) only seeded events (which uses InventoryPage::IntKey on PK(channel_id, seq)) and never exercised Rowid tables or EXPLAIN QUERY PLAN.",
+      "reproduction": "1. Populate a channel with N rows (e.g. N = 20,000) in blobs, uploads, or transfer_proposals (all unbounded over channel lifetime). 2. Run `EXPLAIN QUERY PLAN SELECT rowid, blob_id AS item_id, size_bytes AS size_bytes FROM blobs WHERE channel_id = ?1 AND rowid > ?2 ORDER BY rowid LIMIT 500` (and the equivalent for uploads, coordinator_leases, transfer_proposals, transition_previews, override_audit, named_duties, channel_memberships, invitations, lifecycle_tickets). 3. Observe SQLite searches by `(channel_id=?)`, scans all N rows of the channel, and builds `USE TEMP B-TREE FOR ORDER BY` on every 500-row batch, executing ceil(N / 500) writer transactions of O(N) work each (O(N^2 / 500) total) instead of O(log N + 500).",
+      "root_cause": "Cycle 42 added keyset pagination to purge inventory in src/server/purge.rs:1027-1370 to bound per-transaction writer work (ARCH42-002), using IntKey/TextKey/PairTextInt/PairTextText for events, messages, message_receipts, message_attachments, and notice_receipts, but defaulted the remaining 10 multi-row tables to InventoryPage::Rowid without verifying that an index ordered by (channel_id, rowid) exists on those tables.",
+      "impact": "Purging a large or long-lived channel with many attachments (blobs/uploads), invitations, proposals, previews, or coordinator leases reintroduces O(N) scans and temporary B-tree sorts inside every single-writer BEGIN IMMEDIATE transaction during the inventory phase, multiplying total CPU/IO quadratically (O(N^2 / 500)) and stalling concurrent writes for all organisations on the single writer thread.",
+      "recommendation": "Replace InventoryPage::Rowid on all 10 multi-row tables with keyset cursors matching their existing indexes (no schema migration required): (1) extend InventoryPage::TextKey with `size_expr: &'static str` and use it for the 7 tables with existing (channel_id, <pk>) indexes: blobs (blob_id, size_bytes), coordinator_leases (lease_id, 0), named_duties (duty_id, 0), transfer_proposals (proposal_id, 0), transition_previews (preview_id, 0), override_audit (override_id, 0), and channel_memberships (agent_id, 0); (2) use a (state, rowid) keyset cursor on existing (channel_id, state) indexes (which implicitly order by (channel_id, state, rowid)) for uploads (item_expr = upload_id, size_expr = size_bytes) and invitations (item_expr = invite_id, size_expr = 0); (3) use a (actor_account_id, created_at, rowid) keyset cursor on lifecycle_tickets_by_actor for lifecycle_tickets (or add an index on (channel_id)). Keep InventoryPage::Rowid only for channels, channel_coordinators (at most 1 row), and channel_agents (which has channel_agents_by_channel(channel_id)).",
+      "tradeoffs": "Slightly expands the cursor variant logic in insert_inventory_batch (one additional keyset shape for uploads/invitations where the returned item_id differs from the leading index column `state`), with zero schema migration and zero runtime overhead on normal writes.",
+      "verification": "Add a unit test in src/server/purge.rs that runs `EXPLAIN QUERY PLAN` against every SQL query generated by INVENTORY_TABLES on a migrated database and asserts that none emits `SCAN` or `USE TEMP B-TREE FOR ORDER BY`, plus a functional test seeding > DELETE_BATCH rows in blobs and uploads confirming exact inventory counts and byte sums across multiple steps.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "3SM43-002",
+      "title": "Purge deleting, verifying, and revoking still execute O(N)-per-transaction writer work (O(N^2 / 500) total) on large channels",
+      "category": "performance-and-writer-contention",
+      "location": "src/server/purge.rs:885-1025,1388-1454,1558-1704",
+      "evidence": "Four distinct unbounded/quadratic writer queries remain in src/server/purge.rs: (1) delete_batch for messages (lines 1388-1393) runs `DELETE FROM messages WHERE rowid IN (SELECT rowid FROM messages WHERE channel_id = ?1 ORDER BY rowid DESC LIMIT 500)`, but messages only has PK(channel_id, message_id), UNIQUE(channel_id, message_id, thread_id) (006_messages.sql:33-34), and messages_by_thread(channel_id, thread_id) (013_retention.sql:82)—no index on (channel_id) (implicit (channel_id, rowid))—so every 500-row batch scans all remaining M messages and builds a TEMP B-TREE FOR ORDER BY (O(M^2 / 500) total). (2) advance_deleting (lines 1449-1454) calls remaining(transaction, table, &job.channel_id) (`SELECT COUNT(*) FROM {table} WHERE channel_id = ?1`, lines 1413-1425) after every 500-row batch solely to check `if left > 0`; SQLite scans every remaining index entry of the channel to compute COUNT(*), making every large table in DELETE_TABLES (events, messages, message_receipts, notice_receipts, message_attachments, uploads, blobs) scan O(N^2 / 500) entries across ceil(N / 500) writer transactions. (3) In verify() (lines 1558-1704), which Cycle 42 chunked into 500-row message_retirements deletions (ARCH42-002), every intermediate chunk re-runs count_live_rows (line 1558, which scans RETIREMENTS via DELETE_TABLES line 878), subtracts remaining(RETIREMENTS) a second time (line 1559), re-aggregates `SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM purge_inventory WHERE job_id = ?1` across the full job inventory (lines 1605-1610) even though report_text is discarded while retirements remain, and calls remaining(RETIREMENTS) a third time (line 1692) solely to check `> 0`. (4) revoke_all (lines 885-1025, called in one BEGIN IMMEDIATE transaction at step() line 1791) updates every historical row of uploads (`WHERE channel_id = ?1`), transition_previews (`WHERE channel_id = ?1`), lifecycle_tickets (`WHERE channel_id = ?1`), transfer_proposals, and override_audit without batching or filtering already-cancelled/expired/consumed rows.",
+      "reproduction": "1. Seed a channel with 100,000 events, 100,000 messages, and 100,000 message_retirements (or historical uploads). 2. Inspect `EXPLAIN QUERY PLAN SELECT rowid FROM messages WHERE channel_id = ?1 ORDER BY rowid DESC LIMIT 500`: SQLite scans all remaining messages via PK/messages_by_thread and uses `TEMP B-TREE FOR ORDER BY` on every batch (200 batches scanning ~10M entries). 3. Trace advance_deleting on events/messages: each of the 200 writer transactions executes `SELECT COUNT(*) FROM events WHERE channel_id = ?1`, scanning all remaining index entries (~10M entries per table). 4. Trace verify() across 200 message_retirements chunks: each chunk runs three full COUNT(*) scans of remaining message_retirements plus a full SUM scan of purge_inventory (hundreds of thousands of rows).",
+      "root_cause": "delete_batch assumed `ORDER BY rowid DESC LIMIT 500` avoids extra scans (comment at purge.rs:1386-1387) despite messages having no (channel_id, rowid) index; advance_deleting and verify reused remaining() (`COUNT(*)`) for boolean emptiness checks; verify() placed chunked RETIREMENTS deletion after uncached live-row and inventory-summary queries; and revoke_all was not chunked or filtered to active rows.",
+      "impact": "Even after ARCH42-002 chunked purge inventory and retirement cleanup, purging a large channel still performs O(N) scans inside each 500-row writer transaction (and O(N^2 / 500) total work across deleting and verifying, plus an unbounded revoking transaction), degrading throughput and causing periodic writer-lock stalls for other tenants on the single SQLite writer thread.",
+      "recommendation": "1. Add a lightweight index `CREATE INDEX messages_by_channel ON messages (channel_id);` (migration v24, validated in migrate.rs) so `WHERE channel_id = ?1 ORDER BY rowid DESC LIMIT 500` becomes an O(log M + 500) reverse index seek with zero temp B-tree. 2. Add `has_remaining(transaction, table, channel_id)` using `SELECT EXISTS(SELECT 1 FROM {table} WHERE channel_id = ?1)` (and `EXISTS(SELECT 1 FROM trim_items i JOIN trim_jobs j ON j.job_id = i.job_id WHERE j.channel_id = ?1)` for trim_items) and use it in advance_deleting and verify() instead of COUNT(*). 3. In verify(), exclude RETIREMENTS from count_live_rows (eliminating the double scan), skip count_live_rows and the purge_inventory aggregation once `tombstone_audit_id` is recorded in checkpoint_json until the final step when `!has_remaining(RETIREMENTS)` (or cache `inventory` counts in checkpoint_json). 4. In revoke_all, filter updates to active/non-null rows (e.g. `uploads WHERE channel_id = ?1 AND (state <> 'cancelled' OR blob_id IS NOT NULL)`, `transition_previews WHERE channel_id = ?1 AND consumed_at IS NULL`, `lifecycle_tickets WHERE channel_id = ?1 AND consumed_at IS NULL`) and chunk high-cardinality revocations (uploads, previews, proposals) by DELETE_BATCH.",
+      "tradeoffs": "Adding `messages_by_channel` adds one small index entry (channel_id + rowid) per message insert (~45 bytes) and increments SCHEMA_VERSION to 24; all other changes are pure query optimizations with no schema cost.",
+      "verification": "Add unit tests in src/server/purge.rs asserting: (1) `EXPLAIN QUERY PLAN` for `delete_batch(\"messages\")` uses `messages_by_channel` without `TEMP B-TREE FOR ORDER BY`; (2) `has_remaining` uses an index seek with `LIMIT 1`/EXISTS semantics; (3) chunked verify() with > DELETE_BATCH message_retirements writes the tombstone once, produces identical final report_json inventory counts/bytes, and completes with zero leftover rows; and (4) `revoke_all` leaves every active row revoked and FK override cycle broken on both small and > DELETE_BATCH datasets.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    }
+  ],
+  "strengths": [
+    "Single-writer SQLite WAL architecture (src/server/db.rs) enforces strict serialization (BEGIN IMMEDIATE, synchronous=FULL, foreign_keys=ON, busy_timeout=5s, WAL TRUNCATE checkpoint on shutdown) while isolating read-only WAL reader connections via PRAGMA query_only=ON.",
+    "Cycle 41-42 two-phase WAL-reader retention CAS (src/server/db.rs:696-698,1212-1269,1380-1406,1554 and src/server/retention.rs:896-935) is sound: WriterEpochGuard checks SQLite PRAGMA data_version inside BEGIN IMMEDIATE to catch out-of-process commits, bumps write_epoch on external changes, checks earliest_open_expiry for time-based proposal/preview expiration, computes devices fresh in preview_with_prepared, and falls back to a lossless SHA-256 ChannelStamp for direct-Connection callers.",
+    "Message publishing, threading, attribution, and idempotency (src/server/messages.rs, src/threads.rs, src/server/events.rs) maintain strong invariants: contiguous per-channel sequence numbers enforced by SQLite triggers, immutable attribution snapshots, shared server/local reply rules preventing requester self-answering or reassigned-holder resolution, and SHA-256 request digests for exact replay vs operation_conflict detection.",
+    "Coordination, claims, and transitions (src/server/claims.rs, src/server/coordination.rs, src/server/transitions.rs, src/server/duties.rs) enforce strictly monotonic non-reused fencing numbers, promote abandoned intent/started effects to uncertain before allowing re-claims or transfers, enforce two-sided consent and admin-only phrase-confirmed overrides, and cleanly end session-bound claims/leases on session close or agent reassignment.",
+    "Live event delivery (src/server/stream.rs and src/server/web/api.rs) handles slow consumers and revocation cleanly: per-account stream caps (8), bounded broadcast/mpsc channels, 15s send timeouts, immediate shutdown wakeup via watch channel, post-commit hint publication, and mandatory session/token re-authentication before emitting resync/reload on lagged consumers.",
+    "Attachment transport and cleanup (src/server/uploads.rs, src/server/routes/uploads.rs) protect against concurrent chunk corruption via in-memory RAII UploadLocks, enforce per-channel quotas and sliding expiry, verify SHA-256 + atomic rename + parent directory fsync before DB commit, re-check auth during Range downloads, and run two-phase hourly sweeps outside the writer lock while respecting active backup leases."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/db.rs",
+      "depth": "full",
+      "note": "Verified Writer::start, Readers pool, WAL/synchronous/foreign_keys/query_only PRAGMAs, WriteRequest dispatch, and Cycle 42 fix 4SS42-001/CLI42-001 (last_data_version init at lines 696-698, WriterEpochGuard passed for RetentionPreview/PolicyRun/TrimRequest at lines 1212-1226, 1255-1269, 1380-1406, write_epoch increment at line 1554), plus Cycle 1 PERF-03 (lines 577-646)."
+    },
+    {
+      "module": "src/server/migrate.rs and src/server/schema/001..023*.sql",
+      "depth": "full",
+      "note": "Verified SCHEMA_VERSION=23, transactional migrations, validate_objects (lines 690-770), Cycle 1 OPS-11 (lines 721-730), Cycle 40 ARCH40-001 (021_message_retirements_job_index.sql), Cycle 41 ARCH41-002 (022_uploads_channel_message_index.sql), Cycle 42 ARCH42-001 rejection (confirmed access_tokens_by_expiry and refresh_used_by_expiry exist in 018_transfer_index.sql:32-34 and are validated in migrate.rs:728-729), and Cycle 42 023_purge_channel_indexes.sql."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Audited approve, request, job_status, revoke_all, INVENTORY_TABLES, insert_inventory_batch, DELETE_TABLES, delete_batch, remaining, advance_deleting, verify, step, drain/files/scan/fail handlers, reconcile_channel_purge, reconcile_message_retired, worker, and Cycle 40-42 tests. Verified ARCH40-001 (lines 2261-2437) and ARCH41-002 (lines 2410-2425, 5325-5360). Reopened Cycle 42 ARCH42-002 via 3SM43-001 and 3SM43-002."
+    },
+    {
+      "module": "src/server/retention.rs and src/server/routes/retention.rs",
+      "depth": "full",
+      "note": "Audited preview, status, trim_request, trim_cancel, retire_thread, retire_batch, reclaimable_blobs, reclaim_batch, trim_step, worker, retirements_feed, policy_change/status/run/scheduler, and Cycle 41-42 tests. Verified fixed pending review items: 4SS42-001/CLI42-001 (WriterEpochGuard + PRAGMA data_version at lines 896-935, 8439-8600), 3SM41-001/4SS41-001/ARCH41-001 (write_epoch, earliest_open_expiry, lossless ChannelStamp, fresh devices at lines 584-935, 1120-1155, 8172-8437), 3SM41-002 (active_effects resolution IS NULL at lines 344-354, 8070-8170), ARCH40-001 (lines 2855-2960, 3289), and ARCH40-002 (two-phase WAL-reader prepare + CAS)."
+    },
+    {
+      "module": "src/server/messages.rs, src/server/routes/messages.rs, and src/threads.rs",
+      "depth": "full",
+      "note": "Audited message validation, thread loading, reply rule validation and recipient derivation, attachment publication, work_assignments creation, message_receipts idempotency, and receipt lookup. No defects found."
+    },
+    {
+      "module": "src/server/sync.rs, src/server/events.rs, and src/server/routes/channels.rs",
+      "depth": "full",
+      "note": "Audited event append, contiguous sequence enforcement, events_page, snapshot_page, visible_from_seq/retained_from_seq bounds, retired message placeholders, thread_id filtering (events_by_thread index), and notice delivery marking. No defects found."
+    },
+    {
+      "module": "src/server/stream.rs and src/server/web/{mod,api}.rs (live SSE)",
+      "depth": "full",
+      "note": "Audited StreamHub, OpenStream caps, WebSocket slow-consumer timeouts and re-auth loop, and /web/api/live SSE bounded mpsc channel, deliver() timeout/shutdown handling, and lagged session re-verification. No defects found."
+    },
+    {
+      "module": "src/server/sessions.rs, src/server/agents.rs, src/server/roster.rs, and src/server/routes/sessions.rs",
+      "depth": "full",
+      "note": "Audited session creation/heartbeat/close/end, device label patching, agent rename/assign (including claim/lease cleanup on close and reassignment), and roster views. No defects found."
+    },
+    {
+      "module": "src/server/claims.rs, src/server/coordination.rs, src/server/duties.rs, and src/server/routes/{claims,coordination}.rs",
+      "depth": "full",
+      "note": "Audited claim leasing, fencing counters, effect recording/promotion/resolution, coordinator role/lease/policy/notices, and named duties. No defects found."
+    },
+    {
+      "module": "src/server/transitions.rs, src/server/account_leave.rs, and src/server/routes/transitions.rs",
+      "depth": "full",
+      "note": "Audited transition previews, offer/request/accept/decline/cancel/leave apply paths, stateless UUIDv7 leave preview tokens, operator overrides, reconcile_required_for_work (verified events_work_transferred index in 018_transfer_index.sql:4-5 and payload UUID disjointness), read_state, and account_leave. No defects found."
+    },
+    {
+      "module": "src/server/uploads.rs and src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Audited reserve, quota checks, chunk staging, UploadLocks RAII guards, completion SHA-256 + rename + fsync, Range downloads, DownloadTracker, and hourly two-phase sweep. Verified ARCH38-003/3SM39-01/ARCH39-002 (lines 1417-1775). No defects found."
+    },
+    {
+      "module": "src/server/lifecycle.rs, src/server/membership.rs, src/server/work.rs, src/server/mod.rs, src/server/http.rs, and src/server/routes/{lifecycle,invitations,admin,mod}.rs",
+      "depth": "full",
+      "note": "Audited archive/restore/status lifecycle transitions, verified 3SM39-02 (residual_from_report at lifecycle.rs:1376-1445) and Cycle 1 CONC-04 (mod.rs:809-841), channel creation/join/invitations, route table, body/timeout limits, and unread-body draining. No defects found."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code and schema inspection of all files in the 3-server-messaging audit scope within /tmp/pq-audit/neon at commit 6a1de57",
+    "End-to-end verification of all Cycle 42 and earlier fixed-pending-review and rejected findings in /tmp/pq-audit/neon/review-context/findings.md against current source and schema SQL",
+    "SQLite index and query-plan analysis for every table in src/server/purge.rs INVENTORY_TABLES and DELETE_TABLES against src/server/schema/001..023*.sql"
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no builds, cargo test runs, EXPLAIN QUERY PLAN executions against a live SQLite binary, or performance benchmarks were executed.",
+    "Non-assigned areas (client CLI/TUI, web frontend JS/TS bundle, authentication OIDC/WebAuthn internals outside session/token rechecks) were not audited in depth except where execution paths intersected the server messaging surface."
+  ],
+  "release_blockers": []
+}

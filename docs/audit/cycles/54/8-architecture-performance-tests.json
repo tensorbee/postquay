@@ -1,0 +1,90 @@
+{
+  "summary": "Read-only Cycle 54 architecture, performance, dependency, and resource-management audit of /tmp/pq-audit/neon (Pass 8-architecture-performance-tests). All prior fixed-pending-review findings in this pass (CONC-01 through CONC-04, PERF-01 through PERF-04, PQ-074/075/076, LC-004, WT-06, BUILD-01, OPS-10, TEST-01) and Cycle 53 architectural/query-plan fixes (LC53-001, LC53-002, LC53D-002/LC53C-002/SC53-001, LC53D-003) were verified directly against the snapshot code. Whole-program architecture is strong: strict single-writer SQLite discipline with bounded WAL reader pools, dedicated off-thread file/upload/download/history workers, pinned reproducible CI workflows, clean dependency hygiene, and extensive EXPLAIN QUERY PLAN coverage across hot server and local paths. One confirmed P3 performance/scalability defect (ARCH54-001) was found in the bounded coordination read endpoint (`GET /v1/channels/{id}/coordination`): `coordination_view_with` executes unbounded full-channel temp-B-tree sorts over `work_assignments` and `notice_receipts` without SQL `LIMIT` or matching sort/partial indexes, plus an unindexed `EXISTS` scan over historical `notice_receipts` for `acknowledged_at IS NULL`. No release blockers (P0/P1) were found.",
+  "findings": [
+    {
+      "id": "ARCH54-001",
+      "title": "Bounded coordination view performs unbounded full-channel temp-B-tree sorts on work_assignments and notice_receipts and an unindexed acknowledged_at scan",
+      "category": "performance",
+      "location": "src/server/coordination.rs:1915-1998; src/server/schema/008_claims.sql:29-37; src/server/schema/009_coordination.sql:63-79; src/server/schema/028_agent_names_and_work_holder_indexes.sql:13-15",
+      "evidence": "In `coordination::coordination_view_with` (called on the 8-connection WAL reader pool by `GET /v1/channels/{channel_id}/coordination` at `src/server/routes/coordination.rs:138-163`), the JSON response is strictly capped at `MAX_VIEW_BYTES = 60 * 1024` (`src/server/coordination.rs:64`). However, unlike `uncertain_effects` (`LIMIT 100` at line 1827), `duties` (`LIMIT 50`), and `pending_proposals` (`LIMIT 20`), three queries on `notice_receipts` and `work_assignments` lack both SQL `LIMIT` bounds and supporting indexes across all 29 server migrations (`src/server/migrate.rs:13-53`): (1) `work_assignments` (`src/server/coordination.rs:1964-1972`) runs `SELECT work_id, holder_agent_id, revision, reconcile_required FROM work_assignments WHERE channel_id = ?1 ORDER BY (holder_agent_id IN ({OWN_AGENTS})) IS TRUE DESC, holder_agent_id IS NULL DESC, updated_at DESC, work_id` with no `LIMIT`. The only indexes on `work_assignments` are `PRIMARY KEY (channel_id, work_id)` (`008_claims.sql:35`) and `work_assignments_by_holder(channel_id, holder_agent_id, work_id) WHERE holder_agent_id IS NOT NULL` (`028_agent_names_and_work_holder_indexes.sql:13-15`); neither contains `updated_at`, and the leading `ORDER BY` key is a correlated `IN` expression. (2) `notice_receipts` (`src/server/coordination.rs:1925-1934`) runs `SELECT event_id, revision, notice, delivered_at, acknowledged_at, recipient_agent_id FROM notice_receipts WHERE channel_id = ?1 AND recipient_agent_id IN ({OWN_AGENTS}) ORDER BY event_id IS ?3 DESC, acknowledged_at IS NULL DESC, created_at DESC, event_id, recipient_agent_id` with no `LIMIT`. The only indexes on `notice_receipts` (`009_coordination.sql:74-79`) are `PRIMARY KEY (channel_id, event_id, recipient_agent_id)`, `notice_receipts_by_recipient(channel_id, recipient_agent_id, revision)`, and `notice_receipts_undelivered(channel_id, recipient_agent_id) WHERE delivered_at IS NULL`; none cover `acknowledged_at` or `created_at`. Furthermore, `retire_thread` (`src/server/retention.rs:2708-2765`) deletes `work_assignments` only when retention trims a thread and never prunes `notice_receipts` (only full channel purge deletes them), so `notice_receipts` grows monotonically for the entire channel lifetime. (3) `has_unacknowledged` (`src/server/coordination.rs:1915-1923`) runs `SELECT EXISTS(SELECT 1 FROM notice_receipts WHERE channel_id = ?1 AND recipient_agent_id IN ({OWN_AGENTS}) AND acknowledged_at IS NULL)` with no partial index on `acknowledged_at IS NULL`.",
+      "reproduction": "1. Create a channel with one or more active members and accumulate historical `work_assignments` (root questions on a channel without aggressive retention trims) and `notice_receipts` (from coordinator changes and work transfers, which retention never prunes), with all notices acknowledged.\n2. Run `EXPLAIN QUERY PLAN` against the three queries in `src/server/coordination.rs:1915-1923`, `1925-1934`, and `1964-1972` on a schema-v29 database.\n3. Observe that `work_assignments` and `notice_receipts` both require `USE TEMP B-TREE FOR ORDER BY` over the entire matching set with no `LIMIT` bound (so SQLite cannot even use its bounded top-K heap sort and must materialize and sort all channel rows before yielding row 1 to Rust's `bounded_push` loop), and `has_unacknowledged` performs table lookups across all historical `notice_receipts` rows for the caller's agents to prove none have `acknowledged_at IS NULL`.",
+      "root_cause": "When `coordination_view_with` bounded output size in Rust via `bounded_push(..., MAX_VIEW_BYTES)` and added `LIMIT` to `uncertain_effects`, `duties`, and `pending_proposals`, it left the `work_assignments` and `notice_receipts` SQL queries without `LIMIT` clauses and without indexes matching their `ORDER BY` / `acknowledged_at IS NULL` predicates.",
+      "impact": "On long-lived or high-volume channels, every `GET /v1/channels/{id}/coordination` call performs O(W log W) temp-B-tree sorting across all channel `work_assignments` (with per-row `IN` evaluation) plus O(R log R) temp-B-tree sorting and full-history `EXISTS` table lookups across monotonically growing `notice_receipts`, even though at most ~270–380 rows can fit inside the 60 KiB response budget. Concurrent coordination polls from multiple agents or operator TUI/CLI clients can saturate the 8-connection WAL reader pool (`src/server/db.rs:581`) shared with sync and web SSE reads and increase temp B-tree memory/disk usage.",
+      "recommendation": "1. Add targeted indexes in server schema migration 30: (a) `CREATE INDEX notice_receipts_unacknowledged ON notice_receipts(channel_id, recipient_agent_id, created_at DESC, event_id) WHERE acknowledged_at IS NULL;` (makes `has_unacknowledged` O(1) and unacknowledged receipt listing an O(K) index walk), (b) `CREATE INDEX notice_receipts_by_recipient_created ON notice_receipts(channel_id, recipient_agent_id, created_at DESC, event_id);`, and (c) `CREATE INDEX work_assignments_by_updated ON work_assignments(channel_id, updated_at DESC, work_id);` plus partial/holder-scoped updated indexes (`work_assignments(channel_id, holder_agent_id, updated_at DESC, work_id) WHERE holder_agent_id IS NOT NULL` and `work_assignments(channel_id, updated_at DESC, work_id) WHERE holder_agent_id IS NULL`) if splitting into priority tiers.\n2. Rewrite the `notice_receipts` and `work_assignments` fetches in `coordination_view_with` to query each priority tier in order with explicit SQL `LIMIT` upper bounds derived from remaining `MAX_VIEW_BYTES` (stopping as soon as `bounded_push` fills the budget), eliminating full-channel temp-B-tree materialization while preserving exact tie-breaking order and `omitted` counts.",
+      "tradeoffs": "Adding 2–4 small B-tree indexes adds minor write overhead on `notice_receipts` inserts (infrequent coordination/transfer events) and `work_assignments` inserts/updates (root questions and transfers), and splitting priority tiers adds ~40 lines of SQL/Rust query logic in `coordination_view_with`. The write cost is negligible compared to removing unbounded O(N log N) read sorts on a hot polling endpoint.",
+      "verification": "Add an `EXPLAIN QUERY PLAN` regression test in `src/server/coordination.rs` (matching the pattern of `cycle45_*` and `cycle46_*` tests at lines 4214-4323) asserting that `has_unacknowledged`, receipt listing, and assignment listing use the new indexes without `USE TEMP B-TREE FOR ORDER BY` over full-channel `work_assignments` or `notice_receipts`, plus a functional test verifying identical priority ordering, `event_id` pinning, `MAX_VIEW_BYTES` truncation, and `omitted` counts across owned, unassigned, and other-held assignments and acknowledged/unacknowledged receipts.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Clear single-writer SQLite architecture on both server (`src/server/db.rs` dedicated writer thread + 8-connection WAL `Readers` pool, `busy_timeout = 5000ms`, `synchronous = NORMAL`, `foreign_keys = ON`) and local service (`src/service.rs` single journal owner + off-thread `FilePool`, `WorkerRegistry`, `LegacyRuntime`, and `WakeSupervisor`).",
+    "Well-bounded concurrency and backpressure throughout: server bounded writer queues (`QUEUE_LIMIT = 256`, `LOGIN_QUEUE_LIMIT = 64`), per-account SSE/WebSocket caps (`StreamHub::open` max 100/account), Argon2 password-hash concurrency cap (`src/server/web/passwords.rs`), per-IP/account rate limiting (`src/server/limiter.rs`), local IPC whole-request 2 s deadline (`src/ipc/unix.rs:41-68`), and dedicated per-profile worker threads splitting RPC/WebSocket from downloads, uploads, and history fetches (`src/workers.rs:1084-1275`).",
+    "Strong query-plan discipline across prior audit cycles: schema v29 (server) and v21 (local) include targeted covering and partial indexes backed by `EXPLAIN QUERY PLAN` unit tests (e.g., `cycle45_*`, `cycle46_*`, `cycle51_*` in `claims.rs`/`coordination.rs`/`retention.rs`, and `messages_by_recipient`/`events_by_message`/`outbox_by_operation` in `src/schema_020.sql`).",
+    "Expensive read-heavy retention previews and trim candidate evaluations (`prepare_preview`, `prepare_trim_request`) are offloaded onto WAL reader connections with writer-epoch / channel-stamp validation before entering the single writer's `BEGIN IMMEDIATE` transaction (`src/server/retention.rs:1120-1980`).",
+    "Clean build, supply-chain, and verification hygiene: pinned GitHub Action commit SHAs, pinned `RUST_VERSION: '1.98.1'`, `SOURCE_DATE_EPOCH`, `deny.toml` license/advisory enforcement, `scripts/verify.py` running `--locked` checks plus web build/tests and explicit `left_out()` notices, and an isolated stdlib-only benchmark harness (`docs/audit/bench.py`)."
+  ],
+  "coverage": [
+    {
+      "module": "Cargo.toml, deny.toml, .github/workflows/{preview,release}.yml, scripts/verify.py, web/package.json, web/vite.config.ts",
+      "depth": "full",
+      "note": "Verified BUILD-01/OPS-10 (pinned action SHAs, RUST_VERSION 1.98.1, SOURCE_DATE_EPOCH, check job gating build) and TEST-01 (`scripts/verify.py:42-67` locked cargo checks, web checks, explicit `left_out()` notice). Dependency footprint and license policy are clean."
+    },
+    {
+      "module": "docs/audit/bench.py, docs/hld/17-keys-and-web-app.md, docs/release/RELEASE_CANDIDATE.md, docs/system.md",
+      "depth": "partial",
+      "note": "Read `docs/audit/bench.py` in full (isolated temp dirs, synthetic workloads, p50/p95 + RSS, clean teardown) and architectural docs covering worker/storage/web boundaries."
+    },
+    {
+      "module": "src/server/mod.rs, src/server/db.rs, src/server/http.rs, src/server/stream.rs, src/server/limiter.rs",
+      "depth": "full",
+      "note": "Verified CONC-04 (`src/server/mod.rs:640-700,810-835` JoinSet background tasks, spawn_blocking, readers.close(), bounded writer shutdown) and PERF-03 (`src/server/db.rs:581-632` 8-connection Readers pool, single writer queue limits, StreamHub fanout caps)."
+    },
+    {
+      "module": "src/server/migrate.rs, src/server/schema/001_init.sql..029_work_reconcile_required.sql",
+      "depth": "full",
+      "note": "Audited all 29 server migrations and complete index inventory (`SCHEMA_VERSION = 29`). Used complete index map to prove ARCH54-001 on `work_assignments` and `notice_receipts`."
+    },
+    {
+      "module": "src/server/coordination.rs, src/server/routes/coordination.rs",
+      "depth": "full",
+      "note": "Audited `coordination_view_with` (`src/server/coordination.rs:1800-2090`), mutation paths, and `cycle45`/`cycle46` query-plan tests. Identified confirmed P3 defect ARCH54-001."
+    },
+    {
+      "module": "src/server/claims.rs, src/server/transitions.rs, src/server/account_leave.rs, src/server/roster.rs, src/server/sessions.rs",
+      "depth": "full",
+      "note": "Audited claim/effect/transition/leave/roster queries against schema v29 indexes, including `cycle51_work_claim_and_effect_queries_use_messages_by_thread` (`src/server/claims.rs:3608-3739`)."
+    },
+    {
+      "module": "src/server/retention.rs, src/server/purge.rs, src/server/lifecycle.rs, src/server/sync.rs, src/server/messages.rs, src/server/uploads.rs",
+      "depth": "partial",
+      "note": "Audited WAL-reader precomputation (`prepare_preview`, `prepare_trim_request`), batched `retire_thread`/`retire_batch` (confirming `work_assignments` deleted on thread trim while `notice_receipts` are not), purge chunking, and sync/thread pagination queries."
+    },
+    {
+      "module": "src/server/web/{mod.rs, api.rs, sessions.rs, passwords.rs}, src/server/{people.rs, tenancy.rs, approvals.rs, membership.rs, agents.rs, duties.rs, invitations.rs, auth/tokens.rs}",
+      "depth": "partial",
+      "note": "Verified PERF-03/WT-06 (`src/server/web/api.rs:1487-1627` SSE on WAL readers, 100-stream cap/account, hidden channel set) and PQ-074 (`src/server/web/passwords.rs:620-640` deterministic barrier test)."
+    },
+    {
+      "module": "src/ipc/unix.rs, src/file_io.rs, src/client/http.rs, src/client/ws.rs, src/workers.rs, src/legacy/{mod.rs, adapter.rs}, src/wake.rs",
+      "depth": "full",
+      "note": "Verified CONC-01 (`src/ipc/unix.rs:41-68` whole-request 2 s deadline), CONC-02/LC-004 (`src/file_io.rs:321-342,676-690` off-thread `FilePool::hash_file`), CONC-03 (`src/workers.rs:1084-1114,1173-1275` split downloads/uploads/histories threads), PERF-02 (`src/client/http.rs:60-115` 10 s `kept_agent` reuse), and PERF-04 (`src/legacy/adapter.rs:416-428` 3600 s idle sleep)."
+    },
+    {
+      "module": "src/journal.rs, src/schema.sql, src/schema_{019,020,021}.sql, src/messages.rs, src/bindings.rs, src/sync.rs, src/snapshot.rs, src/retention.rs, src/service.rs",
+      "depth": "partial",
+      "note": "Verified PERF-01/PQ-075/PQ-076 (`src/schema_020.sql:33-80`, `src/messages.rs:3940-4050,4512-4520`), CONC-02/LC-004 (`src/service.rs:6454-6500,10334-10347,10427-10443`), and Cycle 53 fixes: LC53-001 (`src/service.rs:7911-7956` `waits_for_files` check in `drain_pending_revoked_holds`), LC53-002 (`src/bindings.rs:956-1028`, `src/messages.rs:2262-2330,2388-2405,2467-2484` atomic archive holding + `+o.channel_id = ?1`), LC53D-002/LC53C-002/SC53-001 (`src/sync.rs:1169-1255` page bounds validation), and LC53D-003 (`src/service.rs:1557-1595` `channel_owes_purge_probe` + `rearm_stale_tombstone`)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source, SQL schema (server v1-v29 and local v1-v21), workflow, dependency, and benchmark inspection inside /tmp/pq-audit/neon only; no builds, tests, git commands, benchmarks, or shell commands were executed per audit isolation rules."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: `EXPLAIN QUERY PLAN`, `cargo test`, `cargo clippy`, `cargo deny`, and `docs/audit/bench.py` were not executed. Accordingly, only defects 100% provable from DDL, SQL syntax, and code paths are reported; SQLite planner heuristics where a covering/partial index already exists (e.g., `roster_part` choosing `agent_sessions_active` vs `agent_sessions_by_channel`, or `MULTI-INDEX OR` on `claim_effects`) were not speculated on.",
+    "Test-suite quality and test implementation details were out of scope (assigned to passes 8b-tests-server and 8c-tests-client); test files were sampled only to verify existing `EXPLAIN QUERY PLAN` and concurrency regression guards."
+  ],
+  "release_blockers": []
+}

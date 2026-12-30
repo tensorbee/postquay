@@ -1,6 +1,24 @@
 //! Offline prototype, foreground local service and CLI entry point. Only the
 //! explicit `demo` command opens sample data.
 
+// The next program may close the pipe before all is written, like `head`. The
+// command itself has done its work then, so it ends as it would have. The macros
+// of the standard library panic there.
+macro_rules! print {
+    ($($text:tt)*) => { $crate::write_out(std::io::stdout(), format_args!($($text)*)) };
+}
+macro_rules! println {
+    () => { print!("\n") };
+    ($($text:tt)*) => { print!("{}\n", format_args!($($text)*)) };
+}
+macro_rules! eprint {
+    ($($text:tt)*) => { $crate::write_out(std::io::stderr(), format_args!($($text)*)) };
+}
+macro_rules! eprintln {
+    () => { eprint!("\n") };
+    ($($text:tt)*) => { eprint!("{}\n", format_args!($($text)*)) };
+}
+
 mod attachments;
 mod backup;
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -46,8 +64,17 @@ mod workers;
 
 use std::process::ExitCode;
 
+fn write_out(mut to: impl std::io::Write, text: std::fmt::Arguments<'_>) {
+    match to.write_fmt(text) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            panic!("the output cannot be written: {error}")
+        }
+        _ => {}
+    }
+}
+
 fn main() -> ExitCode {
-    cli::run(std::env::args().skip(1).collect())
+    cli::own_arguments().map_or_else(cli::refuse_arguments, cli::run)
 }
 
 #[cfg(test)]

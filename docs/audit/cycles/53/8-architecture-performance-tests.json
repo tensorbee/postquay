@@ -1,0 +1,71 @@
+{
+  "summary": "Round 53 read-only architecture, performance, resource-use, and build-pipeline audit of Postquay snapshot c45349a (local journal schema 21, server schema 29). End-to-end static inspection across the CLI/daemon/IPC boundary, local SQLite storage and FilePool, profile workers and HTTP/WebSocket clients, wake and legacy supervisors, TUI and web client, server Axum/SQLite writer/reader pool, purge/retention/backup pipelines, and CI/release workflows found no new proven defects. All prior Cycle 1 architectural findings (CONC-01..04, PERF-01..04, TEST-01, BUILD-01) and all Cycle 52 fixed-pending-review items (LC52B-001, SC52-001/LC52-001/LC52C-001/LC52D-001, SC52-002, SC52-003, SC52-004, WT52-001) were directly verified in the snapshot code.",
+  "findings": [],
+  "strengths": [
+    "Strict single-writer SQLite discipline on both local daemon (service thread owns Journal writes; FilePool, WakeSupervisor, LegacyRuntime, and profile workers never write SQLite) and server (bounded WriterClient queue of 64 with wal_checkpoint(TRUNCATE) on shutdown, pooled WAL Readers up to IDLE_READERS=8, and Tokio spawn_blocking isolation for auth extraction, purge, and retention file/DB work).",
+    "Well-bounded concurrency and backpressure at every boundary: daemon Attendants cap slow clients (MAX_SLOW_CLIENTS=32) and active requests (MAX_CALLS=128) with whole-message IPC read deadlines (IO_TIMEOUT=2s); FilePool bounds threads (4), queue (16), and concurrent import copies (2) with cooperative cancellation; profile workers split download/upload/history onto dedicated threads sharing a single SignIn token lock and SessionCache; server SSE/WebSocket streams enforce per-account caps (MAX_STREAMS_PER_ACCOUNT=100) and bounded channels.",
+    "Strong SQLite query-plan engineering across both schemas: local schema_020 maintains trigger-synced messages.event_sequence with covering indexes (events_by_message, messages_by_recipient, messages_by_sender) so inbox/thread/snapshot avoid full scans; snapshot() pre-aggregates spool bytes, bindings, and outbox summaries in single passes and enforces wire budgets; server migrations 021..029 provide targeted indexes (message_retirements_by_job, uploads_retired_pending, agent_sessions_active, channel_memberships_active_by_account) eliminating temp B-trees and N+1 scans in hot purge, trim, roster, and stream paths.",
+    "Idle and backoff discipline across background runtimes: WakeSupervisor parks indefinitely when no children are active; LegacyRuntime sleeps IDLE=3600s when idle; local HTTP client reuses ureq::Agent connections within KEEP_CONNECTIONS=10s with redirects disabled and strict response caps; web live stream closes SSE on hidden tabs, backs off 1s..30s, coalesces bursts, and caps concurrent thread-start fetches (THREADS_AT_ONCE=4); backup::create throttles lease renewals to 60s intervals while streaming 64 KiB chunks.",
+    "Hardened release and verification tooling: SHA-pinned GitHub Actions workflows, pinned Rust toolchain (1.98.1), container digests, SOURCE_DATE_EPOCH reproducibility, cargo-deny and npm audit --omit=dev gates, web/dist parity enforcement in scripts/verify.py, and clean resource teardown in docs/audit/bench.py."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs & src/ipc/{mod,unix}.rs",
+      "depth": "partial",
+      "note": "Audited daemon event loop, bounded Attendants/AcceptLoop/Seat, IPC framing/timeouts, deferred remote/attach/hydration/wait/legacy-import state machines, queue/sync/purge/retirement schedulers, and resolve_deferred. Verified CONC-01 (ARCH2-001) at src/service.rs:1625-1820 and src/ipc/unix.rs:34-61; CONC-02 PendingChecksums at src/service.rs:6437-6520; PERF-04 single running_targets call per round at src/service.rs:1403; LC52B-001 at src/service.rs:20653-20690 (LifecycleAction generation propagation) and src/service.rs:23856-23874 (prepare_queue_entries barrier check before has_pending_upload); SC52-001 (plus LC52-001/LC52C-001/LC52D-001) at src/service.rs:1553-1635 (rearm_stale_* / give_up), src/service.rs:9227-9250 (channel_start), src/service.rs:9521-9534 (sync_repair), and src/service.rs:21061-21202 (resolve_deferred Tombstone/Retirements/Sync stale-epoch arms); SC52-002 at src/service.rs:22768-22777 (composite cursor strict-advancement guard in apply_retirements_page); SC52-003 at src/service.rs:23060-23062 (channel_id mismatch check in apply_snapshot_page). Unit-test tail skipped (passes 8b/8c)."
+    },
+    {
+      "module": "src/workers.rs & src/client/{http,ws}.rs",
+      "depth": "partial",
+      "note": "Audited per-profile worker architecture, split downloads/uploads/histories threads, SignIn lock, SessionCache, overdue eviction, panic isolation, HTTP agent reuse, response limits, and WebSocket reconnect/backoff. Verified CONC-03 (SYNC-007) at src/workers.rs:1066-1275; PERF-02 at src/client/http.rs:60-118 (kept_agent 10s reuse, redirects(0), bounded response readers); SC52-004 at src/workers.rs:5363-5396 (read_thread rejects non-advancing or missing next_after_seq when has_more is true). Test sections skipped."
+    },
+    {
+      "module": "src/file_io.rs, src/spool.rs & src/attachments.rs",
+      "depth": "partial",
+      "note": "Audited FilePool worker count, bounded queue, import concurrency cap, cancellation and Drop join, spool quota reservation/release, and attachment verification state transitions. Verified CONC-02 (LC-004) at src/file_io.rs:17-28,600-820 (FILE_THREADS=4, FILE_QUEUE=16, IMPORT_COPIES=2, STOPPING flag)."
+    },
+    {
+      "module": "src/journal.rs, src/schema*.sql, src/messages.rs, src/bindings.rs, src/sync.rs & src/snapshot.rs",
+      "depth": "partial",
+      "note": "Audited local journal schema v21 migrations/indexes, message inbox/thread/outbox queries, channel lifecycle transitions, sync cursor/snapshot parsing, and bounded snapshot generation. Verified PERF-01 (PQ-075) at src/schema_020.sql, src/messages.rs:3670-4150, and src/snapshot.rs:942-985; PERF-04 prepared-statement caching at src/messages.rs:902,1460 and src/sync.rs:3219; ARCH37-002/ARCH38-001/ARCH38-002 snapshot pre-aggregation and wire-budget caps at src/snapshot.rs:320-1280; LC52B-001 atomic BEGIN IMMEDIATE lifecycle+older-generation draft hold at src/bindings.rs:956-1007; SC52-003 snapshot page negative/overshoot bounds at src/sync.rs:1330-1370."
+    },
+    {
+      "module": "src/wake.rs, src/legacy/{mod,adapter}.rs, src/retention.rs & src/backup.rs",
+      "depth": "partial",
+      "note": "Audited WakeSupervisor parking/queueing/process-group teardown (src/wake.rs:920-1300), LegacyRuntime idle sleep and adapter polling (verified PERF-04 IDLE=3600s sleep at src/legacy/adapter.rs:730-736), local HistoryPreviewStore 64 KiB/15m bounds and local policy LIMIT 50 batching (src/retention.rs:880-1495), and backup create/restore streaming, snapshot backup step(128), BUSY_LIMIT=30s, and 60s lease-renewal throttle (OPS2-05 at src/backup.rs:64,530-544,912-1045)."
+    },
+    {
+      "module": "src/tui.rs & src/ui.rs",
+      "depth": "partial",
+      "note": "Audited bounded Worker/ActionWorker sync_channel(1) queues, input/render loop, and too_small/help z-order guards. Verified WT52-001 at src/tui.rs:6919-6928 (LiveState::handle_key too_small early guard allowing only Q/R) and src/ui.rs:206-210 (draw_live displays action_notice on too_small screen while update_running is true)."
+    },
+    {
+      "module": "src/server/{mod,db,migrate,http,limiter,stream,roster,purge,retention,uploads,lifecycle,messages,sync,sessions,claims,coordination,transitions,people,tenancy,membership,approvals,account_leave,agents,duties}.rs & src/server/{auth,routes,web}/* & src/server/schema/001..029*.sql",
+      "depth": "full",
+      "note": "Audited server architecture, schema v29 migrations/indexes, Axum middleware/rate limiting/body caps, Readers pool and single WriterClient, StreamHub fan-out, auth/web endpoints, and purge/retention background workers. Verified CONC-04 (3SM2-07) across src/server/db.rs (IDLE_READERS=8, WRITER_QUEUE_CAPACITY=64, WAL truncate checkpoint), src/server/mod.rs (JoinSet + ordered shutdown), src/server/auth/extractor.rs, src/server/purge.rs, and src/server/retention.rs (spawn_blocking off Tokio runtime); PERF-03 (WT-06) at src/server/db.rs, src/server/stream.rs (MAX_STREAMS_PER_ACCOUNT=100, VISIBLE_CHANNELS_SQL), and src/server/web/api.rs; ARCH40-001/ARCH43-003 indexed reclaimable_blobs/has_reclaimable_blobs at src/server/retention.rs:3000-3055 and 021/026/027/028 indexes; cleared candidate scans in message_retirements (021 index), roster_part (agent_sessions_active partial index), and passwords::meant_names (rate-limited pre-Argon2id reader)."
+    },
+    {
+      "module": "web/package.json, web/vite.config.ts, web/src/lib/{api,live,threads}.ts & web/src/pages/channels.tsx",
+      "depth": "full",
+      "note": "Audited web client dependency footprint, Vite build configuration, API timeouts (30s AbortSignal), SSE lifecycle (hidden-tab close, 1s..30s exponential backoff), incremental follow coalescing, and bounded thread-start concurrency (THREADS_AT_ONCE=4). Verified PERF-03 (WT-06) client-side behavior."
+    },
+    {
+      "module": "Cargo.toml, src/main.rs, scripts/verify.py, docs/audit/bench.py, .github/workflows/{preview,release}.yml & deny.toml",
+      "depth": "full",
+      "note": "Audited crate dependency graph, binary entrypoint, verification harness, benchmark script, and CI/release workflows. Verified TEST-01 and ARCH48-004 at scripts/verify.py and docs/audit/bench.py (reused read-only SQLite connection, try/finally teardown); verified BUILD-01 across .github/workflows/{preview,release}.yml (SHA-pinned actions, Rust 1.98.1, container digests, SOURCE_DATE_EPOCH, cargo-deny, npm audit --omit=dev, web/dist parity)."
+    }
+  ],
+  "checks_run": [
+    "Static architectural boundary and threading-model trace across CLI, local daemon (service.rs), IPC, FilePool, WakeSupervisor, LegacyRuntime, profile workers, TUI, web app, and Axum server.",
+    "Static SQLite schema and query-plan audit across local schema v21 (src/schema*.sql) and server schema v29 (src/server/schema/001..029*.sql) against hot queries in messages, snapshot, sync, bindings, roster, stream, purge, and retention.",
+    "Static concurrency, backpressure, queue-bound, timeout, retry/backoff, and shutdown audit across daemon, workers, supervisors, HTTP/WS/SSE clients, server DB pools, and backup/restore.",
+    "Direct line-level verification of all Cycle 1 architecture fixed-pending-review findings (CONC-01..04, PERF-01..04, TEST-01, BUILD-01) and Cycle 52 fixed-pending-review findings (LC52B-001, SC52-001/LC52-001/LC52C-001/LC52D-001, SC52-002, SC52-003, SC52-004, WT52-001).",
+    "Static review of Cargo.toml, web/package.json, deny.toml, scripts/verify.py, docs/audit/bench.py, and .github/workflows/{preview,release}.yml."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no cargo build/test/clippy, cargo deny, npm test/audit, live SQLite EXPLAIN QUERY PLAN execution, bench.py runs, or runtime CPU/memory/lock profiling were executed in this pass.",
+    "Rust and web test suites themselves are out of scope for pass 8 and audited separately in passes 8b and 8c.",
+    "Windows-specific IPC, process-group, and service supervisor behavior could not be exercised and remains outside live verification."
+  ],
+  "release_blockers": []
+}

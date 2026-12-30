@@ -1,0 +1,399 @@
+{
+ "summary": "One confirmed defect remains in the client side of remote messaging: an empty (zero-byte) attachment can be sent and is stored by the server, but no other computer can ever fetch it, because the client creates its temporary file only when a chunk arrives. The fixes for SC25-001, SC26-001 and SC26-002 are in the code, and the assertions of their two tests distinguish the old behaviour from the new. The other earlier sync-client fixes that were checked are present in the code. This was a reading review only; nothing was built or run.",
+ "findings": [
+  {
+   "id": "SC27-001",
+   "title": "An empty attachment can be sent but never fetched on another computer",
+   "category": "Functional correctness / messaging integrity",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "location": "src/workers.rs:4366-4567 download_attachment; src/client/http.rs:986-1000 bearer_download_with; src/file_io.rs:302-310 RealFs::finalize_cache",
+   "evidence": "bearer_download_with leaves its loop when the first read returns 0, so for a body of length 0 the sink is never called. The sink is the only place on this path that calls append_cache_blocking and so creates the temporary file (the other call handles an ignored Range and needs written > 0). download_attachment then breaks out on status 200 and calls finalize_cache_blocking, whose first step is hash_file(temp), that is File::open on a file that does not exist: FileFailure::Io. The worker maps this to DownloadOutcome::Corrupt with download_failed, and src/service.rs (PendingHydration::apply) marks the row corrupt and answers attachment_not_verified. start_hydration only prepares directories (src/attachments.rs prepare_cache, prepare_cache_channel). No guard refuses empty files: spool::reserve and the server's validate_reservation check only the maximum, both schemas allow size_bytes >= 0, UploadEntry::finished sends an empty file straight to Complete, and the server supports it on purpose (src/server/routes/uploads.rs:374-388, and the zero-byte case in tests/server_uploads.rs:863-926, which stops at the stored blob). The download route answers 200 with Content-Length 0.",
+   "reproduction": "Traced in the code, not run. 1. On computer A, send a message in a remote channel with an empty file attached, for example an empty .gitkeep or log file. It is accepted. 2. On computer B, run `postquay agent attachment MESSAGE_ID FILE_ID`. 3. It answers attachment_not_verified and the attachment is recorded as corrupt with download_failed. The error says to retry; every retry takes the same path and ends the same way.",
+   "root_cause": "The temporary file is created as a side effect of writing the first chunk, and an empty file has no chunk.",
+   "impact": "The recipient cannot obtain the file and is told that intact content is corrupt. The advice to retry cannot succeed. A resolution on that computer cannot cite the attachment as verified evidence. No other data is lost, and only empty files are affected.",
+   "recommendation": "In download_attachment, when the download completed with written == 0, create the empty temporary file through append_cache_blocking(temp, 0, Vec::new()) and check its result before finalizing. The usual size and digest check then decides: an empty body for a file that should have content becomes size_mismatch.",
+   "tradeoffs": "One extra file job for a download without bytes. Refusing empty files when sending would be the alternative, but would break a case the server supports and would not help messages already sent.",
+   "verification": "Add a worker test beside the existing download tests with an empty payload, expected size 0 and the SHA-256 of no bytes: expect Verified and an empty final file with mode 0600. Add one with an empty payload and a nonzero expected size: expect size_mismatch. Extend the zero-byte case in tests/server_uploads.rs to publish and download the file.",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Refusals with 401, 403, 404, 409 or 410 count only when they carry an error code of the server, at one place for all JSON requests and with the same rule for downloads and the live connection.",
+  "Late results are checked against the current sign-in, the channel state and the message before they are written.",
+  "Downloads are hashed before they are moved to the valid cache path, and content that does not match goes to quarantine.",
+  "The snapshot is bounded per channel and gives way in stages, with explicit truncation flags."
+ ],
+ "coverage": [
+  {
+   "module": "SC25-001",
+   "depth": "full",
+   "note": "ws.rs treats 401/403 without a server error code as a transport failure, so polling goes on. The test covers empty, HTML and server-coded answers and would fail without the check."
+  },
+  {
+   "module": "SC26-001",
+   "depth": "full",
+   "note": "refusal() rejects 401/403/404/409/410 without a server code; the renewal then reports Unavailable and the sign-in stays. The HTTP test asserts the client error for signed-in and plain requests; it does not drive the renewal itself."
+  },
+  {
+   "module": "SC26-002",
+   "depth": "full",
+   "note": "Same rule; a 404 reaches the removal check only with a server code. The download path applies it too, but the test read here does not cover the download path."
+  },
+  {
+   "module": "SC2-001",
+   "depth": "partial",
+   "note": "Fix present in the code: a refused upload keeps its files. Regression test body not read."
+  },
+  {
+   "module": "SC2-002",
+   "depth": "partial",
+   "note": "Fix present in the code: the while_current guard protects the stored secret. Regression test body not read."
+  },
+  {
+   "module": "SC2-003",
+   "depth": "partial",
+   "note": "Fix present in the code: a revocation is told apart from an expired sign-in. Regression test body not read."
+  },
+  {
+   "module": "SC2-006",
+   "depth": "partial",
+   "note": "Fix present in the code: a lost sign-in resets the download, and a repeat sees hydrating. Regression test body not read."
+  },
+  {
+   "module": "SC3-001",
+   "depth": "partial",
+   "note": "Fix present in the code: hold_after_revocation. Regression test body not read."
+  },
+  {
+   "module": "SC3-002",
+   "depth": "partial",
+   "note": "Fix present in the code: the sign-in is compared before a logout result is applied. Regression test body not read."
+  },
+  {
+   "module": "SC3-003",
+   "depth": "partial",
+   "note": "Fix present in the code: add_upload. Regression test body not read."
+  },
+  {
+   "module": "SC3-004",
+   "depth": "partial",
+   "note": "Fix present in the code: the receipt decides an uncertain send. Regression test body not read."
+  },
+  {
+   "module": "SC3-005",
+   "depth": "partial",
+   "note": "Fix present in the code: UPLOAD_COOLDOWN and resting. Regression test body not read."
+  },
+  {
+   "module": "SC3-006",
+   "depth": "partial",
+   "note": "Fix present in the code: renew_session and the starting lock. Regression test body not read."
+  },
+  {
+   "module": "SC3-007",
+   "depth": "partial",
+   "note": "Fix present in the code: launchers are cancelled with the channel. Regression test body not read."
+  },
+  {
+   "module": "SC3-009",
+   "depth": "partial",
+   "note": "Fix present in the code: take_ready. Regression test body not read."
+  },
+  {
+   "module": "SC4-001",
+   "depth": "partial",
+   "note": "Fix present in the code: the revocation is remembered. Regression test body not read."
+  },
+  {
+   "module": "SC4-002",
+   "depth": "partial",
+   "note": "Fix present in the code: download status handling. Regression test body not read."
+  },
+  {
+   "module": "SC4-003",
+   "depth": "partial",
+   "note": "Fix present in the code: revisions are reset by the quarantine. Regression test body not read."
+  },
+  {
+   "module": "SC4-004",
+   "depth": "partial",
+   "note": "Fix present in the code: stop_unanswered. Regression test body not read."
+  },
+  {
+   "module": "SC5-001",
+   "depth": "partial",
+   "note": "Fix present in the code: end_retirement_pass. Regression test body not read."
+  },
+  {
+   "module": "SC5-003",
+   "depth": "partial",
+   "note": "Fix present in the code: the revocation survives late reports. Regression test body not read."
+  },
+  {
+   "module": "SC5-005",
+   "depth": "partial",
+   "note": "Fix present in the code: prepare_queue_entries. Regression test body not read."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "partial",
+   "note": "Fix present in the code: queue_pass has a limit and goes on later. Regression test body not read."
+  },
+  {
+   "module": "SC5-007",
+   "depth": "partial",
+   "note": "Fix present in the code: the process group is ended. Regression test body not read."
+  },
+  {
+   "module": "SC6-001",
+   "depth": "partial",
+   "note": "Fix present in the code: retry_fetch. Regression test body not read."
+  },
+  {
+   "module": "SC6-002",
+   "depth": "partial",
+   "note": "Fix present in the code: is_passing. Regression test body not read."
+  },
+  {
+   "module": "SC6-003",
+   "depth": "partial",
+   "note": "Fix present in the code: is_passing. Regression test body not read."
+  },
+  {
+   "module": "SC6-004",
+   "depth": "partial",
+   "note": "Fix present in the code: reconcile_soon. Regression test body not read."
+  },
+  {
+   "module": "SC6-005",
+   "depth": "partial",
+   "note": "Fix present in the code: brackets are trimmed. Regression test body not read."
+  },
+  {
+   "module": "SC6-006",
+   "depth": "partial",
+   "note": "Fix present in the code: wake_once_each. Regression test body not read."
+  },
+  {
+   "module": "SC7-001",
+   "depth": "partial",
+   "note": "Fix present in the code: a send that may wait stays queued. Regression test body not read."
+  },
+  {
+   "module": "SC8-002",
+   "depth": "partial",
+   "note": "Fix present in the code: attempts restart only on progress. Regression test body not read."
+  },
+  {
+   "module": "SC8-003",
+   "depth": "partial",
+   "note": "Fix present in the code: a locked store ends no sign-in. Regression test body not read."
+  },
+  {
+   "module": "SC8-004",
+   "depth": "partial",
+   "note": "Fix present in the code: removed messages stay placeholders. Regression test body not read."
+  },
+  {
+   "module": "SC9-001",
+   "depth": "partial",
+   "note": "Fix present in the code: StoreCheck and reopen_profile. Regression test body not read."
+  },
+  {
+   "module": "SC9-002",
+   "depth": "partial",
+   "note": "Fix present in the code: a channel with unreadable agents is skipped. Regression test body not read."
+  },
+  {
+   "module": "SC9-003",
+   "depth": "partial",
+   "note": "Fix present in the code: follow_owners. Regression test body not read."
+  },
+  {
+   "module": "SC9-004",
+   "depth": "partial",
+   "note": "Fix present in the code: is_undone. Regression test body not read."
+  },
+  {
+   "module": "SC10-001",
+   "depth": "partial",
+   "note": "Fix present in the code: cache.renewed. Regression test body not read."
+  },
+  {
+   "module": "SC10-002",
+   "depth": "partial",
+   "note": "Fix present in the code: both counts restart when bytes arrive. Regression test body not read."
+  },
+  {
+   "module": "SC10-003",
+   "depth": "partial",
+   "note": "Fix present in the code: an overdue read is answered. Regression test body not read."
+  },
+  {
+   "module": "SC11-002",
+   "depth": "partial",
+   "note": "Fix present in the code: Blocked.agents. Regression test body not read."
+  },
+  {
+   "module": "SC12-001",
+   "depth": "partial",
+   "note": "Fix present in the code: follow_assignment and follow_departure. Regression test body not read."
+  },
+  {
+   "module": "SC13-002",
+   "depth": "partial",
+   "note": "Fix present in the code: follow_rename. Regression test body not read."
+  },
+  {
+   "module": "SC15-001",
+   "depth": "partial",
+   "note": "Fix present in the code: first_visible. Regression test body not read."
+  },
+  {
+   "module": "SC15-002",
+   "depth": "partial",
+   "note": "Fix present in the code: MAX_ROSTER and enforce_wire_budget. Regression test body not read."
+  },
+  {
+   "module": "SC16-001",
+   "depth": "partial",
+   "note": "Fix present in the code: has_newer. Regression test body not read."
+  },
+  {
+   "module": "SC17-001",
+   "depth": "partial",
+   "note": "Fix present in the code: reserve_upload renews the session. Regression test body not read."
+  },
+  {
+   "module": "SC17-002",
+   "depth": "partial",
+   "note": "Fix present in the code: only the affected conversation is held. Regression test body not read."
+  },
+  {
+   "module": "SC17-003",
+   "depth": "partial",
+   "note": "Fix present in the code: retry_ready in poll_sync. Regression test body not read."
+  },
+  {
+   "module": "SC18-001",
+   "depth": "partial",
+   "note": "Fix present in the code: the snapshot reports removed. Regression test body not read."
+  },
+  {
+   "module": "SC18-002",
+   "depth": "partial",
+   "note": "Fix present in the code: retired messages wake nobody. Regression test body not read."
+  },
+  {
+   "module": "SC18-003",
+   "depth": "partial",
+   "note": "Fix present in the code: recorded as uncertain. Regression test body not read."
+  },
+  {
+   "module": "SC20-001",
+   "depth": "partial",
+   "note": "Fix present in the code: a 404 starts require_purge_check. Regression test body not read."
+  },
+  {
+   "module": "SC24-001",
+   "depth": "partial",
+   "note": "Fix present in the code: only stored messages count. Regression test body not read."
+  },
+  {
+   "module": "SC25-002",
+   "depth": "partial",
+   "note": "Fix present in the code: the snapshot takes the own agents first. Regression test body not read."
+  },
+  {
+   "module": "src/client/http.rs",
+   "depth": "full",
+   "note": "All non-test code read; tests only where named above."
+  },
+  {
+   "module": "src/client/mod.rs",
+   "depth": "full",
+   "note": "All non-test code read; tests only where named above."
+  },
+  {
+   "module": "src/client/ws.rs",
+   "depth": "full",
+   "note": "All non-test code read; tests only where named above."
+  },
+  {
+   "module": "src/client/credential.rs",
+   "depth": "full",
+   "note": "All non-test code read; tests only where named above."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "full",
+   "note": "All non-test code read; tests only where named above."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "full",
+   "note": "All non-test code read; tests only where named above."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "full",
+   "note": "All non-test code read; tests only where named above."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "full",
+   "note": "All non-test code read; tests only where named above."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "full",
+   "note": "All non-test code read; tests only where named above."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "full",
+   "note": "Non-test code read."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "full",
+   "note": "All non-test code read; tests not read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: the daemon loop, downloads, uploads, publishing, receipts, sync, retirements, snapshots, streams, polling, queue reconciliation, logout, store check. Not read: most local commands, lifecycle and coordination handlers, import, cutover, tests."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "Copy, chunk read, cache append, finalize and hash."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "partial",
+   "note": "Reservation limits only."
+  },
+  {
+   "module": "src/server/routes/uploads.rs, src/server/uploads.rs, src/server/sync.rs",
+   "depth": "partial",
+   "note": "Only the counterpart of the client paths: completion, download, event page."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the snapshot with cat, sed and grep.",
+  "Checked that this report parses as JSON and follows the required fields.",
+  "No build, test, benchmark or product run."
+ ],
+ "limitations": [
+  "The rules forbid building and running, so the finding is traced in the code and no test result is claimed.",
+  "For most earlier findings only the fix was checked in the code; the bodies of their regression tests were not read. The two tests for SC25-001, SC26-001 and SC26-002 were read.",
+  "Not verified in this pass: SC2-004, SC2-005, SC2-007, SC3-008, SC5-002, SC5-004, SC8-001, SC11-001, SC13-001, SC22-001.",
+  "src/service.rs was read only where it drives sync, downloads, uploads, publishing, receipts, sign-in state and history. review-context/changes.diff and baseline.md were not read.",
+  "No performance or resource measurement was made; domains 9 and 10 were judged from the code."
+ ],
+ "release_blockers": []
+}

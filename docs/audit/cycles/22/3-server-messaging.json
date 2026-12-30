@@ -1,0 +1,612 @@
+{
+ "summary": "The server messaging area is sound. The fixes of the earlier cycles that belong to it are in the current code, and I found none that is wrong or incomplete. Two small P4 defects remain: a receipt that its sender can no longer read after the agent was given to somebody else, and a named receipt that has no room in the coordination view of a channel at all its limits. Neither blocks a release.",
+ "findings": [
+  {
+   "id": "3SM22-01",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "category": "integrity",
+   "title": "A message that was delivered is reported as not committed if its agent was given to another person before the receipt was read",
+   "location": "src/server/messages.rs:790 (RECEIPT_SQL, receipt); src/server/agents.rs assign; src/workers.rs fetch_operation (404 => Ok(None)), queue_pass (NotCommitted), src/service.rs apply_queue_outcomes",
+   "evidence": "RECEIPT_SQL joins channel_agents and requires a.account_id = the caller. assign() overwrites channel_agents.account_id, so from that moment the person who sent the message gets the uniform 404 for their own receipt. message_receipts is not changed, and the event still names the sender in actor_account_id. The client takes a 404 as proof: fetch_operation returns Ok(None), queue_pass answers NotCommitted for a row without queue consent, and apply_queue_outcomes stores state failed with result not_committed. Mutation receipts do not have this problem because they are keyed by the account that acted.",
+   "reproduction": "1. A person sends a message through agent X without allow_queue; the server commits it and the answer is lost (the computer goes offline), so the row is uncertain. 2. An organisation administrator assigns X to somebody else. 3. The computer connects again and reconciles: GET of the receipt with the channel and agent X answers 404. 4. The row becomes failed / not_committed although everybody in the channel can read the message. Traced by reading; not run.",
+   "root_cause": "The right to read a receipt is decided by who owns the agent now, not by who sent the message.",
+   "impact": "A definite and wrong answer: the sender is told that nothing was sent and may send it again, which makes a duplicate question. It needs an assignment between the lost answer and the next reconciliation, so it is rare. With allow_queue the replay is refused for the lost agent and the row is held instead.",
+   "recommendation": "In RECEIPT_SQL join the message_published event (r.channel_id, r.seq) and accept the caller when e.actor_account_id is the caller, in place of or in addition to the current owner. Keep the organisation, channel and agent filters.",
+   "tradeoffs": "One more primary-key lookup per receipt. A former owner can still read the IDs and sequence of a message they wrote themselves, and no content.",
+   "verification": "Unit test beside a_receipt_is_found_by_channel_and_sender_not_by_its_number_alone: publish, move the agent and its membership to another account, and expect the sender still to get the receipt while an unrelated account gets not_found. It fails on the current code."
+  },
+  {
+   "id": "3SM22-02",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "category": "reliability",
+   "title": "In a very crowded channel the coordination view has no room for the receipt that it promises, so a notice cannot be acknowledged",
+   "location": "src/server/coordination.rs:1693 (coordination_view_with, bounded_push, MAX_VIEW_BYTES); src/workers.rs, action acknowledge",
+   "evidence": "The comment on coordination_view_with says the view is \"sure to hold the caller's receipt for one named event\". The receipts share one 60 KiB budget and are filled after proposals and duties (20 and 50), up to 100 unsettled effects and all members (up to 100). Serialized sizes computed from the same fields: member 354 bytes with a 32-character agent name, 64-character host name and 32-character username; effect 122; proposal 378; duty 195 with a 64-character name. Full lists take 100*354 + 100*122 + 20*378 + 50*195 = 64,910 bytes, more than 61,440, so bounded_push refuses the first receipt and the list is empty. The client looks for the named receipt there and answers not_found without asking the server. a_crowded_view_still_fits_what_a_client_reads fills duties and receipts, but has only the few members of its fixture and one effect in the call that names an event.",
+   "reproduction": "A channel at its limits: 100 active agents with long names and host names, 100 unsettled effects, 50 duties and 20 proposals. Ask for the view with event_id of one of the caller's notices: receipts is []. An acknowledgement then fails with not_found. With short names (12/20/10 characters) the same lists take about 54 KB and still fit. Computed and traced by reading; not run.",
+   "root_cause": "The one entry that must be present is added late, from what is left of the budget.",
+   "impact": "A notice cannot be acknowledged through the client until effects, duties or proposals become fewer. The omitted count is right and nothing is lost. Only channels close to all limits at once are affected.",
+   "recommendation": "When event_id is given, read the caller's receipts for that event first and count them in used before the members are added, or keep a small part of the budget for them.",
+   "tradeoffs": "One or two entries fewer in another list, which is counted in omitted already.",
+   "verification": "Extend a_crowded_view_still_fits_what_a_client_reads with 100 members with long names and 100 effects before the call that names an event, and assert that this event is in receipts and that the answer stays below 64 KiB."
+  }
+ ],
+ "strengths": [
+  "One writer thread with an immediate transaction per operation; message, event and receipt are committed together and replays are checked by digest.",
+  "Hints carry no content, are bounded per organisation, and a slow reader is disconnected instead of buffered.",
+  "Membership, computer, session and lease are checked again inside the transaction that writes.",
+  "Upload bytes are synced before their offset is recorded, and commits outlive the request that asked for them.",
+  "Shutdown has a fixed order and leaves the writer its own time."
+ ],
+ "coverage": [
+  {
+   "module": "PQ-009",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Restart of an ended upload goes through the limit checks."
+  },
+  {
+   "module": "PQ-010",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Completion keeps the stage file until the writer answered and can be repeated."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Receipt scoped by channel and agent on both sides. A different gap in the same query is 3SM22-01."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Attribution names the agent of the session."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Claims and effects are checked for the whole thread."
+  },
+  {
+   "module": "PQ-044",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. A change that changes nothing writes a receipt."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Archive closes open proposals in its transaction."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. approved_sides and can_take_work check current membership."
+  },
+  {
+   "module": "PQ-047",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. can_take_work and require_can_answer are used for work, duties, role and transfers."
+  },
+  {
+   "module": "PQ-048",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Large leave results are rebuilt from events."
+  },
+  {
+   "module": "PQ-049",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Counts of what was left out are present."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Exact events of the page decide about delivery."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Attachment errors fail the page."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Per-upload lock and a fresh check before removal."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Unrecorded files are removed only after the grace period."
+  },
+  {
+   "module": "PQ-054",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Every socket send has a 10 second limit."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Server faults close with 1011."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. receipt_id derives a valid key."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. State and membership rechecked when the upload is completed."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Rechecked under the lock; no test, as recorded."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. end_claims_of_closed_sessions runs in every path that ends sessions that I read."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. One byte budget for the view; see 3SM22-02 for its order."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Leave result is bounded in the receipt and rebuilt on replay."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Shutdown stops workers, then sockets with 1012, then the writer."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "partial",
+   "note": "Web page hints filtered by visible channels; server side only read."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. An early completion is refused and loses nothing."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. See receipt_id."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Rename of an agent that left is membership_revoked."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. OWN_AGENTS and caller_channel_agents cover all agents."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Sessions and claims refuse a closed channel."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. A silent session is closed and replaced."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. unreconciled_effect_of_agent blocks a leave."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Event lists bounded with exact counts."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Shutdown waits at most 500 ms for goodbyes."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Returned work is open to all but the requester."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. abandoned_effect is used by view and resolution."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. require_heard in every acting path read."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. One broadcast queue per organisation."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. State read before bytes are written."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. settle keeps the lock until the writer answered."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "partial",
+   "note": "Client side; only the test was located."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. threads::reply_recipient, one rule."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Up to 100 effects, oldest first, before history; rest counted."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. 500 items, exact counts."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. truncated is returned by the roster route."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. saturating_add used."
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. threads.rs read."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. item_to_close is used."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. in_order sorts before the digest."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. MAX_NAMED_ITEMS = 500 in error.rs:15, applied at 693."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. places_taken counts active agents and pending invitations; 10,000 ever."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. WriterGuard notifies and mod.rs ends the server with writer_down."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. work::is_open_to_others."
+  },
+  {
+   "module": "3SM7-04",
+   "depth": "partial",
+   "note": "Test change; test present, not run."
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. threads::reply_recipient."
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. threads::reply_recipient."
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. is_uuid requires 36 characters."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. sessions::newest_open is the one rule."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. finish_writes flushes and syncs before the offset is recorded."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. The test drops every index in turn and would fail for an unlisted one."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. hand_over gives up after 4 intervals of 30 s or when access is lost."
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Both indexes in schema 018."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Same effect ID with another lease or reference is refused."
+  },
+  {
+   "module": "3SM13-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. The view is read in one read transaction (routes/coordination.rs)."
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Work to be checked keeps its flag on leave."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. parse_apply refuses the removed fields as unknown."
+  },
+  {
+   "module": "3SM16-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Same as LC16-01 on the server: refused as unknown fields."
+  },
+  {
+   "module": "LC16-01",
+   "depth": "partial",
+   "note": "Server route read; the command side only through the register."
+  },
+  {
+   "module": "3SM18-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Override preview exists and requires an administrator."
+  },
+  {
+   "module": "3SM18-02",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. proposal_holders is used on commit and on expiry."
+  },
+  {
+   "module": "3SM19-01",
+   "depth": "partial",
+   "note": "changes_coordination covers member_left and account_left; follow_owners read."
+  },
+  {
+   "module": "3SM20-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. Ordering read; the test fails without the ORDER BY."
+  },
+  {
+   "module": "3SM20-02",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. changes_coordination covers agent_assigned and agent_renamed, and the server sends the hint. The test covers the list of kinds and fails without them."
+  },
+  {
+   "module": "3SM21-01",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. RenameAgent publishes a members_changed hint unless replayed. The test waits for a hint with a higher head after the rename and times out without the fix."
+  },
+  {
+   "module": "4SS20-002",
+   "depth": "full",
+   "note": "Cause gone in the current code, read in full. require_active_member also checks the computer and its grant inside the transaction. The test calls add_member with a disconnected computer and fails without it."
+  },
+  {
+   "module": "4SS21-001",
+   "depth": "partial",
+   "note": "Server security area: only the test was located, the code was not read in this pass."
+  },
+  {
+   "module": "ARCH20-001",
+   "depth": "partial",
+   "note": "Server end read: agent_id is honoured in effect resolution. Test read and able to fail. The gap that the computer naming the agent has no test is recorded already."
+  },
+  {
+   "module": "LC21C-01",
+   "depth": "partial",
+   "note": "Client area: only the tests were located."
+  },
+  {
+   "module": "LC21C-02",
+   "depth": "partial",
+   "note": "Server end read: the receipt is looked up before the state in release and resolve. Client tests only located."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "Production code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "Production code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "Production code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "Production code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "Production code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "Production code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "Production code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "Production code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "Production code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "full",
+   "note": "Production code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "Production code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "full",
+   "note": "Production code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "Production code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "full",
+   "note": "Rules read in full and most tests."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "partial",
+   "note": "Read except a short part near the end of the production code (checkpoint, headroom, directory helpers)."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Writer, readers, checkpointing and all dispatch arms read; most try_* wrappers and tests not."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "Start, sweep and the whole shutdown sequence read; tests not."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "partial",
+   "note": "Migration runner and most of the validation read, plus the index test."
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "001, 006 to 009 and 018 read; of the others only the index definitions."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Creating, joining, reading and all authority helpers read; invitations (create, preview, redeem) not."
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "partial",
+   "note": "Read through archive; restore not."
+  },
+  {
+   "module": "src/server/routes/messages.rs",
+   "depth": "full",
+   "note": "Handlers and parsers read."
+  },
+  {
+   "module": "src/server/routes/claims.rs",
+   "depth": "full",
+   "note": "Handlers and parsers read."
+  },
+  {
+   "module": "src/server/routes/coordination.rs",
+   "depth": "full",
+   "note": "Handlers and parsers read."
+  },
+  {
+   "module": "src/server/routes/transitions.rs",
+   "depth": "full",
+   "note": "Handlers and parsers read."
+  },
+  {
+   "module": "src/server/routes/channels.rs",
+   "depth": "full",
+   "note": "Handlers and parsers read."
+  },
+  {
+   "module": "src/server/routes/uploads.rs",
+   "depth": "partial",
+   "note": "Handlers and parsers read."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "skimmed",
+   "note": "Timeouts, body limits and the device parser only."
+  },
+  {
+   "module": "src/server/routes/sessions.rs, routes/lifecycle.rs, purge.rs, retention.rs, web/*",
+   "depth": "not_read",
+   "note": "Not read; other passes."
+  },
+  {
+   "module": "src/workers.rs, src/service.rs, src/sync.rs",
+   "depth": "partial",
+   "note": "Only the paths that settle a send, read the coordination view and follow owners."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "not_read",
+   "note": "4.1 MB; the current code was read instead."
+  }
+ ],
+ "checks_run": [
+  "Read-only shell commands (cat, sed, head, tail, grep, awk, wc, ls) in the exported checkout",
+  "Searched for every test named in the register for this area: all exist",
+  "Python: computed serialized entry sizes for 3SM22-02 from sample objects with the same fields",
+  "Python: parsed this report and compared its keys with the schema"
+ ],
+ "limitations": [
+  "Nothing was built or run, so no test was seen to pass or fail; whether a test can fail was judged by reading. That was done for the tests of 3SM20-01, 3SM20-02, 3SM21-01, 3SM10-02, 4SS20-002 and ARCH20-001 (server). For the other ids the test was mostly only located.",
+  "Both findings were traced by reading, not reproduced.",
+  "Client and web parts of earlier fixes were read only where the coverage says so."
+ ],
+ "release_blockers": []
+}

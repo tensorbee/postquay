@@ -1,0 +1,307 @@
+{
+  "summary": "Full Round 41 independent read-only audit of Postquay server integration tests, exit suites, operational/backup/purge/retention/sync/web suites, test support harnesses, and Vitest web tests (pass 8b-tests-server). All Cycle 40 fixes in this area (TESTA40-001, TESTA40-002, TESTA40-003, TESTA40-004) as well as TESTB40-002 in tests/support/terminal.rs and prior Cycle 35-39 fixes (TESTA39-001, TESTA38-001..003, TESTA37-01, TESTA36-01..06, TESTA35-01..02, TESTB37-003) are verified directly in code with no regressions or unaddressed rejections/deferrals. Fresh line-by-line review of all 35 Rust test/support files and all 6 Vitest files found zero release blockers and three confirmed P4 test-harness resource-cleanup and BrokenPipe-race defects (TESTA41-001, TESTA41-002, TESTA41-003).",
+  "findings": [
+    {
+      "id": "TESTA41-001",
+      "title": "support::agent::spawn_session returns an unguarded Child and wait_exit skips wait() after kill()",
+      "category": "testing",
+      "location": "tests/support/agent.rs:180-212",
+      "evidence": "spawn_session (tests/support/agent.rs:180-198) spawns `postquay session launch` into an unguarded `mut child`, performs panicking readiness parsing (`read_line`, `serde_json::from_str`, `info[\"session_id\"].as_str().expect(...)`), and returns a raw `(Child, String)` with no Drop guard. All six callers in tests/agent_wait.rs (L155, L200, L223, L309, L340, L391) hold that bare `Child` across panicking setup/assertions (`let_it_wait`, `send_question`, `channel stop`, `session revoke`, SQLite updates, latency assertions) before calling `wait_with_output()`. Additionally, `wait_exit(child: &mut Child)` (tests/support/agent.rs:200-212) executes `let _ = child.kill(); panic!(\"session did not exit\");` on the 60 s timeout without calling `let _ = child.wait();`, leaving an unreaped zombie child.",
+      "reproduction": "1. Trigger any assertion failure in tests/agent_wait.rs between `spawn_session(...)` and `child.wait_with_output()`, or cause `session launch` to print non-JSON stderr before exiting: the spawned session process is never killed or reaped on unwind. 2. Trigger the 60 s timeout in `support::agent::wait_exit`: `child.kill()` sends SIGKILL and immediately panics without `child.wait()`, leaving a zombie child in the test runner process table.",
+      "root_cause": "spawn_session does not wrap `Child` in a Drop-guarded handle (unlike ServiceGuard in tests/support/agent.rs or ChildGuard in tests/server.rs), and `wait_exit` omits `let _ = child.wait();` after `child.kill()`.",
+      "impact": "On a test failure or timeout, orphaned `postquay session launch` subprocesses remain alive against the test server/temp home directory or remain as zombies until the test binary exits, risking noisy teardown errors or hung CI steps.",
+      "recommendation": "Wrap the spawned `Child` in a Drop-guarded wrapper (for example `SessionChild(Option<Child>)` with `Drop` calling `kill()` + `wait()`, plus `wait_with_output(mut self)` and `as_mut()`/`try_wait()` helpers) immediately after `.spawn()` in `spawn_session`, and add `let _ = child.wait();` after `let _ = child.kill();` in `wait_exit`.",
+      "tradeoffs": "Minimal mechanical update to the six callers in tests/agent_wait.rs; zero runtime or production impact.",
+      "verification": "Verify `spawn_session` wraps `Child` immediately after `.spawn()` and `wait_exit` calls `let _ = child.wait();` after `child.kill()`, then run `cargo test --test agent_wait`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA41-002",
+      "title": "Server startup helpers leak the live postquay serve child if readiness assertions panic",
+      "category": "testing",
+      "location": "tests/support/server.rs:215-261; tests/server.rs:58-103",
+      "evidence": "Both `tests/support/server.rs::spawn_server` (L215-261) and `tests/server.rs::start_server` (L58-103) spawn `postquay serve --config ...` into a bare local `mut child` and run multiple panicking operations (`read_line`, `serde_json::from_str`, `assert_eq!(readiness[\"ready\"].as_bool(), Some(true))`, `assert_eq!(readiness[\"schema_version\"].as_u64(), Some(21))`, `deletions_applied`, `deletions_unverified`, `listen.parse()`) before wrapping `child` in `TestServer` or `Server` (whose `Drop` impls call `kill()` + `wait()`). Neither helper kills or reaps `child` on unwind.",
+      "reproduction": "Cause any readiness assertion in `spawn_server` or `start_server` to fail while `postquay serve` is alive (for example, after bumping schema_version or modifying readiness JSON fields): the function panics and unwinds past the bare `Child` without killing or waiting on it, leaving `postquay serve` alive holding `server.lock` and its bound TCP port while the caller's `TempDir` is removed.",
+      "root_cause": "The spawned `Child` is not wrapped in a kill-and-wait Drop guard until after readiness validation completes.",
+      "impact": "When a readiness assertion fails during development or CI, leaked `postquay serve` processes linger on loopback ports and hold open handles in deleted temp directories until killed externally.",
+      "recommendation": "Wrap `child` in a small local `ChildGuard(Option<Child>)` (kill + wait in `Drop`) immediately after `.spawn()` in both `tests/support/server.rs::spawn_server` and `tests/server.rs::start_server`, calling `guard.take()` only when handing ownership to `TestServer` or `Server`.",
+      "tradeoffs": "Adds ~10 lines of local Drop guard code in each test helper; zero effect on passing tests or production binaries.",
+      "verification": "Confirm both helpers construct a Drop guard immediately after `.spawn()` and run `cargo test --test server` and one `support::server`-backed test binary.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA41-003",
+      "title": "support::host::run_step panics on BrokenPipe stdin write and leaks child if the driver exits early",
+      "category": "testing",
+      "location": "tests/support/host.rs:133-147",
+      "evidence": "In `tests/support/host.rs::run_step` (L133-147), the `Some(input)` arm writes to the child's stdin with `child.stdin.take().expect(\"driver stdin\").write_all(input).expect(\"write driver stdin\");` and only calls `child.wait_with_output()` on the next line, with no `Drop` guard on `child` and no handling for `std::io::ErrorKind::BrokenPipe`. By contrast, every other stdin test helper in the repository (`tests/support/agent.rs:50-58`, `tests/server_messages.rs:1203-1210`, `tests/operational_drills.rs:120-127`, `tests/exit_s09.rs:76-83`) explicitly ignores `ErrorKind::BrokenPipe` for early-exiting refusal commands. `run_step` is called with `Some(body)` in refusal scenarios such as `tests/exit_s09.rs:1756-1767` (sending after device revocation).",
+      "reproduction": "Run a host-driver step with `input = Some(...)` where `postquay session launch` or the driver exits with a refusal before the parent thread's `write_all(input)` syscall executes (for example under CPU contention during `tests/exit_s09.rs:1756-1767`): `write_all` returns `EPIPE` (`BrokenPipe`), causing `.expect(\"write driver stdin\")` to panic instead of collecting the expected refusal `Step` via `wait_with_output()`, while also leaking the unreaped child.",
+      "root_cause": "`run_step` was not updated with the `ErrorKind::BrokenPipe` tolerance and cleanup pattern used by `tests/support/agent.rs::run_stdin` and the other stdin helpers.",
+      "impact": "Under load, refusal tests invoking `support::host::run_step` with stdin input can spuriously panic with `write driver stdin: BrokenPipe` instead of asserting the expected refusal output, and leave the child unreaped on unwind.",
+      "recommendation": "Match the `ErrorKind::BrokenPipe` handling in `tests/support/agent.rs:50-58` (ignore `BrokenPipe`, panic only on other I/O errors) and guard `child` until `wait_with_output()` consumes it.",
+      "tradeoffs": "No downside; non-BrokenPipe write failures still fail loudly and the real refusal status/stderr is always captured by `wait_with_output()`.",
+      "verification": "Verify `BrokenPipe` is ignored and `child` is guarded in `tests/support/host.rs::run_step`, then run `cargo test --test exit_s09`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All Cycle 40 findings in this area (TESTA40-001, TESTA40-002, TESTA40-003, TESTA40-004) and TESTB40-002 in tests/support/terminal.rs are cleanly fixed and verified directly in code with zero remaining missing busy_timeout sites on live SQLite connections and consistent Barrier synchronization across concurrent server race tests.",
+    "Real-binary end-to-end coverage across HTTP, WebSocket, SQLite durability/WAL, purge tombstones, retention, sync, backup/restore, tenancy, transfers, leave/revocation, and S07-S11 exit suites validates observable state, error codes, and database invariants rather than mocks.",
+    "Self-update crash-recovery tests in tests/exit_s11.rs use deterministic synchronization (SIGSTOP + ResumeOnDrop + KillChildOnDrop for Kill Point 1; marker-gated wrapper with atomic marker check + KillChildOnDrop for Kill Point 2) instead of fragile sleeps.",
+    "Web coverage combines live-server integration tests (tests/web.rs, including PTY-driven setup, approval workflows, and attachment security surfaces) with Vitest unit/component tests and axe-core accessibility assertions (web/src/pages/pages.test.tsx).",
+    "Proxy-backed fault-injection tests (tests/support/proxy.rs, tests/operational_drills.rs, tests/server_uploads.rs) exercise byte-budgeted truncation, half-open streams, and retry/resume invariants reliably without relying on flaky external network conditions."
+  ],
+  "coverage": [
+    {
+      "module": "tests/support/mod.rs",
+      "depth": "full",
+      "note": "Read all 11 lines; exposes shared test support modules."
+    },
+    {
+      "module": "tests/support/server.rs",
+      "depth": "full",
+      "note": "Read all 538 lines. Verified TESTA39-001 (`open_db` L512-519 configures 5 s `busy_timeout`), TESTA36-03/TESTB37-003/TESTA38-001 (`pin_origin`/`pin_origin_as` L109-148 check SQLite errors and set 5 s `busy_timeout`; zero `free_port()` helpers), and schema_version == 21 assertion (L233). Found TESTA41-002 in `spawn_server` (L215-261)."
+    },
+    {
+      "module": "tests/support/agent.rs",
+      "depth": "full",
+      "note": "Read all 220 lines. Verified `run_stdin` (L50-58) ignores `BrokenPipe` and `ServiceGuard` kills/reaps on drop. Found TESTA41-001 in `spawn_session` and `wait_exit` (L180-212)."
+    },
+    {
+      "module": "tests/support/host.rs",
+      "depth": "full",
+      "note": "Read all 191 lines. Found TESTA41-003 in `run_step` (L133-147): `write_all(input).expect(...)` lacks `BrokenPipe` handling and a `Child` Drop guard."
+    },
+    {
+      "module": "tests/support/terminal.rs",
+      "depth": "full",
+      "note": "Read all 120 lines. Verified TESTB40-002 (L44-120): parent drops slave FD from `&mut Command`, drains stdout/stderr/PTY master concurrently with `poll()`-bounded reads, and calls `child.kill()` + `child.wait()` on timeout."
+    },
+    {
+      "module": "tests/support/proxy.rs",
+      "depth": "full",
+      "note": "Read all 443 lines. Verified TCP proxy shutdown join handling, byte-budgeted truncation/fault rules, and clean socket lifecycle."
+    },
+    {
+      "module": "tests/support/leak.rs",
+      "depth": "full",
+      "note": "Read all 14 lines. Simple secret-leak assertion helper."
+    },
+    {
+      "module": "tests/support/skip.rs",
+      "depth": "full",
+      "note": "Read all 15 lines. Verified optional skip helper."
+    },
+    {
+      "module": "tests/support/scratch.rs",
+      "depth": "full",
+      "note": "Read all 30 lines. Verified isolated temp-root helper."
+    },
+    {
+      "module": "tests/server.rs",
+      "depth": "full",
+      "note": "Read all 934 lines. Verified TESTA40-001 (`journal_mode` L206-215 and `user_version` L727-735 configure 5 s `busy_timeout`), TESTA40-002 (`a_signal_right_after_the_ready_line_still_exits_cleanly` L663-706 uses `ChildGuard` with kill+wait on drop and `wait_timeout(..., WAIT)`), and schema_version == 21 checks (L86, L454). Found TESTA41-002 in `start_server` (L58-103)."
+    },
+    {
+      "module": "tests/server_purge.rs",
+      "depth": "full",
+      "note": "Read all 2108 lines. Verified TESTA40-001 (`tombstone` L483-501 sets 5 s `busy_timeout` and uses `.optional().expect(\"query tombstone\")`; L595-602 sets 5 s `busy_timeout`) and TESTA40-003 (`an_unremovable_channel_file_fails_honestly_and_resumes_after_a_restart` L1564-1580 declares `UnlockOnDrop` after `server` and before `set_permissions(..., 0o500)` so permissions are restored before `TempDir` drops)."
+    },
+    {
+      "module": "tests/server_tenancy.rs",
+      "depth": "full",
+      "note": "Read all 770 lines. Verified TESTA40-004 (L581-598 synchronizes both racing threads via `Arc::new(Barrier::new(2))`)."
+    },
+    {
+      "module": "tests/server_membership.rs",
+      "depth": "full",
+      "note": "Read all 986 lines. Verified TESTA40-004 (L577-686 synchronizes all three two-thread race blocks via `Arc::new(Barrier::new(2))`)."
+    },
+    {
+      "module": "tests/server_transfers.rs",
+      "depth": "full",
+      "note": "Read all 2805 lines. Verified TESTA40-004 (L2659-2690 synchronizes both racing transfer threads via `Arc::new(Barrier::new(2))`) and schema_version == 21 check (L2790)."
+    },
+    {
+      "module": "tests/server_messages.rs",
+      "depth": "full",
+      "note": "Read all 1686 lines. Verified TESTA36-05 (L916-925) and `BrokenPipe`-safe stdin helper (L1203-1210)."
+    },
+    {
+      "module": "tests/server_uploads.rs",
+      "depth": "full",
+      "note": "Read all 1672 lines. Verified TESTA36-06 (L1192-1201) and confirmed `server_row` callers assert `Some(...)` so `.ok()` cannot produce a false pass."
+    },
+    {
+      "module": "tests/server_lifecycle.rs",
+      "depth": "full",
+      "note": "Read all 1807 lines. Verified lifecycle transitions, concurrency checks, and schema_version == 21 check (L1774)."
+    },
+    {
+      "module": "tests/server_trim.rs",
+      "depth": "full",
+      "note": "Read all 988 lines. Verified trim invariants, error assertions, and clean temp/server lifecycle."
+    },
+    {
+      "module": "tests/server_stream.rs",
+      "depth": "full",
+      "note": "Read all 494 lines. Verified WebSocket streaming/cursor/reconnect tests and timeouts."
+    },
+    {
+      "module": "tests/server_sync.rs",
+      "depth": "full",
+      "note": "Read all 415 lines. Verified server-side sync endpoints, idempotency, and conflict assertions."
+    },
+    {
+      "module": "tests/server_retention.rs",
+      "depth": "full",
+      "note": "Read all 736 lines. Verified server retention enforcement, purge interaction, and DB assertions."
+    },
+    {
+      "module": "tests/server_coordination.rs",
+      "depth": "full",
+      "note": "Read all 1123 lines. Verified coordinator routing, approvals, and policy checks."
+    },
+    {
+      "module": "tests/server_claims.rs",
+      "depth": "full",
+      "note": "Read all 1034 lines. Verified claim creation, expiry, renewal, and conflict invariants."
+    },
+    {
+      "module": "tests/server_leave.rs",
+      "depth": "full",
+      "note": "Read all 1617 lines. Verified schema_version == 21 (L1600) and confirmed `two_simultaneous_leaves_commit_once` (L1475-1508) deterministically receives `409 session_closed` against `src/server/routes/transitions.rs` / `src/server/transitions.rs`."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read all 1641 lines. Verified TESTA38-003 (`web_approvals_attachments_and_setup_security_surfaces` L1340-1641 exercises `/web/api/approvals*`, `/web/api/channels/.../attachments/...`, and `/web/api/setup` over real HTTP + PTY with `StopChild` drop guard)."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "full",
+      "note": "Read all 1464 lines. Verified client/server sync workflows, SQLite busy_timeout usage, and refusal/recovery assertions."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "Read all 1348 lines. Verified TESTA40-001 (`server_message_count` L422-436, `local_upload_state` L438-493, `server_upload_state` L495-512, and `run_drill` L695, L1043 all set 5 s `busy_timeout`) and TESTA38-001/TESTB37-003 (`pin_origin` L682-706)."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "Read all 1383 lines. Verified TESTA35-01 (L715-779) and schema_version == 21 checks (L514, L610, L913, L1131)."
+    },
+    {
+      "module": "tests/purge_job.rs",
+      "depth": "full",
+      "note": "Read all 501 lines. Verified purge worker scheduling, tombstone verification, and retry/error tests."
+    },
+    {
+      "module": "tests/retention_policy.rs",
+      "depth": "full",
+      "note": "Read all 805 lines. Verified retention policy evaluation, CLI output, and boundary cases."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "full",
+      "note": "Read all 1073 lines. Verified TESTA38-001/TESTB37-003 (L433-456; no `free_port()` helpers; checked `pin_origin`)."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "full",
+      "note": "Read all 1218 lines. Verified TESTA38-001/TESTB37-003 (L733-756; no `free_port()` helpers; checked `pin_origin`)."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "full",
+      "note": "Read all 1873 lines. Verified TESTA38-001/TESTB37-003 (L738-755) and `BrokenPipe`-safe local stdin helper (L76-83), while noting L1756-1767 calls `support::host::run_step` with `Some(...)` (see TESTA41-003)."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read all 572 lines. Verified S10 exit criteria, process cleanup, and assertion coverage."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read all 851 lines. Verified TESTA36-02/TESTA37-01/TESTA38-002 (L479-672): Kill Point 1 uses `SIGSTOP` + `ResumeOnDrop` + `KillChildOnDrop` asserting `pending[\"phase\"] == \"verified\"` and resume note; Kill Point 2 uses marker-gated wrapper (`&& [ -e '{hit}' ]`) + `KillChildOnDrop` asserting `pending[\"phase\"] == \"replaced\"` and `committed` after `service start`."
+    },
+    {
+      "module": "web/src/pages/pages.test.tsx",
+      "depth": "full",
+      "note": "Read all 1247 lines. Verified TESTA35-02/TESTA36-01/TESTA36-04 (L54-85, L1055-1102): real page/component interaction tests, error/empty states, and axe-core accessibility assertions."
+    },
+    {
+      "module": "web/src/lib/session.test.ts",
+      "depth": "full",
+      "note": "Read all 156 lines. Verified session state tests; confirmed Vitest file isolation prevents global stub leakage across test files."
+    },
+    {
+      "module": "web/src/lib/threads.test.ts",
+      "depth": "full",
+      "note": "Read all 85 lines. Verified thread grouping/ordering assertions."
+    },
+    {
+      "module": "web/src/lib/approvals.test.ts",
+      "depth": "full",
+      "note": "Read all 33 lines. Verified approval formatting/filtering assertions."
+    },
+    {
+      "module": "web/src/lib/clipboard.test.ts",
+      "depth": "full",
+      "note": "Read all 17 lines. Verified clipboard fallback assertions."
+    },
+    {
+      "module": "web/src/lib/utils.test.ts",
+      "depth": "full",
+      "note": "Read all 13 lines. Verified utility helper assertions."
+    },
+    {
+      "module": "tests/agent_wait.rs",
+      "depth": "partial",
+      "note": "Read all 424 lines to trace all six callers of `support::agent::spawn_session` (L155, L200, L223, L309, L340, L391) for TESTA41-001."
+    },
+    {
+      "module": "src/server/routes/transitions.rs",
+      "depth": "partial",
+      "note": "Read lines 1-300 to confirm `open_session_lenient` ordering for `tests/server_leave.rs::two_simultaneous_leaves_commit_once`."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "partial",
+      "note": "Read lines 500-800 to confirm session-closed vs membership check ordering for `tests/server_leave.rs`."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "partial",
+      "note": "Read lines 550-700 and 1750-1900 to confirm Kill Point 2 `finish_replacement` `--version` check and `O_CLOEXEC` lock behavior for `tests/exit_s11.rs`."
+    },
+    {
+      "module": "review-context/findings.md",
+      "depth": "partial",
+      "note": "Read lines 1-800 and 1100-1515 covering Cycle 28-40 findings, rejections, and fixed-pending-review status; cross-checked every finding in area."
+    }
+  ],
+  "checks_run": [
+    "Static read-only inspection of all assigned Rust test files, test support helpers, Vitest test files, review-context ledger/diff/evidence, and relevant production code paths under /tmp/pq-audit/neon.",
+    "No builds, test runs, git commands, or network calls were executed (strictly read-only audit environment)."
+  ],
+  "limitations": [
+    "Strictly read-only inspection: could not execute `cargo test`, `vitest`, or platform-specific macOS/Windows test branches.",
+    "No directory-listing tool was available in the read-only toolset; all 35 assigned Rust test/support files and all 6 Vitest files listed in review-context/evidence.md were located and read in full, and additional candidate filenames in tests/ and web/src/ were probed."
+  ],
+  "release_blockers": []
+}

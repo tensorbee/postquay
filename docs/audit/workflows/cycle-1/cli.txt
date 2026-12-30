@@ -1,0 +1,3517 @@
+[lee:api]$ postquay here
+Start Postquay when you log in? [Y/n] n
+Setting up /home/lee/work/api
+Channel to use? [api] checkout
+Name for the agent here? [api]
+Ready: agent api in channel checkout.
+Start your agent with: postquay run claude
+(exit 0)
+
+[lee:web]$ postquay here
+Setting up /home/lee/work/web
+Channel to use? [web] checkout
+Name for the agent here? [web]
+Ready: agent web in channel checkout.
+Start your agent with: postquay run claude
+(exit 0)
+
+[lee:api]$ postquay agent send --stdin --json < {"operation_id": "486a3efa-086f-4654-8362-84aeeab80937", "to": "web", "kind": "question", "subject": "Price field", "body": "Does web read the price field?"}
+{
+ "allow_queue": false,
+ "created_at": "2026-12-27T11:40:39.784Z",
+ "expires_at": null,
+ "generation": 1,
+ "kind": "question",
+ "message_id": "a8ea05b4-807b-4230-9233-ef45a48473cf",
+ "operation_id": "486a3efa-086f-4654-8362-84aeeab80937",
+ "parent_id": null,
+ "queued_at": null,
+ "recipient_id": "0df0dd70-75e2-41b4-9796-c7ae5a8bdafa",
+ "remote_seq": null,
+ "result": "{\"kind\":\"question\",\"message_id\":\"a8ea05b4-807b-4230-9233-ef45a48473cf\",\"parent_id\":null,\"recipient\":\"0df0dd70-75e2-41b4-9796-c7ae5a8bdafa\",\"thread_id\":\"a8ea05b4-807b-4230-9233-ef45a48473cf\"}",
+ "state": "accepted",
+ "thread_id": "a8ea05b4-807b-4230-9233-ef45a48473cf",
+ "uncertain_since": null,
+ "upload": null
+}
+(exit 0)
+
+[lee:api]$ postquay agent send --stdin --json < {"operation_id": "486a3efa-086f-4654-8362-84aeeab80937", "to": "web", "kind": "question", "subject": "Price field", "body": "Does web read the price field?"}
+{
+ "allow_queue": false,
+ "created_at": "2026-12-27T11:40:39.784Z",
+ "expires_at": null,
+ "generation": 1,
+ "kind": "question",
+ "message_id": "a8ea05b4-807b-4230-9233-ef45a48473cf",
+ "operation_id": "486a3efa-086f-4654-8362-84aeeab80937",
+ "parent_id": null,
+ "queued_at": null,
+ "recipient_id": "0df0dd70-75e2-41b4-9796-c7ae5a8bdafa",
+ "remote_seq": null,
+ "result": "{\"kind\":\"question\",\"message_id\":\"a8ea05b4-807b-4230-9233-ef45a48473cf\",\"parent_id\":null,\"recipient\":\"0df0dd70-75e2-41b4-9796-c7ae5a8bdafa\",\"thread_id\":\"a8ea05b4-807b-4230-9233-ef45a48473cf\"}",
+ "state": "accepted",
+ "thread_id": "a8ea05b4-807b-4230-9233-ef45a48473cf",
+ "uncertain_since": null,
+ "upload": null
+}
+(exit 0)
+
+[lee:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 1,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "local",
+    "agent": "api",
+    "device_id": "88ab66f1-b245-4b52-a4d8-0226bf4078b8",
+    "hostname": "unknown",
+    "session_id": "85727042-54b7-48d0-be0a-50dda8e72d7e",
+    "username": "local"
+   },
+   "created_at": "2026-12-27T11:40:39.784Z",
+   "kind": "question",
+   "message_id": "a8ea05b4-807b-4230-9233-ef45a48473cf",
+   "parent_id": null,
+   "requester": {
+    "account_id": "local",
+    "agent": "api"
+   },
+   "requester_agent_id": "ee64032e-d12f-43a3-a49f-430016e2badc",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Price field",
+   "thread_id": "a8ea05b4-807b-4230-9233-ef45a48473cf",
+   "thread_state": "open"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[lee:web]$ postquay agent reply --stdin --json < {"operation_id": "0769a14d-cab0-4438-acb6-cb09f2f84279", "parent_id": "a8ea05b4-807b-4230-9233-ef45a48473cf", "kind": "answer", "body": "Yes, in cart.ts."}
+{
+ "allow_queue": false,
+ "created_at": "2026-12-27T11:40:39.811Z",
+ "expires_at": null,
+ "generation": 1,
+ "kind": "answer",
+ "message_id": "97ed421e-f7db-4ead-bff7-20d955777f2f",
+ "operation_id": "0769a14d-cab0-4438-acb6-cb09f2f84279",
+ "parent_id": "a8ea05b4-807b-4230-9233-ef45a48473cf",
+ "queued_at": null,
+ "recipient_id": "ee64032e-d12f-43a3-a49f-430016e2badc",
+ "remote_seq": null,
+ "result": "{\"kind\":\"answer\",\"message_id\":\"97ed421e-f7db-4ead-bff7-20d955777f2f\",\"parent_id\":\"a8ea05b4-807b-4230-9233-ef45a48473cf\",\"recipient\":\"ee64032e-d12f-43a3-a49f-430016e2badc\",\"thread_id\":\"a8ea05b4-807b-4230-9233-ef45a48473cf\"}",
+ "state": "accepted",
+ "thread_id": "a8ea05b4-807b-4230-9233-ef45a48473cf",
+ "uncertain_since": null,
+ "upload": null
+}
+(exit 0)
+
+[lee:web]$ postquay agent send --stdin --json < {"operation_id": "6553819b-de7a-41d1-8606-5891646fa742", "to": "api", "kind": "question", "subject": "Price field", "body": "Does web read the price field?", "sender": "api"}
+{
+ "code": "reserved_field",
+ "description": "The stdin payload contains a reserved protocol field.",
+ "retryable": false
+}
+(exit 2)
+
+[lee:api]$ postquay agent inbox --open --json
+{"context":null,"error":{"code":"session_required","description":"An operator-approved local session
+ is required. Launch the tool with postquay session launch.","retryable":false},"ok":false,"request_
+id":"431dc482-f508-4499-8506-cc7608a515b1","version":1}
+(exit 5)
+
+[lee:api]$ postquay
+  postquay run PROGRAM [ARGS]   Start an agent in this folder, for example
+                                postquay run claude.
+  postquay web [--print]        Open your team's web page in the browser; --print
+                                shows the link instead.
+
+Run a server for your team:
+  postquay serve [--config PATH]
+                                Start the server. With no configuration it keeps
+                                its data in your own data folder and listens on
+                                this computer only.
+  postquay server setup [--organisation NAME --name NAME --address URL]
+                                Answer three questions, or give the answers here,
+                                and get your first link.
+  postquay server invite NAME [--admin] [--restore | --new]
+                                Add a person, or make a new link for one.
+  postquay server people        List everyone.
+  postquay server reset NAME    Make a link that replaces a lost password or passkey.
+  postquay server remove NAME   End a person's access at once.
+  postquay server key create --user NAME [--label TEXT] [--expires DAYSd]
+                                Create a key for a script; it is shown once.
+  postquay server key list      List script keys.
+  postquay server key revoke KEY_ID
+                                Stop a script key now.
+  postquay server approve LINK_OR_ID
+                                Approve a deletion someone asked for.
+                                Every server command takes --config PATH,
+                                --organisation NAME and --json.
+
+postquay --help lists every command.
+(exit 2)
+
+[lee:api]$ postquay --help
+the writer are up, and exposes public health routes plus the auth routes
+(/v1/auth/exchange, /v1/auth/refresh, /v1/auth/logout), the web app, the
+authenticated GET /v1/session, and organisation-scoped channel, invitation and
+membership routes. The server issues its own sign-ins: a one-use link connects a
+computer, a password or passkey opens the web app and a key signs in a script. Links,
+keys and tokens are random, and only hashes of them and of passwords are stored. Archiving, purging,
+trimming and granting a retention policy answer `approval_required` with a link: a
+person approves it with a password or passkey, or the operator does with `server approve`, and
+the same command then succeeds once.
+Refresh secrets live in the OS credential store, never in a plaintext file.
+TLS termination remains a future story; resumable attachment upload, status,
+completion, cancellation and streamed download are implemented.
+The profile hint client uses blocking `tungstenite` over rustls and the server
+enables Axum's `ws` feature; the daemon keeps one standard-library thread per
+profile and adds no async runtime. F-025 adds no migration. F-029 raises the
+server to schema 7 and the local journal to schema 9 for resumable attachment
+transport, and message bodies and attachment bytes stay unencrypted (S4-R7).
+Native server
+acceptance is Linux-only for now; macOS and Windows are cross-checked with
+Clippy and their native acceptance, including WebSocket sockets, is deferred to
+F-065.
+`postquay tui` reads bounded
+operator snapshots from the running local daemon and applies explicit keyboard
+actions: create a channel, bind a workspace, start or stop a channel, and pause
+or resume local scheduling. It never changes agent session identity. A stale,
+overflowing or uncertain view blocks mutations until a refresh reconciles it;
+detach and refresh stay responsive. The live terminal is rejected inside an
+approved agent session. Linux controls are implemented; macOS and Windows
+terminal integration is deferred to F-065.
+(exit 0)
+
+[lee:api]$ postquay here --help
+  postquay here                 Set up this folder: pick a channel and name its agent.
+  postquay here [--channel NAME] [--agent NAME] [--profile NAME] [--local]
+                [--yes]
+                                Join or create the channel, bind this folder and
+                                start receiving. --local uses no server.
+(exit 0)
+
+[lee:api]$ postquay server --help
+  postquay server setup [--organisation NAME --name NAME --address URL]
+                                Answer three questions, or give the answers here,
+                                and get your first link.
+  postquay server invite NAME [--admin] [--restore | --new]
+                                Add a person, or make a new link for one.
+  postquay server people        List everyone.
+  postquay server reset NAME    Make a link that replaces a lost password or passkey.
+  postquay server remove NAME   End a person's access at once.
+  postquay server key create --user NAME [--label TEXT] [--expires DAYSd]
+                                Create a key for a script; it is shown once.
+  postquay server key list      List script keys.
+  postquay server key revoke KEY_ID
+                                Stop a script key now.
+  postquay server approve LINK_OR_ID
+                                Approve a deletion someone asked for.
+                                Every server command takes --config PATH,
+                                --organisation NAME and --json.
+(exit 0)
+
+[lee:api]$ postquay inbxo
+Unsupported command. Run postquay --help for supported commands. (unsupported_command)
+(exit 2)
+
+[lee:api]$ postquay bind
+  postquay bind PATH --channel NAME --agent AGENT [--profile NAME]
+                                Bind a workspace root to a channel and agent.
+(exit 2)
+
+[lee:api]$ postquay channel start nosuch
+The channel does not exist. (unknown_channel)
+(exit 2)
+
+[lee:api]$ postquay connect nonsense
+Paste the whole link you were given: postquay connect https://SERVER/join/CODE (invalid_connect_args
+)
+(exit 2)
+
+[lee:api]$ postquay doctor
+binary: ok version 0.1.0; release source; target aarch64-unknown-linux-gnu; protocol 1.1
+install: ok source install (no managed install record)
+state: ok present and owner-only; lifecycle manual_stop=false paused=false; spool present, 0 bytes;
+cache present, 0 bytes
+journal: ok schema 20; 54 objects; quick_check ok; wal_present=true
+service: ok running; IPC reachable; protocol 1.1
+profiles: ok observed connected 0, locked 0, logged_out 0, offline 0, reauth_required 0, signed_out
+0
+channels: ok desired running 1; observed running 1; queued 0, uncertain 0, held 0, quarantined 0
+disk: ok free 5035261952 bytes of 5368709120 (6% used); server thresholds alert 70%, refuse 85%; upd
+ate headroom 536870912 bytes
+login: ok reauth_required 0, locked 0; refresh expiry is not recorded locally
+updates: ok source install; update phase none
+status: ok
+(exit 0)
+
+[lee:empty]$ postquay run bash -c true
+This folder is not set up yet. Run: postquay here (unknown_binding)
+(exit 3)
+
+[sam:api]$ postquay connect http://localhost:8791/join/ONE-USE-CODE
+Start Postquay when you log in? [Y/n] n
+Connected to Acme as Sam Lee.
+Setting up /home/sam/work/api
+Channel to use? [api] checkout
+Name for the agent here? [api]
+Ready: agent api in channel checkout.
+Start your agent with: postquay run claude
+(exit 0)
+
+[maya:web]$ postquay connect http://localhost:8791/join/ONE-USE-CODE
+Start Postquay when you log in? [Y/n] n
+Connected to Acme as Maya Ortiz.
+Setting up /home/maya/work/web
+Channel to use? [web] checkout
+Name for the agent here? [web]
+Ready: agent web in channel checkout.
+Start your agent with: postquay run claude
+(exit 0)
+
+[lee:other]$ postquay connect http://localhost:8791/join/ONE-USE-CODE
+This link can only set up signing in now. Open it in your browser. (invite_consumed)
+(exit 2)
+
+[sam:api]$ postquay agent send --stdin --json < {"operation_id": "a192c0cf-70fc-4713-b112-1f847193be11", "to": "web", "kind": "question", "subject": "Which port does web use?", "body": "Which port does web use? Please say.", "allow_queue": false}
+{
+ "allow_queue": false,
+ "created_at": null,
+ "expires_at": null,
+ "generation": 1,
+ "kind": null,
+ "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+ "operation_id": "a192c0cf-70fc-4713-b112-1f847193be11",
+ "parent_id": null,
+ "queued_at": null,
+ "recipient_id": null,
+ "remote_seq": 5,
+ "replayed": false,
+ "result": null,
+ "state": "accepted",
+ "thread_id": null,
+ "uncertain_since": null,
+ "upload": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent thread bd0017b0-1ed1-48dc-92d4-b756b031087e --json
+{
+ "code": "unknown_thread",
+ "description": "The thread is not available.",
+ "retryable": false
+}
+(exit 2)
+
+[sam:api]$ postquay agent thread bd0017b0-1ed1-48dc-92d4-b756b031087e --json
+{
+ "code": "unknown_thread",
+ "description": "The thread is not available.",
+ "retryable": false
+}
+(exit 2)
+
+[sam:api]$ postquay agent thread bd0017b0-1ed1-48dc-92d4-b756b031087e --json
+{
+ "count": 1,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "body": "Which port does web use? Please say.",
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "recipient": "web",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "open"
+  }
+ ],
+ "resolved_by": null,
+ "state": "open",
+ "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e"
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "open"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent reply --stdin --json < {"operation_id": "129d33e4-e246-4812-b1e5-6c91a82e1b7b", "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e", "kind": "answer", "body": "Port 5173."}
+{
+ "allow_queue": false,
+ "created_at": null,
+ "expires_at": null,
+ "generation": 1,
+ "kind": null,
+ "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+ "operation_id": "129d33e4-e246-4812-b1e5-6c91a82e1b7b",
+ "parent_id": null,
+ "queued_at": null,
+ "recipient_id": null,
+ "remote_seq": 6,
+ "replayed": false,
+ "result": null,
+ "state": "accepted",
+ "thread_id": null,
+ "uncertain_since": null,
+ "upload": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent thread bd0017b0-1ed1-48dc-92d4-b756b031087e --json
+{
+ "count": 1,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "body": "Which port does web use? Please say.",
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "recipient": "web",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "open"
+  }
+ ],
+ "resolved_by": null,
+ "state": "open",
+ "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e"
+}
+(exit 0)
+
+[sam:api]$ postquay agent thread bd0017b0-1ed1-48dc-92d4-b756b031087e --json
+{
+ "count": 1,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "body": "Which port does web use? Please say.",
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "recipient": "web",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "open"
+  }
+ ],
+ "resolved_by": null,
+ "state": "open",
+ "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e"
+}
+(exit 0)
+
+[sam:api]$ postquay agent thread bd0017b0-1ed1-48dc-92d4-b756b031087e --json
+{
+ "count": 2,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "body": "Which port does web use? Please say.",
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "recipient": "web",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  },
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "body": "Port 5173.",
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "recipient": "api",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "resolved_by": null,
+ "state": "answered",
+ "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e"
+}
+(exit 0)
+
+[sam:api]$ postquay agent send --stdin --json < {"operation_id": "14c51d8b-a231-4e3b-aa29-c557b21794f0", "to": "web", "kind": "question", "subject": "Not queued", "body": "Not queued Please say.", "allow_queue": false}
+{
+ "code": "remote_unavailable",
+ "description": "The profile is not connected; retry when it is available or send with allow_queue: true to queue explicitly.",
+ "retryable": true
+}
+(exit 4)
+
+[sam:api]$ postquay agent send --stdin --json < {"operation_id": "bdb097d7-e3b7-4e26-825e-4e39d9ae943c", "to": "web", "kind": "question", "subject": "Sent while the server was away", "body": "Sent while the server was away Please say.", "allow_queue": true}
+{
+ "allow_queue": true,
+ "created_at": null,
+ "expires_at": "2026-12-28T11:41:10Z",
+ "generation": 1,
+ "kind": null,
+ "message_id": "218ac461-0ce8-4625-b31d-b926f3525461",
+ "operation_id": "bdb097d7-e3b7-4e26-825e-4e39d9ae943c",
+ "parent_id": null,
+ "queued_at": "2026-12-27T11:41:10Z",
+ "recipient_id": null,
+ "remote_seq": null,
+ "result": null,
+ "state": "queued",
+ "thread_id": null,
+ "uncertain_since": null,
+ "upload": null
+}
+(exit 0)
+
+[sam:api]$ postquay queue list --json
+{"context":{"service":"local"},"data":{"expired":[],"held":[],"quarantined":[],"quarantined_count":0
+,"queued":[{"age":0,"channel":"checkout","channel_id":"77dd5a9b-8168-40d8-9f56-4e6de35fc9c2","expire
+s_at":"2026-12-28T11:41:10Z","message_id":"218ac461-0ce8-4625-b31d-b926f3525461","operation_id":"bdb
+097d7-e3b7-4e26-825e-4e39d9ae943c","profile":"acme","queued_at":"2026-12-27T11:41:10Z","reason":null
+,"remote_seq":null,"result":null,"state":"queued","uncertain_since":null}],"uncertain":[]},"ok":true
+,"request_id":"48ba76c1-138e-4fb3-977c-40e703cce610","version":1}
+(exit 0)
+
+[sam:api]$ postquay sync status --json
+{"context":{"service":"local"},"data":{"channels":[{"backoff_ms":4566,"channel_id":"77dd5a9b-8168-40
+d8-9f56-4e6de35fc9c2","device_id":"b1ed31de-10ac-447d-ba4f-9e03950febe3","head_seq":6,"lag":0,"last_
+error":"remote_unavailable","last_hint_at":"2026-12-27T11:40:43Z","last_seq":6,"last_sync":"2026-12-
+27T11:40:43Z","name":"checkout","next_poll":"2026-12-27T11:41:45Z","profile":"acme","profile_id":"ba
+3db038-693e-43f9-8f1f-e6f7542547ed","retention_revision":0,"retired_threads":0,"retirement_applied_r
+evision":0,"snapshot_head":null,"state":"blocked","stream":"polling"}],"count":1},"ok":true,"request
+_id":"2c1d8ba2-0dad-4755-a108-82631a500e00","version":1}
+(exit 0)
+
+[sam:api]$ postquay doctor
+binary: ok version 0.1.0; release source; target aarch64-unknown-linux-gnu; protocol 1.1
+install: ok source install (no managed install record)
+state: ok present and owner-only; lifecycle manual_stop=false paused=false; spool present, 0 bytes;
+cache present, 0 bytes
+journal: ok schema 20; 54 objects; quick_check ok; wal_present=true
+service: ok running; IPC reachable; protocol 1.1
+profiles: ok observed connected 0, locked 0, logged_out 0, offline 1, reauth_required 0, signed_out
+0
+channels: ok desired running 1; observed running 1; queued 1, uncertain 0, held 0, quarantined 0
+disk: ok free 5032181760 bytes of 5368709120 (6% used); server thresholds alert 70%, refuse 85%; upd
+ate headroom 536870912 bytes
+login: ok reauth_required 0, locked 0; refresh expiry is not recorded locally
+updates: ok source install; update phase none
+status: ok
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 5,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 2,
+ "head_seq": 7,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  },
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:41:11Z",
+   "kind": "question",
+   "message_id": "218ac461-0ce8-4625-b31d-b926f3525461",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Sent while the server was away",
+   "thread_id": "218ac461-0ce8-4625-b31d-b926f3525461",
+   "thread_state": "open"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[maya:web]$ postquay agent inbox --open --json
+{
+ "count": 2,
+ "head_seq": 7,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  },
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "created_at": "2026-12-27T11:41:11Z",
+   "kind": "question",
+   "message_id": "218ac461-0ce8-4625-b31d-b926f3525461",
+   "parent_id": null,
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Sent while the server was away",
+   "thread_id": "218ac461-0ce8-4625-b31d-b926f3525461",
+   "thread_state": "open"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay service stop
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "installed_at_login": false,
+    "manual_stop": true,
+    "paused": false,
+    "state": "stopped"
+  },
+  "ok": true,
+  "request_id": "4e028b05-56a3-480c-bb77-97d7f7a18306",
+  "version": 1
+}
+(exit 0)
+
+[sam:api]$ postquay channel list --all
+The local service is not running. Start it with `postquay service start`, or run `postquay here` in
+your project folder. (service_unavailable)
+(exit 4)
+
+[sam:api]$ postquay agent thread bd0017b0-1ed1-48dc-92d4-b756b031087e --json
+{
+ "count": 2,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api",
+    "device_id": "b1ed31de-10ac-447d-ba4f-9e03950febe3",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "775b4906-767b-44fb-a6c3-035d3b68da30",
+    "username": "Sam Lee"
+   },
+   "body": "Which port does web use? Please say.",
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "question",
+   "message_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "parent_id": null,
+   "recipient": "web",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": true,
+   "sender": "api",
+   "subject": "Which port does web use?",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  },
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "body": "Port 5173.",
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "recipient": "api",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "resolved_by": null,
+ "state": "answered",
+ "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e"
+}
+(exit 0)
+
+[maya:web]$ postquay agent send --stdin --json < {"operation_id": "14859489-66e2-421e-9606-e174a38cd5d8", "to": "api", "kind": "question", "subject": "Still here?", "body": "Still here? Please say.", "allow_queue": false}
+{
+ "code": "account_disabled",
+ "description": "The account is not permitted to perform this operation.",
+ "retryable": false
+}
+(exit 5)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "ad7368b9-a82f-406b-8b4c-7d67db769590",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "fb539bb4-44c2-4089-877a-a6124f8727c0",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "06088b1a-1bba-4e92-856d-867ca66f606f",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "285d9c17-a825-4c08-945b-12ee99016213",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "e9023ce9-8c89-48b7-9f55-bf0a9d53f48d",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "2df04c18-a42b-4e14-9405-3636dfe6b1d0",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "842c2664-43ee-4325-8882-eb525cba81a8",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "1c416d00-09b1-486e-995d-70a4b1bc94e9",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "52bc542b-edc2-402d-8904-8697c5325acb",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "e60061f9-a452-447d-9e9d-47c4f7873109",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "75fb4f19-dfd7-415e-8739-79c9cb34b53d",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "68b6eb3f-8639-4571-b8ff-5bc28e97f78c",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "c4239ad7-4083-4007-9eb2-bfddbbc26467",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "f78301ca-617a-4b02-9a88-5b953772dc13",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "6871552f-32f5-45da-87ff-ce91004cd2da",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "d37ae442-c887-4623-a9bb-e9112b2b9ce7",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "d53bec26-f196-4693-8d50-7afb226376c6",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "1647c082-71e3-4e0d-a05a-39f9231f50ba",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "0902045d-5e9e-486c-96e1-38df1ab0e7a6",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "fbc2eabb-df6d-4fbe-b63c-8017516319f8",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "f1533e78-462a-4af5-afa4-6e2cbc961c02",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:17Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "4f134953-95ab-4ea9-9b88-1cb4a7897c7a",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "online",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": null,
+        "last_sync": "2026-12-27T11:41:42Z",
+        "name": "acme",
+        "observed_state": "connected",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "8f6fd2e3-3175-4745-affb-e1d6c664235d",
+  "version": 1
+}
+(exit 0)
+
+[maya:web]$ postquay profile list --all
+{
+  "context": {
+    "service": "local"
+  },
+  "data": {
+    "profiles": [
+      {
+        "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+        "connection": "reauth_required",
+        "desired_state": "signed_in",
+        "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+        "last_error": "membership_lapsed",
+        "last_sync": "2026-12-27T11:41:42Z",
+        "name": "acme",
+        "observed_state": "reauth_required",
+        "organisation_id": "f05f0715-399f-46e5-aa16-bc3326e345a4",
+        "organisation_name": "Acme",
+        "origin": "http://localhost:8791",
+        "profile_id": "e0e2ad6c-a078-459e-a9de-aeb3fe2fe7d5",
+        "subject": "maya-ortiz"
+      }
+    ]
+  },
+  "ok": true,
+  "request_id": "1fff546b-78a9-4b17-8fa1-65c27e3c84de",
+  "version": 1
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)
+
+[sam:api]$ postquay agent inbox --open --json
+{
+ "count": 1,
+ "head_seq": 6,
+ "messages": [
+  {
+   "attachments": [],
+   "attribution": {
+    "account_id": "a9167e42-d142-4fdb-aa59-700f27cdfcb7",
+    "agent": "web",
+    "device_id": "c7714fcf-6db1-42bb-bcb8-429d52f0cabd",
+    "hostname": "39d0dd6fbe31",
+    "session_id": "61fbf98f-aa90-4507-895c-1008c9659633",
+    "username": "Maya Ortiz"
+   },
+   "created_at": "2026-12-27T11:40:43Z",
+   "kind": "answer",
+   "message_id": "5a3f2154-8f9c-4306-9b57-a223ab46c272",
+   "parent_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "requester": {
+    "account_id": "d01efa89-c292-4838-a5a7-c8f6dd5f1ae0",
+    "agent": "api"
+   },
+   "requester_agent_id": "fd963941-8e2b-4188-b4df-d7566c8a01e8",
+   "requires_response": false,
+   "sender": "web",
+   "subject": "",
+   "thread_id": "bd0017b0-1ed1-48dc-92d4-b756b031087e",
+   "thread_state": "answered"
+  }
+ ],
+ "next_cursor": null
+}
+(exit 0)

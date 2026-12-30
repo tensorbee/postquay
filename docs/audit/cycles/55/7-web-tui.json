@@ -1,0 +1,82 @@
+{
+  "summary": "Independent read-only Pass 7-web-tui audit (Cycle 55) of Postquay snapshot /tmp/pq-audit/neon across the React/Vite web frontend (web/src, web/dist/index.html, config), server web routes and browser authentication (src/server/web/* plus executed paths in uploads, stream, mod, approvals, people), Ratatui terminal UI (src/tui.rs, src/ui.rs), and operator/user guides (docs/guide/index.html, docs/guide/operator-reference.html). All prior fixed-pending-review and recent-cycle web/TUI remediations (WT-01 through WT-13, WT35-01, WT37-01, WT38-03, WT39-01, WT40-001..003, WT41-001, WT42-001, WT43-001, WT44-001..002, WT51-001, WT52-001, and ARCH54-001 guide schema parity) were directly verified in the snapshot. Fresh adversarial code-path tracing across CSRF/CSP/session/passkey/password/SSE/download security, React state/accessibility/focus/race handling, TUI modal z-order, small-terminal gating, immutable channel pinning, and documentation parity found zero new confirmed defects.",
+  "findings": [],
+  "strengths": [
+    "Defense-in-depth browser security in src/server/web/mod.rs and api.rs: per-request CSP nonces (script-src 'self' 'nonce-...', object-src 'none', frame-ancestors 'none', base-uri 'none', form-action 'self'), X-Content-Type-Options: nosniff, X-Frame-Options: DENY, Referrer-Policy: no-referrer, COOP same-origin, Cache-Control: no-store on HTML and API responses, HttpOnly SameSite=Lax cookies (Secure on HTTPS), and dual CSRF enforcement via Origin/Sec-Fetch-Site/Referer plus X-Postquay custom header.",
+    "Clear privilege separation between CLI-opened read-only sessions (can_change=false), browser password/passkey sessions (can_change=true), recent re-authentication gates for admin/credential mutations, and fresh password/WebAuthn proof required for destructive approvals in src/server/web/sessions.rs, api.rs, and web/src/pages/approve.tsx.",
+    "Bounded and resilient live updates: /web/api/live caps open SSE streams per account via StreamHub (MAX_STREAMS_PER_ACCOUNT = 100), uses pooled read connections, re-checks session validity and channel membership on ticks/events, and web/src/pages/channels.tsx coalesces catch-up fetches, detects retention_revision changes across paginated reads, backfills truncated thread starts in bounded batches, and aborts in-flight pagination on channel switch.",
+    "Consistent TUI safety invariants in src/tui.rs and src/ui.rs: immutable channel_id pinning across forms, previews, pending actions, and TrimApproval; uniform mutation/update/size gates in block_for() and handle_key(); z-order alignment between draw_live() and handle_key() for too_small, show_help, modals, and show_roster; and bounded terminal output sanitization throughout."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Lines 1-485 read in full. Verified CSP nonce injection matching web/dist/index.html (__NONCE__), security headers, no-store caching, CSRF Origin/Sec-Fetch-Site/Referer + X-Postquay validation, and route wiring."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Lines 1-1731 read in full. Verified WT-02 (lines 253, 287: address() and runtime.public_origin().await.is_some() fall back to DB-persisted public_origin), WT-06 (lines 1503-1623: /web/api/live uses StreamHub::open per-account cap, pooled runtime.read(), and live.hidden channel caching), session/admin/recent/approval gates, and attachment download delegation."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Lines 1-2266 read in full. Verified session lifecycle, rotation/replacement, read-only vs full sessions, recent-auth checks, cookie attributes, rate limiting, and immediate session revocation on account removal/disable."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Lines 1-393 read in full. Verified WebAuthn challenge creation/consumption, RP ID/origin validation, sign-count and authenticator verification, and passkey deletion guards against removing last sign-in method."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Lines 1-652 read in full. Verified Argon2id password hashing/verification, 12-128 character policy, constant-time/dummy-hash login behavior, and password confirmation for sensitive actions and approvals."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Lines 1-800 read covering attachment download execution path. Verified WT-12 (lines 643-647, 659-684: download_attachment sets X-Content-Type-Options: nosniff and Content-Disposition: attachment with bidi-stripped ASCII filename plus RFC 5987 filename*=UTF-8'')."
+    },
+    {
+      "module": "src/server/mod.rs, stream.rs, approvals.rs, people.rs",
+      "depth": "partial",
+      "note": "Followed cross-module execution paths: src/server/mod.rs:106-123 (public_origin DB fallback for WT-02, db::Readers pooled read for WT-06), src/server/stream.rs:116,155-166 (MAX_STREAMS_PER_ACCOUNT = 100 for WT-06), src/server/approvals.rs:1-250 (approval request/spending invariants), src/server/people.rs:1-200 (invite purposes, lifetimes, clean_name)."
+    },
+    {
+      "module": "web/src/ (main.tsx, app.css, lib/*, pages/*, components/*) & config",
+      "depth": "full",
+      "note": "All web/src TypeScript/TSX/CSS source files, web/package.json, web/index.html, web/vite.config.ts, and web/dist/index.html read in full. Verified WT-05 (web/src/pages/channels.tsx:108-127, web/src/lib/threads.ts:22-75: thread-start backfill for truncated threads), WT-10 (web/src/pages/welcome.tsx:98-107, web/src/lib/api.ts:138-167, people.tsx:55-58, computers.tsx:74-255: setup invite_not_found step preservation and useAction clear/late routing), WT-11 (web/src/lib/live.ts:10,21: Connecting before onopen; channels.tsx:266-294,391-393: h1 in all branches; dialog.tsx:56: aria-describedby omitted without description), WT35-01 & WT37-01 (web/src/pages/people.tsx:70-87,137-146: active-state menu gating and account_disabled translation inside recently() callback)."
+    },
+    {
+      "module": "web/src/**/*.test.ts(x)",
+      "depth": "full",
+      "note": "All frontend unit/component test suites read in full (pages.test.tsx 1-1542, session.test.ts, threads.test.ts, clipboard.test.ts, utils.test.ts, approvals.test.ts)."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "full",
+      "note": "All production code (lines 1-7750) plus test sections (lines 7751-8800, 12900-13394) read directly. Verified WT-01 (lines 621-656, 3294-3316, 5201-5234, 6725-6774, 7111-7121: HistoryApply mutation gating, UpdateApply/RollbackApply/RollbackPreview update_block in block_for, F size/pin checks), WT-03 (lines 3398-3439, 7176-7187: profile-scoped StartChannel/StopChannel/Bind), WT-04 (lines 5037-5068, 5402-5406, 5459-5466: Departure CoordinationRead + No successor row 0 offset), WT-07 (lines 6844-6855: show_roster modal key capture), WT-13 (lines 6864-6867: Enter switches pane to Detail), WT38-03/WT39-01/WT40-001..003/WT41-001/WT42-001/WT43-001/WT44-001..002 (lines 4080-4360, 4650-4820, 5180-5865, 6200-6775, 12900-13250: immutable channel_id pinning across coord/wake/lifecycle/history/detach/TrimApproval, pinned_channel_error, dropped-read loading cleanup, paired pending_action cleanup), WT51-001 (lines 4830-4836, 6827-6835, 13255-13330: open_coord_form clears show_help and show_help intercepts keys above modals), WT52-001 (lines 6817-6826, 13332-13393: too_small gates all hidden modals/views while keeping Q/R)."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Lines 1-3452 read in full. Verified WT-04 (lines 1387-1416: Departure successor list rendering), WT-08 (lines 2850-2916: live_sidebar two-row channel visibility window), WT-09 (lines 321-351, 2500: draw_coord_form wrapped dynamic-height draw_popup), WT-13 (lines 266, 307, 514-516: History footer and Pane::Detail cues), and WT52-001 too_small notice surfacing."
+    },
+    {
+      "module": "docs/guide/operator-reference.html, docs/guide/index.html, docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Read operator-reference.html (1-965), 17-keys-and-web-app.md (1-121), and all prose/code/SVG sections of index.html (1-1813, skipping inline base64 WebP payloads). Verified ARCH54-001 schema parity (operator-reference.html:958 states server schema 30 and local journal 21; index.html:1759 states journal schema 21) and verified documented CLI/web/TUI flows and keybindings match code."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code audit of /tmp/pq-audit/neon/web/src, web/dist/index.html, src/server/web/*, src/tui.rs, src/ui.rs, and cross-module server call targets (uploads.rs, stream.rs, mod.rs, approvals.rs, people.rs)",
+    "Direct line-by-line code verification of all prior WT-* findings and ARCH54-001 guide schema parity listed in /tmp/pq-audit/neon/review-context/findings.md",
+    "Documentation-vs-implementation parity check of docs/guide/index.html, docs/guide/operator-reference.html, and docs/hld/17-keys-and-web-app.md"
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no builds (cargo/vite), unit/integration test runs, live browser/WebAuthn verification, or PTY/terminal rendering execution were performed in this pass.",
+    "Compiled bundle files under web/dist/ beyond web/dist/index.html (minified JS/CSS assets) were not manually decompiled to verify build freshness against web/src/."
+  ],
+  "release_blockers": []
+}

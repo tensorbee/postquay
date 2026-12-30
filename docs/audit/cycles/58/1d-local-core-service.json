@@ -1,0 +1,102 @@
+{
+  "summary": "Round 58 independent read-only audit of src/service.rs:14160-25662 (commit c039cc3) covering local retention scheduling, operator/agent remote commands, resolve_deferred, sync/tombstone/retirement application, background schedulers, queue reconciliation, and wait/attachment helpers. Verified Cycle 57 LC57-001 and earlier fixed-pending-review items in this slice directly against source. Found 3 confirmed P2 defects (LC58D-001, LC58D-002, LC58D-003), all centered on LC57-001 supersession and observed-archive fencing in resolve_deferred and queue reconciliation.",
+  "findings": [
+    {
+      "id": "LC58D-001",
+      "title": "apply_queue_outcomes_with_superseded returns remote_channel_id so DeferredKind::QueueReconcile bumps sync_runtime.epoch on the wrong key after 409 channel_not_open",
+      "category": "reliability/recovery",
+      "location": "src/service.rs:19518-19532, src/service.rs:24968-25014, src/service.rs:24124-24133",
+      "evidence": "queue_request (src/service.rs:24124-24133) populates QueueReconcileEntry.channel_id with entry.remote_channel_id. In src/workers.rs:5266, 5363, 5386, Blocked::refuse / queue_pass copies entry.channel_id (remote_channel_id) into QueueOutcome::Held { channel_id, operation_id, reason, archived }. In src/service.rs:24970-24983 (modified in LC57-001), apply_queue_outcomes_with_superseded pushes that outcome channel_id (remote_channel_id) into marked_archived_channels when hold_refused returns Ok(true). Then DeferredKind::QueueReconcile (src/service.rs:19520-19524) calls sync_runtime.bump_epoch(channel_id) on each entry in marked_archived, whereas SyncRuntime.epochs (src/sync.rs:574-582) is keyed exclusively by local channels.channel_id (used in submit_sync at src/service.rs:24014, DeferredKind::Sync at 21428, background_purge_checks at 24505, and background_retirement_checks at 24604). Contrast with the Err(_) fallback arm at src/service.rs:19525-19529, which bumps archived_channels collected from operation_targets (local channel_id). Cycle 56/57 unit tests (src/service.rs:51435, 52010) masked this because they injected local channel_id into synthetic QueueOutcome::Held fixtures.",
+      "reproduction": "1. Create a remote channel whose local channels.channel_id differs from channels.remote_channel_id (true for every real remote channel, where local channel_id is Uuid::new_v4()). 2. Start an in-flight Sync (EventsPage or SnapshotPage) job at epoch E and a QueueReconcile pass for a queued outbox row on that channel. 3. Have the server return 409 channel_not_open to QueueReconcile so workers::queue_pass emits QueueOutcome::Held { channel_id: remote_channel_id, archived: true, .. }. 4. resolve_deferred applies hold_draft_archived (marking the local channel archived), then calls sync_runtime.bump_epoch(&remote_channel_id). 5. Observe sync_runtime.epoch(&local_channel_id) remains E (unchanged), while sync_runtime.epochs contains a spurious entry keyed by remote_channel_id; the in-flight pre-archive Sync/Tombstone/Retirements reply arrives with matching epoch E and is not fenced.",
+      "root_cause": "LC57-001 changed apply_queue_outcomes_with_superseded to collect marked_archived_channels from QueueOutcome::Held.channel_id (which carries the server's remote_channel_id) instead of returning the local entry.channel_id resolved by messages::queue_entry inside hold_refused.",
+      "impact": "Regresses LC56-002/LC56D-001 on the normal (non-error) QueueReconcile path for every real remote channel: a 409 channel_not_open refusal never bumps the local channel's epoch, leaving pre-archive in-flight Sync, Tombstone, and Retirements replies unfenced so stale pages can apply events, emit wakes, or mutate cursors after the channel was observed archived.",
+      "recommendation": "Change hold_refused (src/service.rs:24998-25014) to return Result<Option<String>, ErrorBody>, returning Ok(Some(entry.channel_id)) when hold_draft_archived returns Ok(true) and Ok(None) otherwise. Push that local channel_id into marked_archived_channels in apply_queue_outcomes_with_superseded, and update the Cycle 56/57 QueueReconcile unit tests to pass remote_channel_id in QueueOutcome::Held.channel_id.",
+      "tradeoffs": "None; hold_refused already loads the QueueEntry containing the local channel_id, so returning Option<String> adds zero SQLite queries.",
+      "verification": "Add or update a service unit test with distinct local channel_id and remote_channel_id where QueueOutcome::Held carries remote_channel_id and archived: true; assert sync_runtime.epoch(&local_channel_id) increments by 1 and sync_runtime.epoch(&remote_channel_id) remains 0, and that an in-flight Sync reply at the prior epoch is discarded.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC58D-002",
+      "title": "PendingRevokedHold omits superseded flag so transient SQLite failures on superseded Publish or QueueReconcile membership_revoked refusals still revoke the freshly re-established channel",
+      "category": "reliability/recovery",
+      "location": "src/service.rs:19069-19105, src/service.rs:24756-24782, src/service.rs:8026-8053, src/sync.rs:285-294",
+      "evidence": "In DeferredKind::Publish (src/service.rs:19069-19105, allow_queue == true) and DeferredKind::QueueReconcile -> preserve_failed_queue_outcomes (src/service.rs:19540-19551, 24756-24782), when is_superseded is true (e.g., after routine re-login on token expiry or reopen_profile, so profile_barrier_reason returns None) and the worker reports membership_revoked, a transient SQLite failure while holding the draft calls sync_runtime.queue_revoked_hold_with_archived(operation_id, \"membership_revoked\", false, archived && !is_superseded). However, sync::PendingRevokedHold (src/sync.rs:285-294) records only { reason, uncertain, archived } and has no superseded: bool field (unlike UploadPhase::MarkHeld { reason, archived, superseded } at src/service.rs:5094). When SQLite recovers, drain_pending_revoked_holds (src/service.rs:8026-8053) invokes messages::hold_draft(journal.connection_mut(), &entry, hold.reason) at line 8042. In src/messages.rs:2362-2382, hold_draft with reason == \"membership_revoked\" unconditionally executes revoke_agent_in_transaction, which demotes remote_self to remote_peer, sets channels.desired_state = 'stopped', marks observed_state = 'membership_revoked', and holds all waiting drafts on the channel.",
+      "reproduction": "1. Start a consented Publish or QueueReconcile on worker sign_in = 1 for a running remote channel. 2. Perform a non-revocation re-login (e.g., routine token expiry) or credential-store unlock (reopen_profile), bumping latest_sign_in to 2 without bumping revocation_epoch, and ensure the channel is healthy with remote_self active. 3. Deliver the superseded worker's membership_revoked refusal while SQLite returns a transient write error (e.g., busy/locked) so hold_refused / apply_queue_outcomes_with_superseded returns Err and queues PendingRevokedHold { reason: \"membership_revoked\", uncertain: false, archived: false }. 4. Clear the SQLite fault and call drain_pending_revoked_holds. 5. Observe hold_draft runs revoke_agent_in_transaction on the healthy channel, demoting remote_self to remote_peer, stopping the channel, marking observed_state = 'membership_revoked', and holding unrelated newer waiting drafts.",
+      "root_cause": "LC57-001 added superseded: bool to UploadPhase::MarkHeld and suppressed archived on queue_revoked_hold_with_archived, but did not add a superseded flag to sync::PendingRevokedHold or branch to messages::hold_draft_local in drain_pending_revoked_holds.",
+      "impact": "Under transient SQLite contention during re-login or keychain unlock, a stale superseded worker's membership_revoked refusal bypasses LC57-001's supersession guard on retry, corrupting a healthy rejoined channel's membership state, stopping sync, and holding newer valid drafts.",
+      "recommendation": "Add superseded: bool to sync::PendingRevokedHold (and pass is_superseded from DeferredKind::Publish and preserve_failed_queue_outcomes; when merging into an existing PendingRevokedHold, clear superseded if a non-superseded hold arrives and preserve grant_revoked/profile_logged_out precedence). In drain_pending_revoked_holds (src/service.rs:8032-8045), call messages::hold_draft_local when hold.superseded is true (skipping hold_draft_archived and hold_draft's channel/membership side effects).",
+      "tradeoffs": "Minimal: adds one boolean field to an in-memory struct with no schema or IPC impact.",
+      "verification": "Add a service unit test that triggers a transient SQLite failure (e.g., temporary trigger aborting INSERT INTO held_drafts) during a superseded Publish and QueueReconcile membership_revoked refusal, drops the trigger, runs drain_pending_revoked_holds, and asserts only the stale draft moves to held_drafts while remote_self, observed_state = 'running', desired_state = 'running', and newer sibling drafts remain untouched.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC58D-003",
+      "title": "DeferredKind::AccountLeave and DeferredKind::TransitionApply (leave) ignore is_superseded, letting late superseded-worker replies demote remote_self, hold drafts, and stop a rejoined channel",
+      "category": "reliability/recovery",
+      "location": "src/service.rs:20462-20520, src/service.rs:21048-21145",
+      "evidence": "Both DeferredKind::AccountLeave and DeferredKind::TransitionApply return true from changes_the_server (src/service.rs:7392-7393), so keep_for_a_late_result (src/service.rs:7440-7475) keeps them active in daemon_loop's pending queue for up to 600 s (LATE_RESULT_TIMEOUT) after a 75 s client timeout. In resolve_deferred, neither DeferredKind::AccountLeave (src/service.rs:20462-20520) nor DeferredKind::TransitionApply (src/service.rs:21048-21145) reads the per-reply superseded flag computed at src/service.rs:18162-18181. When a superseded worker's late WorkerOutcome::AccountLeft arrives, AccountLeave unconditionally executes messages::hold_channel_drafts(journal, &channel_id, \"membership_revoked\") (holding all waiting drafts on the channel and marking observed_state = 'membership_revoked') and stop_departed_channel(journal, sync_runtime, &channel_id, wake) (demoting all remote_self memberships to remote_peer, setting desired_state = 'stopped', cancelling all wakes, and calling sync_runtime.mark_purge_held). Similarly, a superseded worker's late WorkerOutcome::TransitionApplied with action == \"leave\" unconditionally runs messages::hold_agent_drafts, cancels wakes or calls stop_departed_channel when !member, and mutates coordination via note_transition. Contrast with DeferredKind::LifecycleAction (src/service.rs:20851-20900), which LC57-001 gated with if !is_superseded.",
+      "reproduction": "1. Issue an AccountLeave (or TransitionApply with action = \"leave\") on worker sign_in = 1; the worker stalls past the 75 s client timeout and stays in pending via keep_for_a_late_result. 2. Re-login or unlock the profile (workers.stop + workers.ensure, advancing latest_sign_in to 2), rejoin the channel (establishing fresh remote_self membership, running state, wakes, and new queued drafts). 3. Deliver the superseded worker's late WorkerOutcome::AccountLeft (or WorkerOutcome::TransitionApplied for action = \"leave\") to resolve_deferred. 4. Observe AccountLeave unconditionally holds the newly rejoined channel's drafts as membership_revoked, demotes all fresh remote_self agents to remote_peer, stops the channel, cancels wakes, and sets purge_held.",
+      "root_cause": "LC55D-001, LC56-001, and LC57-001 added is_superseded guards incrementally to Sync, Tombstone, Retirements, ChannelList, ReconcileBackground, Session, Publish, QueueReconcile, Resubmit, and LifecycleAction, but missed the two remaining destructive channel/membership-mutating arms in resolve_deferred: AccountLeave and TransitionApply.",
+      "impact": "A delayed AccountLeave or leave TransitionApply reply from a superseded worker can tear down a freshly rejoined channel's local state (demoting remote_self, stopping sync, holding valid new drafts, cancelling wakes, and suppressing replay via purge_held), requiring manual recovery.",
+      "recommendation": "Pop is_superseded = superseded.pop().unwrap_or(false) in both DeferredKind::AccountLeave and DeferredKind::TransitionApply. When is_superseded is true, skip local channel/membership/draft/wake/purge_held mutations (and skip coordination.note_transition / coordination.invalidate) while still returning the response envelope to any caller (if still attached), matching DeferredKind::LifecycleAction's pattern at src/service.rs:20874-20898.",
+      "tradeoffs": "If a superseded worker's leave actually committed on the server after re-login without a subsequent rejoin, the fresh worker's normal catch-up events (member_left / account_left), tombstone probe, or next send refusal will converge local state accurately without racing a newer sign-in.",
+      "verification": "Extend cycle57_stale_generation_and_superseded_publish_resubmit_queue_lifecycle_fencing (or add a Cycle 58 test) with superseded WorkerReply (sign_in = 1 vs latest_sign_in = 2) cases for DeferredKind::AccountLeave and DeferredKind::TransitionApply (action = \"leave\"), asserting remote_self, desired_state = 'running', observed_state = 'running', queued sibling drafts, purge_held == false, and channel epoch remain unchanged.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Explicit, defense-in-depth auth-loss and logout precedence in apply_worker_status_guarded and apply_worker_status (src/service.rs:17845-18015) prevents late Connected/Offline/Locked reports from clearing persisted or queued revocations and pending logouts.",
+    "Sync, Tombstone, and Retirements paths enforce strict epoch fencing, composite retirement cursor progress validation, non-advancing snapshot rejection, and detached/purged double-checks before and inside SQLite transactions.",
+    "Queue reconciliation separates S4-R3 barrier evaluation (prepare_queue_entries) onto the service thread before worker submission, enforces strict per-thread FIFO ordering including across waiting uploads, and preserves committed/uncertain outcomes across transient SQLite write errors via pending_accepted, pending_uncertain, and pending_revoked_holds.",
+    "Retention scheduling (run_local_policy_due_at) fails closed on active imports, purged/detached/revoked channels, and local-only history (including pending legacy publications excluded from messages_on_share), pausing visibly on volume spikes or failures."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:14160-18159 (history policy, local policy scheduler, operator/agent remote commands, apply_worker_status_guarded)",
+      "depth": "full",
+      "note": "Read in full and traced into src/retention.rs, src/legacy/adapter.rs, src/profiles.rs, and src/bindings.rs. Verified LC36C-03, LC37D-03, LC38C-03, LC38D-02, LC43D-004, LC45D-001/002, LC47D-001/002, and verified that messages_on_share (src/legacy/adapter.rs:1639-1663) excludes pending/held legacy_publish rows so run_local_policy_due_at protects them as local_only_history."
+    },
+    {
+      "module": "src/service.rs:18160-21580 (resolve_deferred: all 27 DeferredKind arms)",
+      "depth": "full",
+      "note": "Read in full and traced into src/messages.rs, src/bindings.rs, src/claims.rs, src/sync.rs, and src/workers.rs. Verified prior fixed-pending-review items: LC-005/LC-012 (src/service.rs:7440-7575), LC-008 (Roster uses local_channel_id at 18442-18448), LC31D-02/PQ-089 (Publish non-consented mark_refused unwrap_or(true) schedules reconcile_due at 19165-19175), LC35D-05/LC36D-05 (WorkerOutcome::Panicked arms return uncertain_outcome with operation_id for mutating kinds), LC36D-04 (stop_departed_channel on AccountLeave/TransitionApply), LC38D-01/LC39D-01/SC39-001 (revocation_epoch and hold_publish_after_revocation/hold_after_revocation), LC40-002/LC40C-004/LC40D-001/SC40-001 (settle_unanswered revocation-epoch holding), LC40C-001/SC40-002 (pending_revoked_holds), LC40D-003 (Logout holds drafts and preserves revocation errors), LC40B-001 (Sync epoch fencing and follow_up_target), and SYNC-013/SYNC-014 (HistoryRetrieve revision guard and Tombstone/Retirements error retry). Verified LC57-001: Publish generation & non-superseded fencing, Resubmit fencing, and LifecycleAction fencing hold on happy paths, but uncovered 3 confirmed defects in QueueReconcile epoch key (LC58D-001), PendingRevokedHold supersession loss (LC58D-002), and AccountLeave/TransitionApply missing is_superseded guards (LC58D-003)."
+    },
+    {
+      "module": "src/service.rs:21581-25662 (timeouts, StoreCheck/reopen_profile/profile_access, deliver_staged, background_* schedulers, apply_retirements/tombstone/events/snapshot, drain_worker_events, poll/submit/follow_up_sync, prepare_queue_entries, preserve_failed_queue_outcomes, apply_queue_outcomes_with_superseded, wait_command, start_attachment)",
+      "depth": "full",
+      "note": "Read in full and traced into src/sync.rs, src/client/http.rs, src/messages.rs, src/attachments.rs, and src/workers.rs. Verified LC35-02/LC36-01/LC36D-01 (collect_purge_checks precedes state mutation in set_profile_connected at 22014-22055 and reopen_profile at 21882-21950), LC35D-04/LC36D-03 (set_observed_lifecycle_checked and mark_membership_revoked preserve detached/purged), SYNC-009 (DownloadProgress matches local channel_id at 23721-23730), and UreqRemoteApi refusal() (src/client/http.rs:163-180) converting proxy non-JSON 429/503 bodies to Value::Null before apply_events_page/apply_snapshot_page parsing. Found LC58D-001 in apply_queue_outcomes_with_superseded and LC58D-002 in preserve_failed_queue_outcomes."
+    },
+    {
+      "module": "Supporting files traced for end-to-end verification (src/service.rs:1-14159, 51200-52296; src/sync.rs; src/messages.rs; src/bindings.rs; src/workers.rs; src/profiles.rs; src/retention.rs; src/legacy/adapter.rs; src/client/http.rs; src/attachments.rs)",
+      "depth": "partial",
+      "note": "Read targeted sections needed to trace every caller, callee, SQLite transaction, worker reply construction, and Cycle 56/57 regression test across our assigned slice."
+    }
+  ],
+  "checks_run": [
+    "Read-only static audit and end-to-end control-flow / state-machine tracing across src/service.rs:14160-25662 and all directly invoked modules in /tmp/pq-audit/neon (commit c039cc3).",
+    "Direct code verification of Cycle 57 LC57-001 and all earlier fixed-pending-review findings touching src/service.rs:14160-25662 against /tmp/pq-audit/neon/review-context/findings.md.",
+    "No builds, tests, shell commands, git invocations, or network operations were executed (strictly read-only sandbox)."
+  ],
+  "limitations": [
+    "Strictly read-only static code inspection; cargo test, mutation checks, and runtime drills were not executed.",
+    "Scope focused on src/service.rs:14160-25662 and its direct call graph; other subsystems (server routes, CLI, web/TUI, installer/updater) were not audited in this pass.",
+    "Platform-specific runtime behavior on macOS and Windows was not tested."
+  ],
+  "release_blockers": [
+    "LC58D-001: QueueReconcile 409 channel_not_open bumps sync_runtime.epoch on remote_channel_id instead of local channel_id, regressing LC56-002/LC56D-001 archive epoch fencing.",
+    "LC58D-002: PendingRevokedHold drops superseded flag on transient SQLite failures, allowing superseded Publish/QueueReconcile membership_revoked refusals to demote remote_self and stop a healthy channel on retry.",
+    "LC58D-003: DeferredKind::AccountLeave and DeferredKind::TransitionApply (leave) lack is_superseded guards, allowing late superseded-worker replies to tear down a freshly rejoined channel."
+  ]
+}

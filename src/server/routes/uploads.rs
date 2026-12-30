@@ -13,6 +13,7 @@ use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
 use crate::server::http::writer_error_response;
 use crate::server::uploads::{self, ReservationInput};
+use crate::server::web::sessions::WebSession;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, Query, Request, State};
@@ -24,8 +25,15 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+async fn prepare_channel_dirs(data_dir: &FsPath, channel_id: &str) -> std::io::Result<()> {
+    let (data_dir, channel_id) = (data_dir.to_path_buf(), channel_id.to_owned());
+    tokio::task::spawn_blocking(move || uploads::prepare_channel_dirs(&data_dir, &channel_id))
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::Other.into()))
+}
 
 /// Reserve one manifest entry: `POST /v1/channels/{channel_id}/uploads`.
 pub async fn create_upload(
@@ -50,7 +58,10 @@ pub async fn create_upload(
         .parent()
         .map(FsPath::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let headroom = uploads::headroom(&data_dir);
+    let disk = data_dir.clone();
+    let headroom = tokio::task::spawn_blocking(move || uploads::headroom(&disk))
+        .await
+        .unwrap_or_default();
     if let Some(headroom) = headroom
         && uploads::headroom_alerts(headroom)
     {
@@ -75,7 +86,7 @@ pub async fn create_upload(
                 let _guard = state.upload_locks().lock(&result.upload_id).await;
                 let unchanged = matches!(
                     read_status(
-                        &runtime.database,
+                        &runtime.readers,
                         recheck_context,
                         result.upload_id.clone()
                     )
@@ -105,6 +116,28 @@ pub async fn create_upload(
     }
 }
 
+/// Whether the upload is still open and continues at this offset.
+fn takes_chunk(status: &uploads::UploadStatus, offset: u64) -> Result<(), AuthError> {
+    match status.state.as_str() {
+        "complete" => Err(AuthError::UploadNotComplete),
+        "expired" => Err(AuthError::UploadExpired),
+        "cancelled" | "failed" => Err(AuthError::NotFound),
+        _ if offset != status.offset => Err(AuthError::UploadOffsetMismatch {
+            offset: status.offset,
+        }),
+        // Reject chunks once all declared bytes are already durable (3SM38-02).
+        _ if status.offset >= status.size_bytes => Err(AuthError::UploadSizeMismatch),
+        _ => Ok(()),
+    }
+}
+
+/// Bring everything to the disk. The error of the last write is told only by
+/// `flush`; `sync_all` alone would hide it.
+async fn finish_writes(file: &mut tokio::fs::File) -> std::io::Result<()> {
+    tokio::io::AsyncWriteExt::flush(file).await?;
+    file.sync_all().await
+}
+
 /// Append one chunk: `PATCH /v1/uploads/{upload_id}?offset=N`.
 pub async fn upload_chunk(
     State(state): State<AppState>,
@@ -124,54 +157,53 @@ pub async fn upload_chunk(
     };
     // Refuse a declared body over the route's own 1 MiB cap before any stage
     // write. The per-route tower limit is a backstop for an undeclared body.
-    if let Some(length) = request
+    let declared_length = request
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if let Some(length) = declared_length
         && length > uploads::MAX_CHUNK_BYTES as u64
     {
         return AuthError::RequestTooLarge.into_response();
     }
 
     let data_dir = data_dir(&runtime.database);
-    let status = match read_status(&runtime.database, context.clone(), upload_id.clone()).await {
-        Ok(status) => status,
-        Err(error) => return error.into_response(),
-    };
-    if status.state == "complete" {
-        return AuthError::UploadNotComplete.into_response();
+    let status =
+        match read_growing(&state, &runtime.readers, context.clone(), upload_id.clone()).await {
+            Ok(status) => status,
+            Err(error) => return error.into_response(),
+        };
+    if let Err(error) = takes_chunk(&status, offset) {
+        return error.into_response();
     }
-    if status.state == "expired" {
-        return AuthError::UploadExpired.into_response();
+    if let Some(length) = declared_length
+        && status.offset.saturating_add(length) > status.size_bytes
+    {
+        return AuthError::UploadSizeMismatch.into_response();
     }
-    if status.state == "cancelled" || status.state == "failed" {
-        return AuthError::NotFound.into_response();
-    }
-    if offset != status.offset {
-        return AuthError::UploadOffsetMismatch {
-            offset: status.offset,
-        }
-        .into_response();
-    }
-    if let Err(error) = uploads::prepare_channel_dirs(&data_dir, &status.channel_id) {
+    if let Err(error) = prepare_channel_dirs(&data_dir, &status.channel_id).await {
         tracing::error!(error = %error, "attachment directory could not be prepared");
         return AuthError::Internal.into_response();
     }
 
-    let _guard = state.upload_locks().lock(&upload_id).await;
+    let guard = state.upload_locks().lock(&upload_id).await;
 
-    // Re-read under the lock: a concurrent chunk may have advanced the offset
-    // between the first read and the lock acquisition.
-    let status = match read_status(&runtime.database, context.clone(), upload_id.clone()).await {
-        Ok(status) => status,
-        Err(error) => return error.into_response(),
-    };
-    if offset != status.offset {
-        return AuthError::UploadOffsetMismatch {
-            offset: status.offset,
-        }
-        .into_response();
+    // Re-read under the lock: another request may have advanced the offset or
+    // ended the upload since. Opening the stage of an ended upload would leave
+    // a file that no sweep removes.
+    let status =
+        match read_growing(&state, &runtime.readers, context.clone(), upload_id.clone()).await {
+            Ok(status) => status,
+            Err(error) => return error.into_response(),
+        };
+    if let Err(error) = takes_chunk(&status, offset) {
+        return error.into_response();
+    }
+    if let Some(length) = declared_length
+        && status.offset.saturating_add(length) > status.size_bytes
+    {
+        return AuthError::UploadSizeMismatch.into_response();
     }
 
     let stage = uploads::stage_path(&data_dir, &status.channel_id, &upload_id);
@@ -202,6 +234,7 @@ pub async fn upload_chunk(
     let mut body = request.into_body();
     let mut written = 0u64;
     let mut too_large = false;
+    let mut size_mismatch = false;
     while let Some(frame) = body.frame().await {
         let Ok(frame) = frame else {
             let _ = file.set_len(status.offset).await;
@@ -215,6 +248,12 @@ pub async fn upload_chunk(
             too_large = true;
             break;
         }
+        // Never write past `status.size_bytes`, so a cancelled/oversized chunk
+        // can never corrupt the stage file past the declared length (3SM38-02).
+        if status.offset.saturating_add(written) > status.size_bytes {
+            size_mismatch = true;
+            break;
+        }
         if let Err(error) = tokio::io::AsyncWriteExt::write_all(&mut file, &data).await {
             tracing::error!(error = %error, "upload stage could not be written");
             let _ = file.set_len(status.offset).await;
@@ -225,10 +264,14 @@ pub async fn upload_chunk(
         let _ = file.set_len(status.offset).await;
         return AuthError::RequestTooLarge.into_response();
     }
+    if size_mismatch {
+        let _ = file.set_len(status.offset).await;
+        return AuthError::UploadSizeMismatch.into_response();
+    }
     if written == 0 {
         return AuthError::InvalidPayload.into_response();
     }
-    if let Err(error) = file.sync_all().await {
+    if let Err(error) = finish_writes(&mut file).await {
         tracing::error!(error = %error, "upload stage could not be synced");
         let _ = file.set_len(status.offset).await;
         return AuthError::Internal.into_response();
@@ -246,17 +289,34 @@ pub async fn upload_chunk(
                 return writer_error_response(error);
             }
         };
-    match receiver.await {
-        Ok(Ok(end)) => axum::Json(json!({"upload_id": upload_id, "offset": end})).into_response(),
-        Ok(Err(error)) => {
-            truncate_stage(&data_dir, &status.channel_id, &upload_id, status.offset).await;
-            error.into_response()
+    // The commit is queued and will happen, whether or not this request is still
+    // waited for. The lock is kept until then, or the next request would take
+    // the old offset for the current one and cut the file back to it.
+    settle(async move {
+        let _guard = guard;
+        match receiver.await {
+            Ok(Ok(end)) => {
+                axum::Json(json!({"upload_id": upload_id, "offset": end})).into_response()
+            }
+            Ok(Err(error)) => {
+                truncate_stage(&data_dir, &status.channel_id, &upload_id, status.offset).await;
+                error.into_response()
+            }
+            Err(_) => {
+                truncate_stage(&data_dir, &status.channel_id, &upload_id, status.offset).await;
+                AuthError::Internal.into_response()
+            }
         }
-        Err(_) => {
-            truncate_stage(&data_dir, &status.channel_id, &upload_id, status.offset).await;
-            AuthError::Internal.into_response()
-        }
-    }
+    })
+    .await
+}
+
+/// Finish a step that must not stop halfway when its request times out or its
+/// caller goes away.
+async fn settle(step: impl std::future::Future<Output = Response> + Send + 'static) -> Response {
+    tokio::spawn(step)
+        .await
+        .unwrap_or_else(|_| AuthError::Internal.into_response())
 }
 
 /// Repair a lost chunk response: `GET /v1/uploads/{upload_id}`.
@@ -268,7 +328,7 @@ pub async fn upload_status(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    match read_status(&runtime.database, context, upload_id).await {
+    match read_status(&runtime.readers, context, upload_id).await {
         Ok(status) => axum::Json(json!({
             "upload_id": status.upload_id,
             "channel_id": status.channel_id,
@@ -290,16 +350,24 @@ pub async fn complete_upload(
     Extension(context): Extension<AuthContext>,
     Path(upload_id): Path<String>,
 ) -> Response {
+    settle(complete(state, context, upload_id)).await
+}
+
+async fn complete(state: AppState, context: AuthContext, upload_id: String) -> Response {
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
+    if uuid::Uuid::parse_str(&upload_id).is_err() {
+        return AuthError::NotFound.into_response();
+    }
     let data_dir = data_dir(&runtime.database);
     let _guard = state.upload_locks().lock(&upload_id).await;
 
-    let status = match read_status(&runtime.database, context.clone(), upload_id.clone()).await {
-        Ok(status) => status,
-        Err(error) => return error.into_response(),
-    };
+    let status =
+        match read_growing(&state, &runtime.readers, context.clone(), upload_id.clone()).await {
+            Ok(status) => status,
+            Err(error) => return error.into_response(),
+        };
     if status.state == "expired" {
         return AuthError::UploadExpired.into_response();
     }
@@ -323,13 +391,17 @@ pub async fn complete_upload(
         };
     }
 
+    // Asked too early. The bytes sent so far are good, so keep them.
+    if status.offset != status.size_bytes {
+        return AuthError::UploadSizeMismatch.into_response();
+    }
     let stage = uploads::stage_path(&data_dir, &status.channel_id, &upload_id);
     let blob_id = uuid::Uuid::new_v4().to_string();
     let blob = uploads::blob_path(&data_dir, &status.channel_id, &blob_id);
     // A zero-byte upload completes without ever sending a chunk, so the channel
     // directories may not exist yet; create them before the empty stage write
     // and the rename.
-    if let Err(error) = uploads::prepare_channel_dirs(&data_dir, &status.channel_id) {
+    if let Err(error) = prepare_channel_dirs(&data_dir, &status.channel_id).await {
         tracing::error!(error = %error, "attachment directory could not be prepared");
         return AuthError::Internal.into_response();
     }
@@ -357,40 +429,83 @@ pub async fn complete_upload(
         Ok(Ok(())) => {}
         Ok(Err(VerifyFailure::Size)) => {
             remove_stage(&data_dir, &status.channel_id, &upload_id).await;
-            if let Err(error) = mark_failed(&runtime, context.clone(), upload_id.clone()).await {
+            if let Err(error) = discard(
+                &runtime,
+                context.clone(),
+                upload_id.clone(),
+                uploads::Discard::Failed,
+            )
+            .await
+            {
                 return error.into_response();
             }
             return AuthError::UploadSizeMismatch.into_response();
         }
         Ok(Err(VerifyFailure::Digest)) => {
             remove_stage(&data_dir, &status.channel_id, &upload_id).await;
-            if let Err(error) = mark_failed(&runtime, context.clone(), upload_id.clone()).await {
+            if let Err(error) = discard(
+                &runtime,
+                context.clone(),
+                upload_id.clone(),
+                uploads::Discard::Failed,
+            )
+            .await
+            {
                 return error.into_response();
             }
             return AuthError::UploadDigestMismatch.into_response();
         }
+        Ok(Err(VerifyFailure::Missing)) => {
+            // A crash fell between the rename and the commit, so the row says
+            // every byte is here but the stage is gone. Only starting the file
+            // again gets past that; the sweep reclaims the unreferenced blob.
+            let ended = discard(
+                &runtime,
+                context.clone(),
+                upload_id.clone(),
+                uploads::Discard::Expired,
+            );
+            return match ended.await {
+                Ok(()) => AuthError::UploadExpired.into_response(),
+                Err(error) => error.into_response(),
+            };
+        }
         Ok(Err(VerifyFailure::Io)) | Err(_) => return AuthError::Internal.into_response(),
     }
 
-    let receiver =
-        match runtime
-            .writer
-            .try_complete_upload(context, upload_id.clone(), blob_id.clone())
+    // Until the commit, the stage is what a retry needs: put it back if the
+    // database does not end up naming the blob.
+    let restore = async || {
+        let committed = read_status(&runtime.readers, context.clone(), upload_id.clone())
+            .await
+            .map(|status| status.state == "complete");
+        if matches!(committed, Ok(false))
+            && let Err(error) = tokio::fs::rename(&blob, &stage).await
         {
-            Ok(receiver) => receiver,
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&blob).await;
-                return writer_error_response(error);
-            }
-        };
+            tracing::error!(error = %error, "upload stage could not be restored");
+        }
+    };
+    let receiver = match runtime.writer.try_complete_upload(
+        context.clone(),
+        upload_id.clone(),
+        blob_id.clone(),
+    ) {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            restore().await;
+            return writer_error_response(error);
+        }
+    };
     match receiver.await {
         Ok(Ok(result)) => complete_json(&result).into_response(),
         Ok(Err(error)) => {
-            // The reference did not commit: the renamed file is unreferenced and
-            // F-030's grace-period sweep reclaims it.
+            restore().await;
             error.into_response()
         }
-        Err(_) => AuthError::Internal.into_response(),
+        Err(_) => {
+            restore().await;
+            AuthError::Internal.into_response()
+        }
     }
 }
 
@@ -403,9 +518,12 @@ pub async fn cancel_upload(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
+    if uuid::Uuid::parse_str(&upload_id).is_err() {
+        return AuthError::NotFound.into_response();
+    }
     let data_dir = data_dir(&runtime.database);
     let _guard = state.upload_locks().lock(&upload_id).await;
-    let status = match read_status(&runtime.database, context.clone(), upload_id.clone()).await {
+    let status = match read_status(&runtime.readers, context.clone(), upload_id.clone()).await {
         Ok(status) => status,
         Err(error) => return error.into_response(),
     };
@@ -430,20 +548,28 @@ pub async fn cancel_upload(
 pub async fn download_attachment(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
+    session: Option<Extension<WebSession>>,
     Path((channel_id, message_id, attachment_index)): Path<(String, String, i64)>,
     headers: HeaderMap,
 ) -> Response {
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    if !crate::server::is_uuid(&channel_id) {
+        return AuthError::NotFound.into_response();
+    }
+    // Register the purge drain guard BEFORE authorizing against SQLite or
+    // opening the blob file so a concurrent purge cannot pass `draining`
+    // while this handler already holds or is opening an unlinked inode
+    // (3SM38-01).
+    let download_guard = state.downloads().begin(&channel_id);
+    let readers = runtime.readers.clone();
     let record = {
         let context = context.clone();
         let channel_id = channel_id.clone();
         let message_id = message_id.clone();
         tokio::task::spawn_blocking(move || {
-            let connection =
-                crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+            let connection = readers.get().map_err(|_| AuthError::Internal)?;
             uploads::download_record(
                 &connection,
                 &context,
@@ -504,11 +630,12 @@ pub async fn download_attachment(
         file,
         length,
         context,
-        runtime.database.clone(),
+        session.map(|Extension(session)| session.session_hash),
+        runtime.readers.clone(),
         record.channel_id.clone(),
         record.agent_id,
         state.clock(),
-        state.downloads().begin(&record.channel_id),
+        download_guard,
     );
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = status;
@@ -529,6 +656,13 @@ pub async fn download_attachment(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
+    // A browser must save the file, never open it as a page of this site. The
+    // name is the one stored with the message, limited to plain characters.
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CONTENT_DISPOSITION, disposition(&record.name));
     if status == StatusCode::PARTIAL_CONTENT {
         headers.insert(
             header::CONTENT_RANGE,
@@ -539,6 +673,37 @@ pub async fn download_attachment(
     response
 }
 
+/// `Content-Disposition` for one attachment. Characters with a meaning in the
+/// header are replaced; other alphabets go in the encoded form.
+fn disposition(name: &str) -> header::HeaderValue {
+    // Characters that change the direction of text can hide the real ending.
+    let name: String = name
+        .chars()
+        .filter(|character| !crate::server::sessions::is_bidi_control(*character))
+        .collect();
+    let plain: String = name
+        .chars()
+        .map(|character| match character {
+            '"' | '\\' | '%' => '_',
+            character if character.is_ascii_graphic() || character == ' ' => character,
+            _ => '_',
+        })
+        .collect();
+    let mut value = format!("attachment; filename=\"{plain}\"");
+    if plain != name {
+        value.push_str("; filename*=UTF-8''");
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_') {
+                value.push(byte as char);
+            } else {
+                value.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    header::HeaderValue::from_str(&value)
+        .unwrap_or_else(|_| header::HeaderValue::from_static("attachment"))
+}
+
 /// The recheck cadence of an open download: 16 MiB or 30 s, whichever first.
 struct DownloadState {
     file: tokio::fs::File,
@@ -547,7 +712,9 @@ struct DownloadState {
     next_check: u64,
     last_check: Instant,
     context: AuthContext,
-    database: PathBuf,
+    /// Set for a browser, whose session is checked instead of a token.
+    web_session: Option<[u8; 32]>,
+    readers: crate::server::db::Readers,
     channel_id: String,
     agent_id: String,
     clock: Arc<dyn Clock>,
@@ -560,78 +727,154 @@ fn download_stream(
     file: tokio::fs::File,
     length: u64,
     context: AuthContext,
-    database: PathBuf,
+    web_session: Option<[u8; 32]>,
+    readers: crate::server::db::Readers,
     channel_id: String,
     agent_id: String,
     clock: Arc<dyn Clock>,
     guard: crate::server::DownloadGuard,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
-    let state = DownloadState {
+    let mut state = DownloadState {
         file,
         remaining: length,
         read: 0,
         next_check: uploads::RECHECK_BYTES,
         last_check: Instant::now(),
         context,
-        database,
+        web_session,
+        readers,
         channel_id,
         agent_id,
         clock,
         _guard: guard,
     };
-    stream::unfold(state, |mut state| async move {
-        if state.remaining == 0 {
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        while let Some(piece) = state.next().await {
+            if hand_over(&sender, piece, uploads::RECHECK_INTERVAL, || {
+                state.recheck()
+            })
+            .await
+            .is_err()
+            {
+                return;
+            }
+        }
+    });
+    stream::unfold((receiver, length), |(mut receiver, left)| async move {
+        if left == 0 {
             return None;
         }
-        if state.read >= state.next_check || state.last_check.elapsed() >= uploads::RECHECK_INTERVAL
-        {
-            let database = state.database.clone();
-            let context = state.context.clone();
-            let channel_id = state.channel_id.clone();
-            let agent_id = state.agent_id.clone();
-            let now = state.clock.now();
-            let checked = tokio::task::spawn_blocking(move || {
-                let connection = crate::server::db::open_reader(&database)
-                    .map_err(|_| std::io::Error::other("download recheck reader"))?;
-                uploads::recheck_stream(&connection, &context, &channel_id, &agent_id, now)
-                    .map_err(|_| std::io::Error::other("authorisation recheck failed"))
-            })
-            .await;
-            match checked {
-                Ok(Ok(())) => {
-                    state.next_check = state.read + uploads::RECHECK_BYTES;
-                    state.last_check = Instant::now();
-                }
-                _ => {
-                    state.remaining = 0;
-                    return Some((
-                        Err(std::io::Error::other("download authorisation revoked")),
-                        state,
-                    ));
-                }
+        match receiver.recv().await {
+            Some(Ok(piece)) => {
+                let left = left.saturating_sub(piece.len() as u64);
+                Some((Ok(piece), (receiver, left)))
             }
-        }
-        let want = state.remaining.min(uploads::DOWNLOAD_CHUNK_BYTES as u64) as usize;
-        let mut buffer = vec![0u8; want];
-        match state.file.read(&mut buffer).await {
-            Ok(0) => None,
-            Ok(read) => {
-                state.remaining = state.remaining.saturating_sub(read as u64);
-                state.read = state.read.saturating_add(read as u64);
-                buffer.truncate(read);
-                Some((Ok(Bytes::from(buffer)), state))
-            }
-            Err(error) => {
-                state.remaining = 0;
-                Some((Err(error), state))
-            }
+            // Without an error the reader could take a part for the whole.
+            Some(Err(error)) => Some((Err(error), (receiver, 0))),
+            None => Some((
+                Err(std::io::Error::other("the download was ended")),
+                (receiver, 0),
+            )),
         }
     })
+}
+
+type Piece = Result<Bytes, std::io::Error>;
+
+/// How often a reader that takes nothing is waited for, each time as long as an
+/// access check stays good.
+const PATIENCE: usize = 4;
+
+/// Give one piece to the connection. A reader that stands still loses the
+/// download when it loses access, and after a while in any case: the file stays
+/// open meanwhile and a purge of the channel waits for it.
+async fn hand_over<F, C>(
+    sender: &tokio::sync::mpsc::Sender<Piece>,
+    piece: Piece,
+    interval: Duration,
+    mut recheck: F,
+) -> Result<(), ()>
+where
+    F: FnMut() -> C,
+    C: Future<Output = Result<(), std::io::Error>>,
+{
+    for _ in 0..PATIENCE {
+        match tokio::time::timeout(interval, sender.reserve()).await {
+            Ok(Ok(place)) => {
+                place.send(piece);
+                return Ok(());
+            }
+            Ok(Err(_)) => return Err(()),
+            Err(_) => recheck().await.map_err(|_| ())?,
+        }
+    }
+    Err(())
+}
+
+impl DownloadState {
+    /// Whether the caller may still read this channel.
+    fn recheck(&self) -> impl Future<Output = Result<(), std::io::Error>> + use<> {
+        let readers = self.readers.clone();
+        let context = self.context.clone();
+        let web_session = self.web_session;
+        let channel_id = self.channel_id.clone();
+        let agent_id = self.agent_id.clone();
+        let now = self.clock.now();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let connection = readers
+                    .get()
+                    .map_err(|_| std::io::Error::other("download recheck reader"))?;
+                uploads::recheck_stream(
+                    &connection,
+                    &context,
+                    web_session.as_ref(),
+                    &channel_id,
+                    &agent_id,
+                    now,
+                )
+                .map_err(|_| std::io::Error::other("authorisation recheck failed"))
+            })
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::other("authorisation recheck failed")))
+        }
+    }
+
+    async fn next(&mut self) -> Option<Piece> {
+        if self.remaining == 0 {
+            return None;
+        }
+        if self.read >= self.next_check || self.last_check.elapsed() >= uploads::RECHECK_INTERVAL {
+            if self.recheck().await.is_err() {
+                self.remaining = 0;
+                return Some(Err(std::io::Error::other("download authorisation revoked")));
+            }
+            self.next_check = self.read + uploads::RECHECK_BYTES;
+            self.last_check = Instant::now();
+        }
+        let want = self.remaining.min(uploads::DOWNLOAD_CHUNK_BYTES as u64) as usize;
+        let mut buffer = vec![0u8; want];
+        match self.file.read(&mut buffer).await {
+            Ok(0) => None,
+            Ok(read) => {
+                self.remaining = self.remaining.saturating_sub(read as u64);
+                self.read = self.read.saturating_add(read as u64);
+                buffer.truncate(read);
+                Some(Ok(Bytes::from(buffer)))
+            }
+            Err(error) => {
+                self.remaining = 0;
+                Some(Err(error))
+            }
+        }
+    }
 }
 
 enum VerifyFailure {
     Size,
     Digest,
+    Missing,
     Io,
 }
 
@@ -644,7 +887,10 @@ fn verify_and_rename(
     expected_size: u64,
     expected_sha: &str,
 ) -> Result<(), VerifyFailure> {
-    let mut file = std::fs::File::open(stage).map_err(|_| VerifyFailure::Io)?;
+    let mut file = std::fs::File::open(stage).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => VerifyFailure::Missing,
+        _ => VerifyFailure::Io,
+    })?;
     let length = file.metadata().map_err(|_| VerifyFailure::Io)?.len();
     if length != expected_size {
         return Err(VerifyFailure::Size);
@@ -653,13 +899,18 @@ fn verify_and_rename(
     if hashed != expected_size || sha256 != expected_sha {
         return Err(VerifyFailure::Digest);
     }
+    // The grace period for a file without a record counts from here.
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .open(stage)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
     file.sync_all().map_err(|_| VerifyFailure::Io)?;
     drop(file);
     std::fs::rename(stage, blob).map_err(|_| VerifyFailure::Io)?;
     if let Some(parent) = blob.parent()
         && fsync_dir(parent).is_err()
     {
-        let _ = std::fs::remove_file(blob);
+        let _ = std::fs::rename(blob, stage);
         return Err(VerifyFailure::Io);
     }
     Ok(())
@@ -676,28 +927,45 @@ fn fsync_dir(_path: &FsPath) -> std::io::Result<()> {
 }
 
 async fn read_status(
-    database: &FsPath,
+    readers: &crate::server::db::Readers,
     context: AuthContext,
     upload_id: String,
 ) -> Result<uploads::UploadStatus, AuthError> {
-    let database = database.to_path_buf();
+    let readers = readers.clone();
     tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         uploads::status(&connection, &context, &upload_id)
     })
     .await
     .map_err(|_| AuthError::Internal)?
 }
 
-async fn mark_failed(
+/// The state of an upload whose file is about to change.
+async fn read_growing(
+    state: &AppState,
+    readers: &crate::server::db::Readers,
+    context: AuthContext,
+    upload_id: String,
+) -> Result<uploads::UploadStatus, AuthError> {
+    let now = state.clock().now();
+    let readers = readers.clone();
+    tokio::task::spawn_blocking(move || {
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
+        uploads::growing(&connection, &context, &upload_id, now)
+    })
+    .await
+    .map_err(|_| AuthError::Internal)?
+}
+
+async fn discard(
     runtime: &crate::server::AuthRuntime,
     context: AuthContext,
     upload_id: String,
+    reason: uploads::Discard,
 ) -> Result<(), AuthError> {
     let receiver = runtime
         .writer
-        .try_fail_upload(context, upload_id)
+        .try_discard_upload(context, upload_id, reason)
         .map_err(|_| AuthError::Internal)?;
     receiver.await.map_err(|_| AuthError::Internal)?
 }
@@ -773,4 +1041,340 @@ fn parse_reservation(value: &Value) -> Result<ReservationInput, AuthError> {
     };
     uploads::validate_reservation(&input)?;
     Ok(input)
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::{AuthContext, Extension, HeaderMap, Path, State, download_attachment};
+    use super::{
+        AuthError, Bytes, PATIENCE, disposition, finish_writes, hand_over, settle, takes_chunk,
+    };
+    use crate::server::uploads::{self, UploadLocks};
+    #[cfg(unix)]
+    use crate::server::{AppState, AuthRuntime, SystemClock};
+    use axum::response::IntoResponse;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_chunk_that_was_not_written_is_an_error() {
+        let directory = tempfile::tempdir().expect("folder");
+        let path = directory.path().join("stage");
+        std::fs::write(&path, b"").expect("stage");
+        // Open for reading only: the disk refuses the write, as a full one does.
+        let mut file = tokio::fs::File::open(&path).await.expect("open");
+        // tokio writes in the background and tells the error afterwards.
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut file, b"synthetic").await;
+        assert!(finish_writes(&mut file).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_request_that_timed_out_keeps_its_upload_until_the_writer_answered() {
+        let locks = Arc::new(UploadLocks::new());
+        let guard = locks.lock("upload").await;
+        let (written, answer) = tokio::sync::oneshot::channel::<()>();
+        let step = settle(async move {
+            let _guard = guard;
+            let _ = answer.await;
+            axum::http::StatusCode::OK.into_response()
+        });
+        // The HTTP timeout drops the handler while its commit is still queued.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), step)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), locks.lock("upload"))
+                .await
+                .is_err(),
+            "a retry must not read the old offset"
+        );
+        written.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), locks.lock("upload"))
+            .await
+            .expect("free once the commit is settled");
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_stands_still_does_not_keep_its_download() {
+        let interval = Duration::from_millis(20);
+        let piece = || Ok(Bytes::from_static(b"synthetic"));
+        let checks = std::cell::Cell::new(0);
+        let check = |allowed: bool| {
+            checks.set(checks.get() + 1);
+            async move { allowed.then_some(()).ok_or(std::io::Error::other("gone")) }
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        assert!(
+            hand_over(&sender, piece(), interval, || check(true))
+                .await
+                .is_ok()
+        );
+        assert_eq!(checks.get(), 0);
+        // Nobody takes the first piece: access is lost, or time runs out.
+        assert!(
+            hand_over(&sender, piece(), interval, || check(false))
+                .await
+                .is_err()
+        );
+        assert_eq!(checks.replace(0), 1);
+        assert!(
+            hand_over(&sender, piece(), interval, || check(true))
+                .await
+                .is_err()
+        );
+        assert_eq!(checks.replace(0), PATIENCE);
+        // One that is only slow gets it all.
+        let slow = async {
+            tokio::time::sleep(interval * 2).await;
+            assert!(receiver.recv().await.is_some());
+        };
+        let (given, ()) = tokio::join!(hand_over(&sender, piece(), interval, || check(true)), slow);
+        assert!(given.is_ok());
+        drop(receiver);
+        assert!(
+            hand_over(&sender, piece(), interval, || check(true))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_file_name_cannot_change_the_header() {
+        let value = |name: &str| disposition(name).to_str().unwrap().to_owned();
+        assert_eq!(value("a b.txt"), "attachment; filename=\"a b.txt\"");
+        assert_eq!(
+            value("x\"; é\r\n"),
+            "attachment; filename=\"x_; ___\"; filename*=UTF-8''x%22%3B%20%C3%A9%0D%0A"
+        );
+        let hidden = "report\u{202e}fdp.sh\u{202c}";
+        assert_eq!(value(hidden), "attachment; filename=\"reportfdp.sh\"");
+    }
+
+    #[test]
+    fn takes_chunk_rejects_offset_at_or_past_size_bytes() {
+        let status = uploads::UploadStatus {
+            upload_id: uuid::Uuid::new_v4().to_string(),
+            channel_id: uuid::Uuid::new_v4().to_string(),
+            state: "uploading".to_owned(),
+            offset: 10,
+            size_bytes: 10,
+            sha256: "0".repeat(64),
+            expires_at: "2099-01-01T00:00:00Z".to_owned(),
+        };
+        assert_eq!(
+            takes_chunk(&status, 10).unwrap_err(),
+            AuthError::UploadSizeMismatch
+        );
+        let zero = uploads::UploadStatus {
+            state: "reserved".to_owned(),
+            offset: 0,
+            size_bytes: 0,
+            ..status
+        };
+        assert_eq!(
+            takes_chunk(&zero, 0).unwrap_err(),
+            AuthError::UploadSizeMismatch
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_attachment_registers_download_guard_before_file_open() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db_path = dir.path().join(crate::server::fs::DATABASE_FILE);
+        let mut conn = crate::server::db::open_plain(&db_path).expect("db");
+        crate::server::migrate::run(&mut conn).expect("migrate");
+
+        let org_id = uuid::Uuid::new_v4().to_string();
+        let account_id = uuid::Uuid::new_v4().to_string();
+        let device_id = uuid::Uuid::new_v4().to_string();
+        let channel_id = uuid::Uuid::new_v4().to_string();
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let msg_id = uuid::Uuid::new_v4().to_string();
+        let blob_id = uuid::Uuid::new_v4().to_string();
+        let now = "2026-01-01T00:00:00Z";
+
+        conn.execute(
+            "INSERT INTO organisations (org_id, name, created_at)
+             VALUES (?1, 'org', ?2)",
+            rusqlite::params![&org_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+             VALUES (?1, 'local', 'alice', 'alice', ?2, ?2)",
+            rusqlite::params![&account_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO devices (device_id, account_id, hostname_label, created_at, updated_at, last_seen_at)
+             VALUES (?1, ?2, 'host', ?3, ?3, ?3)",
+            rusqlite::params![&device_id, &account_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO org_memberships (org_id, account_id, role, kind, state, created_at, updated_at)
+             VALUES (?1, ?2, 'admin', 'human', 'active', ?3, ?3)",
+            rusqlite::params![&org_id, &account_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channels
+             (channel_id, org_id, name, display_name, head_seq, generation, created_at)
+             VALUES (?1, ?2, 'c', 'C', 1, 1, ?3)",
+            rusqlite::params![&channel_id, &org_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+             VALUES (?1, ?2, ?3, 'active', ?4)",
+            rusqlite::params![&agent_id, &channel_id, &account_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_memberships
+             (channel_id, agent_id, account_id, device_id, role, visible_from_seq, state, joined_at)
+             VALUES (?1, ?2, ?3, ?4, 'admin', 1, 'active', ?5)",
+            rusqlite::params![&channel_id, &agent_id, &account_id, &device_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages
+             (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+              recipient_agent_id, kind, requires_response, subject, body, created_at)
+             VALUES (?1, ?2, ?2, NULL, ?3, NULL, 'status', 0, '', 'hi', ?4)",
+            rusqlite::params![&channel_id, &msg_id, &agent_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_receipts
+             (channel_id, sender_agent_id, operation_id, message_id, seq, digest, created_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+            rusqlite::params![
+                &channel_id,
+                &agent_id,
+                uuid::Uuid::new_v4().to_string(),
+                &msg_id,
+                "0".repeat(64),
+                now
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
+             VALUES (?1, ?2, 4, ?3, ?4)",
+            rusqlite::params![&blob_id, &channel_id, "0".repeat(64), now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_attachments
+             (channel_id, message_id, attachment_index, blob_id, name, size_bytes, sha256, created_at)
+             VALUES (?1, ?2, 1, ?3, 'a.txt', 4, ?4, ?5)",
+            rusqlite::params![&channel_id, &msg_id, &blob_id, "0".repeat(64), now],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Place a FIFO at the blob path so `File::open` blocks deterministically
+        // after `download_record` succeeds and before `download_stream` is built.
+        let blob = uploads::blob_path(dir.path(), &channel_id, &blob_id);
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        let c_blob = std::ffi::CString::new(blob.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_blob.as_ptr(), 0o600) }, 0);
+
+        let clock = Arc::new(SystemClock);
+        let writer_conn = crate::server::db::open_writer(&db_path).expect("writer db");
+        let writer = crate::server::db::Writer::start(
+            writer_conn,
+            16,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            clock.clone(),
+            crate::server::config::LifecycleConfig::default(),
+            None,
+        )
+        .expect("writer");
+        let readers = crate::server::db::Readers::new(db_path.clone());
+        let state = AppState::new(
+            "127.0.0.1:0".parse().unwrap(),
+            crate::server::migrate::SCHEMA_VERSION,
+            clock,
+        );
+        state.set_auth(AuthRuntime {
+            config: crate::server::AuthConfig::default(),
+            writer: writer.client(),
+            reader: Arc::new(crate::server::auth::DbAccessTokenReader::new(
+                readers.clone(),
+            )),
+            database: db_path,
+            readers,
+            lifecycle: crate::server::config::LifecycleConfig::default(),
+            public_origin: None,
+        });
+        let auth = AuthContext {
+            org: crate::server::context::OrgContext {
+                org_id: org_id.clone(),
+                name: "org".into(),
+                role: crate::server::context::OrgRole::Admin,
+                kind: crate::server::context::OrgKind::Human,
+            },
+            account_id,
+            device_id,
+            credential_id: uuid::Uuid::new_v4().to_string(),
+            token_hash: None,
+            expires_at: "2099-01-01T00:00:00Z".into(),
+        };
+
+        let task_state = state.clone();
+        let task_channel = channel_id.clone();
+        let handle = tokio::spawn(async move {
+            download_attachment(
+                State(task_state),
+                Extension(auth),
+                None,
+                Path((task_channel, msg_id, 1)),
+                HeaderMap::new(),
+            )
+            .await
+        });
+
+        // 3SM38-01: While `download_attachment` is in `download_record` /
+        // blocked in `File::open` on the FIFO, `state.downloads().count(&channel_id)`
+        // MUST already be 1 so a concurrent purge cannot pass `draining`.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        while state.downloads().count(&channel_id) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let observed_during_open = state.downloads().count(&channel_id);
+
+        // Retry `O_WRONLY | O_NONBLOCK` until the handler enters `File::open`
+        // (and unblocks it) or finishes, so Tokio's blocking pool can never
+        // stay wedged in `open(2)` regardless of scheduling order or assertion
+        // outcome.
+        let unblock_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut _unblock = None;
+        while !handle.is_finished() && tokio::time::Instant::now() < unblock_deadline {
+            use std::os::unix::fs::OpenOptionsExt;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&blob)
+            {
+                Ok(file) => {
+                    _unblock = Some(file);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+            }
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+        let _ = writer.shutdown(std::time::Duration::from_secs(2));
+        assert_eq!(
+            observed_during_open, 1,
+            "download guard must be registered before download_record and File::open"
+        );
+        assert_eq!(state.downloads().count(&channel_id), 0);
+    }
 }

@@ -1,0 +1,62 @@
+{
+  "summary": "Lines 12920-22320 of src/service.rs were read in full, with the worker, sync-runtime and message-store code they call. One defect was found: the fix of SC33-001/LC32-01 does not reach the queue pass. An answer that the server refuses with `reason: not_answerable` arrives there as RemoteDetailed, for which the pass has no arm, so it is left for a retry that nothing schedules, and it blocks every later message of its conversation until the messages expire. The other fixes checked in this part hold.",
+  "findings": [
+    {
+      "id": "LC34D-01",
+      "title": "SC33-001 is incomplete: a queued answer the server refuses as `not_answerable` is never failed, and blocks its conversation until all of it expires",
+      "category": "messaging integrity",
+      "location": "src/workers.rs:5040-5058 (queue_pass, PublishAttempt::Refused), with src/workers.rs:4688-4715 (not_answerable, held_reason), 4775-4786 (Blocked::refuse) and src/service.rs:21699-21735 (note_queue_pass), 21806 (apply_queue_outcomes)",
+      "evidence": "The server adds `reason: not_answerable` to `invalid_parent` (src/server/error.rs:694, src/server/messages.rs:462). remote_failure() turns any refusal with a `reason` into WorkerFailure::RemoteDetailed (src/workers.rs:3085-3099). held_reason() then returns None for it, as intended. But queue_pass gives up a refused row only for `(WorkerFailure::Remote(code), None) => QueueOutcome::Failed`. The pair (RemoteDetailed, None) falls into `_ => blocked.refuse(..)`, where held_reason is None again, so the outcome is QueueOutcome::Retry. `again` and `passing` stay unset, so the pass returns again = None. note_queue_pass schedules nothing for that, and apply_queue_outcomes does nothing for Retry: the row stays `queued`. In the same pass every later row of the thread is put in `waiting` and gets Retry too. The direct send (src/service.rs, DeferredKind::Publish) and the upload path (handle_failure) treat RemoteDetailed correctly, so only the queue differs. docs/agents.md:185 promises that the answer becomes `failed`. The regression test an_answer_that_is_refused_for_its_kind_is_not_set_aside (src/workers.rs:8357) only asserts that held_reason() is None and never runs queue_pass, so it cannot see this.",
+      "reproduction": "1. With the profile offline, an agent sends `reply` with kind `ack` and allow_queue true to a message that is itself an `ack`. reply_remote_with_attachments makes no check of the parent's kind for a remote channel, so the row is queued. 2. The agent queues a valid `answer` in the same conversation. 3. The profile reconnects and the queue pass runs. The lookup gives 404, and the publish gives 400 invalid_parent with reason not_answerable (tests/server_messages.rs:360-378 shows exactly this refusal). 4. Both rows come back as Retry. The first is still `queued`, not `failed`, and the valid answer behind it was not sent. Each later pass repeats this. Derived from the code; not run.",
+      "root_cause": "SC33-001 introduced a refusal that carries a detail, and so changed its variant from Remote to RemoteDetailed. The queue pass matches only Remote for a final refusal, with a catch-all that means `try again`.",
+      "impact": "The sender sees `queued` instead of the refusal. Valid later messages of that conversation, also ones that do not answer the refused one, are held behind it. Replies without consent are refused with `An earlier message of this conversation still waits`. After 24 hours the rows expire as queue_expired and their text is deleted, so valid answers are lost without having been sent. No security impact.",
+      "recommendation": "In queue_pass, match `(WorkerFailure::Remote(code) | WorkerFailure::RemoteDetailed { code, .. }, None) => QueueOutcome::Failed`. Passing failures are taken by the arm before it, so this changes only final refusals. Consider the same for `PublishAttempt::Refused(WorkerFailure::Remote(code))` in reconcile_publish (src/workers.rs, the re-post loop), where a detailed refusal ends as Uncertain although the receipt lookup could settle it at once.",
+      "tradeoffs": "Any other final refusal with details will also fail the row and delete its text. That is already so for refusals without details, and it is the documented behaviour.",
+      "verification": "A queue_pass test with two entries of one thread, lookup_missing, and a publish script that answers the first with 400 invalid_parent plus reason not_answerable and the second with 201. Expect [Failed{invalid_parent}, Accepted]. It fails on the present code with [Retry, Retry].",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Jobs that a stopped worker still holds are finished and answered, and an ended sign-in can neither use nor replace the stored secret, so a late report does not end a newer sign-in.",
+    "Publishing, queue passes, leave and lifecycle changes of one profile go through one worker thread in order, which closes most races between a send and a hold.",
+    "Journal errors in the queue preparation leave the row, and what stands behind it, for a later pass.",
+    "Late results of changes are kept and applied after the caller was told about the delay, and the operation ID is given for looking up the receipt.",
+    "Retired content is guarded in event pages, snapshots and explicit retrieval by the same retention revision."
+  ],
+  "coverage": [
+    {"module": "src/service.rs lines 12920-22320", "depth": "full", "note": "All lines read in order: local policy run, history and lifecycle commands, claims and effects, coordination, resolve_deferred, store check, profile state, delivery, background jobs, page application, queue preparation and outcomes, parsing helpers."},
+    {"module": "src/service.rs other lines", "depth": "partial", "note": "Only to follow calls: 860-1230, 1441-1475, 3690-3800, 5285-5420, 6560-6760, and tests around 32953, 33916-34130. The rest was not read."},
+    {"module": "src/workers.rs", "depth": "partial", "note": "Read 845-1330, 2910-3100, 3860-4140, 4600-5145 and the tests at 8205-8385. Most of run_job and the stream code was not read."},
+    {"module": "src/messages.rs", "depth": "partial", "note": "Read 503-832, 1100-1260, 1406-1625, 1755-2345 and 4145-4222. The rest was not read."},
+    {"module": "src/sync.rs", "depth": "partial", "note": "Read 270-1010, the in-memory runtime and the start of the parsers. Ingest was not read."},
+    {"module": "src/journal.rs, src/bindings.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs", "depth": "not_read", "note": "Left to the other parts of this pass."},
+    {"module": "review-context/findings.md", "depth": "partial", "note": "The tables of cycles 27 to 33 were read, long cells cut. Older cycles were not read beyond a short excerpt."},
+    {"module": "SC33-001", "depth": "full", "note": "Incomplete, see LC34D-01. The server's word and held_reason are right, and so are the direct and the upload path. The queue pass leaves the row queued. The regression test does not reach the queue pass."},
+    {"module": "LC32-01", "depth": "full", "note": "Its aim, that such an answer fails with invalid_parent, is met for a direct send but not for a queued one, see LC34D-01."},
+    {"module": "LC33D-01", "depth": "full", "note": "Holds. A hint or ready that cannot be looked up marks the profile, and its running channels are asked once the journal can be read. The test hides the table and can fail."},
+    {"module": "LC33D-02", "depth": "full", "note": "Holds. A failed read of the channel state keeps the row and its conversation for the next pass. The test renames the column and compares both cases."},
+    {"module": "ARCH33-001", "depth": "full", "note": "Holds. Both error paths of the queue result use after_a_fault, so the pass rests 30 seconds. The test covers a failing profile and a failing outbox write."},
+    {"module": "ARCH33-002", "depth": "full", "note": "Holds. The longer of the two waits counts in queue_pass."},
+    {"module": "SC32-001", "depth": "full", "note": "Holds. note_queue_pass ends the hold-back only when nothing was left."},
+    {"module": "LC32D-01", "depth": "full", "note": "Holds. The channels are reopened before the state in memory changes, so a failed reconnect is seen again. The test can fail."},
+    {"module": "LC31-01", "depth": "full", "note": "Holds. A refusal as invalid_parent without the added word holds the answer and what answers it, with the text."},
+    {"module": "LC31-02", "depth": "full", "note": "Holds. queue resubmit answers being_sent before and after the question to the server."},
+    {"module": "LC31D-02", "depth": "full", "note": "Holds. A hold or refusal that cannot be written makes the profile due again."},
+    {"module": "SC31-002", "depth": "partial", "note": "Holds in queue_pass: what stands behind a held message is looked at after a second. Read in the code; the test was read, not run."},
+    {"module": "LC30D-02", "depth": "partial", "note": "hold_retired_in_transaction follows unsent and held parents. Its test was not read."},
+    {"module": "LC27D-01", "depth": "partial", "note": "The first note of an action is forgotten only when the claim was over, or when it was never handed over. The test was located, not read."}
+  ],
+  "checks_run": [
+    "Reading and searching with sed, grep and awk only."
+  ],
+  "limitations": [
+    "Nothing was built or run, as the brief demands. LC34D-01 is proven by tracing the code, not by a failing test.",
+    "Earlier findings of cycles 1 to 26 that touch this code were not verified one by one.",
+    "Regression tests named in the coverage were read, not executed, and none was tried with its fix taken out."
+  ],
+  "release_blockers": []
+}

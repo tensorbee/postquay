@@ -1,0 +1,411 @@
+{
+ "summary": "The sync client is sound. The fixes of this area that still waited for a review (SC13-001, SC15-001, SC15-002, ARCH9-001, ARCH12-001) are present and their tests can fail; the join commands behind SC13-001 were not read. One optional P4 finding remains: a notice from the connection of an old sign-in is not told apart from the current one, in a window of about 100 ms. All of this is from reading; nothing was run.",
+ "findings": [
+  {
+   "id": "SC16-001",
+   "title": "A late notice from the connection of the old sign-in can end the new one",
+   "category": "reliability",
+   "location": "src/service.rs:19990-20017 (drain_worker_events), src/workers.rs:446 and 1586 (WorkerEvent::StreamAuth), src/service.rs:8390-8455 (login_complete)",
+   "evidence": "WorkerEvent::StreamAuth carries only profile_id and error. drain_worker_events applies it as ReauthRequired, pauses the stream and calls workers.stop(profile_id) without asking which sign-in it came from. login_complete keeps the same profile id, stops the old worker and starts a new one, but does not empty the event queue. The service drains events once per pass (src/service.rs:757) and only then waits up to IDLE_POLL (100 ms) for a call, so an event sent during that wait is handled after the login. mark_profile_reauth does not stop the worker, so after a revocation that a job reported, the old worker and its open socket live on; the server closes that socket with 1008 at its next check (every 30 s, src/server/stream.rs:55). The guards elsewhere do not cover this: SignIn::while_current protects only the credential store and the refusal of a renewal, the sync_runtime.sign_ins counter is compared only for Logout, and the revoked guard in apply_worker_status lets a ReauthRequired through.",
+   "reproduction": "By reading, not run. 1) A job reports grant_revoked; the profile becomes reauth_required and the old worker keeps its socket. 2) Within the next 30 s the person or a script connects again with a prepared link or key. 3) The server closes the old socket with 1008 and the old worker sends StreamAuth while the service is in the wait that ends with login_complete. 4) login_complete succeeds and starts the new worker. 5) The next pass drains the old event. A unit test can do it without timing: put a StreamAuth in the channel, handle login_complete, then call drain_worker_events.",
+   "root_cause": "Events of a worker are matched by profile, which outlives a sign-in, and not by sign-in.",
+   "impact": "The new sign-in is marked reauth_required with membership_lapsed, its worker is stopped and its queued messages are held. Because the state counts as ended by the server, a restart does not repair it: the person needs another link. The window is at most about 100 ms in a sign-in made shortly after a revocation, so this is rare.",
+   "recommendation": "Tag stream events with the sign-in they belong to and ignore those of an earlier one, for example by a number given to the worker in ensure or by the shared SignIn that stop marks as ended.",
+   "tradeoffs": "One more field in the event. Draining the queue in login_complete would be smaller, but a worker that is just sending could still be late.",
+   "verification": "A test that queues a StreamAuth from the old worker, completes a new login and drains: the profile must stay connected and the new worker must run. An event of the current worker must still pause the profile.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One thread writes the journal; workers only report, and the checks for deleted channels and messages come before any repeat of a send.",
+  "A send without an answer is settled by its receipt and never by a guess, also for messages with files and at shutdown.",
+  "Uploads and downloads distinguish a broken link, a lost sign-in, a journal fault and a real refusal, and keep the files in the first three.",
+  "Agent names are never used twice in a channel and the server resolves recipients, so an outdated local name cannot send a message to the wrong agent."
+ ],
+ "coverage": [
+  {
+   "module": "SC13-001",
+   "depth": "partial",
+   "note": "Regression test read. tests/onboard.rs a_person_who_left_a_channel_can_join_it_again leaves and joins through the real commands and then sends, so it fails if the join is not sent. The name stays taken on the server, as the test says. The join commands in service.rs (10738-11400) were not read."
+  },
+  {
+   "module": "SC15-001",
+   "depth": "full",
+   "note": "Regression test read. first_visible is used by plan, repair, quarantine_regression and clear_channel_cache_rows: the four places. The test checks the last three by cursor and the function directly; plan itself is not asserted."
+  },
+  {
+   "module": "SC15-002",
+   "depth": "full",
+   "note": "Regression test read. Roster limited to 50, own agents first; lists give way in stages with counts and flags kept. Both tests can fail."
+  },
+  {
+   "module": "ARCH9-001",
+   "depth": "full",
+   "note": "Regression test read. prepare_queue_entries waits when upload rows are missing or unreadable; the test covers both."
+  },
+  {
+   "module": "ARCH12-001",
+   "depth": "full",
+   "note": "Regression test read. follow_up_sync asks again later when it cannot submit; the test makes the read fail and checks the retry time."
+  },
+  {
+   "module": "ARCH13-002",
+   "depth": "partial",
+   "note": "calls_not_begun and the shutdown answers were read and look right. It has no test, as findings.md says."
+  },
+  {
+   "module": "ARCH13-001, LC14-02, LC15-01, LC15-02, LC15B-001",
+   "depth": "not_read",
+   "note": "Outside this area; not verified in this pass."
+  },
+  {
+   "module": "LC12-01",
+   "depth": "full",
+   "note": "Regression test read. Asked first, never sent after expiry."
+  },
+  {
+   "module": "LC12-02",
+   "depth": "full",
+   "note": "Regression test read. The same test as ARCH12-001."
+  },
+  {
+   "module": "SC8-003",
+   "depth": "full",
+   "note": "Regression test read. Locked is kept apart from an ended sign-in in stream_error and drain_worker_events."
+  },
+  {
+   "module": "SC5-005",
+   "depth": "full",
+   "note": "Regression test read. The same test as ARCH9-001."
+  },
+  {
+   "module": "SYNC-002",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SYNC-006",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SYNC-007",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SYNC-009",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SYNC-014",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "PQ-017",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "PQ-022",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC2-001",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC2-002",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC2-003",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC2-006",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC2-007",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC3-002",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC3-006",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC4-001",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC4-002",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC4-004",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC5-001",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC5-003",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC5-004",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC5-007",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC6-001",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC6-002",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC6-003",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC6-005",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC6-006",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC7-001",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC8-002",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC8-004",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC9-001",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC9-002",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC9-003",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC9-004",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC10-001",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC10-002",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC10-003",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC11-001",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC11-002",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC12-001",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "SC13-002",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "ARCH3-002",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "ARCH8-001",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "ARCH10-001",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "ARCH10-002",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "ARCH11-001",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "ARCH13-003",
+   "depth": "partial",
+   "note": "Fix seen in the current code; its test was not read."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "full",
+   "note": "All non-test code; of the tests only the one for SC15-001."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "full",
+   "note": "Non-test code; its tests were not read."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "full",
+   "note": "All non-test code; tests not read."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "full",
+   "note": "Non-test code; tests not read."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "full",
+   "note": "Non-test code and the two tests for SC15-002."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "full",
+   "note": "Non-test code; tests not read."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "full",
+   "note": "Non-test code; tests not read."
+  },
+  {
+   "module": "src/client/ws.rs",
+   "depth": "full",
+   "note": "Non-test code; tests not read."
+  },
+  {
+   "module": "src/client/credential.rs",
+   "depth": "full",
+   "note": "Non-test code; tests not read."
+  },
+  {
+   "module": "src/client/http.rs",
+   "depth": "partial",
+   "note": "Lines 1-760 and 950-1759 (non-test); 760-950, further trait defaults and part of the request helpers, not read."
+  },
+  {
+   "module": "src/client/mod.rs",
+   "depth": "partial",
+   "note": "Lines 1-140."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: the service loop and shutdown, uploads, downloads, waits, start_hydration, login and logout, reconcile, worker status, publish, receipt, queue pass, sync, purge and retirement scheduling, worker events. Not read: most other commands, including create and join (10738-11400), and most tests."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "Remote adoption, completion and channel lookup."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Remote send, departure, upload operations and hold functions only."
+  },
+  {
+   "module": "src/server/",
+   "depth": "partial",
+   "note": "Only what the client paths needed: parts of sync.rs, stream.rs, agents.rs, messages.rs, error.rs and auth/tokens.rs."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with sed, grep and a file viewer. Nothing was built, run or tested.",
+  "Parsed this report and compared its keys and values with schema.json."
+ ],
+ "limitations": [
+  "No build, test, network, git or docker, as the brief requires; SC16-001 follows from the code and was not reproduced.",
+  "Most regression tests of already verified findings were not read, so whether they can fail is not claimed for them.",
+  "Two search outputs were longer than the tool shows; the tool stored the rest in the home directory, which was not opened, and the searches were repeated in smaller parts. review-context/evidence.md was read only in part."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,354 @@
+{
+ "checks_run": [
+  "Static source, SQL schema/migration, benchmark script, CI workflow, and test-suite review only (no shell commands, builds, unit/integration tests, benchmarks, cargo-deny, or browser checks could be executed in this read-only, networkless review pass)."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "CONC-01",
+   "note": "Verified fixed: src/ipc/unix.rs::read_message enforces a whole-message IO_TIMEOUT deadline when accepted=true (tested by a_request_sent_byte_by_byte_cannot_hold_up_the_service), and src/service.rs::AcceptLoop + answer() offload slow reads/writes to static Attendants (READING/ANSWERING, MAX_SLOW_CLIENTS=32, drained via finish(LAST_ANSWERS) on shutdown), tested by a_slow_client_keeps_nobody_else_waiting (src/service.rs:20246-20278)."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-02",
+   "note": "Verified fixed: src/service.rs::PendingChecksums (lines 5423-5465) hashes files asynchronously on FilePool with request_id and WORKER_RESULT_TIMEOUT deadline (files_unread() on timeout); resolve (8414-8422) and attachment (8529-8542) defer via DeferredChecksums. Tested by files_are_checked_away_from_the_thread_that_answers (src/service.rs:29020-29058)."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-03",
+   "note": "Verified fixed (and partial rejection upheld): src/workers.rs::WorkerHandle separates each profile into 3 threads (sender, downloads, uploads) sharing SignIn and SessionCache; tested by transfers_do_not_queue_with_the_other_work_of_a_profile (5459-5505), two_threads_of_a_profile_start_one_session (6685-6722), and two_threads_of_a_profile_renew_a_refused_token_once (5325-5353). Keeping QueueReconcile on sender preserves FIFO ordering and is no longer blocked by unreachable retries after ARCH3-002."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-04",
+   "note": "Verified fixed: src/server/mod.rs tracks background tasks in JoinSet, calls background.shutdown().await, stops StreamHub and waits up to 500 ms for open sockets (tested by a_stopping_server_says_goodbye_to_open_sockets in tests/server_stream.rs:429-439), closes Readers, then stops Writer. src/server/routes/uploads.rs offloads prepare_channel_dirs/headroom to spawn_blocking."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-01",
+   "note": "Partially fixed: src/schema_020.sql adds events_by_message and outbox_by_operation, and THREAD_MESSAGES (src/messages.rs:3481-3489) uses events_by_message (verified by a_thread_is_read_without_scanning_the_channel). However, addressed_head, addressed_item_above, inbox, and snapshot::latest_attribution still degrade to O(E) channel scans under skewed distributions (see ARCH3-001 challenge / finding ARCH4-001)."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-02",
+   "note": "Verified fixed: src/client/http.rs::kept_agent reuses ureq::Agent (both agent() and streaming_agent()) for KEEP_CONNECTIONS = 10s with a backward-clock guard; tested by a_connection_is_kept_only_for_a_short_pause (src/client/http.rs:1716-1731)."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-03",
+   "note": "Verified fixed for reader pooling: src/server/db.rs::Readers pools up to 8 read-only connections and closes them on shutdown (a_reader_is_used_again_until_the_server_stops), and HTTP/stream/web read paths use AuthRuntime::read. Note separate unindexed thread_id scan in events_page reported as ARCH4-002."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-04",
+   "note": "Verified fixed: LegacyRuntime sleeps IDLE=3600s when no adapters are active; WakeSupervisor uses thread::park() when idle; daemon_loop uses IDLE_POLL=100ms, caches hot SQLite statements, and calls sync::running_targets once per tick."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH-01",
+   "note": "Deferral verified valid: src/service.rs is 31,141 lines, but splitting it is a high-risk maintainability refactor properly deferred to its own dedicated story rather than a release defect."
+  },
+  {
+   "depth": "full",
+   "module": "TEST-01",
+   "note": "Verified fixed: scripts/verify.py runs npm test + npm run build and verifies committed web/dist matches; web/src/pages/pages.test.tsx renders pages in jsdom and runs axe-core; .github/workflows/preview.yml runs web tests/build and cargo-deny."
+  },
+  {
+   "depth": "full",
+   "module": "BUILD-01",
+   "note": "Verified fixed: .github/workflows/preview.yml pins RUST_VERSION='1.98.1' and pins actions by SHA; .github/workflows/release.yml gates on preview.yml via check, pins manylinux digests, verifies rustup-init SHA-256, and sets SOURCE_DATE_EPOCH."
+  },
+  {
+   "depth": "full",
+   "module": "WT-06",
+   "note": "Verified fixed: StreamHub::open caps concurrent streams per account at MAX_STREAMS_PER_ACCOUNT = 100 (tested by one_account_cannot_hold_every_connection in src/server/stream.rs:1174-1185)."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-09",
+   "note": "Verified fixed: docs/release/RELEASE_CANDIDATE.md and docs/release/RELEASE_DECISION.md both display the current schema versions (server 18, local 20) in their header notes."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-07",
+   "note": "Verified fixed: server shutdown stops background JoinSet, StreamHub, Readers, and Writer in order; uploads filesystem headroom/dir preparation runs inside spawn_blocking."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-08",
+   "note": "Verified fixed: src/server/web/api.rs::next_event sleeps until REAUTH_INTERVAL (30s), hint, or stop; caches hidden channels (invalidated on members_changed or reauth); bounds per-client queue via mpsc::channel(4) + SEND_TIMEOUT. Tested by an_open_page_only_hears_about_visible_channels (tests/web.rs:703-741)."
+  },
+  {
+   "depth": "full",
+   "module": "3SM3-08",
+   "note": "Verified fixed: src/server/web/api.rs::deliver selects on stopping so shutdown does not stall waiting on a slow SSE browser (tested by a_stopping_server_does_not_wait_for_a_slow_browser at lines 1487-1505)."
+  },
+  {
+   "depth": "full",
+   "module": "SC2-007",
+   "note": "Verified fixed: LegacyRuntime and WakeSupervisor avoid idle wakeups when inactive; daemon_loop caches SQLite statements and consolidates sync target inspection per tick."
+  },
+  {
+   "depth": "full",
+   "module": "SC3-005",
+   "note": "Verified fixed: PendingUpload::resting + UPLOAD_COOLDOWN + sync_runtime.upload_retry_at pause retries for 60s after 12 consecutive failures without busy-polling; tested by a_waiting_upload_rests_between_attempts_after_a_long_outage (src/service.rs:23909-23948)."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-08",
+   "note": "Verified fixed: local checksum verification in resolve and attachment runs asynchronously via FilePool / PendingChecksums; RealFs.quarantine uses atomic rename."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-009",
+   "note": "Verified fixed: src/service.rs::client_read_timeout (lines 2887-2950) covers legacy_cutover_activate and all worker/deferred commands; verified by only_worker_answered_commands_use_the_longer_client_budget (src/service.rs:27051-27105)."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-001",
+   "note": "Verified fixed: Unix IPC read_message enforces whole-message IO_TIMEOUT and AcceptLoop/Attendants isolate slow local clients from blocking other IPC clients."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-002",
+   "note": "Verified fixed: WorkerHandle uses three threads per profile (sender, downloads, uploads) with shared SignIn and SessionCache so transfers do not serialize behind publishes/sync and token renewals are deduplicated."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-003",
+   "note": "Verified fixed: server JoinSet shutdown and StreamHub drain cleanly terminate tasks and sockets before closing Readers and Writer."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-004",
+   "note": "Verified fixed: PendingChecksums offloads attachment verification to FilePool with bounded timeout so daemon_loop stays responsive."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-005",
+   "note": "Verified fixed: client_read_timeout maps every deferred/worker-answered command including legacy_cutover_activate to the longer timeout, guarded by unit test."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-006",
+   "note": "Verified fixed: web SSE stream sleeps up to REAUTH_INTERVAL (30s) when idle, caches hidden channel IDs, and bounds outbound queue depth."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-007",
+   "note": "Verified fixed: idle CPU wakeups reduced across daemon_loop, WakeSupervisor, and LegacyRuntime."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-008",
+   "note": "Verified fixed: docs/audit/bench.py embeds its session helper inline and accepts an optional target directory argument, removing the stale external script dependency."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-009",
+   "note": "Verified fixed: CI and scripts/verify.py execute web unit/accessibility tests, rebuild web/dist and check for drift, and run cargo-deny with pinned Rust toolchain."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH3-001",
+   "note": "Rejection challenged (see ARCH4-001): an_inbox_stays_cheap_in_a_busy_channel only tests busy owning sequences 3..=16_000 (best-case first/last hits). Any agent with >500 messages followed or preceded by a large gap of peer traffic still hits O(E) FROM_EVENTS full-channel scans in addressed_head (polled every 250ms during agent wait), addressed_item_above, and inbox; snapshot::latest_attribution unconditionally uses FROM_EVENTS for every remote peer."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH3-002",
+   "note": "Verified fixed (and partial rejection upheld): src/workers.rs::queue_reconcile sets blocked.unreachable=true on Unavailable/ReauthRequired/Locked/MissingSecret and returns QueueOutcome::Retry for remaining queued items without further network calls (tested by a_queue_asks_an_unreachable_server_only_once at lines 6790-6815). Sharing uploads thread with HistoryRetrieve is acceptable because 1 MiB UploadChunk jobs are submitted one at a time by daemon_loop."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH3-003",
+   "note": "Incomplete fix (see ARCH4-003): load_input(only) and retire_thread now scope message/event reads and deletions to the 50-thread batch (tested by a_batch_of_a_trim_reads_only_its_own_threads, which seeds zero uploads/blobs/claim_effects). However, reclaimable_blobs, trim_live_rows, trim_files_done (up to 50 UPDATE uploads ... WHERE channel_id=?1 AND blob_id=?2 per writer transaction), and load_input's claim_effects phase queries still perform unindexed full-channel scans on the single writer thread."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH3-004",
+   "note": "Verified fixed (and partial rejection upheld): src/server/stream.rs::handle_socket borrows a reader from Readers per check instead of holding a DB connection open for idle WebSockets (verified by real-binary test quiet_sockets_keep_no_database_open in tests/server_stream.rs:413-426). Leaving out a global stream cap is acceptable given invite-only accounts and the 100/account limit."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH3-005",
+   "note": "Verified fixed: src/service.rs::dispatch_async checks sync_runtime.remote_full, start_attachment checks sync_runtime.attachments_full before staging files, and start_hydration checks sync_runtime.downloads_full before marking hydrating; tested by a_full_service_refuses_before_it_starts_remote_work (src/service.rs:21995-22021)."
+  },
+  {
+   "depth": "partial",
+   "module": "src/main.rs",
+   "note": "Inspected CLI command dispatch, process entrypoints, and subsystem boundaries."
+  },
+  {
+   "depth": "full",
+   "module": "src/ipc/mod.rs & src/ipc/unix.rs",
+   "note": "Read framing, size bounds, IO_TIMEOUT enforcement, and slow-client tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/client/http.rs & src/client/ws.rs",
+   "note": "Read pooled ureq::Agent reuse, timeout budgets, WebSocket streaming, and connection-keep tests."
+  },
+  {
+   "depth": "partial",
+   "module": "src/workers.rs",
+   "note": "Read WorkerHandle 3-thread profile architecture, SignIn/SessionCache sharing, queue_reconcile unreachable short-circuiting, HistoryRetrieve/UploadChunk interleaving, and concurrency unit tests."
+  },
+  {
+   "depth": "partial",
+   "module": "src/service.rs",
+   "note": "Read AcceptLoop, Attendants, PendingWait::poll, PendingChecksums, PendingUpload backoff, backpressure checks, client_read_timeout, daemon_loop cadence, and targeted unit tests (full 31,141-line file not read exhaustively; noted 4 Linux-only daemon tests)."
+  },
+  {
+   "depth": "partial",
+   "module": "src/messages.rs",
+   "note": "Read FROM_EVENTS/FROM_MESSAGES/addressed_from, addressed_head, addressed_item_above, inbox, THREAD_MESSAGES/load_thread, message_attachments, and VM-step/query-plan tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/journal.rs, src/schema.sql & src/schema_020.sql",
+   "note": "Read local SQLite pragmas, connection setup, migrations through schema 20, and all local indexes."
+  },
+  {
+   "depth": "partial",
+   "module": "src/file_io.rs",
+   "note": "Read FilePool bounded worker pool, checksum/attach/quarantine operations."
+  },
+  {
+   "depth": "full",
+   "module": "src/snapshot.rs",
+   "note": "Read latest_attribution, bindings, threads, thread_summary, batched helpers (bodies, thread_totals, thread_subjects), and budget truncation logic."
+  },
+  {
+   "depth": "partial",
+   "module": "src/sync.rs, src/wake.rs & src/legacy/adapter.rs",
+   "note": "Read idle scheduling, running_targets, WakeSupervisor parking, and LegacyRuntime idle cadence."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/mod.rs, src/server/db.rs, src/server/stream.rs, src/server/http.rs & src/server/limiter.rs",
+   "note": "Read server lifecycle, JoinSet/StreamHub/Readers/Writer shutdown ordering, reader pool, single-writer channel, request timeouts, rate limiter, and WebSocket hub."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/sync.rs",
+   "note": "Read events_page, thread filtering, message/retirement joins, attachment fetches, and pagination bounds."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/retention.rs & src/server/purge.rs",
+   "note": "Read load_input, retire_batch, reclaimable_blobs, reclaim_batch, trim_live_rows, verify_trim, trim_step, trim_files_done, and trim VM-step test."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/migrate.rs, src/server/uploads.rs, src/server/routes/* & src/server/schema/*",
+   "note": "Read all 18 server migrations and index definitions (including 001_init.sql, 007_uploads.sql, 008_claims.sql), upload headroom/dir offload, and route read/write boundaries."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/web/api.rs",
+   "note": "Read web API messages route, SSE next_event/deliver loop, hidden-channel cache, queue bounds, and shutdown test."
+  },
+  {
+   "depth": "partial",
+   "module": "web/src/pages/channels.tsx, web/src/lib/live.ts, web/package.json, web/vite.config.ts & web tests",
+   "note": "Read web channel loading/thread backfilling, live SSE subscription, build config, and jsdom/axe/unit test files (pages.test.tsx, session.test.ts, threads.test.ts)."
+  },
+  {
+   "depth": "partial",
+   "module": "tests/server.rs, tests/server_stream.rs, tests/web.rs & tests/release.rs",
+   "note": "Read real-binary integration tests for server, WebSocket streams, web SSE, and release packaging; other integration test files were not read in full."
+  },
+  {
+   "depth": "full",
+   "module": "docs/audit/bench.py, scripts/verify.py, scripts/release.py, .github/workflows/preview.yml, .github/workflows/release.yml, Cargo.toml, build.rs, deny.toml & release docs",
+   "note": "Read benchmark harness, verification and release scripts, CI workflows, dependency/license checks, build script, and release decision/candidate documents."
+  }
+ ],
+ "findings": [
+  {
+   "category": "performance",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "src/messages.rs:2781-2800 (addressed_from switches to FROM_EVENTS whenever an agent has > FEW_MESSAGES = 500 rows in messages); src/messages.rs:2805-2857 (addressed_head and addressed_item_above use FROM_EVENTS and scan events with json_extract(e.payload, '$.message_id')); src/messages.rs:4032-4119 (an_inbox_stays_cheap_in_a_busy_channel assigns busy sequences 3..=16_000, so busy owns the very first scanned events and the very last event 16_000, never testing a gap between an agent's >500 messages and the channel head); src/service.rs:4059-4095 (PendingWait::poll calls addressed_head every WAIT_POLL_INTERVAL = 250ms on the single daemon_loop thread); src/snapshot.rs:717-749 (latest_attribution unconditionally uses FROM_EVENTS without even the FEW_MESSAGES switch).",
+   "id": "ARCH4-001",
+   "impact": "Under realistic multi-agent workloads where an agent accumulates >500 historical messages and other agents continue posting in the channel, every PendingWait::poll (4x/sec per waiting agent), inbox refresh, and addressed_item_above degenerates to an O(E) full-channel events scan with per-row json_extract on the single daemon_loop thread, adding latency to all local IPC and sync writes. Separately, every inactive remote peer in a channel triggers an unconditional O(E) scan in snapshot::latest_attribution on each TUI snapshot.",
+   "location": "src/messages.rs:2781-2920 (addressed_from, addressed_head, addressed_item_above, inbox), src/messages.rs:4032-4119 (an_inbox_stays_cheap_in_a_busy_channel), src/service.rs:4059-4095 (PendingWait::poll), src/snapshot.rs:717-749 (latest_attribution)",
+   "recommendation": "Store the immutable committed event sequence directly on local messages (e.g., event_sequence INTEGER populated on insert in publish and sync::insert_message, backfilled once in schema migration 21 from events_by_message) and add composite indexes messages(channel_id, recipient_agent_id, event_sequence) and messages(channel_id, sender_agent_id, event_sequence). Rewrite addressed_head, addressed_item_above, inbox, and snapshot::latest_attribution to query messages directly in O(log N) without joining events or evaluating json_extract. Expand an_inbox_stays_cheap_in_a_busy_channel to cover skewed distributions (501 early messages + 15,500 later peer messages, and 501 late messages + 15,500 earlier peer messages) plus a quiet remote peer in latest_attribution.",
+   "regression_risk": "low",
+   "reproduction": "1. In a local channel with 16,000 message_published events, give Agent A sequences 1..=501 (501 > FEW_MESSAGES) and Agent B sequences 502..=16_000. 2. Run `postquay agent wait` for Agent A (or call messages::addressed_head / addressed_item_above(after_seq=501)). 3. addressed_from counts 501 > 500 and selects FROM_EVENTS; SQLite walks all 15,499 non-matching events backward (for addressed_head) or forward (for addressed_item_above), evaluating json_extract + messages PK lookup on every event every 250 ms. 4. Similarly, if Agent A owns sequences 15_500..=16_000, inbox(after_seq=0) scans 15,499 earlier events forward. 5. For snapshot::latest_attribution, any remote_peer with 0 messages (or only an old message) scans all 16,000 events backward on every snapshot.",
+   "root_cause": "Challenge to ARCH3-001 rejection: local messages does not store its committed event sequence, so ordering/seeking by sequence requires joining events on json_extract(e.payload, '$.message_id'). The FEW_MESSAGES=500 heuristic only avoids O(E) scans when the agent either has <=500 total messages or happens to have messages right at the scan boundary (the only case exercised by an_inbox_stays_cheap_in_a_busy_channel). snapshot::latest_attribution bypasses the heuristic entirely.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "ARCH3-001 rejection is incomplete: local addressed_head, addressed_item_above, inbox, and snapshot::latest_attribution still degrade to O(E) full-channel events scans",
+   "tradeoffs": "Adds one integer column and two indexes to local SQLite messages (~20-40 bytes/row) and one lightweight schema migration, but eliminates an entire class of query-plan cliffs, removes the fragile FEW_MESSAGES heuristic, and guarantees predictable O(log N) latency for wait, inbox, and snapshot attribution regardless of traffic skew.",
+   "verification": "Add SQLite progress_handler VM-step assertions in src/messages.rs for both skewed distributions (early-501 + late-15_500 and early-15_500 + late-501) covering inbox, addressed_head, and addressed_item_above, plus a VM-step test for snapshot::latest_attribution with an inactive remote peer in a 16,000-event channel. Verify EXPLAIN QUERY PLAN uses the new messages composite indexes with zero events scan."
+  },
+  {
+   "category": "scalability",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "src/server/sync.rs:202-212, 248-281, 300-310 (events_page runs up to 3 queries filtering `WHERE e.channel_id = ?1 AND e.seq >= ?2 AND json_extract(e.payload, '$.thread_id') = ?3`); src/server/schema/001_init.sql:30-46 and all 18 migrations in src/server/migrate.rs (events has only PK (channel_id, seq), UNIQUE (channel_id, event_id), events_by_kind (channel_id, kind), and events_work_transferred \u2014 no index on json_extract(payload, '$.thread_id')); src/server/web/api.rs:1174-1208 (web messages endpoint delegates directly to events_page); web/src/pages/channels.tsx:72-95 (`read` calls `Promise.all(started.map(thread => readPages(channelId, 0, Infinity, thread)))` with no concurrency limit whenever recent messages reference threads whose root fell outside the 200-event window, and `load` clears `whole.current` on channel open or retention revision bump).",
+   "id": "ARCH4-002",
+   "impact": "Every thread-scoped history fetch (`history retrieve` or web thread backfill) scans the entire channel's events table up to three times while running json_extract per row. Opening a busy channel in the web app (where the latest 200 events contain replies to dozens of older threads) fans out unbounded concurrent full-channel scans simultaneously, exhausting the 8-connection Readers pool, spawning overflow SQLite connections on spawn_blocking, spiking CPU, and risking the 10 s REQUEST_TIMEOUT.",
+   "location": "src/server/sync.rs:195-315 (events_page), src/server/schema/001_init.sql:30-46 (events table/indexes), web/src/pages/channels.tsx:72-95 (read)",
+   "recommendation": "Add a server schema migration creating an expression index on events: `CREATE INDEX events_by_thread ON events(channel_id, json_extract(payload, '$.thread_id'), seq) WHERE json_extract(payload, '$.thread_id') IS NOT NULL;` (branching the SQL cleanly when thread_id is Some instead of `(?3 IS NULL OR ...)` so SQLite's planner always selects events_by_thread). In web/src/pages/channels.tsx, bound concurrent thread backfill requests (e.g., concurrency limit of 4-6) instead of unbounded Promise.all.",
+   "regression_risk": "low",
+   "reproduction": "1. Populate a server channel with 20,000 events across many threads, where the newest 200 events include replies to 30 distinct threads that started earlier in history. 2. Open the channel in the web UI (or call GET /web/api/channels/{id}/messages followed by GET /web/api/channels/{id}/messages?after_seq=0&thread_id=<t> for each thread). 3. channels.tsx dispatches all 30 thread fetches in parallel via Promise.all. 4. Each call executes events_page with thread_id=Some(t), running up to 3 full-channel events scans evaluating json_extract(e.payload, '$.thread_id') on every event from floor/after_seq=0 to head_seq.",
+   "root_cause": "Server `events` has no index on `json_extract(payload, '$.thread_id')`, and events_page uses an `(?3 IS NULL OR json_extract(e.payload, '$.thread_id') = ?3)` predicate that forces a full PK scan over all channel events. On the frontend, `channels.tsx::read` amplifies this by firing unbounded parallel thread-backfill requests for every thread whose start is outside the initial 200-message window.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Server events_page thread_id filter runs 2-3 unindexed full-channel events scans, amplified by unbounded Promise.all fan-out in web Channels page",
+   "tradeoffs": "Adding the partial expression index adds modest write/storage overhead on server events inserts and requires one server schema migration; separating the `thread_id.is_some()` SQL branch from the unfiltered query keeps the planner deterministic. Bounding frontend backfill concurrency trades a tiny increase in wall-clock time on tiny channels for predictable server load on busy channels.",
+   "verification": "Add a server SQLite progress_handler VM-step and EXPLAIN QUERY PLAN test in src/server/sync.rs seeding 10,000+ events and verifying events_page(..., Some(thread_id)) uses events_by_thread with O(log N + K) steps. Add a frontend unit test verifying channels.tsx caps in-flight thread backfill requests."
+  },
+  {
+   "category": "performance",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/server/retention.rs:2112-2136 (reclaimable_blobs joins blobs to uploads on channel_id and blob_id); src/server/retention.rs:2192-2205 (trim_live_rows checks EXISTS on uploads by channel_id and blob_id); src/server/retention.rs:2444-2477 (trim_files_done runs `UPDATE uploads SET state = 'expired', blob_id = NULL WHERE channel_id = ?1 AND blob_id = ?2` in a loop over up to TRIM_BATCH_BLOBS = 50 handled/deferred blobs inside a single BEGIN IMMEDIATE transaction on the server's single Writer thread); src/server/retention.rs:272-286 (load_input runs two channel-wide scans of claim_effects filtering `WHERE channel_id = ?1 AND phase IN ('intent', 'started')` and `phase = 'uncertain'` on every 50-thread retire_batch); src/server/schema/007_uploads.sql:51-52 (uploads has only uploads_by_channel(channel_id, state) and uploads_expiry(state, expires_at) \u2014 no index on blob_id); src/server/schema/008_claims.sql:109-110 (claim_effects has only claim_effects_by_message(channel_id, message_id, phase) \u2014 no index on (channel_id, phase)); src/server/retention.rs:4448-4567 (a_batch_of_a_trim_reads_only_its_own_threads seeds zero uploads, blobs, or claim_effects).",
+   "id": "ARCH4-003",
+   "impact": "On channels with substantial attachment history or completed claim effects, server retention trim jobs execute repeated unindexed full-channel scans inside BEGIN IMMEDIATE transactions on the single Writer thread (up to 50 full scans of uploads per trim_files_done batch, plus two full scans of claim_effects per 50-thread retire_batch), stalling concurrent message publishes, acknowledgements, and uploads across all channels on the server.",
+   "location": "src/server/retention.rs:272-286 (load_input), 2112-2136 (reclaimable_blobs), 2192-2205 (trim_live_rows), 2434-2479 (trim_files_done); src/server/schema/007_uploads.sql:51-52; src/server/schema/008_claims.sql:109-110",
+   "recommendation": "Add a server schema migration creating two partial indexes: (1) `CREATE INDEX uploads_by_blob ON uploads(channel_id, blob_id) WHERE blob_id IS NOT NULL;` and (2) `CREATE INDEX claim_effects_active ON claim_effects(channel_id, phase, message_id) WHERE phase <> 'completed';`. Extend a_batch_of_a_trim_reads_only_its_own_threads (or add a companion VM-step test) with thousands of uploads/blobs and completed claim_effects rows, asserting bounded steps for both retire_batch and reclaim_batch/trim_files_done.",
+   "regression_risk": "low",
+   "reproduction": "1. Seed a server channel with 10,000 historical rows in `uploads` (referencing blobs) and 10,000 `completed` rows in `claim_effects`, plus threads eligible for retention trim. 2. Run a trim job through `retiring` (retire_batch) and `reclaiming` (reclaim_batch -> trim_files_done). 3. Each 50-thread retire_batch scans all 10,000 claim_effects rows twice in load_input on the single Writer thread. 4. Each 50-blob trim_files_done executes 50 sequential full-channel scans of `uploads` (500,000 row visits inside one BEGIN IMMEDIATE transaction) while holding the sole SQLite write lock.",
+   "root_cause": "Incomplete fix for ARCH3-003: ARCH3-003 scoped retire_batch's messages/events loading to the 50-thread batch, but left missing indexes on uploads(channel_id, blob_id) and claim_effects(channel_id, phase) used by trim reclamation and load_input's fact collection. Because the new regression test created no uploads, blobs, or claim_effects, these remaining Writer-thread full-channel scans went undetected.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Incomplete ARCH3-003 fix: server trim reclamation and load_input claim_effects queries still run unindexed full-channel scans on the single Writer thread",
+   "tradeoffs": "Two small partial indexes (uploads_by_blob only indexes rows with non-null blob_id; claim_effects_active only indexes non-completed rows, typically near-zero) add negligible disk/write cost while eliminating O(N) and O(50*N) Writer-thread scans during trim.",
+   "verification": "Run EXPLAIN QUERY PLAN and SQLite progress_handler VM-step tests in src/server/retention.rs with 5,000+ uploads and 5,000+ completed claim_effects rows, verifying retire_batch, reclaimable_blobs, trim_live_rows, and trim_files_done stay within constant O(batch * log N) steps."
+  },
+  {
+   "category": "performance",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/snapshot.rs:920-926 (inside the `for (meta, body_limit) in &selected` loop of up to MAX_MESSAGES_PER_CHANNEL = 200 messages per channel, calls `messages::message_attachments(connection, channel_id, &meta.message_id)` once per message); src/snapshot.rs:962, 977-998 (inside the `for thread_id in order` loop, calls `thread_summary`, which invokes `messages::load_thread(connection, channel_id, thread_id)` \u2014 loading the entire message history of each thread with a correlated events_by_message subquery per message \u2014 plus an individual `member_name` query per thread); contrast with src/snapshot.rs:1012-1096 where bodies(), thread_totals(), and thread_subjects() are already batched with `WHERE ... IN (...)`.",
+   "id": "ARCH4-004",
+   "impact": "Every TUI snapshot IPC request executes up to ~600 SQLite queries per active channel (up to 200 attachment lookups + 1 full-thread reload and 1 membership lookup per distinct thread) synchronously on the single daemon_loop thread, increasing TUI refresh latency and competing with concurrent agent IPC and sync writes when multiple channels or long threads are active.",
+   "location": "src/snapshot.rs:824-998 (threads, thread_summary)",
+   "recommendation": "Batch attachment lookups across all selected message IDs in one `WHERE channel_id = ?1 AND message_id IN (...)` query (matching `bodies()`), batch thread-state loading across `order` thread IDs in one `WHERE channel_id = ?1 AND thread_id IN (...)` query (or reuse already-loaded memberships for requester display names instead of per-thread `member_name` queries).",
+   "regression_risk": "low",
+   "reproduction": "1. Create a local daemon with several active channels containing 200 recent messages spread across 50-100 threads (including long historical threads). 2. Request a TUI snapshot (`snapshot` IPC command). 3. `snapshot::threads` runs 200 separate `message_attachments` queries, 50-100 separate full `load_thread` queries (reading all historical messages of each thread), and 50-100 separate `member_name` queries synchronously on `daemon_loop` per channel.",
+   "root_cause": "While `bodies`, `thread_totals`, and `thread_subjects` in `src/snapshot.rs` were refactored into batched `IN (...)` queries, per-message attachments and per-thread `thread_summary` (`load_thread` + `member_name`) remained N+1 loops inside `snapshot::threads`.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "snapshot::threads executes O(M + T) N+1 attachment and full-thread queries on daemon_loop during every TUI snapshot",
+   "tradeoffs": "Slightly more grouping code in `src/snapshot.rs` (matching the existing `bodies` / `thread_totals` pattern), reducing SQLite round-trips per channel snapshot from O(M + T) to O(1) batched queries.",
+   "verification": "Add a SQLite query-count or progress_handler VM-step test in `src/snapshot.rs` over a channel with 200 messages across 50 threads and verify snapshot output parity plus bounded query count."
+  }
+ ],
+ "limitations": [
+  "Read-only, networkless review environment: could not execute cargo build, cargo test, python3 scripts/verify.py, npm test, docs/audit/bench.py, cargo-deny, live multi-agent/server/browser workflows, or latency/RSS measurements.",
+  "Very large modules (notably src/service.rs at 31,141 lines, plus src/server/coordination.rs, src/sync.rs, and integration test files outside server.rs/server_stream.rs/web.rs/release.rs) were inspected selectively around execution paths, concurrency, performance, and prior findings rather than line-by-line.",
+  "Four daemon unit tests in src/service.rs:27229-27770 are gated #[cfg(target_os = \"linux\")] (covered by Ubuntu CI in preview.yml, not native macOS unit runs); macOS/Windows runtime behavior could not be verified empirically in this pass."
+ ],
+ "release_blockers": [],
+ "strengths": [
+  "Nearly all prior architecture, concurrency, performance, testing, and build findings (CONC-01..04, PERF-02..04, TEST-01, BUILD-01, ARCH2-001..009, ARCH3-002, ARCH3-004, ARCH3-005, SC3-005, 3SM3-08) are thoroughly implemented with targeted regression tests that genuinely exercise the failure modes (including real-binary socket tests, slow-client isolation tests, and SQLite VM-step counters).",
+  "Clean concurrency and lifecycle boundaries across both processes: server separates a bounded single Writer thread from a pooled Readers set (max 8) and enforces ordered graceful shutdown (JoinSet -> StreamHub with 500 ms socket drain -> Readers -> Writer); local daemon isolates slow IPC clients via Attendants, file I/O via FilePool/PendingChecksums, and remote sync per profile across three threads (sender/downloads/uploads) with shared SignIn and SessionCache.",
+  "Strong backpressure and overload discipline: pre-staging queue checks (remote_full, attachments_full, downloads_full) refuse work before touching disk or state; upload failures enter bounded 60 s cooldown after 12 consecutive errors; server caps per-account WebSockets at 100 and bounds SSE client queues (capacity 4 with send timeout).",
+  "Reproducible build and verification pipeline: pinned Rust toolchain (1.98.1), SHA-pinned GitHub Actions, pinned manylinux container digests, SHA-256 verified rustup-init, SOURCE_DATE_EPOCH, cargo-deny license/advisory policy, jsdom + axe-core web tests, web/dist drift checks in scripts/verify.py, and self-contained docs/audit/bench.py."
+ ],
+ "summary": "Cycle 4 pass 8-architecture-performance-tests verified all prior findings in this area and re-audited the local daemon, worker architecture, SQLite schemas/queries, server concurrency, web channel loading, tests, benchmark harness, and CI/release workflows. Almost all earlier fixes are solid and backed by meaningful regression tests. No P0/P1 release blockers remain, but four concrete P2/P3 scalability and performance defects still need attention: (1) ARCH4-001 challenges the ARCH3-001 rejection \u2014 local addressed_head (polled every 250 ms during `agent wait`), addressed_item_above, inbox, and snapshot::latest_attribution still degrade to O(E) full-channel `events` scans under skewed >500-message distributions or silent remote peers; (2) ARCH4-002 \u2014 server `events_page` with `thread_id` runs up to 3 unindexed full-channel `events` scans (`json_extract`), amplified by unbounded `Promise.all` fan-out in `web/src/pages/channels.tsx`; (3) ARCH4-003 identifies an incomplete ARCH3-003 fix \u2014 server trim reclamation (`reclaimable_blobs`, `trim_live_rows`, and up to 50 `UPDATE uploads` per `trim_files_done` batch) and `load_input`'s `claim_effects` queries still execute unindexed full-channel scans on the single Writer thread; and (4) ARCH4-004 \u2014 `snapshot::threads` executes O(M + T) N+1 attachment and full-thread queries on `daemon_loop` during each TUI snapshot."
+}

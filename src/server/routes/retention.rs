@@ -40,10 +40,11 @@ fn parse_preview(value: &Value, channel_id: String) -> Result<HistoryPreviewInpu
     if scope != "server" {
         return Err(AuthError::InvalidPayload);
     }
-    let before = object
-        .get("before")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let before = match object.get("before") {
+        None => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
     let older_than_seconds = object
         .get("older_than_seconds")
         .map(|value| value.as_u64().ok_or(AuthError::InvalidPayload))
@@ -74,7 +75,37 @@ pub async fn preview(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let receiver = match runtime.writer.try_retention_preview(context, input) {
+    let readers = runtime.readers.clone();
+    let lifecycle = runtime.lifecycle.clone();
+    let now = state.clock().now();
+    let writer_epoch = runtime.writer.write_epoch();
+    let read_context = context.clone();
+    let read_input = input.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
+        crate::server::retention::prepare_preview(
+            &connection,
+            &read_context,
+            &read_input,
+            now,
+            &lifecycle,
+            Some(writer_epoch),
+        )
+    })
+    .await;
+    let prepared = match prepared {
+        Ok(Ok(crate::server::retention::PreviewPreparation::Empty(mut result))) => {
+            merge_backup_observations(&state, &runtime.database, &mut result).await;
+            return Json(result).into_response();
+        }
+        Ok(Ok(crate::server::retention::PreviewPreparation::Ready(prepared))) => Some(*prepared),
+        Ok(Err(error)) => return error.into_response(),
+        Err(_) => return AuthError::Internal.into_response(),
+    };
+    let receiver = match runtime
+        .writer
+        .try_retention_preview(context, input, prepared)
+    {
         Ok(receiver) => receiver,
         Err(error) => return writer_error_response(error),
     };
@@ -107,7 +138,7 @@ async fn merge_backup_observations(
         crate::server::purge::lease_state(&data_dir, now_seconds)
     })
     .await
-    .unwrap_or((0, None));
+    .unwrap_or(crate::server::purge::LEASES_UNKNOWN);
     object.insert("held_backups".into(), json!(leases.0));
     object.insert("backup_expiry".into(), Value::Null);
     object.insert("backup_expiry_known".into(), json!(false));
@@ -212,12 +243,11 @@ pub async fn policy_status(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let lifecycle = runtime.lifecycle.clone();
     let now = state.clock().now();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         crate::server::retention::policy_status(&connection, &context, &channel_id, now, &lifecycle)
     })
     .await;
@@ -246,10 +276,9 @@ pub async fn retirements(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         crate::server::retention::retirements_feed(
             &connection,
             &context,
@@ -305,10 +334,9 @@ pub async fn status(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         crate::server::retention::status(&connection, &context, &channel_id)
     })
     .await;
@@ -396,7 +424,28 @@ pub async fn trim(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let receiver = match runtime.writer.try_trim_request(context, input) {
+    let readers = runtime.readers.clone();
+    let lifecycle = runtime.lifecycle.clone();
+    let now = state.clock().now();
+    let writer_epoch = runtime.writer.write_epoch();
+    let read_context = context.clone();
+    let read_input = input.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
+        crate::server::retention::prepare_trim_request(
+            &connection,
+            &read_context,
+            &read_input,
+            now,
+            &lifecycle,
+            Some(writer_epoch),
+        )
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten();
+    let receiver = match runtime.writer.try_trim_request(context, input, prepared) {
         Ok(receiver) => receiver,
         Err(error) => return writer_error_response(error),
     };
@@ -437,5 +486,31 @@ pub async fn cancel(
         Ok(Ok(result)) => Json(result).into_response(),
         Ok(Err(error)) => error.into_response(),
         Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_preview_rejects_non_string_before_values() {
+        let ch = uuid::Uuid::new_v4().to_string();
+        for body in [
+            json!({"scope": "server", "before": 123, "older_than_seconds": 86400}),
+            json!({"scope": "server", "before": true, "older_than_seconds": 86400}),
+            json!({"scope": "server", "before": null, "older_than_seconds": 86400}),
+        ] {
+            assert_eq!(
+                parse_preview(&body, ch.clone()).unwrap_err(),
+                AuthError::InvalidPayload,
+                "{body}"
+            );
+        }
+        let ok = parse_preview(&json!({"scope": "server", "older_than_seconds": 86400}), ch)
+            .expect("valid preview");
+        assert_eq!(ok.before, None);
+        assert_eq!(ok.older_than_seconds, Some(86400));
     }
 }

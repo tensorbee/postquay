@@ -1,0 +1,164 @@
+{
+  "summary": "Audited src/service.rs lines 4225-12919 in full (attachment hydration, bounded wait, remote upload state machine, checksum preflight, request dispatch, login completion, local/remote send/reply/resolve/inbox/thread/receipt, legacy adapter/ingest/import/cutover state machines, channel lifecycle/membership commands, and local/server history preview/apply/policy commands) and verified all prior findings in this slice. Most Cycle 35-37 fixes in this slice (LC28C-03, LC29C-01, LC31B-01/LC35C-01/LC36C-01, LC35C-02, LC36C-02, LC36C-03, LC37-02/LC37C-001, LC37C-002) are properly implemented with meaningful regression tests. Found 3 remaining defects (1 P3, 2 P4): (1) PendingUpload::handle_failure(WorkerFailure::Uncertain) and PendingUpload::stop_unanswered swallow journal write errors instead of backing off and preserving uncertain state, bypassing UPLOAD_COOLDOWN and allowing a subsequent failure or expiry on an allow_queue=false upload to mark an already-published message failed and delete its spool files; (2) LC37-04 is incomplete for remote send/reply/resolve because may_wait and reply_refusal silently coerce non-boolean allow_queue to false before messages.rs validation runs; and (3) session_revoke silently coerces non-boolean ended to false (cancelling wakes/launchers on malformed input), and legacy_operator_refusal intercepts non-string profile on job_status/history_cancel as unsupported_legacy on legacy-only hosts before LC37D-03's invalid_request check runs. No P0-P2 release blockers were found in this slice.",
+  "findings": [
+    {
+      "id": "LC38C-01",
+      "title": "LC36C-02/LC37C-002 follow-up: PendingUpload::handle_failure(Uncertain) and PendingUpload::stop_unanswered swallow journal write errors, bypassing UPLOAD_COOLDOWN and risking S4-R1 failure of published allow_queue=false uploads",
+      "category": "Messaging integrity and durability",
+      "location": "src/service.rs:5423-5438 (PendingUpload::handle_failure), src/service.rs:5458-5469 (PendingUpload::stop_unanswered), src/service.rs:5494-5498 (PendingUpload::resume_after_break), src/service.rs:5732-5815 (resume_uploads), src/service.rs:5839-5855 (note_upload_end)",
+      "evidence": "In PendingUpload::handle_failure (lines 5423-5438), the WorkerFailure::Uncertain arm runs `let _ = messages::mark_state(journal.connection(), &self.channel_id, &self.agent_id, &self.operation_id, \"uncertain\", None);` and unconditionally sets `self.end = UploadEnd::Uncertain; self.phase = UploadPhase::Done; true`. Likewise, PendingUpload::stop_unanswered (lines 5458-5469)—called on Publish-phase worker disconnect (line 4822), worker panic (line 5345), and resume_after_break when `attempts > MAX_UPLOAD_ATTEMPTS && waiting.may_have_arrived` (lines 5494-5498)—runs `let _ = messages::mark_unanswered(...)` and sets `self.end = UploadEnd::Uncertain`. In contrast, PendingUpload::poll (LC36C-02), PendingUpload::fail (LC37C-002), PendingUpload::hold (lines 5629-5647), and WorkerOutcome::MessagePublished (lines 5311-5339) all check `is_err()` and call `self.wait_for_journal()` (`UploadEnd::Waiting`). In daemon_loop (lines 924-949), `note_upload_end` (lines 5839-5855) only inserts `sync_runtime.upload_retry_at` on `UploadEnd::Waiting`; on `UploadEnd::Uncertain` it only marks `reconcile_due`. Immediately afterward on line 942, `resume_uploads` queries `messages::pending_upload_operations` (`src/messages.rs:880`: `WHERE o.state = 'queued' ...`).",
+      "reproduction": "1. Stage a remote attachment upload with `allow_queue = false` (`may_have_arrived = 0`), complete all chunks (`upload_progress.state = 'complete'`), and enter `UploadPhase::Publish`. 2. Deliver `WorkerOutcome::Failed(WorkerFailure::Uncertain)` (or worker `Panicked` / `Disconnected` in `UploadPhase::Publish`) while the SQLite journal rejects the `UPDATE outbox` write (e.g., transient lock/busy/readonly error, or `DROP TABLE outbox` / read-only trigger in a unit test). 3. Observe that `poll()` returns `true` with `upload.end == UploadEnd::Uncertain` while the outbox row remains `state = 'queued'` and `may_have_arrived = 0`, and `sync_runtime.upload_retry_at` has no cooldown entry. 4. On the same daemon_loop tick, `resume_uploads` immediately re-creates a `PendingUpload` with `attempts = 0` bypassing `UPLOAD_COOLDOWN`. 5. If the server is subsequently unreachable (`WorkerFailure::Unavailable`) for `MAX_UPLOAD_ATTEMPTS`, `resume_after_break` sees `allow_queue == false` and `may_have_arrived == false` and calls `self.fail(...)`, marking the possibly-committed message `state = 'failed'`, wiping `payload`, and deleting its spool copy and `upload_progress`.",
+      "root_cause": "Both `PendingUpload::handle_failure(WorkerFailure::Uncertain)` and `PendingUpload::stop_unanswered` discard the `Result` of the outbox write with `let _ =` and unconditionally report `UploadEnd::Uncertain`, leaving the outbox row in `state = 'queued'` without installing `UPLOAD_COOLDOWN` or retrying the uncertain-state write.",
+      "impact": "Under transient SQLite write failures: (1) `resume_uploads` immediately re-queues the upload on the same tick with `attempts = 0`, bypassing `UPLOAD_COOLDOWN` and hammering the server/journal (especially after `resume_after_break` exhausts `MAX_UPLOAD_ATTEMPTS` with `may_have_arrived = true`); (2) for an `allow_queue = false` attachment send whose `PublishMessage` already committed on the server before returning `Uncertain`/disconnect/panic, losing the `uncertain` write leaves `may_have_arrived = 0`, allowing a subsequent transient outage or queue expiry (`messages::expire_queued`, `src/messages.rs:1774`) to mark the committed message `failed`, clear its payload, and delete its spool files in violation of S4-R1/S5-R4.",
+      "recommendation": "Check the `Result` of `messages::mark_state` (or unify with `messages::mark_unanswered` so `result = 'uncertain_outcome'` is consistently recorded) in `handle_failure(WorkerFailure::Uncertain)` and `messages::mark_unanswered` in `stop_unanswered`. When the journal write fails, do not transition to `UploadEnd::Uncertain` with an unbacked-off `'queued'` row: instead keep the upload in a dedicated `UploadPhase::MarkUncertain` (retrying `mark_unanswered` on `WORKER_RETRY_BACKOFF` / `UPLOAD_COOLDOWN` without re-entering `resume_after_break` or `fail`), or record the operation in an unsettled-uncertain retry list analogous to `UnsettledHydrations` and skip it in `resume_uploads` until `mark_unanswered` commits.",
+      "tradeoffs": "Adding a `MarkUncertain` retry phase (or unsettled-uncertain tracker) keeps one slot or lightweight tuple in memory until SQLite is writable again, but guarantees bounded retry cadence and preserves the S4-R1 never-fail-a-doubtful-publish invariant.",
+      "verification": "Add a unit test in `src/service.rs` mirroring `pending_upload_fail_backs_off_on_waiting_upload_journal_error`: induce a journal write failure (e.g., BEFORE UPDATE trigger raising ABORT on `outbox`) during `handle_failure(WorkerFailure::Uncertain)` and `stop_unanswered`, verify the upload does not report `UploadEnd::Uncertain` while `outbox.state == 'queued'`, does not get immediately re-started by `resume_uploads` without backoff, and cannot transition to `failed` before `mark_unanswered` succeeds once the trigger is removed.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC38C-02",
+      "title": "LC37-04 incomplete: may_wait and reply_refusal coerce non-boolean allow_queue to false before remote send/reply/resolve validation",
+      "category": "Functional correctness and contracts",
+      "location": "src/service.rs:8801, 8842, 8896, 8939, 9095 (dispatch_async), src/service.rs:19700-19714 (may_wait), src/service.rs:19728-19756 (reply_refusal)",
+      "evidence": "LC37-04 added `optional_bool(fields, \"allow_queue\")?` validation inside `src/messages.rs` (`prepare_send`, `prepare_reply`, `resolve`, `send_remote_with_attachments`, `resolve_remote`). However, in `dispatch_async`, remote `send` (lines 8801 and 8842), remote `reply` (lines 8896 and 8939), and remote `resolve` (line 9095) call `may_wait(journal, &context, &fields)` or `reply_refusal(journal, &context, &fields, sendable)` before invoking `messages::send_remote*`, `messages::reply_remote*`, `messages::resolve_remote`, or `start_attachment`. `may_wait` (line 19705) checks `fields.get(\"allow_queue\").and_then(Value::as_bool) == Some(true)`, silently treating any non-boolean JSON value (e.g., `\"yes\"`, `1`, `[]`) as `false`.",
+      "reproduction": "1. Open a session on a remote channel whose profile is offline (`!profile_sendable`), or on an online remote channel with an earlier message still waiting in the same thread (`messages::waits_behind == Ok(true)`). 2. Dispatch a `send`, `reply`, or `resolve` IPC request containing `\"allow_queue\": \"yes\"` (or `1`). 3. `may_wait` / `reply_refusal` silently coerces `allow_queue` to `false` and returns `remote_unavailable` (retryable, exit 7) instead of `invalid_payload` (exit 2). 4. On an online profile with attachments (`!paths.is_empty()`), `send`/`reply` with `\"allow_queue\": \"yes\"` also reserves spool quota and copies attachment files through `FilePool` before `PendingAttach::poll` later rejects the payload in `send_remote_with_attachments`/`reply_remote_with_attachments`.",
+      "root_cause": "`may_wait` inspects `fields.get(\"allow_queue\")` with `.and_then(Value::as_bool)` instead of validating that an explicit non-null `allow_queue` field is a boolean and propagating `invalid_payload` before offline/ordering/attachment pre-checks.",
+      "impact": "Callers sending malformed non-boolean `allow_queue` payloads on remote channels receive a misleading retryable `remote_unavailable` (exit 7) error when offline or behind an in-flight thread message, rather than the deterministic `invalid_payload` (exit 2) contract fixed for local paths in LC37-04; attachment sends on online profiles also perform unnecessary spool reservation and disk copies before rejecting the request.",
+      "recommendation": "Make `may_wait` return `Result<bool, ErrorBody>` (accepting `None | Some(Value::Null) => Ok(false)`, `Some(Value::Bool(flag)) => Ok(*flag)`, `Some(_) => Err(invalid_payload())`, or reusing `messages`'s `optional_bool` helper) and propagate `Err(invalid_payload)` in `dispatch_async` (`send`, `reply`, `resolve`) and `reply_refusal` prior to offline checks, `waits_behind` checks, and `start_attachment`.",
+      "tradeoffs": "Minimal change; no impact on valid callers sending boolean, null, or omitted `allow_queue`.",
+      "verification": "Add unit tests in `src/service.rs` sending remote `send` (with and without attachments), `reply`, and `resolve` with `\"allow_queue\": \"yes\"` while the profile is offline (and for `reply`/`resolve` while online behind a waiting message), asserting `error.code == \"invalid_payload\"` rather than `\"remote_unavailable\"`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC38C-03",
+      "title": "Loose IPC parameter parsing in session_revoke (non-boolean ended) and legacy_operator_refusal (LC37D-03 gap on job_status/history_cancel)",
+      "category": "Functional correctness and contracts",
+      "location": "src/service.rs:7313 (dispatch_async session_revoke), src/service.rs:9502-9527 (legacy_operator_refusal)",
+      "evidence": "1. In `dispatch_async` `\"session_revoke\"` (line 7313), `let ended = value.get(\"ended\").and_then(Value::as_bool) == Some(true);` silently coerces non-boolean values (e.g., `\"ended\": \"true\"` or `\"ended\": 1`) to `false`, causing lines 7320-7331 to cancel pending wakes and kill running launchers for that binding instead of returning `invalid_request` (all other boolean flags in `dispatch_async` use `optional_switch(value, ...)?`). 2. In `legacy_operator_refusal` (lines 9502-9527), called at line 6916 before `remote_command`, the `\"job_status\" | \"history_cancel\"` arm checks `if value.get(\"profile\").and_then(Value::as_str).is_some() { return None; }`. When no profile is signed in and a legacy attachment exists, a non-string `\"profile\": 123` causes `.and_then(Value::as_str).is_some()` to evaluate to `false` and returns `unsupported_legacy` instead of falling through to `job_status_command`/`history_cancel_command` where LC37D-03 rejects non-string `profile` with `invalid_request`.",
+      "reproduction": "1. Send `{\"version\": 1, \"request_id\": \"<uuid>\", \"command\": \"session_revoke\", \"session_id\": \"<active_session>\", \"ended\": \"true\"}`: the daemon revokes the session and cancels the binding's pending wakes/launchers instead of returning `invalid_request`. 2. On a journal with no signed-in profile and an attached legacy channel, send `job_status` or `history_cancel` with `\"profile\": 123`: `legacy_operator_refusal` intercepts the request and returns `unsupported_legacy` instead of `invalid_request`.",
+      "root_cause": "Both sites use `.and_then(Value::as_bool)` / `.and_then(Value::as_str)` without distinguishing absent/null fields from malformed non-boolean/non-string JSON types.",
+      "impact": "Malformed IPC payloads on `session_revoke` silently trigger destructive wake cancellation instead of failing validation, and malformed `profile` fields on `job_status`/`history_cancel` bypass LC37D-03's `invalid_request` contract on legacy-only hosts.",
+      "recommendation": "Use `optional_switch(value, \"ended\")?` in `session_revoke` (line 7313), and change line 9506 in `legacy_operator_refusal` to `if !matches!(value.get(\"profile\"), None | Some(Value::Null)) { return None; }` so non-string `profile` values fall through to `job_status_command`/`history_cancel_command` for strict `invalid_request` rejection.",
+      "tradeoffs": "None; valid callers passing omitted, null, or properly typed values behave identically.",
+      "verification": "Add unit test assertions in `src/service.rs` verifying `session_revoke` with `\"ended\": \"true\"` returns `invalid_request` without revoking the session or cancelling wakes, and `job_status`/`history_cancel` with `\"profile\": 123` on a legacy-only host (no signed-in profile) returns `invalid_request`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Explicit hydration settlement (`settle_hydration`, lines 4615-4655) runs its liveness/detach check and attachment state update inside one short `BEGIN IMMEDIATE` transaction, with `UnsettledHydrations` retrying `reset_hydration` (guarded by `WHERE verification_state = 'hydrating'`) on transient write errors and synchronous `std::fs::remove_file` eliminating deterministic cache path races (LC35C-01/LC36C-01).",
+    "Legacy share scanning (`start_scan`, lines 10141-10170) bounds concurrent worker threads with an RAII `AtomicUsize` slot guard (`SHARE_SCANS = 8`) and weak-ref cooperative cancellation (`ShareScanning`), keeping slow filesystem scans off the single daemon thread.",
+    "Legacy history import (`PendingImport`, lines 10177-10670) bounds chunks, releases reserved spool rows on every error or mid-chunk stop, and waits for in-flight `FilePool` copies to finish before releasing spool rows on timeout (`time_is_up`).",
+    "Cutover freeze/detach/stop paths share `stop_legacy_share` (lines 9597-9629), restarting the adapter if the single-transaction journal update fails, and `PendingCutover::stopped_error` accurately distinguishes frozen pre-activation state from stopped post-activation state (LC34C-01).",
+    "`login_complete` (lines 8572-8750) now validates purge-check reads before stopping the profile worker or touching the OS credential store, and `profiles::upsert_signed_in` resumes channels atomically inside its `IMMEDIATE` transaction (LC37-02/LC37C-001).",
+    "Explicit `changes_the_server` match (lines 6677-6724) avoids a wildcard arm so every new `DeferredKind` forces an explicit decision on late-result retention and uncertain-outcome handling."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs (lines 4225-12919)",
+      "depth": "full",
+      "note": "Read in full line by line: PendingHydration, PendingWait, UnsettledHydrations, settle_hydration, PendingUpload, release_settled_uploads, resume_uploads, PendingChecksums, check_resolution_evidence, start_hydration, DispatchResult, handle_request, needs_a_remote_slot, changes_the_server, keep_for_a_late_result, operations_being_sent, dispatch_async, legacy adapter/ingest/import/cutover helpers and state machines, wake_after_delivery, remote_command, test dispatch helpers, channel create/join/leave/lifecycle handlers, and history preview/apply/trim/policy handlers. Lines 1-4224 and 12920-37997 were not read in full; only specific called functions and regression tests were read to follow calls and verify prior fixes."
+    },
+    {
+      "module": "src/service.rs (lines 790-965, 1200-1360, 3217-3283, 3838-4224, 12920-12995, 13760-13885, 14930-15000, 19695-19775, 25518-25600, 28195-28250, 33429-33620, 37194-37997)",
+      "depth": "partial",
+      "note": "Followed callers/callees from the assigned slice (daemon_loop polling of imports/cutovers/attachments/uploads/hydrations/checksums, client_read_timeout, PendingAttach, may_wait, reply_refusal, history_policy_status/history_cancel/job_status/transition_operator commands) and inspected unit regression tests for prior findings in this slice."
+    },
+    {
+      "module": "src/messages.rs, src/profiles.rs, src/attachments.rs, src/workers.rs, src/retention.rs, src/bindings.rs, src/legacy/import.rs, src/contract.rs, src/ipc/mod.rs",
+      "depth": "partial",
+      "note": "Read only targeted functions called from src/service.rs lines 4225-12919 (send_remote*, reply_remote*, resolve_remote, pending_upload_operations, mark_state, mark_unanswered, waiting_upload, expire_queued, doubt_queued/doubt_operation, upsert_signed_in, reset_hydration, mark_hydrating, cache_file/quarantine_file, held_reason, not_answerable, status_for, DownloadOutcome::Corrupt construction, take_by_id, stop_legacy_channel, abandon_running_batches, build_plan has_more, WAIT_DEFAULT_SECONDS, DEFERRED_READ_TIMEOUT)."
+    },
+    {
+      "module": "LC28C-03",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:5942-6007, 6087-6158, 6233-6412. `checksum` and remote evidence `try_exists` return `files_unread()` (`service_busy`) on transient read errors without marking attachments corrupt or deleting files. Regression tests `a_file_that_was_not_looked_at_is_not_missing` (33429) and `a_local_resolution_refuses_unverified_evidence_and_accepts_restored_bytes` (33553) exercise this and can fail without the fix."
+    },
+    {
+      "module": "LC29C-01",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:9455-9467 and src/legacy/import.rs:239-253. `import_in_progress` checks `active_imports` and abandons stale `'running'` rows for that channel when no live import runs, guarding all legacy/channel/history mutation sites. Regression test `only_an_import_that_runs_keeps_its_channel_closed` (25518) verifies both active and orphaned rows."
+    },
+    {
+      "module": "LC31B-01",
+      "depth": "full",
+      "note": "Verified fixed with LC35C-01/LC36C-01 in src/service.rs:4337-4342, 6374-6381, 6506-6517; verified files are not deleted on read errors and deterministic cache paths are unlinked synchronously before downloads."
+    },
+    {
+      "module": "LC34C-01",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:10757-10772 (`PendingCutover::stopped_error` distinguishes `RollbackExport { active: false }` from `active: true` / `Freeze`)."
+    },
+    {
+      "module": "LC35C-01",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:6506-6517. `start_hydration` computes `final_path` before unlinking `previous` synchronously when `previous == final_path`. Regression test `start_hydration_removes_corrupt_final_path_synchronously_before_download` (37194) asserts synchronous unlink and absence of async `FilePool::remove`."
+    },
+    {
+      "module": "LC35C-02",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:9865-9899 (`apply_legacy_state_event` updates non-retired non-cutover rows whose channel has `desired_state = 'running'`). Regression test `legacy_frozen_and_resumed_events_update_idle_row_on_running_channel` exists at line 37034."
+    },
+    {
+      "module": "LC36C-01",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:4337-4342 (`PendingHydration::apply` Verified `Ok(false)`), 6374-6381 (`start_hydration` quarantine fallback), 6506-6517 (`start_hydration` corrupt retry), and 12691-12695 (`finish_local_trim`). Confirmed `PendingHydration::apply` Corrupt `Ok(false)` (4367) only removes unique UUID-nonced `quarantine_path` (src/workers.rs:4748-4755)."
+    },
+    {
+      "module": "LC36C-02",
+      "depth": "full",
+      "note": "Verified fixed in `PendingUpload::poll` (src/service.rs:4882-4939, 4976-4980) with regression test `pending_upload_poll_backs_off_on_journal_error_instead_of_spinning` (37570). However, parallel journal write errors in `PendingUpload::handle_failure(Uncertain)` and `PendingUpload::stop_unanswered` remain unhandled — reported as LC38C-01."
+    },
+    {
+      "module": "LC36C-03",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:12751-12804 (`history_policy_command` strictly validates optional action, profile, older_than_seconds, interval_seconds, max_batch_threads, max_batch_bytes) with regression test `history_policy_command_rejects_malformed_and_negative_parameters` (37343)."
+    },
+    {
+      "module": "LC37-02",
+      "depth": "full",
+      "note": "Verified fixed (same as LC37C-001) in src/service.rs:8668-8700 and src/profiles.rs:166-238: `login_complete` collects purge checks before `workers.stop` / `store.store`, and `upsert_signed_in` runs `resume_profile_channels` in the same IMMEDIATE transaction. Regression test `login_complete_leaves_credential_store_untouched_when_purge_check_read_fails` (37818) fails without the fix."
+    },
+    {
+      "module": "LC37C-001",
+      "depth": "full",
+      "note": "Duplicate of LC37-02; verified fixed in src/service.rs:8668-8700 and src/profiles.rs:166-238 with regression test at line 37818."
+    },
+    {
+      "module": "LC37C-002",
+      "depth": "full",
+      "note": "Verified fixed in `PendingUpload::fail` (src/service.rs:5657-5687) with regression test `pending_upload_fail_backs_off_on_waiting_upload_journal_error` (37701). Remaining parallel gap in `handle_failure(Uncertain)` and `stop_unanswered` reported as LC38C-01."
+    },
+    {
+      "module": "LC37-04",
+      "depth": "full",
+      "note": "Incomplete fix: `src/messages.rs` validates `allow_queue`, but `src/service.rs` `may_wait` (19700) and `reply_refusal` (19728) run first for remote `send`/`reply`/`resolve` (8801, 8842, 8896, 8939, 9095) and silently coerce non-boolean `allow_queue` to `false`. Reported as LC38C-02."
+    },
+    {
+      "module": "LC37D-03",
+      "depth": "full",
+      "note": "Mostly verified fixed in `history_policy_status_command` (12958), `history_cancel_command` (13780), `job_status_command` (13846), and `transition_command` with regression test `optional_profile_and_event_id_reject_non_string_values` (37750). Remaining edge case in `legacy_operator_refusal` (9506) for `job_status`/`history_cancel` on legacy-only hosts reported in LC38C-03."
+    }
+  ],
+  "checks_run": [
+    "Static line-by-line review of src/service.rs lines 4225-12919 and targeted cross-module call tracing into src/service.rs (outside slice), src/messages.rs, src/profiles.rs, src/attachments.rs, src/workers.rs, src/retention.rs, src/bindings.rs, src/legacy/import.rs, src/contract.rs, and src/ipc/mod.rs.",
+    "Automated read-only Python scans of src/service.rs lines 4225-12919 for all `value.get`/`fields.get` parameter parsing, swallowed errors (`let _ =`, `.unwrap_or`), `unwrap`/`expect` calls, and `may_have_arrived` references across `src/`.",
+    "JSON syntax and schema validation of the report against review schema.json via python3."
+  ],
+  "limitations": [
+    "Read-only static audit per review rules: did not compile, run `cargo test`, run `scripts/verify.py`, or execute Postquay binaries.",
+    "Only lines 4225-12919 of src/service.rs were audited in full; other sections of src/service.rs and other crates/modules were inspected only where called from this slice or to verify prior regression tests."
+  ],
+  "release_blockers": []
+}

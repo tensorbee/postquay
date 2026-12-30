@@ -1,0 +1,317 @@
+{
+  "summary": "Independent review of identity, authorisation and deletion for cycle 20. The earlier fixes in this area are present in the code. One is incomplete: a cleanup stopped because its grantor lost their rights keeps failing at each start and then pauses the policy a second administrator granted (P3). One small gap of a known class remains: the administrator routes for members do not read again whether the calling computer was disconnected (P4). Nothing found lets an outsider in, shows one organisation's data to another, or deletes something that was not approved.",
+  "findings": [
+    {
+      "id": "4SS20-001",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low",
+      "title": "A stopped cleanup of an earlier administrator pauses the new policy that replaced it (incomplete 4SS19-001)",
+      "category": "data deletion / authorisation state",
+      "location": "src/server/retention.rs: retire_batch (1996-2021), fail_trim_job (1816-1851), record_policy_job_outcome (3941-3971), upsert_policy (3488-3548), worker (3019-3050); src/server/mod.rs:603",
+      "evidence": "fail_trim_job says that an operator_revoked job 'is taken up again at some later start, and then only announces and cleans up what is gone already'. That holds only if the person has their rights back. The worker lists failed jobs at every start and at every trim_notify; trim_step puts the job back to its checkpoint phase 'retiring'; retire_batch asks operator_qualifies for the job's own actor before it looks whether any item is still pending, so with no item left it fails again as operator_revoked and never reaches 'reclaiming'. Each such failure calls record_policy_job_outcome, which sets pause_reason on the policy row WHERE channel_id = ?1 AND last_job_id = ?6. A new grant (upsert_policy) clears pause_reason and stores the new grantor and granted_at, but keeps last_job_id, so the row of the new grant still points to the old job. policy_tick selects only rows with pause_reason IS NULL, so the new policy does not run any more. Nothing compares the job with the current grant here, although the skip rule in retire_batch does (p.granted_at <= j.created_at).",
+      "reproduction": "By reading; not run. 1. Administrator A grants a cleanup policy and a run creates job J (last_job_id = J). 2. A loses the administrator role or is turned off while J is in 'retiring': J fails with operator_revoked, its pending items are skipped, the policy is paused. 3. Administrator B does what the server asks for ('issue a new grant'): pause_reason is NULL, B is the grantor, last_job_id is still J. 4. Before the first run of B's policy (one interval later) the server restarts, or any trim is requested in any channel. The worker takes J up again, operator_qualifies(A) is false, J fails again, and the policy of B gets pause_reason = operator_revoked and a second policy_pause audit row. B still has all rights. Every later start repeats it until J is cancelled or B's policy has run once.",
+      "root_cause": "The check of the grantor comes before the check whether anything is left to delete, and the outcome of a job is written to whatever grant the policy row holds now, not to the grant the job ran under.",
+      "impact": "An approved retention policy silently stops deleting, with a reason that is not true for its grantor, so messages are kept longer than the organisation decided. The old job never finishes: files of messages it had already deleted wait for the hourly sweep and its 24-hour grace, and each wake adds an audit row. Nothing is deleted that should stay.",
+      "recommendation": "In retire_batch, check the grantor or operator only while the job has pending items; with none left, go on to 'reclaiming'. In fail_trim_job and record_policy_job_outcome, change the policy (and write policy_pause) only when the job belongs to the current grant, for example with AND granted_at <= the job's created_at, or clear last_job_id on a new grant but not on an update.",
+      "tradeoffs": "Clearing last_job_id on a grant is the smallest change but removes the link to the last job from the history screen, which the comment of upsert_policy keeps on purpose. The comparison with granted_at keeps it.",
+      "verification": "Extend a_job_removes_nothing_more_once_its_grantor_lost_their_rights: leave the grantor disabled after the first failure, grant the policy again as a second administrator with last_job_id still set, then step the job to its end. It must end 'completed', and the policy must keep pause_reason NULL and the new grantor. The present test always gives the rights back before the second start, so it cannot see this."
+    },
+    {
+      "id": "4SS20-002",
+      "severity": "P4",
+      "confidence": "medium",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low",
+      "title": "A member change that waited its turn is still made after its computer was disconnected",
+      "category": "authorisation",
+      "location": "src/server/tenancy.rs: require_admin_transaction (799-825), used by add_member (238), patch_member_if (374), the removal (473) and revoke_device (584); routes in src/server/routes/admin.rs",
+      "evidence": "membership::require_active_member reads the device again inside the write transaction, with the comment 'The computer may have been disconnected since the request came in'. The four administrator actions of /v1/admin use require_admin_transaction instead, which reads only the role and state in org_memberships and never devices.revoked_at or device_org_grants.state. The writer queue does not check either (db.rs try_add_member, try_patch_member, try_revoke_device). The browser paths have their own check of the session in the same transaction (still_recent, 4SS15-001). The test for waiting changes in agents.rs covers a disconnected device for rename, assign and invitation, not for these routes.",
+      "reproduction": "By reading; not run. Administrator A disconnects a lost computer that is also signed in as an administrator. The computer sends PATCH /v1/admin/members/{id} with role admin so that it passes the extractor just before the disconnection commits and is queued behind it. The write then runs with a revoked device: require_admin_transaction finds the account an active administrator and makes the change.",
+      "root_cause": "The recheck inside the transaction was added to the shared member check but not to the separate one of the tenancy module.",
+      "impact": "One last change of rights from a computer that has just been cut off, for example a new administrator who stays. The window is only the time a request waits for the writer, and the change is in the activity log.",
+      "recommendation": "Call membership::require_active_member at the start of require_admin_transaction. The browser context has a device and a grant as well, so the same call fits it.",
+      "tradeoffs": "One or two more indexed reads for rare requests. The order of refusals changes for a disconnected device only: device_revoked instead of success.",
+      "verification": "Add add_member, patch_member and revoke_device to the cases of a_change_waiting_its_turn_is_refused_after_losing_the_right_to_make_it, or write the same table of cases in tenancy.rs, and expect DeviceRevoked after devices.revoked_at or the grant is changed."
+    }
+  ],
+  "strengths": [
+    "Role, membership and, in the shared check, the device are read again inside the write transaction.",
+    "Archive, purge, trim and policy approvals are bound to the exact action and can be used once.",
+    "A purge treats what it cannot see as an error and keeps its proof of deletion until the tombstone is written.",
+    "Browser downloads and live connections check access again while they are open.",
+    "The web app shows message text only as React text; attachments are always saved as files."
+  ],
+  "coverage": [
+    {
+      "module": "4SS19-001",
+      "depth": "full",
+      "note": "Pending items are skipped for policy and manual jobs, so returning rights approve nothing. Test read; it always returns the rights first. Incomplete: see 4SS20-001"
+    },
+    {
+      "module": "4SS18-001",
+      "depth": "full",
+      "note": "redeem_invite revokes and removes the credentials of the device. regression test read; it can fail without the fix"
+    },
+    {
+      "module": "4SS18-002",
+      "depth": "full",
+      "note": "Kind and date come from the stored row. regression test read; it can fail without the fix"
+    },
+    {
+      "module": "4SS17-001",
+      "depth": "full",
+      "note": "The refusal depends on the typed name. regression test found by name, body not read"
+    },
+    {
+      "module": "4SS17-002",
+      "depth": "full",
+      "note": "Counted before the slow work and refunded. No test for a sender that hangs up, as recorded"
+    },
+    {
+      "module": "4SS16-001",
+      "depth": "full",
+      "note": "Documented under Limits in docs/hld/17-keys-and-web-app.md; the decision is acceptable"
+    },
+    {
+      "module": "4SS16-002, 4SS15-002",
+      "depth": "full",
+      "note": "One rule for spellings of a name in both places. regression test found by name, body not read"
+    },
+    {
+      "module": "4SS15-001",
+      "depth": "full",
+      "note": "still_recent runs in the same transaction for people, links, computers and keys. regression test read; it can fail without the fix. The /v1 administrator routes lack the matching device check: 4SS20-002"
+    },
+    {
+      "module": "4SS14-001",
+      "depth": "full",
+      "note": "The peer address is made canonical. Limiter test read"
+    },
+    {
+      "module": "4SS13-001",
+      "depth": "full",
+      "note": "Readers answer first; starts of a passkey from a link are limited. regression test found by name, body not read"
+    },
+    {
+      "module": "4SS12-001",
+      "depth": "full",
+      "note": "The sweep takes only files of retired messages from an archive. regression test read; it can fail without the fix"
+    },
+    {
+      "module": "4SS12-002, 4SS11-005",
+      "depth": "full",
+      "note": "The route test reads README.md, docs/digitalocean.md and docs/implementation-notes.md; it can fail"
+    },
+    {
+      "module": "4SS11-001, 4SS11-002, 4SS11-003",
+      "depth": "full",
+      "note": "Clean-up, listing of ended keys and replaced sessions present. regression test found by name, body not read"
+    },
+    {
+      "module": "4SS11-004",
+      "depth": "full",
+      "note": "Stated in docs/hld/17-keys-and-web-app.md line 104"
+    },
+    {
+      "module": "4SS10-001, 4SS10-002, 4SS10-003",
+      "depth": "full",
+      "note": "Present. regression test found by name, body not read"
+    },
+    {
+      "module": "4SS9-001",
+      "depth": "full",
+      "note": "4 KiB limit, data ends the connection, 100 connections per account, 10 s to send. regression test read; it can fail without the fix"
+    },
+    {
+      "module": "4SS9-002",
+      "depth": "full",
+      "note": "require_recent present. regression test found by name, body not read"
+    },
+    {
+      "module": "4SS9-003",
+      "depth": "full",
+      "note": "require_human_member in purge approve and request. regression test read; it can fail without the fix"
+    },
+    {
+      "module": "4SS8-001, 4SS7-004",
+      "depth": "full",
+      "note": "Computer links end with a password change, passkey removal and browser sign-out. regression test found by name, body not read"
+    },
+    {
+      "module": "4SS8-002, 4SS7-001, 4SS7-002, 4SS6-001",
+      "depth": "full",
+      "note": "The policy is read again before each batch and only an administrator ends a pause. regression test read; it can fail without the fix"
+    },
+    {
+      "module": "4SS8-003",
+      "depth": "full",
+      "note": "Both device lists require a grant in the organisation. regression test found by name, body not read"
+    },
+    {
+      "module": "4SS7-003",
+      "depth": "full",
+      "note": "The sweep clears name and checksum of uploads of retired messages. regression test found by name, body not read"
+    },
+    {
+      "module": "4SS6-002, 4SS6-003, 4SS6-004, 4SS6-005, 4SS6-006",
+      "depth": "full",
+      "note": "Present: policies pause as restored, separate limiter of names, 90 days, cleared upload rows, no replay after leaving. regression test found by name, body not read"
+    },
+    {
+      "module": "4SS3-001",
+      "depth": "full",
+      "note": "approvals is deleted in revoke_all and again in the table order. regression test found by name, body not read"
+    },
+    {
+      "module": "4SS3-002, 4SS3-003, 4SS2-001, 4SS2-002, 4SS2-003, 4SS2-004",
+      "depth": "full",
+      "note": "Present in code. regression test found by name, body not read"
+    },
+    {
+      "module": "PQ-013",
+      "depth": "full",
+      "note": "Retirement rows go in the transaction that writes the tombstone. regression test found by name, body not read"
+    },
+    {
+      "module": "PQ-015",
+      "depth": "full",
+      "note": "The download recheck calls sessions::goes_on for a browser, also while the reader stands still. regression test found by name, body not read"
+    },
+    {
+      "module": "PQ-026",
+      "depth": "full",
+      "note": "Only NotFound counts as absent; an unreadable folder fails the step. Tests not read"
+    },
+    {
+      "module": "PQ-030",
+      "depth": "full",
+      "note": "check_deletion compares organisation and thread with the copy and is called before anything is deleted. regression test found by name, body not read"
+    },
+    {
+      "module": "PQ-032",
+      "depth": "full",
+      "note": "Restore ends sessions, links, invites, invitations and unused tickets. regression test found by name, body not read"
+    },
+    {
+      "module": "PQ-033, PQ-036",
+      "depth": "full",
+      "note": "lib/session.ts keeps the token of the page; channels.tsx takes a withdrawn channel off the screen. Browser tests not read or run"
+    },
+    {
+      "module": "PQ-027, PQ-028, PQ-029, PQ-031, PQ-034, PQ-035, PQ-037, PQ-038, PQ-039, PQ-040",
+      "depth": "full",
+      "note": "Code as described. Test of PQ-028 read in part, the others found by name or not looked for"
+    },
+    {
+      "module": "C16-OPS-001, ARCH17-003",
+      "depth": "full",
+      "note": "The purge looks for a held backup again before deleting files and reports what it waits for. Test not read"
+    },
+    {
+      "module": "src/server/auth/",
+      "depth": "full",
+      "note": "Non-test code read"
+    },
+    {
+      "module": "src/server/{people,tenancy,membership,approvals,http}.rs",
+      "depth": "full",
+      "note": "Non-test code read, tests only where named"
+    },
+    {
+      "module": "src/server/{limiter,invitations}.rs",
+      "depth": "full",
+      "note": "Read with tests"
+    },
+    {
+      "module": "src/server/{error,config}.rs",
+      "depth": "partial",
+      "note": "Non-test code read except the last descriptions and the response body of error.rs"
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "partial",
+      "note": "Lines 1-1010 read: previews, archive, restore. The status part at the end was not"
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Non-test code read"
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "full",
+      "note": "Non-test code read, selected tests"
+    },
+    {
+      "module": "src/server/web/",
+      "depth": "full",
+      "note": "Non-test code of sessions, passwords, passkeys, api and mod read"
+    },
+    {
+      "module": "src/server/routes/",
+      "depth": "partial",
+      "note": "admin, org, invitations, channels, lifecycle, retention, uploads, messages and sessions read; claims, coordination and transitions not read"
+    },
+    {
+      "module": "src/server/{uploads,stream,sync,messages}.rs",
+      "depth": "full",
+      "note": "Non-test code read, followed from the area"
+    },
+    {
+      "module": "src/server/{sessions,roster,account_leave}.rs",
+      "depth": "partial",
+      "note": "sessions to about line 690, roster in full, account_leave except its end"
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "skimmed",
+      "note": "Only the entry points of the writer for member and device changes"
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "skimmed",
+      "note": "Only what a restore ends and pauses"
+    },
+    {
+      "module": "src/server/{claims,coordination,transitions,agents}.rs",
+      "depth": "not_read",
+      "note": "Not read, apart from one test in agents.rs"
+    },
+    {
+      "module": "src/server/schema/",
+      "depth": "partial",
+      "note": "002, 016 and 017 read; in the others only the references to channels were searched"
+    },
+    {
+      "module": "web/src/",
+      "depth": "partial",
+      "note": "lib, pages, main.tsx and most components read; ui components, logo and tests not"
+    },
+    {
+      "module": "deploy/Caddyfile.template, deny.toml",
+      "depth": "partial",
+      "note": "Read; other deployment files not"
+    },
+    {
+      "module": "docs",
+      "depth": "partial",
+      "note": "docs/hld/17-keys-and-web-app.md read; docs/system.md and docs/retention.md only searched; docs/release/ searched for one topic"
+    }
+  ],
+  "checks_run": [
+    "Read and searched the snapshot with cat, sed, grep, find and wc",
+    "Looked up by name the regression tests recorded for the 4SS rows and PQ-013 to PQ-040",
+    "Parsed this report as JSON and compared its keys with the schema"
+  ],
+  "limitations": [
+    "No build, test, server, browser or network was used, as the brief requires; both findings are proven by reading only.",
+    "Most regression tests were only found by name, as the coverage says.",
+    "No vulnerability data was consulted for dependencies.",
+    "Claims, coordination and transitions were not read. The rows of the C18 and C19 operations fixes are outside this area and were not checked."
+  ],
+  "release_blockers": []
+}

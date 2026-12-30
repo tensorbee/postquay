@@ -140,16 +140,21 @@ pub async fn read(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
     Path(channel_id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let now = state.clock().now();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
-        coordination::coordination_view(&connection, &context, &channel_id, now)
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
+        let event_id = query.get("event_id").map(String::as_str);
+        // The answer has many parts, and all of them belong to one moment.
+        let moment = connection
+            .unchecked_transaction()
+            .map_err(|_| AuthError::Internal)?;
+        coordination::coordination_view_with(&moment, &context, &channel_id, event_id, now)
     })
     .await;
     match result {

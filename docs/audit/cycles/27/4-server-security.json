@@ -1,0 +1,338 @@
+{
+ "summary": "The three fixes of this area that were still waiting for review (4SS23-001, 4SS25-001, 4SS26-001) are in place, and their tests look able to fail. No fix was found wrong or incomplete in what was read. The review of the area afresh found one small gap: the join script relies on an address check that does not exclude shell characters. Everything was read only; nothing was built or run.",
+ "findings": [
+  {
+   "id": "4SS27-001",
+   "title": "The join script accepts a server address whose host contains a quote or other shell characters",
+   "category": "security (injection, defence in depth)",
+   "location": "src/server/web/mod.rs:205-243 (join); src/client/mod.rs:118-144 (validate_origin); src/server/web/api.rs:301-306 (setup)",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "suspected",
+   "evidence": "`join` writes the address into a shell script as `link='{origin}/join/{code}'`. Its comment says 'Both values go into a script, so only the exact expected shapes pass', and the only check of the address is `client::validate_origin`. That function checks that the text parses as a URL, has a host, no user, query, fragment or path, and is https (or http on loopback). It does not look at the characters of the host. The WHATWG host rules, which the `url` crate (2.5.9 in Cargo.lock) follows, forbid space, / : < > ? # @ [ \\ ] ^ | and %, but not ' \" $ ( ) ; & or a backtick. A quote in the host therefore stays in the normalised text and ends the quoted string in the script. `people::is_code` does restrict the other value. The same function is the only check of `address` in POST /web/api/setup, of `public_origin` in the configuration and of the address given to `postquay server setup`. deploy/provision.sh is stricter: it allows only A-Za-z0-9.- in --domain. The tests of validate_origin (src/client/mod.rs:355-397) have no such host.",
+   "reproduction": "Not executed, because this review may not run code. 1. Start a server without `public_origin`. 2. Finish the setup with the setup code and the address `https://a';id;'.example.com` (POST /web/api/setup, field `address`). 3. Request GET /join/<a well-formed code> at the real address of the server without `Accept: text/html`. By the code, the script then contains `link='https://a';id;'.example.com/join/...'`, and `id` runs in the shell of whoever pipes it to sh.",
+   "root_cause": "A check made for 'is this a URL origin' is used as if it were a check for 'is this safe inside single quotes'.",
+   "impact": "Small. The address can be chosen only by the operator, who is trusted, or by whoever holds the setup code while the server is not set up and has no configured address. That person becomes the first administrator, but should not thereby be able to run commands on the computers of the people who join. The web app would also refuse changes at the real address, since its saved address differs, and curl is likely to refuse a link with such a host, so the victim would need a link with the real host. A mistyped address with a quote gives a broken script instead of a clear refusal.",
+   "recommendation": "In `validate_origin`, accept only hosts made of ASCII letters, digits, '.', '-' and '_', or an IP address (with brackets for IPv6), and answer InvalidOrigin otherwise. This covers setup, configuration, the join script and the client at once. Names in other alphabets still work, because they are already in their xn-- form after parsing.",
+   "tradeoffs": "An address with other characters in the host is refused at the start. No usable public name has them.",
+   "verification": "Add hosts with ', $, (, ;, & and a backtick to the refused origins in the test of validate_origin, and a test that setup refuses such an address with invalid_payload. The test should first show that the present code accepts them.",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Rights are checked again inside the writing transaction, including the membership, the computer and the browser session, so a change that waited cannot outlive its permission.",
+  "Deletion is a sequence of recorded steps with a check at the end. What cannot be seen is reported as unknown and never as zero.",
+  "Approvals are bound to the exact action and what the person was shown, and a changed policy or grantor stops the remaining deletions.",
+  "A live connection and an open download check access again at a fixed interval.",
+  "The proxy and the server keep addresses, headers and one-time codes out of their logs.",
+  "All crates come from crates.io, workflow actions are pinned by commit, and the workflow checks licences and advisories of crates and audits the npm packages that ship."
+ ],
+ "coverage": [
+  {
+   "module": "4SS23-001",
+   "depth": "full",
+   "note": "Fix is in place. purge::step returns Held in every phase up to deleting, also for a failed job whose checkpoint is in one of them; the writer passes the configured hold; pending_jobs skips a held job until the next start; the worker returns on Held. Both named tests exist and assert the held phase, the release and one tombstone, so they can fail. Read, not run."
+  },
+  {
+   "module": "4SS25-001",
+   "depth": "full",
+   "note": "Fix is in place. retention::devices uses lifecycle::computers, which leaves out platform 'web'. The preview test in tests/server_retention.rs adds a browser and expects two devices, so it would fail without the filter. Read, not run."
+  },
+  {
+   "module": "4SS26-001",
+   "depth": "full",
+   "note": "Fix is in place. parse_exchange refuses 'web' in any case and with spaces, resolve_device never reuses a browser's device for a computer or the reverse, and PATCH /v1/devices accepts only hostname_label. The named test covers 'web' and ' Web '. Read, not run."
+  },
+  {
+   "module": "4SS24-001",
+   "depth": "full",
+   "note": "sweep_plan and remove_unrecorded_blobs leave a channel alone while its purge job is not completed. The remaining removal of files by a trim under a hold is documented in docs/retention.md."
+  },
+  {
+   "module": "4SS2-001",
+   "depth": "partial",
+   "note": "Seen in the present code: sign-in finds people by short name and display name. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS2-002",
+   "depth": "partial",
+   "note": "Seen in the present code: announce_early_end runs on cancel and on failure. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS2-003",
+   "depth": "partial",
+   "note": "Seen in the present code: settled refresh secrets are answered from a reader. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS2-004",
+   "depth": "partial",
+   "note": "Seen in the present code: common headers and no-store are set by the server. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS3-001",
+   "depth": "partial",
+   "note": "Seen in the present code: approvals are in the deletion tables and in revoke_all. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS3-002",
+   "depth": "partial",
+   "note": "Seen in the present code: revoked and expired secrets are answered from a reader. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS6-001",
+   "depth": "partial",
+   "note": "Seen in the present code: pending items are skipped when the policy ended; a failed job can be cancelled. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS6-005",
+   "depth": "partial",
+   "note": "Seen in the present code: name and checksum are cleared when a file is reclaimed. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS7-001",
+   "depth": "partial",
+   "note": "Seen in the present code: record_policy_job_outcome keeps an existing pause. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS7-002",
+   "depth": "partial",
+   "note": "Seen in the present code: the batch compares the cutoff with the present minimum age. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS7-003",
+   "depth": "partial",
+   "note": "Seen in the present code: the sweep clears names and checksums of retired messages. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "partial",
+   "note": "Seen in the present code: computer links end with a password change. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS8-001",
+   "depth": "partial",
+   "note": "Seen in the present code: computer links end with a removed passkey and a signed-out browser. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS8-002",
+   "depth": "partial",
+   "note": "Seen in the present code: the batch checks the expiry of the policy. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS8-003",
+   "depth": "partial",
+   "note": "Seen in the present code: the list of computers needs a grant. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS9-001",
+   "depth": "partial",
+   "note": "Seen in the present code: incoming frames are limited to 4 KiB and connections to 100 per account. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS9-002",
+   "depth": "partial",
+   "note": "Seen in the present code: the recent sign-in is checked. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS9-003",
+   "depth": "partial",
+   "note": "Seen in the present code: purge preview, request and approval need a human member. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS10-001",
+   "depth": "partial",
+   "note": "Seen in the present code: the recent sign-in is checked in the transaction. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS10-002",
+   "depth": "partial",
+   "note": "Seen in the present code: expired secrets are removed. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS11-002",
+   "depth": "partial",
+   "note": "Seen in the present code: a key whose grant was revoked is not listed as working. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS11-003",
+   "depth": "partial",
+   "note": "Seen in the present code: a new sign-in replaces the old session. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS12-001",
+   "depth": "partial",
+   "note": "Seen in the present code: the sweep covers what a trim left in an archived channel. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS13-001",
+   "depth": "partial",
+   "note": "Seen in the present code: exchange and join start ask a reader first. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS14-001",
+   "depth": "partial",
+   "note": "Seen in the present code: addresses are made canonical in the limiter. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS15-002",
+   "depth": "partial",
+   "note": "Seen in the present code: one key for all spellings of a name. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS17-002",
+   "depth": "partial",
+   "note": "Seen in the present code: an attempt is counted before the slow work. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS18-001",
+   "depth": "partial",
+   "note": "Seen in the present code: old credentials of a computer end when it connects again. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS19-001",
+   "depth": "partial",
+   "note": "Seen in the present code: pending items are skipped for good on operator_revoked. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS20-001",
+   "depth": "partial",
+   "note": "Seen in the present code: an outcome is recorded only for the grant the job belongs to. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS20-002",
+   "depth": "partial",
+   "note": "Seen in the present code: require_active_member checks the device and its grant in the transaction. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS21-001",
+   "depth": "partial",
+   "note": "Seen in the present code: the session is checked again in the transaction. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS22-001",
+   "depth": "partial",
+   "note": "Seen in the present code: the same check covers removing a person. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "4SS23-002",
+   "depth": "partial",
+   "note": "Seen in the present code: both periods are limited to 100 years. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "PQ-012",
+   "depth": "partial",
+   "note": "Seen in the present code: the feed never calls an unpublished revision complete. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "PQ-026",
+   "depth": "partial",
+   "note": "Seen in the present code: a folder that cannot be read is an error and not a zero. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "PQ-029",
+   "depth": "partial",
+   "note": "Seen in the present code: a resumed job takes the current revision. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "PQ-031",
+   "depth": "partial",
+   "note": "Seen in the present code: the approved end date is the one stored. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "PQ-033",
+   "depth": "partial",
+   "note": "Seen in the present code: the page keeps the token it was loaded with and refuses to act once it differs. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "PQ-036",
+   "depth": "partial",
+   "note": "Seen in the present code: messages are cleared when the channel is refused or leaves the list. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "PQ-040",
+   "depth": "partial",
+   "note": "Seen in the present code: job_status decides before the answer names a purge job. Named regression tests exist by name; their bodies were not all read and none was run."
+  },
+  {
+   "module": "src/server/auth/",
+   "depth": "full",
+   "note": "Read: config, extractor, mod and the product code of tokens."
+  },
+  {
+   "module": "src/server/web/",
+   "depth": "full",
+   "note": "Read: all five files."
+  },
+  {
+   "module": "src/server/{people,tenancy,invitations,limiter,approvals,lifecycle,config,context}.rs",
+   "depth": "full",
+   "note": "Read: product code."
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "full",
+   "note": "Read: product code, and the tests of the legal hold."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "full",
+   "note": "Read: product code; of the shared engine src/retention.rs only its use."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Read except a few parts of the second half."
+  },
+  {
+   "module": "src/server/{http,error}.rs",
+   "depth": "partial",
+   "note": "Product code; tests were only sampled."
+  },
+  {
+   "module": "src/server/routes/",
+   "depth": "partial",
+   "note": "org, admin, invitations, channels, uploads and sessions read; lifecycle, retention and messages mostly; claims, coordination and transitions not read."
+  },
+  {
+   "module": "src/server/{stream,sync}.rs",
+   "depth": "partial",
+   "note": "Product code read, tests not."
+  },
+  {
+   "module": "src/server/{uploads,account_leave,roster,fs}.rs",
+   "depth": "partial",
+   "note": "Sweep, download and recheck of uploads; most of the others."
+  },
+  {
+   "module": "web/src (sign-in, session, approval, people, computers, settings, channels)",
+   "depth": "full",
+   "note": "Pages and libraries read. Text of messages is rendered as text by React; no innerHTML, eval or web storage was found. lib/threads.ts and the ui components were not read."
+  },
+  {
+   "module": "deploy/",
+   "depth": "partial",
+   "note": "Caddyfile, service unit, server template, provision.sh and firewall read; pilot-check.sh, rollback.md and README.md not."
+  },
+  {
+   "module": "Dependencies and workflows",
+   "depth": "partial",
+   "note": "Cargo.toml, versions in Cargo.lock, package.json, package-lock.json, deny.toml and the security-relevant lines of the workflows. No advisory database could be asked."
+  }
+ ],
+ "checks_run": [
+  "Read the source with sed and the file viewer, and searched it with grep.",
+  "Listed tables and columns of the server schema with a read-only script.",
+  "Listed packages of Cargo.lock and web/package-lock.json: every crate but postquay itself comes from the crates.io registry; the npm entries without their own address or checksum are six nested under @tailwindcss/oxide-wasm32-wasi.",
+  "Compared the test names given in review-context/findings.md for this area with the functions in src and tests: none is missing.",
+  "Parsed this report as JSON after writing it."
+ ],
+ "limitations": [
+  "No build, test, server, browser or network was used, as the brief requires. Statements about tests come from reading them.",
+  "4SS27-001 rests on the host rules of the URL standard as the reviewer knows them. The source of the url crate was not in the directory and the case was not executed.",
+  "cargo deny and npm audit could not be run, so no statement is made about advisories published for the locked versions or about the exceptions in deny.toml.",
+  "review-context/changes.diff, baseline.md and coverage.md were not read. The review used the present code instead of the diff.",
+  "Earlier findings about documents only (4SS9-004, 4SS11-004, 4SS11-005, 4SS12-002) and those not listed in the coverage were not verified again."
+ ],
+ "release_blockers": []
+}

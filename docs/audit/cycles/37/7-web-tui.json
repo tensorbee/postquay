@@ -1,0 +1,131 @@
+{
+  "summary": "Independent read-only audit pass 7-web-tui (cycle 37) covering the web application (web/src, web/dist), server web routes (src/server/web/), terminal interface (src/tui.rs, src/ui.rs, src/terminal.rs), and offline guides (docs/guide/). All Cycle 35/36 fixes in scope (WT36-01, WT36-02, WT35-01/TESTA36-01, WT35-03 rejection, ARCH36-004, 4SS36-001, TESTA35-02/TESTA36-04, TESTB36-004, PQ-092) were verified directly in the snapshot. The web app, browser session controls, TUI state machine/rendering, and guides are solid overall, with one minor P4 edge case found in the WT35-01/WT36-01 account_disabled error translation wrapping recently().",
+  "findings": [
+    {
+      "id": "WT37-01",
+      "title": "WT35-01/WT36-01 follow-up: People link and Computers key handlers misattribute passkey re-authentication account_disabled errors to the active target",
+      "category": "web-ux-error-handling",
+      "location": "web/src/pages/people.tsx:66-85 (People::link); web/src/pages/computers.tsx:271-298 (Keys form onSubmit); web/src/components/recent-sign-in.tsx:10-27,81-94 (usePasskey, useRecentSignIn)",
+      "evidence": "In web/src/pages/people.tsx:66-85 and web/src/pages/computers.tsx:271-298, the try/catch translating ApiError('account_disabled') into '${person.name} is turned off...' / '${target?.name ?? \"That account\"} is turned off...' wraps the entire `await recently(() => api(...))` call rather than only the inner `api(...)` call. In web/src/components/recent-sign-in.tsx:87-91, when `me.has_password` is false, `recently` invokes `await usePasskey(me)` directly, which posts the WebAuthn assertion to the open endpoint `POST /web/api/sign-in` (src/server/web/api.rs:475-486 -> src/server/web/sessions.rs:907 -> src/server/people.rs:647-661). If that passkey belongs to a disabled account, `people::org_context` returns `AuthError::AccountDisabled` (HTTP 403 `account_disabled`), which throws out of `recently(...)` into the outer catch block.",
+      "reproduction": "1. Sign in as a passkey-only administrator (`me.has_password === false`, `me.has_passkey === true`) and wait more than 10 minutes (`RECENT_SIGN_IN`) so the session is no longer recent.\n2. Open People and select 'Reset sign-in' for an active member (or open Computers, click 'Create key', choose an active workload in 'Acts as', and submit).\n3. The initial `POST /people/{id}/link` or `POST /keys` returns 403 `passkey_required`, causing `recently` to call `usePasskey(me)`.\n4. Either another administrator disables the active administrator while the browser WebAuthn prompt is open, or the administrator chooses a passkey for a disabled account on the same origin; `POST /web/api/sign-in` returns 403 `account_disabled`.\n5. The outer catch rewrites the error to '<active member/workload> is turned off. Turn them on before making a link/key.' even though the target account is active and the refusal came from passkey re-authentication.",
+      "root_cause": "The WT35-01 and WT36-01 catch blocks were placed outside `recently(...)` instead of inside the `work` callback passed to `recently(...)`, so `account_disabled` thrown during the passkey re-authentication step (`POST /sign-in`) is indistinguishable from `account_disabled` returned by the target-scoped endpoint (`POST /people/{id}/link` or `POST /keys`).",
+      "impact": "Low (P4): No security boundary or server-side authorization is bypassed, but a passkey-only administrator whose own account (or selected passkey account) is disabled during recent-sign-in confirmation sees a misleading error blaming an active target user or workload.",
+      "recommendation": "Move the `try { ... } catch (cause)` translating `account_disabled` inside the callback passed to `recently(async () => { ... })` in both `web/src/pages/people.tsx` (`link`) and `web/src/pages/computers.tsx` (`Keys` form `onSubmit`). `recently` only intercepts `passkey_required` and rethrows all other errors, so target-endpoint `account_disabled` errors still name the target while `usePasskey` `POST /sign-in` `account_disabled` errors retain their accurate message ('Your access is turned off. Ask an administrator.').",
+      "tradeoffs": "Minimal code movement inside two handlers; no protocol or UI layout changes.",
+      "verification": "Add Vitest cases in `web/src/pages/pages.test.tsx` with a passkey-only admin (`has_password: false, has_passkey: true`) where `POST /people/{id}/link` and `POST /keys` return 403 `passkey_required` and `POST /sign-in` returns 403 `account_disabled`, asserting the rendered alert says 'Your access is turned off. Ask an administrator.' and does not blame the active target member or workload.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict browser session and security posture in src/server/web/: HttpOnly SameSite=Strict __Host- cookies over HTTPS, separate CSRF cookie/header enforced on all non-GET routes, Origin enforcement against saved public_origin, nonce-based strict CSP with zero inline scripts, no raw HTML injection anywhere in web/src/, and Content-Disposition: attachment plus nosniff and bidi-stripping on attachment downloads.",
+    "Cross-tab identity isolation in web/src/lib/session.ts prevents acting for another tab's sign-in and discards stale GET/error responses cleanly.",
+    "Static web asset ETag caching (OnceLock in src/server/web/mod.rs) and bounded SSE connection tracking with reused SQLite readers and session revalidation keep web asset and live-stream handling clean.",
+    "Zero unwrap()/expect()/panic!() calls across all 7,395 lines of production src/tui.rs and strong sanitization of all untrusted fields (control chars, C1 controls, bidi overrides) before rendering.",
+    "Comprehensive TUI mutation gates (connected, non-overflow, >=64x20 size, non-pending, post-uncertain sequence reconciliation, 30 s staleness on coordination/lifecycle/history reads, immutable channel ID pinning across renames, and explicit typed confirmation phrases).",
+    "docs/guide/index.html and docs/guide/operator-reference.html closely match shipped CLI flags, web workflows, and TUI keys/views, backed by automated drift and self-containment checks in tests/guide.rs."
+  ],
+  "coverage": [
+    {
+      "module": "WT36-01",
+      "depth": "full",
+      "note": "Verified in web/src/pages/computers.tsx:167-169,184,271-298 and web/src/pages/pages.test.tsx:1118-1136: dialog reopen resets account to me.account_id, selectedAccount clamps stale values to active workloads or me.account_id, concurrent workload account_disabled names the workload, and regression test covers both. Found minor passkey-only reauth outer-catch gap reported as WT37-01."
+    },
+    {
+      "module": "WT36-02",
+      "depth": "full",
+      "note": "Verified in web/src/components/layout.tsx:58-67 and web/src/pages/pages.test.tsx:1138-1155: Frame useLayoutEffect resets main.current.scrollTop, documentElement.scrollTop, body.scrollTop, and window.scrollTo?.(0, 0) on path change, and the Vitest regression test asserts window.scrollTo(0, 0) on mount and route change."
+    },
+    {
+      "module": "WT35-01",
+      "depth": "full",
+      "note": "Verified in web/src/pages/people.tsx:73-84,125-134: disabled accounts are excluded from both 'Make a new join link' and 'Reset sign-in', and concurrent account_disabled translates to '${person.name} is turned off...'. Found minor passkey-only reauth outer-catch gap reported as WT37-01."
+    },
+    {
+      "module": "TESTA36-01",
+      "depth": "full",
+      "note": "Verified in web/src/pages/pages.test.tsx:1076-1114: disabled account Lee (has_computer: false, can_sign_in: false) was added and the test asserts 'Make a new join link' is hidden."
+    },
+    {
+      "module": "TESTA35-02",
+      "depth": "full",
+      "note": "Verified in web/src/pages/pages.test.tsx:62-84: beforeEach/afterEach reset window.history pathname to '/' and afterEach calls vi.unstubAllGlobals()."
+    },
+    {
+      "module": "TESTA36-04",
+      "depth": "full",
+      "note": "Verified in web/src/pages/pages.test.tsx:81: afterEach calls vi.restoreAllMocks() so vi.spyOn spies are restored even on assertion failure."
+    },
+    {
+      "module": "WT35-03",
+      "depth": "full",
+      "note": "Verified rejection is sound in src/ui.rs:3000-3012: live_messages passes inner_width to Paragraph::line_count (which wraps at inner_width and adds vertical border space) and subtracts area.height, avoiding under-counting wrapped lines."
+    },
+    {
+      "module": "ARCH36-004",
+      "depth": "full",
+      "note": "Verified in src/server/web/mod.rs:36-65,469-484: StaticAsset caches its HeaderValue ETag once in std::sync::OnceLock and static_asset_reuses_precomputed_etag_and_returns_304 verifies reuse and 304 Not Modified."
+    },
+    {
+      "module": "4SS36-001",
+      "depth": "full",
+      "note": "Verified in src/server/tenancy.rs:584-589,1765-1815: end_account_sessions revokes active web_sessions in the same transaction on disable, guarded by disabling_revokes_web_sessions_and_removed_members_cannot_be_patched."
+    },
+    {
+      "module": "TESTB36-004",
+      "depth": "full",
+      "note": "Verified in tests/tui.rs:2051-2102: bind_form_stays_pinned_to_the_channel_id_across_a_rename polls via view.wait_text(\"renamed\", Duration::from_secs(30)) instead of a fixed sleep."
+    },
+    {
+      "module": "PQ-092",
+      "depth": "full",
+      "note": "Verified in tests/native_macos.rs:1054-1068: tui_pty_accepts_keys_narrow_resize_no_color_and_detaches waits for TUI redraw output after sending Esc before calling pty.resize(40, 12)."
+    },
+    {
+      "module": "web/src/",
+      "depth": "full",
+      "note": "Read all pages (welcome, channels, people, computers, settings, approve), components (layout, recent-sign-in, password, confirm, copy, link, ui/*), libs (api, session, live, threads, passkeys, approvals, router, clipboard, utils), app.css, index.html, vite.config.ts, package.json, and all Vitest suites."
+    },
+    {
+      "module": "web/dist/",
+      "depth": "partial",
+      "note": "Verified dist file layout and web/dist/index.html nonce placeholder and asset references; did not read minified app.js/app.css bundles byte-for-byte."
+    },
+    {
+      "module": "src/server/web/",
+      "depth": "full",
+      "note": "Read mod.rs, api.rs, passkeys.rs, passwords.rs, and production code of sessions.rs in full, plus related handlers/helpers in src/server/people.rs, src/server/tenancy.rs, src/server/sync.rs, and src/server/routes/uploads.rs."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-3413), verifying layout sizing, wrapping/scroll calculations, plain/no-color rendering, confirmation popups, and truncation indicators."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-7395): view models, sanitization, mutation gates, form/view key handlers, action worker, snapshot worker, and event loop. Skimmed unit test module (lines 7396-11713)."
+    },
+    {
+      "module": "src/terminal.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-682), verifying TerminalGuard restore ordering, panic hook, inline fallback, and Unix self-pipe signal handling."
+    },
+    {
+      "module": "docs/guide/",
+      "depth": "partial",
+      "note": "Read tests/guide.rs in full and audited the terminal screen, team setup, web app, and operator terminal sections of docs/guide/index.html and docs/guide/operator-reference.html against the implementation; did not inspect embedded WebP screenshot bytes."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source inspection across web/src/, web/dist/index.html, src/server/web/, src/tui.rs, src/ui.rs, src/terminal.rs, docs/guide/, and associated tests in /private/tmp/claude-501/s/619143845653/scratchpad/neon.",
+    "Read-only grep/python3 checks for raw HTML sinks in web/src/, unwrap/expect/panic sites in src/ui.rs, src/tui.rs, and src/server/web/, AccountDisabled emission sites, org_audit action coverage in Settings activity log, and JSON schema validation of this report."
+  ],
+  "limitations": [
+    "Per audit rules, did not build or run Postquay, cargo test, vitest, browser/axe checks, or live PTY/terminal sessions; runtime, visual contrast, responsive browser layout, and real WebAuthn behavior were evaluated from source code and review-context/evidence.md rather than directly executed."
+  ],
+  "release_blockers": []
+}

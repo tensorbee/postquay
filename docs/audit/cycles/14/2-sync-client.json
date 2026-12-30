@@ -1,0 +1,58 @@
+{
+  "summary": "No finding. The earlier fixes in the client side of remote messaging that were checked are present in the code, and their causes are gone as far as reading shows. A fresh pass over the queue, uploads, downloads, sign-in, stream, catch-up, retirement, quarantine, rejoin and wake paths found nothing that can be proven to need a change. Everything rests on reading: nothing was built or run, and most regression tests were located by name but not read.",
+  "findings": [],
+  "strengths": [
+    "One thread writes the journal. Workers, the file pool and the wake supervisor only report to it, so a crash or late report has one place where it is settled.",
+    "Unknown outcomes stay uncertain: a publish without a readable answer, a panic in a job and a queue pass that broke off all lead to the receipt check, never to 'not sent'.",
+    "Stopping a worker ends its use of the credential store before a new secret is stored, so an old thread cannot use up or overwrite a newer sign-in.",
+    "Every background job that gets no answer releases its slot and becomes due again (give_up, settle_unanswered), and each list of pending work has a limit.",
+    "Wake launches and cancellations share one sequence, and a cancelled record cannot be turned back by a late report."
+  ],
+  "coverage": [
+    {"module": "src/sync.rs", "depth": "partial", "note": "Code from line 380 to the tests read, including the page parsers; the types before it were not read closely. Of the tests only the one for a renamed agent was read."},
+    {"module": "src/workers.rs", "depth": "partial", "note": "Worker loop, token handling, stream, run_job, publish, queue pass, uploads, downloads and coordination calls read. The type definitions at the top were only outlined; tests seen by name."},
+    {"module": "src/client/ws.rs", "depth": "full", "note": "All non-test code read. A 401 or 403 at the upgrade ends the sign-in even if a proxy sent it; docs/system.md documents that rule, so it is not reported."},
+    {"module": "src/client/http.rs", "depth": "partial", "note": "Request, body limit, refusal and download code read; the many thin route wrappers were not."},
+    {"module": "src/client/credential.rs", "depth": "full", "note": "Non-test code read."},
+    {"module": "src/client/mod.rs", "depth": "partial", "note": "First 60 lines read."},
+    {"module": "src/profiles.rs", "depth": "partial", "note": "Lines 90-583 read."},
+    {"module": "src/snapshot.rs", "depth": "partial", "note": "Pending counts, held drafts, roster, attribution, bindings and the start of the thread listing read; the rest seen as an outline."},
+    {"module": "src/attachments.rs", "depth": "partial", "note": "State changes, cache paths, orphan sweep and removal of a channel's cache rows read; the rest not."},
+    {"module": "src/sync_quarantine.rs", "depth": "full", "note": "Non-test code read."},
+    {"module": "src/wake.rs", "depth": "partial", "note": "Read from line 330 to the tests: settings, records, requests, supervisor, sweep. The status output before it was only outlined."},
+    {"module": "src/service.rs", "depth": "partial", "note": "Daemon loop, shutdown, hydration, uploads, login, create and join, reconcile, deferred answers, sync scheduling and queue passes read. The Tombstone branch was only seen as a preview; the rest of the file was not read."},
+    {"module": "SC13-001", "depth": "full", "note": "The join of a left channel goes to the server and adoption lifts the mark; a refusal cannot delete a channel that has a remote id. The test leaves, joins again and sends, so it fails without the fix. A channel that was also detached stays detached and is refused at the start with the instruction to reattach."},
+    {"module": "SC13-002", "depth": "full", "note": "Names follow the rename events and the snapshot's list of own agents. The test covers a name that moves to another agent and a computer that missed the events."},
+    {"module": "SC12-001", "depth": "partial", "note": "Following joins, assignments and departures seen in the code; tests not read."},
+    {"module": "SC11-001", "depth": "full", "note": "Adoption with an own agent clears the mark. The test covers stopped, running, detached and both together."},
+    {"module": "SC11-002", "depth": "partial", "note": "A departure holds the drafts of that agent only; tests not read."},
+    {"module": "SC10-001", "depth": "partial", "note": "Only the refusal of a token this thread renewed itself ends the sign-in, for requests and for the stream; test not read."},
+    {"module": "SC10-002", "depth": "partial", "note": "Both download counters start again on progress; test not read."},
+    {"module": "SC10-003", "depth": "partial", "note": "An overdue background read is answered as unavailable; test not read."},
+    {"module": "SC9-001..004", "depth": "partial", "note": "The store check, the later roster read, the snapshot's own agents and the undone archive were seen in the code; tests not read."},
+    {"module": "SC8-001..004", "depth": "partial", "note": "Client side seen, including a locked store that ends no sign-in on the stream path; tests not read."},
+    {"module": "SC7-001", "depth": "partial", "note": "Code seen; test not read."},
+    {"module": "SC6-001..006", "depth": "partial", "note": "Repeat of failed fetches and passes, passing faults, the IPv6 address and the wake after a repair seen; tests not read."},
+    {"module": "SC5-001..006", "depth": "partial", "note": "Code matching each fix seen; tests not read."},
+    {"module": "SC5-007", "depth": "partial", "note": "The supervisor keeps the process group after the launcher ended and stops it at the time limit, on a cancellation and at shutdown. Test found, not read."},
+    {"module": "SC4-001..004", "depth": "partial", "note": "Code matching each fix seen, including the retirement revisions set back on a regression; tests not read."},
+    {"module": "SC3-001..009", "depth": "partial", "note": "Code matching each fix seen; tests not read."},
+    {"module": "SC2-001..007", "depth": "partial", "note": "Code matching each fix seen, including the supervisor that parks when it has no work; tests not read."},
+    {"module": "LC13-01", "depth": "full", "note": "A repeated answer wakes nobody, and one message starts a binding once. one_message_starts_an_agent_once was read and can fail; a_repeated_send_is_no_new_delivery was only located."},
+    {"module": "CLI13-001", "depth": "full", "note": "A launch waits while another program works in the same folder. The test checks the order and that another folder is free. The changed document was not compared."},
+    {"module": "ARCH13-003", "depth": "partial", "note": "An unreadable answer and a crash count as uncertain, not as not sent; tests not read."},
+    {"module": "ARCH13-002", "depth": "partial", "note": "Calls read while the service stops are answered. The register says that it has no test of its own."},
+    {"module": "LC12-01, LC12-02, LC11-02, ARCH12-001, ARCH11-001, ARCH10-001, ARCH10-002", "depth": "partial", "note": "The parts in this area match the described fixes; tests not read."}
+  ],
+  "checks_run": [
+    "Read-only reading and searching of the exported source (sed, grep, cat, wc)",
+    "Parsed this report as JSON"
+  ],
+  "limitations": [
+    "Nothing was built, run or tested, as the brief requires. No race, timing or recovery behaviour was observed.",
+    "Most regression tests were found by name only, so whether they can fail was judged for only a few, as noted per id.",
+    "Parts of service.rs, http.rs, snapshot.rs, attachments.rs, profiles.rs and wake.rs were not read, as noted per module.",
+    "Long rows of the register of findings were read shortened."
+  ],
+  "release_blockers": []
+}

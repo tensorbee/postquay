@@ -1,0 +1,488 @@
+{
+ "checks_run": [
+  "Static code audit only (read-only sandbox with no network; no cargo build, cargo test, or runtime commands were executed).",
+  "Verified earlier fix implementations and regression test assertions across src/service.rs, src/messages.rs, src/bindings.rs, src/profiles.rs, src/retention.rs, src/journal.rs, src/session.rs, src/spool.rs, src/file_io.rs, src/ipc/unix.rs, src/workers.rs, src/sync.rs, src/sync_quarantine.rs, src/attachments.rs, src/threads.rs, and src/legacy/adapter.rs."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "src/service.rs",
+   "note": "Read all non-test code (lines 1-20463) and verified unit/daemon tests (lines 20464-31141). Found LC4-02 (incomplete LC-012 / PendingUpload publish ambiguity on shutdown, worker disconnect, and panic) and LC4-04 (channel_detach cancels wakes before detach validation)."
+  },
+  {
+   "depth": "full",
+   "module": "src/messages.rs",
+   "note": "Read all production code (lines 1-4000) and tests (lines 4001-6034). Verified outbox staging, idempotency, barriers, hold_draft/hold_profile_drafts, expiry, resubmit, discard, inbox/wait query plans, and schema-20 index usage."
+  },
+  {
+   "depth": "full",
+   "module": "src/bindings.rs",
+   "note": "Read full file (lines 1-2297) including tests. Verified channel creation, remote adoption, detach/reattach, purge renaming, roster JSON, remote_session_target, and set_resolved_state."
+  },
+  {
+   "depth": "full",
+   "module": "src/journal.rs",
+   "note": "Read all production code (lines 1-1600) and migration tests (lines 1601-2200), plus schema SQL files (001, 007-009, 011-012, 014, 016, 020). Migration tests lines 2201-3782 (older schemas) were not read in full."
+  },
+  {
+   "depth": "full",
+   "module": "src/domain.rs",
+   "note": "Read all production code (lines 1-1600 of 1687). Verified ErrorBody codes, exit codes, and protocol envelopes."
+  },
+  {
+   "depth": "full",
+   "module": "src/contract.rs",
+   "note": "Read full file (lines 1-471) including tests. Verified capability block, limits, and command field constants."
+  },
+  {
+   "depth": "full",
+   "module": "src/ipc/mod.rs",
+   "note": "Read full file (lines 1-187). Verified protocol limits and timeout constants."
+  },
+  {
+   "depth": "full",
+   "module": "src/ipc/unix.rs",
+   "note": "Read full file (lines 1-688) including tests. Verified peer UID checks, fallback_dirs squatting resilience, and macOS EOF missed-wakeup mitigation."
+  },
+  {
+   "depth": "skimmed",
+   "module": "src/ipc/windows.rs",
+   "note": "Skimmed lines 1-400 of 916 for completeness; Windows is explicitly unsupported in this release."
+  },
+  {
+   "depth": "full",
+   "module": "src/retention.rs",
+   "note": "Read full file (lines 1-3018) including tests. Verified local_preview_inner, reply_to protection, legacy messages_on_share guard, apply_local_rows, shared cache_path preservation, and HistoryPreviewStore."
+  },
+  {
+   "depth": "full",
+   "module": "src/spool.rs",
+   "note": "Read full file (lines 1-1171) including tests. Verified quota reservation, staging, reclaim/sweep reference checks (outbox, held_drafts, sync_quarantine, upload_progress, message_attachments), and full-queue release fallback."
+  },
+  {
+   "depth": "full",
+   "module": "src/file_io.rs",
+   "note": "Read full file (lines 1-1451) including tests. Verified bounded FilePool, RealFs path/symlink/mtime/size checks, cache chunking/finalization, and remove fallback."
+  },
+  {
+   "depth": "full",
+   "module": "src/profiles.rs",
+   "note": "Read full file (lines 1-894) including tests. Found LC4-01: ProfileRuntime::restore overwrites persisted reauth_required and revocation last_error back to (offline, None) on restart when the revoked secret remains in CredentialStore."
+  },
+  {
+   "depth": "full",
+   "module": "src/session.rs",
+   "note": "Read full file (lines 1-1104) including tests. Verified capability hashing, active session cap excluding revoked grants, TTL bounds, and macOS/Linux handle validation."
+  },
+  {
+   "depth": "full",
+   "module": "src/sync_quarantine.rs",
+   "note": "Read full file (lines 1-608). Verified quarantine on purge and server regression, staged_files preservation, and cursor reset."
+  },
+  {
+   "depth": "partial",
+   "module": "src/workers.rs",
+   "note": "Read all production code (lines 1-4800) and tests (lines 4801-5600 of 8035). Found LC4-03: queue_reconcile moves non-consented (allow_queue: false) uncertain rows to held_drafts on fetch_operation barrier refusal. Also confirmed refresh() does not delete revoked secrets from CredentialStore (feeding LC4-01)."
+  },
+  {
+   "depth": "partial",
+   "module": "src/sync.rs",
+   "note": "Read production code lines 1-2400 of 4808 (SyncRuntime, parsing, apply_retirements, ingest_events, ingest_snapshot, rehydrate_thread, plan, status). Unit tests not read."
+  },
+  {
+   "depth": "full",
+   "module": "src/attachments.rs",
+   "note": "Read all production code (lines 1-800 of 1349). Verified manifest digest, evidence parsing, hydration state transitions, and orphan cache cleanup."
+  },
+  {
+   "depth": "full",
+   "module": "src/threads.rs",
+   "note": "Read all production code and most tests (lines 1-800 of 866). Confirmed derive_state checks resolution before blocked status, so retention::thread_message omitting subject does not misclassify resolved vs unresolved threads."
+  },
+  {
+   "depth": "full",
+   "module": "src/claims.rs",
+   "note": "Read full file (lines 1-546). Verified local lease tracking and interrupted effect promotion to uncertain."
+  },
+  {
+   "depth": "full",
+   "module": "src/lifecycle.rs",
+   "note": "Read full file (lines 1-273). Verified atomic preference persistence and pause/manual_stop state."
+  },
+  {
+   "depth": "partial",
+   "module": "src/snapshot.rs",
+   "note": "Read lines 1-800 of 2025. Verified CoordinationCache, snapshot queries, and leave_local."
+  },
+  {
+   "depth": "partial",
+   "module": "src/legacy/adapter.rs",
+   "note": "Read lines 1-800 and 1601-3064 of 3064. Verified has_pending_publication, messages_on_share/legacy_publish interaction with retention, and IDLE sleep when no adapters are active."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-005",
+   "note": "Fixed and verified: src/messages.rs::complete_progress filters by manifest_index = ?4; regression test finishing_one_file_leaves_the_others_to_upload fails without it."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-006",
+   "note": "Fixed and verified: src/service.rs::PendingUpload::poll no longer requires the originating session to remain active, checking barrier_for, channel_running, and may_replay instead."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-007",
+   "note": "Fixed and verified: src/messages.rs::publish checks existing outbox idempotency before threads::validate_reply; regression test repeating_a_reply_or_resolution_returns_the_first_receipt covers both resolve and reply after thread closure."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-008",
+   "note": "Fixed and verified: src/service.rs reply command reject_fields includes lease_id and fencing, forwarded into reply_remote and PublishRequest."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-011",
+   "note": "Fixed and verified: src/session.rs::Sessions::create counts only active (non-revoked) sessions against MAX_SESSIONS and evicts oldest revoked entries; regression test ended_sessions_do_not_use_up_the_limit asserts this."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-014",
+   "note": "Fixed and verified: src/retention.rs::local_preview_inner checks legacy::adapter::messages_on_share and marks any thread with local-only/pending/held messages as local_only_history; covered by an_attached_share_only_frees_messages_it_holds."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-016",
+   "note": "Fixed and verified: src/ipc/unix.rs performs a non-blocking drain check after read timeout before failing; covered by a_missed_wake_up_does_not_lose_a_complete_message."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-018",
+   "note": "Fixed and verified in code: IDLE_POLL and WORKER_SOCKET_POLL are 100 ms, and LegacyRuntime sleeps for IDLE (3600 s) with no adapters. Live CPU measurement not re-run in read-only sandbox."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-021",
+   "note": "Fixed and verified: schema 20 adds events_by_message expression index and src/messages.rs::THREAD_MESSAGES uses it; verified by a_thread_is_read_without_scanning_the_channel and upgrades_nineteen_to_twenty_and_keeps_the_messages."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-041",
+   "note": "Fixed and verified: src/workers.rs::fetch_operation uses channel_id, agent_id, and operation_id and verifies returned message_id matches expected message_id."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-062",
+   "note": "Fixed and verified: src/service.rs::dispatch_async checks remote_full/imports_full before starting work; covered by a_full_service_refuses_before_it_starts_remote_work."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-063",
+   "note": "Fixed and verified: src/messages.rs::resubmit_commit verifies the source row still exists in held_drafts or queued outbox before inserting; covered by a_message_discarded_during_a_resubmit_stays_discarded."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-064",
+   "note": "Fixed and verified: src/service.rs::queue_discard refuses operations in sync_runtime.being_sent with being_sent; covered by a_message_on_its_way_cannot_be_discarded."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-065",
+   "note": "Fixed and verified: src/messages.rs::discard deletes upload_progress and src/service.rs::queue_discard releases spool copies; covered by discarding_a_queued_message_removes_its_attachment_copies."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-066",
+   "note": "Fixed and verified: src/retention.rs::local_preview_inner collect_parent extracts reply_to from outbox and held_drafts payloads."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-067",
+   "note": "Fixed and verified: src/service.rs::background_queue_reconcile tracks deferred channels in reconcile_waiting and re-enqueues profile_id once purge and retirement checks complete; covered by a_channel_that_is_ready_later_still_gets_its_queue_sent."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-068",
+   "note": "Fixed and verified: src/service.rs::keep_for_a_late_result extends mutating deferred jobs by LATE_RESULT_TIMEOUT (600 s) once; covered by a_late_queue_result_is_awaited_once_more_but_a_late_read_is_not."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-075",
+   "note": "Fixed and verified: src/messages.rs::addressed_from selects FROM_EVENTS vs FROM_MESSAGES by addressed count threshold (500); covered by an_inbox_stays_cheap_in_a_busy_channel counting SQLite VM steps."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-076",
+   "note": "Fixed and verified: schema 20 adds outbox_by_operation and OPERATION_IN_USE uses it; covered by an_operation_id_is_checked_without_reading_every_send."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-077",
+   "note": "Fixed and verified: src/service.rs::PendingUpload::resume_after_break sets UploadEnd::Waiting for consented (allow_queue: true) uploads instead of failing; covered by a_long_outage_keeps_a_message_that_may_be_queued."
+  },
+  {
+   "depth": "full",
+   "module": "LC-001",
+   "note": "Fixed and verified: src/profiles.rs::pause_profile_channels and resume_profile_channels preserve purged, membership_revoked, archived, detached, and provisioning states; covered by signing_in_again_never_revives_a_channel_that_is_gone."
+  },
+  {
+   "depth": "full",
+   "module": "LC-002",
+   "note": "Fixed and verified in code (no dedicated unit test): src/bindings.rs::detach collects and removes attachment cache files only when options.remove_cache is true."
+  },
+  {
+   "depth": "full",
+   "module": "LC-003",
+   "note": "Fixed and verified: src/service.rs::PendingUpload records sign_in_lost and stops polling on ReauthRequired/Locked/MissingSecret, with daemon_loop calling apply_worker_status_guarded; covered by an_upload_waits_for_a_new_sign_in_instead_of_trying_on."
+  },
+  {
+   "depth": "full",
+   "module": "LC-004",
+   "note": "Fixed and verified: attachment and resolve checksum verification runs off the service thread on FilePool via PendingChecksums; covered by files_are_checked_away_from_the_thread_that_answers."
+  },
+  {
+   "depth": "full",
+   "module": "LC-005",
+   "note": "Fixed and verified: timed-out DeferredKind::Publish calls record_unanswered/settle_unanswered to mark outbox uncertain and trigger reconcile_due; covered by a_send_whose_answer_never_came_is_uncertain_and_checked_again."
+  },
+  {
+   "depth": "full",
+   "module": "LC-006",
+   "note": "Fixed and verified in code (no dedicated unit test for start_hydration busy path): src/service.rs::start_hydration validates downloads_full and prepares cache directories before calling mark_hydrating."
+  },
+  {
+   "depth": "full",
+   "module": "LC-007",
+   "note": "Fixed and verified: src/bindings.rs::roster binds origin and binding_count in correct order and JSON types; covered by only_this_computers_agent_stands_for_a_remote_channel."
+  },
+  {
+   "depth": "full",
+   "module": "LC-008",
+   "note": "Fixed and verified in code (no dedicated unit test): DeferredKind::Roster stores local_channel_id and passes it to bindings::binding_count."
+  },
+  {
+   "depth": "full",
+   "module": "LC-009",
+   "note": "Fixed and verified: src/bindings.rs::export_pending and discard_pending_rows include sync_quarantine rows; covered by a_quarantined_send_is_exported_and_discarded_with_the_channel."
+  },
+  {
+   "depth": "full",
+   "module": "LC-010",
+   "note": "Fixed and verified in code (no dedicated unit test): daemon_loop passes MAX_PENDING_ATTACHMENTS (not remaining slots) to resume_uploads."
+  },
+  {
+   "depth": "full",
+   "module": "LC-011",
+   "note": "Fixed and verified: src/ipc/unix.rs::fallback_dirs falls back to user-private runtime dir if /tmp/pq-... is squatted or invalid; covered by a_taken_name_in_tmp_does_not_keep_the_service_from_starting."
+  },
+  {
+   "depth": "full",
+   "module": "LC-012",
+   "note": "Incomplete fix (reported as LC4-02): daemon_loop shutdown drains pending (DeferredRemote) and answers waiting connections, marking DeferredKind::Publish uncertain, but never iterates pending_uploads, leaving in-flight UploadPhase::Publish rows in queued state."
+  },
+  {
+   "depth": "full",
+   "module": "LC-013",
+   "note": "Superseded by PQ-075; verified under PQ-075."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-01",
+   "note": "Superseded by ARCH2-001; verified under ARCH2-001."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-04",
+   "note": "Fixed and verified in code: prepared cached statements are used, running_targets is queried once per daemon_loop tick, and LegacyRuntime sleeps for IDLE when no adapters exist."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH-01",
+   "note": "Deferral verified reasonable: splitting monolithic src/service.rs is a standalone maintainability refactor without direct user-facing defect."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-01",
+   "note": "Fixed and verified: resubmit_commit preserves original operation_id and upload_progress for attachment drafts, and DeferredKind::Resubmit lets resume_uploads drive them; covered by a_resubmitted_upload_keeps_its_files."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-02",
+   "note": "Fixed and verified: PendingUpload::poll retries ReadChunk after WORKER_RETRY_BACKOFF when FilePool queue is full; covered by a_busy_disk_delays_an_upload_instead_of_losing_it."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-03",
+   "note": "Fixed and verified: PendingUpload::poll and resume_uploads enforce may_replay() and check barrier_for before workers.ensure(); covered by an_upload_waits_until_the_channel_was_checked and signing_out_during_an_upload_starts_no_new_worker."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-04",
+   "note": "Fixed and verified: keep_for_a_late_result calls record_unanswered immediately on first timeout; partial rejection of worker race verified accurate because PublishMessage and QueueReconcile execute sequentially on one per-profile worker thread."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-05",
+   "note": "Fixed and verified: PendingUpload::poll checks waiting_upload before submitting work and exits cleanly if discarded; covered by discarding_a_message_ends_its_upload."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-06",
+   "note": "Fixed and verified: daemon_loop calls release_settled_uploads to free spool copies and upload_progress for any accepted or failed outbox row; covered by every_way_to_settle_an_upload_frees_its_files."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-07",
+   "note": "Fixed and verified: src/bindings.rs::set_resolved_state preserves archived/provisioning and preserves purged/membership_revoked on stop; covered by stopping_and_starting_keeps_what_the_server_said_about_a_channel."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-08",
+   "note": "Fixed and verified: PendingChecksums stores deadline and request_id from the request and daemon_loop answers expired checksums with files_unread(); covered by files_are_checked_away_from_the_thread_that_answers."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-09",
+   "note": "Fixed and verified: needs_a_remote_slot exempts local-only channels from remote_full refusal; covered by a_hung_server_does_not_stop_a_local_channel."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-001",
+   "note": "Fixed and verified in code: AcceptLoop reads and answer() writes run on bounded Attendants threads (MAX_SLOW_CLIENTS = 32), with synchronous fallback above 32 concurrent slow local clients."
+  },
+  {
+   "depth": "full",
+   "module": "LC3-01",
+   "note": "Fixed and verified for duplicate PendingUpload prevention (add_upload) and UploadStatus complete handling (an_uncertain_send_with_files_is_left_to_its_receipt, a_repeated_send_does_not_start_a_second_upload). Remaining UploadPhase::Publish shutdown/disconnect/panic ambiguity paths are reported as LC4-02."
+  },
+  {
+   "depth": "full",
+   "module": "LC3-02",
+   "note": "Fixed and verified: deliver_staged only submits publish for queued rows, queries receipt for uncertain rows, and returns receipt for settled rows; mark_state guards AND state != 'accepted'. Covered by a_repeated_send_never_goes_out_again_once_it_is_settled and an_accepted_message_stays_accepted."
+  },
+  {
+   "depth": "full",
+   "module": "LC3-03",
+   "note": "Fixed and verified: PendingUpload rests for UPLOAD_COOLDOWN (60 s) after MAX_UPLOAD_ATTEMPTS via upload_retry_at and PendingUpload::resting(); partial rejection (not treating every server 5xx as offline) is sound. Covered by a_waiting_upload_rests_between_attempts_after_a_long_outage."
+  },
+  {
+   "depth": "full",
+   "module": "LC3-04",
+   "note": "Fixed and verified: channel_detach checks sync_runtime.being_sent before detaching with keep_held/discard_pending; covered by a_channel_is_not_detached_while_its_message_is_on_its_way."
+  },
+  {
+   "depth": "full",
+   "module": "LC3-05",
+   "note": "Fixed and verified: bindings::set_resolved_state queries and returns stored observed_state; covered by stopping_and_starting_keeps_what_the_server_said_about_a_channel."
+  },
+  {
+   "depth": "full",
+   "module": "LC3-06",
+   "note": "Fixed and verified: messages::OPERATION_IN_USE checks sync_quarantine in addition to outbox and held_drafts; covered by a_quarantined_operation_id_is_not_free_for_another_send."
+  },
+  {
+   "depth": "full",
+   "module": "SC3-001",
+   "note": "Incomplete across daemon restart (reported as LC4-01): in-process revocation holds drafts and login_complete checks previous.last_error, but ProfileRuntime::restore resets (reauth_required, device_revoked/grant_revoked) to (offline, None) on restart when the revoked secret stays in CredentialStore."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH3-001",
+   "note": "Rejection verified reasonable: addressed_head with FROM_EVENTS scans events PK in descending order and stops at the newest match for busy agents, verified by fixed VM step limits in an_inbox_stays_cheap_in_a_busy_channel."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH3-005",
+   "note": "Fixed and verified: start_attachment rejects attachments_full before submitting files.inspect; covered by a_full_service_refuses_before_it_starts_remote_work."
+  }
+ ],
+ "findings": [
+  {
+   "category": "Reliability, recovery, and messaging integrity (Domains 1, 2, 5)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/profiles.rs:304-356 (ProfileRuntime::restore), every profile row with desired_state == SIGNED_IN is checked against the credential store; whenever store.status() == Available and store.load(reference) returns Ok(_), restore unconditionally sets (observed, last_error) = (OFFLINE, None) and persists set_observed(connection, &row.profile_id, SIGNED_IN, OFFLINE, None, now), ignoring the persisted row.observed_state ('reauth_required') and row.last_error ('device_revoked', 'grant_revoked', 'invalid_token', 'worker_panic'). Neither src/workers.rs::refresh (lines 2743-2790), nor src/service.rs::mark_profile_reauth (lines 17816-17853), nor WorkerEvent::StreamAuth (src/service.rs:19152-19174) deletes the revoked or expired refresh secret from CredentialStore, so store.load(reference) still returns Ok(_) after a daemon restart. Meanwhile, ProfileRow::is_connected (src/profiles.rs:71-73) returns true whenever desired_state == SIGNED_IN && observed_state != REAUTH_REQUIRED, which causes login_preflight (src/service.rs:7914) and upsert_signed_in (src/profiles.rs:152-160) to refuse re-login with profile_exists. Furthermore, src/service.rs::login_complete (lines 8026-8034) relies on previous.last_error satisfying profiles::is_revoked() to hold pre-revocation drafts (SC3-001 / S4-R3), and src/messages.rs::barrier_for (lines 1625-1635) relies on profiles.last_error being 'device_revoked' or 'grant_revoked'.",
+   "id": "LC4-01",
+   "impact": "1) Recovery breakage: After a profile enters reauth_required (from device_revoked, grant_revoked, invalid_token, or worker_panic), restarting the daemon erases reauth_required to (offline, None). Trying to re-authenticate via login_preflight / login_complete fails with profile_exists while offline or before a background worker call fails again, trapping the operator out of re-login. 2) S4-R3 / SC3-001 bypass: Wiping last_error = 'device_revoked' | 'grant_revoked' to None disables messages::barrier_for and causes login_complete to skip messages::hold_profile_drafts; any outbox rows that survived revocation (for example, rows in being_sent during revocation or rows queued after restart when profile_sendable sees (offline, None) as sendable) can be automatically replayed after re-login instead of being held as grant_revoked. 3) Unnecessary auth traffic: run_daemon (lines 369-373, 397-416) starts workers, reconciliation, sync, and streams using the already-revoked refresh secret on every restart.",
+   "location": "src/profiles.rs:304-356 (ProfileRuntime::restore); interacts with src/profiles.rs:71-73 (ProfileRow::is_connected), src/service.rs:7914 (login_preflight), src/service.rs:8026-8034 (login_complete), and src/messages.rs:1625-1635 (barrier_for)",
+   "recommendation": "In ProfileRuntime::restore (src/profiles.rs:318-340), when row.observed_state == REAUTH_REQUIRED (and store.status() == Available), preserve (REAUTH_REQUIRED, row.last_error.as_deref()) instead of overwriting with (OFFLINE, None), keeping its channels paused, keeping ProfileRow::is_connected() false so re-login succeeds, keeping last_error intact for barrier_for and login_complete's S4-R3 hold check, and preventing run_daemon from spawning workers for a known-revoked/expired sign-in. Only reset CONNECTED/LOCKED/OFFLINE rows to (OFFLINE, None) when the stored secret is loadable.",
+   "regression_risk": "low",
+   "reproduction": "1) Sign in profile 'engineering' (storing its refresh secret in CredentialStore). 2) Trigger device revocation (401 device_revoked on refresh or 1008 grant_revoked on stream) while an outbox row is in being_sent (or simply observe profiles.observed_state = 'reauth_required', last_error = 'device_revoked'). 3) Stop and restart the local daemon (running ProfileRuntime::restore). 4) Observe profiles.observed_state is now 'offline' and profiles.last_error is NULL, even though the secret in CredentialStore was never rotated or replaced. 5) Run login_preflight for 'engineering' while offline (or before any worker hits the server): it fails with profile_exists instead of allowing re-login. 6) Alternatively, if any queued/uncertain row remained in outbox across the revocation and restart, observe barrier_for returns Ok(None) and login_complete skips hold_profile_drafts.",
+   "root_cause": "ProfileRuntime::restore infers profile authentication validity solely from whether a refresh secret exists in CredentialStore, ignoring the durable server-observed reauth_required state and revocation last_error persisted in the profiles table. Because revocation/reauth handlers do not delete the credential from CredentialStore, every daemon restart resets reauth_required profiles to (offline, None).",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "ProfileRuntime::restore erases reauth_required and revocation last_error on daemon restart, breaking re-login and bypassing the S4-R3 hold barrier (incomplete SC3-001)",
+   "tradeoffs": "If a user manually replaced a secret externally without going through login_complete, the profile stays reauth_required until they run postquay login; that is already the documented contract (only a fresh login clears reauth_required).",
+   "verification": "Add unit tests in src/profiles.rs and src/service.rs that: (1) set a signed-in profile with a stored secret to (observed_state = 'reauth_required', last_error = 'device_revoked') and ('reauth_required', 'invalid_token'), run ProfileRuntime::restore, and assert observed_state stays 'reauth_required', last_error is preserved, channels stay paused, and run_daemon starts no worker; (2) verify login_preflight succeeds immediately after restart without contacting the server; and (3) verify login_complete still moves pre-revocation queued/uncertain drafts to held_drafts (reason = 'grant_revoked') across a daemon restart (completing SC3-001)."
+  },
+  {
+   "category": "Messaging integrity, durability, and recovery (Domains 2, 5)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "PendingUpload handles UploadPhase::Publish inconsistently with DeferredKind::Publish across three ambiguity paths: (1) Daemon shutdown (incomplete LC-012): src/service.rs:1207-1265 drains pending (calling settle_unanswered -> messages::mark_unanswered for DeferredKind::Publish) and waiting connections, but never iterates pending_uploads. Any PendingUpload with matches!(upload.phase, UploadPhase::Publish) && upload.receiver.is_some() (which operations_being_sent at lines 6218-6221 already classifies as in-flight publish) is dropped while its outbox row remains state = 'queued'. (2) Worker panic during publish: in src/service.rs:4805-4808 (PendingUpload::handle_report), WorkerOutcome::Panicked falls into the `_ =>` wildcard and calls self.fail(journal, files, spool_dir, \"remote_unavailable\"), marking the outbox row 'failed' and deleting its spool files and upload_progress \u2014 unlike DeferredKind::Publish (lines 16018-16030), which marks a publish panic 'uncertain' and schedules reconcile_due. (3) Worker channel disconnect during publish: in src/service.rs:4364-4370 (PendingUpload::poll), Err(TryRecvError::Disconnected) while in UploadPhase::Publish calls self.resume_after_break(...) instead of marking the row 'uncertain'; resume_after_break (lines 4934-4955) sets phase = UploadPhase::Status (which flips right back to Publish at line 4463 because current == entries.len()) and, once attempts > MAX_UPLOAD_ATTEMPTS, calls self.fail(...) for non-allow_queue sends (deleting spool files and failing a potentially committed message).",
+   "id": "LC4-02",
+   "impact": "Violates S4-R1 (\"a send that may have committed is never marked failed\" and \"expiry is never applied to an uncertain row\") and leaves LC-012 incomplete for attachment sends: (1) If the daemon stops while an attachment publish is in flight and the server commits it, the outbox row stays 'queued'. If expires_at (24 h) passes before reconnect, messages::expire_queued marks the already-committed message failed/queue_expired and wipes its payload/spool; before expiry, agent receipt reports 'uploading' instead of querying the server receipt (since service.rs:8639 only queries the server when state == 'uncertain'), and resume_uploads re-posts without checking the receipt first (risking unnecessary full re-uploads or failure if the server swept the completed upload blob). (2) A worker panic or repeated worker disconnect during UploadPhase::Publish permanently fails a potentially committed attachment send and deletes its only local spool copy.",
+   "location": "src/service.rs:1207-1265 (daemon_loop shutdown), src/service.rs:4364-4370 (PendingUpload::poll Disconnected), src/service.rs:4805-4808 (PendingUpload::handle_report Panicked)",
+   "recommendation": "Add a helper method PendingUpload::mark_publish_uncertain(&mut self, journal: &Journal) that calls messages::mark_unanswered(journal.connection(), &self.channel_id, &self.agent_id, &self.operation_id), sets self.end = UploadEnd::Uncertain and self.phase = UploadPhase::Done, and returns true. Invoke it in all three places when matches!(self.phase, UploadPhase::Publish): (1) during daemon_loop shutdown for every entry in pending_uploads where matches!(upload.phase, UploadPhase::Publish) && upload.receiver.is_some(); (2) in PendingUpload::poll on Err(TryRecvError::Disconnected) when matches!(self.phase, UploadPhase::Publish); and (3) in PendingUpload::handle_report on WorkerOutcome::Panicked when matches!(self.phase, UploadPhase::Publish). Also handle WorkerOutcome::Panicked in earlier upload phases (Reserve/Chunk/Status/Complete) as resume_after_break rather than permanently failing a consented upload.",
+   "regression_risk": "low",
+   "reproduction": "Path 1 (shutdown / LC-012): Stage a remote send with --attach and --allow-queue, upload all chunks until PendingUpload enters UploadPhase::Publish with receiver.is_some() (blocking publish_message on the worker), then issue service stop. Inspect the journal: outbox.state is still 'queued' (not 'uncertain'), so advancing past expires_at and running expire_queued marks it failed/queue_expired even if the server committed it, and agent receipt reports 'uploading' instead of querying the server. Path 2 (panic): In UploadFixture, advance upload to UploadPhase::Publish and feed WorkerReport { outcome: WorkerOutcome::Panicked, ... } into handle_report: outbox.state becomes 'failed' and spool_files/upload_progress are deleted. Path 3 (disconnect): In UploadFixture with allow_queue = false, set upload.phase = UploadPhase::Publish, upload.current = upload.entries.len(), attach a dropped mpsc receiver, and poll: it enters resume_after_break instead of marking uncertain and fails the row after MAX_UPLOAD_ATTEMPTS.",
+   "root_cause": "PendingUpload maintains its own UploadPhase::Publish worker receiver outside the PendingRemote vector, so LC-012's shutdown drain and DeferredKind::Publish's panic/disconnect S4-R1 handling were never mirrored for PendingUpload's publish phase.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "PendingUpload fails to mark in-flight UploadPhase::Publish uncertain on daemon shutdown (incomplete LC-012), worker disconnect, or worker panic",
+   "tradeoffs": "Marking an in-flight publish uncertain on shutdown/disconnect/panic defers settlement to GET /v1/operations/{id} on the next reconciliation or receipt command, which is already the exact S4-R1 contract used by non-attachment sends.",
+   "verification": "Add tests in src/service.rs::tests covering: (1) daemon stop while a PendingUpload is blocked in UploadPhase::Publish marks outbox.state = 'uncertain' (surviving expire_queued and enabling agent receipt server lookup); (2) WorkerOutcome::Panicked during UploadPhase::Publish marks outbox.state = 'uncertain', sets UploadEnd::Uncertain, and keeps spool_files/upload_progress; (3) TryRecvError::Disconnected during UploadPhase::Publish immediately marks outbox.state = 'uncertain' and sets UploadEnd::Uncertain without re-posting or failing."
+  },
+  {
+   "category": "Messaging integrity and queue contracts (Domains 1, 2)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/workers.rs:4625-4766 (queue_reconcile), lines 4638-4650 explicitly enforce S4-R4 for non-consented rows (allow_queue == false) when a barrier is already recorded in `blocked`: `if entry.allow_queue { QueueOutcome::Held { ... } } else { QueueOutcome::Retry { operation_id } }`. This matches src/service.rs:19546-19560 (prepare_queue_entries) and src/messages.rs:1895-1908 (hold_profile_drafts), both of which keep non-consented uncertain rows in outbox for receipt-only settlement rather than moving them to held_drafts. However, when fetch_operation itself returns Err(failure) with a barrier code (such as WorkerFailure::GrantRevoked from 401 device_revoked/grant_revoked or 403 account_disabled, or WorkerFailure::Remote(\"membership_revoked\")), lines 4753-4765 unconditionally call `blocked.refuse(operation_id, channel_id, &failure)` without checking `entry.allow_queue`. Blocked::refuse (lines 4595-4621) returns QueueOutcome::Held, and src/service.rs::apply_queue_outcomes (lines 19925-19937) calls messages::hold_draft, deleting the uncertain row from outbox and inserting it into held_drafts. Notice also the inconsistency within a single batch: if two allow_queue == false uncertain rows are reconciled together and the first hits GrantRevoked on fetch_operation, the first becomes QueueOutcome::Held while the second hits line 4640 and becomes QueueOutcome::Retry.",
+   "id": "LC4-03",
+   "impact": "A non-consented (allow_queue: false) uncertain send whose receipt lookup encounters device_revoked, grant_revoked, account_disabled, or membership_revoked is silently converted from an uncertain outbox row into a held draft: (1) its uncertain status is lost and background queue_reconcile never queries GET /v1/operations/{id} again after re-login, so an already-committed message stays stuck as 'held' instead of settling to 'accepted'; (2) agent receipt returns local 'held' instead of querying the server; (3) queue discard (which refuses uncertain rows with not_discardable because the server may have committed them) now succeeds and permanently deletes the record; and (4) queue resubmit can re-queue a message that never had allow_queue consent.",
+   "location": "src/workers.rs:4753-4765 (queue_reconcile Err(failure) branch) and src/workers.rs:4595-4621 (Blocked::refuse)",
+   "recommendation": "In src/workers.rs::queue_reconcile (lines 4753-4765), still record the barrier on `blocked` (and propagate status via merge_status), but when `!entry.allow_queue` and `held_reason(&failure).is_some()`, push `QueueOutcome::Retry { operation_id }` instead of `QueueOutcome::Held` (matching lines 4638-4650). Note that if `archived_refusal(&failure)` is true on a channel, recording the channel's archived state should not convert an allow_queue == false uncertain row into a held draft either.",
+   "regression_risk": "low",
+   "reproduction": "1) Stage an uncertain remote send with allow_queue = false (e.g., plain send whose publish timed out). 2) Trigger background_queue_reconcile while the server returns 401 device_revoked (or 403 account_disabled / membership_revoked) on GET /v1/operations/{id}. 3) Observe queue_reconcile returns QueueOutcome::Held for the first entry (and QueueOutcome::Retry for any second allow_queue = false entry in the same batch). 4) apply_queue_outcomes moves the first entry out of outbox into held_drafts. 5) Verify queue_discard now succeeds on that formerly uncertain operation, and re-login never reconciles its server receipt.",
+   "root_cause": "Blocked::refuse is shared between the post-404 replay path (where entry.allow_queue is guaranteed true by line 4660) and the fetch_operation Err(failure) path (where entry.allow_queue may be false), and unconditionally emits QueueOutcome::Held without gating on entry.allow_queue.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "queue_reconcile moves non-consented (allow_queue: false) uncertain rows into held_drafts when fetch_operation hits a barrier refusal",
+   "tradeoffs": "None; this aligns the Err(failure) branch with the existing S4-R4 rule already implemented at line 4640, prepare_queue_entries, and hold_profile_drafts.",
+   "verification": "Add a unit test in src/workers.rs::tests passing two allow_queue: false QueueReconcileEntry items when fetch_operation returns 401 device_revoked (and another case for 403 membership_revoked), asserting both entries produce QueueOutcome::Retry (never QueueOutcome::Held) and WorkerStatus::ReauthRequired is still reported."
+  },
+  {
+   "category": "Functional correctness and state transitions (Domain 1)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/service.rs:7668-7715 (dispatch_async for \"channel_detach\"), lines 7675-7689 execute `crate::wake::cancel_channel(journal.connection(), &resolved.channel_id, crate::wake::CLASS_CHANNEL_STOPPED)` and `supervisor.cancel(&bindings)` BEFORE calling `bindings::detach(...)` at line 7706. bindings::detach (src/bindings.rs:365-450) subsequently validates and can refuse the detach for several normal reasons without changing channel state: pending_work (when queued/uncertain/held rows exist without --keep-held or --discard-pending, or when --keep-held is combined with --remove-cache), invalid or pre-existing --export path, unsupported local channel, or already-detached/purged channel. Because wake cancellation and launcher termination already ran before validation, a refused detach leaves the channel running while having permanently marked its pending wake_records cancelled and killed any in-flight wake launcher subprocesses.",
+   "id": "LC4-04",
+   "impact": "An operator who runs `channel detach` on a running channel with pending work (forgetting `--keep-held` or `--discard-pending`, or passing a bad `--export` path) gets a clean refusal error leaving the channel running, yet all pending wake records for that channel are silently marked cancelled and any currently running agent wake launchers are killed.",
+   "location": "src/service.rs:7672-7728 (dispatch_async \"channel_detach\")",
+   "recommendation": "Capture `pending_wake_bindings = crate::wake::pending_bindings_for_channel(journal.connection(), &resolved.channel_id)` before calling `bindings::detach(...)` (just as `target` and `leases` are captured on lines 7690-7705), and only call `supervisor.cancel(&pending_wake_bindings)` after `bindings::detach(...)` returns `Ok(...)`. Because `bindings::detach` deletes all `bindings` rows for the channel and `wake_records` has `ON DELETE CASCADE` on `bindings(binding_id)` (src/schema_016.sql:41), no separate pre-detach `wake::cancel_channel` SQL update is needed before `bindings::detach` succeeds.",
+   "regression_risk": "low",
+   "reproduction": "1) Have a running remote channel with an active binding, a pending wake_records row (and/or an in-flight wake launcher in WakeSupervisor), and one queued outbox row. 2) Send `channel_detach` without `keep_held` or `discard_pending`. 3) Observe `channel_detach` returns Err(pending_work) and the channel remains running with its binding intact, yet `wake_records.wake_outcome` was mutated to 'cancelled' (`channel_stopped`) and the active launcher process was killed.",
+   "root_cause": "Wake cancellation side effects were placed before `bindings::detach` so `pending_bindings_for_channel` could read binding IDs before the detach deleted them, rather than only reading the binding IDs beforehand and executing cancellation after detach commits.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "channel_detach cancels pending wake records and kills active launchers before bindings::detach validates the detach",
+   "tradeoffs": "If a wake launcher exits in the millisecond between `bindings::detach` committing and `supervisor.cancel` running, its late report is a no-op because the binding and wake_records rows were already cascaded by detach.",
+   "verification": "Add a unit test in src/service.rs::tests that inserts a pending wake_records row and a queued outbox row on a running remote channel, dispatches `channel_detach` without `keep_held`/`discard_pending` (asserting `pending_work`), and asserts `wake_records.wake_outcome` remains NULL (and then succeeds and cancels the launcher once `keep_held: true` is passed)."
+  }
+ ],
+ "limitations": [
+  "Read-only sandbox with no network: no commands were run (cargo test, cargo clippy, cargo audit, benchmarks, or live IPC/daemon execution were not performed in this pass). All findings and fix verifications are based on static code and test inspection.",
+  "Did not inspect non-local-core areas outside execution paths followed from local core (server HTTP/web routes, web frontend, TUI, CLI argument parsing, packaging/installer, and self-update).",
+  "Did not read older migration unit tests in src/journal.rs lines 2201-3782 or remaining worker unit tests in src/workers.rs lines 5601-8035; production code in all target modules was read completely."
+ ],
+ "release_blockers": [
+  "LC4-01 (P1): ProfileRuntime::restore erases reauth_required and revocation last_error across daemon restart, trapping revoked/expired profiles in profile_exists on re-login and bypassing the S4-R3 / SC3-001 hold barrier on surviving drafts.",
+  "LC4-02 (P1): PendingUpload drops in-flight UploadPhase::Publish without marking outbox uncertain on daemon shutdown (incomplete LC-012) and permanently fails/deletes spool copies on worker panic or repeated disconnect during publish (violating S4-R1)."
+ ],
+ "strengths": [
+  "Single-writer SQLite journal architecture with WAL mode, strict schemas (v1-v20), atomic BEGIN IMMEDIATE transactions, and comprehensive schema object validation on open prevents concurrent writer corruption and partial migration drift.",
+  "Strong adherence to S5-R3 separation: slow file copies, hashing, cache chunk writes, and legacy share scans run off the service thread on bounded FilePool / worker threads, keeping local IPC responsive.",
+  "Cycle 1-3 fixes in local core are overwhelmingly thorough and well-tested: 53 of 55 verified earlier finding IDs in this area (and their regression tests) are genuinely fixed, including adaptive inbox/wait indexing (PQ-075), outbox operation indexing (PQ-076), settled-send idempotency (LC3-02), attachment spool lifecycle and quarantine accounting (LC-009, LC2-01, LC2-05, LC2-06, LC3-01), fallback Unix socket squatting mitigation (LC-011), and bounded per-client IPC attendants (ARCH2-001).",
+  "Content-free operator views and error diagnostics consistently avoid leaking message subjects, bodies, or credentials into queue listings, retention previews, sync status, or error responses."
+ ],
+ "summary": "Completed specialist pass 1-local-core (review cycle 4) via full static inspection of the local service, storage, IPC, retention, spool, file I/O, and adjacent worker/profile/sync execution paths. Of the 55 earlier finding IDs belonging to or intersecting 1-local-core, 53 are confirmed fixed (or appropriately rejected/deferred), while 2 fixes are incomplete across restart/shutdown boundaries (SC3-001 -> LC4-01; LC-012 -> LC4-02). A fresh audit identified 4 confirmed findings that still require changes: two P1 release blockers (LC4-01: ProfileRuntime::restore wipes reauth_required and revocation last_error on daemon restart, breaking re-login with profile_exists and bypassing the S4-R3 hold barrier; LC4-02: PendingUpload fails to mark in-flight UploadPhase::Publish uncertain on daemon shutdown, worker disconnect, or worker panic), one P2 messaging-integrity defect (LC4-03: queue_reconcile converts non-consented allow_queue: false uncertain rows into held_drafts when fetch_operation hits a barrier refusal), and one P3 ordering bug (LC4-04: channel_detach cancels pending wakes and kills launchers before bindings::detach validates that the detach is allowed)."
+}

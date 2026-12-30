@@ -1,0 +1,233 @@
+{
+ "summary": "Lines 13034-21819 of src/service.rs were read in full, with the calls that lead out of them. The earlier fixes checked here hold. Three defects remain, all small: an effect whose claim ran out cannot be resolved until the dead claim is renewed or released, an administrator cannot resolve an effect from another computer although the documents promise it, and one uncertain answer lacks its operation ID. Nothing found that loses, repeats or misroutes a message.",
+ "findings": [
+  {
+   "id": "LC23D-01",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "After a claim runs out during an action, `effect resolve` is refused on this computer although the server holds the effect for a decision",
+   "category": "Functional correctness / reliability (domains 1, 5)",
+   "location": "src/service.rs:14272-14284 (effect_resolve_command), src/service.rs:17342-17353 (resolve_deferred, DeferredKind::EffectRecord), src/claims.rs:167-184 (set_state)",
+   "evidence": "effect_resolve_command returns `invalid_effect_state` unless the LOCAL row has phase `uncertain`. While the service runs, a local `intent`/`started` row becomes `uncertain` only through claims::set_state, which is called only from the RenewLease and ReleaseLease answers. The EffectRecord answer ignores `lease_expired`, `lease_superseded` and `session_closed` (its arm only builds the error; the comment leaves it to the next start), and the Claim answer ignores `effect_uncertain`. claims::end_lapsed and mark_interrupted_uncertain run only at start (src/service.rs:429-430). The server promotes the same effect when it refuses the record (src/server/claims.rs:1340-1360) and reads an effect under a lapsed lease as uncertain when it is resolved (1484-1496), so it would accept the resolution.",
+   "reproduction": "Read from the code, not run. 1) An agent claims a message and records `intent` and `started`; both are accepted. 2) The external action takes longer than the 120 second lease, without a renew. 3) `effect record` with `completed` answers `lease_expired`; the server now holds the effect as uncertain, the local row stays `started` and the local lease `active`. 4) A new `claim` answers `effect_uncertain` with the effect ID (the server refuses it). 5) `effect resolve` for that ID answers `invalid_effect_state` from this computer, without asking the server, every time. No guard elsewhere: heartbeats and sync do not touch claim_leases. It ends only when the agent renews or releases the dead lease, or the service restarts.",
+   "root_cause": "The local projection of lease and effect is used as authority for a state that only the server decides, and one of the three answers that report the end of a lease does not update it.",
+   "impact": "The work stays blocked for everybody and the agent that knows the outcome is told that its resolution is not allowed. The shipped skill says to stop on a lost lease, so the agent is not led to the renew or release that would free it. No message is lost and nothing is repeated.",
+   "recommendation": "In the EffectRecord arm, handle `lease_expired`, `session_closed` and `lease_superseded` as RenewLease does (claims::set_state). In addition let effect_resolve_command pass `intent` and `started` on to the server when its lease may be over, and store the resolution from its answer (claims::resolve_effect needs to accept those phases).",
+   "tradeoffs": "Letting the server decide costs one request for a resolution that is really too early; the server refuses that with the same code.",
+   "verification": "Service test: record a grant and a `started` effect, finish DeferredKind::EffectRecord with Remote(\"lease_expired\"), then expect the lease `expired`, the effect `uncertain`, and `effect_resolve` to reach the worker. End to end in tests/claims.rs: let the lease lapse, record `completed`, resolve, claim again."
+  },
+  {
+   "id": "LC23D-02",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "low",
+   "title": "A channel administrator cannot resolve an uncertain effect that was recorded on another computer",
+   "category": "Functional correctness / recovery (domains 1, 5)",
+   "location": "src/service.rs:14272-14274 (effect_resolve_command)",
+   "evidence": "The command looks the effect up in the local table claim_effect_intents and answers `not_found` (\"The lease was not found.\") when it is absent. Rows are written there only by claims::record_effect from an `effect record` on this same computer. The server allows a channel or organisation administrator to resolve any effect of the channel (src/server/claims.rs:1511-1539), and docs/system.md:140 promises that \"the recorder or a channel admin can resolve it\". The agent command is the only client of `/effects/{effect_id}/resolve`: src/client/http.rs is the only caller, and neither web/src nor an operator command uses it.",
+   "reproduction": "Read from the code, not run. 1) An agent on computer A records `started` and A is lost, or its channel copy is removed with `channel detach --remove-cache`, which deletes the local effect rows (src/attachments.rs:553). 2) The lease ends; claims, an accepted transfer and a leave that include the thread are refused with `effect_uncertain` and the effect ID. 3) An agent of a channel administrator on computer B runs `effect resolve` with that ID: `not_found`, without a request to the server.",
+   "root_cause": "The local record of the own effects is required, although it is only needed to tell whether the recorder itself asks.",
+   "impact": "The documented way to free work after a computer is lost does not work. The thread cannot be claimed any more, and transfers that contain it are refused.",
+   "recommendation": "When there is no local row, send the request with the ID of the asking agent and let the server decide; it already refuses a caller without the right (`forbidden`). Keep the present checks for a local row. Name the effect, not the lease, in the refusal.",
+   "tradeoffs": "An unknown ID now costs one request. A server from before the `agent_id` field refuses the body, as it does today for a sibling agent.",
+   "verification": "End to end with two computers: A records an effect and is stopped, the lease lapses, the administrator's agent on B resolves it, and a new claim succeeds. A member without the right gets `forbidden`."
+  },
+  {
+   "id": "LC23D-03",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "A server retention policy change whose answer is lost is reported uncertain without its operation ID",
+   "category": "Error contract (domains 1, 2)",
+   "location": "src/service.rs:17917-17956 (resolve_deferred, DeferredKind::HistoryPolicy), src/service.rs:12540-12580",
+   "evidence": "The service makes the operation ID itself (Uuid::new_v4) and the worker runs the change through mutation_with_recovery (src/workers.rs:2396-2400), which returns WorkerFailure::Uncertain when the receipt cannot be read. Every other arm for such a change (trim, cancel, archive, restore, purge, approval, leave, transition, duty, override) answers `uncertain_outcome().with_operation_id(..)`. DeferredKind::HistoryPolicy has no field for the ID and no such arm, so the general arm answers without it.",
+   "reproduction": "Read from the code, not run. Grant or revoke a server policy with `history policy`, and cut the connection after the request was sent and during the receipt lookup. The answer is `uncertain_outcome`, \"run agent receipt before retrying\", with no operation ID anywhere.",
+   "root_cause": "This kind was left out when the operation ID was added to the uncertain answers.",
+   "impact": "The person is told to ask for a receipt and cannot, because nobody told them its ID. `history policy-status` still shows the state, so the effect is small.",
+   "recommendation": "Keep operation_id in DeferredKind::HistoryPolicy and answer like the trim arm; add it to the successful answer too.",
+   "tradeoffs": "None.",
+   "verification": "Extend the service tests: finish DeferredKind::HistoryPolicy with Failed(Uncertain) and expect error.operation_id."
+  }
+ ],
+ "strengths": [
+  "An accepted row can never be moved back by a late refusal or an uncertain answer (mark_state guards it).",
+  "Work with an unknown outcome is settled by its receipt, and refusals after a possible delivery do not hide it.",
+  "Nothing is sent again before the tombstone and the retirement feed were checked, and failures of those checks count as unknown.",
+  "Each background job is limited per profile and in total, and what found no place is kept for later.",
+  "Late answers to changes are still applied, and answers of an earlier sign-in are recognised."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs lines 13034-21819",
+   "depth": "full",
+   "note": "Every line read: history, lifecycle, claim, effect, coordination, transition, rename/assign commands; resolve_deferred; profile state; publish and receipt submission; background jobs; sync, tombstone and retirement pages; queue reconciliation; parsing helpers."
+  },
+  {
+   "module": "src/service.rs lines 1-13033",
+   "depth": "partial",
+   "note": "Only what calls led to: start-up 395-470, main loop 915-1190, changes_the_server to being_sent 6493-6640, give_up, channel_start and channel_detach 7985-8260, sign-in 8545-8650, history_policy 12490-12620. The rest was not read."
+  },
+  {
+   "module": "src/service.rs tests, 21820 to the end",
+   "depth": "partial",
+   "note": "Only the regression tests named below."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "The outbox functions called from the range: mark_*, hold_*, barrier_for, expire_queued, doubt_operation, resubmit_commit, accept_held, move_to_held and the revocation marks."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "resolve_channel, set_resolved_state, detach, reattach, set_observed_lifecycle, complete_remote_channel, adopt_remote_channel, free_the_name, validate_session_context, session targets."
+  },
+  {
+   "module": "src/claims.rs",
+   "depth": "partial",
+   "note": "All functions that write leases and effects."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "SyncRuntime methods only."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "quarantine_regression, quarantine_rows, start of discard."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Submission and threads, settle_mutation, publish recovery, queue_pass, failure classes."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "partial",
+   "note": "release, record_effect, resolve_effect and promotion of effects; start of claim and renew."
+  },
+  {
+   "module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Left to the other parts of this pass, except for single lines found by search."
+  },
+  {
+   "module": "LC22-01",
+   "depth": "full",
+   "note": "quarantine_rows and move_to_held copy may_have_arrived and set it for uncertain rows; resubmit_commit keeps it. The test covers queued, uncertain and held rows and can fail."
+  },
+  {
+   "module": "LC22C-03",
+   "depth": "full",
+   "note": "Same as LC22-01."
+  },
+  {
+   "module": "LC22D-01",
+   "depth": "full",
+   "note": "Same as LC22-01."
+  },
+  {
+   "module": "LC22B-01",
+   "depth": "partial",
+   "note": "detach keeps `purged` and the reason; set_resolved_state keeps it on a stop and refuses a start; reattach refuses. The test in tests/detach.rs was located, not read."
+  },
+  {
+   "module": "LC22B-02",
+   "depth": "partial",
+   "note": "detach counts before it deletes and returns may_have_arrived. The test was not read."
+  },
+  {
+   "module": "LC22C-01",
+   "depth": "full",
+   "note": "doubt_operation and mark_unanswered turn an expired row back to uncertain, expire_queued does so for doubted rows, and prepare_queue_entries never sends an expired one again. The test checks this and can fail."
+  },
+  {
+   "module": "LC21-01",
+   "depth": "full",
+   "note": "mark_refused keeps a doubted row uncertain and both callers in resolve_deferred ask for its receipt. The test covers both cases."
+  },
+  {
+   "module": "LC21-02",
+   "depth": "partial",
+   "note": "The mark follows the row through hold and resubmit; the sentence in the CLI was not checked."
+  },
+  {
+   "module": "LC21C-01",
+   "depth": "full",
+   "note": "DutyCreate and CoordinatorOverride have an uncertain arm with the operation ID; rename, assignment and device label say may_have_happened. HistoryPolicy was missed by the same rule: LC23D-03."
+  },
+  {
+   "module": "LC21C-02",
+   "depth": "full",
+   "note": "A released lease and a repeated equal resolution reach the server. The fix is right for its case; the local gate it kept causes LC23D-01 and LC23D-02."
+  },
+  {
+   "module": "ARCH20-001",
+   "depth": "full",
+   "note": "renew, release and effect_record filter by agent; effect_resolve names the asking agent when it is not the recorder. The local test can fail."
+  },
+  {
+   "module": "LC20-01",
+   "depth": "full",
+   "note": "history_retrieve is refused before the request and again on the answer. The test covers the first check only, as stated."
+  },
+  {
+   "module": "SC20-001",
+   "depth": "full",
+   "note": "Session refusals and 404 pages start the probe for a running channel only. The test can fail."
+  },
+  {
+   "module": "ARCH19-001",
+   "depth": "full",
+   "note": "Renewals and effect reports wait for a place and are checked again before they are sent; the test counts both."
+  },
+  {
+   "module": "ARCH17-001",
+   "depth": "partial",
+   "note": "Room is respected by every background function in the range, and give_up backs off a probe."
+  },
+  {
+   "module": "ARCH17-002",
+   "depth": "partial",
+   "note": "Stream events name their sign-in and older ones are dropped. The test was not read."
+  },
+  {
+   "module": "SC17-003",
+   "depth": "full",
+   "note": "poll_sync honours retry_ready; the test can fail."
+  },
+  {
+   "module": "LC18-01",
+   "depth": "full",
+   "note": "IDs in the range go through standard_id, optional_uuid or uuid_array."
+  },
+  {
+   "module": "LC19-02",
+   "depth": "full",
+   "note": "The ticket fields in the range use standard_id."
+  },
+  {
+   "module": "LC18B-02",
+   "depth": "partial",
+   "note": "The `operation_conflict` arm keeps the first request and names the way on. The test was not read."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search only. No build, test, program, network, git or docker was used. The report file was parsed after writing."
+ ],
+ "limitations": [
+  "The findings were traced in the code and not reproduced by running the product.",
+  "changes.diff was only searched, not read.",
+  "Whether the named regression tests fail without their fixes was judged by reading them.",
+  "Several regression tests of earlier fixes were located but not read; the entries say so."
+ ],
+ "release_blockers": []
+}

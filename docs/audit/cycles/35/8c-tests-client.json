@@ -1,0 +1,327 @@
+{
+  "summary": "Independent audit (pass 8c: non-server tests, scripts, and CI workflows) of commit snapshot at /private/tmp/claude-501/s/619143845653/scratchpad/neon. All ten earlier fixes in this area (TEST-01, TESTA33-01, TESTB33-001, TESTA34-01, TESTB34-001, TESTB34-002, CLI34-001, C34-OPS-002, PQ-090, PQ-091) were verified in the current code and hold. One new P2 CI/release-blocking defect (TESTB35-001) was found: .gitattributes omits `*.sh text eol=lf`, so GitHub Actions `windows-latest` checks out `deploy/provision.sh` and `deploy/pilot-check.sh` with CRLF under `* text=auto`, causing `tests/test_deploy.py::DeployPackageTests::test_shellcheck_when_available` (SC1017) and `test_shell_syntax` to fail inside the required `python-reference` job of `.github/workflows/preview.yml`, which also gates `.github/workflows/release.yml`.",
+  "findings": [
+    {
+      "id": "TESTB35-001",
+      "title": "Windows CI checks out `.sh` files as CRLF and fails `tests/test_deploy.py` in the release-gating `python-reference` job",
+      "category": "build-ci-testing",
+      "location": ".gitattributes:1-8; tests/test_deploy.py:65-88; .github/workflows/preview.yml:105-118; .github/workflows/release.yml:15-18",
+      "evidence": "`.gitattributes` declares `* text=auto` and sets `eol=lf` only for `*.md`, `*.py`, `*.rs`, `*.yaml`, `*.yml`, and `web/**`, omitting `*.sh` (so `deploy/provision.sh`, `deploy/pilot-check.sh`, and `packaging/install.sh` follow Git's platform default). In `.github/workflows/preview.yml:105-118`, the `python-reference` job runs `python -m unittest discover -s tests -v` on `os: [ubuntu-latest, macos-latest, windows-latest]` without `continue-on-error`, and `.github/workflows/release.yml:15-18` makes `preview.yml` (`check`) a hard prerequisite for `build`. Unlike `tests/test_installer.py:36` (`@unittest.skipIf(os.name != \"posix\", ...)`) and `tests/test_pipe_install.py:53`, `tests/test_deploy.py` does not skip `test_shell_syntax` (lines 65-75) or `test_shellcheck_when_available` (lines 77-88) on Windows. Both `deploy/provision.sh` (lines 19, 280) and `deploy/pilot-check.sh` (line 20) contain `<<'EOF'`/`<<EOF` heredocs, and `deploy/pilot-check.sh` (lines 202-207) contains backslash line continuations.",
+      "reproduction": "1. Check out the repository on GitHub-hosted `windows-latest` (where Git defaults to `core.autocrlf=true`) via `actions/checkout@v4` in `.github/workflows/preview.yml` job `python-reference`. 2. Git converts `deploy/provision.sh`, `deploy/pilot-check.sh`, and `packaging/install.sh` to CRLF (`\\r\\n`) because `.gitattributes` has `* text=auto` and no `*.sh text eol=lf` rule. 3. `python -m unittest discover -s tests -v` runs `tests/test_deploy.py::DeployPackageTests::test_shellcheck_when_available` (GitHub `windows-latest` preinstalls `shellcheck`), which exits 1 with `SC1017: Literal carriage return. Run script through tr -d '\\r'`. 4. `test_shell_syntax` also invokes `bash -n` on the CRLF scripts (failing on CRLF heredocs/line continuations unless `igncr` is enabled, or failing on the Windows `System32\\bash.exe` WSL shim if resolved first on `PATH`). 5. `python-reference` fails and blocks every PR check and every `.github/workflows/release.yml` run.",
+      "root_cause": "`.gitattributes` explicitly pinned LF line endings for Markdown, Python, Rust, YAML, and web files, but left POSIX/Bash scripts (`*.sh`) under `* text=auto`. Separately, `tests/test_deploy.py::test_shell_syntax` runs `shutil.which(\"bash\")` unconditionally on Windows even though `deploy/*.sh` are Linux server scripts and `bash` on Windows can resolve to a CRLF-incompatible bash or the WSL stub.",
+      "impact": "Blocks every CI run of `.github/workflows/preview.yml` on `windows-latest` and therefore blocks every release workflow run in `.github/workflows/release.yml` (`needs: check`), matching the release-stopping impact of TESTB33-001. Also causes Windows checkouts of `deploy/provision.sh`, `deploy/pilot-check.sh`, and `packaging/install.sh` to have broken CRLF line endings if copied to Unix hosts.",
+      "recommendation": "1. Add `*.sh text eol=lf` to `.gitattributes` so all shell scripts check out with LF endings on every platform. 2. Guard `tests/test_deploy.py::DeployPackageTests::test_shell_syntax` with `@unittest.skipIf(os.name != \"posix\", \"deploy scripts target Linux\")` (consistent with `tests/test_installer.py:36`) so `shutil.which(\"bash\")` on Windows cannot resolve the WSL `System32\\bash.exe` shim, while `ubuntu-latest` and `macos-latest` in the same matrix run `bash -n` and `shellcheck`.",
+      "tradeoffs": "Adding `*.sh text eol=lf` has no downside and enforces the actual Unix runtime requirement of all `.sh` files. Skipping `test_shell_syntax` on `os.name != \"posix\"` leaves `bash -n` coverage intact on both `ubuntu-latest` and `macos-latest` while keeping `test_shellcheck_when_available` and all static content assertions running on Windows too.",
+      "verification": "Verify on `windows-latest` in `.github/workflows/preview.yml` (`python-reference` job, Python 3.10 and 3.13) that `deploy/provision.sh`, `deploy/pilot-check.sh`, and `packaging/install.sh` contain no `\\r` bytes after `actions/checkout` and that `python -m unittest discover -s tests -v` passes with zero failures. Locally, simulate CRLF in a copy of `deploy/provision.sh` and confirm `shellcheck -S warning -s bash` fails with SC1017 before the fix and passes with LF after.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Every one of the 24 Linux `dbus-run-session` / `gnome-keyring-daemon` acceptance suites isolates `HOME`, `XDG_RUNTIME_DIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME`, removes `POSTQUAY_HOME`, sets `BROWSER=true` where applicable, passes an exact test function name that matches its `#[test]` symbol, and fails closed under `POSTQUAY_REQUIRE_SECRET_SERVICE=1` in CI via `tests/support/skip.rs`.",
+    "All ten verified earlier fixes in this area (`TEST-01`, `TESTA33-01`, `TESTB33-001`, `TESTA34-01`, `TESTB34-001`, `TESTB34-002`, `CLI34-001`, `C34-OPS-002`, `PQ-090`, `PQ-091`) are cleanly implemented with concrete regression tests and leak-free cleanup guards (`stop_any_service` + `service.lock` wait in update/onboard tests, `GroupGuard` with `waitid(WNOWAIT)` + `kill(-pgid, SIGKILL)` in `tests/lifecycle.rs`).",
+    "`tests/guide.rs` validates copyable HTML guide commands, Markdown fenced blocks, inline CLI commands, and bundled `skills/*/SKILL.md` commands directly against live `postquay --help` output, and includes negative self-tests (`a_command_that_does_not_exist_is_noticed`, `a_redirect_does_not_hide_the_commands_after_it`).",
+    "Static AST scanning across all tracked `.py` files in `scripts/`, `tests/`, and the root confirmed zero unnamed text encodings (`TESTB33-001`), and `scripts/release.py`, `scripts/host_pilot.py`, `scripts/sprint_workflow.py`, `scripts/sync_agent_skills.py`, and `scripts/verify.py` all have focused, isolated unit tests.",
+    "Git commands in `tests/service.rs` explicitly scrub `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_TEMPLATE_DIR`, `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE` so developer git hooks and signing keys cannot leak into tests."
+  ],
+  "coverage": [
+    {
+      "module": "TEST-01",
+      "depth": "full",
+      "note": "Verified fixed in `scripts/verify.py` (lines 12-36: runs `npm test` and compares `web/dist` before and after `npm run build` in `web_changed_the_build`) and `.github/workflows/preview.yml` (lines 69-89: `web` job runs `npm ci`, `npm audit --omit=dev --audit-level=high`, `npm test`, `npm run build`, and `git diff --exit-code -- dist`)."
+    },
+    {
+      "module": "TESTA33-01",
+      "depth": "full",
+      "note": "Verified fixed in `tests/exit_s09.rs:1806-1832`: checks `captured` (including join output) plus `requester_home.join(\"journal.sqlite\")`, `handler_home.join(\"journal.sqlite\")`, and `server.database()` via `support::leak::stored` (database + `-wal`) for `[access, invite, code]`."
+    },
+    {
+      "module": "TESTB33-001",
+      "depth": "full",
+      "note": "Verified fixed in `tests/test_portable.py` and by AST inspection across all `.py` files in `scripts/`, `tests/`, and repo root: every text `read_text`, `write_text`, `open`, and `fdopen` call specifies `encoding=\"utf-8\"` (note: `tests/test_portable.py::unnamed_encodings` checks `ast.Name` for `open` so it would miss `Path.open` in text mode, though no `.py` file currently uses text-mode `Path.open`)."
+    },
+    {
+      "module": "TESTA34-01",
+      "depth": "full",
+      "note": "Verified fixed in `tests/web.rs:561-637` (`a_member_has_no_rights_of_an_administrator`): exercises every `require_admin` `/web/api/` route as a non-admin member, asserting HTTP 403 `forbidden` and unchanged DB state across `organisations`, `org_memberships`, `invites`, `script_keys`, and `devices`, and verifies an admin cannot create a script key for another user."
+    },
+    {
+      "module": "TESTB34-001",
+      "depth": "full",
+      "note": "Verified fixed in `tests/self_update.rs:254` (`install`) and `tests/exit_s11.rs:193` (`run_install`): both remove `XDG_STATE_HOME` alongside `POSTQUAY_HOME` and `XDG_CONFIG_HOME`, matching `tests/installer.rs:72`, so `install.sh`'s `postquay doctor` invocation uses the disposable `HOME`."
+    },
+    {
+      "module": "TESTB34-002",
+      "depth": "full",
+      "note": "Verified fixed in `tests/lifecycle.rs:29-37` (`command_at`): sets `HOME` to `base`, `POSTQUAY_HOME` to `state`, and `XDG_CONFIG_HOME` to `config(base)` so `service state` and login-unit commands never inspect the developer's real macOS LaunchAgent."
+    },
+    {
+      "module": "CLI34-001",
+      "depth": "full",
+      "note": "Verified fixed in `tests/queue.rs:805-817`: asserts `queue resubmit` on an expired row fails with `queue_expired` and `retryable == false`."
+    },
+    {
+      "module": "C34-OPS-002",
+      "depth": "full",
+      "note": "Verified fixed in `tests/backup.rs:1094-1114` (`an_encrypted_set_round_trips_through_an_external_tool`): asserts restore with a missing/wrong identity returns exit 2, `decryption_failed`, `retryable: false`, and leaves `restored_data` absent."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified test-side fix in `tests/self_update.rs` (`TempHome::drop`, `ServiceGuard::drop`, `stop_any_service`), `tests/exit_s11.rs` (`TempHome::drop`, `ServiceGuard::drop`, `stop_any_service`), and `tests/onboard.rs` (`Computer::drop`): all stop detached replacement daemons and wait on `service.lock` (`try_lock()`) before deleting temp homes."
+    },
+    {
+      "module": "PQ-091",
+      "depth": "full",
+      "note": "Verified test-side fix in `tests/lifecycle.rs:985-1068` (`a_launcher_outlives_its_program`): puts the launcher in `process_group(0)` with `GroupGuard` (`waitid(P_PID, pgid, ..., WEXITED | WNOWAIT)` + `kill(-pgid, SIGKILL)` before `child.wait()`, and `Drop` kills `-pgid` on panic)."
+    },
+    {
+      "module": ".github/workflows/preview.yml",
+      "depth": "full",
+      "note": "Read all 128 lines; identified `python-reference` matrix running `tests/test_deploy.py` on `windows-latest` without `continue-on-error` (TESTB35-001)."
+    },
+    {
+      "module": ".github/workflows/release.yml",
+      "depth": "full",
+      "note": "Read all 215 lines; verified `check` gate, build matrix, signing/key_id/installer generation, rehearsal `try` job, idempotent `publish` checks, and `rotation.json*` preservation."
+    },
+    {
+      "module": ".gitattributes",
+      "depth": "full",
+      "note": "Read all 8 lines; confirmed `*.sh text eol=lf` is missing under `* text=auto` (TESTB35-001)."
+    },
+    {
+      "module": "scripts/verify.py",
+      "depth": "full",
+      "note": "Read all 72 lines; verified command list, `web/dist` drift check, and Linux Secret Service skip notice."
+    },
+    {
+      "module": "scripts/release.py",
+      "depth": "full",
+      "note": "Read all 526 lines; verified deterministic archive construction, canonical JSON, `DEFAULT_LOCAL_SCHEMA_MAX == 20` matching `src/journal.rs::SCHEMA_VERSION`, `render_installer`, `keygen`, and `rotate`."
+    },
+    {
+      "module": "scripts/host_pilot.py",
+      "depth": "full",
+      "note": "Read all 578 lines; verified bounded host `--version`-only invocation, path confinement in `results_path`, atomic `write_results`, and CLI command prompts."
+    },
+    {
+      "module": "scripts/sprint_workflow.py",
+      "depth": "full",
+      "note": "Read all 241 lines; verified UTF-8 I/O and ledger checks."
+    },
+    {
+      "module": "scripts/sync_agent_skills.py",
+      "depth": "full",
+      "note": "Read all 223 lines; verified UTF-8 I/O, deterministic generation, and drift detection."
+    },
+    {
+      "module": "scripts/test_host_pilot.py",
+      "depth": "full",
+      "note": "Read all 482 lines; verified isolated stub binaries, PATH isolation, and assertions."
+    },
+    {
+      "module": "scripts/test_sprint_workflow.py",
+      "depth": "full",
+      "note": "Read all 105 lines; verified isolated temp fixtures and guard tests."
+    },
+    {
+      "module": "scripts/test_sync_agent_skills.py",
+      "depth": "full",
+      "note": "Read all 86 lines; verified isolated temp fixtures and drift/duplicate checks."
+    },
+    {
+      "module": "tests/test_deploy.py",
+      "depth": "full",
+      "note": "Read all 216 lines; identified unguarded Windows `bash -n` and `shellcheck` execution against CRLF-checked-out `deploy/*.sh` (TESTB35-001)."
+    },
+    {
+      "module": "tests/test_installer.py",
+      "depth": "full",
+      "note": "Read all 182 lines; verified POSIX guard, syntax/shellcheck/bashism checks, and refusal tests."
+    },
+    {
+      "module": "tests/test_pipe_install.py",
+      "depth": "full",
+      "note": "Read all 154 lines; verified clean env dict, PTY prompt handling, and tamper refusal."
+    },
+    {
+      "module": "tests/test_portable.py",
+      "depth": "full",
+      "note": "Read all 47 lines; verified AST check for unnamed encodings (`TESTB33-001`)."
+    },
+    {
+      "module": "tests/test_preview.py",
+      "depth": "full",
+      "note": "Read all 81 lines; verified async Textual reference UI tests."
+    },
+    {
+      "module": "tests/test_release.py",
+      "depth": "full",
+      "note": "Read all 367 lines; verified `DownloadSiteTests` workflow extraction tests and `ReleaseScriptTests`."
+    },
+    {
+      "module": "tests/linux_reboot/test_linux_reboot.py",
+      "depth": "full",
+      "note": "Read all 316 lines plus `tests/linux_reboot/README.md`; verified opt-in guard (`POSTQUAY_LINUX_REBOOT=1`) and serial evidence assertions."
+    },
+    {
+      "module": "tests/support/{agent.rs,leak.rs,scratch.rs,skip.rs,terminal.rs}",
+      "depth": "full",
+      "note": "Read all five helper files in full; verified thread-local scratch cleanup, CI secret-service fail-closed gate, WAL-inclusive leak checks, and PTY helper."
+    },
+    {
+      "module": "tests/auth.rs",
+      "depth": "full",
+      "note": "Read all 408 lines; verified exchange/refresh/reuse/logout/script-key/secret-redaction tests."
+    },
+    {
+      "module": "tests/agent_contract.rs",
+      "depth": "full",
+      "note": "Read all 547 lines (and listed all 37 JSON fixtures in `tests/fixtures/agent_contract/`); verified fixture runner, capability block, paging, and unknown-field redaction."
+    },
+    {
+      "module": "tests/agent_wait.rs",
+      "depth": "full",
+      "note": "Read all 426 lines; verified timeout, new_item, channel stop/archive/purge, session revoke, bounds, and concurrent status responsiveness."
+    },
+    {
+      "module": "tests/cli_retention.rs",
+      "depth": "full",
+      "note": "Read all 164 lines."
+    },
+    {
+      "module": "tests/retention_eligibility.rs",
+      "depth": "full",
+      "note": "Read all 190 lines."
+    },
+    {
+      "module": "tests/release_reproduction.rs",
+      "depth": "full",
+      "note": "Read all 291 lines; verified clean server/client drop order and 120s budget."
+    },
+    {
+      "module": "tests/deploy.rs",
+      "depth": "full",
+      "note": "Read all 533 lines; verified template, script, firewall, `--check-config`, and idempotent setup tests."
+    },
+    {
+      "module": "tests/doctor.rs",
+      "depth": "full",
+      "note": "Read all 802 lines; verified read-only journal check, exit codes, schema checks, and redaction markers."
+    },
+    {
+      "module": "tests/guide.rs",
+      "depth": "full",
+      "note": "Read all 741 lines; verified HTML guide, Markdown document, and bundled `skills/*/SKILL.md` command validation against `postquay --help`."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read all 528 lines; verified share-immutability snapshots and cross-checked `build_export` in `src/legacy/cutover.rs`."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read all 712 lines; verified `TESTB34-001` and `PQ-090` guards, crash-recovery phases, rollback, and uninstall."
+    },
+    {
+      "module": "tests/native_macos.rs",
+      "depth": "full",
+      "note": "Read all 1090 lines; verified IPC fallback, plist ownership, session handles, restart recovery, and PTY TUI checks."
+    },
+    {
+      "module": "tests/onboard.rs",
+      "depth": "full",
+      "note": "Read all 812 lines; verified `PQ-090` `Computer::drop`, disposable keyring isolation, multi-org keys, attachments, and leave/rejoin flows."
+    },
+    {
+      "module": "tests/release.rs",
+      "depth": "full",
+      "note": "Read all 1066 lines; verified Rust/OpenSSH signature verification, replay/downgrade, rotation, version truth, and uninstall lock wait."
+    },
+    {
+      "module": "tests/restore_regression.rs",
+      "depth": "full",
+      "note": "Read all 436 lines; verified backup/trim/restore head regression and sequence reuse tests."
+    },
+    {
+      "module": "tests/self_update.rs",
+      "depth": "full",
+      "note": "Read all 1410 lines; verified `TESTB34-001`, `PQ-090`, key rotation, new-key rotation skip, rollback guards, and interrupted update/rollback recovery."
+    },
+    {
+      "module": "tests/tui_retention.rs",
+      "depth": "full",
+      "note": "Read all 560 lines; verified PTY history view, policy form, cancellation, refresh, and content redaction."
+    },
+    {
+      "module": "tests/tui_wake.rs",
+      "depth": "full",
+      "note": "Read all 593 lines; verified wake stage counts, typed disable confirmation, and `NO_COLOR`."
+    },
+    {
+      "module": "tests/lifecycle.rs",
+      "depth": "partial",
+      "note": "Read lines 1-250 and 750-1070; verified `TESTB34-002` `HOME` isolation and `PQ-091` `GroupGuard` process-group cleanup."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "partial",
+      "note": "Read lines 285-335, 395-450, 530-655, 1050-1245; verified `TESTA34-01` against all `require_admin` routes in `src/server/web/api.rs`."
+    },
+    {
+      "module": "tests/installer.rs",
+      "depth": "partial",
+      "note": "Read lines 280-320, 970-1040, 1455-1532 and scanned all test definitions and env setup."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "partial",
+      "note": "Read lines 910-1329; verified transfer cancellation on stop, quota refusal, reauth isolation, disk check, and backup recovery."
+    },
+    {
+      "module": "tests/tui.rs",
+      "depth": "partial",
+      "note": "Read lines 250-310 and 2040-2150; audited env vars, sleeps, and assertions via automated scans."
+    },
+    {
+      "module": "tests/tui_coordination.rs",
+      "depth": "partial",
+      "note": "Read lines 780-980 and audited `dbus-run-session` isolation and sleeps."
+    },
+    {
+      "module": "tests/tui_lifecycle.rs",
+      "depth": "partial",
+      "note": "Read lines 700-942 and audited `dbus-run-session` isolation and sleeps."
+    },
+    {
+      "module": "tests/{attachments.rs,attribution.rs,backup.rs,claims.rs,cli.rs,cli_lifecycle.rs,coordination.rs,credential_store.rs,detach.rs,exit_s07.rs,exit_s08.rs,exit_s09.rs,journal_schema.rs,leave.rs,legacy_adapter.rs,legacy_cutover.rs,legacy_import.rs,legacy_inventory.rs,lifecycle_admin.rs,local_trim.rs,profiles.rs,purge_job.rs,queue.rs,retention_policy.rs,retirement_convergence.rs,service.rs,session.rs,skills.rs,sync.rs,threads.rs,transitions.rs,trim_job.rs,wake.rs}",
+      "depth": "partial",
+      "note": "Targeted reads of flagged sections (including `cli.rs`, `service.rs`, `session.rs`, `journal_schema.rs`, `attachments.rs`, `backup.rs`, `queue.rs`, `skills.rs`, `credential_store.rs`, `exit_s07.rs`, `exit_s08.rs`, `exit_s09.rs`, `leave.rs`, `legacy_adapter.rs`, `local_trim.rs`, `trim_job.rs`, `wake.rs`) plus automated static scans across all 58 non-server Rust test files for env isolation, `dbus-run-session` `--exact` test name matching, hardcoded dates, sleeps, vacuous `if`/`for`/`unwrap_or` assertions, unguarded spawns, and temp-dir leaks."
+    },
+    {
+      "module": "tests/server*.rs and src/ unit tests and docs/audit/bench.py",
+      "depth": "not_read",
+      "note": "Assigned to other passes (8a/8b); inspected specific `src/` functions only when following calls from client/CLI/deploy/release tests (`src/doctor.rs`, `src/service.rs`, `src/supervisor.rs`, `src/self_update.rs`, `src/release.rs`, `src/cli/onboard.rs`, `src/server/config.rs`, `src/server/web/api.rs`, `src/legacy/cutover.rs`, `src/tui.rs`)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static inspection and cross-module code tracing inside `/private/tmp/claude-501/s/619143845653/scratchpad/neon` only (no builds, tests, git, docker, or network commands were run, per review rules).",
+    "Python AST scan across all tracked `.py` files in `scripts/`, `tests/`, and repo root checking `open`, `read_text`, `write_text`, `fdopen`, and `subprocess.run(..., text=True)` encoding arguments.",
+    "Static audit scripts across all 58 non-server `tests/*.rs` files checking: `HOME`/`XDG_*`/`POSTQUAY_HOME`/`BROWSER`/`NO_COLOR` isolation, all 24 `dbus-run-session` `--exact` test names and env setups, hardcoded 2025-2029 dates, sleeps >= 500ms, `if`/`for`/`unwrap_or`/`matches!` assertion patterns, unguarded `.spawn()` calls, and hardcoded `/tmp` paths.",
+    "Cross-check of fenced code blocks and inline `postquay` commands across `README.md`, `deploy/*.md`, `docs/*.md`, `skills/*/SKILL.md`, and `scripts/host_pilot.py` against `src/cli.rs`.",
+    "JSON Schema validation of this report file against `/private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json` using python3."
+  ],
+  "limitations": [
+    "Per review rules, no Rust/Python/web tests, linters, `shellcheck`, `bash -n`, or CI workflows were executed; all findings are derived from static code tracing.",
+    "GitHub-hosted `windows-latest` checkout and runner behavior (`core.autocrlf=true`, preinstalled `shellcheck` and `bash`) was reasoned from `.gitattributes`, `.github/workflows/preview.yml`, `.github/workflows/release.yml`, and `tests/test_deploy.py` rather than executed on Windows.",
+    "Large Rust integration suites (`service.rs`, `tui.rs`, `legacy_*.rs`, `detach.rs`, `sync.rs`, `wake.rs`, `exit_s07..09.rs`) were audited via static pattern scans plus targeted reads of flagged sections rather than line-by-line reading of all 80,918 lines."
+  ],
+  "release_blockers": [
+    "TESTB35-001: Missing `*.sh text eol=lf` in `.gitattributes` and unguarded `bash -n`/`shellcheck` in `tests/test_deploy.py` on Windows will fail the required `python-reference` (`windows-latest`) job in `.github/workflows/preview.yml`, blocking `.github/workflows/release.yml` (`needs: check`) from building or publishing a release."
+  ]
+}

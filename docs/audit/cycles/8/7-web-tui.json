@@ -1,0 +1,334 @@
+{
+ "summary": "Six findings: one P2 and five P3. The web app and its server routes are sound: session handling across tabs, the live feed, paging with deletions, approvals and cookies hold up when traced. What remains there is a header without a height limit and one action without a question. The terminal has the rest: results of changes, unlike reads, are not tied to the channel they were started for, and the fixes of WT7-02 and WT7-03 each leave a path open. All other earlier fixes that were traced are in place.",
+ "findings": [
+  {
+   "id": "WT8-01",
+   "title": "A change that ends after its view was left acts on the channel, selection or view that is open by then (WT4-02 and WT5-06 cover only reads and previews)",
+   "category": "UI/UX, functional correctness",
+   "location": "src/tui.rs: LiveState::awaits (last arm `_ => true`), apply_action (outcome.channel_id block; arms HistoryPolicy, HistoryApply, HistoryTrim, HistoryCancel, Leave, Join, Detach); src/service.rs 17368 (HistoryPolicy result carries the local channel_id)",
+   "evidence": "awaits() checks the target of every read and preview but answers true for every change, and the arms for changes do not check it either. (1) HistoryPolicy stores the returned policy in history_policy and builds the follow-up read from history_target, whatever channel that is now. The follow-up replaces the pending local read of the new channel and is itself dropped by awaits() when the new view is in local scope. preview_history(\"server\") then skips the policy read, because the stored policy has scope \"server\" and is under 30 s old, so it is not stale. (2) HistoryApply writes history_apply_result, which view_history draws under any channel; only opening the view resets it. (3) With the view on Channels, any outcome.channel_id becomes selected_channel, so the selection jumps back. (4) A successful Leave, Join or Detach sets view = Channels from any view. Esc during a running change is an intended path: it says \"Closed · the last action goes on.\"",
+   "reproduction": "A: channel A, Z, S, G, submit a server policy change on a slow server; Esc; Down to channel B; Z; the answer for A arrives. B shows \"Policy server · enabled · older than ...\" of A. S within 30 seconds does not read the policy of B, and G opens the form for B filled with the values and the name of A. B: archive A or change its policy, Esc, Down to B; the answer arrives and A is selected again; X or S, which ask nothing, then stop or start A instead of B.",
+   "root_cause": "Results of changes are not tied to the channel and view they were started from; the target check was written for reads only.",
+   "impact": "The screen shows an automatic deletion policy for a channel that does not have it, or hides the real one. A key without a confirmation can act on another channel than the one just chosen. The server refuses a policy phrase with the wrong name, so a wrong policy is not normally stored.",
+   "recommendation": "Split the result: always show the notice, but update view data, the selection and the view only when the target of the action is the target of the open view (compare channel and profile, or remember the channel ID with the submitted action). Move the selection only for Create and Join, and only when the person has not moved since. Clear history_apply_result with each new preview.",
+   "tradeoffs": "Actions such as HistoryApply and HistoryCancel do not carry their channel today, so it has to be added or kept beside the running action.",
+   "verification": "Test: start HistoryPolicy for c1, Esc, Down, z, apply the result: history_policy stays empty and the local read of c2 is still pending. The same for HistoryApply. A result with channel_id c1 while c2 is selected on Channels leaves c2 selected.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "WT8-02",
+   "title": "Pasting an invitation can still quit the program: the Join view can be open without its field (WT7-02 incomplete)",
+   "category": "UI/UX, reliability",
+   "location": "src/tui.rs: submit_coord_form, arm JoinConfirm (mutation_block branch); apply_action, arms UpdateApply and RollbackApply (`self.coord_form = None`); handle_view_key (Q quits); test a_mutation_block_on_join_confirm_drops_the_invitation",
+   "evidence": "handle_key takes coord_form before it handles a key. When JOIN is confirmed while mutation_block() gives a reason, the branch clears the invitation, sets a notice and returns without restoring a form and without leaving LiveView::Join. The next characters go to handle_view_key, where q quits. Every channel invitation starts with \"postquay://\", which contains q. The existing test asserts coord_form.is_none() here, so it fixes the fault in place. Second path: a finished update or rollback sets coord_form to None whatever form is open. Its own confirmation was already closed when it was submitted, so the line can only close another form.",
+   "reproduction": "A: J, paste an invitation, Enter; when the preview is shown, type JOIN while the local service is not reachable, or while another change runs or is not settled; Enter: a notice appears. Paste the invitation again: the program ends at the q. B: start an update with U and UPDATE, Esc, J, fetch the invitation elsewhere; the update ends and the field disappears; paste: the program ends.",
+   "root_cause": "WT7-02 was fixed for a refused preview and a refused join through join_again(), but not for the other places that remove the field.",
+   "impact": "The program closes in the middle of joining, and the rest of the pasted invitation, a secret, goes to the shell and possibly into its history.",
+   "recommendation": "Keep the JOIN confirmation open with the reason as its error, as the other confirmations do, or call join_again(reason). Remove the two coord_form = None lines. As a safeguard, do not treat letters as commands in the Join view.",
+   "tradeoffs": "Keeping the confirmation keeps the invitation in memory a little longer; Esc still drops it. join_again() avoids that.",
+   "verification": "Change a_mutation_block_on_join_confirm_drops_the_invitation to type \"postquay://q\" afterwards and expect Continue and a filled field. Add a test that an UpdateApply result leaves an open Join form alone.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT8-03",
+   "title": "A read that fails right after a change still hides that the change failed or may have happened (WT7-03 incomplete)",
+   "category": "UI/UX, reliability",
+   "location": "src/tui.rs: apply_action, condition `!(self.change_told && outcome.ok && !action.changes_something())`; test a_change_that_may_have_happened_stays_told_until_a_key",
+   "evidence": "The notice of a change is kept only when the following read succeeds. When that read fails, its message replaces action_notice and action_uncertain is set to false. The test uses only a successful read. A lost server is the usual reason for an uncertain change, and it makes the queued read fail too. reconcile_required stays, but the next local snapshot clears it.",
+   "reproduction": "Confirm LEAVE, a transfer or a proposal answer on a slow server and press R while waiting, which queues a coordination read. The change times out with \"The change may still complete; check before you repeat it.\" The queued read then fails, and only its failure remains on the notice line.",
+   "root_cause": "The exception for reads was limited to outcome.ok.",
+   "impact": "The person is not told that the change may have happened, and loses the operation ID needed to look it up, in exactly the case where it matters.",
+   "recommendation": "Drop outcome.ok from the condition. The views already show a failed read in their own error line (coord_error, history_error, lifecycle_error, update_error); for Receipt, which has none, append the text to the notice.",
+   "tradeoffs": "The notice line shows the older message until the next key.",
+   "verification": "Repeat the existing test with a read outcome of ok:false: the notice stays \"may have happened\" and action_uncertain stays true.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT8-04",
+   "title": "After a departure preview was cancelled or refused, the list of successors is gone while the keys still move in it",
+   "category": "UI/UX",
+   "location": "src/ui.rs: view_departure (preview branch before the list), view_header (coord_error returns false); src/tui.rs: handle_coord_form_key Esc, apply_action CoordinationRead and LeavePreview",
+   "evidence": "view_departure draws the list only when state.departure is None. Esc on the LEAVE form clears only coord_form, and a new coordination read does not clear departure, so the old preview stays. Up and Down still change selection, and Enter previews that unseen choice. A refused preview sets coord_error, for which view_header hides the list under \"Read failed\" until R. The key bar offers \"Successor\", \"Preview\" and \"Re-read\" all the time.",
+   "reproduction": "V, choose a successor, Enter, then Esc on the confirmation in order to choose somebody else. The list does not come back, not even with R. Down and Enter ask about a person who was not visible while choosing.",
+   "root_cause": "The preview replaces the list instead of standing beside it, and closing its confirmation does not end it.",
+   "impact": "Choosing another successor needs Esc and V again, which nothing says. The confirmation names the successor, so nobody hands over unknowingly.",
+   "recommendation": "Clear departure when the LEAVE form is cancelled and when a new coordination read arrives, and show a failed preview above the list instead of in its place.",
+   "tradeoffs": "None of note.",
+   "verification": "Render test: preview, Esc, then the screen contains the list and the mark; the same after a refused preview.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT8-05",
+   "title": "In the web app, many channels or agents push the conversations off the screen",
+   "category": "UI/UX, scalability",
+   "location": "web/src/pages/channels.tsx: ChannelView (grid `md:grid-rows-[auto_1fr]`, the wrapping channel nav and the list of active agents)",
+   "evidence": "From the md width on, the view has a fixed height with an auto row for the header and 1fr for the two panes. The header holds one wrapping link per channel and every active agent as \"name (person)\", without a height limit. The panes scroll (min-h-0, overflow-y-auto), so their row may shrink to nothing. The limits are 200 channels in an organisation and 100 active agents in a channel (src/server/membership.rs). Calculated, not measured: with links of about 125 px and 36 px per row in a 1056 px wide area, about 150 channels need some 680 px, which is the height of a normal laptop window. Agents add to that.",
+   "reproduction": "Join an account to 100 to 200 channels, one for each project folder as `postquay here` makes them, and open Channels at 1280x800. The header fills the window and the list and the conversation have little or no height. A higher browser zoom that is still above the md width needs fewer channels.",
+   "root_cause": "The header was laid out for a few channels and is the only part without its own scrolling.",
+   "impact": "Within the documented limits the main page of the web app cannot be used on a desktop window. Narrow windows only become long, because everything scrolls there.",
+   "recommendation": "Limit the header: give the channel nav a maximum height with its own scrolling, or move it into a list or select beyond some number, and shorten the agents to a count that opens the list. Give the panes a minimum height so that the page scrolls instead.",
+   "tradeoffs": "A nested scrolling area must be reachable by keyboard; its links are.",
+   "verification": "Browser check with 200 channels and 100 agents at 1280x800 and at 200% zoom: both panes keep a usable height and axe finds nothing.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT8-06",
+   "title": "An administrator loses their own rights with one click, and the page goes on as if nothing had happened",
+   "category": "UI/UX, prevention of accidental actions",
+   "location": "web/src/pages/people.tsx: the \"Make a member\" menu item and change(); web/src/main.tsx: People gets no onChanged",
+   "evidence": "The menu protects a person's own row from Turn off and Remove, but not from \"Make a member\", which is sent without a question. The server allows it whenever another active administrator exists (tenancy::patch_member, guard_last_admin). Only another administrator can undo it. People reloads only /people. me.admin comes from /state, which is not read again, so Add person and every menu stay, and each use is refused with \"You are not allowed to do that.\"",
+   "reproduction": "With two administrators: People, Change on your own row, Make a member. Then press Add person and send the form: it is refused, while the button stays until the page is loaded again.",
+   "root_cause": "WT6-14 added questions to keys, passkeys and computers but not to this action, and the page has no way to tell the app that the signed-in person changed.",
+   "impact": "An accidental click takes away administration until somebody else gives it back, with no explanation on the page.",
+   "recommendation": "Ask first when the row is the person's own, and call onChanged after a change to it, as Settings does.",
+   "tradeoffs": "One more step for a rare action.",
+   "verification": "Rendered test: Make a member on the own row opens a dialog and sends nothing; after confirming, /state is read again and Add person disappears.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "A page keeps the token of the sign-in it was loaded with, and both the page and the server refuse to act for another person.",
+  "Message text is rendered as plain text under a strict content policy; no HTML insertion was found.",
+  "Message pages from before and after a deletion are never mixed, and a burst of hints leads to one more reading.",
+  "Late refusals and one-time keys are shown although their dialog was closed.",
+  "Destructive terminal actions name their target, are pinned to an ID and need a visible window."
+ ],
+ "coverage": [
+  {
+   "module": "web/src (pages, components, lib)",
+   "depth": "full",
+   "note": "All source files read. pages.test.tsx and session.test.ts read; the other three test files not read."
+  },
+  {
+   "module": "web/dist",
+   "depth": "skimmed",
+   "note": "Only searched for texts of recent changes. That it matches the source is taken from evidence.md."
+  },
+  {
+   "module": "src/server/web/mod.rs",
+   "depth": "full",
+   "note": "Routes, headers, content policy, cookies, origin and CSRF checks."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "All routes read; its unit tests not read."
+  },
+  {
+   "module": "src/server/web/sessions.rs",
+   "depth": "partial",
+   "note": "All product code read; its unit tests not read."
+  },
+  {
+   "module": "src/server/web/passwords.rs, passkeys.rs",
+   "depth": "not_read",
+   "note": "Only their callers were followed; they belong to the server security pass."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "State, keys, forms, results, workers and the main loop read in full. The parsers of server answers were read in part, and only the tests that matter for the fixes below."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "partial",
+   "note": "Live view, all views except the binding rows of Wake, windows and forms. The offline preview and the rendering tests were not read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the commands, result shapes and time limits behind the terminal actions."
+  },
+  {
+   "module": "src/server/tenancy.rs, sync.rs, people.rs",
+   "depth": "partial",
+   "note": "Role changes, message pages and link rules as the web app uses them."
+  },
+  {
+   "module": "docs/guide",
+   "depth": "partial",
+   "note": "The sections about the web app and the terminal were compared with the code. No contradiction that matters was found."
+  },
+  {
+   "module": "docs/hld/17-keys-and-web-app.md",
+   "depth": "full",
+   "note": "Compared with the web code."
+  },
+  {
+   "module": "WT-01",
+   "depth": "full",
+   "note": "block_for covers every change, update and rollback; submit_action asks it for keys and for follow-ups."
+  },
+  {
+   "module": "WT-02",
+   "depth": "full",
+   "note": "/state returns the saved address and address_is_set."
+  },
+  {
+   "module": "WT-03",
+   "depth": "full",
+   "note": "Start, stop and bind carry the profile of the selected channel."
+  },
+  {
+   "module": "WT-04",
+   "depth": "full",
+   "note": "The departure reads the members and maps the first line to no successor. See WT8-04 for what happens after a cancelled preview."
+  },
+  {
+   "module": "WT-05",
+   "depth": "full",
+   "note": "Threads that began earlier are read on their own, once."
+  },
+  {
+   "module": "WT-06",
+   "depth": "partial",
+   "note": "The web feed checked: place per account, own task, hidden channels remembered. The pool of readers was not read."
+  },
+  {
+   "module": "WT-07",
+   "depth": "full",
+   "note": "The roster takes every key."
+  },
+  {
+   "module": "WT-08",
+   "depth": "full",
+   "note": "Two rows for each channel; the selected one stays visible."
+  },
+  {
+   "module": "WT-09",
+   "depth": "full",
+   "note": "Windows are sized after wrapping."
+  },
+  {
+   "module": "WT-10",
+   "depth": "full",
+   "note": "Setup clears its problem with each step; dialogs clear theirs."
+  },
+  {
+   "module": "WT-11",
+   "depth": "full",
+   "note": "Live only after the connection opens; headings and dialog descriptions are there."
+  },
+  {
+   "module": "WT-12",
+   "depth": "partial",
+   "note": "The two headers are set in routes/uploads.rs; the escaping of the name was not read."
+  },
+  {
+   "module": "WT-13",
+   "depth": "full",
+   "note": "The footer says what F and T do; Enter opens the details."
+  },
+  {
+   "module": "WT5-07",
+   "depth": "full",
+   "note": "The confirmation names the recipient and the numbers of questions and duties."
+  },
+  {
+   "module": "WT6-01",
+   "depth": "full",
+   "note": "Time-outs carry may_have_happened and the terminal marks them uncertain. WT8-03 is the part that remains."
+  },
+  {
+   "module": "WT6-10",
+   "depth": "full",
+   "note": "Join and its preview use the local channel ID. Other results still move the selection: WT8-01."
+  },
+  {
+   "module": "WT6-14",
+   "depth": "full",
+   "note": "Keys, passkeys and computers ask first. One action without a question remains: WT8-06."
+  },
+  {
+   "module": "WT6-15",
+   "depth": "full",
+   "note": "A hidden page closes its connection and opens it again when shown."
+  },
+  {
+   "module": "WT7-01",
+   "depth": "full",
+   "note": "A preview is accepted only for the pending transfer or the pending successor. The test can fail."
+  },
+  {
+   "module": "WT7-02",
+   "depth": "full",
+   "note": "Fixed for a refused preview and a refused join. Incomplete: WT8-02."
+  },
+  {
+   "module": "WT7-03",
+   "depth": "full",
+   "note": "Fixed when the later read succeeds. Incomplete: WT8-03."
+  },
+  {
+   "module": "WT7-04",
+   "depth": "full",
+   "note": "A local policy is sent with the channel ID."
+  },
+  {
+   "module": "WT7-05",
+   "depth": "full",
+   "note": "A hidden channel returns after it was seen gone or detached."
+  },
+  {
+   "module": "WT7-06",
+   "depth": "full",
+   "note": "The state goes back to Connecting when the page is hidden; the test checks it."
+  },
+  {
+   "module": "WT7-07",
+   "depth": "full",
+   "note": "keys.late is shown outside the dialog, with the name of the action."
+  },
+  {
+   "module": "WT7-08",
+   "depth": "full",
+   "note": "The new key opens its dialog again."
+  },
+  {
+   "module": "WT7-09",
+   "depth": "full",
+   "note": "changes_the_server has no default arm."
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "full",
+   "note": "A changed or reset password revokes unused links that connect a computer."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with shell commands only.",
+  "Traced each finding from the key or click to the state change and looked for guards elsewhere.",
+  "Parsed this report as JSON and checked its fields and values against schema.json."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, no browser, no terminal and no screenshots, as the brief requires. No finding was reproduced in a running program.",
+  "The size of the header in WT8-05 is calculated from the styles, not measured.",
+  "That a regression test fails without its fix was judged by reading only.",
+  "Contrast, screen readers and real passkeys were not tried; the results in evidence.md were not repeated."
+ ],
+ "release_blockers": []
+}

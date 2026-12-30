@@ -6,6 +6,8 @@
 **Decision:** conditional (see [RELEASE_DECISION.md](RELEASE_DECISION.md))
 **Shipping:** false · **Tag:** none · **Publish:** none · **Deploy:** none
 
+**Since this record:** the server schema is now 31 and the local journal schema 22 (see [system.md](../system.md)). The numbers below are those of the candidate that was checked on the date above.
+
 This record consolidates the support matrix, residual risks, upgrade notes, migration gate and release verification checklist. It is an evidence record, not a shipping claim. No tag was created, no release was uploaded, no infrastructure was deployed and no real release host was contacted (S11-O3). The decision record is kept separate from shipping.
 
 The user-facing guide is [docs/guide/index.html](../guide/index.html). It is one self-contained offline HTML file with inline CSS, no scripts, no remote fonts, images or resource loads, and a table of contents; it is readable in a browser and printable.
@@ -20,12 +22,12 @@ The user-facing guide is [docs/guide/index.html](../guide/index.html). It is one
 | macOS Apple Silicon, macOS 12+ | `postquay-0.1.0-aarch64-apple-darwin.tar.gz` | POSIX `sh` | yes | yes | yes | yes | **pending** F-065 CI |
 | Windows x64 and arm64 | not built | not provided | not provided | not provided | not provided | not provided | **deferred** by S11-O1 |
 
-Linux x86-64 is built and tested natively here. Linux arm64 and macOS archives use the same reproducible `scripts/release.py` path with those targets; native macOS evidence comes from F-065's `macos-native` CI job (`macos-13` and `macos-14`) and remains pending until the operator runs it (S11-O4). The F-065 plan named a `tests/macos_drill.rs`; the job instead runs `native_macos`, `release`, `installer`, `self_update` and `exit_s11`, as `docs/native-macos.md` records. Windows native support is deferred by S11-O1 and is never presented as a supported target; the portable code still compiles for the Windows target and strict cross-Clippy is green. There is no deb or rpm package: the client is per-user and self-updating.
+Linux x86-64 is built and tested natively here. Linux arm64 and macOS archives use the same reproducible `scripts/release.py` path with those targets; native macOS evidence comes from F-065's `macos-native` CI job (`macos-15-intel` and `macos-15`) and remains pending until the operator runs it (S11-O4). The F-065 plan named a `tests/macos_drill.rs`; the job instead runs `native_macos`, `release`, `installer`, `self_update` and `exit_s11`, as `docs/native-macos.md` records. Windows native support is deferred by S11-O1 and is never presented as a supported target; the portable code still compiles for the Windows target and strict cross-Clippy is green. There is no deb or rpm package: the client is per-user and self-updating.
 
 ## Residual risks
 
 - macOS CI has not run yet; native macOS install, update, rollback and terminal acceptance remain pending (S11-O4).
-- Apple signing and notarisation are not done. The archives are not notarised, and Gatekeeper policy on a real Mac is unverified (S11-O3).
+- Apple signing and notarisation are not used, by operator decision on 2026-12-26: installs go through `curl`, which macOS does not quarantine. An archive downloaded in a browser may show a Gatekeeper warning. See [publishing](../publishing.md).
 - The production signing key ceremony, stable HTTPS URL and DNS ownership are not done. `get.postquay.dev` has no verified ownership or live installer in this project; do not run scripts from that address (S11-O3).
 - No real release host was contacted. The installer and updater were exercised against local `file://` mirrors with test keys generated inside temporary directories.
 - No live DigitalOcean pilot: TLS chain and expiry, private listeners, a forced restart, a Caddy restart, a real WebSocket reconnect and catch-up, a replacement-host restore and the full-disk guard are operator-only (S5-O1).
@@ -56,7 +58,7 @@ Linux x86-64 is built and tested natively here. Linux arm64 and macOS archives u
 - **Local journal schema:** 19. The committed local migrations stay byte-identical.
 - F-060 adds no migration. No server migration and no local migration are performed by this story (S11-R2).
 - `tests/journal_schema.rs` proves the local journal stays at 19, the update state adds no journal table and a schema-1 fixture upgrades to 19 across restarts. The server migration tests prove schema 015.
-- A release manifest carries `local_schema_min`, `local_schema_max` and `protocol_major`; the installer and updater refuse an incompatible release before activation.
+- A release manifest carries `local_schema_min`, `local_schema_max` and `protocol_major`. The updater refuses an incompatible release before activation. The installer does not compare them: after `--allow-downgrade` an older program may refuse a newer journal (`schema_newer`) until a newer release is installed again.
 - The migration gate is a release precondition: a manifest that requires a newer schema must be accompanied by the matching snapshot and migration evidence.
 
 ## Release verification checklist
@@ -128,7 +130,7 @@ Commands:
 cargo test --locked --test exit_s09
 ```
 
-The drill starts one real `postquay serve`, a synthetic in-process OIDC issuer and two disposable homes (`requester` and `handler`) in one synthetic organisation and channel. It installs the bundled skill project-locally for each of the five documented host profiles, runs fixed POSIX shell drivers through the approved session path, asks and answers a question, completes a consented handover to the second agent, runs the four refusals and records the wake mode. It launches no real coding host and spends no model credits (S9-O1). It runs only inside a disposable Secret Service on Linux (S11-R6).
+The drill starts one real `postquay serve`, two disposable homes (`requester` and `handler`) in one synthetic organisation and channel. It installs the bundled skill project-locally for each of the five documented host profiles, runs fixed POSIX shell drivers through the approved session path, asks and answers a question, completes a consented handover to the second agent, runs the four refusals and records the wake mode. It launches no real coding host and spends no model credits (S9-O1). It runs only inside a disposable Secret Service on Linux (S11-R6).
 
 Latest local result: 1 passed, 0 failed; the inner test finished in 6.28 s (6.88 s wall including the disposable-session re-exec). No daemon survived the test.
 
@@ -140,7 +142,7 @@ Commands:
 cargo test --locked --test exit_s08
 ```
 
-The drill starts one real `postquay serve`, the synthetic OIDC issuer and two disposable homes (`desk` and `laptop`) in one channel holding old resolved threads, a recent open thread and new work. The laptop trims its local cache while offline; the desk trims the server with a fresh sign-in, preview ticket and `TRIM` phrase. A pre-trim backup is restored with the exported deletion log, and the returning laptop clears retired bodies, holds its queued reply as `thread_retired` and delivers a legitimate new message exactly once. Time moves only through a stopped server's SQLite fixture.
+The drill starts one real `postquay serve`, two disposable homes (`desk` and `laptop`) in one channel holding old resolved threads, a recent open thread and new work. The laptop trims its local cache while offline; the desk trims the server with a person's approval, preview ticket and `TRIM` phrase. A pre-trim backup is restored with the exported deletion log, and the returning laptop clears retired bodies, holds its queued reply as `thread_retired` and delivers a legitimate new message exactly once. Time moves only through a stopped server's SQLite fixture.
 
 Latest local result: 1 passed, 0 failed; the inner test finished in 4.75 s (5.14 s wall). No daemon survived the test.
 
@@ -182,10 +184,10 @@ No message body, subject, attachment name, token, key, header or local path is r
 | S5-O1: live DigitalOcean pilot, TLS chain and expiry, private listeners, forced restart, Caddy restart, real WebSocket reconnect and catch-up, replacement-host restore, full-disk guard | Operator | external; no live Droplet contacted |
 | S9-O1: live Codex, Claude Code, Antigravity, OpenCode and OMP runs; no model credits spent | Operator | external; Antigravity and OMP binaries absent |
 | S10-O1: real Desktop/comms layout; the assumed v1 protocol may mismatch the real share | Operator | external; real share never read by tests |
-| S11-O3: production key ceremony, Apple signing and notarisation, stable HTTPS URL and DNS ownership | Operator | external; `get.postquay.dev` unverified |
+| S11-O3: production key ceremony, stable HTTPS URL and DNS ownership | Operator | external; `get.postquay.dev` unverified |
 | S11-O4: native macOS CI evidence | Operator/CI | pending until the `macos-native` job runs |
 | S11-O1: Windows x64/arm64 native support | Operator/F-065 | deferred |
 
 ## Release decision boundary
 
-This candidate record does not create a tag, upload a release, deploy infrastructure, change DNS or contact a real release host. The separate [RELEASE_DECISION.md](RELEASE_DECISION.md) records `decision: conditional`, `shipping:false`, `tag:none`, `publish:none`, `deploy:none` and version `0.1.0`. The operator decides shipping after the macOS CI run, key ceremony, URL/DNS ownership and notarisation are recorded.
+This candidate record does not create a tag, upload a release, deploy infrastructure, change DNS or contact a real release host. The separate [RELEASE_DECISION.md](RELEASE_DECISION.md) records `decision: conditional`, `shipping:false`, `tag:none`, `publish:none`, `deploy:none` and version `0.1.0`. The operator decides shipping after the macOS CI run, key ceremony and URL ownership are recorded.

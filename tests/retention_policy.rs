@@ -1,6 +1,6 @@
 //! F-048 standing retention policy on the real `postquay serve` binary.
 //!
-//! Synthetic accounts, devices, an in-process OIDC issuer and a disposable
+//! Synthetic accounts, devices, one-use invites and a disposable
 //! temporary database only. Time moves only through a stopped server's SQLite
 //! fixture (S7-R11, S8-R11). No real identity provider, channel, message,
 //! backup or credential is contacted.
@@ -8,52 +8,40 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, get, invite, post, post_once, private_tempdir,
+    wait_until_ready,
 };
 use uuid::Uuid;
 
 const ORG: &str = "77777777-7777-4777-8777-777777777777";
 const ORG_TWO: &str = "78787878-7878-4878-8878-787878787878";
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [
         OrganisationSeed {
             id: ORG,
             name: "Synthetic",
-            bootstrap_subject: "subject-a",
+            admin: "subject-a",
         },
         OrganisationSeed {
             id: ORG_TWO,
             name: "Other",
-            bootstrap_subject: "subject-e",
+            admin: "subject-e",
         },
     ];
-    let text = config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds);
+    let text = config_text(directory.path(), "127.0.0.1:0", &seeds);
     std::fs::write(&config, text).expect("write config");
     let server = TestServer::start(&config, directory);
     wait_until_ready(server.address);
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-    organisation: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str, organisation: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": organisation,
-        "device": {"hostname_label": hostname, "platform": "linux"},
+        "invite": invite(server.address, subject, organisation),"device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -74,11 +62,11 @@ fn account(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        &json!({"role": "member", "kind": "human", "name": subject}),
         Some(admin_token),
     );
     assert_eq!(status, 201, "add member failed: {body}");
@@ -98,16 +86,14 @@ fn create_channel(server: &TestServer, token: &str, name: &str, agent: &str) -> 
 #[allow(clippy::too_many_arguments)]
 fn join(
     server: &TestServer,
-    issuer: &TestIssuer,
     admin_token: &str,
     channel_id: &str,
     subject: &str,
     agent_name: &str,
-    nonce: &str,
     hostname: &str,
 ) -> (String, String, String) {
-    add_member(server, issuer, admin_token, subject);
-    let value = exchange(server, issuer, subject, nonce, hostname, ORG);
+    add_member(server, admin_token, subject);
+    let value = exchange(server, subject, hostname, ORG);
     let token = access(&value);
     let account_id = account(&value);
     let (status, invitation) = post(
@@ -173,8 +159,7 @@ fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) ->
     let (status, _stderr, directory) = server.stop_keep_directory();
     assert_eq!(status.and_then(|status| status.code()), Some(0));
     {
-        let connection =
-            rusqlite::Connection::open(directory.path().join("server.sqlite3")).expect("database");
+        let connection = support::server::open_db(directory.path().join("server.sqlite3"));
         edit(&connection);
     }
     let config = directory.path().join("server.toml");
@@ -204,11 +189,9 @@ fn resolved_thread(server: &TestServer, token: &str, channel_id: &str, session: 
 
 #[test]
 fn a_server_policy_defaults_off_and_needs_admin_a_fresh_sign_in_and_the_phrase() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start();
+    let admin = exchange(&server, "subject-a", "admin-host", ORG);
     let admin_token = access(&admin);
-    let admin_account = account(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
     let channel_id = channel["channel_id"]
         .as_str()
@@ -225,12 +208,12 @@ fn a_server_policy_defaults_off_and_needs_admin_a_fresh_sign_in_and_the_phrase()
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["enabled"].as_bool(), Some(false));
     assert_eq!(body["scope"].as_str(), Some("server"));
-    assert_eq!(body["min_age_seconds"].as_i64(), Some(2_592_000));
+    assert_eq!(body["min_age_seconds"].as_i64(), Some(7_776_000));
     assert_eq!(body["max_batch_threads"].as_i64(), Some(100));
     assert_eq!(body["max_batch_bytes"].as_i64(), Some(536_870_912));
     assert_eq!(body["interval_seconds"].as_i64(), Some(604_800));
     assert_eq!(body["estimate"]["threads"].as_i64(), Some(0));
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let previews: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM retention_previews WHERE channel_id = ?1",
@@ -277,12 +260,10 @@ fn a_server_policy_defaults_off_and_needs_admin_a_fresh_sign_in_and_the_phrase()
     // A member who is not a channel admin is refused.
     let (member_token, _, _) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-b",
         "helper",
-        "nonce-b",
         "member-host",
     );
     let (status, body) = policy(
@@ -300,14 +281,7 @@ fn a_server_policy_defaults_off_and_needs_admin_a_fresh_sign_in_and_the_phrase()
     assert_eq!(body["error"]["code"].as_str(), Some("forbidden"));
 
     // Another organisation sees the uniform 404.
-    let other = exchange(
-        &server,
-        &issuer,
-        "subject-e",
-        "nonce-e",
-        "other-host",
-        ORG_TWO,
-    );
+    let other = exchange(&server, "subject-e", "other-host", ORG_TWO);
     let (status, body) = policy(
         &server,
         &access(&other),
@@ -362,7 +336,7 @@ fn a_server_policy_defaults_off_and_needs_admin_a_fresh_sign_in_and_the_phrase()
     assert_eq!(status, 200, "{replay}");
     assert_eq!(replay["replayed"].as_bool(), Some(true));
 
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let audits: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM retention_audit
@@ -409,38 +383,28 @@ fn a_server_policy_defaults_off_and_needs_admin_a_fresh_sign_in_and_the_phrase()
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["enabled"].as_bool(), Some(false));
 
-    // A grant needs a sign-in inside the 600 s window, not just a live token.
-    let account_id = admin_account.clone();
-    let server = restart_with(server, move |connection| {
-        connection
-            .execute(
-                "UPDATE refresh_credentials SET authenticated_at = '2020-01-01T00:00:00Z'
-                 WHERE account_id = ?1",
-                rusqlite::params![account_id],
-            )
-            .expect("stale sign-in");
-    });
-    let (status, body) = policy(
-        &server,
-        &admin_token,
-        &channel_id,
+    // A standing grant deletes later without anyone present, so it needs an
+    // approval of its own.
+    let (status, body) = post_once(
+        server.address,
+        &format!("/v1/admin/channels/{channel_id}/retention/policy"),
         &json!({
             "operation_id": Uuid::new_v4().to_string(),
             "action": "grant",
             "min_age_seconds": 86_400,
             "confirm": phrase,
         }),
+        Some(&admin_token),
     );
-    assert_eq!(status, 401, "{body}");
-    assert_eq!(body["error"]["code"].as_str(), Some("reauth_required"));
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"].as_str(), Some("approval_required"));
     let _ = server.stop_gracefully();
 }
 
 #[test]
 fn a_due_policy_pauses_on_volume_and_runs_once_after_missed_slots() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start();
+    let admin = exchange(&server, "subject-a", "admin-host", ORG);
     let admin_token = access(&admin);
     let admin_account = account(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
@@ -526,7 +490,7 @@ fn a_due_policy_pauses_on_volume_and_runs_once_after_missed_slots() {
     };
     assert_eq!(body["pause_reason"].as_str(), Some("volume_exceeded"));
     assert_eq!(body["last_outcome"].as_str(), Some("paused"));
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let jobs: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM trim_jobs WHERE channel_id = ?1",
@@ -588,7 +552,7 @@ fn a_due_policy_pauses_on_volume_and_runs_once_after_missed_slots() {
     assert_eq!(body["pause_reason"], Value::Null);
     assert_eq!(body["last_outcome"].as_str(), Some("completed"));
     assert_eq!(body["last_report"]["retired_threads"].as_i64(), Some(2));
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let jobs: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM trim_jobs WHERE channel_id = ?1 AND source = 'policy'",
@@ -613,7 +577,20 @@ fn a_due_policy_pauses_on_volume_and_runs_once_after_missed_slots() {
             |row| row.get(0),
         )
         .expect("next due");
-    assert!(next_due.as_str() > "2020-01-01T00:00:00Z");
+    // From now, not from the slot that was missed.
+    let (ahead, interval): (i64, i64) = connection
+        .query_row(
+            "SELECT CAST(strftime('%s', next_due_at) AS INTEGER) - CAST(strftime('%s', 'now') AS INTEGER),
+                    interval_seconds
+             FROM retention_policies WHERE channel_id = ?1",
+            rusqlite::params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("time to the next run");
+    assert!(
+        ahead > interval - 300 && ahead <= interval,
+        "{next_due}: {ahead} of {interval} seconds"
+    );
     drop(connection);
 
     // An expired grant pauses visibly and creates no further job.
@@ -643,7 +620,7 @@ fn a_due_policy_pauses_on_volume_and_runs_once_after_missed_slots() {
     };
     assert_eq!(body["pause_reason"].as_str(), Some("grant_expired"));
     assert_eq!(body["last_outcome"].as_str(), Some("paused"));
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let jobs: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM trim_jobs
@@ -671,9 +648,8 @@ fn a_due_policy_pauses_on_volume_and_runs_once_after_missed_slots() {
 /// administrator resumes the policy with the new grantor (S8-R4).
 #[test]
 fn an_update_is_refused_when_the_grantor_is_revoked_and_a_new_grant_resumes() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start();
+    let admin = exchange(&server, "subject-a", "admin-host", ORG);
     let admin_token = access(&admin);
     let admin_account = account(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
@@ -702,8 +678,8 @@ fn an_update_is_refused_when_the_grantor_is_revoked_and_a_new_grant_resumes() {
 
     // A second human member joins the organisation, then a stopped-server
     // fixture removes the first administrator's roles and promotes the second.
-    add_member(&server, &issuer, &admin_token, "subject-b");
-    let second = exchange(&server, &issuer, "subject-b", "nonce-b", "second-host", ORG);
+    add_member(&server, &admin_token, "subject-b");
+    let second = exchange(&server, "subject-b", "second-host", ORG);
     let second_token = access(&second);
     let second_account = account(&second);
     let first_account = admin_account.clone();
@@ -749,7 +725,7 @@ fn an_update_is_refused_when_the_grantor_is_revoked_and_a_new_grant_resumes() {
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["error"]["code"].as_str(), Some("retention_blocked"));
     assert_eq!(body["reason"].as_str(), Some("operator_revoked"));
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let (grantor, threads): (String, i64) = connection
         .query_row(
             "SELECT granted_by_account_id, max_batch_threads
@@ -797,7 +773,7 @@ fn an_update_is_refused_when_the_grantor_is_revoked_and_a_new_grant_resumes() {
         body["granted_by_account_id"].as_str(),
         Some(second_account.as_str())
     );
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let grantor: String = connection
         .query_row(
             "SELECT granted_by_account_id FROM retention_policies WHERE channel_id = ?1",

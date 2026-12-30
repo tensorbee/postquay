@@ -1,13 +1,14 @@
 //! F-060 guide drift and self-containment test.
 //!
-//! The offline guide at `docs/guide/index.html` must stay honest about the
-//! shipped CLI. Every command in a `<code class="cmd">` or `<pre class="cmd">`
+//! The offline guide at `docs/guide/index.html` and the operator reference at
+//! `docs/guide/operator-reference.html` must stay honest about the shipped CLI.
+//! Every command in a `<code class="cmd">` or `<pre class="cmd">`
 //! block is matched against `postquay --help`: the full literal verb path and
 //! every flag must exist. A command that names a verb or flag the binary does
 //! not accept fails this test, so a guide edit and a CLI edit cannot drift.
 //!
 //! The test also proves the guide is self-contained: no script, no external
-//! stylesheet, font, image or `url(http...)`, no `@import`, and no Windows
+//! stylesheet, font, linked image or `url(http...)`, no `@import`, and no Windows
 //! command (S11-O1). Relative links to repository documents are allowed.
 //!
 //! It runs on every host that can build the client. The `sh -n` installer check
@@ -22,15 +23,17 @@ use std::process::Command;
 struct Signature {
     path: Vec<String>,
     flags: BTreeSet<String>,
+    /// Whether a word may follow the path.
+    argument: bool,
     raw: String,
 }
 
-fn guide_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/guide/index.html")
-}
+const GUIDES: [&str; 2] = ["index.html", "operator-reference.html"];
 
-fn read_guide() -> String {
-    let path = guide_path();
+fn read_guide(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("docs/guide")
+        .join(name);
     fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("the F-060 guide must exist at {}: {error}", path.display()))
 }
@@ -61,6 +64,7 @@ fn parse_signature(text: &str) -> Signature {
     let mut path = Vec::new();
     let mut flags = BTreeSet::new();
     let mut building_path = true;
+    let mut argument = false;
     if let Some(first) = text.split_whitespace().next() {
         let first = first.trim_matches(|c: char| {
             c == '('
@@ -88,7 +92,9 @@ fn parse_signature(text: &str) -> Signature {
                 || c == ';'
         });
         if trimmed.starts_with('-') {
-            flags.insert(trimmed.to_owned());
+            // `--one|--two` names two of them.
+            let named = trimmed.split('|').filter(|flag| flag.starts_with('-'));
+            flags.extend(named.map(str::to_owned));
             building_path = false;
             continue;
         }
@@ -99,10 +105,12 @@ fn parse_signature(text: &str) -> Signature {
             || token.contains(')')
             || token.contains('>')
         {
+            argument |= building_path;
             building_path = false;
             continue;
         }
         if is_uppercase_placeholder(token) {
+            argument |= building_path;
             building_path = false;
             continue;
         }
@@ -116,12 +124,14 @@ fn parse_signature(text: &str) -> Signature {
         if building_path && token.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
             path.push(token.to_owned());
         } else {
+            argument |= building_path;
             building_path = false;
         }
     }
     Signature {
         path,
         flags,
+        argument,
         raw: text.to_owned(),
     }
 }
@@ -154,7 +164,10 @@ fn signatures(help: &str) -> Vec<Signature> {
                     break;
                 }
             }
-            result.push(parse_signature(&text));
+            // `postquay agent <command>` would accept any made-up command.
+            if !text.contains("<command>") {
+                result.push(parse_signature(&text));
+            }
             index = next;
         } else {
             index += 1;
@@ -231,11 +244,20 @@ fn block_contents(html: &str, tag: &str) -> Vec<String> {
         let end = tag_end + end;
         if attributes.contains("class=\"cmd\"") || attributes.contains("class='cmd'") {
             let raw = &html[tag_end..end];
-            blocks.push(strip_tags(&decode_entities(raw)));
+            blocks.push(decode_entities(&strip_tags(raw)));
         }
         search = end + close.len();
     }
     blocks
+}
+
+#[test]
+fn a_redirect_does_not_hide_the_commands_after_it() {
+    let html = "<pre class=\"cmd\"><b>one</b> --json &lt; one.json\ntwo --json</pre>";
+    assert_eq!(
+        block_contents(html, "pre"),
+        ["one --json < one.json\ntwo --json"]
+    );
 }
 
 fn shell_tokens(line: &str) -> Vec<String> {
@@ -292,16 +314,12 @@ fn command_lines(html: &str) -> Vec<String> {
                 continue;
             }
             let line = line.strip_prefix("$ ").unwrap_or(line);
-            if let Some(prefix) = joined.strip_suffix('\\') {
-                joined = format!("{prefix} {}", line.trim_start());
-            } else if line.ends_with('\\') {
-                joined = line.to_owned();
-            } else if !joined.is_empty() {
-                joined.push(' ');
-                joined.push_str(line);
+            joined = match joined.strip_suffix('\\') {
+                Some(before) => format!("{before} {line}"),
+                None => line.to_owned(),
+            };
+            if !joined.ends_with('\\') {
                 lines.push(std::mem::take(&mut joined));
-            } else {
-                lines.push(line.to_owned());
             }
         }
         if !joined.is_empty() {
@@ -311,12 +329,49 @@ fn command_lines(html: &str) -> Vec<String> {
     lines
 }
 
+/// Whether the help shows `--json` outside brackets, so it cannot be left out.
+fn needs_json(signature: &Signature) -> bool {
+    let mut depth = 0;
+    signature.raw.split_whitespace().any(|word| {
+        let outside = depth == 0;
+        depth += word.matches(['[', '(']).count();
+        depth -= word.matches([']', ')']).count().min(depth);
+        outside && word == "--json"
+    })
+}
+
+/// `[--a|--b VALUE]...` as one command that gives all of them, and the first of
+/// `one|two`.
+fn without_choices(code: &str) -> String {
+    let code = code
+        .replace("|--", " --")
+        .replace(['[', ']', '(', ')'], " ");
+    let words = code.split_whitespace().filter(|word| *word != "...");
+    let words = words.map(|word| word.split('|').next().unwrap_or(word));
+    words.collect::<Vec<_>>().join(" ")
+}
+
 fn command_paths(html: &str, help: &str) -> Vec<Vec<String>> {
     let sigs = signatures(help);
     let mut matched = Vec::new();
     for line in command_lines(html) {
-        let tokens = shell_tokens(&line);
-        if tokens.first().map(String::as_str) != Some("postquay") {
+        let mut tokens = shell_tokens(&line);
+        // `runuser -u NAME -- postquay ...` runs it as another account.
+        if tokens.first().is_some_and(|word| word == "runuser")
+            && let Some(end) = tokens.iter().position(|word| word == "--")
+        {
+            tokens.drain(..=end);
+        }
+        // `NAME=value` in front sets a variable for this command.
+        let variables = tokens.iter().take_while(|word| {
+            word.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+            })
+        });
+        let variables = variables.count();
+        tokens.drain(..variables);
+        let program = tokens.first().and_then(|word| word.rsplit('/').next());
+        if program != Some("postquay") {
             continue;
         }
         let args: Vec<String> = tokens.into_iter().skip(1).collect();
@@ -342,11 +397,15 @@ fn command_paths(html: &str, help: &str) -> Vec<Vec<String>> {
                 .iter()
                 .zip(head.iter())
                 .all(|(expected, actual)| expected == actual);
-            if !path_matches {
+            let word = head.get(signature.path.len()).is_some_and(|next| {
+                next.chars().all(|c| c.is_ascii_lowercase() || c == '-') && !next.starts_with('-')
+            });
+            if !path_matches || (word && !signature.argument) {
                 continue;
             }
             prefix_seen = true;
             if flags.is_subset(&signature.flags)
+                && (flags.contains("--json") || !needs_json(signature))
                 && best.is_none_or(|current| signature.path.len() > current.path.len())
             {
                 best = Some(signature);
@@ -357,7 +416,7 @@ fn command_paths(html: &str, help: &str) -> Vec<Vec<String>> {
             Some(signature) => matched.push(signature.path.clone()),
             None if prefix_seen => {
                 panic!(
-                    "guide command `{line}` uses an unknown flag; known flags are {:?}",
+                    "guide command `{line}` uses an unknown flag or lacks --json; known flags are {:?}",
                     sigs.iter()
                         .filter(|signature| signature
                             .path
@@ -391,7 +450,14 @@ fn assert_no_external_resources(html: &str) {
         !lower.contains("@font-face"),
         "the guide must not embed an external font"
     );
-    assert!(!lower.contains("<img"), "the guide must not contain images");
+    // Screenshots are inside the file, so it still works offline.
+    for image in lower.split("<img").skip(1) {
+        let tag = image.split('>').next().unwrap_or_default();
+        assert!(
+            tag.contains("src=\"data:image/webp;base64,") && tag.contains("alt=\""),
+            "every guide picture must be embedded and described"
+        );
+    }
     // Every href/src that appears must be relative, a fragment, or a data URI
     // that cannot be a remote load.
     for attribute in ["href=", "src="] {
@@ -417,6 +483,15 @@ fn assert_no_external_resources(html: &str) {
             search = value_end + 1;
         }
     }
+    // Picture bytes are not words: "pwsh" can turn up in them by chance.
+    let words: String = lower
+        .split("base64,")
+        .enumerate()
+        .map(|(index, part)| match (index, part.find('"')) {
+            (0, _) | (_, None) => part,
+            (_, Some(end)) => &part[end..],
+        })
+        .collect();
     for term in [
         "install.ps1",
         "powershell",
@@ -431,37 +506,67 @@ fn assert_no_external_resources(html: &str) {
         "system32",
     ] {
         assert!(
-            !lower.contains(term),
+            !words.contains(term),
             "the guide must not contain a Windows command term: {term}"
         );
     }
 }
 
 #[test]
-fn guide_commands_match_the_real_cli_and_the_file_is_self_contained() {
-    let html = read_guide();
-    assert!(
-        html.to_ascii_lowercase().contains("<!doctype html>"),
-        "the guide must be a complete HTML document"
-    );
-    assert!(
-        html.contains("@media print"),
-        "the guide must carry a print stylesheet"
-    );
-    assert!(
-        html.contains("class=\"toc\"") || html.contains("id=\"toc\""),
-        "the guide must have a table of contents"
-    );
-
-    assert_no_external_resources(&html);
-
+fn a_command_that_does_not_exist_is_noticed() {
     let help = help_text();
-    let paths = command_paths(&html, &help);
-    assert!(
-        paths.len() >= 40,
-        "the guide should carry a substantial set of copyable commands, found {}",
-        paths.len()
-    );
+    let block = |command: &str| format!("<pre class=\"cmd\">{command}</pre>");
+    for command in [
+        "postquay agent bogus --json",
+        "postquay web bogus",
+        "postquay agent claim \\\n  SYNTHETIC --json\npostquay agent bogus --json",
+        "runuser -u postquay -- postquay server set-up",
+        "runuser -u postquay -- /usr/local/bin/postquay server set-up",
+        "POSTQUAY_HOME=\"$HOME/x\" postquay web bogus",
+        // It exists, and it is refused without --json.
+        "postquay agent claim SYNTHETIC",
+    ] {
+        let html = block(command);
+        let checked = std::panic::catch_unwind(|| command_paths(&html, &help));
+        assert!(checked.is_err(), "{command}");
+    }
+    let paths = command_paths(&block("postquay agent claim \\\n  SYNTHETIC --json"), &help);
+    assert_eq!(paths, [["agent", "claim"]]);
+}
+
+#[test]
+fn guide_commands_match_the_real_cli_and_the_files_are_self_contained() {
+    let help = help_text();
+    let mut found: BTreeSet<Vec<String>> = BTreeSet::new();
+    for name in GUIDES {
+        let html = read_guide(name);
+        assert!(
+            html.to_ascii_lowercase().contains("<!doctype html>"),
+            "{name} must be a complete HTML document"
+        );
+        assert!(
+            html.contains("@media print"),
+            "{name} must carry a print stylesheet"
+        );
+        assert!(
+            html.contains("class=\"toc\"") || html.contains("id=\"toc\""),
+            "{name} must have a table of contents"
+        );
+        // The one Windows statement is allowed; a Windows command is not.
+        assert!(
+            html.contains("Windows is not supported in this release"),
+            "{name} must state the S11-O1 Windows boundary"
+        );
+        assert_no_external_resources(&html);
+
+        let paths = command_paths(&html, &help);
+        assert!(
+            paths.len() >= 40,
+            "{name} should carry a substantial set of copyable commands, found {}",
+            paths.len()
+        );
+        found.extend(paths);
+    }
 
     let required: &[&[&str]] = &[
         &["--version"],
@@ -469,7 +574,14 @@ fn guide_commands_match_the_real_cli_and_the_file_is_self_contained() {
         &["backup", "create"],
         &["backup", "restore"],
         &["backup", "deletions"],
-        &["login"],
+        &["connect"],
+        &["here"],
+        &["run"],
+        &["web"],
+        &["server", "setup"],
+        &["server", "invite"],
+        &["server", "key", "create"],
+        &["server", "approve"],
         &["profile", "list"],
         &["channel", "create"],
         &["channel", "join"],
@@ -504,21 +616,14 @@ fn guide_commands_match_the_real_cli_and_the_file_is_self_contained() {
         &["queue", "list"],
         &["sync", "status"],
     ];
-    let found: BTreeSet<Vec<String>> = paths.into_iter().collect();
     for path in required {
         let path: Vec<String> = path.iter().map(|part| (*part).to_owned()).collect();
         assert!(
             found.contains(&path),
-            "the guide must show a copyable `postquay {}` command",
+            "the guides must show a copyable `postquay {}` command",
             path.join(" ")
         );
     }
-
-    // The one Windows statement is allowed; a Windows command is not.
-    assert!(
-        html.contains("Windows is not supported in this release"),
-        "the guide must state the S11-O1 Windows boundary once"
-    );
 }
 
 #[cfg(unix)]
@@ -536,16 +641,101 @@ fn installer_snippets_are_posix_sh() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let html = read_guide();
-    let commands = command_lines(&html).join("\n").to_ascii_lowercase();
-    for bash_only in ["[[ ", "function ", "local ", "let ", "pipefail"] {
-        assert!(
-            !commands.contains(bash_only),
-            "the guide must not show Bash-only syntax in a command: {bash_only}"
-        );
+    for name in GUIDES {
+        let commands = command_lines(&read_guide(name))
+            .join("\n")
+            .to_ascii_lowercase();
+        for bash_only in ["[[ ", "function ", "local ", "let ", "pipefail"] {
+            assert!(
+                !commands.contains(bash_only),
+                "{name} must not show Bash-only syntax in a command: {bash_only}"
+            );
+        }
     }
     assert!(
-        html.contains("sh packaging/install.sh"),
-        "the guide must show the POSIX installer entry point"
+        read_guide("operator-reference.html").contains("sh packaging/install.sh"),
+        "the operator reference must show the POSIX installer entry point"
     );
+}
+
+/// An agent follows its skill to the letter, so a command or flag that does not
+/// exist stops it.
+/// The commands somebody copies from the other documents.
+#[test]
+fn documents_show_only_commands_that_work() {
+    let help = help_text();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = ["README.md", "deploy/README.md", "deploy/rollback.md"]
+        .map(|name| root.join(name))
+        .to_vec();
+    for entry in fs::read_dir(root.join("docs")).expect("docs") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_some_and(|kind| kind == "md") {
+            files.push(path);
+        }
+    }
+    let mut checked = 0;
+    for path in files {
+        let text = fs::read_to_string(&path).expect("document");
+        let mut commands = Vec::new();
+        for block in text.split("```").skip(1).step_by(2) {
+            // The first line names the language. One without is a drawing.
+            if let Some(("console" | "sh", block)) = block.split_once('\n') {
+                commands.push(block);
+            }
+        }
+        // The text names commands too. One with an option is a whole one.
+        let deploy = path.starts_with(root.join("deploy"));
+        let prose = text.split("```").step_by(2);
+        let inline = prose.flat_map(|prose| prose.split('`').skip(1).step_by(2));
+        let inline: Vec<String> = inline
+            .filter(|code| code.contains("postquay ") && code.contains(" --"))
+            // The pilot asks for one that does not exist.
+            .filter(|code| !code.contains("unknown-verb"))
+            .map(without_choices)
+            .collect();
+        commands.extend(inline.iter().map(String::as_str));
+        let before = checked;
+        for command in commands {
+            let command = command
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            checked += command_paths(&format!("<pre class=\"cmd\">{command}</pre>"), &help).len();
+        }
+        assert!(!deploy || checked >= before + 3, "{}", path.display());
+    }
+    assert!(checked >= 30, "{checked}");
+}
+
+#[test]
+fn skills_name_only_commands_that_exist() {
+    let help = help_text();
+    let signatures = signatures(&help);
+    for name in ["postquay", "postquay-coordinator"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("skills/{name}/SKILL.md"));
+        let text = fs::read_to_string(path).expect("skill");
+        let commands: Vec<_> = text
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter_map(|code| code.strip_prefix("postquay "))
+            .collect();
+        assert!(commands.len() >= 3, "{name}");
+        if name == "postquay-coordinator" {
+            // Nobody holds the role of a new channel, so there is nobody to ask.
+            for needed in ["request", "release"] {
+                let needed = format!("agent transition {needed} --json");
+                assert!(commands.contains(&needed.as_str()), "{needed}");
+            }
+        }
+        for command in commands {
+            let used = parse_signature(command);
+            let known = signatures
+                .iter()
+                .any(|known| known.path == used.path && used.flags.is_subset(&known.flags));
+            assert!(known, "{name}: `postquay {command}` does not exist");
+        }
+    }
 }

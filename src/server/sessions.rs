@@ -13,6 +13,7 @@ use crate::server::context::AuthContext;
 use crate::server::coordination;
 use crate::server::error::AuthError;
 use crate::server::events::{AttributionSnapshot, append_in_transaction, rfc3339_utc};
+use crate::server::is_uuid;
 use crate::server::membership::{
     ChannelState, append_error, caller_channel_agent, constraint_contains, require_active_member,
     resolve_channel,
@@ -111,7 +112,7 @@ pub fn validate_operation_id(operation_id: &str) -> Result<(), AuthError> {
     Ok(())
 }
 
-fn is_bidi_control(character: char) -> bool {
+pub fn is_bidi_control(character: char) -> bool {
     matches!(
         character,
         '\u{200e}'
@@ -147,6 +148,7 @@ pub fn status(
 }
 
 /// Parse a UTC RFC 3339 second-precision timestamp produced by the server.
+/// Rejects signed numeric fields and impossible calendar dates (e.g. Feb 31).
 pub fn parse_rfc3339_seconds(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     if bytes.len() != 20
@@ -159,22 +161,35 @@ pub fn parse_rfc3339_seconds(text: &str) -> Option<i64> {
     {
         return None;
     }
-    let year: i64 = text[0..4].parse().ok()?;
-    let month: u32 = text[5..7].parse().ok()?;
-    let day: u32 = text[8..10].parse().ok()?;
-    let hour: i64 = text[11..13].parse().ok()?;
-    let minute: i64 = text[14..16].parse().ok()?;
-    let second: i64 = text[17..19].parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
+    let digits = |range: std::ops::Range<usize>| -> Option<u32> {
+        let slice = &bytes[range];
+        if !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<u32>().ok()
+    };
+    let year = i64::from(digits(0..4)?);
+    let month = digits(5..7)?;
+    let day = digits(8..10)?;
+    let hour = i64::from(digits(11..13)?);
+    let minute = i64::from(digits(14..16)?);
+    let second = i64::from(digits(17..19)?);
+    let max_day = days_in_month(year, month)?;
+    if day < 1 || day > max_day || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
     let days = days_from_civil(year, month, day);
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if leap { 29 } else { 28 }),
+        _ => None,
+    }
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
@@ -203,7 +218,7 @@ pub fn create_session(
     input: &CreateSessionInput,
     now: SystemTime,
 ) -> Result<SessionRecord, AuthError> {
-    if Uuid::parse_str(&input.channel_id).is_err() || Uuid::parse_str(&input.agent_id).is_err() {
+    if !is_uuid(&input.channel_id) || !is_uuid(&input.agent_id) {
         return Err(AuthError::NotFound);
     }
     if let Some(tool_label) = &input.tool_label {
@@ -277,45 +292,55 @@ pub fn create_session(
     }
     validate_hostname_label(&hostname_label)?;
 
-    let existing: Option<(String, Option<String>, String)> = transaction
+    let existing: Option<String> = transaction
         .query_row(
-            "SELECT session_id, tool_label, started_at FROM agent_sessions
+            "SELECT session_id FROM agent_sessions
              WHERE channel_id = ?1 AND agent_id = ?2 AND device_id = ?3
                AND ended_at IS NULL AND revoked_at IS NULL",
             params![channel.channel_id, input.agent_id, context.device_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| row.get(0),
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    if let Some((session_id, stored_tool, started_at)) = existing {
-        transaction
-            .execute(
-                "UPDATE agent_sessions SET last_seen = ?1 WHERE session_id = ?2",
-                params![now_text, session_id],
-            )
-            .map_err(|_| AuthError::Internal)?;
-        transaction
-            .execute(
-                "UPDATE devices SET last_seen_at = ?1 WHERE device_id = ?2",
-                params![now_text, context.device_id],
-            )
-            .map_err(|_| AuthError::Internal)?;
-        transaction.commit().map_err(|_| AuthError::Internal)?;
-        return Ok(SessionRecord {
-            session_id,
-            org_id: context.org.org_id.clone(),
-            channel_id: channel.channel_id,
-            agent_id: input.agent_id.clone(),
-            account_id: context.account_id.clone(),
-            device_id: context.device_id.clone(),
-            hostname_label,
-            tool_label: input.tool_label.clone().or(stored_tool),
-            started_at,
-            last_seen: now_text,
-            ended_at: None,
-            revoked_at: None,
-            status: SessionStatus::Active,
-        });
+    let existing = match existing {
+        Some(session_id) => load_session(&transaction, context, &session_id, now)?,
+        None => None,
+    };
+    if let Some(record) = existing {
+        if record.status != SessionStatus::Offline {
+            let tool_label = input.tool_label.clone().or(record.tool_label.clone());
+            transaction
+                .execute(
+                    "UPDATE agent_sessions SET last_seen = ?1, tool_label = ?2
+                     WHERE session_id = ?3",
+                    params![now_text, tool_label, record.session_id],
+                )
+                .map_err(|_| AuthError::Internal)?;
+            // The role lease lasts as long as the session, as after a heartbeat.
+            coordination::extend_lease_for_session(
+                &transaction,
+                &record.channel_id,
+                &record.session_id,
+                &now_text,
+            )?;
+            transaction
+                .execute(
+                    "UPDATE devices SET last_seen_at = ?1 WHERE device_id = ?2",
+                    params![now_text, context.device_id],
+                )
+                .map_err(|_| AuthError::Internal)?;
+            transaction.commit().map_err(|_| AuthError::Internal)?;
+            return Ok(SessionRecord {
+                hostname_label,
+                tool_label,
+                last_seen: now_text,
+                status: SessionStatus::Active,
+                ..record
+            });
+        }
+        // Everybody has been told that this one is gone, and its leases ran
+        // out. It ends here, and the agent starts a new one.
+        close_session(&transaction, &record, &now_text)?;
     }
 
     let session_id = Uuid::new_v4().to_string();
@@ -407,7 +432,7 @@ pub fn heartbeat(
     session_id: &str,
     now: SystemTime,
 ) -> Result<SessionRecord, AuthError> {
-    if Uuid::parse_str(session_id).is_err() {
+    if !is_uuid(session_id) {
         return Err(AuthError::NotFound);
     }
     let now_text = rfc3339_utc(now);
@@ -417,6 +442,7 @@ pub fn heartbeat(
     require_active_member(&transaction, context)?;
     let record =
         load_session(&transaction, context, session_id, now)?.ok_or(AuthError::NotFound)?;
+    require_open_channel(&transaction, &record)?;
     if record.status == SessionStatus::Offline {
         return Err(AuthError::SessionClosed);
     }
@@ -428,7 +454,12 @@ pub fn heartbeat(
         .map_err(|_| AuthError::Internal)?;
     // S6-R3: the role lease expires at `last_seen + 300 s`, so the heartbeat
     // extends it in the same transaction as the session timestamp.
-    coordination::extend_lease_for_session(&transaction, session_id, &now_text)?;
+    coordination::extend_lease_for_session(
+        &transaction,
+        &record.channel_id,
+        session_id,
+        &now_text,
+    )?;
     transaction
         .execute(
             "UPDATE devices SET last_seen_at = ?1 WHERE device_id = ?2",
@@ -443,6 +474,69 @@ pub fn heartbeat(
     })
 }
 
+/// An archived channel takes no writes, and one being deleted must lose every
+/// row it has.
+fn require_open_channel(
+    transaction: &rusqlite::Transaction<'_>,
+    record: &SessionRecord,
+) -> Result<(), AuthError> {
+    let channel = resolve_channel(transaction, &record.org_id, &record.channel_id)?
+        .ok_or(AuthError::NotFound)?;
+    if channel.state != ChannelState::Open {
+        return Err(AuthError::ChannelNotOpen);
+    }
+    Ok(())
+}
+
+/// End one session with everything that is bound to it, and say so in the
+/// channel.
+fn close_session(
+    transaction: &rusqlite::Transaction<'_>,
+    record: &SessionRecord,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    transaction
+        .execute(
+            "UPDATE agent_sessions SET ended_at = ?1 WHERE session_id = ?2",
+            params![now_text, record.session_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    // A role lease is session-bound; ending the session ends the lease.
+    coordination::end_lease_for_session(transaction, &record.channel_id, &record.session_id)?;
+    crate::server::claims::end_claims_of_closed_sessions(
+        transaction,
+        "s.session_id = ?1 AND c.channel_id = ?2 AND c.holder_agent_id = ?3",
+        &[&record.session_id, &record.channel_id, &record.agent_id],
+        now_text,
+    )?;
+    let agent_name = current_agent_name(transaction, &record.channel_id, &record.agent_id)?;
+    let attribution = AttributionSnapshot {
+        account_id: record.account_id.clone(),
+        device_id: record.device_id.clone(),
+        agent_id: Some(record.agent_id.clone()),
+        session_id: Some(record.session_id.clone()),
+        username: account_username(transaction, &record.account_id)?,
+        hostname: Some(record.hostname_label.clone()),
+        agent_name: Some(agent_name.clone()),
+    };
+    let payload = serde_json::json!({
+        "session_id": record.session_id,
+        "agent_id": record.agent_id,
+        "agent": agent_name,
+    })
+    .to_string();
+    append_in_transaction(
+        transaction,
+        &record.channel_id,
+        SESSION_ENDED,
+        &payload,
+        Some(&attribution),
+        now_text,
+    )
+    .map_err(append_error)?;
+    Ok(())
+}
+
 /// End an open session owned by the caller. Repeating the end is idempotent.
 pub fn end_session(
     connection: &mut Connection,
@@ -450,7 +544,7 @@ pub fn end_session(
     session_id: &str,
     now: SystemTime,
 ) -> Result<SessionRecord, AuthError> {
-    if Uuid::parse_str(session_id).is_err() {
+    if !is_uuid(session_id) {
         return Err(AuthError::NotFound);
     }
     let now_text = rfc3339_utc(now);
@@ -467,39 +561,8 @@ pub fn end_session(
         transaction.commit().map_err(|_| AuthError::Internal)?;
         return Ok(record);
     }
-    transaction
-        .execute(
-            "UPDATE agent_sessions SET ended_at = ?1 WHERE session_id = ?2",
-            params![now_text, session_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    // A role lease is session-bound; ending the session ends the lease.
-    coordination::end_lease_for_session(&transaction, &record.session_id)?;
-    let agent_name = current_agent_name(&transaction, &record.channel_id, &record.agent_id)?;
-    let attribution = AttributionSnapshot {
-        account_id: record.account_id.clone(),
-        device_id: record.device_id.clone(),
-        agent_id: Some(record.agent_id.clone()),
-        session_id: Some(record.session_id.clone()),
-        username: account_username(&transaction, &record.account_id)?,
-        hostname: Some(record.hostname_label.clone()),
-        agent_name: Some(agent_name.clone()),
-    };
-    let payload = serde_json::json!({
-        "session_id": record.session_id,
-        "agent_id": record.agent_id,
-        "agent": agent_name,
-    })
-    .to_string();
-    append_in_transaction(
-        &transaction,
-        &record.channel_id,
-        SESSION_ENDED,
-        &payload,
-        Some(&attribution),
-        &now_text,
-    )
-    .map_err(append_error)?;
+    require_open_channel(&transaction, &record)?;
+    close_session(&transaction, &record, &now_text)?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(SessionRecord {
         ended_at: Some(now_text),
@@ -518,7 +581,25 @@ pub fn attribution_for(
     context: &AuthContext,
     channel_id: &str,
 ) -> Result<AttributionSnapshot, AuthError> {
-    let (agent_id, agent_name) = caller_channel_agent(connection, channel_id, &context.account_id)?;
+    attribution_as(connection, context, channel_id, None)
+}
+
+/// The same snapshot for an action one agent took through its session. An
+/// account may hold several agents in a channel, so the agent that acted is
+/// named here and never guessed from the account.
+pub fn attribution_as(
+    connection: &Connection,
+    context: &AuthContext,
+    channel_id: &str,
+    actor_agent_id: Option<&str>,
+) -> Result<AttributionSnapshot, AuthError> {
+    let (agent_id, agent_name) = match actor_agent_id {
+        Some(agent_id) => (
+            Some(agent_id.to_owned()),
+            Some(current_agent_name(connection, channel_id, agent_id)?),
+        ),
+        None => caller_channel_agent(connection, channel_id, &context.account_id)?,
+    };
     let session_id = match &agent_id {
         Some(agent_id) => active_session_id(
             connection,
@@ -538,6 +619,15 @@ pub fn attribution_for(
         hostname: device_hostname(connection, &context.device_id)?,
         agent_name,
     })
+}
+
+/// Refuse a session that has been silent for so long that everybody sees it as
+/// offline. Its computer opens a new one before it acts again.
+pub fn require_heard(now: SystemTime, last_seen: &str) -> Result<(), AuthError> {
+    if status(now, last_seen, false, false, false) == SessionStatus::Offline {
+        return Err(AuthError::SessionClosed);
+    }
+    Ok(())
 }
 
 /// The caller's open session for one agent and device, when it exists.
@@ -561,6 +651,27 @@ pub fn active_session_id(
         .map_err(|_| AuthError::Internal)
 }
 
+/// Whether an agent has an open session on this computer that was heard lately.
+pub fn is_at_work(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    device_id: &str,
+    account_id: &str,
+    now: SystemTime,
+) -> Result<bool, AuthError> {
+    let last_seen: Option<String> = connection
+        .query_row(
+            "SELECT max(last_seen) FROM agent_sessions
+             WHERE channel_id = ?1 AND agent_id = ?2 AND device_id = ?3
+               AND account_id = ?4 AND ended_at IS NULL AND revoked_at IS NULL",
+            params![channel_id, agent_id, device_id, account_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(last_seen.is_some_and(|last_seen| require_heard(now, &last_seen).is_ok()))
+}
+
 /// Edit a device alias. Only the device owner or an organisation administrator
 /// may change it; the label applies to future sessions and roster display, not
 /// historical snapshots.
@@ -571,7 +682,7 @@ pub fn patch_device_label(
     hostname_label: &str,
     now: SystemTime,
 ) -> Result<(String, String), AuthError> {
-    if Uuid::parse_str(device_id).is_err() {
+    if !is_uuid(device_id) {
         return Err(AuthError::NotFound);
     }
     validate_hostname_label(hostname_label)?;
@@ -595,7 +706,9 @@ pub fn patch_device_label(
     let Some(owner) = owner else {
         return Err(AuthError::NotFound);
     };
-    if owner != context.account_id && !context.org.role.is_admin() {
+    if owner != context.account_id
+        && !crate::server::membership::is_org_admin(&transaction, context)?
+    {
         return Err(AuthError::Forbidden);
     }
     transaction
@@ -728,6 +841,43 @@ pub fn status_at(
         revoked_at.is_some(),
         device_revoked_at.is_some(),
     )
+}
+
+/// Where an agent works now.
+pub struct OpenSession {
+    pub session_id: String,
+    pub device_id: String,
+    pub last_seen: String,
+}
+
+/// The open session of an agent that was heard from last, on whichever of the
+/// person's computers. An agent has one for each computer, and the one that
+/// started last may have fallen silent.
+pub fn newest_open(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<Option<OpenSession>, AuthError> {
+    connection
+        .query_row(
+            "SELECT s.session_id, s.device_id, s.last_seen
+             FROM agent_sessions s
+             JOIN channel_agents a ON a.agent_id = s.agent_id AND a.account_id = s.account_id
+             JOIN devices d ON d.device_id = s.device_id
+             WHERE s.channel_id = ?1 AND s.agent_id = ?2
+               AND s.ended_at IS NULL AND s.revoked_at IS NULL AND d.revoked_at IS NULL
+             ORDER BY s.last_seen DESC, s.session_id LIMIT 1",
+            params![channel_id, agent_id],
+            |row| {
+                Ok(OpenSession {
+                    session_id: row.get(0)?,
+                    device_id: row.get(1)?,
+                    last_seen: row.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)
 }
 
 pub fn current_agent_name(
@@ -967,6 +1117,7 @@ mod tests {
             connection,
             &admin,
             &CreateChannelInput {
+                join_existing: false,
                 name: "infra".to_owned(),
                 display_name: None,
                 visibility: ChannelVisibility::Private,
@@ -1492,5 +1643,99 @@ mod tests {
             status_at(clock.now(), &last_seen, None, None, None),
             SessionStatus::Stale
         );
+    }
+
+    #[test]
+    fn a_silent_session_is_replaced_and_a_live_one_keeps_its_new_tool() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let input = |tool: Option<&str>| CreateSessionInput {
+            channel_id: fixture.channel_id.clone(),
+            agent_id: fixture.admin_agent.clone(),
+            tool_label: tool.map(str::to_owned),
+        };
+        let admin = &fixture.admin;
+        let first =
+            create_session(&mut connection, admin, &input(Some("claude")), now(T0)).expect("first");
+        let tool = |connection: &Connection, session_id: &str| -> Option<String> {
+            connection
+                .query_row(
+                    "SELECT tool_label FROM agent_sessions WHERE session_id = ?1",
+                    params![session_id],
+                    |row| row.get(0),
+                )
+                .expect("tool")
+        };
+        for (next, kept) in [(Some("codex"), "codex"), (None, "codex")] {
+            let again =
+                create_session(&mut connection, admin, &input(next), now(T0 + 10)).expect("again");
+            assert_eq!(again.session_id, first.session_id);
+            assert_eq!(again.tool_label.as_deref(), Some(kept));
+            assert_eq!(tool(&connection, &first.session_id).as_deref(), Some(kept));
+        }
+
+        let later = T0 + 10 + STALE_SECONDS as u64 + 1;
+        let next = create_session(&mut connection, admin, &input(None), now(later)).expect("next");
+        assert_ne!(next.session_id, first.session_id);
+        let kinds: Vec<String> = connection
+            .prepare("SELECT kind FROM events WHERE kind LIKE 'session_%' ORDER BY seq")
+            .expect("events")
+            .query_map([], |row| row.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("kinds");
+        assert_eq!(kinds, [SESSION_STARTED, SESSION_ENDED, SESSION_STARTED]);
+        let ended = heartbeat(&mut connection, admin, &first.session_id, now(later));
+        assert_eq!(ended.err(), Some(AuthError::SessionClosed));
+    }
+
+    #[test]
+    fn a_session_in_a_closed_channel_is_left_alone() {
+        for (state, phase) in [("archived", "archived"), ("archived", "purging")] {
+            let mut connection = migrated_connection();
+            let fixture = fixture(&mut connection);
+            let input = CreateSessionInput {
+                channel_id: fixture.channel_id.clone(),
+                agent_id: fixture.admin_agent.clone(),
+                tool_label: None,
+            };
+            let session =
+                create_session(&mut connection, &fixture.admin, &input, now(T0)).expect("session");
+            connection
+                .execute_batch(&format!(
+                    "UPDATE channels SET state = '{state}';
+                     UPDATE channel_lifecycle SET phase = '{phase}';"
+                ))
+                .expect("close the channel");
+            let events = |connection: &Connection| -> i64 {
+                connection
+                    .query_row("SELECT count(*) FROM events", [], |row| row.get(0))
+                    .expect("events")
+            };
+            let before = events(&connection);
+            let id = &session.session_id;
+            let beat = heartbeat(&mut connection, &fixture.admin, id, now(T0 + 5));
+            assert_eq!(beat.err(), Some(AuthError::ChannelNotOpen), "{phase}");
+            let end = end_session(&mut connection, &fixture.admin, id, now(T0 + 5));
+            assert_eq!(end.err(), Some(AuthError::ChannelNotOpen), "{phase}");
+            assert_eq!(events(&connection), before, "{phase}");
+        }
+    }
+
+    #[test]
+    fn parse_rfc3339_seconds_rejects_impossible_dates_and_signed_fields() {
+        assert!(parse_rfc3339_seconds("2024-02-29T23:59:59Z").is_some());
+        for bad in [
+            "2026-02-29T00:00:00Z",
+            "2026-02-31T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-01-01T-9:-9:-9Z",
+            "2026-+1-+1T+1:+1:+1Z",
+            "+026-01-01T00:00:00Z",
+            "2026-00-10T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339_seconds(bad), None, "{bad} must be rejected");
+        }
     }
 }

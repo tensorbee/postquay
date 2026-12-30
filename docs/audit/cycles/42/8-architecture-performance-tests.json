@@ -1,0 +1,116 @@
+{
+  "summary": "Round 42 architecture, performance, dependency, and resource-lifecycle audit of commit d69beae. All earlier fixed-pending-review items in this area (CONC-01..04, PERF-02..04, TEST-01, BUILD-01, PQ-074..076, OPS-08, ARCH35-001, ARCH36-001..004, ARCH37-002..005, ARCH38-001..003, ARCH39-001..002, ARCH40-001..002, ARCH41-001/4SS41-001/3SM41-001, ARCH41-002) were directly verified against /tmp/pq-audit/neon and hold as fixed; the ARCH-01 deferral for splitting src/service.rs (41,617 lines) remains reasonable pre-release. Fresh end-to-end inspection uncovered two proven SQLite single-writer scalability defects: (1) ARCH42-001 (P2): remove_expired() inside issue_credentials runs unindexed full table scans with ORDER BY expires_at LIMIT 100 over refresh_credentials (which retains rotated rows for 91 days, reaching ~8.7k rows per active device) and access_tokens inside every BEGIN IMMEDIATE token refresh and exchange transaction; (2) ARCH42-002 (P3): channel purge's inventory and verifying phases execute unbounded channel-wide writes (insert_inventory across 18 tables and while delete_batch(RETIREMENTS) > 0) inside single BEGIN IMMEDIATE writer transactions, violating purge's bounded-batch invariant (DELETE_BATCH = 500).",
+  "findings": [
+    {
+      "id": "ARCH42-001",
+      "title": "Unindexed full table scans of refresh_credentials (91-day retention) and access_tokens inside every token-issuance writer transaction",
+      "category": "performance",
+      "location": "src/server/auth/tokens.rs:750, src/server/auth/tokens.rs:785-812, src/server/schema/003_tenancy.sql:70-95",
+      "evidence": "issue_credentials() (src/server/auth/tokens.rs:750) invokes remove_expired(transaction, now)? inside the single-writer BEGIN IMMEDIATE transaction on every POST /v1/auth/refresh (tokens::refresh:413), invite redemption (people::redeem_invite:540 -> tokens::issue_for_account:694), and script-key exchange. remove_expired() (src/server/auth/tokens.rs:785-812) executes: (1) DELETE FROM access_tokens WHERE rowid IN (SELECT rowid FROM access_tokens WHERE expires_at < ?1 ORDER BY expires_at LIMIT 100); and (2) DELETE FROM refresh_credentials WHERE rowid IN (SELECT rowid FROM refresh_credentials WHERE (consumed_at IS NOT NULL OR key_id IS NOT NULL) AND expires_at < ?1 ORDER BY expires_at LIMIT 100). Across all 22 server migrations (src/server/schema/003_tenancy.sql:70-95 through 022_uploads_channel_message_index.sql), refresh_credentials only has PK(grant_id), UNIQUE(refresh_hash), and refresh_by_device(device_id, org_id, revoked_at) (zero indexes on expires_at), and access_tokens only has PK(token_hash) and access_by_device(device_id, org_id, expires_at) (no index leading with expires_at). With DEFAULT_ACCESS_TOKEN_TTL_SECONDS = 900 (15 min), DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 7_776_000 (90 days) (src/server/auth/config.rs:5-8), and KEEP_EXPIRED = 86_400 s (src/server/auth/tokens.rs:780), each active workstation rotates ~96 refresh_credentials rows/day and retains consumed rows for 91 days (~8,736 rows/device; ~437k rows at 50 devices; ~874k rows at 100 devices, plus script-key rows).",
+      "reproduction": "Open a migrated schema-22 server database, populate refresh_credentials with 100,000 consumed rows whose expires_at spans 90 days (matching 91 days of 15-minute token rotations across ~12 devices) and access_tokens with 10,000 rows, then run EXPLAIN QUERY PLAN on both SELECT subqueries in src/server/auth/tokens.rs:802-805. SQLite reports SCAN refresh_credentials + USE TEMP B-TREE FOR ORDER BY and SCAN access_tokens + USE TEMP B-TREE FOR ORDER BY on every refresh/exchange transaction.",
+      "root_cause": "remove_expired() was written with ORDER BY expires_at LIMIT 100 to bound deletion work per transaction, and consumed refresh_credentials are intentionally retained until expires_at + 24 h (91 days) for refresh-reuse theft detection, but no schema migration added an index leading with expires_at on access_tokens or a partial index on refresh_credentials(expires_at) matching the cleanup predicate.",
+      "impact": "On a long-running multi-device server, every token refresh (~every 15 minutes per active device) and script-key exchange performs a full table scan over tens to hundreds of thousands of refresh_credentials rows (and all 24h access_tokens rows) while holding the exclusive SQLite write lock on the single postquay-server-writer thread, adding recurring write-queue latency spikes that stall concurrent message publishes, claims, upload commits, and auth requests.",
+      "recommendation": "Add server schema migration 023 creating: (1) CREATE INDEX access_tokens_by_expiry ON access_tokens (expires_at); and (2) CREATE INDEX refresh_credentials_expired ON refresh_credentials (expires_at) WHERE consumed_at IS NOT NULL OR key_id IS NOT NULL;. Register both indexes in src/server/migrate.rs (SCHEMA_VERSION = 23 and validate_objects), update docs/system.md, and add a schema/query-plan unit test asserting both remove_expired subqueries use SEARCH via those indexes with no SCAN or TEMP B-TREE.",
+      "tradeoffs": "Two narrow B-tree indexes (the refresh_credentials index is partial, covering only consumed or script-key rows) add negligible insert/update overhead on token issuance and minimal disk footprint while reducing remove_expired from O(N) full-table scans to O(log N + 100) per token refresh.",
+      "verification": "Add a rusqlite EXPLAIN QUERY PLAN test in src/server/auth/tokens.rs verifying SEARCH access_tokens USING INDEX access_tokens_by_expiry and SEARCH refresh_credentials USING INDEX refresh_credentials_expired without TEMP B-TREE, plus migration round-trip tests in src/server/migrate.rs.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH42-002",
+      "title": "Channel purge inventory and verifying phases hold the single SQLite writer for unbounded channel-wide write transactions",
+      "category": "performance",
+      "location": "src/server/purge.rs:1013-1102, src/server/purge.rs:1244, src/server/purge.rs:1387-1399",
+      "evidence": "src/server/purge.rs:43-45 defines DELETE_BATCH = 500 with the invariant that a large purge never holds the writer long enough to stall every other channel (S5-R3), and step() (src/server/purge.rs:1318) documents advancing one job by one short writer transaction. However: (1) in phase \"inventory\" (src/server/purge.rs:1387-1399), step() calls insert_inventory() (src/server/purge.rs:1013-1102), which executes 18 INSERT OR IGNORE INTO purge_inventory SELECT ... WHERE channel_id = ?2 statements across events, messages, message_receipts, message_attachments, blobs, uploads, notice_receipts, and 11 metadata tables inside one single BEGIN IMMEDIATE transaction (writing 3x-5x the channel's message count into a 3-column text composite PK table at once); (2) in phase \"verifying\" (src/server/purge.rs:1244), verify() executes `while delete_batch(transaction, RETIREMENTS, &job.channel_id)? > 0 {}` inside one single BEGIN IMMEDIATE transaction, deleting all historical message_retirements rows for the channel in a single unbatched transaction; (3) DELETE_TABLES and remaining() (src/server/purge.rs:849-885, 1138-1153) query channel_agents, trim_jobs, and approvals by channel_id without unconstrained channel_id indexes (004_membership.sql:40, 014_retention_jobs.sql:55-82, 017_passwords.sql:19-39).",
+      "reproduction": "Seed an archived channel with 50,000 messages (or 50,000 historical message_retirements from prior retention trims) and step a purge job through phase \"inventory\" and phase \"verifying\". Inspect src/server/purge.rs:1387-1399 and 1244: all ~150,000+ purge_inventory inserts execute inside one BEGIN IMMEDIATE transaction, and all 50,000 message_retirements deletes execute inside one BEGIN IMMEDIATE transaction before commit.",
+      "root_cause": "While the deleting phase was carefully chunked at DELETE_BATCH = 500 across step() transactions, inventory population was implemented as an all-at-once 18-table INSERT...SELECT, and message_retirements cleanup was deferred to the final tombstone transaction and looped with while delete_batch(...) > 0 inside that single transaction to preserve deletion-export continuity.",
+      "impact": "Purging a large archived channel holds the exclusive SQLite write lock on postquay-server-writer for the entire duration of O(channel_rows) purge_inventory insertions and O(retired_messages) message_retirements deletions, stalling concurrent writes across all other active channels on the server and risking WRITER_QUEUE_CAPACITY (64) queue_full errors or client timeouts during the purge.",
+      "recommendation": "Chunk insert_inventory across step() transactions using DELETE_BATCH rows per step (checkpointing current item_kind and cursor in checkpoint_json, or recording bounded per-kind aggregates if per-item purge_inventory rows are not queried individually beyond COUNT/SUM in inventory_counts/verify). For message_retirements, insert the channel_tombstones row first so deletion-export continuity holds immediately, then delete message_retirements in DELETE_BATCH = 500 steps across subsequent transactions before marking the purge job completed.",
+      "tradeoffs": "Slightly more state transitions in purge_jobs.checkpoint_json (and either a transitional phase or checkpoint flag after tombstone insertion before retirement cleanup completes), in exchange for honoring the S5-R3 bounded-writer-transaction invariant across every phase of a channel purge.",
+      "verification": "Add a purge unit test verifying that inventory and message_retirements deletion advance in bounded batches of at most DELETE_BATCH rows per step() call, that a deletion export at every intermediate step always contains either the message_retirements or the channel_tombstones record, and that interrupted/resumed steps remain idempotent.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Clean separation of concerns and single-writer discipline on both server (postquay-server-writer with WRITER_QUEUE_CAPACITY = 64 plus pooled read-only WAL Readers with IDLE_READERS = 8) and workstation daemon (single journal-owning service thread, bounded FilePool with FILE_THREADS = 4 and IMPORT_COPIES = 2, dedicated WakeSupervisor and LegacyRuntime threads, and per-profile worker threads with separated download/upload/history transfer workers).",
+    "Retention WAL-reader offloading (ARCH40-002 / ARCH41-001 / 4SS41-001 / 3SM41-001) is mathematically sound: WriterClient::write_epoch() with Acquire/Release synchronization around every WriteRequest on the single writer thread plus earliest_open_expiry and lossless SHA-256 ChannelStamp fallback eliminates full-channel scans from the writer thread without stale-data races.",
+    "All server upload/reclamation/restore hot queries now align cleanly with dedicated partial and covering indexes across migrations 018-022 (uploads_in_flight, uploads_retired_pending, message_retirements_by_job, uploads_by_channel_message), and apply_sweep reuses one pooled reader with prepare_cached.",
+    "WebSocket and SSE live streams (src/server/stream.rs, src/server/web/api.rs) never pin SQLite readers across awaits, bound per-account open streams (MAX_STREAMS_PER_ACCOUNT = 100), drop non-matching org/hidden hints before touching SQLite, and shut down deterministically via watch channels and JoinSet.",
+    "Local daemon idle resource usage is tightly bounded: IDLE_POLL = 100 ms, legacy adapter IDLE = 3600 s when unattached, indexed/cached SQLite queries on the idle loop, FilePool checksum offloading for hydration and resolution evidence, and reproducible release CI with pinned container digests, rustup SHA-256 checks, cargo-deny, npm audit, and web/dist parity checks."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/db.rs & src/server/mod.rs",
+      "depth": "full",
+      "note": "Verified CONC-04 (background JoinSet shutdown ordering before stream.stop/readers.close/writer.shutdown in src/server/mod.rs), PERF-03 (Readers pool IDLE_READERS = 8, autocommit guard on drop, close() on shutdown in src/server/db.rs:485-555), and ARCH41-001/4SS41-001 write_epoch Acquire/Release synchronization (src/server/db.rs:1545, 1632)."
+    },
+    {
+      "module": "src/server/auth/tokens.rs & src/server/auth/config.rs & src/server/people.rs",
+      "depth": "full",
+      "note": "Audited token issuance, refresh rotation, reuse detection, ARRIVED rotation window, and remove_expired(); identified ARCH42-001 (unindexed full table scans of 91-day refresh_credentials and access_tokens in remove_expired at lines 785-812)."
+    },
+    {
+      "module": "src/server/retention.rs & src/server/routes/retention.rs",
+      "depth": "full",
+      "note": "Verified ARCH40-001 (uploads_retired_pending INDEXED BY in reclaimable_blobs and trim_live_rows), ARCH40-002 & ARCH41-001/4SS41-001/3SM41-001 (WAL-reader prepare_preview/prepare_trim_request/prepare_policy_run, O(1) write_epoch CAS, earliest_open_expiry, lossless ChannelStamp, fresh devices in preview_with_prepared, trim_files_done limit = 1, load_input BY_RECEIPT, policy_tick via runtime.read), and 3SM41-002 (resolution IS NULL in counts)."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Verified ARCH36-002 (draining yields + DrainCache), ARCH37-003 (list_pending/record_failure via runtime.read), ARCH40-001 (restored_reclaimable_blobs using uploads_retired_pending), and ARCH41-002 (reconcile_message_retired at line 2131 matching partial index uploads_by_channel_message). Identified ARCH42-002 (unbounded single-transaction insert_inventory at lines 1013-1102 and while delete_batch(RETIREMENTS) at line 1244)."
+    },
+    {
+      "module": "src/server/uploads.rs & src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Verified ARCH35-001 (LockReservation RAII + UUID validation), ARCH36-001 (check_quota on uploads_in_flight), ARCH38-003 & ARCH39-002 (sweep_plan on uploads_in_flight/uploads_retired_pending, apply_sweep pooled reader reuse + prepare_cached, message_attachments checked first), download_stream PATIENCE/recheck and settle detached commit lock preservation."
+    },
+    {
+      "module": "src/server/migrate.rs & src/server/schema/001..022",
+      "depth": "full",
+      "note": "Verified SCHEMA_VERSION = 22 and all table/index/trigger definitions across schemas 001-022 including 018_transfer_index, 019_upload_published, 020_upload_retired, 021_message_retirements_job_index, 022_uploads_channel_message_index, and confirmed absence of expires_at indexes on refresh_credentials and access_tokens (ARCH42-001) and unconstrained channel_id indexes on channel_agents/trim_jobs/approvals (ARCH42-002)."
+    },
+    {
+      "module": "src/server/stream.rs, src/server/http.rs, src/server/web/{mod,api,sessions,passwords,passkeys}.rs, src/server/approvals.rs, src/server/coordination.rs, src/server/roster.rs, src/server/limiter.rs",
+      "depth": "full",
+      "note": "Verified PERF-03/WT-06 (MAX_STREAMS_PER_ACCOUNT = 100, non-pinned readers via runtime.read, live.hidden + still_visible), ARCH36-004 (StaticAsset OnceLock ETag in web/mod.rs:38-63), PQ-074 (deterministic channel selection in web/passwords.rs:614-639), and checked web_sessions/passkey_challenges/approvals/web_links cleanup bounds."
+    },
+    {
+      "module": "src/service.rs, src/file_io.rs, src/ipc/unix.rs, src/workers.rs, src/client/{http,ws}.rs",
+      "depth": "partial",
+      "note": "Verified CONC-01 (2 s whole-request deadline in ipc/unix.rs), CONC-02/LC-004 (PendingChecksums / FilePool checksum offloading in check_resolution_evidence and start_hydration at src/service.rs:6437-6780), CONC-03/SYNC-007 (separate download/upload/history transfer threads per profile in src/workers.rs), PERF-02 & ARCH36-003 (kept_agent 10 s keep-alive and 605 s completion_agent in src/client/http.rs), PERF-04 (IDLE_POLL = 100 ms, cached indexed idle queries), and PQ-024 (1 ms WS poll + bounded connect/handshake timeouts in src/client/ws.rs). ARCH-01 deferral for src/service.rs (41,617 lines: ~23.5k prod, ~18.1k test) assessed as still reasonable pre-release."
+    },
+    {
+      "module": "src/messages.rs, src/snapshot.rs, src/bindings.rs, src/sync.rs, src/retention.rs, src/spool.rs, src/wake.rs, src/legacy/adapter.rs, src/journal.rs & local schemas",
+      "depth": "partial",
+      "note": "Verified PQ-075/PQ-076/ARCH37-005/ARCH38-002/ARCH39-001/LC39B-001 (local schema 20 indexes and +channel_id hints in bindings.rs, messages.rs, snapshot.rs, retention.rs, service.rs), ARCH37-002/ARCH38-001/SC38-002 (batch spool/binding/outbox/wake queries in snapshot.rs and wake.rs), ARCH37-004 (HashSet in spool::sweep), and PERF-04 (legacy IDLE = 3600 s; pending_upload_operations / settled_upload_operations / running_targets query plans)."
+    },
+    {
+      "module": "src/backup.rs, src/tui.rs, web/src/lib/live.ts, web/src/pages/channels.tsx",
+      "depth": "partial",
+      "note": "Verified OPS-08 (src/backup.rs:942-960 bounds Busy|Locked to BUSY_LIMIT = 30 s with lease renewal), TUI 2 s snapshot refresh off input thread (src/tui.rs), and PERF-03 web SSE visibility pause + coalesced channel reloads (web/src/lib/live.ts, web/src/pages/channels.tsx)."
+    },
+    {
+      "module": "Cargo.toml, deny.toml, .github/workflows/{preview,release}.yml, scripts/verify.py, web/{package.json,vite.config.ts}, docs/audit/bench.py, docs/system.md, docs/hld/17-keys-and-web-app.md, docs/release/{RELEASE_CANDIDATE,RELEASE_DECISION}.md",
+      "depth": "full",
+      "note": "Verified TEST-01 (verify.py runs npm test + web_changed_the_build; bench.py and baseline.md present and consistent) and BUILD-01 (release.yml depends on preview.yml, pins actions/manylinux digests/rustup SHA-256 and RUST_VERSION 1.98.1, sets SOURCE_DATE_EPOCH; cargo-deny and npm audit run in preview.yml). Confirmed schema 22 / local 20 documentation parity in docs/system.md and release notes."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code inspection of /tmp/pq-audit/neon across server DB/schema/migrations, auth/tokens, retention, purge, uploads, streaming/web API, local service/IPC/workers/file_io/journal/sync/snapshot/wake/backup/TUI, web frontend live updates, CI workflows, verify.py, and docs/audit/bench.py.",
+    "Direct line-by-line verification of all fixed-pending-review and deferred findings in review-context/findings.md within domains 6, 7, 8, 9, 10, and 15.",
+    "Manual SQLite index-coverage and transaction-scope analysis across all 22 server migrations and 20 local journal migrations against all hot-path writer and reader SQL queries."
+  ],
+  "limitations": [
+    "Strictly read-only audit inside /tmp/pq-audit/neon: no cargo build, cargo test, EXPLAIN QUERY PLAN execution, npm test, or docs/audit/bench.py runtime benchmarks were executed.",
+    "Test suites themselves were not exhaustively audited (assigned to specialist passes 8b-tests-server and 8c-tests-client); test code was inspected only where needed to verify architectural or performance invariants.",
+    "src/service.rs (~18,100 lines of embedded unit tests at the bottom of the 41,617-line file) and non-core CLI formatting paths were not read in full."
+  ],
+  "release_blockers": []
+}

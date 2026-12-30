@@ -1,0 +1,260 @@
+{
+  "summary": "Independent operations and supply-chain audit of Postquay snapshot /private/tmp/claude-501/s/619143845653/scratchpad/neon (cycle 35, pass 5-operations). All earlier pending-review fixes in scope (C34-OPS-001, C34-OPS-002, C33-OPS-001, PQ-090, PQ-091, and OPS-01 through OPS-12) were verified against real code and tests and hold up, as do the documented deferrals/partial rejections (OPS-12, PQ-079, C6-OPS-003, C6-OPS-004). Fresh end-to-end tracing of the client self-updater uncovered two confirmed P2 defects in src/self_update.rs::run_update: (1) service start/run recovery of an update interrupted at staged/verified/snapshot_taken with prior_service_state=\"running\" calls service::pause() while already holding service.lock, self-deadlocking for 30 seconds (STOP_TIMEOUT) and pushing ensure_service past its wait budget; and (2) a failure in write_pending(PHASE_REPLACED) immediately after activate_release omits restore_current, unpauses and spawns the un-health-checked new release live, and leaves pending.json pre-replaced so a subsequent resume enters finish_replacement with resumed=false and can overwrite post-migration writes with the pre-update snapshot.",
+  "findings": [
+    {
+      "id": "C35-OPS-001",
+      "title": "service start/run recovery of an interrupted update self-deadlocks for 30 seconds on its own service.lock",
+      "category": "reliability/self-update",
+      "location": "src/self_update.rs:2420-2422 (run_update), called from src/self_update.rs:1978-2055 (recover_pending_before_start -> recover_pending_steps) and src/service.rs:296-312 (run_foreground)",
+      "evidence": "In src/service.rs:296-312, run_foreground acquires an exclusive flock on state/service.lock (`let lock = ...`) before calling `self_update::recover_pending_before_start(&state)`. `recover_pending_before_start` clears `lifecycle.paused = false` (src/self_update.rs:1995-1999) and calls `recover_pending_locked(&root, state, /* spawn_service = */ false)`. When updates/pending.json is in PHASE_STAGED, PHASE_VERIFIED, or PHASE_SNAPSHOT_TAKEN, `recover_pending_steps` (src/self_update.rs:2028-2055) calls `run_update(..., spawn_service = false, resume = true)`. Inside `run_update`, line 2407 sets `prior = pending.prior_service_state.clone()` (which is \"running\" for any update interrupted after line 2415) and lines 2420-2422 unconditionally execute `if prior == \"running\" { let _ = service::pause(); }` without checking `spawn_service` (unlike line 2424 immediately below: `let held = if spawn_service { ... } else { None };`). `service::pause()` calls `change_lifecycle` (src/service.rs:3110-3154), which gets `ServiceError::Unavailable` (no IPC socket is bound yet) and then loops trying `ipc::acquire_lock(folder)` every 25 ms for `STOP_TIMEOUT` (30 s). Because the same process already holds an exclusive flock on service.lock in `run_foreground`, every `try_lock()` fails with `AlreadyRunning` for the full 30 seconds before `service::pause()` times out. Even the existing regression test `tests/self_update.rs::a_start_that_finishes_an_update_runs_the_new_program` (lines 974-1006) hits this 30-second self-deadlock on every run, masked only by its 60-second deadline.",
+      "reproduction": "1. Start a managed Postquay service (`postquay service start`). 2. Start `postquay self update --yes` and kill it after `updates/pending.json` records `prior_service_state: \"running\"` at phase `verified` or `snapshot_taken` (before `replaced`). 3. Run `postquay service start` (or trigger `ensure_service` via `postquay here`/`postquay run`/`postquay connect`). 4. Observe `run_foreground` hold `service.lock`, enter `recover_pending_before_start` -> `run_update(..., spawn_service=false, resume=true)`, and block for the full 30 seconds inside `service::pause()` -> `change_lifecycle` polling `service.lock` against itself before continuing; `ensure_service` (35 s total budget in src/cli/onboard.rs:206) can time out with `service_unavailable`.",
+      "root_cause": "`run_update` omitted the `spawn_service &&` guard on `if prior == \"running\" { let _ = service::pause(); }` (src/self_update.rs:2420-2422), even though the caller (`recover_pending_before_start`) already owns `service.lock` and has already cleared the update's pause flag with no running daemon to pause.",
+      "impact": "Every `service start` or login-supervisor `service run` that recovers an update interrupted between recording `prior_service_state: \"running\"` and `PHASE_REPLACED` stalls for 30 seconds in a busy lock-polling loop. User-facing onboarding/wrapper commands (`postquay here`, `run`, `connect`, `web`) that auto-start the service via `ensure_service` (35 s budget) can fail with `service_unavailable` once archive extraction, SHA-256 verification, and `doctor --json` are added on top of the 30 s stall. Moreover, if `service::pause()` were ever able to succeed on that path, it would re-set `lifecycle.paused = true` after `recover_pending_before_start` cleared it and `finish_replacement` (with `spawn_service == false`) would never call `service::resume()`, leaving the service permanently paused.",
+      "recommendation": "Gate line 2420 of `src/self_update.rs` on `spawn_service`: change `if prior == \"running\"` to `if spawn_service && prior == \"running\"`, matching the `if spawn_service` guards at lines 2424 and 2623.",
+      "tradeoffs": "None. When `spawn_service` is false, the calling `service start`/`service run` process already holds `service.lock`, no daemon is serving, and `recover_pending_before_start` has already cleared the update's pause preference before opening any journal.",
+      "verification": "Tighten `tests/self_update.rs::a_start_that_finishes_an_update_runs_the_new_program` (or add a companion assertion measuring elapsed time from spawning `old` until `service status` reports `running`) to assert recovery completes well below `STOP_TIMEOUT` (e.g., < 15 s). Prove the assertion fails before the fix (taking >= 30 s) and passes after.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C35-OPS-002",
+      "title": "Failed write_pending(PHASE_REPLACED) after activate_release unpauses and spawns the unverified new binary and allows a later resume to discard post-migration writes",
+      "category": "reliability/data-integrity",
+      "location": "src/self_update.rs:2448-2476 (run_update), src/self_update.rs:2222-2231 (fail_pending), src/self_update.rs:2028-2055 (recover_pending_steps), src/self_update.rs:2530-2548 (put_previous_back)",
+      "evidence": "In `src/self_update.rs:2448-2462`, after `activate_release(root, &manifest.version, &binary)` succeeds (switching the `current` symlink to `releases/<new>`), `run_update` sets `pending.phase = PHASE_REPLACED` in memory and calls `let recorded = write_pending(root, pending);`. Unlike the `activate_release` error branch directly above (lines 2448-2452), the `if let Err(error) = recorded` branch (lines 2458-2461) does NOT call `restore_current(root, &pending.from_version)` before dropping `held` and calling `restart_prior_service(&prior, paused, spawn_service)`. Because `restart_prior_service` (src/self_update.rs:3630-3645) calls `service::resume()` and spawns `root.join(\"current\").join(BIN_NAME)`, it unpauses and starts the un-health-checked new binary live while `update()` returns `Err(write_failed)` and `install.json`/`updates/state.json` still name `from_version`. Because `pending.phase` in memory is `PHASE_REPLACED`, `fail_pending` (lines 1945, 2222-2231) does nothing, leaving `updates/pending.json` on disk at `PHASE_VERIFIED` or `PHASE_SNAPSHOT_TAKEN`. On the next `postquay self update` or `service start`, `cannot_resume` (line 2206) allows resuming because `active == pending.to_version`, `recover_pending_steps` (line 2028) calls `run_update(..., resume = true)`, and `run_update` line 2475 unconditionally passes `resumed = false` into `finish_replacement`. If `finish_replacement`'s health check fails for that release, `put_previous_back` (line 2536: `if schema_now > readable_schema && resumed`) skips the newer-writes fingerprint check and unconditionally restores `pending.snapshot_id` (line 2545), destroying any messages written while the unverified new binary ran unpaused.",
+      "reproduction": "1. Run a managed install at schema N with the service running. 2. Initiate `postquay self update --yes` to a schema-(N+1) release whose `doctor` check will fail, and inject a write failure on `updates/pending.json` immediately after `activate_release` (e.g., ENOSPC after copying the binary into `releases/<new>` or read-only `updates/`). 3. Observe `write_pending(PHASE_REPLACED)` fail, `restart_prior_service` call `service::resume()` and spawn `current/postquay` (the unverified new binary), which migrates `journal.sqlite` to N+1 and accepts new messages while `updates/pending.json` remains at `snapshot_taken`. 4. Restore write access to `updates/` and run `postquay self update --yes`. 5. `recover_pending_steps` enters `run_update(..., resume=true)` -> `finish_replacement(..., resumed=false)`; the failing health check invokes `put_previous_back(..., resumed=false)`, bypassing the fingerprint check and restoring the pre-migration snapshot, silently losing the messages written in step 3.",
+      "root_cause": "Two coupled gaps in `src/self_update.rs::run_update`: (1) the `write_pending(PHASE_REPLACED)` error path drops `held` and calls `restart_prior_service` without restoring the `current` symlink to `pending.from_version` (and without withholding service restart if rollback of `current` also fails); and (2) `run_update` hardcodes `resumed = false` when calling `finish_replacement` (line 2475) even when `run_update` itself is resuming an interrupted update (`resume == true`) where `current` may already point to `to_version` (which can also happen after a hard crash between `activate_release` and `write_pending`).",
+      "impact": "A transient write/ENOSPC failure right after binary activation starts an unverified, un-health-checked binary live and unpaused, diverging runtime execution from `install.json`/`updates/state.json`. If the release performs a schema migration and later fails health validation on recovery, the bypassed fingerprint guard allows the updater to overwrite the migrated journal with the pre-update snapshot and silently lose messages.",
+      "recommendation": "1. In `src/self_update.rs::run_update`, handle `recorded = Err(error)` while `held` is still held: attempt `restore_current(root, &pending.from_version)`. If restoring `current` succeeds, revert `pending.phase` in memory to its prior phase (so `fail_pending` records failure), drop `held`, and call `restart_prior_service` (which now safely starts `from_version`). If `restore_current` fails, do NOT unpause or spawn the unverified new binary; drop `held` and return the error with recovery guidance. 2. In `run_update`, track whether `current` already pointed to `manifest.version` on entry (`let already_active = resume && active_release(root).as_deref() == Some(manifest.version.as_str());`) and pass `already_active` (instead of hardcoded `false`) as `resumed` to `finish_replacement` so `put_previous_back` always enforces the newer-writes fingerprint guard if the new binary may already have run.",
+      "tradeoffs": "If both `write_pending` and `restore_current` fail (e.g., severe ENOSPC or read-only filesystem), leaving the service stopped rather than starting an unverified binary trades immediate availability for avoiding unverified execution and silent data loss; the operator recovers cleanly by freeing space and re-running `postquay self update` or `postquay service start`.",
+      "verification": "Add an integration/unit test simulating a `write_pending(PHASE_REPLACED)` failure (e.g., making `updates/` read-only right before `PHASE_REPLACED` or via fault injection) and asserting (a) `current` is restored to `from_version` before restarting the service, (b) if `current` cannot be restored, the new binary is not unpaused/started, and (c) resuming from `PHASE_SNAPSHOT_TAKEN` when `current` already points to `to_version` and the journal has migrated with new writes refuses to overwrite the journal with the old snapshot when health check fails.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Backup and restore (src/backup.rs) uses SQLite online backup through a read-only connection with a pinned snapshot, owner-only file permissions, atomic manifest/checksum writes, fsynced encrypted outputs before plaintext removal (C34-OPS-001), explicit decryption_failed classification (C34-OPS-002), bounded 30 s busy timeout, and 60 s throttled lease renewals (OPS-08).",
+    "Release signing and verification (src/release.rs, scripts/release.py, packaging/install.sh) uses canonical JSON manifests, Ed25519 sshsig verification with pinned trust stores, monotonic rotation_seq and release_seq replay floors, and fails closed before extracting or executing candidate binaries.",
+    "CI and release supply chain (.github/workflows/release.yml, preview.yml, deny.toml, web/package-lock.json) pins GitHub Actions by commit SHA, manylinux containers by SHA-256 digest, rustup-init and cargo-deny by version and SHA-256, Rust to 1.98.1, verifies web/dist reproducibility, and enforces npm lockfile HTTPS + SRI integrity across all 250 entries.",
+    "Deployment templates and scripts (deploy/provision.sh, Caddyfile.template, postquay.service, firewall.nft, pilot-check.sh, rollback.md) enforce loopback-only binding, systemd sandboxing, URI/header redaction in Caddy access and default error logs, read-only pre-start --check-config as the postquay user, and preservation of existing server.toml settings across upgrades.",
+    "IPC accept-loop waker (PQ-090) and session signal forwarding (PQ-091) cleanly eliminate the Unix shutdown hang and signal-delivery races with self-pipe polling and Dekker SeqCst bitmask synchronization."
+  ],
+  "coverage": [
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2710) and inspected encryption, lease management, SQLite online backup, restore transaction, deletion reconciliation, and tests/backup.rs encrypted round-trip test."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-4250) covering managed install records, snapshots, uninstall, update/resume/recovery state machine, rollback, doctor_check_bounds, and health/fingerprint logic. Found C35-OPS-001 and C35-OPS-002."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read all 1507 lines covering allowlist diagnostics, managed install root resolution, bundle writing, permissions, disk usage, and unit tests."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read all 1018 lines covering canonical manifest parsing, sshsig verification, trust store rotation, expiry, and replay checks."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read all 1061 lines covering Linux systemd user unit and macOS launchd plist generation, login_executable indirection, conflict handling, and install-scoped uninstall."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "full",
+      "note": "Read mod.rs, protocol.rs, share.rs, writer.rs, inventory.rs (production), adapter.rs (production + C33-OPS-001 test), import.rs (production), and cutover.rs (production). Verified role error propagation, parent-first ordering, cutover state machine, and rollback export."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "full",
+      "note": "Read all 575 lines covering read-only header-only config/data-dir/database/lock/headroom checks."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Read lines 1-750 (migration table, runner, and full validate_objects across schemas 1-18) plus src/server/schema/018_transfer_index.sql; skipped unit tests."
+    },
+    {
+      "module": "src/server/shutdown.rs",
+      "depth": "full",
+      "note": "Read all 85 lines covering early SIGTERM/Ctrl-C listener registration."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1067 lines including Waker self-pipe, poll accept loop, nonblocking restoration, fallback_dir, peer credentials, and unit tests."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Followed execution paths from self_update, legacy, and ipc: read run_foreground/start/lock_after_a_stop (lines 241-350), AcceptLoop (lines 1650-1810, 22410-22450), pause/resume/change_lifecycle (lines 1819-1844, 3110-3155), and hand_over/stop_legacy_share (lines 9525-9580)."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "partial",
+      "note": "Read mod signals, run_to_end, and early_signals_are_all_forwarded_without_racing_watch (lines 745-900, 1250-1301) for PQ-091."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "partial",
+      "note": "Read ensure_service (lines 185-230) to trace service start wait budget under C35-OPS-001."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read all 1400 lines covering POSIX sh verification, trust store merge/validation, replay floor checks, atomic symlink activation, PATH edits, and fallback uninstall."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Read all 8 files: Caddyfile.template, firewall.nft, pilot-check.sh, postquay.service, provision.sh, server.toml.template, README.md, rollback.md."
+    },
+    {
+      "module": ".github/workflows/",
+      "depth": "full",
+      "note": "Read preview.yml and release.yml in full."
+    },
+    {
+      "module": "scripts/",
+      "depth": "partial",
+      "note": "Read release.py, verify.py, and host_pilot.py in full; skimmed sprint_workflow.py and sync_agent_skills.py (lines 1-100 each); did not read Python test scripts."
+    },
+    {
+      "module": "build.rs, Cargo.toml, Cargo.lock, deny.toml, web/package.json, web/package-lock.json, web/vite.config.ts",
+      "depth": "full",
+      "note": "Read build.rs, Cargo.toml, deny.toml, web/package.json, web/vite.config.ts in full; audited Cargo.lock (377 packages, 30 duplicates, reverse dep chains) and web/package-lock.json (250 packages, licenses, HTTPS URLs, integrity hashes) via read-only Python scripts."
+    },
+    {
+      "module": "docs/publishing.md, docs/release/",
+      "depth": "full",
+      "note": "Read docs/publishing.md, docs/release/RELEASE_CANDIDATE.md, and docs/release/RELEASE_DECISION.md in full."
+    },
+    {
+      "module": "C34-OPS-001",
+      "depth": "full",
+      "note": "Verified in src/backup.rs:1007-1015: encrypted ciphertext files are set to 0600 and fsynced via File::open(&ciphertext).and_then(|f| f.sync_all()) before removing plaintext and calling sync_dir on parent, all prior to writing manifest.json."
+    },
+    {
+      "module": "C34-OPS-002",
+      "depth": "full",
+      "note": "Verified in src/backup.rs:377-382, 526-546, src/domain.rs:1868, and tests/backup.rs:1100-1122: AgeTool::decrypt maps decryption failure to BackupError::decryption_failed() (retryable=false, exit 2) naming --decrypt-with; regression test asserts decryption_failed with wrong identity."
+    },
+    {
+      "module": "C33-OPS-001",
+      "depth": "full",
+      "note": "Verified in src/legacy/adapter.rs:1871-1953, 2022-2110, 2226-2295, 3820-3877 and src/service.rs:9535-9550: role_for_agent propagates journal errors, unless_unmapped only swallows unmapped/invalid_parent, hand_over records errors via legacy.missed for retry, and unit test corrupts display_name to verify Err."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified in src/ipc/unix.rs:176-265, src/service.rs:1658-1800, 22415-22432, tests/self_update.rs:290-395, tests/exit_s11.rs:328-425, tests/onboard.rs:163-185: self-pipe waker with FD_CLOEXEC/O_NONBLOCK, poll accept loop restoring blocking mode on macOS, Drop on AcceptLoop, unit test drops socket dir before stop, and test guards stop detached daemons and wait on service.lock."
+    },
+    {
+      "module": "PQ-091",
+      "depth": "full",
+      "note": "Verified in src/session.rs:756-852, 1253-1291 and tests/lifecycle.rs:975-1065: PENDING atomic bitmask with SeqCst Dekker store-load ordering, concurrent unit test passes without lost signals, and GroupGuard kills process group before reaping."
+    },
+    {
+      "module": "OPS-01",
+      "depth": "full",
+      "note": "Verified in src/doctor.rs:309-314, 344, 1252-1290: doctor reads install.json, updates/pending.json, and updates/state.json from self_update::managed_install_root()."
+    },
+    {
+      "module": "OPS-02",
+      "depth": "full",
+      "note": "Verified in src/self_update.rs:3695-3744: doctor_check_bounds inspects value.get(\"data\") for ok, protocol_major, schema_version bounds, and non-empty checks without failures."
+    },
+    {
+      "module": "OPS-03",
+      "depth": "full",
+      "note": "Verified in src/self_update.rs:1859-1896: self_update::update calls release::verify_metadata_bytes_with_rotation before returning the \"current\" no-op outcome."
+    },
+    {
+      "module": "OPS-04",
+      "depth": "full",
+      "note": "Verified in src/self_update.rs:163-168 and src/supervisor.rs:64-68, 148-153, 272-275: both Linux and macOS login registrations resolve through login_executable to current/postquay."
+    },
+    {
+      "module": "OPS-05",
+      "depth": "full",
+      "note": "Verified in src/legacy/adapter.rs:1030-1036, 1894-1940: STATUS messages resolve peer role via peer_role(sender_role) for both OWNER and INFRA."
+    },
+    {
+      "module": "OPS-06",
+      "depth": "full",
+      "note": "Verified in packaging/install.sh:592-611, 837-847, 1252-1255: key-order-independent path_edit parsing, last_release_seq check in updates/state.json, and strict --base-url character rejection."
+    },
+    {
+      "module": "OPS-07",
+      "depth": "full",
+      "note": "Verified in src/self_update.rs:2887-2893: rollback re-reads install.json and updates/state.json after recover_pending_locked."
+    },
+    {
+      "module": "OPS-08",
+      "depth": "full",
+      "note": "Verified in src/backup.rs:58-61, 616-628, 934-949: 30 s BUSY_LIMIT on Busy/Locked backup steps and 60 s LEASE_RENEW_SECONDS throttle."
+    },
+    {
+      "module": "OPS-09",
+      "depth": "full",
+      "note": "Verified in src/server/check.rs:15, 118, 155-235 and deploy/pilot-check.sh:32, 55: both use schema version 18 (constant in Rust, default 18 in script)."
+    },
+    {
+      "module": "OPS-10",
+      "depth": "full",
+      "note": "Verified in .github/workflows/release.yml, preview.yml, src/self_update.rs:1388, packaging/install.sh:16: SHA-pinned actions, digest-pinned containers, SHA-256-verified rustup-init and cargo-deny, pinned Rust 1.98.1, and GitHub Pages default URL."
+    },
+    {
+      "module": "OPS-11",
+      "depth": "full",
+      "note": "Verified in src/server/migrate.rs:709-725: validate_objects checks events_work_transferred and all 7 other schema-18 indexes."
+    },
+    {
+      "module": "OPS-12",
+      "depth": "full",
+      "note": "Verified in Cargo.toml and Cargo.lock: tungstenite is deduplicated to 0.29.0, keyring uses async-secret-service (not sync-secret-service), and remaining transitive duplicates (sha2 0.10/0.11, rand 0.8/0.9, webpki-roots 0.26/1.0, etc.) come from upstream crates."
+    },
+    {
+      "module": "PQ-079",
+      "depth": "full",
+      "note": "Verified in deny.toml:17-29 and Cargo.lock (zbus 4.4.0 via keyring 3.6.3); deferral rationale matches actual lockfile state."
+    },
+    {
+      "module": "C6-OPS-003",
+      "depth": "full",
+      "note": "Verified git safe.directory addition in .github/workflows/release.yml:56; live execution remains pending a GitHub Actions run."
+    },
+    {
+      "module": "C6-OPS-004",
+      "depth": "full",
+      "note": "Verified cannot_resume active_release check in src/self_update.rs:2196-2214; POSIX sh lock omission remains an acceptable documented limit."
+    }
+  ],
+  "checks_run": [
+    "Static source audit of all files listed in coverage",
+    "Read-only Python inspection of Cargo.lock (package counts, duplicate versions, reverse dependency chains)",
+    "Read-only Python inspection of web/package-lock.json (lockfileVersion, production/dev licenses, HTTPS resolved URLs, SRI integrity hashes)",
+    "JSON schema validation of this report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json"
+  ],
+  "limitations": [
+    "Per review rules, did not build or run Postquay, cargo test, cargo audit, cargo deny, npm audit, shellcheck, or git; vulnerability advisory databases and live runtime behavior could not be executed in this pass.",
+    "GitHub Actions workflows (.github/workflows/release.yml and preview.yml), including the manylinux container builds and C6-OPS-003 safe.directory fix, have not run on this branch and could not be executed.",
+    "External operator-only conditions recorded in docs/release/RELEASE_DECISION.md remain outside static audit scope: production signing key ceremony (S11-O3), live DigitalOcean pilot and restore drill (S5-O1), live coding-host pilot (S9-O1), real Desktop/comms legacy share inventory (S10-O1), and native macOS CI (S11-O4)."
+  ],
+  "release_blockers": [
+    "External shipping conditions already documented in docs/release/RELEASE_DECISION.md (macOS CI pass, production signing key ceremony and URL ownership, live DigitalOcean and coding-host pilots, and real legacy-share inventory) remain unfulfilled for unconditional shipping.",
+    "No P0/P1 defects found in operations and supply chain; C35-OPS-001 and C35-OPS-002 are P2 self-update recovery defects recommended to fix before shipping managed self-updates."
+  ]
+}

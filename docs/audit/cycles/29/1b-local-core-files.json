@@ -1,0 +1,265 @@
+{
+ "summary": "The local core files of this half are sound. The earlier fixes in the area hold, except that the fix of LC28C-03 missed one branch: downloaded evidence. That is one P4 finding. No defect was found that blocks a release.",
+ "findings": [
+  {
+   "id": "LC29B-01",
+   "title": "The fix of LC28C-03 is incomplete: a downloaded evidence file that cannot be looked at for a moment is still recorded as missing",
+   "category": "reliability and recovery",
+   "location": "src/service.rs:5996-6016 (check_resolution_evidence, the \"remote\" branch); compare is_gone at 5830, files_unread at 5740, checksum at 5866, start_hydration at 6117 and 6208",
+   "evidence": "The branch computes `present` with `row.cache_path.as_deref().map(Path::new).is_some_and(Path::exists)`. `Path::exists` returns false for every stat error, not only for a file that is gone. When it is false the row is set to corrupt with MISSING_LOCAL_FILE and the command is refused with evidence_unverified. The fix of LC28C-03 added is_gone (`matches!(path.try_exists(), Ok(false))`) and the retryable files_unread, and uses them for local evidence and for reading an attachment, but not here. review-context/findings.md says of LC28C-03 that only a file that is gone or changed is marked and any other error asks to try again. The named test, a_local_resolution_refuses_unverified_evidence_and_accepts_restored_bytes, covers local attachments only.",
+   "reproduction": "1. In a server channel, download an attachment so that its row is verified with a cache_path. 2. Make the stat of that path fail with an error other than not found, for example by removing the search permission from the cache folder, or through an I/O error of the disk. 3. Resolve the thread with that attachment as evidence. By reading the code: the row becomes corrupt with MISSING_LOCAL_FILE and the answer is evidence_unverified, although the file is intact. 4. Restore the access and resolve again: it is still refused, because the row is no longer verified, until the file is downloaded again. Not run.",
+   "root_cause": "One of the places that decide whether a file is missing kept Path::exists when the others were changed to try_exists.",
+   "impact": "An intact downloaded file loses its verified state, and the agent is told, with an error that is not retryable, that its evidence is not verified. It has to download the file again, which needs the server to be reachable and to still hold the file. No message is lost. It needs a rare file system error.",
+   "recommendation": "In the remote branch, treat a missing cache_path or `Ok(false)` from try_exists as missing, and return files_unread() without changing the row when try_exists is an error.",
+   "tradeoffs": "None of note: a file whose folder stays unreadable is answered with a retryable error until it is readable, as for local evidence already.",
+   "verification": "Add a Unix test with a verified remote row whose cache folder has mode 0 (skipped for root): the resolution must answer service_busy, the row must stay verified, and after the mode is restored the same resolution must pass the evidence check. Keep a case where the file is really deleted and the row becomes corrupt.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Every local schema migration runs in one transaction, and the tests force failures to show that the earlier version stays intact.",
+  "Spool rows are reserved before a copy and released only after the copy has ended, and the sweep keeps every file that a queued, held or quarantined send, an upload or a message still names.",
+  "A local trim computes its choice again before it deletes anything, and works in groups with a record of what was done.",
+  "The socket code checks the owner of the peer and gives a whole message one deadline."
+ ],
+ "coverage": [
+  {
+   "module": "src/journal.rs",
+   "depth": "full",
+   "note": "All non-test code read. Tests read except the last ones, from about line 2040 (listed by name)."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "Code and tests read."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "Code and tests read."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "full",
+   "note": "Code and tests read."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "Code read; tests read except for a few lines around 2490-2503."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Code and tests read."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "full",
+   "note": "Code read; tests read to about line 1984."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Code and tests read."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Code read; tests read except about lines 770-795."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "full",
+   "note": "Code and tests read. Windows is not supported in this release and nothing was compiled."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the ranges reached by calls from my files: attachments and evidence, file jobs, send and hold, retention, detach, reattach, archive and restore, start-up."
+  },
+  {
+   "module": "src/messages.rs, src/sync.rs, src/sync_quarantine.rs, src/attachments.rs, src/workers.rs, src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Only the functions reached by calls from my files."
+  },
+  {
+   "module": "src/server/sync.rs, src/server/membership.rs, src/server/sessions.rs",
+   "depth": "partial",
+   "note": "Only the access checks of events and snapshot pages and the session code called for."
+  },
+  {
+   "module": "review-context/changes.diff and review-context/baseline.md",
+   "depth": "not_read",
+   "note": "Not read; the current code was reviewed instead."
+  },
+  {
+   "module": "PQ-014, LC20B-02, LC21B-01",
+   "depth": "full",
+   "note": "History that only this computer has is protected through share_in_use and messages_on_share. The test was read and can fail."
+  },
+  {
+   "module": "PQ-016",
+   "depth": "full",
+   "note": "read_message reads in slices of 100 ms until its own deadline; the tests for a missed wake-up were read."
+  },
+  {
+   "module": "PQ-066",
+   "depth": "full",
+   "note": "reply_to is right; test read."
+  },
+  {
+   "module": "CONC-01",
+   "depth": "full",
+   "note": "The whole message has one deadline; the test with a byte-by-byte sender was read."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "Cache files are removed only when the cache was cleared."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "The roster order is right."
+  },
+  {
+   "module": "LC-009, LC22B-02",
+   "depth": "full",
+   "note": "Quarantined sends are counted, exported with may_have_arrived and discarded; test read."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "The second fallback folder is used by both sides; test read."
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "full",
+   "note": "Pending spool rows are taken as interrupted at start, whatever their age; sweep test read."
+  },
+  {
+   "module": "LC10-04, LC11-03",
+   "depth": "full",
+   "note": "Exported files, their folder and new parent folders are synced."
+  },
+  {
+   "module": "LC14B-01",
+   "depth": "full",
+   "note": "Only a folder made for the export gets mode 0700; test read."
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "full",
+   "note": "A trim that stops part way is recorded with what it did; test read."
+  },
+  {
+   "module": "LC17B-01",
+   "depth": "full",
+   "note": "The names of trimmed files are cleared from the outbox, also by schema 20; upgrade test read."
+  },
+  {
+   "module": "LC17B-02",
+   "depth": "full",
+   "note": "The policy and its audit entry are written in one transaction; test read."
+  },
+  {
+   "module": "LC19B-01",
+   "depth": "full",
+   "note": "Interrupted trims are closed at start and at import."
+  },
+  {
+   "module": "LC20B-01",
+   "depth": "full",
+   "note": "detach --remove-cache works on a channel that is detached already."
+  },
+  {
+   "module": "LC22B-01",
+   "depth": "full",
+   "note": "A purged state survives detach and stop."
+  },
+  {
+   "module": "LC26B-01",
+   "depth": "full",
+   "note": "A trim commits in groups of 500 threads; the test counts the commits."
+  },
+  {
+   "module": "LC27B-01",
+   "depth": "full",
+   "note": "channel_list uses FIRST_VISIBLE."
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "full",
+   "note": "bind_resolved refuses a detached channel."
+  },
+  {
+   "module": "LC16B-001",
+   "depth": "full",
+   "note": "A taken agent name is freed when a channel is adopted; test read."
+  },
+  {
+   "module": "LC7-03",
+   "depth": "full",
+   "note": "free_the_name is right; test read."
+  },
+  {
+   "module": "LC13B-02, LC12B-002",
+   "depth": "full",
+   "note": "is_own_agent and only_own_agent choose only an agent of this person."
+  },
+  {
+   "module": "LC24C-02",
+   "depth": "full",
+   "note": "An import waits for its place and stops when the service stops."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "full",
+   "note": "is_gone on a connection tells a client that left from one that listens; test read."
+  },
+  {
+   "module": "LC12B-001",
+   "depth": "full",
+   "note": "SERVER_ERRORS names each refusal, and its test compares it with the server's own list."
+  },
+  {
+   "module": "LC24B-01",
+   "depth": "full",
+   "note": "remote_pending reports reads without a possible change; test read."
+  },
+  {
+   "module": "PQ-084",
+   "depth": "full",
+   "note": "unless_closed is in place."
+  },
+  {
+   "module": "LC28B-01",
+   "depth": "full",
+   "note": "set_observed_lifecycle keeps membership_revoked, and the test fails without that. Other places that clear last_error on an archive or restore take their state from event and snapshot pages, which the server refuses to anybody without an active membership, or from a refused send. I found no way to reach them after leaving."
+  },
+  {
+   "module": "LC28C-03",
+   "depth": "partial",
+   "note": "Fixed for local evidence and for reading an attachment. Not fixed for downloaded evidence: see LC29B-01."
+  },
+  {
+   "module": "LC28C-01, LC28C-02",
+   "depth": "not_read",
+   "note": "They concern the legacy code, which is not in this half."
+  }
+ ],
+ "checks_run": [
+  "Read and search commands only (sed, grep, cat, ls); the report was parsed and its required keys were compared with schema.json."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, lint, product, network, git or docker. The finding rests on reading the code.",
+  "The test results in review-context/evidence.md are the implementer's and were not verified.",
+  "service.rs, messages.rs, sync.rs and the server files were read only where a call led there."
+ ],
+ "release_blockers": []
+}

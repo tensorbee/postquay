@@ -1,0 +1,148 @@
+{
+  "summary": "Round 43 independent read-only audit of specialist pass 8c-tests-client against Postquay commit 6a1de57 (/tmp/pq-audit/neon). Audited all 39 client/CLI/TUI/legacy/installer/release integration test suites in tests/*.rs (excluding server*, exit_*, web, operational_drills, backup, purge_job, retention_policy), all 9 shared helpers in tests/support/*.rs, all 7 Python test suites (including tests/linux_reboot/*), all 7 scripts in scripts/, both workflows in .github/workflows/, and .gitattributes. Verified all prior fixed-pending-review items in scope (TESTB42-001, TEST-01, BUILD-01, OPS-10, TESTB33-001, TESTB35-001, TESTB37-003, TESTB37-004, TESTB37-005, TESTA38-001) directly against source. Found zero release blockers and three concrete P3 test-harness reliability/oracle defects: (1) TESTB43-001 unbounded child.wait() and unjoined PTY reader thread race before secret-leak assertions in tests/profiles.rs::PtyRun::finish, (2) TESTB43-002 unguarded join_child spawn and missing BrokenPipe tolerance in tests/queue.rs (parallel gap to TESTB42-001), and (3) TESTB43-003 missing try/finally cleanup and single-PID timeout kill in tests/test_pipe_install.py::run_on_terminal.",
+  "findings": [
+    {
+      "id": "TESTB43-001",
+      "title": "PtyRun::finish in tests/profiles.rs blocks indefinitely without a timeout and races the detached PTY reader thread before secret-leak assertions",
+      "category": "Testing / Resource lifecycle and concurrency",
+      "location": "tests/profiles.rs:348-393, 649-656",
+      "evidence": "In PtyRun::spawn (tests/profiles.rs:354-367), the PTY master reader thread is spawned detached via std::thread::spawn without retaining its JoinHandle. In PtyRun::finish (tests/profiles.rs:389-393), the helper executes `let status = self.child.wait().expect(\"wait for pty command\");` with no deadline and immediately reads `self.output.lock()` without closing `self.master` or joining the reader thread. At lines 649-656, the test sends `y\\n`, calls `let (pty_status, pty_text) = pty.finish();`, immediately checks `assert!(!pty_text.contains(&pty_secret))`, and pushes `pty_text` into `outputs` for the final secret sweep (`pqa_`, `pqr_`, `invite_secret`, `pty_secret` at lines 995-999).",
+      "reproduction": "1. Hang case: introduce any stall in `postquay channel join --profile ops` after confirmation (e.g. a waiting prompt or blocked daemon call) and run `cargo test --test profiles`. `PtyRun::finish` blocks permanently in `self.child.wait()` and never triggers `PtyRun::drop`. 2. Output race case: have `channel join` emit output (or an accidental secret/error line) immediately before exit; if `self.child.wait()` returns before the detached reader thread finishes draining `reader_fd`, `pty_text` omits the trailing bytes and the leak assertion at lines 652-656 and 995-999 inspects incomplete output.",
+      "root_cause": "PtyRun::finish neither bounds child termination (unlike every other PTY harness in tests/tui*.rs and tests/native_macos.rs, which use a bounded try_wait loop) nor synchronizes with the background PTY reader thread before returning the captured buffer.",
+      "impact": "A regression that stalls interactive `channel join` hangs the test binary indefinitely until an external CI timeout kills the job, bypassing `PtyRun::drop` cleanup. Under normal runs, trailing PTY output emitted right before process exit can be dropped from `pty_text`, weakening both failure diagnostics and the secret-leak sweep.",
+      "recommendation": "Store the reader `Option<std::thread::JoinHandle<()>>` on `PtyRun`. In `PtyRun::finish`, wait for `self.child` with a bounded `try_wait` loop (e.g. 60s), killing and reaping on timeout before panicking, then drop/close `self.master` if needed and join the reader handle so EOF/EIO drains all remaining PTY bytes before locking `self.output`.",
+      "tradeoffs": "Adds ~15 lines to `PtyRun`; negligible runtime overhead since the reader thread hits EOF/EIO immediately once the child exits and the last slave fd closes.",
+      "verification": "Run `cargo test --locked --test profiles` under `dbus-run-session` on Linux (and verify timeout termination and complete trailing output capture with a temporary unit/harness check).",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB43-002",
+      "title": "Unguarded join_child spawn and missing BrokenPipe tolerance in tests/queue.rs (parallel gap to TESTB42-001)",
+      "category": "Testing / Resource lifecycle and concurrency",
+      "location": "tests/queue.rs:483-501",
+      "evidence": "While Cycle 42 fixed `spawn_session_stdin` in tests/queue.rs:176-206 by wrapping the spawned child in `SessionGuard` and tolerating `ErrorKind::BrokenPipe`, lines 483-501 in `kill_during_and_before_a_send` still spawn `postquay channel join --profile ops --stdin --yes` into a raw `mut join_child` with no Drop guard and write stdin via `.write_all(format!(\"{invite}\\n\").as_bytes()).expect(\"write invite\")` without tolerating `BrokenPipe`.",
+      "reproduction": "Cause `postquay channel join --profile ops --stdin --yes` to exit early before reading stdin (for example, by rejecting flags or failing profile lookup while the daemon is unavailable). `write_all` fails with `BrokenPipe` and panics inside `.expect(\"write invite\")`, discarding the child's stdout/stderr error envelope and dropping `join_child` without `kill()` or `wait()`.",
+      "root_cause": "An inline `Command::spawn` + `write_all` block in `tests/queue.rs` was missed when `SessionGuard` and `BrokenPipe` handling were applied to `spawn_session_stdin` and other helpers in `TESTB42-001`.",
+      "impact": "Early failure of `channel join` produces an uninformative `BrokenPipe` panic instead of surfacing the CLI's JSON error envelope and leaks an unreaped subprocess handle on unwind.",
+      "recommendation": "Wrap `join_child` in `SessionGuard` (or extract a shared `run_stdin` helper in `tests/queue.rs` using `SessionGuard`), ignore `std::io::ErrorKind::BrokenPipe` on `write_all`, and consume the guarded child via `wait_with_output()`.",
+      "tradeoffs": "Minimal (~10 lines); aligns `join_child` with `spawn_session_stdin` and `session_run_stdin` in the same file.",
+      "verification": "Run `cargo test --locked --test queue` under `dbus-run-session`; verify that passing an invalid flag to the `channel join` invocation surfaces the JSON error assertion rather than panicking on `write invite`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB43-003",
+      "title": "tests/test_pipe_install.py::run_on_terminal leaks PTY fd/child on exception and kills only the outer shell PID on timeout",
+      "category": "Testing / Resource lifecycle and concurrency",
+      "location": "tests/test_pipe_install.py:29-54",
+      "evidence": "`run_on_terminal` forks a PTY child with `pid, fd = pty.fork()` (line 33), executes `sh -c \"cat '<installer>' | sh ...\"`, and runs a `while` loop calling `select.select`, `os.read`, and `os.write` with no `try/finally` guarding `os.close(fd)` and `os.waitpid(pid, 0)`. On timeout (`else:` at lines 51-52), it calls `os.kill(pid, 9)` (single PID) rather than `os.killpg(pid, signal.SIGKILL)`.",
+      "reproduction": "1. Exception path: if `os.write(fd, ...)` raises `OSError` (e.g. `EIO` when the piped installer exits between `os.read` and `os.write`) or `select.select` raises, execution exits `run_on_terminal` before lines 53-54, leaking `fd` and leaving `pid` unreaped. 2. Timeout path: if the inner `sh` in the `cat ... | sh` pipeline hangs past 30s, `os.kill(pid, 9)` terminates only the outer `sh -c` process; pipeline descendants are not SIGKILLed directly and rely on `SIGHUP` from `os.close(fd)`.",
+      "root_cause": "Missing `try/finally` resource cleanup around the PTY master fd and child PID, and single-PID `os.kill` instead of process-group termination for a session leader created by `pty.fork()`.",
+      "impact": "On error or timeout in pipe-install tests, master PTY descriptors or child/pipeline processes can leak across test cases or remain unreaped until unittest process exit.",
+      "recommendation": "Wrap the loop in `try/finally` that always closes `fd` (ignoring `OSError` if already closed) and kills/reaps the process group on abnormal exit or timeout via `os.killpg(pid, signal.SIGKILL)` (falling back to `os.kill(pid, signal.SIGKILL)` if the group already exited) followed by `os.waitpid(pid, 0)`. Also use `os._exit(127)` in the `pid == 0` branch if `os.execvpe` raises, and decode output with `errors=\"replace\"`.",
+      "tradeoffs": "Adds ~10 lines of standard-library cleanup to the helper; zero change to test coverage or runtime on passing runs.",
+      "verification": "Run `python3 -m unittest tests.test_pipe_install -v` on Linux and macOS, plus verify timeout cleanup against a hanging command in a local check.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Cycle 42 fix TESTB42-001 is cleanly implemented across all five reported call sites (tests/queue.rs:176-206, tests/wake.rs:296-325, tests/session.rs:256-306, tests/native_macos.rs:219-277, tests/cli.rs:945-987), with immediate RAII Drop guards before fallible I/O and kill+wait cleanup on unwind/timeout.",
+    "Strong fixture isolation and cleanup discipline across the client test suites: tests/support/scratch.rs registers per-thread cleanup that runs after test values (and ServiceGuards) drop, tests/support/server.rs pins ephemeral ports via pin_origin/pin_origin_as without TOCTOU port-reservation races and configures 5s busy_timeout in open_db, and tests/self_update.rs uses deterministic lock/sentinel synchronization (TESTB37-004).",
+    "Comprehensive real-binary end-to-end coverage without mocks: real PTYs for TUI screens (including NO_COLOR, plain mode, SIGTERM/SIGHUP/Ctrl-C terminal restoration, narrow-layout mutation gates, and masked invitation entry), real `dbus-run-session` + `gnome-keyring-daemon` Secret Service flows, real `ssh-keygen -Y` signature verification, and real file:// mirror install/update/rollback drills.",
+    "Strong CI and release-pipeline hygiene: .github/workflows/release.yml gates build/sign/try/publish on ./.github/workflows/preview.yml, pins all GitHub Actions by commit SHA, pins manylinux container images by sha256 digest, verifies rustup-init and cargo-deny downloads by sha256, checks tag/version parity, enforces release_seq monotonicity and rotation.json preservation, and gates publish strictly on pushed version tags.",
+    "Guide and packaging drift checks are substantive: tests/guide.rs parses `postquay --help` and verifies every command path and flag in both HTML guides plus self-containment, tests/test_portable.py AST-checks tracked Python files for explicit UTF-8 encoding, and .gitattributes pins *.sh to LF with tests/test_deploy.py regression coverage."
+  ],
+  "coverage": [
+    {
+      "module": "tests/support/{mod,agent,host,leak,proxy,server,terminal,scratch,skip}.rs",
+      "depth": "full",
+      "note": "Read all 9 support files completely. Verified TESTB37-003 and TESTA38-001 fixed at tests/support/server.rs:107-153,537-544 (pin_origin, pin_origin_as with 5s busy_timeout, write assertions, and public_origin replacement; open_db with 5s busy_timeout). Verified TESTA41-001/TESTA41-003 guards in tests/support/agent.rs and tests/support/host.rs."
+    },
+    {
+      "module": "tests/queue.rs",
+      "depth": "full",
+      "note": "Read lines 1-943. Verified TESTB42-001 fixed at lines 176-206 (`spawn_session_stdin` immediately wraps child in `SessionGuard` and tolerates `BrokenPipe`). Found parallel gap at lines 483-501 (`join_child` unguarded and missing `BrokenPipe` tolerance) -> TESTB43-002."
+    },
+    {
+      "module": "tests/wake.rs",
+      "depth": "full",
+      "note": "Read lines 1-1957. Verified TESTB42-001 fixed at lines 296-325 (`spawn_program_session` immediately wraps child in `agent::SessionChild::new`). Checked wake stage assertions, coalescing, rate limits, launcher isolation, and session bounds."
+    },
+    {
+      "module": "tests/session.rs",
+      "depth": "full",
+      "note": "Read lines 1-1172. Verified TESTB42-001 fixed at lines 256-306 (`SessionHandle::launch` immediately wraps child in `LaunchGuard`). Verified sealed memfd capability passing, expiry, revocation, and binding checks."
+    },
+    {
+      "module": "tests/native_macos.rs",
+      "depth": "full",
+      "note": "Read lines 1-1145. Verified TESTB42-001 fixed at lines 219-277 (`SessionHandle::launch` immediately wraps child in `LaunchGuard`). Not executed on Linux host; audited statically."
+    },
+    {
+      "module": "tests/cli.rs",
+      "depth": "full",
+      "note": "Read lines 1-1901. Verified TESTB42-001 fixed at lines 945-987 (`stdin_is_read_only_with_an_explicit_stdin_flag` wraps child in `ChildGuard` and runs `kill()` + `wait()` on timeout)."
+    },
+    {
+      "module": "tests/profiles.rs",
+      "depth": "full",
+      "note": "Read lines 1-1023. Audited multi-profile connect, PTY join, remote send/reply, revocation, logout/relogin, and secret sweeps. Found unbounded `self.child.wait()` and unjoined PTY reader thread race before secret-leak assertions in `PtyRun::finish` (lines 348-393, 649-656) -> TESTB43-001."
+    },
+    {
+      "module": "tests/self_update.rs",
+      "depth": "full",
+      "note": "Read lines 1-1647. Verified TESTB37-004 fixed at lines 948-996 (deterministic `service.lock` hold until `pending.json[\"phase\"] == \"verified\"`, `ChildGuard` declared after `lock`) and lines 1464-1565 (`SentinelFile` + `ChildGuard`). Verified rollback, rotation, and CLI38-001/CLI38-002 regressions."
+    },
+    {
+      "module": "tests/tui_coordination.rs",
+      "depth": "full",
+      "note": "Read lines 1-1097. Verified TESTB37-005 fixed at lines 963-982 (asserts live stand-down receipt exists and stays unacknowledged across demo keys `AKg`). Verified masked join secret checks, NO_COLOR checks, and PTY cleanup."
+    },
+    {
+      "module": "tests/{tui,tui_lifecycle,tui_retention,tui_wake}.rs",
+      "depth": "full",
+      "note": "Read all 4 files completely (2251, 933, 573, and 602 lines). Verified PTY Drop guards, bounded wait_exit, signal restoration (Ctrl-C, SIGTERM, SIGHUP), narrow-layout mutation blocks, pinned channel identity across rename, NO_COLOR/plain checks, and content-free history/wake/lifecycle views."
+    },
+    {
+      "module": "tests/{agent_contract,agent_wait,attachments,attribution,auth,claims,coordination,deploy,detach,doctor,guide,installer,journal_schema,legacy_adapter,legacy_cutover,legacy_import,legacy_inventory,lifecycle,lifecycle_admin,local_trim,onboard,release,release_reproduction,service,skills,sync}.rs",
+      "depth": "full",
+      "note": "Read all 26 suites completely. Audited SQLite busy_timeout usage (all live-daemon connections use 5s-10s busy_timeout; journal_schema.rs opens only after daemon stop), RAII ServiceGuard/TempHome/scratch cleanup (confirmed scratch::MADE drops after test locals/guards), permission handling, and assertions. No additional proven defects found."
+    },
+    {
+      "module": "tests/{test_deploy,test_installer,test_pipe_install,test_portable,test_preview,test_release}.py and tests/linux_reboot/{test_linux_reboot.py,README.md,guest/init,guest/snapshot.c}",
+      "depth": "full",
+      "note": "Read all Python tests and Linux reboot guest harness completely. Verified TESTB33-001 fixed at tests/test_portable.py:11-43 (AST check for explicit encoding across tracked Python files; Windows runtime untested) and TESTB35-001 fixed at tests/test_deploy.py:66,79,92-94 (POSIX skip guards and .gitattributes LF assertion; Windows runtime untested). Found missing try/finally and single-PID timeout kill in tests/test_pipe_install.py:29-54 -> TESTB43-003."
+    },
+    {
+      "module": "scripts/{verify,host_pilot,test_host_pilot,release,sprint_workflow,test_sprint_workflow,sync_agent_skills,test_sync_agent_skills}.py",
+      "depth": "full",
+      "note": "Read all scripts and script unit tests completely. Verified TEST-01 fixed at scripts/verify.py:12-34 (`npm test` + `web/dist` parity rebuild check). Verified scripts/release.py DEFAULT_LOCAL_SCHEMA_MAX=21 matches local journal schema 21 and reproducible tar.gz/sshsig logic."
+    },
+    {
+      "module": ".github/workflows/{preview,release}.yml and .gitattributes",
+      "depth": "full",
+      "note": "Read both workflows and .gitattributes completely. Verified BUILD-01 and OPS-10 fixed: release.yml:15-16 calls preview.yml before build, pins Actions by SHA and containers by digest, verifies rustup-init by sha256, sets SOURCE_DATE_EPOCH, checks tag==version, guards publish on push event and release_seq monotonicity, and preserves rotation.json. Verified TESTB35-001 fixed at .gitattributes:5 (`*.sh text eol=lf`)."
+    }
+  ],
+  "checks_run": [
+    "Static read-only audit of all 39 in-scope tests/*.rs suites, 9 tests/support/*.rs modules, 7 Python test files (including tests/linux_reboot/*), 8 scripts/*.py files, 2 .github/workflows/*.yml files, and .gitattributes in /tmp/pq-audit/neon.",
+    "Cross-checked review-context/{findings.md,baseline.md,coverage.md,evidence.md,changes.diff} and targeted production references (packaging/install.sh, src/self_update.rs, Cargo.toml) to trace guards and verify all prior fixed-pending-review claims in scope."
+  ],
+  "limitations": [
+    "Strictly read-only audit: no builds, cargo test, python unittest, shellcheck, or network/CI executions were performed.",
+    "Windows CI runtime (TESTB33-001, TESTB35-001, python-reference on windows-latest) and macOS arm64/Intel CI runtime (tests/native_macos.rs, macos-native job) were audited statically only and could not be executed in this sandbox.",
+    "Excluded server-side suites owned by pass 8b-tests-server (server*, exit_*, web, operational_drills, backup, purge_job, retention_policy) were intentionally not audited."
+  ],
+  "release_blockers": []
+}

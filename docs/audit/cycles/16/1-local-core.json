@@ -1,0 +1,198 @@
+{
+ "summary": "src/messages.rs and src/service.rs are sound in the areas reviewed. One small finding remains: the fix of 3SM15-02 left the two lease fields in the shared field list and in the operator command. The other earlier fixes in this area hold in the current code, as far as each coverage entry says.",
+ "findings": [
+  {
+   "id": "LC16-01",
+   "title": "The lease fields of a transition are still offered by the command line list and taken by the operator command (3SM15-02 is incomplete)",
+   "severity": "P4",
+   "category": "functional correctness / contract",
+   "location": "src/contract.rs:263-272 (TRANSITION_APPLY_FIELDS); src/service.rs, transition_operator_command (from line 14283); src/cli.rs:5193",
+   "confidence": "high",
+   "status": "confirmed",
+   "evidence": "The fix of 3SM15-02 says both fields are refused as unknown, by the service and the server. transition_apply_command (agent) and parse_apply in src/server/routes/transitions.rs:116 do refuse them. But TRANSITION_APPLY_FIELDS, described as the documented stdin fields, still lists `lease_id` and `fencing`, and cli.rs:5193 checks the body of `agent transition --stdin` against it. The operator command `transition` also still lists both in reject_fields, validates that they come together with fencing >= 1, and copies them into the body for accept, decline and cancel. The server then refuses that body. The terminal (src/tui.rs:6867) sends neither field.",
+   "reproduction": "Read from the code, not run. 1. In an agent session of a remote channel, run `postquay agent transition --stdin --json` with preview_id, action `accept`, proposal_id, lease_id and fencing. 2. reject_payload_fields lets it pass, because both names are in the list. 3. The service answers `invalid_request` with only `The request is invalid.` Any other unknown field is named by the command line before anything is sent. For the operator command, send `transition` over the local socket with the same fields: the service accepts and forwards them, and the server refuses.",
+   "root_cause": "The two fields were removed from the agent command of the service and from the server route, but not from the shared field list or the operator variant.",
+   "impact": "Small. Nothing is applied wrongly. An agent that sends the fields is not told which field is wrong, and the operator path makes a request that must fail. The list and the service contradict each other.",
+   "recommendation": "Remove `lease_id` and `fencing` from TRANSITION_APPLY_FIELDS and from transition_operator_command, including the parsing, the pair check and the two body lines.",
+   "tradeoffs": "None known; both fields already lead to a refusal on every path that reaches the server.",
+   "verification": "Add a `transition` case with `fencing` to per_command_unknown_stdin_fields_are_named_before_dispatch in tests/cli.rs, and a service test that the operator command refuses `lease_id` as an unknown field.",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "An unknown outcome is kept as uncertain and settled by receipt before anything is sent again.",
+  "Queue outcomes read the row again before they change it, so a late answer does not act on an old copy.",
+  "Replay and ingest wait for the deletion probe and the retirement feed, and an unclear answer never counts as permission.",
+  "Network, file and socket work stay off the thread that owns the journal, with limits on each kind."
+ ],
+ "coverage": [
+  {
+   "module": "src/messages.rs",
+   "depth": "full",
+   "note": "Non-test code (lines 1-4098) read in full; the tests named by earlier findings read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "full",
+   "note": "Non-test code (lines 1-21351) read, the last third with lines of only closing brackets and repeated status arguments left out; the tests named by earlier findings read."
+  },
+  {
+   "module": "src/claims.rs, src/bindings.rs, src/contract.rs, src/workers.rs, src/server/claims.rs, src/server/routes/transitions.rs, src/tui.rs, src/cli.rs",
+   "depth": "partial",
+   "note": "Only the parts a call led to."
+  },
+  {
+   "module": "LC-001",
+   "depth": "partial",
+   "note": "The pause and resume statements in profiles.rs leave out purged, revoked, archived, detached and provisioning channels. The test sets each state and would fail without that."
+  },
+  {
+   "module": "LC-002",
+   "depth": "partial",
+   "note": "detach clears the cache only inside `if options.remove_cache` (bindings.rs:414). No test of its own, as recorded."
+  },
+  {
+   "module": "LC-003",
+   "depth": "full",
+   "note": "A lost sign-in ends the upload and keeps its progress; resume_uploads waits for a sendable profile. The test checks the end, the queued row and the kept file."
+  },
+  {
+   "module": "LC-004",
+   "depth": "full",
+   "note": "Checksums run on the file pool and the command is run again with the results. The test requires a deferred answer."
+  },
+  {
+   "module": "LC-005",
+   "depth": "full",
+   "note": "An unanswered publish becomes uncertain and the profile is due for a check. The test covers both."
+  },
+  {
+   "module": "LC-006",
+   "depth": "full",
+   "note": "Limits are checked before a row changes or a job starts. No test of its own, as recorded."
+  },
+  {
+   "module": "LC-007",
+   "depth": "partial",
+   "note": "The test checks origin and a binding_count of 0 for both kinds of member."
+  },
+  {
+   "module": "LC-008",
+   "depth": "full",
+   "note": "The roster answer counts bindings with local_channel_id. No test of its own, as recorded."
+  },
+  {
+   "module": "LC-009",
+   "depth": "partial",
+   "note": "Quarantined rows are in the export and guarded at detach (bindings.rs:374). The export part of the test was read; tests/exit_s07.rs was not."
+  },
+  {
+   "module": "LC-010",
+   "depth": "full",
+   "note": "resume_uploads compares with the fixed limit. No test of its own, as recorded."
+  },
+  {
+   "module": "LC-011",
+   "depth": "partial",
+   "note": "A second private folder is tried when the first name is taken. The test takes the name and checks both sides; where there is no private runtime folder it only checks the refusal."
+  },
+  {
+   "module": "LC-012",
+   "depth": "full",
+   "note": "At the end of the loop pending sends are settled, waiting callers answered and workers stopped. The named test was located, not read in full."
+  },
+  {
+   "module": "SYNC-004",
+   "depth": "partial",
+   "note": "A closed session is renewed and the publish repeated in workers.rs; the test counts two publishes."
+  },
+  {
+   "module": "SYNC-010",
+   "depth": "full",
+   "note": "settle_hydration checks that the message is still readable. The test ends a download after a server deletion."
+  },
+  {
+   "module": "SYNC-011",
+   "depth": "partial",
+   "note": "The test checks that staged files survive the move into quarantine."
+  },
+  {
+   "module": "SYNC-013",
+   "depth": "partial",
+   "note": "rehydrate_thread keeps a removed message as a placeholder, and the service refuses pages older than an applied deletion. The test covers the first part."
+  },
+  {
+   "module": "CONC-01",
+   "depth": "full",
+   "note": "Requests are read and answers written on threads of their own, with limits; replaced by ARCH2-001 as recorded."
+  },
+  {
+   "module": "LC13-02",
+   "depth": "full",
+   "note": "A repeated resolution with a stored outbox row skips the evidence check. The test changes the evidence, repeats, and checks that a new resolution is still refused."
+  },
+  {
+   "module": "ARCH13-001",
+   "depth": "partial",
+   "note": "The adapter test fills the event line and still gets its answer; a stop that was given up is marked so."
+  },
+  {
+   "module": "ARCH13-002",
+   "depth": "full",
+   "note": "calls_not_begun is used in the loop and after the accept thread stopped. No test of its own, as recorded."
+  },
+  {
+   "module": "LC14-01",
+   "depth": "full",
+   "note": "standard_id is applied to every operation ID a caller gives in the commands read, claims and receipts included. No test of its own."
+  },
+  {
+   "module": "LC14-02",
+   "depth": "full",
+   "note": "may_wait is true for a stored operation, and deliver_staged answers from the journal when offline. The test covers accepted and failed rows offline; files have no test, as recorded."
+  },
+  {
+   "module": "LC15-01",
+   "depth": "full",
+   "note": "resubmit_source answers not_resubmittable without a profile or server channel. The test would fail with a journal error otherwise."
+  },
+  {
+   "module": "LC15-02",
+   "depth": "full",
+   "note": "accept_held updates an existing outbox row. The test resubmits first and then settles."
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "partial",
+   "note": "tests/detach.rs checks that bind on a detached channel answers channel_detached. The bind code itself belongs to the other half."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "full",
+   "note": "Incomplete: the agent command and the server refuse the fields, the shared field list and the operator command do not. See LC16-01."
+  },
+  {
+   "module": "CLI-006",
+   "depth": "partial",
+   "note": "The test compares codes in both tables; only the test was read."
+  },
+  {
+   "module": "ARCH-01",
+   "depth": "full",
+   "note": "The deferral is reasonable: splitting the file is a story of its own and changes nothing for a user."
+  }
+ ],
+ "checks_run": [
+  "Read src/messages.rs and src/service.rs as described in coverage, with sed, grep and the file reader.",
+  "Read the entries of review-context/findings.md for this area and most of the regression tests they name.",
+  "Traced transition fields from the command line and terminal through the service to the server route.",
+  "Traced and dismissed: archived channel before the repeat check (the session check refuses first), stale entries in move_to_held (callers read the row again), a claim with an upper-case message ID (the server looks up the exact text and finds none), queued jobs of a stopped worker (still answered)."
+ ],
+ "limitations": [
+  "Nothing was built or run; all statements come from reading the code.",
+  "review-context/changes.diff was only searched for the lease fields; evidence.md, baseline.md and coverage.md were not read.",
+  "Whether each regression test fails without its fix was judged by reading, not by putting the fault back."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,253 @@
+{
+ "summary": "The cycle 5 fixes for structure and speed do what they claim, except that retry scheduling is incomplete. The main remaining weakness is how temporary server answers are classified. With the documented Caddy proxy a restarting server answers 502 instead of refusing the connection, and several paths take that, or a coded busy answer, for a final refusal. Uploading and queued messages are then erased, or wait without a next attempt. Separately, one failed accept ends the local service.",
+ "findings": [
+  {
+   "id": "ARCH6-001",
+   "severity": "P1",
+   "confidence": "high",
+   "status": "confirmed",
+   "title": "Behind the documented Caddy proxy, a short server restart deletes a message that is uploading files (PQ-077 is incomplete)",
+   "category": "reliability / message durability",
+   "location": "src/workers.rs:4044-4080 (upload_status), 3956-4003 (reserve_upload), 3566-3625 (find_or_start_session), 2919-2927 (remote_failure); src/service.rs:4931-5027 (PendingUpload::handle_failure), 5204-5243 (fail)",
+   "evidence": "upload_chunk and complete_upload map 408/502/503/504 to WorkerFailure::Unavailable, which PendingUpload retries for about three minutes. upload_status, reserve_upload and ensure_session do not: `_ => Err(remote_failure(&response))`. remote_failure returns InvalidResponse for a response without an error code, which is what Caddy sends (502 with an empty body; client/http.rs::read_body turns an empty body into Null). handle_failure has no arm for InvalidResponse, so the last arm runs: self.fail(..., \"remote_unavailable\"). fail() sets the outbox row to failed, erases the payload, releases the spool files and clears the progress. It does not look at allow_queue. A coded 503 `queue_full` on the reservation takes the Remote(code) arm and also fails. After any broken chunk the next step is always the status route, so the unprotected route is the normal recovery path.",
+   "reproduction": "1. Deploy with deploy/Caddyfile.template. 2. Send a message with a file of several MiB, with or without allow_queue. 3. Restart postquay.service during the upload. 4. The chunk gets 502 -> Unavailable -> phase Status, 250 ms wait. 5. GET upload status gets 502 with an empty body -> InvalidResponse -> fail(). The message is failed and its stored files are gone, although the server is back seconds later. With a direct connection the refused connection gives Unavailable and the upload survives, so tests without a proxy do not show it.",
+   "root_cause": "Whether an answer is temporary is decided separately in each request function. Only two of the five upload steps do it, and the final match arm treats an unknown answer as a definite refusal.",
+   "impact": "A message that the sender was told is queued is lost, with its text and stored copies of its files, on a routine server restart in the documented deployment. It contradicts the promise of PQ-077 and the comment on MAX_UPLOAD_ATTEMPTS (\"a server restart costs no message\").",
+   "recommendation": "Classify once: treat 408, 429 and 5xx answers that are not a definite refusal (keep insufficient_storage definite), including coded queue_full, as Unavailable for status, reserve, session heartbeat/create and token renewal. In handle_failure send InvalidResponse to resume_after_break instead of fail.",
+   "tradeoffs": "A server that answers nonsense for ever is retried until the attempts run out or the queued message expires, instead of failing at once.",
+   "verification": "Extend a_chunk_or_completion_timeout_is_a_retryable_transport_failure to upload_status, reserve_upload and ensure_session with a 502 and Null body and a 503 queue_full. Add a service test that feeds Failed(InvalidResponse) in phase Status and expects the row, files and progress to stay. Both fail on the current code.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH6-002",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "title": "A queued text message is failed and erased when the server is only busy or restarting",
+   "category": "reliability / message durability",
+   "location": "src/workers.rs:3761-3773 (attempt_publish), 4776-4784 (queue_pass); src/service.rs:16115-16147 (Publish with allow_queue), 20160-20173 (apply_queue_outcomes); src/messages.rs:1121-1144 (mark_state)",
+   "evidence": "The server answers 503 `queue_full`, marked retryable, when its 64-place writer queue is full (server/db.rs:49, 2889-2897; routes/messages.rs:53-55). attempt_publish calls it a definite refusal, which is right in that nothing was written. queue_pass then maps every refusal whose held_reason is None to QueueOutcome::Failed, and mark_state('failed') sets payload = NULL. The direct path has the same gap: with allow_queue only WorkerFailure::Unavailable keeps the row queued. When the cached session is older than 20 s, publish_message first sends a heartbeat; a 502 with an empty body from the proxy becomes InvalidResponse and the consented row is failed, although nothing was sent.",
+   "reproduction": "A: several queued messages wait; computers reconnect together after an outage and fill the writer queue; the replay gets 503 queue_full; the row becomes failed with result queue_full and its text is gone. B: behind Caddy, stop the server, wait more than 20 s after the last use of the session, run `agent send` with allow_queue: the heartbeat gets 502 and the send is failed instead of queued.",
+   "root_cause": "The retryable flag and the status class of the answer are not carried in WorkerFailure, so 'not accepted now' and 'never acceptable' look the same.",
+   "impact": "In case A the sender was told that the message is queued and is not told of the loss. A failed row cannot be resubmitted. It happens under load or during a restart, which is what queueing is for. In case B the caller does see an error.",
+   "recommendation": "In queue_pass turn queue_full and other temporary answers into Retry with a later pass; in the direct path keep a consented row queued for them. Share the classification with ARCH6-001.",
+   "tradeoffs": "A busy server gets the same request again; use the existing 30 s QUEUE_BACKOFF.",
+   "verification": "Worker test: queue_pass with a 503 queue_full publish must return Retry and a backoff. Service test: a consented Publish that ends in Failed(Remote(\"queue_full\")) or Failed(InvalidResponse) before the POST keeps state queued and its payload.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH6-003",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "title": "A queue pass whose receipt lookup gets a temporary server error is never repeated (SC5-006 / ARCH5-002 is incomplete)",
+   "category": "reliability / retry scheduling",
+   "location": "src/workers.rs:4796-4808 (queue_pass, lookup error), 870-892 (status_for), 4557-4575 (Blocked::refuse); src/service.rs:19978-19984 (background_queue_reconcile), 20097-20122 (note_queue_pass)",
+   "evidence": "background_queue_reconcile removes the profile from reconcile_due before the pass. A pass is scheduled again only through `again`, which is set after the time limit or an ambiguous POST. If fetch_operation returns Remote(..) (500 internal_error) or InvalidResponse (empty 502 from the proxy), the row becomes Retry, `again` stays None, and status_for gives Connected. The profile therefore never counts as offline, and set_profile_connected schedules a pass only on a change to connected. The other places that insert into reconcile_due are service start, sign-in, channel start, another uncertain send, a resubmit and an upload that ended uncertain. poll_sync and a reconnected live socket (note_stream) do not. ensure_session failures of the same kind end the same way.",
+   "reproduction": "Behind Caddy, stop the server for more than 30 s while a pass is publishing. The POST gets 502 -> Uncertain, again = 30 s, status Connected. The pass 30 s later asks for the receipt, gets 502 -> Retry for every row, again = None. The server returns and the socket reconnects, but no pass starts. The rows stay queued or uncertain.",
+   "root_cause": "Retry is an outcome without an owner: nothing records that it still needs a next pass.",
+   "impact": "Queued messages stay on this computer although everything looks connected, until some unrelated event or a service restart; a consented row in state queued expires after 24 hours and loses its text.",
+   "recommendation": "Return again = Some(QUEUE_BACKOFF) whenever a pass leaves a Retry row for any reason other than the time limit. The offline check in background_queue_reconcile already stops passes while the profile is offline.",
+   "tradeoffs": "One extra pass every 30 s while the server keeps failing. Stop the pass at the first such answer, as for an unreachable server, to keep it cheap.",
+   "verification": "Worker test: queue_pass with a lookup of 500 and of 502 with a Null body must return Some(QUEUE_BACKOFF). It returns None today.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH6-004",
+   "severity": "P2",
+   "confidence": "medium",
+   "status": "suspected",
+   "title": "One failed accept ends the local service, and a client that disconnects early can cause it on macOS",
+   "category": "reliability / resource lifecycle",
+   "location": "src/service.rs:1539-1545 (AcceptLoop), 883-885 (daemon_loop), 1522-1531 (refused calls), 1373-1382 (Attendants::start); src/ipc/unix.rs:117-129 (Listener::accept)",
+   "evidence": "Listener::accept returns every error of accept(), the peer check, set_read_timeout and set_write_timeout with `?`. The loop continues only for PeerRejected and Disconnected; on Unix nothing creates Disconnected. Any other error is stored and the thread ends, and daemon_loop returns it, so the service exits. Two ordinary errors get there. (1) macOS refuses setsockopt with EINVAL on a socket whose peer has closed, so a client killed between connect and accept is enough. (2) accept returns EMFILE when no descriptor is free. No source file raises the limit (256 on macOS, as the comment at MAX_CALLS says). MAX_CALLS counts only admitted calls: a refused connection gets no seat but waits, open, in the unlimited ANSWERING queue while 32 slow clients hold its threads. The early return also skips the end of daemon_loop, which records unanswered sends as uncertain and answers waiting callers.",
+   "reproduction": "(1) On macOS connect to service.sock and close at once, in a loop, while other commands run; when the close comes before set_read_timeout, the service ends with 'Invalid argument'. (2) Set a low open-file limit, or hold 32 slow answers and keep opening connections. Neither was run: the brief forbids running the product. The code path from error to exit is confirmed; the macOS behaviour is known from its kernel, not observed here.",
+   "root_cause": "Errors of one connection and temporary shortages are treated like a broken listener.",
+   "impact": "Interrupting one command at the wrong moment, or a burst of clients, stops the service for every agent on the computer. Nothing is received or sent until someone starts it.",
+   "recommendation": "Map errors after accept() succeeded to Disconnected and continue. For ECONNABORTED continue; for EMFILE, ENFILE and ENOBUFS wait briefly and continue. Bound the refused connections as well, for example by closing them once the answer queue is long. Let daemon_loop break into its normal ending when the listener really failed.",
+   "tradeoffs": "A permanent shortage becomes a slow retry instead of an exit, so report it once in the service status or log.",
+   "verification": "Unix unit test: connect, drop the client, then accept must not give a fatal error (run it on macOS). AcceptLoop test: many connections dropped at once, then a normal request is still served. A test with a low RLIMIT_NOFILE for the second case.",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The thread that owns the journal does no network or slow client I/O.",
+  "Transfers, histories and live hints no longer wait for each other within a profile.",
+  "Performance regressions are tested by counting SQLite steps, not by time.",
+  "The benchmark checks its own counts and stops when a send fails.",
+  "Release jobs depend on all checks and use pinned tools."
+ ],
+ "coverage": [
+  {
+   "module": "ARCH5-001",
+   "depth": "full",
+   "note": "attend_later queues in the caller's place and never runs the work there while a thread is busy; the busy count and the panic guard are right. Seats are kept with the connection until its answer is sent. The tests cover Attendants and Seat alone; nothing tests that AcceptLoop uses the seat. The refused connections are not bounded, see ARCH6-004."
+  },
+  {
+   "module": "ARCH5-002",
+   "depth": "full",
+   "note": "A pass ends after 10 s or an ambiguous POST, and the test can fail. Rescheduling is incomplete: ARCH6-003."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "full",
+   "note": "Same code as ARCH5-002."
+  },
+  {
+   "module": "ARCH5-003",
+   "depth": "full",
+   "note": "Histories have their own queue and thread, 40 s and 32 MiB, and part of a thread is an error. Both named tests check this."
+  },
+  {
+   "module": "ARCH5-004",
+   "depth": "full",
+   "note": "inBatches with 4, coalesced catch-up, and all pages of a reading must have one retention revision. The page test counts the reads."
+  },
+  {
+   "module": "ARCH5-005",
+   "depth": "full",
+   "note": "bench.py waits for the message ID it sent, reports late ones apart, checks stored counts and stops on a failed send. Read only."
+  },
+  {
+   "module": "ARCH4-002",
+   "depth": "full",
+   "note": "Test counts SQLite steps for one old thread among 5,000 events; the limit is a fixed number."
+  },
+  {
+   "module": "ARCH4-004",
+   "depth": "skimmed",
+   "note": "Rejection rests on a measurement; I had no way to repeat it and saw nothing against it."
+  },
+  {
+   "module": "ARCH3-001",
+   "depth": "skimmed",
+   "note": "Not measured again."
+  },
+  {
+   "module": "ARCH3-002",
+   "depth": "full",
+   "note": "Unreachable server: one lookup, then Retry for the rest, and the status becomes offline. The test can fail. It does not cover coded or empty 5xx answers, see ARCH6-003."
+  },
+  {
+   "module": "ARCH3-004",
+   "depth": "partial",
+   "note": "handle_socket borrows a reader for each check; the test counts open database files for 40 sockets."
+  },
+  {
+   "module": "PQ-077",
+   "depth": "full",
+   "note": "Incomplete behind a proxy: ARCH6-001. Its test simulates a closed reply channel, not an HTTP answer."
+  },
+  {
+   "module": "CONC-01 / ARCH2-001",
+   "depth": "full",
+   "note": "Requests are read on up to 32 threads, a whole request within 2 s; above that the accept thread reads."
+  },
+  {
+   "module": "ARCH2-002",
+   "depth": "full",
+   "note": "Downloads, uploads and histories each have a thread and share token and sessions."
+  },
+  {
+   "module": "PERF-02",
+   "depth": "full",
+   "note": "One kept agent for 10 s by the wall clock; its lock is held only to copy the agent."
+  },
+  {
+   "module": "PERF-03 / WT-06",
+   "depth": "partial",
+   "note": "Readers are pooled and dropped if a transaction is open; the live feed checks once per hint and remembers hidden channels."
+  },
+  {
+   "module": "CONC-04 / 3SM2-07",
+   "depth": "partial",
+   "note": "Background tasks are stopped before the readers close and the writer stops last. Purge and trim internals not read."
+  },
+  {
+   "module": "PERF-04",
+   "depth": "partial",
+   "note": "Targets are read once per round; 100 ms idle and 10 ms busy rounds. Not measured."
+  },
+  {
+   "module": "TEST-01 / BUILD-01",
+   "depth": "full",
+   "note": "verify.py runs web tests and compares the build; the release needs all checks; compiler, actions and images are pinned."
+  },
+  {
+   "module": "ARCH-01",
+   "depth": "skimmed",
+   "note": "The reason for deferring is acceptable."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Daemon start, loop, shutdown, IPC, uploads, queue scheduling and publish results read; most command handlers not."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Registry, worker loop, tokens, sessions, publish, uploads and queue pass read; coordination and download code not."
+  },
+  {
+   "module": "src/ipc/unix.rs, src/ipc/mod.rs",
+   "depth": "full",
+   "note": "All production code read. windows.rs not read: unsupported in this release."
+  },
+  {
+   "module": "src/client/http.rs",
+   "depth": "partial",
+   "note": "Agents, body reading and error codes."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Remote staging, outbox states and queue queries; inbox queries not read again."
+  },
+  {
+   "module": "src/server/mod.rs, shutdown.rs",
+   "depth": "partial",
+   "note": "Start, background work and stop, up to the writer's shutdown."
+  },
+  {
+   "module": "src/server/db.rs, stream.rs, web/api.rs, routes/messages.rs, sync.rs",
+   "depth": "partial",
+   "note": "Readers, writer queue, socket loop, live feed, publish and receipt routes, one regression test."
+  },
+  {
+   "module": "web/src",
+   "depth": "partial",
+   "note": "live.ts, threads.ts, the message hook of channels.tsx, useData/useAction and one page test."
+  },
+  {
+   "module": ".github/workflows, scripts/verify.py, docs/audit/bench.py",
+   "depth": "full",
+   "note": "Read completely; nothing run."
+  },
+  {
+   "module": "tests/",
+   "depth": "skimmed",
+   "note": "Only the regression tests named above and searches. No integration test puts an answering proxy (502) between client and server."
+  },
+  {
+   "module": "src/server/purge.rs, retention.rs, coordination.rs, transitions.rs, uploads.rs, src/legacy, src/tui.rs, src/backup.rs, src/self_update.rs",
+   "depth": "not_read",
+   "note": "Outside what this pass could cover."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source, tests, workflows, benchmark and review context; traced each finding from trigger to effect. No diagnostic was run."
+ ],
+ "limitations": [
+  "Nothing was built, run, tested or measured, as the brief requires.",
+  "The macOS setsockopt behaviour and Caddy's empty 502 body come from general knowledge, not from an observation here.",
+  "Large server modules were not read in this pass; see coverage.",
+  "The recorded measurements were taken on an earlier commit."
+ ],
+ "release_blockers": [
+  "ARCH6-001"
+ ]
+}

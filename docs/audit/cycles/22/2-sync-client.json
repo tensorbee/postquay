@@ -1,0 +1,112 @@
+{
+ "summary": "The client side of remote messaging was read again: ordered ingest, repair from snapshots, regression, retirement gate, queue replay, uploads and downloads, sign-in renewal, the hint stream and wake launches. The fixes of cycles 20 and 21 that touch this area remove their causes, except one: LC21-02 does not cover a message that was set aside in quarantine. That is a small finding (P4). Nothing blocks a release from this area.",
+ "findings": [
+  {
+   "id": "SC22-001",
+   "title": "Discarding a quarantined message does not say that it may have arrived (LC21-02 is incomplete)",
+   "category": "messaging integrity",
+   "location": "src/messages.rs:2532 (discard), src/sync_quarantine.rs quarantine_rows and discard, src/cli.rs Route::QueueDiscard",
+   "evidence": "messages::discard returns early for a row found in sync_quarantine, with only operation_id, discarded, state and reason. The may_have_arrived lookup comes after that return. sync_quarantine::discard reads channel_id, sender_agent_id and reason, but not source_state, so the row being deleted is known to have been 'uncertain' and nobody is told. For queued and held rows the information is already gone: quarantine_rows does not copy may_have_arrived from outbox or held_drafts, and the table (src/schema_012.sql) has no column for it. The CLI prints its warning only when may_have_arrived is true. docs/agents.md line 48 describes the field for a held draft, a queued row or a quarantined row alike.",
+   "reproduction": "Traced in code, not run. 1. An agent sends a message; the server accepts it, the answer is lost, and the row is 'uncertain'. 2. Before its receipt is read, the server is restored from an older backup. 3. The computer reconnects; the server's head is behind the local cursor, so quarantine_regression moves the row to sync_quarantine. 4. The person runs `postquay queue discard OPERATION_ID --json`. The answer has no may_have_arrived and no sentence is printed. The same happens for a queued or held message with the mark set.",
+   "root_cause": "The fix for LC21-02 carried the mark through outbox and held_drafts only. Quarantine is a third place where such a message waits, with its own early return.",
+   "impact": "After a server restore a person can discard a message that colleagues may already have received, without being warned, and then send it again by hand. Colleagues' computers keep their local copies, so the message can appear twice. It needs a restored server and a send in doubt, so it is rare. For 'uncertain' rows `queue list` still shows source_state.",
+   "recommendation": "In quarantine_rows, record a queued or held row whose may_have_arrived is 1 as source_state 'uncertain' (allowed by the existing CHECK; original_reason keeps the old reason), or add a column. Apply the same rule about incomplete uploads as may_have_arrived does. Let sync_quarantine::discard return whether source_state was 'uncertain', and put that in the answer as may_have_arrived.",
+   "tradeoffs": "Reusing source_state needs no migration, but `queue list` then shows such a row as uncertain instead of queued or held. A new column is exact and costs a schema step.",
+   "verification": "Extend a_discard_says_that_the_message_may_have_arrived: quarantine an uncertain row, a doubted queued row, a doubted held row and an undoubted queued row with quarantine_regression, discard each, and expect may_have_arrived true, true, true and false.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "A message in doubt is settled only by its receipt, and replay waits for the removal, retirement and generation checks.",
+  "The cursor moves in the same transaction as the events of its page and never past a gap.",
+  "The service thread is the only writer of the journal; late answers are checked against an epoch before they are applied.",
+  "Wake cancellation and launches share one order of numbers, so a cancelled launch cannot start afterwards."
+ ],
+ "coverage": [
+  {
+   "module": "SC20-001",
+   "depth": "full",
+   "note": "Cause gone. A not-found refusal of a session, an events page or a snapshot for a running channel starts the tombstone question, whose 404 stops the channel and holds its drafts. The test covers the helper, the events page and which failures count as not found, and can fail there; the call from a refused session has no test."
+  },
+  {
+   "module": "LC21-01",
+   "depth": "full",
+   "note": "Cause gone. A doubtful send stays uncertain on refusal or outage and its receipt is asked for; the test compares doubted with undoubted."
+  },
+  {
+   "module": "LC21-02",
+   "depth": "full",
+   "note": "Incomplete: right for queued, held and queued-again messages, missing for quarantined ones. See SC22-001."
+  },
+  {
+   "module": "LC21C-01",
+   "depth": "full",
+   "note": "Override and duty use mutation_with_recovery; a change without a receipt says may_have_happened. The test drives run_job with and without a receipt."
+  },
+  {
+   "module": "LC21C-02",
+   "depth": "full",
+   "note": "The computer lets a repeated release and the same resolution through to the server, and still refuses a changed resolution. Both tests check this on the computer's side."
+  },
+  {
+   "module": "ARCH20-001",
+   "depth": "partial",
+   "note": "Renew, release and effect_record check the asking agent; effect_resolve names the agent when it is not the recorder. The server half was not traced here."
+  },
+  {
+   "module": "SYNC-002",
+   "depth": "full",
+   "note": "A 401 renews the token and an error body never reaches the file; the test uses an expired token."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "full",
+   "note": "All production code."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "full",
+   "note": "All production code; tests only where they belong to a fix."
+  },
+  {
+   "module": "src/client/",
+   "depth": "partial",
+   "note": "http.rs, ws.rs and mod.rs read; credential.rs to line 200."
+  },
+  {
+   "module": "src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, src/sync_quarantine.rs",
+   "depth": "full",
+   "note": "All production code."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "The parts that use this area: main loop, deferred answers, uploads, downloads, background jobs, queue and claim commands. Local-only, legacy and most operator commands were not read."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Outbox, held drafts, queue, receipts, discard and resubmit."
+  },
+  {
+   "module": "src/server/",
+   "depth": "partial",
+   "note": "Only publish, token renewal, error codes and the events cursor, to check what the client may rely on."
+  }
+ ],
+ "checks_run": [
+  "Read the code and searched it; compared it with docs/agents.md, docs/removal.md and docs/system.md.",
+  "Found the named regression tests of the fixes above and read those of SC20-001, LC21-01, LC21-02, LC21C-01, LC21C-02, ARCH20-001 and SYNC-002.",
+  "Checked that this report parses as JSON and has the fields of the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires: whether a test can fail was judged by reading.",
+  "LC20B-02, LC21B-01, 3SM21-01 and CLI20-001 border on this area and were not verified in this pass.",
+  "Timing between threads was reasoned about, not measured."
+ ],
+ "release_blockers": []
+}

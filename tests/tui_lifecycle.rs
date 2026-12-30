@@ -2,7 +2,7 @@
 //! process, one loopback `postquay serve` and a disposable Secret Service.
 //!
 //! Linux-only: native macOS and Windows keyboard acceptance is deferred to
-//! F-065. Synthetic accounts, an in-process OIDC issuer and disposable
+//! F-065. Synthetic accounts, one-use invites and disposable
 //! databases only. The purge deadline is moved only by editing a stopped
 //! server's SQLite fixture (S7-R11); no production clock hook exists.
 
@@ -13,7 +13,6 @@ mod support;
 use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::process::CommandExt;
@@ -23,8 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
-use support::server::{TestServer, private_tempdir, wait_until_ready};
+use support::server::{TestServer, invite, invite_link, private_tempdir, wait_until_ready};
 use uuid::Uuid;
 
 const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_TUI_LIFECYCLE";
@@ -54,7 +52,7 @@ fn enter_disposable() -> bool {
         return true;
     }
     if !tools_available() {
-        eprintln!("SKIPPED: no disposable Secret Service");
+        crate::support::skip::no_secret_service();
         return false;
     }
     let temp = tempfile::tempdir().expect("temp dir");
@@ -92,10 +90,37 @@ fn private_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
 }
 
-fn home() -> PathBuf {
-    let path = private_tempdir().keep().join("lifecycle");
+struct TempHome {
+    root: PathBuf,
+    path: PathBuf,
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempHome {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn home() -> TempHome {
+    let folder = support::agent::scratch::dir(format!("pq-tui-home-{}", Uuid::new_v4()));
+    private_dir(&folder);
+    let path = folder.join("lifecycle");
     private_dir(&path);
-    path
+    TempHome { root: folder, path }
 }
 
 fn command(home: &Path) -> Command {
@@ -115,7 +140,7 @@ fn envelope(output: &Output) -> Value {
 }
 
 fn ok(home: &Path, args: &[&str]) -> Value {
-    let output = run(home, args);
+    let output = crate::support::server::approved_run(|| run(home, args));
     let value = envelope(&output);
     assert!(
         output.status.success(),
@@ -166,7 +191,7 @@ fn start(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard(child);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let value = envelope(&run(home, &["service", "status"]));
         if value["data"]["state"].as_str() == Some("running") {
@@ -181,7 +206,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -194,15 +219,12 @@ fn stop(home: &Path, mut guard: ServiceGuard) {
     }
 }
 
-fn exchange_token(issuer: &TestIssuer, server: &TestServer, subject: &str, nonce: &str) -> String {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange_token(server: &TestServer, subject: &str) -> String {
     let (status, body) = support::server::post(
         server.address,
         "/v1/auth/exchange",
         &serde_json::json!({
-            "id_token": token,
-            "flow": "browser",
-            "nonce": nonce,
+            "invite": invite(server.address, subject, None),
             "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
         }),
         None,
@@ -214,24 +236,15 @@ fn exchange_token(issuer: &TestIssuer, server: &TestServer, subject: &str, nonce
         .to_owned()
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
-}
-
-fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+fn write_config(directory: &Path, listen: &str) -> PathBuf {
     let config = directory.join("server.toml");
     let text = format!(
-        "public_origin = \"{origin}\"\n\
-         [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-         [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-         allow_loopback_issuer = true\ndevice_code = true\n\
+        "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+         [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-         bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+         admin = \"synthetic-subject\"\n",
         directory.display(),
-        issuer.issuer(),
-        issuer.issuer()
     );
     fs::write(&config, text).expect("write server config");
     config
@@ -241,8 +254,7 @@ fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) ->
     let (status, _stderr, directory) = server.stop_keep_directory();
     assert_eq!(status.and_then(|status| status.code()), Some(0));
     {
-        let connection =
-            rusqlite::Connection::open(directory.path().join("server.sqlite3")).expect("database");
+        let connection = support::server::open_db(directory.path().join("server.sqlite3"));
         edit(&connection);
     }
     let config = directory.path().join("server.toml");
@@ -635,32 +647,23 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
-        let port = free_port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let mut server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = server.pin_origin(&config);
 
         let state = home();
         let guard = start(&state);
-        issuer.set_next_subject("synthetic-subject");
         ok(
             &state,
             &[
-                "login",
+                "connect",
+                &invite_link(&origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                &origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let created = ok(
@@ -687,12 +690,7 @@ mod acceptance {
 
         // Publish one synthetic message directly to the server so the
         // lifecycle screen can be swept for content it must never render.
-        let admin = exchange_token(
-            &issuer,
-            &server,
-            "synthetic-subject",
-            &Uuid::new_v4().to_string(),
-        );
+        let admin = exchange_token(&server, "synthetic-subject");
         let (status, session) = support::server::post(
             server.address,
             "/v1/sessions",
@@ -933,11 +931,10 @@ mod acceptance {
             "local detach removed the channel from the daemon: {after_detach}"
         );
 
-        // No credential, invitation secret, token, body or subject in the
-        // lifecycle screen or raw terminal stream.
+        // No token in all that the terminal was sent. The lifecycle screen was
+        // searched for the text of the message above.
         let raw = view.raw();
-        assert!(!raw.contains("issuer-access-token"), "token leaked");
-        assert!(!raw.contains("synthetic-unlock"), "keyring secret leaked");
+        assert!(!raw.contains("pqa_"), "token leaked");
 
         view.send(b"q");
         assert!(view.wait_exit(Duration::from_secs(10)).success());

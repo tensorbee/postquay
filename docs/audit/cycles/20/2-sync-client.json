@@ -1,0 +1,83 @@
+{
+ "summary": "The client side of remote messaging is sound: receipts come before any repeat, held and quarantined work keeps its text and files, late worker reports are guarded, and background work is bounded per profile. One gap remains, and it is the uncovered half of SC12-001: when a person leaves a channel with all of their agents on one computer, their other computer goes on showing the channel as running, with no bound in time while the server stays up. No fix of cycles 17 to 19 in this area was found wrong.",
+ "findings": [
+  {
+   "id": "SC20-001",
+   "title": "A channel that a person left on one computer stays 'running' on their other computer",
+   "category": "reliability",
+   "location": "src/service.rs:20000-20024 (apply_events_page), 20149-20160 (apply_snapshot_page), 16951-16965 (DeferredKind::Session), 18790-18827 (set_profile_connected), 20345-20370 (poll_sync); src/server/stream.rs:560-575; src/server/account_leave.rs:458-465",
+   "evidence": "Incomplete fix of SC12-001 (extended by 3SM19-01). `follow_departure` reads the departure event, but the person who left cannot read it: account_leave.rs:359 sets every membership of the account to 'revoked' in the same transaction, and `require_channel_member_read` then answers 404 for events and snapshots. It therefore only works while another own agent stays. Nothing else tells the other computer. (1) The live connection: the leave publishes a plain hint, `recheck` returns `Skipped` and no frame is sent; later the channel is just absent from `visible`. (2) While the connection is up, `poll_sync` skips a channel without a hint or `ready`. (3) After the 4001 close at token expiry, the new `ready` leaves the channel out, and `note_ready` only handles the channels that are listed. (4) The 30 s session heartbeat is refused (session ended, then POST /v1/sessions gives 404), but the `DeferredKind::Session` arm applies only the profile status, which `status_for` makes `Connected` for `WorkerFailure::Remote`, and drops the outcome. (5) If a fetch does get the 404, `apply_events_page` and `apply_snapshot_page` only call `mark_sync_blocked`. The tombstone probe, whose 404 answer handles this case correctly in `apply_tombstone`, is asked for only at service start, sign-in, reopening the credential store, `channel start`, for queued rows, and when the profile status changes to connected from something else. A reconnect for a new token does not change that status.",
+   "reproduction": "By reading the code, not run. 1. One person has two computers A and B signed in, with channel X running on both and nothing queued on B. 2. On A run `postquay channel account-leave` for X. 3. Keep the server up. On B the channel stays desired and observed 'running' and the profile 'connected', also after the access token has been renewed several times. An agent on B that waits for messages waits for ever. B sends a session request that is refused every 30 seconds. Only a send from B, a restart of its service or an outage of the server ends this.",
+   "root_cause": "A 404 for a channel outside the tombstone probe is recorded as a sync error or dropped, and is not used as a reason to ask the probe.",
+   "impact": "The other computer shows a channel as working that can no longer receive anything, and its agents wait without being told. No message is lost and nothing leaks: the server refuses every read and write, and the first send is held as `membership_revoked`.",
+   "recommendation": "Treat 'not_found' as a reason to ask, not as proof. When a session heartbeat fails with `not_found`, or an events or snapshot page has status 404, call `sync_runtime.require_purge_check(channel_id)` for that running channel. `apply_tombstone` then stops the channel, holds its drafts and ends its launchers. The Session job needs the channel ID for this; it carries only the agent ID now.",
+   "tradeoffs": "One extra small request after such a refusal. The probe stops the channel, so it is not repeated. A 404 for one agent that left while another own agent stays must not stop the channel; the probe answers for the whole account, so it does not.",
+   "verification": "Service test: a running remote channel whose heartbeat is answered `not_found` (and one whose events page is 404) must be due for the tombstone probe; after a 404 probe the channel is stopped with `membership_revoked`. A second test: with a 200 'present' probe the channel goes on.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "A send in doubt is settled by its receipt before anything is repeated, also after a restart, an expiry or an upload that gives up.",
+  "Only a 200 tombstone proves a deletion; a 404 holds the work and deletes nothing.",
+  "Held drafts and quarantined rows keep the text, the file list, the upload progress and the spool copies; each of the four references protects a copy from being reclaimed.",
+  "Reports and connection events carry the number of their sign-in, so late ones do not change a newer one.",
+  "Background work is limited per profile and in total, so one silent server does not take the places of the others.",
+  "Downloads go to a temporary file, are hashed and only then moved into place; a wrong file goes to quarantine.",
+  "The wake supervisor orders launches and cancellations by one sequence, ends whole process groups and sleeps when idle."
+ ],
+ "coverage": [
+  {"module": "src/sync.rs", "depth": "full", "note": "All code outside the tests. Of the tests only those of the ids below that name them."},
+  {"module": "src/sync_quarantine.rs", "depth": "full", "note": "Lines 1-262, code outside the tests."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "Nearly all code outside the tests. Lines 330-620 (rest of the request and outcome types) and the tests were not read."},
+  {"module": "src/client/http.rs", "depth": "full", "note": "Lines 1-1758: helpers, limits, streaming and routes."},
+  {"module": "src/client/ws.rs", "depth": "full", "note": "All code outside the tests."},
+  {"module": "src/client/mod.rs", "depth": "partial", "note": "From line 75 to the tests; the error codes at the top were not read again."},
+  {"module": "src/client/credential.rs", "depth": "full", "note": "Lines 1-142. The real credential stores were not used."},
+  {"module": "src/profiles.rs", "depth": "full", "note": "Lines 1-582."},
+  {"module": "src/snapshot.rs", "depth": "partial", "note": "All code outside the tests except about lines 620-700 (start of the roster)."},
+  {"module": "src/attachments.rs", "depth": "full", "note": "Lines 1-843."},
+  {"module": "src/wake.rs", "depth": "full", "note": "All code outside the tests."},
+  {"module": "src/file_io.rs", "depth": "full", "note": "Lines 1-690."},
+  {"module": "src/spool.rs", "depth": "partial", "note": "Lines 200-480: staging, release, reclaim and sweep."},
+  {"module": "src/messages.rs", "depth": "partial", "note": "Staging of remote sends, queue, upload progress, holding, expiry, discard and resubmit (600-2640, 2634-2996). Inbox, thread and local publish were not read."},
+  {"module": "src/bindings.rs", "depth": "partial", "note": "Detach, reattach, purge, lifecycle, remote channels and the session targets. Local binding and the roster were not read."},
+  {"module": "src/service.rs", "depth": "partial", "note": "Main loop, upload and download state machines, session, sync, probe, retirement, regression, queue and connection-event handling, channel start. Not read: sign-in and sign-out handlers in full, history commands, sync repair, imports and most tests."},
+  {"module": "src/server/stream.rs, src/server/sync.rs, parts of account_leave.rs, sessions.rs, membership.rs, db.rs", "depth": "partial", "note": "Only to follow paths of the client to their end."},
+  {"module": "SC12-001", "depth": "full", "note": "The fix is present and right while another own agent stays in the channel. It cannot work when the last one leaves: see SC20-001."},
+  {"module": "3SM19-01", "depth": "full", "note": "Client part: `follow_departure` handles `agent_ids` and `changes_coordination` includes the event. Tests read, able to fail. The person's own other computer cannot read the event: see SC20-001."},
+  {"module": "SC17-003", "depth": "full", "note": "`poll_sync` checks `retry_ready`. The test tries a wait of 600 s and of 0 s and would fail without the check."},
+  {"module": "SC18-001", "depth": "full", "note": "The snapshot fills `removed` from `evicted_at` and the reason. `a_message_that_is_gone_says_so` read, able to fail. The inbox and terminal parts were not read."},
+  {"module": "SC18-002", "depth": "full", "note": "A retired message is left out of the addressed list of a repair. Test read, able to fail."},
+  {"module": "SC18-003", "depth": "full", "note": "`resume_after_break` marks the send uncertain when an earlier run may have sent it. The test covers three cases and is able to fail."},
+  {"module": "ARCH18-001", "depth": "full", "note": "`note_ready` removes only the client's own wait. Test read, able to fail for both halves."},
+  {"module": "ARCH19-001", "depth": "partial", "note": "Renewals and reports take places through `Room`. `leases_from_before_the_start_leave_places_for_the_others` read in part, able to fail; the other test was only found to exist."},
+  {"module": "PQ-004, PQ-017, PQ-018, PQ-022, PQ-041 (client part), PQ-062", "depth": "partial", "note": "Fixes seen in the current code. Tests that the findings file names exist; they were not read."},
+  {"module": "LC-001, LC-012, LC2-03, LC16B-001", "depth": "partial", "note": "Fixes seen in the current code; named tests exist and were not read."},
+  {"module": "SYNC-002, SYNC-003, SYNC-004, SYNC-006, SYNC-007, SYNC-009, SYNC-010, SYNC-013, SYNC-014", "depth": "partial", "note": "Fixes seen in the current code; named tests exist and were not read."},
+  {"module": "SC2-001, SC2-002, SC2-003, SC2-006, SC2-007, SC3-001, SC3-002, SC3-004, SC3-005, SC3-006, SC3-008, SC3-009", "depth": "partial", "note": "Fixes seen in the current code; named tests exist and were not read."},
+  {"module": "SC4-001, SC4-002, SC4-003, SC4-004, SC5-001, SC5-003, SC5-004, SC5-005, SC5-006, SC5-007", "depth": "partial", "note": "Fixes seen in the current code; named tests exist and were not read."},
+  {"module": "SC6-001, SC6-002, SC6-003, SC6-004, SC6-005, SC6-006, SC7-001, SC8-002, SC8-003, SC8-004", "depth": "partial", "note": "Fixes seen in the current code; named tests exist and were not read."},
+  {"module": "SC9-001, SC9-002, SC9-003, SC9-004, SC10-001, SC10-002, SC10-003, SC11-001, SC11-002", "depth": "partial", "note": "Fixes seen in the current code; named tests exist and were not read."},
+  {"module": "SC13-001, SC13-002, SC15-001, SC15-002, SC16-001, SC17-001, SC17-002, ARCH16-001, ARCH17-001, ARCH17-002", "depth": "partial", "note": "Fixes seen in the current code. Named tests exist and were not read (those of ARCH16-001 have longer names than the findings file gives). For SC13-001 only the journal part was read."}
+ ],
+ "checks_run": [
+  "Read the files listed under coverage with sed, cat and grep.",
+  "Searched src and tests for the regression tests that the findings file names for the ids above.",
+  "Read the regression tests of SC17-003, SC18-001, SC18-002, SC18-003, ARCH18-001, ARCH19-001 (one in part) and 3SM19-01.",
+  "Followed SC20-001 through the server's leave, live connection and session code and through every caller of `mark_purge_checks` and `require_purge_check`.",
+  "Checked that this report parses as JSON."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief asks. SC20-001 is confirmed by reading only.",
+  "The test results in review-context/evidence.md were not checked.",
+  "Most regression tests were only found by name, so whether they can fail was judged only for the ids named under checks_run.",
+  "Speed and memory were judged from the code, not measured.",
+  "changes.diff, baseline.md and coverage.md in review-context were not read.",
+  "To find where the report belongs, the file names in the report folder were listed. No other report was opened."
+ ],
+ "release_blockers": []
+}

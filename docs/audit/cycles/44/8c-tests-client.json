@@ -1,0 +1,145 @@
+{
+  "summary": "Completed a full read-only Round 44 audit of pass 8c-tests-client against /tmp/pq-audit/neon (commit 2fc4ef3), covering all 46 non-excluded client Rust integration suites, all 9 tests/support helpers, all 7 Python test modules in tests/ (including tests/linux_reboot/), all 8 Python scripts and unit test suites in scripts/, both GitHub Actions workflows (.github/workflows/preview.yml and release.yml), and .gitattributes. Verified every prior 'fixed pending review' finding in this area directly against the code (TESTB43-001, TESTB43-002, TESTB43-003, TESTB33-001, TESTB35-001, TESTB37-003/TESTA38-001, TESTB37-004, TEST-01, OPS-10/BUILD-01): all nine are cleanly implemented in code (with Windows CI execution still noted as unproven locally). Found two confirmed, actionable test-harness defects: one P3 unbounded deadlock on failure paths in the new Cycle 43 regression test tests/self_update.rs::cycle43_rollback_enforces_paused_before_spawning_target (TESTB44-001), and one P4 inverted teardown order across tests/agent_contract.rs, tests/agent_wait.rs, and tests/legacy_import.rs where POSTQUAY_HOME is deleted while the daemon ServiceGuard is still running (TESTB44-002). No release blockers were found in this area.",
+  "findings": [
+    {
+      "id": "TESTB44-001",
+      "title": "New Cycle 43 self-rollback regression test deadlocks indefinitely in stub.join() if self rollback fails before sending IPC stop",
+      "category": "testing",
+      "location": "tests/self_update.rs:1726-1779 (cycle43_rollback_enforces_paused_before_spawning_target)",
+      "evidence": "Lines 1726-1773 bind a blocking UnixListener at sdir.join(\"service.sock\"), move the exclusively locked service.lock handle into a background thread `stub`, and iterate `for stream in listener.incoming()`, exiting the loop only when a client sends `{\"command\":\"stop\"}` (lines 1750-1760). Lines 1775-1778 then run `let rolled = run_installed(&directory, &[\"self\", \"rollback\", \"--yes\", \"--json\"]);` followed immediately by `let _ = stub.join();` and `let _ = run_installed(&directory, &[\"service\", \"stop\"]);` before `assert_eq!(rolled.status.code(), Some(0), \"rollback failed: {rolled:?}\");`. Neither `listener` nor `stub` has a shutdown flag, non-blocking poll/timeout, wake-up connect, or Drop guard.",
+      "reproduction": "1. Introduce or trigger any failure in `postquay self rollback` before it sends the IPC `stop` request to `service.sock` (for example, a preflight failure, a digest/state mismatch, or a regression where `service::pause()`'s `service_busy` error propagates instead of being handled).\n2. Run `cargo test --locked --test self_update cycle43_rollback_enforces_paused_before_spawning_target`.\n3. `run_installed` exits non-zero without connecting to send `stop`; the test blocks forever at `stub.join()` on line 1776 while holding `service.lock`, never reaching the `assert_eq!` failure diagnostic on line 1778.",
+      "root_cause": "The stub IPC server thread runs a blocking `listener.incoming()` loop with a single exit condition (`cmd == \"stop\"`), and the test joins it unconditionally without first signaling shutdown or unblocking `accept()` and without guarding teardown via `Drop`.",
+      "impact": "Whenever this Cycle 43 regression test fails before IPC `stop`, the entire `tests/self_update` test binary hangs until killed by an external CI timeout, hiding the actual rollback stdout/stderr failure message and holding `service.lock`. Additionally, if `rolled` spawns the wrapped 0.1.0 daemon and a subsequent assertion panics or `service stop` fails, no `Drop` guard ensures the spawned daemon is stopped and reaped.",
+      "recommendation": "Wrap the stub thread and socket path in a small RAII `Drop` guard (and store an `Arc<AtomicBool>` stop flag, or send a shutdown/stop IPC frame on `sock_path` when shutting down) so `listener.incoming()` is always woken and `stub.join()` always completes before asserting on `rolled`. Also stop any spawned rollback target daemon from a `Drop` guard on `state_dir` so panics never leave a background daemon running.",
+      "tradeoffs": "Adds ~15 lines of test-local RAII boilerplate in `tests/self_update.rs` with zero effect on production code.",
+      "verification": "Run `cargo test --locked --test self_update cycle43_rollback_enforces_paused_before_spawning_target`; verify normal pass, and verify by temporarily forcing an early error in `self rollback` (e.g. corrupting `updates/state.json` in a scratch run) that the test fails promptly with the `assert_eq!` message instead of hanging.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB44-002",
+      "title": "Inverted daemon teardown removes POSTQUAY_HOME before ServiceGuard stops the running daemon in agent_contract, agent_wait, and legacy_import",
+      "category": "resource-lifecycle",
+      "location": "tests/agent_contract.rs:48-56,274-278 (Harness::drop); tests/agent_wait.rs:15-22,94-98 (Harness::drop); tests/legacy_import.rs:285-303,815,872,902,1007,1185,1280,1456,1647,1712,1819 (Node / agent::cleanup)",
+      "evidence": "In `tests/agent_contract.rs` and `tests/agent_wait.rs`, `struct Harness` holds `home: PathBuf` and `_guard: ServiceGuard`, and implements `Drop for Harness { fn drop(&mut self) { agent::cleanup(&self.home); } }`. In Rust, `Drop::drop(&mut self)` executes before field destructors, so `agent::cleanup(&self.home)` (`fs::remove_dir_all(home)`) runs while `_guard`'s daemon process is still alive and holding `journal.sqlite`, `-wal`, `-shm`, `service.sock`, and `service.lock`; `_guard` only kills and reaps the daemon afterwards. Similarly, in `tests/legacy_import.rs`, `struct Node { home: PathBuf, _guard: ServiceGuard }` has no `Drop` implementation, and 10 of 11 tests call `agent::cleanup(&node.home);` while `node` is still live (only `an_import_with_many_small_files_finishes` at line 1499 calls `drop(node);` first, and on panic none of those tests clean up `node.home`).",
+      "reproduction": "1. Run `tests/agent_contract.rs`, `tests/agent_wait.rs`, or `tests/legacy_import.rs`.\n2. At the end of any test (or on assertion panic in `agent_contract`/`agent_wait`), `fs::remove_dir_all` executes against `POSTQUAY_HOME` while the daemon is still running.\n3. If the daemon performs a concurrent WAL/checkpoint/file-pool write or recreates a file inside `POSTQUAY_HOME` during `remove_dir_all`, `agent::cleanup` silently discards the resulting `ENOTEMPTY` error via `let _ = fs::remove_dir_all(home);` and leaves orphaned scratch directories behind (and panics in `legacy_import.rs` skip `agent::cleanup` completely).",
+      "root_cause": "Relying on `Drop::drop(&mut self)` to delete `self.home` while `_guard: ServiceGuard` is dropped later as a struct field (and calling `agent::cleanup(&node.home)` before `node` drops in `legacy_import.rs`).",
+      "impact": "Teardown races live daemon filesystem activity, causing intermittent silent `remove_dir_all` failures and leaked `pq-agent-*` scratch directories on busy hosts or macOS APFS, and leaks `node.home` on test panics in `tests/legacy_import.rs`.",
+      "recommendation": "Store `guard: Option<ServiceGuard>` on `Harness` in `tests/agent_contract.rs` and `tests/agent_wait.rs`, and call `drop(self.guard.take());` before `agent::cleanup(&self.home);` inside `Drop::drop` (matching `tests/wake.rs`). In `tests/legacy_import.rs`, store `guard: Option<ServiceGuard>` on `Node` and implement `Drop for Node` to drop `self.guard.take()` before `agent::cleanup(&self.home)`, removing the premature manual `agent::cleanup(&node.home)` calls.",
+      "tradeoffs": "Minimal mechanical change confined to three integration test harnesses with no behavioral change to assertions or production code.",
+      "verification": "Run `cargo test --locked --test agent_contract --test agent_wait --test legacy_import` and confirm all tests pass and leave zero `pq-agent-*` directories behind in scratch/temp.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All Cycle 43 client test fixes (TESTB43-001 in tests/profiles.rs, TESTB43-002 in tests/queue.rs, TESTB43-003 in tests/test_pipe_install.py) and prior cycle fixes in this area (TESTB33-001, TESTB35-001, TESTB37-003/TESTA38-001, TESTB37-004, TEST-01, OPS-10/BUILD-01, TESTB40-001..003, TESTB41-001..002, TESTB42-001) were verified directly in the code and cleanly close their reported gaps.",
+    "Zero bind-and-drop free_port() port reservation helpers remain across all 46 client Rust integration suites; all live server/daemon SQLite connections consistently configure a 5 s busy_timeout via support::server::open_db or local open_db helpers.",
+    "Supply-chain and CI hygiene in .github/workflows/preview.yml and release.yml is unusually thorough: all actions are pinned by commit SHA, container images by sha256 digest, Rust toolchain pinned to 1.98.1, rustup-init and cargo-deny verified by sha256 checksum, web/dist freshness enforced in both scripts/verify.py and CI, and release publication strictly gated on preview.yml and push-tag events.",
+    "Guide, skill, and installer drift checks (tests/guide.rs, tests/test_installer.py, tests/test_pipe_install.py, tests/test_release.py, tests/test_portable.py) provide strong independent oracles against the live CLI --help output, POSIX sh compatibility, UTF-8 encoding discipline, and archive reproducibility."
+  ],
+  "coverage": [
+    {
+      "module": "tests/profiles.rs (verifies TESTB43-001)",
+      "depth": "full",
+      "note": "Read lines 1-1054. Verified TESTB43-001 fixed: PtyRun (lines 251-391) retains reader: Option<JoinHandle<()>> and master: Option<File>; finish() polls try_wait() with a 60 s timeout (killing and reaping on timeout), drops master, and joins reader before reading captured output; Drop kills/reaps child, closes master, and joins reader."
+    },
+    {
+      "module": "tests/queue.rs (verifies TESTB43-002, TESTB42-001)",
+      "depth": "full",
+      "note": "Read lines 1-957. Verified TESTB43-002 fixed at lines 425-451: channel join child is wrapped in SessionGuard immediately on spawn and write_all tolerates ErrorKind::BrokenPipe. Verified TESTB42-001 fixed at lines 154-206."
+    },
+    {
+      "module": "tests/test_pipe_install.py (verifies TESTB43-003)",
+      "depth": "full",
+      "note": "Read lines 1-177. Verified TESTB43-003 fixed in run_on_terminal (lines 32-77): os.execvpe guarded with except OSError: os._exit(127); try/finally always closes fd, kills process group via os.killpg(pid, signal.SIGKILL) with os.kill fallback when not finished, reaps via os.waitpid(pid, 0), and decodes with errors='replace'."
+    },
+    {
+      "module": "tests/self_update.rs (verifies TESTB37-004, TESTB39-002; finds TESTB44-001)",
+      "depth": "full",
+      "note": "Read lines 1-1795. Verified TESTB37-004 fixed at lines 957-1000 (deterministic service.lock hold until pending.json phase == 'verified' with ChildGuard declared after lock) and TESTB39-002 at lines 1505-1565 (SentinelFile and iteration cap). Found TESTB44-001 in new Cycle 43 test cycle43_rollback_enforces_paused_before_spawning_target (lines 1726-1779)."
+    },
+    {
+      "module": "tests/test_portable.py (verifies TESTB33-001)",
+      "depth": "full",
+      "note": "Read lines 1-47. Verified TESTB33-001 in code: AST check enforces explicit encoding= on read_text, write_text, and text-mode open() across scripts/*.py, tests/*.py, and *.py. Windows CI execution not observed in this read-only audit."
+    },
+    {
+      "module": ".gitattributes and tests/test_deploy.py (verifies TESTB35-001)",
+      "depth": "full",
+      "note": "Read .gitattributes (1-9) and tests/test_deploy.py (1-223). Verified TESTB35-001 in code: .gitattributes:5 pins *.sh text eol=lf; tests/test_deploy.py:67-93 gates shell syntax/shellcheck tests on os.name == 'posix' and asserts LF pinning in test_gitattributes_pins_shell_scripts_to_lf. Windows CI execution not observed locally."
+    },
+    {
+      "module": "scripts/verify.py (verifies TEST-01)",
+      "depth": "full",
+      "note": "Read lines 1-72. Verified TEST-01 fixed at lines 11-34: runs npm test and compares web/dist before and after npm run build via web_changed_the_build()."
+    },
+    {
+      "module": ".github/workflows/preview.yml and .github/workflows/release.yml (verifies OPS-10, BUILD-01)",
+      "depth": "full",
+      "note": "Read preview.yml (1-128) and release.yml (1-215). Verified OPS-10 and BUILD-01: actions pinned by commit SHA, Docker images by sha256 digest, RUST_VERSION pinned to 1.98.1, rustup-init and cargo-deny verified by sha256 checksum, SOURCE_DATE_EPOCH set, release.yml gated on check: uses ./.github/workflows/preview.yml and push tags."
+    },
+    {
+      "module": "tests/support/* (verifies TESTB37-003, TESTA38-001, TESTB40-002, TESTA41-001..003)",
+      "depth": "full",
+      "note": "Read all 9 files in tests/support/: mod.rs (1-11), agent.rs (1-273), host.rs (1-216), leak.rs (1-14), proxy.rs (1-443), scratch.rs (1-30), server.rs (1-560), skip.rs (1-15), terminal.rs (1-120). Verified pin_origin/pin_origin_as (server.rs:116-154,531-539) with 5 s busy_timeout and asserted writes, SessionChild Drop guard (agent.rs:181-237), StepGuard + BrokenPipe tolerance (host.rs), and PTY draining + wait() reaping (terminal.rs:47-112)."
+    },
+    {
+      "module": "tests/agent_contract.rs, tests/agent_wait.rs, and tests/legacy_import.rs (finds TESTB44-002)",
+      "depth": "full",
+      "note": "Read agent_contract.rs (1-547), agent_wait.rs (1-424), and legacy_import.rs (1-1821). Verified spawn_session uses Drop-guarded SessionChild. Found TESTB44-002: inverted teardown removes POSTQUAY_HOME before ServiceGuard drops."
+    },
+    {
+      "module": "scripts/release.py, host_pilot.py, sync_agent_skills.py, sprint_workflow.py and scripts/test_*.py (verifies TESTB37-002)",
+      "depth": "full",
+      "note": "Read release.py (1-526), host_pilot.py (1-578), test_host_pilot.py (1-489), sync_agent_skills.py (1-223), test_sync_agent_skills.py (1-86), sprint_workflow.py (1-241), and test_sprint_workflow.py (1-105). Verified TESTB37-002 at host_pilot.py:478-486 and test_host_pilot.py:92-98. No defects found."
+    },
+    {
+      "module": "tests/test_installer.py, test_release.py, test_preview.py, and tests/linux_reboot/*",
+      "depth": "full",
+      "note": "Read test_installer.py (1-182), test_release.py (1-367), test_preview.py (1-81), and linux_reboot/{__init__.py,README.md,test_linux_reboot.py,guest/init,guest/snapshot.c}. All 44 Python test cases in tests/ accounted for; no defects found."
+    },
+    {
+      "module": "tests/cli.rs, cli_lifecycle.rs, cli_retention.rs, service.rs, session.rs, wake.rs, onboard.rs, doctor.rs, guide.rs (verifies TESTB40-001, TESTB40-003, TESTB42-001)",
+      "depth": "full",
+      "note": "Read all 9 suites in full. Verified TESTB40-001 (wake.rs:329-349), TESTB40-003 (service.rs:2140-2150), and TESTB42-001 (cli.rs:943-986, session.rs:265-320, wake.rs:289-326). No defects found."
+    },
+    {
+      "module": "tests/tui.rs, tui_coordination.rs, tui_lifecycle.rs, tui_retention.rs, tui_wake.rs, native_macos.rs (verifies TESTB36-004, TESTB37-005, TESTB37-006, TESTB38-001, TESTB39-003, TESTB42-001)",
+      "depth": "full",
+      "note": "Read all 6 suites in full. Verified TESTB36-004 (tui.rs:2089-2093), TESTB37-005 (tui_coordination.rs:924-942), TESTB37-006 (native_macos.rs:1087-1097), TESTB38-001 (tui_retention.rs:514-525, tui.rs:2150-2161), TESTB39-003 (native_macos.rs:1012-1019,1127-1145), and TESTB42-001 (native_macos.rs:251-290). Confirmed tui.rs:971 unchecked_transaction begins with INSERT (honors busy_timeout, not a defect)."
+    },
+    {
+      "module": "tests/installer.rs, release.rs, release_reproduction.rs, skills.rs, journal_schema.rs (verifies TESTB37-001, TESTB40-003, TESTB41-002)",
+      "depth": "full",
+      "note": "Read all 5 suites in full. Verified TESTB37-001 (journal_schema.rs:883-887 drops v11-only detached_at), TESTB40-003 (release.rs:989-1014 ChildGuard after lock), and TESTB41-002 (release_reproduction.rs:88-124). No defects found."
+    },
+    {
+      "module": "tests/attachments.rs, attribution.rs, auth.rs, claims.rs, coordination.rs, credential_store.rs, detach.rs, leave.rs, lifecycle.rs, lifecycle_admin.rs, local_trim.rs, restore_regression.rs, retention_eligibility.rs, retirement_convergence.rs, sync.rs, threads.rs, transitions.rs, trim_job.rs, legacy_adapter.rs, legacy_cutover.rs, legacy_inventory.rs (verifies TESTB36-001, TESTB36-002, TESTB36-005, TESTB37-003, TESTB41-001)",
+      "depth": "full",
+      "note": "Read all 21 suites in full. Verified TESTB36-001 (lifecycle_admin.rs:348-378), TESTB36-002 (local_trim.rs:640-738), TESTB36-005 (attribution.rs:297-335), TESTB37-003 (zero free_port helpers; all live DB opens configure 5 s busy_timeout), and TESTB41-001 (legacy_inventory.rs:687-705 RestoreModes Drop guard). Traced legacy_adapter.rs:638-643 against src/service.rs:254-273 (lock_after_a_stop) and confirmed no race."
+    },
+    {
+      "module": "src/service.rs and src/self_update.rs (supporting path tracing only)",
+      "depth": "partial",
+      "note": "Read targeted sections (src/service.rs:1-600, src/self_update.rs:350-600) strictly to verify lock_after_a_stop and test-oracle assumptions."
+    }
+  ],
+  "checks_run": [
+    "Static read-only source audit and end-to-end code-path tracing of all 46 non-excluded client tests/*.rs suites, 9 tests/support/*.rs modules, 7 Python test modules in tests/, 8 Python scripts/tests in scripts/, .github/workflows/{preview,release}.yml, and .gitattributes in /tmp/pq-audit/neon.",
+    "Direct code verification of all prior 'fixed pending review' findings in pass 8c-tests-client (TESTB43-001, TESTB43-002, TESTB43-003, TESTB33-001, TESTB35-001, TESTB37-003/TESTA38-001, TESTB37-004, TEST-01, OPS-10/BUILD-01).",
+    "No builds, test executions, git commands, linters, or network checks were run because this audit pass is strictly read-only."
+  ],
+  "limitations": [
+    "Strictly read-only static audit with no compiler, cargo test, pytest/unittest, shellcheck, or CI runner execution; runtime timing assertions (such as large-copy overlap windows in tests/attachments.rs and tests/legacy_import.rs) could not be empirically benchmarked.",
+    "macOS native test execution (tests/native_macos.rs, macos-native CI job) and Windows Python CI execution (TESTB33-001/TESTB35-001 under python-reference on windows-latest) remain unexecuted in this snapshot and were verified statically only.",
+    "Excluded server*, exit_*, web, operational_drills, backup, purge_job, and retention_policy test suites belong to pass 8b-tests-server and were not audited here."
+  ],
+  "release_blockers": []
+}

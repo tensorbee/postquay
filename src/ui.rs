@@ -7,8 +7,8 @@ use ratatui::{
 
 /// Rendering options shared by the demo and the live view (F-058).
 ///
-/// `plain` selects the ASCII glyph set for chrome (borders, arrows, dots and
-/// the brand mark) without changing any data, selection or confirmation
+/// `plain` selects the ASCII glyph set for chrome (borders, arrows and dots)
+/// without changing any data, selection or confirmation
 /// semantics. User text keeps its Unicode content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderOptions {
@@ -57,7 +57,7 @@ fn ascii_cells(f: &mut Frame) {
                 '\u{2500}' | '\u{2501}' => "-",
                 _ => "+",
             },
-            '◈' | '●' => "*",
+            '●' | '•' => "*",
             '↑' => "^",
             '↓' => "v",
             '←' => "<",
@@ -105,7 +105,7 @@ fn card(title: String, color: Color) -> Block<'static> {
 pub fn draw(f: &mut Frame, app: &App, options: RenderOptions) {
     let area = f.area();
     f.render_widget(Block::new().bg(BG).fg(TEXT), area);
-    if area.width < crate::tui::SUPPORTED_WIDTH || area.height < crate::tui::SUPPORTED_HEIGHT {
+    if crate::tui::LiveState::is_too_small(area.width, area.height) {
         f.render_widget(
             Paragraph::new("Postquay  /  Resize to 64 x 20 or larger").wrap(Wrap { trim: true }),
             area,
@@ -126,9 +126,8 @@ pub fn draw(f: &mut Frame, app: &App, options: RenderOptions) {
         } else {
             ("Online", MINT)
         };
-        let brand = if options.plain { "(*)" } else { "◈" };
         let mut head = vec![
-            tag(format!("  {brand}  POSTQUAY    "), MINT),
+            tag("  POSTQUAY    ", MINT),
             tag("SANDBOX    ", SKY),
             tag(format!("● {net}"), tone),
         ];
@@ -196,8 +195,8 @@ fn reset_cells(f: &mut Frame) {
 pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOptions) {
     let area = f.area();
     f.render_widget(Block::new().bg(BG).fg(TEXT), area);
-    if area.width < crate::tui::SUPPORTED_WIDTH || area.height < crate::tui::SUPPORTED_HEIGHT {
-        let lines = vec![
+    if crate::tui::LiveState::is_too_small(area.width, area.height) {
+        let mut lines = vec![
             Line::from(tag("POSTQUAY", MINT)),
             compact_status(state),
             Line::from(
@@ -211,13 +210,18 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOp
             Line::from(
                 format!(
                     "  Mutations stay blocked below {}x{}.",
-                    crate::tui::MIN_WIDTH,
-                    crate::tui::MIN_HEIGHT
+                    crate::tui::SUPPORTED_WIDTH,
+                    crate::tui::SUPPORTED_HEIGHT
                 )
                 .fg(MUTED),
             ),
             Line::from("  Q Detach".fg(MUTED)),
         ];
+        if state.update_running
+            && let Some(notice) = state.action_notice.as_deref()
+        {
+            lines.push(Line::from(format!("  {notice}")).fg(GOLD));
+        }
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
         if !options.color {
             reset_cells(f);
@@ -228,16 +232,34 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOp
         return;
     }
 
+    let notice = if let Some(action) = &state.action_notice {
+        let color = if state.action_uncertain {
+            GOLD
+        } else if state.action_error {
+            ROSE
+        } else {
+            MINT
+        };
+        Line::from(format!("  {action}").fg(color))
+    } else if let Some(reason) = &state.stale_reason {
+        Line::from(format!("  {reason}").fg(GOLD))
+    } else {
+        Line::from(format!("  {}", state.notice)).fg(MUTED)
+    };
+    // An error may end in the link that is needed next, so all of it is shown.
+    let notice = Paragraph::new(notice).wrap(Wrap { trim: false });
+    let rows =
+        (notice.line_count(area.width) as u16).clamp(1, area.height.saturating_sub(14).max(1));
+
     let [header, status, body, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(10),
-        Constraint::Length(3),
+        Constraint::Length(2 + rows),
     ])
     .areas(area);
-    let brand = if options.plain { "(*)" } else { "◈" };
     let head = vec![
-        tag(format!("  {brand}  POSTQUAY LIVE    "), MINT),
+        tag("  POSTQUAY LIVE    ", MINT),
         tag("LOCAL DAEMON", SKY),
         "    live operator view".fg(MUTED),
     ];
@@ -291,26 +313,13 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOp
             "  N New  B Bind  S Start  X Stop  P Pause  U Resume",
         )
     };
-    let mut controls = vec![
+    let controls = vec![
         Line::from(navigation.fg(MUTED)),
         Line::from(actions.fg(MUTED)),
     ];
-    let notice = if let Some(action) = &state.action_notice {
-        let color = if state.action_uncertain {
-            GOLD
-        } else if state.action_error {
-            ROSE
-        } else {
-            MINT
-        };
-        Line::from(format!("  {action}").fg(color))
-    } else if let Some(reason) = &state.stale_reason {
-        Line::from(format!("  {reason}").fg(GOLD))
-    } else {
-        Line::from(format!("  {}", state.notice)).fg(MUTED)
-    };
-    controls.push(notice);
-    f.render_widget(Paragraph::new(controls).bg(BAR), keys);
+    let [bars, below] = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(keys);
+    f.render_widget(Paragraph::new(controls).bg(BAR), bars);
+    f.render_widget(notice.bg(BAR), below);
     if state.show_roster {
         draw_roster(f, state, area);
     }
@@ -318,7 +327,7 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOp
         draw_form(f, form, area);
     }
     if let Some(form) = &state.coord_form {
-        draw_coord_form(f, form, area);
+        draw_coord_form(f, state, form, area);
     }
     if state.show_help {
         draw_help(f, state, area);
@@ -352,7 +361,7 @@ fn draw_help(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         crate::tui::LiveView::Detach => "Detach: Enter confirm   Esc close",
         crate::tui::LiveView::Lifecycle => "Lifecycle: A archive   O restore   P purge   R re-read",
         crate::tui::LiveView::History => {
-            "History: L local   S server   F apply   T trim   C cancel"
+            "History: L local S server  F apply  T trim  G policy  C cancel"
         }
         crate::tui::LiveView::Wake => "Wake: D disable   R re-read   Esc close",
         crate::tui::LiveView::Updates => {
@@ -371,7 +380,8 @@ fn draw_help(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         Line::from("View".fg(MUTED)),
         Line::from(view_line.fg(TEXT)),
         Line::from("Confirm".fg(MUTED)),
-        Line::from(" TRANSFER   JOIN   LEAVE   DETACH   DISABLE   UPDATE   ROLLBACK".fg(TEXT)),
+        Line::from(" TRANSFER  JOIN  LEAVE  DETACH  DISABLE  UPDATE  ROLLBACK".fg(TEXT)),
+        Line::from(" ACCEPT   DECLINE   CANCEL   POLICY <name> <id8> <days>".fg(TEXT)),
         Line::from(" ARCHIVE <name> <id8>   RESTORE <name> <id8>".fg(TEXT)),
         Line::from(" PURGE <name> <id8>   TRIM <name> <id8> <count>".fg(TEXT)),
         Line::from("Forms: Tab field   Enter submit   Esc cancel".fg(TEXT)),
@@ -390,24 +400,45 @@ fn draw_help(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     );
 }
 
-fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
-    let width = area.width.clamp(1, 92);
-    let rows = state
-        .selected_channel()
-        .map_or(0, |channel| channel.roster.len());
-    let desired_height = (rows as u16).saturating_add(3);
-    let height = desired_height.min(area.height).max(4);
+/// A centred window that is as tall as its text needs after wrapping.
+fn draw_popup(f: &mut Frame, title: &str, lines: Vec<Line>, width: u16, area: Rect) {
+    draw_scrolled_popup(f, title, lines, width, area, 0);
+}
+
+/// The same for text that may not fit. Returns how far it can be scrolled.
+fn draw_scrolled_popup(
+    f: &mut Frame,
+    title: &str,
+    lines: Vec<Line>,
+    width: u16,
+    area: Rect,
+    scroll: usize,
+) -> usize {
+    let width = area.width.clamp(1, width);
+    let block = card(title.into(), MINT);
+    let inside = block.inner(Rect::new(0, 0, width, area.height));
+    let frame = area.height.saturating_sub(inside.height);
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let rows = text.line_count(inside.width) as u16;
+    let height = rows.saturating_add(frame).min(area.height).max(1);
     let popup = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 2,
         width,
         height,
     );
+    let hidden = rows.saturating_add(frame).saturating_sub(height);
+    let scroll = (scroll as u16).min(hidden);
     f.render_widget(Clear, popup);
+    f.render_widget(text.block(block).scroll((scroll, 0)), popup);
+    usize::from(hidden)
+}
+
+fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines = Vec::new();
     match state.selected_channel() {
         None => lines.push(Line::from("Select a channel first.".fg(MUTED))),
-        Some(channel) if channel.roster.is_empty() => {
+        Some(channel) if channel.roster.is_empty() && channel.roster_count == 0 => {
             lines.push(Line::from("No agent sessions in this channel.".fg(MUTED)))
         }
         Some(channel) => {
@@ -438,31 +469,46 @@ fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 }
                 lines.push(Line::from(spans));
             }
+            if channel.roster_count > channel.roster.len() {
+                let more = channel.roster_count - channel.roster.len();
+                lines.push(Line::from(
+                    format!("{more} more: postquay roster --channel NAME").fg(MUTED),
+                ));
+            }
         }
     }
-    lines.push(Line::from(
-        "I close · labels bounded · full IDs in JSON".fg(MUTED),
-    ));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("ROSTER · SESSIONS".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        popup,
+    // The channel itself shows only the first folder.
+    if let Some(channel) = state.selected_channel() {
+        lines.push(Line::from(
+            format!(
+                "Bindings  {}/{}",
+                channel.bindings.len(),
+                channel.binding_count
+            )
+            .fg(MUTED),
+        ));
+        for binding in &channel.bindings {
+            lines.push(Line::from(vec![
+                tag(format!("  @{}", fit(&binding.agent, 32)), SKY),
+                format!("  {}", binding.root).fg(MUTED),
+                if binding.enabled { "" } else { "  disabled" }.fg(ROSE),
+            ]));
+        }
+    }
+    lines.push(Line::from("Full IDs in JSON".fg(MUTED)));
+    let hidden = draw_scrolled_popup(
+        f,
+        "ROSTER · SESSIONS · ↑↓ scroll · I or Esc close",
+        lines,
+        92,
+        area,
+        state.roster_scroll,
     );
+    state.roster_rows.set(hidden);
 }
 
 fn draw_form(f: &mut Frame, form: &crate::tui::FormState, area: Rect) {
     let bind = form.kind == crate::tui::FormKind::Bind;
-    let width = area.width.clamp(1, 76);
-    let desired_height = (if bind { 9 } else { 8 }) + usize::from(!form.error.is_empty());
-    let height = (desired_height as u16).min(area.height).max(1);
-    let popup = Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    );
-    f.render_widget(Clear, popup);
     let title = if bind {
         "BIND WORKSPACE"
     } else {
@@ -490,12 +536,7 @@ fn draw_form(f: &mut Frame, form: &crate::tui::FormState, area: Rect) {
         lines.push(Line::from(form.error.clone().fg(ROSE)));
     }
     lines.push(Line::from("Tab next · Enter submit · Esc cancel".fg(MUTED)));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card(title.into(), MINT))
-            .wrap(Wrap { trim: false }),
-        popup,
-    );
+    draw_popup(f, title, lines, 76, area);
 }
 
 fn form_field(label: &str, value: &str, active: bool) -> Line<'static> {
@@ -510,7 +551,34 @@ fn form_field(label: &str, value: &str, active: bool) -> Line<'static> {
 }
 
 fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'static str) {
-    let _ = wide;
+    if !wide {
+        // Everything fits into the narrowest window that is supported.
+        let keys = match state.view {
+            crate::tui::LiveView::Coordinator => {
+                "  ^v Member  E Request  X Release  G Grant  R Read  Esc Close"
+            }
+            crate::tui::LiveView::Handover => {
+                "  A Accept  D Decline  C Cancel  I Receipt  R Read  Esc Close"
+            }
+            crate::tui::LiveView::Transfer => {
+                "  ^v  Space Select  T Target  Enter Preview  R Read  Esc Close"
+            }
+            crate::tui::LiveView::Departure => {
+                "  ^v Successor  Enter Preview  R Read  Esc Close  Q Detach"
+            }
+            crate::tui::LiveView::Lifecycle => {
+                "  A Archive  O Reopen  P Purge  Enter Type  R Read  Esc Close"
+            }
+            crate::tui::LiveView::History => {
+                "  L Here  S Server  F/T Trim  G Policy  C Cancel  R  Esc Close"
+            }
+            crate::tui::LiveView::Updates => "  U Update  B Rollback  R Read  Esc Close  Q Detach",
+            _ => "",
+        };
+        if !keys.is_empty() {
+            return (keys, "");
+        }
+    }
     match state.view {
         crate::tui::LiveView::Coordinator => (
             "  ↑↓ Member   E Request   X Release   G Grant   R Re-read   Esc Close   Q Detach",
@@ -525,7 +593,7 @@ fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'stat
             "  Exact items, revisions and approvals are shown before TRANSFER",
         ),
         crate::tui::LiveView::Join => (
-            "  Tab Field   Enter Preview   Esc Close   Q Detach",
+            "  Tab Field   Enter Preview   Esc Close",
             "  The invitation is masked and never rendered",
         ),
         crate::tui::LiveView::Departure => (
@@ -534,15 +602,15 @@ fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'stat
         ),
         crate::tui::LiveView::Detach => (
             "  Enter Confirm   Esc Close   Q Detach",
-            "  Local only · no server call and no journal write",
+            "  Local only · no server call · removes the folders set up here",
         ),
         crate::tui::LiveView::Lifecycle => (
             "  A Archive   O Reopen   P Purge   Enter Confirm   R Re-read   Esc Close",
             "  Every action needs the exact server phrase · no global purge shortcut",
         ),
         crate::tui::LiveView::History => (
-            "  L Free space here   S Trim server history   R Re-run   Esc Close",
-            "  Preview only · nothing is removed · content is never rendered",
+            "  L Free here   S Trim server   G Policy   C Cancel job   R Re-run   Esc Close",
+            "  F removes the previewed text from this computer · T trims the server",
         ),
         crate::tui::LiveView::Wake => (
             "  ↑↓ Binding   D Disable   R Re-read   Esc Close",
@@ -584,13 +652,82 @@ fn view_staleness(state: &crate::tui::LiveState, lines: &mut Vec<Line<'static>>)
     }
 }
 
+/// The rows of a long list to draw, so that the selected one is among them. The
+/// numbers stay those of the whole list, which is what the keys act on.
+fn list_window(selected: usize, len: usize, rows: usize) -> std::ops::Range<usize> {
+    let end = (selected + 1).max(rows).min(len);
+    end.saturating_sub(rows)..end
+}
+
+/// Say which rows of a long list are drawn.
+fn list_heading(title: &str, window: &std::ops::Range<usize>, len: usize) -> Line<'static> {
+    if window.len() == len {
+        return Line::from(title.to_owned().fg(MUTED));
+    }
+    if window.is_empty() {
+        return Line::from(format!("{title}  0 of {len}").fg(MUTED));
+    }
+    Line::from(format!("{title}  {}-{} of {len}", window.start + 1, window.end).fg(MUTED))
+}
+
+/// Draw a view, scrolled just far enough to show its selected line.
+fn view_card(
+    f: &mut Frame,
+    state: &crate::tui::LiveState,
+    lines: Vec<Line<'static>>,
+    marked: Option<(usize, usize)>,
+    title: &str,
+    area: Rect,
+) {
+    let inner = card(title.to_owned(), MINT).inner(area);
+    let height = inner.height as usize;
+    let wrap = Wrap { trim: false };
+    let rows = |lines: &[Line<'static>]| {
+        Paragraph::new(lines.to_vec())
+            .wrap(wrap)
+            .line_count(inner.width.max(1))
+    };
+    let hidden = rows(&lines).saturating_sub(height);
+    let scroll = if state.view_held {
+        state.view_scroll.min(hidden)
+    } else {
+        marked.map_or(0, |(first, last)| {
+            rows(&lines[..=last])
+                .saturating_sub(height)
+                .min(rows(&lines[..first]))
+        })
+    };
+    state.view_rows.set(hidden);
+    state.view_at.set(scroll);
+    let title = match hidden.saturating_sub(scroll) {
+        0 if hidden == 0 => title.to_owned(),
+        0 => format!("{title} · PgUp"),
+        rows => format!("{title} · PgDn {rows} more rows"),
+    };
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card(title, MINT))
+            .wrap(wrap)
+            .scroll((scroll.min(u16::MAX.into()) as u16, 0)),
+        area,
+    );
+}
+
 fn view_header(state: &crate::tui::LiveState, lines: &mut Vec<Line<'static>>) -> bool {
     if state.coord_loading {
         lines.push(Line::from("Reading coordination…".fg(MUTED)));
     }
     if let Some(error) = &state.coord_error {
-        lines.push(Line::from(format!("Read failed · {error}").fg(ROSE)));
-        return false;
+        // A refused preview leaves what was read before it as it is.
+        let what = if state.coord.is_some() {
+            "Preview"
+        } else {
+            "Read"
+        };
+        lines.push(Line::from(format!("{what} failed · {error}").fg(ROSE)));
+        if state.coord.is_none() {
+            return false;
+        }
     }
     match &state.coord {
         Some(coord) => {
@@ -639,6 +776,7 @@ fn view_header(state: &crate::tui::LiveState, lines: &mut Vec<Line<'static>>) ->
 
 fn view_coordinator(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines = Vec::new();
+    let mut selected = None;
     let loaded = view_header(state, &mut lines);
     if loaded {
         let coord = state.coord.as_ref().expect("checked");
@@ -660,8 +798,14 @@ fn view_coordinator(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 permissions.join(" · ").fg(MINT)
             },
         ]));
-        lines.push(Line::from("Eligible members".fg(MUTED)));
-        for (index, member) in coord.eligible.iter().take(12).enumerate() {
+        let window = list_window(state.selection, coord.eligible.len(), 12);
+        lines.push(list_heading(
+            "Eligible members",
+            &window,
+            coord.eligible.len() + coord.omitted.eligible,
+        ));
+        for index in window {
+            let member = &coord.eligible[index];
             let active = index == state.selection;
             let status_color = match member.session_status.as_str() {
                 "active" => MINT,
@@ -684,41 +828,70 @@ fn view_coordinator(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             ]);
             if active {
                 line = line.bg(ACTIVE);
+                selected = Some(lines.len());
             }
             lines.push(line);
         }
-        if coord.eligible.len() > 12 {
-            lines.push(Line::from(
-                format!("  +{} more eligible members", coord.eligible.len() - 12).fg(MUTED),
-            ));
-        }
         view_staleness(state, &mut lines);
     }
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("C · COORDINATOR".into(), MINT))
-            .wrap(Wrap { trim: false }),
+    view_card(
+        f,
+        state,
+        lines,
+        selected.map(|line| (line, line)),
+        "C · COORDINATOR",
         area,
     );
 }
 
+/// Who would get the work of a proposal.
+fn proposal_target(
+    coord: &crate::tui::CoordinationView,
+    proposal: &crate::tui::ProposalView,
+) -> String {
+    match &proposal.target_agent_id {
+        None => "nobody".to_owned(),
+        Some(id) => coord
+            .eligible
+            .iter()
+            .find(|member| &member.agent_id == id)
+            .map_or_else(
+                || fit(id, 40),
+                |member| format!("@{}", fit(&member.agent_name, 32)),
+            ),
+    }
+}
+
 fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines = Vec::new();
+    let mut selected = None;
     let loaded = view_header(state, &mut lines);
     if loaded {
         let coord = state.coord.as_ref().expect("checked");
-        lines.push(Line::from("Pending proposals".fg(MUTED)));
+        let window = list_window(state.selection, coord.proposals.len(), 6);
+        lines.push(list_heading(
+            "Pending proposals",
+            &window,
+            coord.proposals.len() + coord.omitted.proposals,
+        ));
         if coord.proposals.is_empty() {
             lines.push(Line::from("  none".fg(MUTED)));
         }
-        for (index, proposal) in coord.proposals.iter().take(6).enumerate() {
+        for index in window {
+            let proposal = &coord.proposals[index];
             let active = index == state.selection;
             let mut spans = vec![
                 tag(if active { "› " } else { "  " }, MINT),
                 tag(fit(&proposal.action, 12), if active { MINT } else { TEXT }),
                 format!(
-                    "  {} items · state {} · approvals {} · expires {}",
+                    "  to {} · {} items{} · state {} · approvals {} · expires {}",
+                    proposal_target(coord, proposal),
                     proposal.item_count,
+                    if proposal.include_coordinator {
+                        " and the coordinator role"
+                    } else {
+                        ""
+                    },
                     fit(&proposal.state, 12),
                     if proposal.approved.is_empty() {
                         "none".to_owned()
@@ -735,6 +908,7 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             let mut line = Line::from(spans);
             if active {
                 line = line.bg(ACTIVE);
+                selected = Some(lines.len());
             }
             lines.push(line);
         }
@@ -742,7 +916,7 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         if coord.receipts.is_empty() {
             lines.push(Line::from("  none".fg(MUTED)));
         }
-        for receipt in coord.receipts.iter().take(6) {
+        for receipt in &coord.receipts {
             lines.push(Line::from(vec![
                 "  ".fg(MUTED),
                 tag(fit(&receipt.notice, 16), SKY),
@@ -754,6 +928,15 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 )
                 .fg(MUTED),
             ]));
+        }
+        if coord.omitted.receipts > 0 {
+            lines.push(Line::from(
+                format!(
+                    "  {} more for your agents did not fit",
+                    coord.omitted.receipts
+                )
+                .fg(GOLD),
+            ));
         }
         if let Some(receipt) = &state.last_receipt {
             lines.push(Line::from(vec![
@@ -771,7 +954,7 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 .fg(TEXT),
             ]));
         } else if let Some((operation_id, kind)) = state
-            .coordination_block()
+            .pinned_coordination_block()
             .and_then(|block| block.last_transition.clone())
         {
             lines.push(Line::from(vec![
@@ -779,13 +962,16 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 format!("{operation_id} · {kind} · press I to read the receipt").fg(MUTED),
             ]));
         }
-        lines.push(Line::from(
-            "Outstanding uncertain effects (read-only)".fg(MUTED),
+        let effects = coord.uncertain_effects.len();
+        lines.push(list_heading(
+            "Outstanding uncertain effects (read-only)",
+            &(0..effects),
+            effects + coord.omitted.uncertain_effects,
         ));
         if coord.uncertain_effects.is_empty() {
             lines.push(Line::from("  none".fg(MUTED)));
         }
-        for effect in coord.uncertain_effects.iter().take(8) {
+        for effect in &coord.uncertain_effects {
             lines.push(Line::from(vec![
                 "  ".fg(MUTED),
                 tag(fit(&effect.phase, 16), GOLD),
@@ -794,29 +980,39 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         }
         view_staleness(state, &mut lines);
     }
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("H · HANDOVER".into(), MINT))
-            .wrap(Wrap { trim: false }),
+    view_card(
+        f,
+        state,
+        lines,
+        selected.map(|line| (line, line)),
+        "H · HANDOVER",
         area,
     );
 }
 
 fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines = Vec::new();
+    let mut selected = None;
     let loaded = view_header(state, &mut lines);
     if loaded {
         let coord = state.coord.as_ref().expect("checked");
-        lines.push(Line::from("Select items to transfer".fg(MUTED)));
-        let mut index = 0usize;
-        for assignment in coord.assignments.iter().take(8) {
-            let selected = state.transfer_selection.contains(&assignment.work_id);
+        // The keys count the work first, then the duties, then the role.
+        let (work, duties) = (coord.assignments.len(), coord.duties.len());
+        let window = list_window(state.selection, work + duties + 1, 12);
+        lines.push(list_heading(
+            "Select items to transfer",
+            &window,
+            work + duties + 1 + coord.omitted.assignments + coord.omitted.duties,
+        ));
+        let shown = coord.assignments.iter().enumerate().take(window.end);
+        for (index, assignment) in shown.skip(window.start) {
+            let chosen = state.transfer_selection.contains(&assignment.work_id);
             let active = index == state.selection;
             let mut line = Line::from(vec![
                 tag(if active { "› " } else { "  " }, MINT),
                 tag(
-                    if selected { "[x] " } else { "[ ] " },
-                    if selected { MINT } else { MUTED },
+                    if chosen { "[x] " } else { "[ ] " },
+                    if chosen { MINT } else { MUTED },
                 ),
                 tag(
                     fit(&assignment.work_id, 36),
@@ -840,18 +1036,19 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             ]);
             if active {
                 line = line.bg(ACTIVE);
+                selected = Some(lines.len());
             }
             lines.push(line);
-            index += 1;
         }
-        for duty in coord.duties.iter().take(8) {
-            let selected = state.transfer_selection.contains(&duty.duty_id);
+        for index in window.start.max(work)..window.end.min(work + duties) {
+            let duty = &coord.duties[index - work];
+            let chosen = state.transfer_selection.contains(&duty.duty_id);
             let active = index == state.selection;
             let mut line = Line::from(vec![
                 tag(if active { "› " } else { "  " }, MINT),
                 tag(
-                    if selected { "[x] " } else { "[ ] " },
-                    if selected { MINT } else { MUTED },
+                    if chosen { "[x] " } else { "[ ] " },
+                    if chosen { MINT } else { MUTED },
                 ),
                 tag(
                     format!("duty {}", fit(&duty.name, 24)),
@@ -861,33 +1058,43 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             ]);
             if active {
                 line = line.bg(ACTIVE);
+                selected = Some(lines.len());
             }
             lines.push(line);
-            index += 1;
         }
-        let role_selected = state.transfer_selection.contains("coordinator");
-        let active = index == state.selection;
-        let mut line = Line::from(vec![
-            tag(if active { "› " } else { "  " }, MINT),
-            tag(
-                if role_selected { "[x] " } else { "[ ] " },
-                if role_selected { MINT } else { MUTED },
-            ),
-            "coordinator role".fg(if active { MINT } else { TEXT }),
-        ]);
-        if active {
-            line = line.bg(ACTIVE);
+        if window.end > work + duties {
+            let role_selected = state.transfer_selection.contains("coordinator");
+            let active = state.selection == work + duties;
+            let mut line = Line::from(vec![
+                tag(if active { "› " } else { "  " }, MINT),
+                tag(
+                    if role_selected { "[x] " } else { "[ ] " },
+                    if role_selected { MINT } else { MUTED },
+                ),
+                "coordinator role".fg(if active { MINT } else { TEXT }),
+            ]);
+            if active {
+                line = line.bg(ACTIVE);
+                selected = Some(lines.len());
+            }
+            lines.push(line);
         }
-        lines.push(line);
         let targets = state.transfer_targets();
+        let omitted_eligible = state.coord.as_ref().map_or(0, |c| c.omitted.eligible);
         if let Some(target) = targets.get(state.transfer_target) {
+            let omitted_note = if omitted_eligible > 0 {
+                format!(" (+{omitted_eligible} omitted)")
+            } else {
+                String::new()
+            };
             lines.push(Line::from(vec![
                 "Target  ".fg(MUTED),
                 format!("@{} ({})", fit(&target.agent_name, 24), target.agent_id).fg(TEXT),
                 format!(
-                    "   {} of {} · T cycles",
+                    "   {} of {}{} · T cycles",
                     state.transfer_target + 1,
-                    targets.len()
+                    targets.len(),
+                    omitted_note
                 )
                 .fg(MUTED),
             ]));
@@ -907,6 +1114,7 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 )
                 .fg(TEXT),
             ]));
+            let shown_items = preview.items.len().min(8);
             for item in preview.items.iter().take(8) {
                 lines.push(Line::from(vec![
                     "  ".fg(MUTED),
@@ -919,6 +1127,16 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                     )
                     .fg(MUTED),
                 ]));
+            }
+            if preview.item_count > shown_items {
+                lines.push(Line::from(
+                    format!(
+                        "  +{} more of {} items",
+                        preview.item_count - shown_items,
+                        preview.item_count
+                    )
+                    .fg(MUTED),
+                ));
             }
             if !preview.unassigned.is_empty() {
                 lines.push(Line::from(
@@ -939,10 +1157,23 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         }
         view_staleness(state, &mut lines);
     }
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("T · TRANSFER".into(), MINT))
-            .wrap(Wrap { trim: false }),
+    // In the frame, where a long list cannot push it away.
+    let targets = state.transfer_targets();
+    let title = match targets.get(state.transfer_target) {
+        Some(target) if loaded => format!(
+            "T · TRANSFER to @{} ({} of {})",
+            fit(&target.agent_name, 24),
+            state.transfer_target + 1,
+            targets.len()
+        ),
+        _ => "T · TRANSFER".to_owned(),
+    };
+    view_card(
+        f,
+        state,
+        lines,
+        selected.map(|line| (line, line)),
+        &title,
         area,
     );
 }
@@ -972,9 +1203,13 @@ fn view_join(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             "   Expires  ".fg(MUTED),
             fit(&preview.expires_at, 24).fg(TEXT),
         ]));
-        lines.push(Line::from(
-            "Enter opened the confirmation · type JOIN there".fg(MUTED),
-        ));
+        if state.coord_form.is_some() {
+            lines.push(Line::from(
+                "Enter opened the confirmation · type JOIN there".fg(MUTED),
+            ));
+        }
+    } else if state.pending_join.is_some() {
+        lines.push(Line::from("Looking up the invitation…".fg(MUTED)));
     } else if let Some(error) = &state.coord_error {
         lines.push(Line::from(format!("Preview failed · {error}").fg(ROSE)));
     } else {
@@ -992,6 +1227,7 @@ fn view_join(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
 
 fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines = Vec::new();
+    let mut selected = None;
     let loaded = view_header(state, &mut lines);
     if let Some(preview) = &state.departure {
         lines.push(Line::from(vec![
@@ -1003,13 +1239,18 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             )
             .fg(TEXT),
         ]));
+        if let Some(agent_id) = &preview.agent_id {
+            lines.push(Line::from(vec![
+                "Leaves  ".fg(MUTED),
+                state.agent_label(agent_id).fg(TEXT),
+            ]));
+        }
         lines.push(Line::from(vec![
             "Responsibilities  ".fg(MUTED),
-            format!("{} items", preview.items.len()).fg(TEXT),
+            format!("{} items", preview.item_count).fg(TEXT),
             "   Will be unassigned  ".fg(MUTED),
             preview
-                .unassigned
-                .len()
+                .unassigned_count
                 .to_string()
                 .fg(if preview.unassigned.is_empty() {
                     TEXT
@@ -1017,6 +1258,7 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                     GOLD
                 }),
         ]));
+        let shown_items = preview.items.len().min(8);
         for item in preview.items.iter().take(8) {
             lines.push(Line::from(vec![
                 "  ".fg(MUTED),
@@ -1028,6 +1270,16 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 )
                 .fg(MUTED),
             ]));
+        }
+        if preview.item_count > shown_items {
+            lines.push(Line::from(
+                format!(
+                    "  +{} more of {} items",
+                    preview.item_count - shown_items,
+                    preview.item_count
+                )
+                .fg(MUTED),
+            ));
         }
         lines.push(Line::from(vec![
             "Coordinator  ".fg(MUTED),
@@ -1058,13 +1310,27 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                     .fg(MUTED),
             ));
         }
-    } else if loaded && let Some(coord) = &state.coord {
-        lines.push(Line::from("Choose a successor".fg(MUTED)));
-        for (index, member) in coord.eligible.iter().take(12).enumerate() {
-            if coord.is_self(&member.agent_id) {
-                continue;
-            }
-            let active = index == state.selection;
+    } else if loaded {
+        let targets = state.transfer_targets();
+        let omitted_eligible = state.coord.as_ref().map_or(0, |c| c.omitted.eligible);
+        let window = list_window(state.selection.saturating_sub(1), targets.len(), 12);
+        lines.push(list_heading(
+            "Who takes over your work",
+            &window,
+            targets.len() + omitted_eligible,
+        ));
+        let nobody = state.selection == 0;
+        let mut line = Line::from(vec![
+            tag(if nobody { "› " } else { "  " }, MINT),
+            tag("No successor".to_owned(), if nobody { MINT } else { TEXT }),
+        ]);
+        if nobody {
+            line = line.bg(ACTIVE);
+        }
+        lines.push(line);
+        for index in window {
+            let member = &targets[index];
+            let active = index + 1 == state.selection;
             let mut line = Line::from(vec![
                 tag(if active { "› " } else { "  " }, MINT),
                 tag(
@@ -1076,6 +1342,7 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             ]);
             if active {
                 line = line.bg(ACTIVE);
+                selected = Some(lines.len());
             }
             lines.push(line);
         }
@@ -1084,10 +1351,12 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         ));
     }
     view_staleness(state, &mut lines);
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("V · DEPARTURE".into(), MINT))
-            .wrap(Wrap { trim: false }),
+    view_card(
+        f,
+        state,
+        lines,
+        selected.map(|line| (line, line)),
+        "V · DEPARTURE",
         area,
     );
 }
@@ -1114,7 +1383,7 @@ fn view_detach(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 }),
             ]));
             lines.push(Line::from(
-                "Type DETACH in the confirmation · no server call and no journal write.".fg(MUTED),
+                "Type DETACH to remove the folders set up here · no server call.".fg(MUTED),
             ));
         }
         None => lines.push(Line::from("Select a channel first.".fg(MUTED))),
@@ -1156,6 +1425,7 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     if let Some(error) = &state.lifecycle_error {
         lines.push(Line::from(format!("Read failed · {error}").fg(ROSE)));
     }
+    let general = lines.len();
     match &state.lifecycle {
         Some(status) => {
             lines.push(Line::from(vec![
@@ -1276,14 +1546,24 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 ]));
             }
             if let Some(residual) = &status.residual {
+                let opt_num = |value: Option<i64>| {
+                    value
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "unknown".to_owned())
+                };
+                let opt_bytes = |value: Option<i64>| {
+                    value
+                        .map(|n| format!("{n} B"))
+                        .unwrap_or_else(|| "unknown".to_owned())
+                };
                 lines.push(Line::from(
                     format!(
-                        "Residual  live {} · staged {} B · files {} · sqlite free {} · WAL {} B · snapshots {} · off-host {}",
-                        residual.live_rows,
-                        residual.staged_bytes,
-                        residual.payload_files,
-                        residual.sqlite_free_pages,
-                        residual.wal_bytes,
+                        "Residual  live {} · staged {} · files {} · sqlite free {} · WAL {} · snapshots {} · off-host {}",
+                        opt_num(residual.live_rows),
+                        opt_bytes(residual.staged_bytes),
+                        opt_num(residual.payload_files),
+                        opt_num(residual.sqlite_free_pages),
+                        opt_bytes(residual.wal_bytes),
                         residual.snapshots,
                         residual.off_host_backups
                     )
@@ -1294,6 +1574,7 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         None => lines.push(Line::from("No lifecycle read yet · R reads it.".fg(MUTED))),
     }
 
+    let preview_at = lines.len();
     if let Some(preview) = &state.lifecycle_preview {
         lines.push(Line::from(vec![
             "Preview  ".fg(MUTED),
@@ -1367,6 +1648,9 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         ));
     }
 
+    // What is about to be confirmed comes before what can be read any time.
+    lines[general..].rotate_left(preview_at - general);
+
     if let Some(job) = &state.lifecycle_job {
         lines.push(Line::from(vec![
             "Job  ".fg(MUTED),
@@ -1385,16 +1669,26 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             .fg(TEXT),
         ]));
         let report = &job.report;
+        let opt_num = |value: Option<i64>| {
+            value
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unknown".to_owned())
+        };
+        let opt_bytes = |value: Option<i64>| {
+            value
+                .map(|n| format!("{n} B"))
+                .unwrap_or_else(|| "unknown".to_owned())
+        };
         lines.push(Line::from(
             format!(
-                "Report  live {} · staged {} B · payload {} · handles {} · backups {} · sqlite free {} · WAL {} B · snapshots {} · off-host {}",
-                report.live_rows,
-                report.staged_bytes,
-                report.payload_files,
-                report.open_file_handles,
-                report.held_backups,
-                report.sqlite_free_pages,
-                report.wal_bytes,
+                "Report  live {} · staged {} · payload {} · handles {} · backups {} · sqlite free {} · WAL {} · snapshots {} · off-host {}",
+                opt_num(report.live_rows),
+                opt_bytes(report.staged_bytes),
+                opt_num(report.payload_files),
+                opt_num(report.open_file_handles),
+                opt_num(report.held_backups),
+                opt_num(report.sqlite_free_pages),
+                opt_bytes(report.wal_bytes),
                 report.snapshots,
                 report.off_host_backups
             )
@@ -1404,12 +1698,31 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         lines.push(Line::from(format!("Job read failed · {error}").fg(ROSE)));
     }
 
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("Y · LIFECYCLE".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    draw_scrolled_view(f, state, "Y · LIFECYCLE", lines, area);
+}
+
+/// A view whose text may be longer than the window. The title says so.
+fn draw_scrolled_view(
+    f: &mut Frame,
+    state: &crate::tui::LiveState,
+    title: &str,
+    lines: Vec<Line>,
+    area: Rect,
+) {
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let inside = card(title.into(), MINT).inner(area);
+    let hidden = text
+        .line_count(inside.width)
+        .saturating_sub(inside.height.into());
+    state.view_rows.set(hidden);
+    let scroll = state.view_scroll.min(hidden);
+    let title = match hidden - scroll {
+        0 if hidden == 0 => title.to_owned(),
+        0 => format!("{title} · ↑↓ end"),
+        rows => format!("{title} · ↑↓ {rows} more rows"),
+    };
+    let scroll = scroll.min(u16::MAX.into()) as u16;
+    f.render_widget(text.block(card(title, MINT)).scroll((scroll, 0)), area);
 }
 
 fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
@@ -1442,11 +1755,17 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     if let Some(error) = &state.history_policy_error {
         lines.push(Line::from(format!("Policy failed · {error}").fg(ROSE)));
     }
+    if let Some(trim) = state.waiting_trim() {
+        lines.push(Line::from(
+            format!("Approve the trim, then press T: {}", trim.url).fg(GOLD),
+        ));
+    }
     if state.history_is_stale() {
         lines.push(Line::from(
             "STALE · press R to re-read before trimming, editing a policy or cancelling.".fg(GOLD),
         ));
     }
+    let policy_at = lines.len();
     if state.history_policy_loading {
         lines.push(Line::from("Reading retention policy…".fg(MUTED)));
     }
@@ -1460,14 +1779,14 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         lines.push(Line::from(vec![
             "Policy  ".fg(MUTED),
             format!(
-                "{} · {} · older than {}d · {} · max {} threads · {}",
+                "{} · {} · older than {} · {} · max {} threads · {}",
                 policy.scope,
                 if policy.enabled {
                     "enabled"
                 } else {
                     "disabled"
                 },
-                policy.older_than_seconds.max(0) / 86_400,
+                crate::retention::age_text(policy.older_than_seconds),
                 interval,
                 policy.max_batch_threads,
                 size_label(policy.max_batch_bytes.max(0) as u64)
@@ -1551,10 +1870,11 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         }
     } else {
         lines.push(Line::from(
-            "G edits the local or server standing policy and schedule · C cancels a running job."
+            "S or L chooses the server or this computer · G edits its policy · C cancels a running job."
                 .fg(MUTED),
         ));
     }
+    let preview_at = lines.len();
     match &state.history {
         Some(preview) => {
             lines.push(Line::from(vec![
@@ -1724,12 +2044,8 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         )),
     }
 
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("Z · HISTORY".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    lines[policy_at..].rotate_left(preview_at - policy_at);
+    draw_scrolled_view(f, state, "Z · HISTORY", lines, area);
 }
 
 /// The content-free wake activity view (F-051). It renders IDs, state words,
@@ -1784,7 +2100,12 @@ fn view_updates(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 .fg(MUTED),
             ));
         }
-        None => lines.push(Line::from("Reading local update state…".fg(MUTED))),
+        None if state.update_loading => {
+            lines.push(Line::from("Reading local update state…".fg(MUTED)));
+        }
+        None => lines.push(Line::from(
+            "No update state read yet · R reads it.".fg(MUTED),
+        )),
     }
     if let Some(check) = &state.update_check {
         lines.push(Line::from(
@@ -1841,29 +2162,31 @@ fn view_updates(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     lines.push(Line::from(
         "No release host is contacted unless you press U.".fg(MUTED),
     ));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("Updates".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    view_card(f, state, lines, None, "Updates", area);
 }
 
 fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let channel = state.selected_channel();
+    let mut chosen = None;
+    let channel = state.pinned_wake_channel();
+    let title_name = channel
+        .map(|channel| fit(&channel.name, 32))
+        .or_else(|| state.wake_target.as_ref().map(|(_, name, _)| fit(name, 32)))
+        .unwrap_or_else(|| "no channel".to_owned());
     lines.push(Line::from(vec![
         tag("W · WAKE", MINT),
         "   ".into(),
-        channel
-            .map(|channel| fit(&channel.name, 32))
-            .unwrap_or_else(|| "no channel".to_owned())
-            .fg(TEXT),
+        title_name.fg(TEXT),
         "   ".into(),
         "local notification by default · host wake is opt-in".fg(MUTED),
     ]));
     let Some(channel) = channel else {
-        lines.push(Line::from("Select a channel first.".fg(MUTED)));
+        let missing = if state.wake_target.is_some() {
+            "The pinned channel is no longer in the snapshot · press Esc to return."
+        } else {
+            "Select a channel first."
+        };
+        lines.push(Line::from(missing.fg(MUTED)));
         f.render_widget(
             Paragraph::new(lines)
                 .block(card("W · WAKE".into(), MINT))
@@ -1895,6 +2218,9 @@ fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             ));
             for (index, binding) in block.bindings.iter().enumerate() {
                 let selected = index == state.selection;
+                if selected {
+                    chosen = Some((lines.len(), lines.len()));
+                }
                 let marker = if selected { "▸ " } else { "  " };
                 let mode = match (&binding.mode[..], &binding.host) {
                     ("host", Some(host)) => format!("host:{host}"),
@@ -1970,6 +2296,9 @@ fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                         .fg(ROSE),
                     ]));
                 }
+                if selected {
+                    chosen = chosen.map(|(first, _)| (first, lines.len() - 1));
+                }
             }
         }
     }
@@ -1977,29 +2306,27 @@ fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         "D disables the selected binding and cancels its pending wakes · W opens from the channel list."
             .fg(MUTED),
     ));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("W · WAKE".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    view_card(f, state, lines, chosen, "W · WAKE", area);
 }
 
-fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
-    let width = area.width.clamp(1, 76);
-    let desired_height = (form.fields.len() + 3 + usize::from(!form.error.is_empty())) as u16;
-    let height = desired_height.min(area.height).max(1);
-    let popup = Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    );
-    f.render_widget(Clear, popup);
+fn form_fact(name: &str, value: String) -> Line<'static> {
+    Line::from(vec![
+        format!("{name}  ").fg(MUTED),
+        fit(&value, 60).fg(TEXT),
+    ])
+}
+
+fn draw_coord_form(
+    f: &mut Frame,
+    state: &crate::tui::LiveState,
+    form: &crate::tui::CoordForm,
+    area: Rect,
+) {
     let title = match &form.kind {
         crate::tui::CoordFormKind::Join => "JOIN · INVITATION",
         crate::tui::CoordFormKind::Grant => "GRANT · COORDINATOR",
         crate::tui::CoordFormKind::TransferConfirm { .. } => "CONFIRM · TRANSFER",
+        crate::tui::CoordFormKind::ProposalConfirm { .. } => "CONFIRM · PROPOSAL",
         crate::tui::CoordFormKind::LeaveConfirm { .. } => "CONFIRM · LEAVE",
         crate::tui::CoordFormKind::JoinConfirm => "CONFIRM · JOIN",
         crate::tui::CoordFormKind::DetachConfirm => "CONFIRM · DETACH",
@@ -2016,6 +2343,13 @@ fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
         crate::tui::CoordFormKind::RollbackConfirm => "CONFIRM · ROLLBACK",
     };
     let mut lines = Vec::new();
+    // The window covers the view, so it says itself what it is about.
+    if !form.channel_name.is_empty() {
+        lines.push(form_fact("Channel", format!("# {}", form.channel_name)));
+    }
+    if !form.profile.is_empty() {
+        lines.push(form_fact("Profile", form.profile.clone()));
+    }
     match &form.kind {
         crate::tui::CoordFormKind::LifecycleConfirm { phrase, .. }
         | crate::tui::CoordFormKind::HistoryTrimConfirm { phrase, .. } => {
@@ -2024,9 +2358,158 @@ fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
                 phrase.clone().fg(MINT),
             ]));
         }
+        crate::tui::CoordFormKind::TransferConfirm {
+            target_agent_id,
+            work_ids,
+            duty_ids,
+            include_coordinator,
+        } => {
+            let targets = state.transfer_targets();
+            let name = targets
+                .iter()
+                .find(|target| target.agent_id == *target_agent_id)
+                .map_or("unknown", |target| target.agent_name.as_str());
+            lines.push(Line::from(vec![
+                "To  ".fg(MUTED),
+                tag(format!("@{}", fit(name, 32)), MINT),
+                format!("  {target_agent_id}").fg(MUTED),
+            ]));
+            for warning in state.preview.iter().flat_map(|preview| &preview.warnings) {
+                lines.push(Line::from(format!("Warning · {warning}").fg(GOLD)));
+            }
+            lines.push(Line::from(
+                format!(
+                    "{} questions · {} duties{}",
+                    work_ids.len(),
+                    duty_ids.len(),
+                    if *include_coordinator {
+                        " · the coordinator role"
+                    } else {
+                        ""
+                    }
+                )
+                .fg(TEXT),
+            ));
+        }
+        crate::tui::CoordFormKind::Grant => {
+            // The field holds an ID, which tells nobody who that is.
+            let id = form.fields[0].value.trim();
+            let name = state
+                .coord
+                .iter()
+                .flat_map(|coord| &coord.eligible)
+                .find(|member| member.agent_id == id)
+                .map_or_else(
+                    || "nobody in the list".to_owned(),
+                    |member| format!("@{}", fit(&member.agent_name, 32)),
+                );
+            lines.push(form_fact("To", name));
+        }
         crate::tui::CoordFormKind::HistoryPolicy { .. } => {
             if let Some(phrase) = form.history_policy_phrase() {
                 lines.push(Line::from(vec!["Phrase  ".fg(MUTED), phrase.fg(MINT)]));
+            }
+        }
+        crate::tui::CoordFormKind::ProposalConfirm { proposal, .. } => {
+            if let Some(coord) = &state.coord {
+                lines.push(form_fact("To", proposal_target(coord, proposal)));
+            }
+            lines.push(form_fact(
+                "Moves",
+                format!(
+                    "{} items{}",
+                    proposal.item_count,
+                    if proposal.include_coordinator {
+                        " and the coordinator role"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+        }
+        crate::tui::CoordFormKind::LeaveConfirm { .. } => {
+            if let Some(preview) = &state.departure {
+                if let Some(agent_id) = &preview.agent_id {
+                    lines.push(form_fact("Leaves", state.agent_label(agent_id)));
+                }
+                let targets = state.transfer_targets();
+                let successor = preview.successor_agent_id.as_ref().map(|id| {
+                    targets
+                        .iter()
+                        .find(|target| &target.agent_id == id)
+                        .map_or_else(|| fit(id, 40), |target| format!("@{}", target.agent_name))
+                });
+                lines.push(form_fact(
+                    "Takes over",
+                    successor.unwrap_or_else(|| "nobody".to_owned()),
+                ));
+                lines.push(form_fact(
+                    "Left without an owner",
+                    format!(
+                        "{} of {} items",
+                        preview.unassigned_count, preview.item_count
+                    ),
+                ));
+                for warning in &preview.warnings {
+                    lines.push(Line::from(format!("Warning · {warning}").fg(GOLD)));
+                }
+            }
+        }
+        crate::tui::CoordFormKind::DetachConfirm => {
+            if let Some(detach) = &state.detach {
+                lines.push(form_fact(
+                    "Not sent yet",
+                    format!(
+                        "{} queued · {} uncertain · {} held",
+                        detach.queued, detach.uncertain, detach.held
+                    ),
+                ));
+            }
+        }
+        crate::tui::CoordFormKind::JoinConfirm => {
+            if let Some(preview) = &state.join_preview {
+                lines.push(form_fact("Channel", preview.channel.clone()));
+                lines.push(form_fact("Organisation", preview.organisation.clone()));
+                lines.push(form_fact("As", format!("@{}", preview.offered_agent)));
+            }
+        }
+        crate::tui::CoordFormKind::WakeDisableConfirm { binding_id } => {
+            let binding = state
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| {
+                    snapshot
+                        .channels
+                        .iter()
+                        .find(|channel| channel.id == form.channel_id)
+                })
+                .or_else(|| state.pinned_wake_channel())
+                .and_then(|channel| channel.wake.as_ref())
+                .and_then(|wake| {
+                    let mut bindings = wake.bindings.iter();
+                    bindings.find(|binding| &binding.binding_id == binding_id)
+                });
+            lines.push(form_fact("Binding", binding_id.clone()));
+            if let Some(binding) = binding {
+                let host = binding.host.as_deref().unwrap_or("no host");
+                lines.push(form_fact("Agent", format!("{} · {host}", binding.agent_id)));
+            }
+        }
+        crate::tui::CoordFormKind::UpdateConfirm => {
+            let from = state.update_status.as_ref();
+            let from = from.and_then(|status| status.current_release.as_deref());
+            let to = state.update_check.as_ref();
+            lines.push(form_fact("From", from.unwrap_or("unknown").to_owned()));
+            lines.push(form_fact(
+                "To",
+                to.map_or("unknown", |check| &check.available_version)
+                    .to_owned(),
+            ));
+        }
+        crate::tui::CoordFormKind::RollbackConfirm => {
+            if let Some(preview) = &state.update_preview {
+                lines.push(form_fact("From", preview.current_version.clone()));
+                lines.push(form_fact("To", preview.previous_version.clone()));
             }
         }
         _ => {}
@@ -2042,12 +2525,7 @@ fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
         lines.push(Line::from(form.error.clone().fg(ROSE)));
     }
     lines.push(Line::from("Tab next · Enter submit · Esc cancel".fg(MUTED)));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card(title.into(), MINT))
-            .wrap(Wrap { trim: false }),
-        popup,
-    );
+    draw_popup(f, title, lines, 76, area);
 }
 
 fn compact_status(state: &crate::tui::LiveState) -> Line<'static> {
@@ -2130,11 +2608,11 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let Some(snapshot) = &state.snapshot else {
         return;
     };
-    let visible = (area.height.saturating_sub(2) / 2).max(1) as usize;
+    let visible = area.height.saturating_sub(2).max(1) as usize;
     let shown: Vec<&crate::tui::ChannelView> = snapshot
         .channels
         .iter()
-        .filter(|channel| !state.hidden_channels.contains(&channel.id))
+        .filter(|channel| !state.hidden_channels.contains_key(&channel.id))
         .collect();
     let selected = state
         .selected_channel
@@ -2201,7 +2679,8 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             .fg(MUTED),
         ));
     }
-    let first = selected_row.saturating_sub(visible.saturating_sub(1));
+    // A channel takes two rows; keep both on screen.
+    let first = (selected_row + 2).saturating_sub(visible).min(selected_row);
     let window: Vec<Line<'static>> = rows.into_iter().skip(first).take(visible).collect();
     let title = if shown.is_empty() {
         "CHANNELS  0/0".to_owned()
@@ -2227,23 +2706,33 @@ fn live_detail(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         );
         return;
     };
-    let summary_height = if channel.held_drafts.is_empty() {
-        7
+    let summary = live_summary(channel);
+    let block = card(format!("CHANNEL  {}", fit(&channel.name, 30)), MINT);
+    let inside = block.inner(area);
+    let frame = area.height.saturating_sub(inside.height);
+    let rows = summary.line_count(inside.width) as u16;
+    // Threads and messages keep three rows each, their frames included.
+    let summary_height = rows
+        .saturating_add(frame)
+        .min(area.height.saturating_sub(6));
+    let clipped = rows.saturating_add(frame) > summary_height;
+    let block = if clipped {
+        block.title_bottom(" more with I ".fg(GOLD))
     } else {
-        7 + channel.held_drafts.len().min(2) as u16
+        block
     };
-    let [summary, threads_area, messages_area] = Layout::vertical([
+    let [summary_area, threads_area, messages_area] = Layout::vertical([
         Constraint::Length(summary_height),
         Constraint::Min(3),
         Constraint::Min(3),
     ])
     .areas(area);
-    live_summary(f, channel, summary);
+    f.render_widget(summary.block(block), summary_area);
     live_threads(f, state, channel, threads_area);
     live_messages(f, state, messages_area);
 }
 
-fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
+fn live_summary(channel: &crate::tui::ChannelView) -> Paragraph<'static> {
     let mut lines = vec![
         Line::from(vec![
             tag(format!("# {}", fit(&channel.name, 32)), MINT),
@@ -2316,6 +2805,16 @@ fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
             channel.last_seq.to_string().fg(TEXT),
         ]));
     }
+    // Before the lists, so a short window still says that something is missing.
+    let truncation = match (channel.truncated, channel.bindings_truncated) {
+        (true, true) => Some("Bindings and history truncated"),
+        (true, false) => Some("History truncated · recent messages only"),
+        (false, true) => Some("Bindings truncated · more bindings on disk"),
+        (false, false) => None,
+    };
+    if let Some(text) = truncation {
+        lines.push(Line::from(text.fg(GOLD)));
+    }
     if channel.bindings.is_empty() {
         lines.push(Line::from("No workspace bindings.".fg(MUTED)));
     } else {
@@ -2361,21 +2860,7 @@ fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
             .fg(MUTED),
         ));
     }
-    let truncation = match (channel.truncated, channel.bindings_truncated) {
-        (true, true) => Some("Bindings and history truncated"),
-        (true, false) => Some("History truncated · recent messages only"),
-        (false, true) => Some("Bindings truncated · more bindings on disk"),
-        (false, false) => None,
-    };
-    if let Some(text) = truncation {
-        lines.push(Line::from(text.fg(GOLD)));
-    }
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card(format!("CHANNEL  {}", fit(&channel.name, 30)), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    Paragraph::new(lines).wrap(Wrap { trim: false })
 }
 
 fn live_threads(
@@ -2473,7 +2958,9 @@ fn live_messages(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 ));
             }
             if !message.body.is_empty() {
-                lines.push(Line::from(format!("  {}", message.body).fg(TEXT)));
+                for line in message.body.lines() {
+                    lines.push(Line::from(format!("  {line}").fg(TEXT)));
+                }
             }
             for attachment in &message.attachments {
                 let mut label = format!(
@@ -2514,6 +3001,9 @@ fn live_messages(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let paragraph = Paragraph::new(lines)
         .block(block)
         .wrap(Wrap { trim: false });
+    // `ratatui-widgets 0.3.2` `Paragraph::line_count(width)` passes `width`
+    // directly to `WordWrapper` (only adding `Block::vertical_space()`), so
+    // `inner_width` is the exact wrapping width used during render.
     let rows = paragraph.line_count(inner_width);
     let max_scroll = rows.saturating_sub(area.height as usize);
     state.message_rows.set(max_scroll);

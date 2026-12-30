@@ -2,17 +2,17 @@
 //!
 //! The test runs only inside a disposable Secret Service on Linux; native
 //! macOS and Windows acceptance is deferred to F-065. Synthetic accounts, an
-//! in-process OIDC issuer and disposable databases only. No real identity
+//! one-use invites and disposable databases only. No real identity
 //! provider, channel, backup or credential is contacted.
 
 #![cfg(target_os = "linux")]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -67,7 +67,7 @@ fn start(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard(child);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let value = envelope(&run(home, &["service", "status"]));
         if value["data"]["state"].as_str() == Some("running") {
@@ -82,7 +82,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -95,26 +95,37 @@ fn stop(home: &Path, mut guard: ServiceGuard) {
     }
 }
 
-fn home(name: &str) -> PathBuf {
+struct TempHome(PathBuf);
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn home(name: &str) -> TempHome {
     let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!(
+    let path = scratch::dir(format!(
         "pq-purge-job-{name}-{}-{}",
         std::process::id(),
         &id[..8]
     ));
     fs::create_dir_all(&path).expect("state dir");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
-    path
+    TempHome(path)
 }
 
 fn private_dir(path: &Path) {
     fs::create_dir_all(path).expect("create directory");
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
 }
 
 fn wait_until(limit: Duration, what: &str, mut predicate: impl FnMut() -> bool) {
@@ -145,8 +156,9 @@ fn phase(home: &Path, job_id: &str) -> String {
 #[cfg(target_os = "linux")]
 mod acceptance {
     use super::*;
-    use support::oidc::TestIssuer;
-    use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+    use support::server::{
+        TestServer, get, invite, invite_link, post, private_tempdir, wait_until_ready,
+    };
 
     const ENV_MARKER: &str = "POSTQUAY_F041_PURGE_JOB_MARKER";
     const TEST_NAME: &str = "acceptance::job_status_reports_progress_and_a_terminal_outcome";
@@ -171,7 +183,7 @@ mod acceptance {
             return true;
         }
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return false;
         }
         let temp = tempfile::tempdir().expect("temp dir");
@@ -204,19 +216,15 @@ mod acceptance {
         false
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
-            "public_origin = \"{origin}\"\n\
-             [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+            "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         fs::write(&config, text).expect("write server config");
         config
@@ -247,13 +255,12 @@ mod acceptance {
         let output = run(
             home,
             &[
-                "login",
+                "connect",
+                &invite_link(origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let value = envelope(&output);
@@ -265,19 +272,9 @@ mod acceptance {
         value
     }
 
-    fn access_token(
-        server: &TestServer,
-        issuer: &TestIssuer,
-        subject: &str,
-        nonce: &str,
-    ) -> String {
-        let token = issuer.browser_token(subject, nonce);
+    fn access_token(server: &TestServer, subject: &str) -> String {
         let body = json!({
-            "id_token": token,
-            "flow": "browser",
-            "nonce": nonce,
-            "organisation_id": ORG,
-            "device": {"hostname_label": "synthetic-host", "platform": "linux"},
+            "invite": invite(server.address, subject, ORG),"device": {"hostname_label": "synthetic-host", "platform": "linux"},
         });
         let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
         assert_eq!(status, 200, "exchange failed: {value}");
@@ -291,8 +288,7 @@ mod acceptance {
         let (status, _stderr, directory) = server.stop_keep_directory();
         assert_eq!(status.and_then(|status| status.code()), Some(0));
         {
-            let connection = rusqlite::Connection::open(directory.path().join("server.sqlite3"))
-                .expect("database");
+            let connection = support::server::open_db(directory.path().join("server.sqlite3"));
             edit(&connection);
         }
         let config = directory.path().join("server.toml");
@@ -325,18 +321,11 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
-        let port = free_port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = server.pin_origin(&config);
 
         let state = home("acceptance");
         let guard = start(&state);
@@ -347,7 +336,7 @@ mod acceptance {
                 .is_some()
         );
 
-        let token = access_token(&server, &issuer, "synthetic-subject", "nonce-job");
+        let token = access_token(&server, "synthetic-subject");
         let (status, channel) = post(
             server.address,
             "/v1/channels",

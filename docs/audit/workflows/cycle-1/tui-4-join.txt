@@ -1,0 +1,30 @@
+  POSTQUAY LIVE    LOCAL DAEMON    live operator view
+● Live   1 channels   updated 0s ago   profile: acme · online · stream: connected
+ ╭ J · JOIN ──────────────────────────────────────────────────────────────────────────────────────╮
+ │ Paste an invitation · it stays masked and is never logged.                                     │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │          ╭ JOIN · INVITATION ───────────────────────────────────────────────────────╮          │
+ │          │ Profile: acme                                                            │          │
+ │          │ Invitation: █                                                            │          │
+ │          │ Tab next · Enter submit · Esc cancel                                     │          │
+ │          ╰──────────────────────────────────────────────────────────────────────────╯          │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+  Tab Field   Enter Preview   Esc Close   Q Detach
+  The invitation is masked and never rendered
+  1 channels · live daemon

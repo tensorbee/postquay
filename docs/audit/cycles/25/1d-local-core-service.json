@@ -1,0 +1,62 @@
+{
+  "summary": "Lines 12900-21952 of src/service.rs were read in full, with the code they call where a path needed it. The earlier fixes in this part hold, with one exception: the fix of LC24D-01 treats every `invalid_effect_state` answer as 'the server has settled it', but the server gives the same answer while the action is still open under a live claim. After a service restart, a refused resolution therefore removes the only hold that stops the interrupted action from being done twice. No other defect was proven.",
+  "findings": [
+    {
+      "id": "LC25D-01",
+      "title": "A refused settlement removes the hold on an interrupted action whose claim is still live (LC24D-01 fix is too broad)",
+      "category": "Messaging integrity and recovery",
+      "location": "src/service.rs:17465-17474 (resolve_deferred, DeferredKind::EffectResolve); src/claims.rs drop_uncertain_effect; src/server/claims.rs record_effect/allowed_transition and resolve_effect",
+      "evidence": "On `invalid_effect_state` the service calls `claims::drop_uncertain_effect`, which deletes the local uncertain row; the comment says 'It is settled there already'. The server's `resolve_effect` returns InvalidEffectState for `phase != PHASE_UNCERTAIN || resolution.is_some()`, and it reads an `intent` or `started` row as uncertain only when its lease is not active or has expired (`abandoned_effect`). So the code also means 'still open under a live lease'. The two sides differ in exactly that way after a restart: `mark_interrupted_uncertain` (service.rs:429) makes the local row uncertain while the server row stays `intent`, and `background_lease_renewals` extends the lease. `background_effect_reports` then reports `uncertain`, but `allowed_transition` permits only `intent -> started`, so for an intent that report is always refused with `invalid_effect_state`. For a `started` effect the same mismatch remains when the single report is not delivered (it is not repeated until the next start). Once the local row is gone, `uncertain_blocks` in claim_command (service.rs:13945) is false, and the server's `claim` returns the existing lease to the same agent and session before it reaches its own uncertain-effect check. No other guard was found: `create_session` returns the still open session for the same agent and device, and `WorkerRegistry::stop_all` does not end sessions, so a graceful restart behaves the same as a crash.",
+      "reproduction": "1. Agent A claims message M and records effect E with phase `intent`. 2. The local service restarts within the 120 s lease (crash, stop/start or update). E is now `uncertain` here and `intent` on the server; the lease is renewed; the report `uncertain` is refused. 3. A, launched again, runs `effect resolve` for E. The service passes it on because E is uncertain and unresolved here; the server answers 409 `invalid_effect_state` because the lease is live. The caller sees a refusal, but the local row of E is deleted. 4. A runs `agent claim M`. Before step 3 this was refused with `effect_uncertain`; now it returns the existing lease (`existing: true`), and nothing tells A that E is unresolved. Traced in the code, not run.",
+      "root_cause": "One error code stands for two server states, settled and not yet uncertain, and the client assumes the first. The server also refuses to move an intent to uncertain on report, although the client promotes and reports intents at every start.",
+      "impact": "The documented rule that an interrupted external action holds its message until somebody settles it is broken by an attempt to settle it that was refused. The agent can take the work up again and repeat a deployment or another outside action. The server holds the work again only once the lease has ended. No message is lost and nothing leaks.",
+      "recommendation": "Drop the local row only when the server cannot still have the action open: keep it while the local lease of the effect is `active`, and tell the caller that it can be settled once the claim is released or has run out. Releasing the claim makes the effect uncertain on the server, after which the resolution works. Better in addition: let the server accept `intent -> uncertain` in `allowed_transition`, so the report at the start succeeds and the resolution is accepted at once. A distinct answer or a detail for 'already settled' would remove the ambiguity.",
+      "tradeoffs": "With the lease check alone, an action that was settled elsewhere while this computer still thinks the lease is active stays held here until the lease ends locally. `end_lapsed` runs only at a start, but a renewal or an effect record refused with lease_expired, lease_superseded or session_closed ends it sooner. A new server answer must be tolerated by older clients.",
+      "verification": "Service test: record an active lease and an uncertain effect on it, finish an EffectResolve with Remote(\"invalid_effect_state\"), and assert that `uncertain_blocks` is still true; set the lease to expired, repeat, and assert that it is false. The present test `an_action_the_server_does_not_know_can_be_settled` has no lease row at all, so it cannot see the difference. Server test: record `intent`, then `uncertain` under the live lease, then resolve it.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Every journal write of a remote answer happens on the service thread, and pages that arrive after a detach, a repair or a newer retention revision are discarded before anything is stored.",
+    "A publish without an answer, a worker panic and a late result all end as uncertain and are settled by receipt; an accepted row is never moved back.",
+    "Purge and retirement checks must be complete before queued work is replayed, and an inconclusive answer never counts as proof.",
+    "Background work has bounded places in total and per profile, and leases, reports and heartbeats that find no place wait for the next round.",
+    "The lists that decide whether a job changes the server and whether it has an operation ID have no default case, so a new kind has to be decided."
+  ],
+  "coverage": [
+    {"module": "src/service.rs lines 12900-21952", "depth": "full", "note": "Read completely, in pieces: history, lifecycle, claim, effect, coordination, transition, resolve_deferred, profile state, sync, purge, retirement, queue reconciliation and request parsing."},
+    {"module": "src/service.rs other lines", "depth": "partial", "note": "Only 415-440, 540-682, 1035-1070, 6470-6640 and the tests of the fixes named below. Lines 1-12899 and the remaining tests were not reviewed; they belong to other passes."},
+    {"module": "src/claims.rs", "depth": "partial", "note": "All non-test code and the first tests."},
+    {"module": "src/sync.rs", "depth": "partial", "note": "SyncRuntime, the page parsers and the beginning of apply_retirements (about 270-1130). The ingest functions were not read."},
+    {"module": "src/messages.rs", "depth": "partial", "note": "Queue states, hold, expiry, resubmit, accept and barrier functions only."},
+    {"module": "src/workers.rs", "depth": "partial", "note": "Submit and stop, sessions, claim, lease and effect jobs, and failure classification only."},
+    {"module": "src/server/claims.rs and src/server/sessions.rs", "depth": "partial", "note": "claim, record_effect, resolve_effect, promotion on lease end and create_session, to follow the effect path."},
+    {"module": "src/journal.rs, src/bindings.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs", "depth": "not_read", "note": "Not part of this pass; callees in them were taken at their documented contract."},
+    {"module": "LC24D-01", "depth": "full", "note": "The settled case is fixed and its test can fail, but the fix also drops actions that are still open under a live claim. See LC25D-01."},
+    {"module": "LC24D-02", "depth": "full", "note": "Fixed with LC24C-03: remote_timeout adds the operation ID from operation_of."},
+    {"module": "LC24C-03", "depth": "full", "note": "operation_of lists every kind without a default, and the test checks one kind with and one without an operation. No gap found."},
+    {"module": "LC24B-01", "depth": "partial", "note": "changes_the_server counts TransitionPreview and the other reads as reads, so the timeout text for them no longer speaks of a change. The attachment download path was not read."},
+    {"module": "LC24-02", "depth": "full", "note": "move_to_held leaves a row alone that is already failed, so an expired message keeps its state. The end of the named test was not read."},
+    {"module": "LC23D-01", "depth": "full", "note": "A refused effect record ends the lease here through end_refused_lease and makes the effect uncertain; not_found settles it locally only when it is uncertain. The test covers rate_limited, lease_expired, forbidden and not_found."},
+    {"module": "LC23D-02", "depth": "full", "note": "effect_resolve_command asks the server for an effect unknown here and refuses only one that is completed, settled differently or of another channel."},
+    {"module": "LC23D-03", "depth": "full", "note": "HistoryPolicy with an uncertain outcome names its operation, and the test compares the whole error."},
+    {"module": "LC23-01", "depth": "full", "note": "background_queue_reconcile skips an operation in being_sent and asks for another pass soon."},
+    {"module": "LC5-02", "depth": "full", "note": "forget_effect is called only for a new intent that could not be handed to the worker."},
+    {"module": "ARCH20-001", "depth": "full", "note": "Renew, release and effect record compare the agent of the lease; a resolution names the asking agent when it did not record the effect."},
+    {"module": "LC21C-02", "depth": "full", "note": "A released lease and the same resolution again are passed to the server."},
+    {"module": "PQ-063", "depth": "full", "note": "resubmit_commit refuses when the row was discarded or settled during the lookup."}
+  ],
+  "checks_run": [
+    "Reading and text search only. The report was checked to be valid JSON."
+  ],
+  "limitations": [
+    "No build, test or program was run, as the rules require; LC25D-01 is proven by tracing the client and server code, not by a run.",
+    "No performance was measured.",
+    "changes.diff was not read, and findings.md was read in full only for cycles 23 and 24; earlier entries were searched for this area."
+  ],
+  "release_blockers": []
+}

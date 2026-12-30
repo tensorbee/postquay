@@ -1,0 +1,215 @@
+name: Release
+# A version tag builds, signs, tries out and publishes the client. A manual run
+# does everything except publish, and uses a throwaway key if no key is set.
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  # Nothing is built or signed unless every check on this commit passes.
+  check:
+    uses: ./.github/workflows/preview.yml
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # glibc 2.28 images, so one binary covers the supported 2.31 and newer.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            container: quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64@sha256:26d6f1dc5123defd732bff3c3684b6b641176f73f1fedd14bf232193169de671
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: aarch64-apple-darwin
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      RUST_VERSION: '1.98.1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        run: |
+          if ! command -v rustup >/dev/null; then
+            host="$(uname -m)-unknown-linux-gnu"
+            case $host in
+              x86_64-*) sum=20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c ;;
+              aarch64-*) sum=e3853c5a252fca15252d07cb23a1bdd9377a8c6f3efa01531109281ae47f841c ;;
+            esac
+            curl --proto '=https' --tlsv1.2 -fsSLo rustup-init "https://static.rust-lang.org/rustup/archive/1.28.2/$host/rustup-init"
+            echo "$sum  rustup-init" | sha256sum -c -
+            chmod +x rustup-init
+            ./rustup-init -y --profile minimal --default-toolchain none
+            rm rustup-init
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          PATH="$HOME/.cargo/bin:$PATH" rustup toolchain install "$RUST_VERSION" --profile minimal
+      - name: Build
+        run: |
+          # In the containers the checkout belongs to another user.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          cargo "+$RUST_VERSION" build --release --locked --target ${{ matrix.target }}
+      - name: Check the version
+        env:
+          BINARY: target/${{ matrix.target }}/release/postquay
+        run: |
+          version=$("$BINARY" --version | awk '{print $2}')
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $version" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/postquay
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    # Only a pushed tag gets the release environment, which holds the key. A
+    # manual run may be started on a tag too, and is still a rehearsal.
+    environment: ${{ github.event_name == 'push' && 'release' || 'rehearsal' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: binaries
+      - name: Sign the release and write the installer
+        env:
+          RELEASE_KEY: ${{ secrets.POSTQUAY_RELEASE_KEY }}
+          BASE_URL: ${{ vars.POSTQUAY_INSTALL_URL || 'https://tensorbee.github.io/postquay' }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/release-key"
+          if [ -n "$RELEASE_KEY" ]; then
+            printf '%s\n' "$RELEASE_KEY" > "$key"
+            ssh-keygen -y -f "$key" > "$key.pub"
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo 'the POSTQUAY_RELEASE_KEY secret is required for a release' >&2
+            exit 1
+          else
+            python3 scripts/release.py keygen --out "$key"
+          fi
+          key_id=$(ssh-keygen -lf "$key.pub" | awk '{print $2}')
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          expires=$(date -u -d '+365 days' +%Y-%m-%dT%H:%M:%SZ)
+          for directory in binaries/binary-*; do
+            chmod 755 "$directory/postquay"
+            python3 scripts/release.py build --target "${directory#binaries/binary-}" \
+              --version "$version" --binary "$directory/postquay" --out site \
+              --signing-key "$key" --key-id "$key_id" \
+              --release-seq "$GITHUB_RUN_NUMBER" --expires-at "$expires"
+          done
+          python3 scripts/release.py installer --base-url "$BASE_URL" \
+            --public-key "$key.pub" --key-id "$key_id" --out site/install.sh
+          rm -f "$key"
+          chmod -R a+rX site
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: site
+          path: site
+          if-no-files-found: error
+
+  try:
+    needs: sign
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: site
+          path: site
+      - name: Install through a pipe, as a user would
+        run: |
+          sh -s -- --base-url "file://$PWD/site" --yes --no-path < site/install.sh
+          "$HOME/.local/bin/postquay" --version
+          "$HOME/.local/bin/postquay" doctor
+          "$HOME/.local/bin/postquay" self update --check
+          "$HOME/.local/bin/postquay" uninstall --yes
+          test ! -e "$HOME/.local/bin/postquay"
+
+  publish:
+    needs: try
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: gh-pages
+          path: public
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: site
+          path: site
+      - name: Push to the download site
+        run: |
+          # Running this job again after it was pushed goes on with these same
+          # files. Another build of a published version is refused.
+          pushed=0
+          for release in site/*/releases/*; do
+            [ -e "public/${release#site/}" ] || continue
+            if ! diff -r "$release" "public/${release#site/}" >/dev/null; then
+              echo "${release#site/} is already published" >&2
+              exit 1
+            fi
+            pushed=1
+          done
+          [ "$pushed" -eq 0 ] || exit 0
+          # The site would go back to an older release, and a newer one could
+          # not be published again.
+          for manifest in site/*/stable/manifest.json; do
+            there="public/${manifest#site/}"
+            [ -e "$there" ] || continue
+            published=$(jq -e .release_seq "$there")
+            ours=$(jq -e .release_seq "$manifest")
+            if [ "$published" -ge "$ours" ]; then
+              echo "a newer release is already published; tag a new version instead" >&2
+              exit 1
+            fi
+          done
+          # Older pinned releases stay; the stable copy is replaced. A key
+          # rotation stays too: a computer that missed it still needs it.
+          find public -path '*/stable/*' -type f ! -name 'rotation.json*' -delete
+          cp -R site/. public/
+          touch public/.nojekyll
+          cd public
+          git add -A
+          git -c user.name=postquay-release -c user.email=release@users.noreply.github.com \
+            commit -m "Publish $GITHUB_REF_NAME"
+          git push
+      # A push with the token of a workflow does not make Pages build the branch.
+      - name: Ask GitHub Pages to serve it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
+      - name: Install from the public address
+        env:
+          BASE_URL: ${{ vars.POSTQUAY_INSTALL_URL || 'https://tensorbee.github.io/postquay' }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          for _ in $(seq 1 30); do
+            curl -fsSL "$BASE_URL/x86_64-unknown-linux-gnu/releases/$version/manifest.json" -o /dev/null && break
+            sleep 10
+          done
+          curl -fsSL "$BASE_URL/install.sh" | sh -s -- --yes --no-path --version "$version"
+          "$HOME/.local/bin/postquay" --version

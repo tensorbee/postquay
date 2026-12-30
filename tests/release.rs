@@ -6,6 +6,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -32,8 +35,7 @@ struct TempHome {
 impl TempHome {
     fn new() -> Self {
         let id = Uuid::new_v4().to_string();
-        let path =
-            std::env::temp_dir().join(format!("pq-release-{}-{}", std::process::id(), &id[..8]));
+        let path = scratch::dir(format!("pq-release-{}-{}", std::process::id(), &id[..8]));
         Self { path }
     }
 }
@@ -61,6 +63,9 @@ fn run(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(args)
         .env("POSTQUAY_HOME", home)
+        // Removing an install looks for its login unit there.
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -72,6 +77,9 @@ fn run_exe(exe: &Path, home: &Path, args: &[&str]) -> Output {
     Command::new(exe)
         .args(args)
         .env("POSTQUAY_HOME", home)
+        // Removing an install looks for its login unit there.
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -171,6 +179,11 @@ fn ssh_verify(
         .take()
         .expect("stdin")
         .write_all(&fs::read(manifest).expect("read manifest"))
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait for ssh-keygen")
 }
@@ -207,7 +220,7 @@ fn fixture(directory: &Path, key_id: &str, release_seq: u64) -> Fixture {
             "--local-schema-min",
             "1",
             "--local-schema-max",
-            "19",
+            "22",
             "--protocol-major",
             "1",
         ])
@@ -477,7 +490,7 @@ fn tampered_archive_is_refused_before_execution() {
                 "--local-schema-min",
                 "1",
                 "--local-schema-max",
-                "19",
+                "22",
                 "--protocol-major",
                 "1",
             ])
@@ -536,14 +549,18 @@ fn wrong_size_target_version_and_schema_are_refused() {
         ),
         (
             "target",
-            json!("aarch64-unknown-linux-gnu"),
+            json!(if cfg!(target_arch = "aarch64") {
+                "x86_64-unknown-linux-gnu"
+            } else {
+                "aarch64-unknown-linux-gnu"
+            }),
             "release_incompatible",
             2,
         ),
         ("version", json!("9.9.9"), "release_incompatible", 2),
         ("channel", json!("beta"), "release_incompatible", 2),
         ("protocol_major", json!(2), "release_incompatible", 2),
-        ("local_schema_max", json!(18), "release_incompatible", 2),
+        ("local_schema_max", json!(20), "release_incompatible", 2),
     ];
     for (index, (field, value, code, exit)) in cases.into_iter().enumerate() {
         let manifest_value = with_field(&fixture.manifest, field, value);
@@ -565,9 +582,9 @@ fn wrong_size_target_version_and_schema_are_refused() {
 
     // A manifest that requires a newer local schema than this build carries.
     let newer = with_field(
-        &with_field(&fixture.manifest, "local_schema_min", json!(20)),
+        &with_field(&fixture.manifest, "local_schema_min", json!(23)),
         "local_schema_max",
-        json!(20),
+        json!(23),
     );
     let (manifest, signature) = sign_manifest(&directory, "newer-schema.json", &newer, &key);
     let output = run_verify(
@@ -822,7 +839,8 @@ fn signed_rotation_adds_a_key_and_revokes_the_old_one() {
     );
     assert_error(&output, "release_unverified", 8);
 
-    // A rotation whose sequence is not newer is a replay.
+    // A rotation that the store already has changes nothing, so a key that only
+    // an old copy of it names is still not trusted.
     let replay_store = trust_store(&directory, 1, vec![trust_key("old", &old_public)]);
     let (replay_rotation, replay_signature) = rotation(
         &directory,
@@ -846,7 +864,7 @@ fn signed_rotation_adds_a_key_and_revokes_the_old_one() {
             replay_signature.to_str().expect("rotation signature path"),
         ],
     );
-    assert_error(&output, "release_replay", 6);
+    assert_error(&output, "release_unverified", 8);
 }
 
 #[test]
@@ -900,6 +918,15 @@ fn uninstall_removes_only_owned_files_and_preserves_data() {
     fs::write(state.join("journal.sqlite"), b"synthetic").expect("state file");
     let profile = directory.join("profile.sh");
     let bin_dir = directory.join("bin");
+    let foreign = root.join("updates").join("note.txt");
+    fs::write(&foreign, b"own").expect("a file of somebody else");
+    let unfinished = root.join("updates").join(".pending.json.tmp-0");
+    fs::write(&unfinished, b"synthetic").expect("a write that was cut off");
+    for (version, part) in [("9.9.8", ".postquay.tmp.7"), ("9.9.9", ".postquay.tmp-7")] {
+        let release = root.join("releases").join(version);
+        fs::create_dir_all(&release).expect("a release that was cut off");
+        fs::write(release.join(part), b"synthetic").expect("a part of a program");
+    }
 
     let output = run_exe(&binary, &state, &["uninstall", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -912,7 +939,11 @@ fn uninstall_removes_only_owned_files_and_preserves_data() {
     assert!(!root.join("install.json").exists());
     assert!(!root.join("releases").exists());
     assert!(!root.join("trust").exists());
-    assert!(root.join("updates").join("state.json").exists());
+    // The updater's notes would keep the installer out of this folder. A file
+    // that is not ours stays.
+    assert!(!root.join("updates").join("state.json").exists());
+    assert!(!unfinished.exists());
+    assert_eq!(fs::read(&foreign).expect("a file of somebody else"), b"own");
     assert!(!bin_dir.join("postquay").exists());
     assert!(
         !fs::read_to_string(&profile)
@@ -951,11 +982,48 @@ fn uninstall_purge_requires_confirmation() {
     assert!(root.join("install.json").exists());
     assert!(state.join("journal.sqlite").exists());
 
-    let output = run_exe(
-        &binary,
-        &state,
-        &["uninstall", "--purge-data", "--yes", "--json"],
+    // A service that starts or ends does not answer, but it holds its lock.
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let lock = fs::File::create(state.join("service.lock")).expect("lock file");
+    lock.lock().expect("lock");
+    let mut uninstall = ChildGuard(Some(
+        Command::new(&binary)
+            .args(["uninstall", "--purge-data", "--yes", "--json"])
+            .env("POSTQUAY_HOME", &state)
+            .env("HOME", &state)
+            .env_remove("XDG_CONFIG_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("uninstall"),
+    ));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(
+        uninstall
+            .0
+            .as_mut()
+            .expect("uninstall")
+            .try_wait()
+            .expect("still waiting")
+            .is_none()
     );
+    assert!(binary.exists() && state.join("journal.sqlite").exists());
+    drop(lock);
+    let output = uninstall
+        .0
+        .take()
+        .expect("uninstall")
+        .wait_with_output()
+        .expect("uninstall");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let value = envelope(&output);
     assert_eq!(value["data"]["data_purged"].as_bool(), Some(true));

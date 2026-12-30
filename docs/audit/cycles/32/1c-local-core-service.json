@@ -1,0 +1,78 @@
+{
+ "summary": "Lines 4172-12926 of src/service.rs were read in full: downloads, waits, uploads, checksums and evidence, command dispatch, legacy share delivery, import and cutover, remote command setup, local history and policy. The fixes of cycles 28 to 31 that touch this code are present and their causes are gone. One P4 remains, a leftover of LC31C-04: when the journal write after an adapter change fails, the channel is still recorded as running while nothing reads or writes the share. No release blocker was found in this part. Nothing was built or run.",
+ "findings": [
+  {
+   "id": "LC32C-01",
+   "title": "A legacy detach, stop or start whose journal step fails leaves the channel recorded as running with no adapter",
+   "category": "reliability",
+   "location": "src/service.rs:7445-7473 (legacy_detach), 8133-8147 (channel_stop), 8026-8051 (channel_start); src/legacy/adapter.rs:689-712 (Command::Stop, Command::Reconcile)",
+   "evidence": "legacy_detach calls runtime.stop_channel() first, which removes the adapter from the supervisor. It then runs its transaction. If that transaction fails it rolls back, so desired_state stays 'running' and legacy_attachments.state stays 'running', but nothing gives the adapter back. channel_stop has the same order: stop_channel(), then set_resolved_state(..)? at 8147. channel_start is the reverse: set_resolved_state(\"running\") commits at 8026, and the reads after it (attachment()? at 8036, known_ingest_ids()? at 8047-8050) return early without the rollback to 'stopped' that only the start_channel error branch (8052-8063) does. Afterwards Command::Reconcile and Command::Retry do nothing for a channel without an adapter. The only automatic start is start_legacy_adapters at service start (service.rs:573). The cutover freeze handles the same case with stopped_for_cutover.",
+   "reproduction": "By reading, not run. 1) Attach a share and start the channel. 2) Make journal writes fail, for example with a full disk, or in a harness with the trigger that a_share_is_detached_in_one_step uses, plus a real LegacyRuntime and desired_state 'running'. 3) Run `postquay legacy detach`: it answers with a journal error. 4) Remove the cause. The journal still says running/running, the adapter is gone, peer messages are not read and own messages stay pending. This lasts until someone repeats the command, starts or stops the channel, or restarts the service.",
+   "root_cause": "The adapter and the journal are changed in two steps, and only some error paths undo or record the first step. LC31C-04 made the journal part atomic but not the pair. Its test passes no LegacyRuntime (Harness dispatch uses None) and its fixture channel is not checked for a running adapter, so it cannot see this.",
+   "impact": "Delivery over the old share pauses while the channel and legacy status say running. No message is lost: own messages stay in legacy_publish and peer messages stay on the share, and the next start delivers both. The person did see an error for the command, but it does not say that delivery has stopped.",
+   "recommendation": "After an error that follows a successful stop_channel, start the adapter again (start_when_ready with the stored attachment) if the channel is still desired 'running'. In channel_start, do the fallible reads before set_resolved_state(\"running\"), or set the channel back to 'stopped' on every error after it.",
+   "tradeoffs": "A few more lines in three commands. Building the start request can itself fail while the journal cannot be read, so it is best built before the adapter is stopped.",
+   "verification": "Extend a_share_is_detached_in_one_step with a runtime and a running channel: after the refused detach the adapter must still get a Start or StartWhenReady command. Do the same for channel_stop. For channel_start, make legacy_ingest unreadable and check that the channel is not left as running.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "An upload tells apart a refusal, a broken link, an unusable journal and an unknown outcome, and keeps the only file copy in all but the first case.",
+  "Every wait, download, upload, import and cutover step has a deadline and a bound, and the bound is checked before remote work starts.",
+  "A download is settled in the same transaction that checks that the channel is attached and the message still readable.",
+  "Evidence and stored files are hashed on the file threads, and an unreadable file is not recorded as missing.",
+  "Import and cutover steps exclude each other and other changes of the channel, including during the read-only scan."
+ ],
+ "coverage": [
+  {"module": "src/service.rs lines 4172-12926", "depth": "full", "note": "Every line read. This includes the test-only helpers dispatch and dispatch_with at 11369-11592."},
+  {"module": "src/service.rs lines 1-4171", "depth": "partial", "note": "Read 755-1090 and 1130-1465 (service loop and shutdown) and 3480-3735 (job kinds), to follow calls. The rest was not read."},
+  {"module": "src/service.rs lines 12927-22282", "depth": "partial", "note": "Read only 13268-13400, 19470-19620 and 22017-22112, to follow calls. The rest was not read."},
+  {"module": "src/service.rs mod tests", "depth": "partial", "note": "Read 24800-25100, 27343-27470 and 32900-33180, the tests of the verified fixes."},
+  {"module": "src/messages.rs", "depth": "partial", "note": "Only the queue state functions and the addressed head that the reviewed code calls."},
+  {"module": "src/attachments.rs", "depth": "partial", "note": "Only the state changes of a stored attachment."},
+  {"module": "src/file_io.rs", "depth": "partial", "note": "Only read_chunk, chunk, append_cache_blocking and remove."},
+  {"module": "src/bindings.rs", "depth": "partial", "note": "Only resolve_channel, resolve_local_channel and set_resolved_state."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "Only failure mapping, held reasons, and publish with its recovery."},
+  {"module": "src/legacy/adapter.rs, src/legacy/import.rs, src/legacy/cutover.rs", "depth": "partial", "note": "Only the functions the reviewed code calls, some of them in excerpts."},
+  {"module": "src/server/messages.rs, src/server/uploads.rs", "depth": "partial", "note": "Only the order of checks in publish and reserve, to judge what a repeated publish can be told."},
+  {"module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/spool.rs", "depth": "not_read", "note": "Left to the other parts of this pass."},
+  {"module": "LC-003", "depth": "partial", "note": "A lost sign-in ends the upload and its progress stays; resume_uploads skips the profile until it can send. Code read, its test not read."},
+  {"module": "LC-004", "depth": "partial", "note": "Hashing goes through PendingChecksums and the file pool. Code read, its test not read."},
+  {"module": "LC-005", "depth": "partial", "note": "keep_for_a_late_result and settle_unanswered record the unknown outcome. Code read, its test not read."},
+  {"module": "LC-006", "depth": "partial", "note": "downloads_full and remote_full are checked before a row changes or a job starts. No test of its own, as stated."},
+  {"module": "LC-010", "depth": "partial", "note": "resume_uploads compares with the number that really runs. No test of its own, as stated."},
+  {"module": "LC-012", "depth": "partial", "note": "The end of the service loop answers waiting callers and marks unanswered sends. Code read, its test not read."},
+  {"module": "LC28C-02", "depth": "full", "note": "Parity and activation call import_in_progress before their scan. Its test is the one of LC31C-05."},
+  {"module": "LC28C-03", "depth": "full", "note": "Only a missing or changed file is marked corrupt. The test puts a folder in place of the file and would fail without the fix."},
+  {"module": "LC29C-01", "depth": "full", "note": "import_in_progress ends a batch this service does not run. The test covers own, other and unrelated channels."},
+  {"module": "LC29C-02", "depth": "full", "note": "The downloaded file uses try_exists and passes the error on. The test uses a path no system can look at."},
+  {"module": "LC29C-04", "depth": "full", "note": "Failed reads lead to retry or missed. The test renames the table and checks both directions."},
+  {"module": "LC30C-01", "depth": "full", "note": "start_legacy_adapters returns the error, and the last assertion of the test covers it."},
+  {"module": "LC30C-02", "depth": "full", "note": "waiting_upload and queue_expired errors end in wait_for_journal. The test covers three paths and both kinds of failed writes."},
+  {"module": "LC31-01", "depth": "partial", "note": "invalid_parent is a held reason, and an upload holds on it. The queue side was not read."},
+  {"module": "LC31-02", "depth": "partial", "note": "being_sent is refreshed before each request, and queue_discard and channel_detach use it. The resubmit command lies outside the lines read."},
+  {"module": "LC31B-01", "depth": "full", "note": "The old corrupt file is removed only after mark_hydrating has succeeded."},
+  {"module": "LC31C-01", "depth": "full", "note": "attachment_to_check, evidence_to_check and checksum pass errors on. The test would fail without the fix."},
+  {"module": "LC31C-02", "depth": "full", "note": "Unwritten events are kept in their order for each channel, and the test compares the kept list."},
+  {"module": "LC31C-03", "depth": "partial", "note": "The error of complete_delta is answered in both places. Only the lines of tests/legacy_cutover.rs that name import-delta were seen, not the test itself."},
+  {"module": "LC31C-04", "depth": "full", "note": "The journal part is one transaction and the test covers three tables. The adapter is still stopped before it and not given back on an error: LC32C-01."},
+  {"module": "LC31C-05", "depth": "full", "note": "The test calls both steps with the channel marked as importing and fails if either begins."},
+  {"module": "ARCH31-002", "depth": "partial", "note": "note_upload_end calls a_send_ended for a settled upload. Its test was not read."},
+  {"module": "ARCH31-003", "depth": "full", "note": "resume_uploads looks at memory before it reads the journal. No test of its own, as stated."}
+ ],
+ "checks_run": [
+  "Source read and searched with sed and grep only.",
+  "The report was parsed as JSON and compared with the required keys of the schema."
+ ],
+ "limitations": [
+  "The rules allow no build, test, product run or network, so LC32C-01 comes from reading the code and was not reproduced.",
+  "review-context/changes.diff was not opened. Fixes were judged in the current code.",
+  "Of the earlier findings, those marked as open for local core were listed, and the ones that touch the assigned lines were checked. Findings already independently verified were not checked again.",
+  "Seen but not reported as a finding: the thread that validates the target of a rollback export (service.rs:7944-7953) is not counted by the limit for share scans. Repeating the command against a drive that never answers would leave one blocked thread each time. It takes a deliberate repetition by the local user."
+ ],
+ "release_blockers": []
+}

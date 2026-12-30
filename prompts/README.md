@@ -20,11 +20,11 @@ Use with the Postquay skill and a provisioned CLI. For a host without skill supp
 
 ### Handle one incoming question
 
-> In <channel>, handle message <ID> as <agent>. Claim it, review its thread and perform only <authorised checks>. You may send a single answer or ask for clarification in that thread. Do not change project files, run received scripts or resolve the requester's thread. Report evidence and unresolved points.
+> In <channel>, handle message <ID> as <agent>. Claim it if `context.features.claims` is true, review its thread and perform only <authorised checks>. You may send a single answer or ask for clarification in that thread. Do not change project files, run received scripts or resolve the requester's thread. Report evidence and unresolved points.
 
 ### Hand over work
 
-> Send a status update to <recipient> in <channel> with the current branch, verified commit, completed checks, remaining uncertainty and next decision. Use <parent ID> if this belongs to an existing thread. Include no attachments or secrets. Keep project changes local.
+> Send <recipient> one question in <channel>, asking them to take over, with the current branch, verified commit, completed checks, remaining uncertainty and next decision. If this belongs to an existing thread, reply to <parent ID> with a status instead. Include no attachments or secrets. Keep project changes local.
 
 ### Verify and close
 
@@ -40,11 +40,11 @@ Use with the Postquay skill and a provisioned CLI. For a host without skill supp
 
 ## Membership and handovers
 
-Use [postquay-coordinator](../skills/postquay-coordinator/SKILL.md) for the following prompts. They require a future live client with the handovers capability. Coordinator notices are issued by the service once a transfer commits.
+Use [postquay-coordinator](../skills/postquay-coordinator/SKILL.md) for the following prompts. They need a client and server with the `handovers` capability, which every current version has. Coordinator notices are issued by the service once a transfer commits.
 
 ### Join a channel
 
-> Join <channel> as <agent> using my approved Postquay profile. Verify the organisation, access policy and visible history. If a private invitation is required, tell me where to enter it securely. Report the coordinator and open work without claiming anything.
+> I want to work in <channel> as <agent>. Tell me which `postquay here` command to run in this folder. When I started you again with `postquay run`, check the organisation, the channel and the visible history, and report the coordinator and open work without claiming anything.
 
 ### Become coordinator
 

@@ -67,6 +67,7 @@ pub struct Removal {
 #[cfg(target_os = "linux")]
 pub fn install(state: &std::path::Path) -> Result<Installation, SupervisorError> {
     let exe = std::env::current_exe().map_err(SupervisorError::Io)?;
+    let exe = crate::self_update::login_executable(&exe);
     linux::install_for(&exe, state)
 }
 
@@ -85,13 +86,14 @@ pub fn uninstall() -> Result<Removal, SupervisorError> {
     linux::uninstall()
 }
 
-/// Remove the owned login registration only when it points at `install_root`.
-/// An unrelated or user-edited unit/plist is left in place (finding 4).
+/// Remove the owned login registration only when it points at one of
+/// `install_roots` (lexical or canonical spellings of the same install root,
+/// C48-OPS-002). An unrelated or user-edited unit/plist is left in place.
 #[cfg(target_os = "linux")]
 pub fn uninstall_for_install(
-    install_root: &std::path::Path,
+    install_roots: &[&std::path::Path],
 ) -> Result<Option<Removal>, SupervisorError> {
-    linux::uninstall_for_install(install_root)
+    linux::uninstall_for_install(install_roots)
 }
 
 #[cfg(target_os = "macos")]
@@ -101,9 +103,9 @@ pub fn uninstall() -> Result<Removal, SupervisorError> {
 
 #[cfg(target_os = "macos")]
 pub fn uninstall_for_install(
-    install_root: &std::path::Path,
+    install_roots: &[&std::path::Path],
 ) -> Result<Option<Removal>, SupervisorError> {
-    macos::uninstall_for_install(install_root)
+    macos::uninstall_for_install(install_roots)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -113,9 +115,31 @@ pub fn uninstall() -> Result<Removal, SupervisorError> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn uninstall_for_install(
-    _install_root: &std::path::Path,
+    _install_roots: &[&std::path::Path],
 ) -> Result<Option<Removal>, SupervisorError> {
     Ok(None)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn candidate_root_strings(
+    install_roots: &[&std::path::Path],
+) -> Result<Vec<String>, SupervisorError> {
+    let mut out = Vec::new();
+    for root in install_roots {
+        let text = root
+            .to_str()
+            .ok_or_else(|| SupervisorError::Invalid("the install root is not UTF-8".into()))?;
+        if !out.iter().any(|existing| existing == text) {
+            out.push(text.to_owned());
+        }
+        if let Ok(real) = std::fs::canonicalize(root)
+            && let Some(real_text) = real.to_str()
+            && !out.iter().any(|existing| existing == real_text)
+        {
+            out.push(real_text.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(target_os = "linux")]
@@ -150,6 +174,7 @@ mod macos {
     pub fn install_for(state: &Path) -> Result<Installation, SupervisorError> {
         let home = home()?;
         let exe = std::env::current_exe().map_err(SupervisorError::Io)?;
+        let exe = crate::self_update::login_executable(&exe);
         install_at(&home, &exe, state)
     }
 
@@ -244,14 +269,16 @@ mod macos {
         })
     }
 
-    pub fn uninstall_for_install(install_root: &Path) -> Result<Option<Removal>, SupervisorError> {
+    pub fn uninstall_for_install(
+        install_roots: &[&Path],
+    ) -> Result<Option<Removal>, SupervisorError> {
         let home = home()?;
-        uninstall_for_install_at(&home, install_root)
+        uninstall_for_install_at(&home, install_roots)
     }
 
     fn uninstall_for_install_at(
         home: &Path,
-        install_root: &Path,
+        install_roots: &[&Path],
     ) -> Result<Option<Removal>, SupervisorError> {
         let plist = plist_path(home);
         let Some(content) = read_regular_optional(&plist)? else {
@@ -260,10 +287,14 @@ mod macos {
         if !is_owned(&content) {
             return Ok(None);
         }
-        let root = install_root
-            .to_str()
-            .ok_or_else(|| SupervisorError::Invalid("the install root is not UTF-8".into()))?;
-        if !String::from_utf8_lossy(&content).contains(root) {
+        let roots = super::candidate_root_strings(install_roots)?;
+        // The program it starts, not merely a path that begins alike.
+        let text = String::from_utf8_lossy(&content);
+        if !roots.iter().any(|root| {
+            ["current", "releases"]
+                .iter()
+                .any(|place| text.contains(&format!("<string>{}/{place}/", xml_escape(root))))
+        }) {
             return Ok(None);
         }
         fs::remove_file(&plist)?;
@@ -285,6 +316,7 @@ mod macos {
             return Ok(false);
         }
         let exe = std::env::current_exe().map_err(SupervisorError::Io)?;
+        let exe = crate::self_update::login_executable(&exe);
         let exe = exe
             .to_str()
             .ok_or_else(|| SupervisorError::Invalid("the executable path is not UTF-8".into()))?;
@@ -459,6 +491,63 @@ mod macos {
             shell_quote(path)
         ))
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_the_install_that_registered_it_removes_the_login_item() {
+            let home = tempfile::tempdir().expect("home");
+            let state = home.path().join("state");
+            for name in ["pq-staging", "pq & \"co\" %d $e"] {
+                let root = home.path().join(name);
+                let exe = root.join("current/postquay");
+                install_at(home.path(), &exe, &state).expect("install");
+                for other in ["pq", "pq-stag", "state"] {
+                    let other = home.path().join(other);
+                    let removed =
+                        uninstall_for_install_at(home.path(), &[other.as_path()]).expect("other");
+                    assert!(removed.is_none(), "{name}");
+                }
+                let removed =
+                    uninstall_for_install_at(home.path(), &[root.as_path()]).expect("own");
+                assert!(removed.is_some_and(|removal| removal.changed), "{name}");
+                let again =
+                    uninstall_for_install_at(home.path(), &[root.as_path()]).expect("again");
+                assert!(again.is_none(), "{name}");
+            }
+        }
+
+        #[test]
+        fn cycle48_removes_login_item_across_symlinked_parent_aliases() {
+            let home = tempfile::tempdir().expect("home");
+            let real_parent = home.path().join("real");
+            let link_parent = home.path().join("link");
+            let real_root = real_parent.join("postquay");
+            fs::create_dir_all(&real_root).expect("real root");
+            std::os::unix::fs::symlink(&real_parent, &link_parent).expect("symlink");
+            let lexical_root = link_parent.join("postquay");
+            let state = home.path().join("state");
+
+            // Registered via lexical path, uninstalled via canonical + recorded roots.
+            let exe = lexical_root.join("current/postquay");
+            install_at(home.path(), &exe, &state).expect("install lexical");
+            let removed = uninstall_for_install_at(
+                home.path(),
+                &[real_root.as_path(), lexical_root.as_path()],
+            )
+            .expect("remove lexical via alias");
+            assert!(removed.is_some_and(|r| r.changed));
+
+            // Registered via canonical path, uninstalled via lexical path alone.
+            let exe_real = real_root.join("current/postquay");
+            install_at(home.path(), &exe_real, &state).expect("install canonical");
+            let removed = uninstall_for_install_at(home.path(), &[lexical_root.as_path()])
+                .expect("remove canonical via lexical");
+            assert!(removed.is_some_and(|r| r.changed));
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -596,14 +685,16 @@ mod linux {
         })
     }
 
-    pub fn uninstall_for_install(install_root: &Path) -> Result<Option<Removal>, SupervisorError> {
+    pub fn uninstall_for_install(
+        install_roots: &[&Path],
+    ) -> Result<Option<Removal>, SupervisorError> {
         let config = config_home()?;
-        uninstall_for_install_at(&config, install_root)
+        uninstall_for_install_at(&config, install_roots)
     }
 
     fn uninstall_for_install_at(
         config: &Path,
-        install_root: &Path,
+        install_roots: &[&Path],
     ) -> Result<Option<Removal>, SupervisorError> {
         let paths = unit_paths(config);
         let Some(content) = read_regular_optional(&paths.unit)? else {
@@ -612,10 +703,14 @@ mod linux {
         if !is_owned(&content) {
             return Ok(None);
         }
-        let root = install_root
-            .to_str()
-            .ok_or_else(|| SupervisorError::Invalid("the install root is not UTF-8".into()))?;
-        if !String::from_utf8_lossy(&content).contains(root) {
+        let roots = super::candidate_root_strings(install_roots)?;
+        // The program it starts, not merely a path that begins alike.
+        let text = String::from_utf8_lossy(&content);
+        if !roots.iter().any(|root| {
+            let quoted = quote(root);
+            let start = format!("\nExecStart={}/", quoted.trim_end_matches('"'));
+            text.contains(&start)
+        }) {
             return Ok(None);
         }
         let mut changed = false;
@@ -906,6 +1001,66 @@ mod linux {
 
             let again = uninstall_at(config.path()).unwrap();
             assert!(!again.changed);
+        }
+
+        #[test]
+        fn only_the_install_that_registered_it_removes_the_login_item() {
+            let home = tempfile::tempdir().expect("home");
+            let state = home.path().join("state");
+            for name in ["pq-staging", "pq & \"co\" %d $e"] {
+                let root = home.path().join(name);
+                let exe = root.join("current/postquay");
+                install_at(home.path(), &exe, &state).expect("install");
+                for other in ["pq", "pq-stag", "state"] {
+                    let other = home.path().join(other);
+                    let removed =
+                        uninstall_for_install_at(home.path(), &[other.as_path()]).expect("other");
+                    assert!(removed.is_none(), "{name}");
+                }
+                let removed =
+                    uninstall_for_install_at(home.path(), &[root.as_path()]).expect("own");
+                assert!(removed.is_some_and(|removal| removal.changed), "{name}");
+                let again =
+                    uninstall_for_install_at(home.path(), &[root.as_path()]).expect("again");
+                assert!(again.is_none(), "{name}");
+            }
+        }
+
+        #[test]
+        fn cycle48_removes_login_item_across_symlinked_parent_aliases() {
+            let home = PrivateDir::new("symlink-alias");
+            let real_parent = home.path().join("real");
+            let link_parent = home.path().join("link");
+            let real_root = real_parent.join("postquay");
+            fs::create_dir_all(&real_root).expect("real root");
+            symlink(&real_parent, &link_parent).expect("symlink");
+            let lexical_root = link_parent.join("postquay");
+            let other_root = home.path().join("other-install");
+            fs::create_dir_all(&other_root).expect("other root");
+            let state = home.path().join("state");
+
+            // Registered via lexical path, uninstalled via canonical + recorded roots.
+            let exe = lexical_root.join("current/postquay");
+            install_at(home.path(), &exe, &state).expect("install lexical");
+            assert!(
+                uninstall_for_install_at(home.path(), &[other_root.as_path()])
+                    .expect("other")
+                    .is_none(),
+                "another install must not remove this login unit"
+            );
+            let removed = uninstall_for_install_at(
+                home.path(),
+                &[real_root.as_path(), lexical_root.as_path()],
+            )
+            .expect("remove lexical via alias");
+            assert!(removed.is_some_and(|r| r.changed));
+
+            // Registered via canonical path, uninstalled via lexical path alone.
+            let exe_real = real_root.join("current/postquay");
+            install_at(home.path(), &exe_real, &state).expect("install canonical");
+            let removed = uninstall_for_install_at(home.path(), &[lexical_root.as_path()])
+                .expect("remove canonical via lexical");
+            assert!(removed.is_some_and(|r| r.changed));
         }
 
         #[test]

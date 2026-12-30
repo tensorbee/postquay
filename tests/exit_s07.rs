@@ -1,6 +1,6 @@
 //! S07 exit demonstration, F-043 lifecycle CLI and terminal.
 //!
-//! One real `postquay serve` binary, the synthetic OIDC issuer and two
+//! One real `postquay serve` binary, one-use invites and two
 //! disposable homes ("desk" and "laptop") joined to one channel. The laptop
 //! queues a stale send, the desk archives, restores once and purges after the
 //! deadline, and the returning laptop must never publish the stale send or
@@ -11,18 +11,18 @@
 //! Time passes only by editing a stopped server's SQLite fixture (S7-R11); no
 //! production clock override exists. The test runs only inside a disposable
 //! Secret Service on Linux; native macOS and Windows acceptance is deferred to
-//! F-065. Synthetic accounts, an in-process OIDC issuer and disposable
+//! F-065. Synthetic accounts, one-use invites and disposable
 //! databases only. No real identity provider, channel, backup or credential is
 //! contacted.
 
 #![cfg(target_os = "linux")]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -47,7 +47,7 @@ fn envelope(output: &Output) -> Value {
 }
 
 fn ok(home: &Path, args: &[&str]) -> Value {
-    let output = run(home, args);
+    let output = crate::support::server::approved_run(|| run(home, args));
     let value = envelope(&output);
     assert!(
         output.status.success(),
@@ -77,7 +77,7 @@ fn start(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard(child);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let value = envelope(&run(home, &["service", "status"]));
         if value["data"]["state"].as_str() == Some("running") {
@@ -92,7 +92,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -105,15 +105,31 @@ fn stop(home: &Path, mut guard: ServiceGuard) {
     }
 }
 
-fn home(name: &str) -> PathBuf {
+struct TempHome(PathBuf);
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn home(name: &str) -> TempHome {
     let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!(
+    let path = scratch::dir(format!(
         "pq-exit-s07-{name}-{}-{}",
         std::process::id(),
         &id[..8]
     ));
     private_dir(&path);
-    path
+    TempHome(path)
 }
 
 fn private_dir(path: &Path) {
@@ -122,7 +138,7 @@ fn private_dir(path: &Path) {
 }
 
 fn open(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 fn wait_until(limit: Duration, what: &str, mut predicate: impl FnMut() -> bool) {
@@ -134,11 +150,6 @@ fn wait_until(limit: Duration, what: &str, mut predicate: impl FnMut() -> bool) 
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         sleep(Duration::from_millis(25));
     }
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
 }
 
 fn backup_create(config: &Path, output: &Path) -> Output {
@@ -186,9 +197,9 @@ fn created_set(output: &Output) -> PathBuf {
 #[cfg(target_os = "linux")]
 mod acceptance {
     use super::*;
-    use support::oidc::TestIssuer;
     use support::server::{
-        OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+        OrganisationSeed, TestServer, config_text, get, invite, invite_link, post, private_tempdir,
+        wait_until_ready,
     };
 
     const ENV_MARKER: &str = "POSTQUAY_S07_EXIT_MARKER";
@@ -214,7 +225,7 @@ mod acceptance {
             return true;
         }
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return false;
         }
         let temp = tempfile::tempdir().expect("temp dir");
@@ -268,19 +279,15 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
-            "public_origin = \"{origin}\"\n\
-             [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+            "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         fs::write(&config, text).expect("write server config");
         config
@@ -290,13 +297,12 @@ mod acceptance {
         let output = run(
             home,
             &[
-                "login",
+                "connect",
+                &invite_link(origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let value = envelope(&output);
@@ -382,8 +388,7 @@ mod acceptance {
         let (status, _stderr, directory) = server.stop_keep_directory();
         assert_eq!(status.and_then(|status| status.code()), Some(0));
         {
-            let connection = rusqlite::Connection::open(directory.path().join("server.sqlite3"))
-                .expect("database");
+            let connection = support::server::open_db(directory.path().join("server.sqlite3"));
             edit(&connection);
         }
         let config = directory.path().join("server.toml");
@@ -440,18 +445,32 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
-        let port = free_port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let mut server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = format!("http://{}", server.address);
+        // Pin the bound address and public_origin in server.toml so restarts
+        // keep the exact port without any initial bind-and-drop race.
+        let pinned = fs::read_to_string(&config)
+            .expect("read server.toml")
+            .replace(
+                "listen = \"127.0.0.1:0\"",
+                &format!("listen = \"{}\"", server.address),
+            );
+        fs::write(&config, format!("public_origin = \"{origin}\"\n{pinned}"))
+            .expect("pin server.toml");
+        {
+            let db = rusqlite::Connection::open(server.database()).expect("server db");
+            db.busy_timeout(Duration::from_secs(5))
+                .expect("busy timeout");
+            db.execute(
+                "INSERT OR REPLACE INTO server_settings (name, value, updated_at)
+                 VALUES ('public_origin', ?1, '2026-01-01T00:00:00Z')",
+                rusqlite::params![&origin],
+            )
+            .expect("public_origin");
+        }
 
         // Desk signs in and creates the channel.
         let desk = home("desk");
@@ -477,15 +496,11 @@ mod acceptance {
         bind(&desk, workspace.path(), "pilot", "infra");
 
         // Synthetic content that must never survive the purge.
-        let token = issuer.browser_token("synthetic-subject", "nonce-exit");
         let (status, exchanged) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-exit",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "synthetic-subject", ORG),
                 "device": {"hostname_label": "synthetic-exit", "platform": "linux"},
             }),
             None,
@@ -664,11 +679,11 @@ mod acceptance {
         let seeds = [OrganisationSeed {
             id: ORG,
             name: "Synthetic",
-            bootstrap_subject: "synthetic-subject",
+            admin: "synthetic-subject",
         }];
         fs::write(
             &restored_config,
-            config_text(&restored_data, "127.0.0.1:0", issuer.issuer(), &seeds),
+            config_text(&restored_data, "127.0.0.1:0", &seeds),
         )
         .expect("write restored config");
         let restore_output = backup_restore(
@@ -695,7 +710,7 @@ mod acceptance {
             restored_server.readiness
         );
         let database = restored_data.join("server.sqlite3");
-        let connection = rusqlite::Connection::open(&database).expect("restored database");
+        let connection = support::server::open_db(&database);
         let count = |sql: &str| -> i64 {
             connection
                 .query_row(sql, [], |row| row.get(0))
@@ -766,15 +781,11 @@ mod acceptance {
         // The desk creates a fresh `pilot` on the live server after the purge.
         // It gets a new immutable ID; the returning laptop adopts it once its
         // own purged row has freed the display name.
-        let fresh_token = issuer.browser_token("synthetic-subject", "nonce-fresh");
         let (status, exchanged_fresh) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": fresh_token,
-                "flow": "browser",
-                "nonce": "nonce-fresh",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "synthetic-subject", ORG),
                 "device": {
                     "hostname_label": "synthetic-exit-fresh",
                     "platform": "linux"
@@ -1019,8 +1030,8 @@ mod acceptance {
             Some(0),
             "the new channel has nothing of the old one: {new_queue}"
         );
-        // Export by the renamed name resolves the same purged row; the export
-        // copy is empty because the old pending work is quarantined.
+        // Export by the renamed name resolves the same purged row. The send the
+        // purge set aside is the only copy left, so it is written out too.
         let export_dir = private_tempdir();
         let detached = ok(
             &laptop,
@@ -1045,12 +1056,12 @@ mod acceptance {
         );
         assert_eq!(
             detached["data"]["exported"].as_u64(),
-            Some(0),
-            "the old pending work is quarantined, not exported: {detached}"
+            Some(1),
+            "the send that was set aside is exported: {detached}"
         );
 
         // The live server has no stale content and no old channel.
-        let live = rusqlite::Connection::open(server.database()).expect("live database");
+        let live = support::server::open_db(server.database());
         let stale_rows: i64 = live
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE body = ?1",

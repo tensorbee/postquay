@@ -1,0 +1,85 @@
+{
+  "summary": "Independent Round 58 audit of Postquay commit c039cc3 across architecture, concurrency, resource bounds, SQLite/HTTP query plans, benchmarks, and build/CI/deploy packaging. Verified all prior fixes in scope (CONC-01 through CONC-04, PERF-01 through PERF-04, PQ-024, PQ-074, TEST-01, BUILD-01, TESTB35-001, ARCH40-001, ARCH40-002, ARCH54-001, ARCH56-001, ARCH56-002, SC57-001, LC57-001) directly against code in /tmp/pq-audit/neon with no regressions found. Server schema 31, the single-writer/pooled-reader SQLite architecture, bounded queues, background workers, and CI/release pipelines are well-bounded. Identified one low-severity (P3) local-journal indexing gap: unpruned local `claim_leases` and `claim_effect_intents` tables lack partial indexes for active leases and open/uncertain effects, causing periodic 30-second full-table scans with temp B-tree sorts and per-lease-end full-table scans on the single-threaded local daemon loop.",
+  "findings": [
+    {
+      "id": "ARCH58-001",
+      "title": "Local journal claim_leases and claim_effect_intents lack partial indexes for active leases and open effects",
+      "category": "performance",
+      "location": "src/schema_010.sql:13-44; src/claims.rs:137-171,297-329; src/service.rs:1166-1174,9574-9578",
+      "evidence": "In src/schema_010.sql:28-29, `claim_leases` only has secondary indexes `claim_leases_by_channel(channel_id, state)` and `claim_leases_by_message(channel_id, message_id, state)`, and `claim_effect_intents` (src/schema_010.sql:43-44) only has `claim_effect_intents_by_message(channel_id, message_id, phase)`. No subsequent local migration through schema 21 (verified in src/journal.rs:250-550 and src/schema_020.sql..src/schema_021.sql) adds any index on `claim_leases(state)` or `claim_effect_intents(lease_id)` / `(phase, resolution)`. Yet `claims::active_leases` (src/claims.rs:137-147) executes `SELECT ... FROM claim_leases WHERE state = 'active' ORDER BY created_at, lease_id` every 30 seconds (`SESSION_HEARTBEAT`) on the single-threaded daemon event loop via `claims::end_lapsed` (src/service.rs:1166-1169), at startup (src/service.rs:645), and on `channel_detach` (src/service.rs:9574-9578, which scans all channels then filters in Rust). Likewise `claims::set_state` (src/claims.rs:163-168) executes `UPDATE claim_effect_intents SET phase = 'uncertain', ... WHERE lease_id = ?1 AND phase IN ('intent','started') AND resolution IS NULL` on every lease release, expiry, supersede, or session close, and startup runs `mark_interrupted_uncertain` (src/claims.rs:321-329) and `uncertain_effects` (src/claims.rs:297-315) across `phase` and `resolution`. Neither table is pruned by local retention (`src/retention.rs`) or periodic sweeps; rows accumulate monotonically until `channel detach --remove-cache`.",
+      "reproduction": "Accumulate historical completed/expired/released rows in `claim_leases` and `claim_effect_intents` in a long-lived local workstation journal (schema 21). Inspect SQLite query plans (`EXPLAIN QUERY PLAN`) for `claims::active_leases` (`WHERE state = 'active' ORDER BY created_at, lease_id`) and `claims::set_state` (`UPDATE claim_effect_intents ... WHERE lease_id = ?1 AND phase IN ('intent','started') AND resolution IS NULL`). Both execute full-table `SCAN`s (plus `USE TEMP B-TREE FOR ORDER BY` for `active_leases`) synchronously on the single-threaded `daemon_loop` every 30 s and on every lease transition.",
+      "root_cause": "Local schema 10 created channel-leading indexes (`(channel_id, state)` and `(channel_id, message_id, phase)`) suited for per-channel/per-message lookups, while global active-lease polling (`end_lapsed`/`active_leases`), startup recovery (`mark_interrupted_uncertain`/`uncertain_effects`), and lease-scoped effect promotion (`set_state`) filter on `state = 'active'`, `lease_id`, or `phase`/`resolution` without a leading `channel_id`. Server schema 31 added matching partial indexes (`claims_active_by_*`, `claim_effects_open_by_lease`), but the local journal mirror was not updated.",
+      "impact": "On a long-lived workstation running coding agents over months, `claim_leases` and `claim_effect_intents` grow monotonically without pruning, turning the 30-second `end_lapsed` tick, every lease release/expiry, and `channel_detach` into O(N) full-table scans (plus temp B-tree sorting) on the single-threaded daemon main loop that serializes all local IPC replies and journal writes.",
+      "recommendation": "Add a forward-only local journal migration (schema 22) creating partial indexes: (1) `CREATE INDEX claim_leases_active ON claim_leases(created_at, lease_id) WHERE state = 'active'` for `active_leases`/`end_lapsed`; (2) `CREATE INDEX claim_effect_intents_open_by_lease ON claim_effect_intents(lease_id) WHERE phase IN ('intent','started') AND resolution IS NULL` for `set_state` and `mark_interrupted_uncertain`; and (3) `CREATE INDEX claim_effect_intents_uncertain_open ON claim_effect_intents(channel_id, message_id, created_at, effect_id) WHERE phase = 'uncertain' AND resolution IS NULL` for `uncertain_effects` and `uncertain_effect`. Optionally add a channel-scoped helper for `channel_detach` so it queries `claim_leases_by_channel` directly.",
+      "tradeoffs": "Adds three small partial indexes that cover only active leases and unsettled effects (near-zero size when idle) and increments `SCHEMA_VERSION` from 21 to 22 (forward-only migration, requiring matching `journal.rs` validation and schema doc updates).",
+      "verification": "Add `EXPLAIN QUERY PLAN` assertions in `src/claims.rs` unit tests verifying `SEARCH claim_leases USING INDEX claim_leases_active` (with no `TEMP B-TREE`), `SEARCH claim_effect_intents USING INDEX claim_effect_intents_open_by_lease`, and `SEARCH claim_effect_intents USING INDEX claim_effect_intents_uncertain_open`; verify upgrade from schema 1 and schema 21 fixtures in `tests/journal_schema.rs`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Server SQLite architecture cleanly separates a single bounded writer thread (WRITER_QUEUE_CAPACITY = 64, O(1) write_epoch + PRAGMA data_version CAS, WAL checkpoint on shutdown) from a pooled WAL reader set (IDLE_READERS = 8), keeping heavy retention previews/trims/policy evaluations, Argon2id password hashing (semaphore capped at 2), and attachment file I/O off both Tokio async threads and the SQLite writer.",
+    "Server schema 31 provides targeted partial and composite indexes across hot paths (coordination view priority tiers, claims/claim_effects unsettled/open subsets, retired/in-flight uploads, auth token/session/approval expiry prunes, and purge inventory/delete batching with keyset cursors and leaf-first thread peeling).",
+    "Local daemon cleanly divides work across dedicated bounded subsystems: AcceptLoop with capped Attendants (MAX_SLOW_CLIENTS = 32, MAX_CALLS = 128 via RAII Seat), bounded FilePool (4 threads, 16-item queue, STOPPING early-abort flag, O_NOFOLLOW|O_NONBLOCK), per-profile WorkerRegistry with separate download/upload/history transfer threads and single-flight TokenCache refresh, WakeSupervisor, and LegacyRuntime (3600s idle sleep when no legacy channels are attached).",
+    "Cycle 57 fixes (SC57-001 server-regression archived-channel unblock in ingest_snapshot, and LC57-001 monotonic generation checks and is_superseded worker fencing across Publish, QueueReconcile, Resubmit, LifecycleAction, PendingUpload, and drain_pending_revoked_holds) are cleanly and consistently wired across local persistence and daemon state machines.",
+    "Build, CI, and release workflows pin RUST_VERSION (1.98.1), container/action digests, SOURCE_DATE_EPOCH, LF line endings for shell scripts (.gitattributes), web bundle drift verification (scripts/verify.py), and EXPECTED_SCHEMA=31 in deploy/pilot-check.sh."
+  ],
+  "coverage": [
+    {
+      "module": "Cargo.toml, build.rs, deny.toml, .gitattributes, scripts/verify.py, docs/audit/bench.py, .github/workflows/{preview,release}.yml, deploy/pilot-check.sh, tests/test_deploy.py",
+      "depth": "full",
+      "note": "Verified TEST-01 (scripts/verify.py:13-35 runs npm test and web_changed_the_build), BUILD-01 (.github/workflows/release.yml gates on preview.yml, pins RUST_VERSION='1.98.1', container/action digests, SOURCE_DATE_EPOCH; deploy/pilot-check.sh:52 EXPECTED_SCHEMA='31'), and TESTB35-001 (.gitattributes:5 '*.sh text eol=lf' and tests/test_deploy.py:66-92 POSIX guards and LF assertion). Single binary crate (src/main.rs), clean dependency and license policy in deny.toml."
+    },
+    {
+      "module": "src/server/db.rs, src/server/mod.rs, src/server/stream.rs, src/server/limiter.rs, src/server/migrate.rs, src/server/schema/001..031",
+      "depth": "full",
+      "note": "Verified PERF-03 (src/server/db.rs:479-542 Readers pool IDLE_READERS=8), CONC-04 (src/server/mod.rs:640-850 blocking work offloaded, background JoinSet shut down before readers.close() and writer.shutdown()), ARCH40-002 (src/server/db.rs:1205-1365 write_epoch + data_version CAS), and all 31 server migrations including schema 30/31 partial indexes."
+    },
+    {
+      "module": "src/server/web/{mod,api,passwords,sessions}.rs, src/server/approvals.rs, src/server/auth/tokens.rs",
+      "depth": "full",
+      "note": "Verified PERF-03 (src/server/web/api.rs:1512-1635 SSE live() borrows pooled reader per check, bounded mpsc(4), caches hidden channels across 30s REAUTH_INTERVAL), PQ-074 (src/server/web/passwords.rs:582-615 deterministic mpsc barrier test for Argon2 semaphore AT_ONCE=2), bounded LIMIT 100 pruning in sessions.rs, approvals.rs, and tokens.rs (indexed via access_tokens_by_expiry and refresh_used_by_expiry in 018_transfer_index.sql:32-34)."
+    },
+    {
+      "module": "src/server/retention.rs, src/server/purge.rs, src/server/routes/{retention,lifecycle,transitions,uploads}.rs, src/server/uploads.rs",
+      "depth": "full",
+      "note": "Verified ARCH40-001 (021_message_retirements_job_index.sql, 022_uploads_channel_message_index.sql, uploads_retired_pending in retention.rs:3005-3155 and purge.rs:2553-2735), ARCH40-002 (two-phase WAL-reader prepare_preview/prepare_trim_request/prepare_policy_run + WriterEpochGuard/ChannelStamp in retention.rs and routes/retention.rs), bounded DELETE_BATCH=500 keyset inventory/delete loops, DrainCache, and DownloadTracker/UploadLocks RAII cleanup."
+    },
+    {
+      "module": "src/server/coordination.rs, src/server/claims.rs, src/server/messages.rs, src/server/sync.rs, src/server/membership.rs, src/server/roster.rs, src/server/lifecycle.rs, src/server/account_leave.rs, src/server/agents.rs, src/server/tenancy.rs, src/server/people.rs",
+      "depth": "partial",
+      "note": "Verified ARCH54-001 (030_coordination_view_indexes.sql + priority-tiered bounded SQL LIMIT queries in coordination.rs:57-105,1870-2130), ARCH56-001 and ARCH56-002 (031_claims_and_effects_indexes.sql + INDEXED BY claim_effects_unsettled_by_channel in coordination.rs, claims.rs:574-715, retention.rs:568-575,744-760). Audited query bounds and index coverage across remaining server modules."
+    },
+    {
+      "module": "src/client/http.rs, src/client/ws.rs, src/ipc/unix.rs, src/file_io.rs, src/spool.rs, src/snapshot.rs, src/session.rs",
+      "depth": "full",
+      "note": "Verified PERF-02 (src/client/http.rs:58-107 kept_agent KEEP_CONNECTIONS=10s + COMPLETION_READ_TIMEOUT=605s), PQ-024 (src/client/ws.rs POLL_TIMEOUT=1ms + bounded connect/handshake timeouts), CONC-02 (src/file_io.rs FilePool 4 threads/16 queue, IMPORT_COPIES=2, STOPPING early-abort, O_NOFOLLOW|O_NONBLOCK), bounded session cap MAX_SESSIONS=256 and whole-message IPC timeouts."
+    },
+    {
+      "module": "src/journal.rs, src/schema.sql, src/schema_007..010.sql, src/schema_013.sql, src/schema_016.sql, src/schema_020.sql, src/schema_021.sql, src/claims.rs",
+      "depth": "full",
+      "note": "Verified PERF-01 (schema_020.sql events_by_message, messages_by_recipient, messages_by_sender, outbox_by_operation) and schema_021.sql drain_pending. Found ARCH58-001: unpruned local claim_leases and claim_effect_intents lack partial indexes for active_leases/end_lapsed and set_state."
+    },
+    {
+      "module": "src/service.rs, src/workers.rs, src/sync.rs, src/bindings.rs, src/messages.rs, src/retention.rs, src/wake.rs, src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Verified CONC-01 (src/service.rs:1695-1905 AcceptLoop/Attendants MAX_SLOW_CLIENTS=32, MAX_CALLS=128), CONC-03 (src/workers.rs WorkerRegistry transfer threads, SignIn token lock, SessionCache, is_overdue), PERF-04 (IDLE_POLL=100ms, prepare_cached in sync.rs:3262 and messages.rs:860,2128, LegacyRuntime IDLE=3600s in legacy/adapter.rs:733-744), SC57-001 (src/sync.rs:2613-2645 restored_stopped server_regression clause), and LC57-001 (src/bindings.rs:1066-1142 set_observed_lifecycle_checked, src/messages.rs:2425-2480 hold_draft_local/hold_draft_archived, src/service.rs:6218-6265,7894-7916,19155-19290,19450-19560,19725-19775,20840-20885)."
+    },
+    {
+      "module": "docs/hld/17-keys-and-web-app.md, docs/system.md, docs/release/RELEASE_CANDIDATE.md",
+      "depth": "partial",
+      "note": "Verified documented deliberate limits and schema-31/schema-21 parity notes."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code and schema inspection of /tmp/pq-audit/neon at commit c039cc3 (no builds, tests, benchmarks, git commands, or sqlite3 CLI execution permitted in read-only audit mode)."
+  ],
+  "limitations": [
+    "Read-only audit environment prohibits running cargo test, sqlite3 EXPLAIN QUERY PLAN, docs/audit/bench.py, or scripts/verify.py; query plans and concurrency invariants were verified by static code path and DDL analysis.",
+    "Full test-suite quality and coverage belong to passes 8b-tests-server and 8c-tests-client; tests were inspected only where required to verify architectural/build/performance fixes (e.g., passwords.rs, test_deploy.py)."
+  ],
+  "release_blockers": []
+}

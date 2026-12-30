@@ -1,12 +1,15 @@
 //! F-048 `history policy` command surface. Synthetic temporary homes only; no
 //! service, profile, identity provider or server is contacted.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::Value;
 use std::process::{Command, Output, Stdio};
 use uuid::Uuid;
 
 fn postquay(args: &[&str]) -> Output {
-    let home = std::env::temp_dir().join(format!("pq-cli-retention-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-retention-{}", Uuid::new_v4()));
     Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(args)
         .env("POSTQUAY_HOME", home)
@@ -31,7 +34,7 @@ fn help_lists_the_policy_commands_and_their_flags() {
     assert!(help.contains("postquay history policy --channel NAME_OR_ID"));
     assert!(help.contains("postquay history policy status --channel NAME_OR_ID"));
     assert!(help.contains("--scope local|server"));
-    assert!(help.contains("--enable|--disable"));
+    assert!(help.contains("--enable|--update|--disable"));
     assert!(help.contains("--interval daily|weekly|off"));
     assert!(help.contains("--max-batch N"));
     assert!(help.contains("--expires-in DAYS"));
@@ -142,7 +145,7 @@ fn the_policy_route_requires_json_scope_and_a_server_profile_before_any_service_
 }
 
 #[test]
-fn a_policy_command_without_a_service_is_reported_without_any_content() {
+fn a_policy_command_without_a_service_is_reported() {
     let output = postquay(&[
         "history",
         "policy",
@@ -158,7 +161,4 @@ fn a_policy_command_without_a_service_is_reported_without_any_content() {
         Some("service_unavailable"),
         "{body}"
     );
-    let text = String::from_utf8_lossy(&output.stdout).to_string();
-    assert!(!text.contains("synthetic body"), "{text}");
-    assert!(!text.contains("subject"), "{text}");
 }

@@ -354,7 +354,7 @@ pub fn parse_rotation(bytes: &[u8]) -> Result<Rotation, ErrorBody> {
 /// Apply a signed rotation to a pinned store. The rotation must be signed by a
 /// currently trusted, unexpired, unrevoked key and carry a strictly newer
 /// `rotation_seq`.
-pub fn apply_rotation(
+fn apply_rotation(
     store: &mut TrustStore,
     rotation_bytes: &[u8],
     signature_bytes: &[u8],
@@ -389,10 +389,12 @@ pub fn apply_rotation(
         return Err(ErrorBody::release_replay());
     }
     for new_key in rotation.add_keys {
-        if store.keys.iter().any(|key| key.key_id == new_key.key_id) {
-            return Err(ErrorBody::release_unverified());
+        match store.keys.iter().find(|key| key.key_id == new_key.key_id) {
+            // An installer of a later release brought it.
+            Some(known) if same_key(known, &new_key) => {}
+            Some(_) => return Err(ErrorBody::release_unverified()),
+            None => store.keys.push(new_key),
         }
-        store.keys.push(new_key);
     }
     for revoked in rotation.revoke_keys {
         if !store.revoked.contains(&revoked) {
@@ -401,6 +403,44 @@ pub fn apply_rotation(
     }
     store.rotation_seq = rotation.rotation_seq;
     Ok(())
+}
+
+fn same_key(one: &TrustKey, other: &TrustKey) -> bool {
+    let data = |key: &TrustKey| {
+        let key = PublicKey::from_openssh(&key.public_key).ok()?;
+        Some(key.key_data().clone())
+    };
+    data(one).is_some_and(|key| data(other) == Some(key))
+}
+
+/// Apply a rotation that the store does not have yet. The file stays on the
+/// mirror for computers that still need it, so one that was applied before is
+/// passed over: the store already says what it says.
+///
+/// A computer that was set up after the replacement knows only the new key and
+/// cannot check who signed the file. It is passed over there too, as if the
+/// mirror did not have it, when the store trusts every key that it would add.
+pub fn apply_pending_rotation(
+    store: &mut TrustStore,
+    rotation_bytes: &[u8],
+    signature_bytes: &[u8],
+) -> Result<(), ErrorBody> {
+    let rotation = parse_rotation(rotation_bytes)?;
+    if rotation.rotation_seq <= store.rotation_seq {
+        return Ok(());
+    }
+    let needless = !rotation.add_keys.is_empty()
+        && rotation.add_keys.iter().all(|new_key| {
+            !store.revoked.contains(&new_key.key_id)
+                && store
+                    .keys
+                    .iter()
+                    .any(|key| key.key_id == new_key.key_id && same_key(key, new_key))
+        });
+    match apply_rotation(store, rotation_bytes, signature_bytes) {
+        Err(error) if needless && error.code == "release_unverified" => Ok(()),
+        applied => applied,
+    }
 }
 
 /// Read and verify one release. Missing input files are `not_found` (3); a bad
@@ -429,7 +469,7 @@ pub fn verify_metadata_bytes_with_rotation(
         SshSig::from_pem(signature_bytes).map_err(|_| ErrorBody::release_unverified())?;
     let mut store = parse_trust_store(&read_bytes(trust_store)?)?;
     if let Some((rotation_bytes, rotation_signature)) = rotation {
-        apply_rotation(&mut store, rotation_bytes, rotation_signature)?;
+        apply_pending_rotation(&mut store, rotation_bytes, rotation_signature)?;
     }
     let options = VerifyOptions {
         install_root: install_root.map(Path::to_path_buf),
@@ -490,7 +530,7 @@ fn verify_with_archive(
         (Some(rotation), Some(signature_path)) => {
             let rotation_bytes = read_bytes(rotation)?;
             let rotation_signature = read_bytes(signature_path)?;
-            apply_rotation(&mut store, &rotation_bytes, &rotation_signature)?;
+            apply_pending_rotation(&mut store, &rotation_bytes, &rotation_signature)?;
         }
         (None, None) => {}
         _ => return Err(release_invalid()),
@@ -791,6 +831,11 @@ pub(crate) fn parse_rfc3339(value: &str) -> Option<i64> {
     {
         return None;
     }
+    for &idx in &[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18] {
+        if !bytes[idx].is_ascii_digit() {
+            return None;
+        }
+    }
     let year: i64 = value.get(0..4)?.parse().ok()?;
     let month: i64 = value.get(5..7)?.parse().ok()?;
     let day: i64 = value.get(8..10)?.parse().ok()?;
@@ -800,7 +845,7 @@ pub(crate) fn parse_rfc3339(value: &str) -> Option<i64> {
     if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
         return None;
     }
-    if hour > 23 || minute > 59 || second > 59 {
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
@@ -881,6 +926,17 @@ fn key_id_word(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The updater refuses a release that says it cannot read this schema.
+    #[test]
+    fn the_release_script_names_the_current_schema() {
+        let script = include_str!("../scripts/release.py");
+        let line = format!(
+            "\nDEFAULT_LOCAL_SCHEMA_MAX = {}\n",
+            crate::journal::SCHEMA_VERSION
+        );
+        assert!(script.contains(&line), "scripts/release.py is out of date");
+    }
 
     #[test]
     fn canonical_manifest_is_sorted_and_stable() {
@@ -963,5 +1019,20 @@ mod tests {
         .expect_err("malformed metadata must be refused");
         assert_eq!(error.code, "release_unverified");
         assert!(!error.retryable);
+    }
+
+    #[test]
+    fn cycle42_parse_rfc3339_rejects_signed_and_invalid_dates() {
+        for invalid in [
+            "2026-01-01T-9:-9:-9Z",
+            "2026-+1-+1T+0:+0:+0Z",
+            "2026-01-01T-1:00:00Z",
+            "+026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00+09:00",
+            "2026-02-31T00:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339(invalid), None, "{invalid}");
+        }
+        assert_eq!(parse_rfc3339("2026-01-01T00:00:00Z"), Some(1_767_225_600));
     }
 }

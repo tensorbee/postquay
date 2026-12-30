@@ -14,6 +14,10 @@ pub const RESPONSE_LIMIT: usize = 1024 * 1024;
 /// Default client and server read/write budget for one local request. A local
 /// command answers within it.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a command waits for the local service to answer. A busy computer
+/// can need several seconds, and giving up reports a failure for work that the
+/// service then does.
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Client read budget for a command the daemon answers only after a profile
 /// worker finishes. It is longer than `workers::WORKER_RESULT_TIMEOUT` (75 s),
 /// which itself covers one 30 s HTTP call plus one refresh round trip, so the
@@ -79,7 +83,8 @@ mod unix;
 #[cfg(unix)]
 #[allow(unused_imports)]
 pub use unix::{
-    Connection, Listener, acquire_lock, bind, connect, ensure_state_dir, refuse_reparse,
+    Connection, Listener, Waker, acquire_lock, bind, bind_run, connect, connect_run,
+    ensure_state_dir, refuse_reparse,
 };
 
 #[cfg(windows)]
@@ -87,7 +92,7 @@ mod windows;
 #[cfg(windows)]
 #[allow(unused_imports)]
 pub use windows::{
-    Connection, Listener, acquire_lock, bind, connect, ensure_state_dir, refuse_reparse,
+    Connection, Listener, Waker, acquire_lock, bind, connect, ensure_state_dir, refuse_reparse,
 };
 
 #[cfg(not(any(unix, windows)))]
@@ -97,8 +102,19 @@ mod unsupported {
 
     pub struct Connection;
     pub struct Listener;
+    pub struct Waker;
+
+    impl Waker {
+        pub fn wake(self) {}
+    }
 
     impl Connection {
+        pub fn keep(&mut self, _value: Box<dyn Send>) {}
+
+        pub fn is_gone(&self) -> bool {
+            true
+        }
+
         pub fn send(&mut self, _data: &[u8]) -> Result<()> {
             Err(Error::InvalidState("local IPC is unsupported".into()))
         }
@@ -129,6 +145,10 @@ mod unsupported {
             Err(Error::InvalidState("local IPC is unsupported".into()))
         }
 
+        pub fn waker(&mut self) -> Result<Waker> {
+            Ok(Waker)
+        }
+
         pub fn close(self) {}
     }
 
@@ -155,7 +175,7 @@ mod unsupported {
 
 #[cfg(not(any(unix, windows)))]
 pub use unsupported::{
-    Connection, Listener, acquire_lock, bind, connect, ensure_state_dir, refuse_reparse,
+    Connection, Listener, Waker, acquire_lock, bind, connect, ensure_state_dir, refuse_reparse,
 };
 
 #[cfg(test)]

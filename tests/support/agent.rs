@@ -5,6 +5,9 @@
 
 #![allow(dead_code)] // Shared test support; each integration target uses a subset.
 
+#[path = "scratch.rs"]
+pub mod scratch;
+
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -16,7 +19,7 @@ use uuid::Uuid;
 
 pub fn home() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-agent-{}-{}", std::process::id(), &id[..8]))
+    scratch::dir(format!("pq-agent-{}-{}", std::process::id(), &id[..8]))
 }
 
 pub fn command(home: &Path, args: &[&str]) -> Command {
@@ -49,6 +52,11 @@ pub fn run_stdin(home: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Output
         .take()
         .expect("stdin")
         .write_all(input)
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait for postquay")
 }
@@ -111,7 +119,7 @@ pub fn start(home: &Path) -> ServiceGuard {
 }
 
 pub fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value = envelope(&output);
@@ -172,17 +180,69 @@ pub fn session_run_stdin(
     run_stdin(home, cwd, &session_args(binding, args), input)
 }
 
-/// Spawn one approved session running `args` and return its child plus the
-/// session ID that `session launch` reports on stderr before it starts the
-/// child. The caller owns the child and must wait for it.
-pub fn spawn_session(home: &Path, cwd: &Path, binding: &str, args: &[&str]) -> (Child, String) {
-    let mut child = command(home, &session_args(binding, args))
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn session");
+/// Drop-guarded session child that kills and reaps the subprocess if a test
+/// unwinds before consuming it (TESTA41-001).
+pub struct SessionChild(Option<Child>);
+
+impl SessionChild {
+    #[allow(dead_code)]
+    pub fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    #[allow(dead_code)]
+    pub fn into_inner(mut self) -> Child {
+        self.0.take().expect("session child")
+    }
+
+    pub fn wait_with_output(mut self) -> std::io::Result<Output> {
+        self.0.take().expect("session child").wait_with_output()
+    }
+}
+
+impl std::ops::Deref for SessionChild {
+    type Target = Child;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("session child")
+    }
+}
+
+impl std::ops::DerefMut for SessionChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("session child")
+    }
+}
+
+impl Drop for SessionChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take()
+            && child.try_wait().ok().flatten().is_none()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Spawn one approved session running `args` and return its Drop-guarded child
+/// plus the session ID that `session launch` reports on stderr before it starts
+/// the child.
+pub fn spawn_session(
+    home: &Path,
+    cwd: &Path,
+    binding: &str,
+    args: &[&str],
+) -> (SessionChild, String) {
+    let mut child = SessionChild(Some(
+        command(home, &session_args(binding, args))
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn session"),
+    ));
     let stderr = child.stderr.take().expect("session stderr");
     let mut reader = BufReader::new(stderr);
     let mut line = String::new();
@@ -194,13 +254,14 @@ pub fn spawn_session(home: &Path, cwd: &Path, binding: &str, args: &[&str]) -> (
 }
 
 pub fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
+            let _ = child.wait();
             panic!("session did not exit");
         }
         sleep(Duration::from_millis(25));

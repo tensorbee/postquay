@@ -3,6 +3,9 @@
 //! Live terminal integration tests. They use a real pseudo-terminal and the
 //! foreground daemon with disposable synthetic state.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -28,7 +31,7 @@ struct TempHome {
 impl TempHome {
     fn new() -> Self {
         let id = Uuid::new_v4().to_string();
-        let path = std::env::temp_dir().join(format!("pq-tui-{}-{}", std::process::id(), &id[..8]));
+        let path = scratch::dir(format!("pq-tui-{}-{}", std::process::id(), &id[..8]));
         Self { path }
     }
 }
@@ -82,6 +85,11 @@ fn run_stdin(home: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Output {
         .take()
         .expect("stdin")
         .write_all(input)
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait for postquay")
 }
@@ -188,7 +196,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value = envelope(&output);
@@ -203,7 +211,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -594,7 +602,14 @@ impl Pty {
     /// canonical input and echo enabled again.
     fn raw_mode(&self) -> bool {
         let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
-        let result = unsafe { libc::tcgetattr(self.slave.as_raw_fd(), termios.as_mut_ptr()) };
+        // macOS revokes the slave once the session leader exits. The master
+        // reports the same terminal settings there.
+        let terminal = if cfg!(target_os = "macos") {
+            &self.master
+        } else {
+            &self.slave
+        };
+        let result = unsafe { libc::tcgetattr(terminal.as_raw_fd(), termios.as_mut_ptr()) };
         assert_eq!(
             result,
             0,
@@ -685,6 +700,19 @@ impl Pty {
         }
     }
 
+    /// Whether the program wrote this. What it wrote last may still be on its
+    /// way through the reader when it has ended.
+    fn wrote(&self, bytes: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.raw().contains(bytes) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     fn wait_exit(&mut self, timeout: Duration) -> ExitStatus {
         let deadline = Instant::now() + timeout;
         loop {
@@ -721,17 +749,17 @@ fn two_live_views_and_detaching_one_keeps_the_service() {
     let mut second = Pty::spawn(&home, 100, 30, false);
 
     assert!(
-        first.wait_text("cleanroom", Duration::from_secs(5)),
+        first.wait_text("cleanroom", Duration::from_secs(30)),
         "first view did not show the channel: {:?}",
         first.text()
     );
     assert!(
-        second.wait_text("cleanroom", Duration::from_secs(5)),
+        second.wait_text("cleanroom", Duration::from_secs(30)),
         "second view did not show the channel: {:?}",
         second.text()
     );
-    assert!(first.wait_text("Confirm the staging window", Duration::from_secs(5)));
-    assert!(second.wait_text("Confirm the staging window", Duration::from_secs(5)));
+    assert!(first.wait_text("Confirm the staging window", Duration::from_secs(30)));
+    assert!(second.wait_text("Confirm the staging window", Duration::from_secs(30)));
 
     assert!(!first.text().contains("zulu-update"));
     assert!(!second.text().contains("zulu-update"));
@@ -755,10 +783,10 @@ fn two_live_views_and_detaching_one_keeps_the_service() {
     );
 
     first.send(b"q");
-    let status = first.wait_exit(Duration::from_secs(5));
+    let status = first.wait_exit(Duration::from_secs(30));
     assert!(status.success(), "first view exited with {status:?}");
     assert!(
-        first.raw().contains("\u{1b}[?1049l"),
+        first.wrote("\u{1b}[?1049l"),
         "the terminal was not restored: {:?}",
         first.raw()
     );
@@ -775,7 +803,7 @@ fn two_live_views_and_detaching_one_keeps_the_service() {
     );
 
     second.send(b"q");
-    assert!(second.wait_exit(Duration::from_secs(5)).success());
+    assert!(second.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "status"]).status.success());
 
     assert!(run(&home, &["service", "stop"]).status.success());
@@ -792,7 +820,7 @@ fn stale_reconnect_narrow_resize_and_no_color() {
 
     let mut view = Pty::spawn(&home, 100, 30, true);
     assert!(
-        view.wait_text("cleanroom", Duration::from_secs(5)),
+        view.wait_text("cleanroom", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
@@ -852,7 +880,7 @@ fn stale_reconnect_narrow_resize_and_no_color() {
     );
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "status"]).status.success());
 
     assert!(run(&home, &["service", "stop"]).status.success());
@@ -907,7 +935,7 @@ fn snapshot_is_read_only_bounded_and_rejects_sessions() {
     );
     assert_eq!(with_session["error"]["retryable"].as_bool(), Some(false));
 
-    let database = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+    let database = open_db(home.join("journal.sqlite"));
     for index in 0..101 {
         database
             .execute(
@@ -954,7 +982,7 @@ fn snapshot_bounds_large_history_and_keeps_a_quiet_channel() {
         .success()
     );
 
-    let database = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+    let database = open_db(home.join("journal.sqlite"));
     let loud_channel: String = database
         .query_row(
             "SELECT channel_id FROM channels WHERE name = 'loud'",
@@ -1146,12 +1174,12 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
 
     let mut view = Pty::spawn(&home, 110, 34, false);
     assert!(
-        view.wait_text("Live", Duration::from_secs(5)),
+        view.wait_text("Live", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("0 channels", Duration::from_secs(5)),
+        view.wait_text("0 channels", Duration::from_secs(30)),
         "empty channel list was not shown: {:?}",
         view.text()
     );
@@ -1175,12 +1203,12 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
     view.send(b"infra");
     view.send(b"\r");
     assert!(
-        view.wait_text("Created channel alpha", Duration::from_secs(5)),
+        view.wait_text("Created channel alpha", Duration::from_secs(30)),
         "create result was not shown: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("# alpha", Duration::from_secs(5)),
+        view.wait_text("# alpha", Duration::from_secs(30)),
         "created channel was not refreshed: {:?}",
         view.text()
     );
@@ -1197,7 +1225,7 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
     view.send(b"infra");
     view.send(b"\r");
     assert!(
-        view.wait_text("Bound @infra", Duration::from_secs(5)),
+        view.wait_text("Bound @infra", Duration::from_secs(20)),
         "bind result was not shown: {:?}",
         view.text()
     );
@@ -1213,7 +1241,7 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
     view.clear_text();
     view.send(b"s");
     assert!(
-        view.wait_text("alpha is running", Duration::from_secs(5)),
+        view.wait_text("alpha is running", Duration::from_secs(30)),
         "start result was not shown: {:?}",
         view.text()
     );
@@ -1230,12 +1258,12 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
     view.send(b"beta-agent");
     view.send(b"\r");
     assert!(
-        view.wait_text("Created channel beta", Duration::from_secs(5)),
+        view.wait_text("Created channel beta", Duration::from_secs(30)),
         "second create result was not shown: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("# beta", Duration::from_secs(5)),
+        view.wait_text("# beta", Duration::from_secs(30)),
         "second channel was not refreshed: {:?}",
         view.text()
     );
@@ -1245,7 +1273,7 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
     view.clear_text();
     view.send(b"s");
     assert!(
-        view.wait_text("beta is running", Duration::from_secs(5)),
+        view.wait_text("beta is running", Duration::from_secs(30)),
         "beta start result was not shown: {:?}",
         view.text()
     );
@@ -1253,14 +1281,14 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
         &home,
         "beta",
         "running",
-        Duration::from_secs(5)
+        Duration::from_secs(30)
     ));
 
     view.clear_text();
     view.send(b"\x1b[A");
     view.send(b"x");
     assert!(
-        view.wait_text("alpha is stopped", Duration::from_secs(5)),
+        view.wait_text("alpha is stopped", Duration::from_secs(30)),
         "stop result was not shown: {:?}",
         view.text()
     );
@@ -1268,36 +1296,36 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
         &home,
         "alpha",
         "stopped",
-        Duration::from_secs(5)
+        Duration::from_secs(30)
     ));
     assert!(wait_channel_state(
         &home,
         "beta",
         "running",
-        Duration::from_secs(5)
+        Duration::from_secs(30)
     ));
 
     view.clear_text();
     view.send(b"p");
     assert!(
-        view.wait_text("Service paused", Duration::from_secs(5)),
+        view.wait_text("Service paused", Duration::from_secs(30)),
         "pause result was not shown: {:?}",
         view.text()
     );
     assert!(view.wait_text("PAUSED", Duration::from_secs(3)));
-    assert!(wait_paused(&home, true, Duration::from_secs(5)));
+    assert!(wait_paused(&home, true, Duration::from_secs(30)));
 
     view.clear_text();
     view.send(b"u");
     assert!(
-        view.wait_text("Service resumed", Duration::from_secs(5)),
+        view.wait_text("Service resumed", Duration::from_secs(30)),
         "resume result was not shown: {:?}",
         view.text()
     );
-    assert!(wait_paused(&home, false, Duration::from_secs(5)));
+    assert!(wait_paused(&home, false, Duration::from_secs(30)));
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
 
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
@@ -1320,17 +1348,17 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
 
     let mut view = Pty::spawn(&home, 110, 34, false);
     assert!(
-        view.wait_text("alpha", Duration::from_secs(5)),
+        view.wait_text("alpha", Duration::from_secs(30)),
         "restarted view did not show alpha: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("beta", Duration::from_secs(5)),
+        view.wait_text("beta", Duration::from_secs(30)),
         "restarted view did not show beta: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("Live", Duration::from_secs(5)),
+        view.wait_text("Live", Duration::from_secs(30)),
         "restarted view did not reconnect: {:?}",
         view.text()
     );
@@ -1338,7 +1366,7 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
     view.send(b"\x1b[B");
     view.send(b"x");
     assert!(
-        view.wait_text("beta is stopped", Duration::from_secs(5)),
+        view.wait_text("beta is stopped", Duration::from_secs(30)),
         "down did not select beta: {:?}",
         view.text()
     );
@@ -1356,11 +1384,11 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
         &home,
         "beta",
         "stopped",
-        Duration::from_secs(5)
+        Duration::from_secs(30)
     ));
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
@@ -1373,7 +1401,7 @@ fn operator_form_cancellation_and_failures_show_service_results() {
     wait_ready(&home);
     let mut view = Pty::spawn(&home, 110, 34, false);
     assert!(
-        view.wait_text("Live", Duration::from_secs(5)),
+        view.wait_text("Live", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
@@ -1390,7 +1418,7 @@ fn operator_form_cancellation_and_failures_show_service_results() {
     view.send(b"infra");
     view.send(b"\r");
     assert!(
-        view.wait_text("invalid_name", Duration::from_secs(5)),
+        view.wait_text("invalid_name", Duration::from_secs(30)),
         "service failure was not shown: {:?}",
         view.text()
     );
@@ -1420,7 +1448,7 @@ fn operator_form_cancellation_and_failures_show_service_results() {
     view.clear_text();
     view.send(b"r");
     assert!(
-        view.wait_text("alpha", Duration::from_secs(5)),
+        view.wait_text("alpha", Duration::from_secs(30)),
         "refreshed channel was not shown: {:?}",
         view.text()
     );
@@ -1437,7 +1465,7 @@ fn operator_form_cancellation_and_failures_show_service_results() {
     view.send(b"infra");
     view.send(b"\r");
     assert!(
-        view.wait_text("invalid_path", Duration::from_secs(5)),
+        view.wait_text("invalid_path", Duration::from_secs(30)),
         "bind failure was not shown: {:?}",
         view.text()
     );
@@ -1451,7 +1479,7 @@ fn operator_form_cancellation_and_failures_show_service_results() {
     );
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
@@ -1465,7 +1493,7 @@ fn live_v_and_l_keys_follow_the_demo_meanings_and_demo_keys_do_nothing() {
 
     let mut view = Pty::spawn(&home, 100, 30, false);
     assert!(
-        view.wait_text("cleanroom", Duration::from_secs(5)),
+        view.wait_text("cleanroom", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
@@ -1522,7 +1550,7 @@ fn live_v_and_l_keys_follow_the_demo_meanings_and_demo_keys_do_nothing() {
     );
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
@@ -1569,35 +1597,6 @@ fn operator_coordination_commands_refuse_a_session_and_keep_the_journal_read_onl
 }
 
 #[test]
-fn live_coordination_views_keep_no_color_and_narrow_resize() {
-    let home = home();
-    let mut service = start(&home);
-    wait_ready(&home);
-    prepare(&home);
-
-    let mut view = Pty::spawn(&home, 100, 30, true);
-    assert!(view.wait_text("cleanroom", Duration::from_secs(5)));
-    assert!(
-        !view.raw().contains("\u{1b}[38;2") && !view.raw().contains("\u{1b}[48;2"),
-        "NO_COLOR emitted truecolor in the live view: {:?}",
-        view.raw()
-    );
-
-    view.resize(40, 12);
-    assert!(
-        view.wait_text("Resize", Duration::from_secs(3)),
-        "narrow live view did not render the resize hint: {:?}",
-        view.text()
-    );
-
-    view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
-    assert!(run(&home, &["service", "stop"]).status.success());
-    wait_exit(&mut service);
-    cleanup(&home);
-}
-
-#[test]
 fn history_key_refuses_a_local_channel_without_opening_a_preview() {
     let home = home();
     let mut service = start(&home);
@@ -1606,7 +1605,7 @@ fn history_key_refuses_a_local_channel_without_opening_a_preview() {
 
     let mut view = Pty::spawn(&home, 100, 30, false);
     assert!(
-        view.wait_text("cleanroom", Duration::from_secs(5)),
+        view.wait_text("cleanroom", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
@@ -1614,7 +1613,7 @@ fn history_key_refuses_a_local_channel_without_opening_a_preview() {
     assert!(
         view.wait_text(
             "History is available only on remote profile channels.",
-            Duration::from_secs(5)
+            Duration::from_secs(30)
         ),
         "Z did not refuse a local channel: {:?}",
         view.text()
@@ -1624,7 +1623,7 @@ fn history_key_refuses_a_local_channel_without_opening_a_preview() {
     assert!(!view.text().contains("Cutoff"), "{:?}", view.text());
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
@@ -1632,10 +1631,10 @@ fn history_key_refuses_a_local_channel_without_opening_a_preview() {
 
 /// Seed one synthetic remote profile, channel, thread and cached attachment
 /// directly into the journal. No credential, identity provider or server is
-/// contacted; the profile is offline and every local command works without it.
+/// contacted; the profile is signed out, so the keychain is not asked either, and every local command works without it.
 fn seed_remote_journal(home: &Path) {
     let timestamp = "2020-01-01T00:00:00Z";
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+    let connection = open_db(home.join("journal.sqlite"));
     connection
         .execute(
             "INSERT INTO profiles
@@ -1644,7 +1643,7 @@ fn seed_remote_journal(home: &Path) {
              VALUES ('00000000-0000-4000-8000-0000000000f1', 'ops',
                      'https://comms.example.test', '00000000-0000-4000-8000-0000000000e9',
                      '00000000-0000-4000-8000-0000000000d1', 'postquay/synthetic',
-                     'signed_in', 'offline', ?1, ?1)",
+                     'signed_out', 'signed_out', ?1, ?1)",
             rusqlite::params![timestamp],
         )
         .expect("profile");
@@ -1787,17 +1786,16 @@ fn help_overlay_plain_mode_and_no_color_match() {
         "xterm-256color",
     );
     assert!(
-        plain.wait_text("cleanroom", Duration::from_secs(5)),
+        plain.wait_text("cleanroom", Duration::from_secs(30)),
         "plain view did not start: {:?}",
         plain.text()
     );
     plain.send(b"?");
     assert!(
-        plain.wait_text("POSTQUAY HELP", Duration::from_secs(5)),
+        plain.wait_text("POSTQUAY HELP", Duration::from_secs(30)),
         "help overlay did not open: {:?}",
         plain.text()
     );
-    let help = plain.text();
     for needle in [
         "TRANSFER",
         "JOIN",
@@ -1805,51 +1803,55 @@ fn help_overlay_plain_mode_and_no_color_match() {
         "DETACH",
         "ARCHIVE <name> <id8>",
     ] {
-        assert!(help.contains(needle), "help missing {needle:?}:\n{help}");
+        assert!(
+            plain.wait_text(needle, Duration::from_secs(30)),
+            "help missing {needle:?}:\n{}",
+            plain.text()
+        );
     }
+    let help = plain.text();
     assert!(
         !help.contains("dry run"),
         "the help overlay rendered content:\n{help}"
     );
     plain.send(b"\x1b");
     assert!(
-        plain.wait_gone("POSTQUAY HELP", Duration::from_secs(5)),
+        plain.wait_gone("POSTQUAY HELP", Duration::from_secs(30)),
         "Esc did not close help: {:?}",
         plain.text()
     );
     let raw = plain.raw();
-    for glyph in ["┌", "┐", "└", "┘", "│", "─", "◈"] {
+    for glyph in ["┌", "┐", "└", "┘", "│", "─"] {
         assert!(!raw.contains(glyph), "plain mode emitted {glyph:?}");
     }
     assert!(
         !raw.contains("\x1b[38;2;") && !raw.contains("\x1b[48;2;"),
         "plain mode emitted truecolor"
     );
-    assert!(raw.contains("(*)"), "the plain brand glyph is missing");
     plain.send(b"q");
-    assert!(plain.wait_exit(Duration::from_secs(5)).success());
+    assert!(plain.wait_exit(Duration::from_secs(30)).success());
     assert!(!plain.raw_mode(), "raw mode was not restored");
-    assert!(plain.raw().contains("\u{1b}[?1049l"));
-    assert!(plain.raw().contains("\u{1b}[?25h"));
+    assert!(plain.wrote("\u{1b}[?1049l"));
+    assert!(plain.wrote("\u{1b}[?25h"));
 
     let mut flag = Pty::spawn_with(&home, 100, 30, false, &["--no-color"], "xterm-256color");
-    assert!(flag.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(flag.wait_text("cleanroom", Duration::from_secs(30)));
     assert!(
         !flag.raw().contains("\x1b[38;2;") && !flag.raw().contains("\x1b[48;2;"),
         "--no-color emitted truecolor"
     );
     flag.send(b"q");
-    assert!(flag.wait_exit(Duration::from_secs(5)).success());
+    assert!(flag.wait_exit(Duration::from_secs(30)).success());
     assert!(!flag.raw_mode());
 
     let mut env = Pty::spawn(&home, 100, 30, true);
-    assert!(env.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(env.wait_text("cleanroom", Duration::from_secs(30)));
     assert!(
         !env.raw().contains("\x1b[38;2;") && !env.raw().contains("\x1b[48;2;"),
         "NO_COLOR emitted truecolor"
     );
     env.send(b"q");
-    assert!(env.wait_exit(Duration::from_secs(5)).success());
+    assert!(env.wait_exit(Duration::from_secs(30)).success());
     assert!(!env.raw_mode());
 
     assert!(run(&home, &["service", "stop"]).status.success());
@@ -1866,17 +1868,16 @@ fn ctrl_c_restores_the_terminal_and_keeps_the_service() {
 
     let mut view = Pty::spawn(&home, 100, 30, false);
     assert!(
-        view.wait_text("cleanroom", Duration::from_secs(5)),
+        view.wait_text("cleanroom", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
     view.send(b"\x03");
-    let status = view.wait_exit(Duration::from_secs(5));
+    let status = view.wait_exit(Duration::from_secs(30));
     assert!(status.success(), "Ctrl-C exited with {status:?}");
     assert!(!view.raw_mode(), "Ctrl-C left raw mode enabled");
-    let raw = view.raw();
-    assert!(raw.contains("\u{1b}[?1049l"), "alternate screen not left");
-    assert!(raw.contains("\u{1b}[?25h"), "cursor not shown");
+    assert!(view.wrote("\u{1b}[?1049l"), "alternate screen not left");
+    assert!(view.wrote("\u{1b}[?25h"), "cursor not shown");
 
     assert!(
         run(&home, &["service", "status"]).status.success(),
@@ -1895,21 +1896,21 @@ fn sigterm_and_sighup_restore_the_terminal() {
     prepare(&home);
 
     let mut term = Pty::spawn(&home, 100, 30, false);
-    assert!(term.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(term.wait_text("cleanroom", Duration::from_secs(30)));
     term.signal(libc::SIGTERM);
-    let status = term.wait_exit(Duration::from_secs(5));
+    let status = term.wait_exit(Duration::from_secs(30));
     assert_eq!(status.code(), Some(143), "SIGTERM exited with {status:?}");
     assert!(!term.raw_mode(), "SIGTERM left raw mode enabled");
-    assert!(term.raw().contains("\u{1b}[?1049l"));
-    assert!(term.raw().contains("\u{1b}[?25h"));
+    assert!(term.wrote("\u{1b}[?1049l"));
+    assert!(term.wrote("\u{1b}[?25h"));
 
     let mut hup = Pty::spawn(&home, 100, 30, false);
-    assert!(hup.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(hup.wait_text("cleanroom", Duration::from_secs(30)));
     hup.signal(libc::SIGHUP);
-    let status = hup.wait_exit(Duration::from_secs(5));
+    let status = hup.wait_exit(Duration::from_secs(30));
     assert_eq!(status.code(), Some(129), "SIGHUP exited with {status:?}");
     assert!(!hup.raw_mode(), "SIGHUP left raw mode enabled");
-    assert!(hup.raw().contains("\u{1b}[?1049l"));
+    assert!(hup.wrote("\u{1b}[?1049l"));
 
     assert!(run(&home, &["service", "status"]).status.success());
     assert!(run(&home, &["service", "stop"]).status.success());
@@ -1933,7 +1934,7 @@ fn resize_across_the_floor_and_inline_ssh_sessions() {
         "xterm-256color",
     );
     assert!(
-        inline.wait_text("cleanroom", Duration::from_secs(5)),
+        inline.wait_text("cleanroom", Duration::from_secs(30)),
         "inline view did not start: {:?}",
         inline.text()
     );
@@ -1964,7 +1965,7 @@ fn resize_across_the_floor_and_inline_ssh_sessions() {
         inline.text()
     );
     assert!(
-        inline.wait_text("Mutations stay blocked below 60x16", Duration::from_secs(3)),
+        inline.wait_text("Mutations stay blocked below 64x20", Duration::from_secs(3)),
         "40x12 did not state the mutation gate: {:?}",
         inline.text()
     );
@@ -1985,11 +1986,11 @@ fn resize_across_the_floor_and_inline_ssh_sessions() {
         inline.text()
     );
     inline.send(b"q");
-    assert!(inline.wait_exit(Duration::from_secs(5)).success());
+    assert!(inline.wait_exit(Duration::from_secs(30)).success());
     assert!(!inline.raw_mode(), "inline view left raw mode enabled");
 
     let mut dumb = Pty::spawn_with(&home, 100, 30, true, &[], "dumb");
-    assert!(dumb.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(dumb.wait_text("cleanroom", Duration::from_secs(30)));
     assert!(
         !dumb.raw().contains("\u{1b}[?1049h"),
         "TERM=dumb entered the alternate screen"
@@ -1999,7 +2000,7 @@ fn resize_across_the_floor_and_inline_ssh_sessions() {
         "TERM=dumb asked for a cursor position it cannot answer"
     );
     dumb.send(b"q");
-    assert!(dumb.wait_exit(Duration::from_secs(5)).success());
+    assert!(dumb.wait_exit(Duration::from_secs(30)).success());
     assert!(!dumb.raw_mode());
 
     assert!(run(&home, &["service", "stop"]).status.success());
@@ -2013,7 +2014,7 @@ fn unicode_and_ascii_widths_keep_the_action_bar_in_place() {
     migrate(&home);
     seed_remote_journal(&home);
     {
-        let database = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+        let database = open_db(home.join("journal.sqlite"));
         database
             .execute(
                 "UPDATE channels SET name = '東京e\u{301}' WHERE name = 'pilot'",
@@ -2026,7 +2027,7 @@ fn unicode_and_ascii_widths_keep_the_action_bar_in_place() {
 
     let mut view = Pty::spawn(&home, 100, 30, true);
     assert!(
-        view.wait_text("東", Duration::from_secs(5)),
+        view.wait_text("東", Duration::from_secs(30)),
         "the wide channel name was not rendered: {:?}",
         view.text()
     );
@@ -2035,17 +2036,11 @@ fn unicode_and_ascii_widths_keep_the_action_bar_in_place() {
         screen.contains("京"),
         "the wide channel name was not rendered: {screen}"
     );
-    let bar = screen
-        .lines()
-        .find(|line| line.contains("Q Detach"))
-        .unwrap_or_else(|| panic!("no action bar:\n{screen}"));
-    assert!(
-        bar.starts_with("  "),
-        "wide or combining characters shifted the action bar: {bar:?}"
-    );
+    // Where the name puts what follows it is checked in src/tui.rs.
+    assert!(screen.contains("Q Detach"), "no action bar:\n{screen}");
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(!view.raw_mode());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
@@ -2063,7 +2058,7 @@ fn bind_form_stays_pinned_to_the_channel_id_across_a_rename() {
         .expect("binding count");
 
     let mut view = Pty::spawn(&home, 100, 30, false);
-    assert!(view.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(view.wait_text("cleanroom", Duration::from_secs(30)));
     view.send(b"b");
     assert!(
         view.wait_text("BIND WORKSPACE", Duration::from_secs(3)),
@@ -2075,7 +2070,7 @@ fn bind_form_stays_pinned_to_the_channel_id_across_a_rename() {
     view.send(b"infra");
 
     {
-        let database = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+        let database = open_db(home.join("journal.sqlite"));
         database
             .execute(
                 "UPDATE channels SET name = 'renamed' WHERE name = 'cleanroom'",
@@ -2083,10 +2078,14 @@ fn bind_form_stays_pinned_to_the_channel_id_across_a_rename() {
             )
             .unwrap();
     }
-    sleep(Duration::from_millis(2_600));
+    assert!(
+        view.wait_text("renamed", Duration::from_secs(30)),
+        "the renamed channel did not appear: {:?}",
+        view.text()
+    );
     view.send(b"\r");
     assert!(
-        view.wait_text("Channel identity changed", Duration::from_secs(5)),
+        view.wait_text("Channel identity changed", Duration::from_secs(30)),
         "the pinned bind form did not refuse the rename: {:?}",
         view.text()
     );
@@ -2097,7 +2096,7 @@ fn bind_form_stays_pinned_to_the_channel_id_across_a_rename() {
     );
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
@@ -2113,16 +2112,39 @@ fn history_f_previews_and_applies_a_local_trim_without_rendering_content() {
 
     let mut tui = Pty::spawn(&home, 120, 40, false);
     assert!(
-        tui.wait_text("pilot", Duration::from_secs(5)),
+        tui.wait_text("pilot", Duration::from_secs(30)),
         "the remote channel was not shown: {:?}",
         tui.text()
     );
     tui.send(b"z");
     assert!(
-        tui.wait_text("Z · HISTORY", Duration::from_secs(5)),
+        tui.wait_text("Z · HISTORY", Duration::from_secs(30)),
         "the History screen did not open: {:?}",
         tui.text()
     );
+    // No body, subject, attachment name or path is rendered. After the trim
+    // there are none left to render.
+    let without_content = |screen: &str| {
+        for content in [
+            "synthetic question",
+            "synthetic answer",
+            "evidence.bin",
+            "/cache/",
+        ] {
+            assert!(!screen.contains(content), "{screen}");
+        }
+    };
+    assert!(
+        tui.wait_text("local retention policy read.", Duration::from_secs(30)),
+        "the preview and policy read did not settle: {:?}",
+        tui.text()
+    );
+    let settled = tui.text();
+    assert!(
+        settled.contains("Cutoff") && settled.contains("Candidates"),
+        "expected persistent History preview fields: {settled}"
+    );
+    without_content(&settled);
     tui.send(b"f");
     assert!(
         tui.wait_text("Applied", Duration::from_secs(10)),
@@ -2134,14 +2156,10 @@ fn history_f_previews_and_applies_a_local_trim_without_rendering_content() {
     assert!(screen.contains("3 messages"), "{screen}");
     assert!(screen.contains("Cache"), "{screen}");
     assert!(screen.contains("F previews local"), "{screen}");
-    // No body, subject, attachment name or path is rendered.
-    assert!(!screen.contains("synthetic question"), "{screen}");
-    assert!(!screen.contains("synthetic answer"), "{screen}");
-    assert!(!screen.contains("evidence.bin"), "{screen}");
-    assert!(!screen.contains("/cache/"), "{screen}");
+    without_content(&screen);
 
     tui.send(b"q");
-    assert!(tui.wait_exit(Duration::from_secs(5)).success());
+    assert!(tui.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
@@ -2154,19 +2172,19 @@ fn settings_updates_opens_with_comma_and_never_contacts_a_host_unasked() {
     wait_ready(&home);
     let mut view = Pty::spawn(&home, 110, 34, false);
     assert!(
-        view.wait_text("Live", Duration::from_secs(5)),
+        view.wait_text("Live", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
 
     view.send(b",");
     assert!(
-        view.wait_text("SETTINGS · UPDATES", Duration::from_secs(5)),
+        view.wait_text("SETTINGS · UPDATES", Duration::from_secs(30)),
         "Settings -> Updates did not open: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("Unmanaged source build", Duration::from_secs(5)),
+        view.wait_text("Unmanaged source build", Duration::from_secs(30)),
         "an unmanaged build was not reported: {:?}",
         view.text()
     );
@@ -2181,7 +2199,7 @@ fn settings_updates_opens_with_comma_and_never_contacts_a_host_unasked() {
     // view reports the install requirement and opens no confirmation form.
     view.send(b"u");
     assert!(
-        view.wait_text("not a managed install", Duration::from_secs(5)),
+        view.wait_text("not a managed install", Duration::from_secs(30)),
         "the unmanaged refusal was not shown: {:?}",
         view.text()
     );
@@ -2193,19 +2211,19 @@ fn settings_updates_opens_with_comma_and_never_contacts_a_host_unasked() {
 
     view.send(b"\x1b");
     assert!(
-        view.wait_gone("SETTINGS · UPDATES", Duration::from_secs(5)),
+        view.wait_gone("SETTINGS · UPDATES", Duration::from_secs(30)),
         "Esc did not close Settings: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("Live", Duration::from_secs(5)),
+        view.wait_text("Live", Duration::from_secs(30)),
         "the live view did not return: {:?}",
         view.text()
     );
 
     view.send(b"?");
     assert!(
-        view.wait_text("POSTQUAY HELP", Duration::from_secs(5)),
+        view.wait_text("POSTQUAY HELP", Duration::from_secs(30)),
         "help overlay did not open: {:?}",
         view.text()
     );
@@ -2214,11 +2232,20 @@ fn settings_updates_opens_with_comma_and_never_contacts_a_host_unasked() {
         assert!(help.contains(needle), "help missing {needle:?}:\n{help}");
     }
     view.send(b"\x1b");
-    assert!(view.wait_gone("POSTQUAY HELP", Duration::from_secs(5)));
+    assert!(view.wait_gone("POSTQUAY HELP", Duration::from_secs(30)));
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

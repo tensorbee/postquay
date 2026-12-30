@@ -1,0 +1,191 @@
+{
+  "summary": "Two findings, neither blocks the release. The fixes of cycles 25 and 26 in this area hold in the code, and their tests can fail. An older fix, LC22C-02, covers only replies directly below a missing message, so a reply to such a reply still stops a cutover for good. An interrupted update can also leave a hidden copy of the journal that nothing removes. Nothing was built or run.",
+  "findings": [
+    {
+      "id": "C27-OPS-001",
+      "title": "A reply below an unresolved reply still stops the move from an old share for good (LC22C-02 is incomplete)",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "category": "reliability",
+      "location": "src/legacy/cutover.rs:1073-1083 (unresolved_in_share), 1231-1243 (unresolved_share_ids), 1259-1273 (compare); src/legacy/import.rs parents_first and build_plan",
+      "evidence": "The import leaves out every message whose parent or thread root is not available, and also everything that waits for such a message: parents_first only releases a message after its parent and its thread were ordered, and build_plan reports all that is left as unresolved. The cutover uses a narrower rule. unresolved_in_share looks only at whether the direct parent_id is among the IDs in the share. Its comment, and docs/legacy-protocol.md:225, say 'parent or thread root'. A reply B whose parent A is in the share, while A's own parent (the root R) is not, is therefore not imported, has no evidence, and is not counted as unresolved. compare() puts it in unmatched_ids, counts_equal is false and the parity fails. activation_unresolved uses the same narrow list, so B is also missing from the count that the operator accepts and from the quarantine.",
+      "reproduction": "Traced in the code, not run. 1. An old share has a thread whose first message R is gone, an answer A (parent R, thread R) and a resolution B (parent A, thread R). 2. attach, import, cutover plan, freeze and import-delta succeed; import-delta reports A and B as unresolved and sets delta_imported. 3. cutover parity: A is excused, B is counted in share.unmatched, the answer is legacy_parity_failed (exit 8) with 'counts' in the mismatched fields. 4. import-delta again imports nothing, because A still has no parent, and parity fails in the same way each time. Activation needs parity_ok, so it cannot be reached and --accept-unresolved is never asked for.",
+      "root_cause": "Two rules for the same question. The import follows the chain of parents and the thread root, and the cutover checks one step of it. Both tests, a_delta_with_an_unresolved_reply_goes_on_to_parity and an_unresolved_reply_needs_explicit_acceptance_and_is_quarantined, use one reply directly below a missing parent, with its thread root present, so they cannot see it.",
+      "impact": "The cutover cannot be finished for a share in which a thread without its beginning has a reply to a reply, which is the usual shape of a finished conversation (question, answer, resolution). The documented way out, --accept-unresolved, is not reachable. Nothing is lost: the state stays delta_imported and a rollback export or detach still works. The only way forward is to change the old share by hand, which the runbook wants kept read-only.",
+      "recommendation": "Use one rule. Compute the unresolved set of a scan with parents_first over all scanned messages and an empty set of known IDs, and use what is left in compare(), unresolved_share_ids() and so in activation_unresolved() and the quarantine. In compare() keep the present order: a message with evidence is matched first, and only one without evidence is excused.",
+      "tradeoffs": "The number to accept grows for such shares, so it equals what import-delta lists. A cutover that is already in parity_ok when the program is updated would, for such a share, not exist, because parity could not pass. Shares with only direct orphans keep their count.",
+      "verification": "Extend an_unresolved_reply_needs_explicit_acceptance_and_is_quarantined with a second reply whose parent is ORPHAN: parity must answer 0 with unresolved_replies 2 and unmatched 0, activate must ask for 2, and both IDs must be in the quarantine. Without the change parity answers 8. Add a case whose thread root alone is missing.",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C27-OPS-002",
+      "title": "An update or snapshot that is cut off leaves a full copy of the messages that nothing removes",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "category": "privacy",
+      "location": "src/self_update.rs:492-575 (take_snapshot), 4042-4074 (remove_old_copies), 4116-4143 (restore_snapshot)",
+      "evidence": "take_snapshot writes the copy to <state>/snapshots/.journal-<schema>-<time>-<id>.sqlite.tmp, renames it, and only then adds it to index.json. The clean-up in the function runs only when it returns an error, not when the process ends. remove_old_copies looks only at entries of index.json with for_update, so it knows neither the hidden partial file nor a renamed file that did not reach the index. restore_snapshot likewise leaves <state>/.journal.restore-<uuid>. A search of src for SNAPSHOT_DIR, 'snapshots', 'journal.restore' and 'sqlite.tmp' found no other code that removes these. remove_unfinished_writes, added for C25-OPS-002, covers only the install folder.",
+      "reproduction": "Traced in the code, not run. 1. Start 'postquay self update' to a release that may change the journal, with a large journal. 2. End it while the journal is copied: Ctrl-C, kill or a power cut. 3. The update is finished at the next start under a new snapshot ID and succeeds. 4. The hidden file of the first attempt is still in <state>/snapshots/ and stays there after every later update.",
+      "root_cause": "The index is the only record of the copies, and it is written last. Nothing compares the folder with it.",
+      "impact": "A plaintext copy of the journal, up to its full size, stays on the disk without the user knowing, also after messages were trimmed or deleted. docs/installation.md says that an update removes the copies it no longer needs, and docs/retention.md names the folder, but the file is hidden and in no list. It is readable only by its owner (0600), it needs an interruption within a short time, and 'uninstall --purge-data' removes it.",
+      "recommendation": "When an update has ended, and with the update lock held, remove from <state>/snapshots/ the files named .journal-*.sqlite.tmp that are older than an hour, and .journal.restore-* from the state folder while no service or rollback runs. For a renamed copy without an entry, write the index entry before the rename, with the clean-up already treating a missing file as removed.",
+      "tradeoffs": "A manual 'self snapshot' does not take the update lock, so an age limit is needed to leave one that is running alone. A folder chosen with --out should not be swept.",
+      "verification": "A unit test beside copies_made_for_updates_do_not_pile_up: put an old hidden partial file, a fresh one and a foreign file into the folder, call the clean-up, and expect only the old partial one to go.",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "An update writes each phase down before it acts, keeps the staged files until the journal says otherwise, and checks signature, size and digest again before use.",
+    "The publication refuses a changed build of a published version and an older release, and its test runs the real script of the workflow.",
+    "Uninstall and clean-up remove only names the program itself uses and leave folders with foreign files alone.",
+    "Import and cutover only read the old share, check every digest before a write and move between states by compare-and-set."
+  ],
+  "coverage": [
+    {
+      "module": "src/backup.rs",
+      "depth": "partial",
+      "note": "All non-test code read; its tests were not read."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "partial",
+      "note": "All non-test code read; of the tests only those near the clean-up of copies and releases."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "partial",
+      "note": "Non-test code read; tests not read."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read, with its unit tests."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "partial",
+      "note": "macOS part and most of the Linux part read; Linux tests not."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "full",
+      "note": "Read."
+    },
+    {
+      "module": "src/legacy/ (mod, protocol, share, writer, adapter, cutover, import, inventory)",
+      "depth": "partial",
+      "note": "Non-test code read. Unit tests not read."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Only the callers of src/legacy, the cutover steps and three tests named by earlier findings."
+    },
+    {
+      "module": ".github/workflows/",
+      "depth": "full",
+      "note": "release.yml and preview.yml."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Scripts, templates, unit, firewall, README and rollback guide."
+    },
+    {
+      "module": "scripts/",
+      "depth": "partial",
+      "note": "release.py, verify.py, host_pilot.py, sprint_workflow.py and sync_agent_skills.py read, apart from about 25 lines near the top of host_pilot.py. Their test_*.py files not read."
+    },
+    {
+      "module": "build.rs, Cargo.toml, deny.toml",
+      "depth": "full",
+      "note": "Read."
+    },
+    {
+      "module": "Cargo.lock",
+      "depth": "skimmed",
+      "note": "Only counted: 377 packages, 376 of them from crates.io and none from another source. Not checked against advisories."
+    },
+    {
+      "module": "web/package-lock.json, web/package.json",
+      "depth": "skimmed",
+      "note": "Every resolved address is on registry.npmjs.org. Not checked against advisories."
+    },
+    {
+      "module": "docs/publishing.md, docs/release/",
+      "depth": "partial",
+      "note": "Read; very long lines of RELEASE_CANDIDATE.md were cut at 900 characters."
+    },
+    {
+      "module": "tests/",
+      "depth": "partial",
+      "note": "tests/test_release.py lines 1-200, and the parts of tests/release.rs, installer.rs, legacy_cutover.rs and legacy_adapter.rs named below. Other test files of the area not read."
+    },
+    {
+      "module": "C26-OPS-001",
+      "depth": "partial",
+      "note": "Cause gone: install.sh removes its temporary program, and both ways to uninstall accept .postquay.tmp. and .postquay.tmp-. The two named tests place such files and require the folder to be gone, so they can fail. Remaining and not reported: activate_release leaves its partial file when the copy fails; a later removal of that version or an uninstall takes it."
+    },
+    {
+      "module": "C26-OPS-002",
+      "depth": "full",
+      "note": "Cause gone: a lower or equal release_seq is refused before anything is copied. The test extracts and runs the script of the workflow for first run, repeat, older, newer and another build, and can fail."
+    },
+    {
+      "module": "C25-OPS-001",
+      "depth": "full",
+      "note": "The file is created with mode 0600 before the journal is copied into it."
+    },
+    {
+      "module": "C25-OPS-002",
+      "depth": "full",
+      "note": "A failed write removes its file, and both ways to uninstall cover the listed names. The tests place such files and can fail. Copies of the journal in the state folder are a separate matter: C27-OPS-002."
+    },
+    {
+      "module": "C23-OPS-001, C23-OPS-002, C22-OPS-001, C21-OPS-001 to 003, C20-OPS-001, C20-OPS-002, C19-OPS-001, C19-OPS-002, C18-OPS-001, C17-OPS-001",
+      "depth": "partial",
+      "note": "The corrected code is present and does what the entry says. Tests not inspected again."
+    },
+    {
+      "module": "C17-OPS-002, OPS4-02",
+      "depth": "partial",
+      "note": "compare and build_export use the same evidence, with trimmed messages compared by what is left."
+    },
+    {
+      "module": "LC22C-02",
+      "depth": "partial",
+      "note": "Incomplete: see C27-OPS-001."
+    },
+    {
+      "module": "LC26C-01, LC25C-01",
+      "depth": "partial",
+      "note": "A share that is missing at the start is tried again every five seconds; the resume event does not touch a cutover. a_share_that_was_missing_at_the_start_is_opened_when_it_comes moves the share away and back and can fail."
+    },
+    {
+      "module": "ARCH25-001, ARCH25-002, ARCH25-003, ARCH26-001, ARCH26-002",
+      "depth": "partial",
+      "note": "Seen from the side of src/legacy and the named tests, which can fail. The limit of eight scans is in the code and, as the entry says, has no test."
+    }
+  ],
+  "checks_run": [
+    "Reading and searching with sed, grep, cat, find and wc in the checkout.",
+    "Counted package sources in Cargo.lock and resolved addresses in web/package-lock.json.",
+    "Parsed this report as JSON and compared its keys and values with schema.json."
+  ],
+  "limitations": [
+    "Nothing was built and no test was run, as the brief requires. Both findings were traced in the code, not reproduced.",
+    "Dependencies were not checked against advisory databases, because the network was not to be used.",
+    "Workflows, systemd, launchd, Caddy and the firewall were judged from their files only.",
+    "review-context/baseline.md and changes.diff were not read, so the review rests on the current code and findings.md."
+  ],
+  "release_blockers": []
+}

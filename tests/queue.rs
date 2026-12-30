@@ -12,15 +12,13 @@ mod support;
 
 use serde_json::{Value, json};
 use std::io::Write;
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
 use support::proxy::DroppingProxy;
-use support::server::{TestServer, post, private_tempdir, wait_until_ready};
+use support::server::{TestServer, invite, post, private_tempdir, wait_until_ready};
 
 const ORG: &str = "33333333-3333-4333-8333-333333333333";
 const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE";
@@ -43,11 +41,6 @@ fn tools_available() -> bool {
 fn private_dir(path: &Path) {
     std::fs::create_dir_all(path).expect("create directory");
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
 }
 
 struct ServiceGuard {
@@ -106,7 +99,7 @@ fn start_daemon(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard { child };
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value = envelope(&output);
@@ -155,8 +148,35 @@ fn session_run_stdin(home: &Path, cwd: &Path, binding: &str, args: &[&str], inpu
         .take()
         .expect("stdin")
         .write_all(input.as_bytes())
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait for session")
+}
+
+struct SessionGuard(Option<Child>);
+
+impl SessionGuard {
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take()
+            && child.try_wait().ok().flatten().is_none()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 fn spawn_session_stdin(
@@ -165,33 +185,40 @@ fn spawn_session_stdin(
     binding: &str,
     args: &[&str],
     input: &str,
-) -> Child {
-    let mut child = command(home)
-        .current_dir(cwd)
-        .args(session_args(binding, args))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn session");
-    child
+) -> SessionGuard {
+    let mut guard = SessionGuard(Some(
+        command(home)
+            .current_dir(cwd)
+            .args(session_args(binding, args))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn session"),
+    ));
+    guard
+        .0
+        .as_mut()
+        .expect("session child")
         .stdin
         .take()
         .expect("stdin")
         .write_all(input.as_bytes())
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
-    child
+    guard
 }
 
-fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-    let token = issuer.browser_token("synthetic-subject", "nonce-queue-admin");
+fn admin_token(server: &TestServer) -> String {
     let (status, body) = post(
         server.address,
         "/v1/auth/exchange",
         &json!({
-            "id_token": token,
-            "flow": "browser",
-            "nonce": "nonce-queue-admin",
+            "invite": invite(server.address, "synthetic-subject", None),
             "device": {"hostname_label": "synthetic-queue-admin", "platform": "linux"},
         }),
         None,
@@ -204,7 +231,7 @@ fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
 }
 
 fn message_count(server: &TestServer, channel_id: &str, message_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM messages WHERE channel_id = ?1 AND message_id = ?2",
@@ -215,7 +242,7 @@ fn message_count(server: &TestServer, channel_id: &str, message_id: &str) -> i64
 }
 
 fn receipt_count(server: &TestServer, operation_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM message_receipts WHERE operation_id = ?1",
@@ -229,7 +256,7 @@ fn wait_for<F>(label: &str, mut ready: F)
 where
     F: FnMut() -> bool,
 {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if ready() {
             return;
@@ -305,7 +332,7 @@ fn question(operation_id: &str, subject: &str, body: &str, allow_queue: bool) ->
 fn kill_during_and_before_a_send() {
     if std::env::var_os(ENV_MARKER).is_none() {
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return;
         }
         let temp = tempfile::tempdir().expect("temp dir");
@@ -355,44 +382,40 @@ fn run_flow() {
     assert!(status.success(), "gnome-keyring-daemon failed to start");
     sleep(Duration::from_millis(500));
 
-    let issuer = TestIssuer::start();
     let server_dir = private_tempdir();
-    let server_port = free_port();
-    let proxy_port = free_port();
-    let proxy_origin = format!("http://127.0.0.1:{proxy_port}");
     let config_path = server_dir.path().join("server.toml");
     std::fs::write(
         &config_path,
         format!(
-            "public_origin = \"{proxy_origin}\"\n\
-             [server]\nlisten = \"127.0.0.1:{server_port}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+            "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             server_dir.path().display(),
-            issuer.issuer(),
-            issuer.issuer()
         ),
     )
     .expect("write server config");
     let mut server = TestServer::start(&config_path, server_dir);
     wait_until_ready(server.address);
-    let proxy = DroppingProxy::start(server.address, proxy_port);
+    let proxy = DroppingProxy::start(server.address, 0);
+    let proxy_origin = format!("http://{}", proxy.address());
+    server.pin_origin_as(&config_path, &proxy_origin);
 
     let home = private_tempdir();
     let mut daemon = start_daemon(home.path());
     let login = run(
         home.path(),
         &[
-            "login",
+            "connect",
+            &format!(
+                "{proxy_origin}/join/{}",
+                invite(server.address, "synthetic-subject", None)
+            ),
             "--profile",
             "eng",
-            "--origin",
-            &proxy_origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     let login_value = envelope(&login);
@@ -408,13 +431,15 @@ fn run_flow() {
     let ops_login = run(
         home.path(),
         &[
-            "login",
+            "connect",
+            &format!(
+                "{proxy_origin}/join/{}",
+                invite(server.address, "synthetic-subject", None)
+            ),
             "--profile",
             "ops",
-            "--origin",
-            &proxy_origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     let ops_value = envelope(&ops_login);
@@ -447,7 +472,7 @@ fn run_flow() {
         home.path(),
         &["channel", "start", "remote", "--profile", "eng"],
     );
-    let token = admin_token(&issuer, &server);
+    let token = admin_token(&server);
     let (status, invitation) = post(
         server.address,
         &format!("/v1/channels/{remote_channel_id}/invitations"),
@@ -457,20 +482,34 @@ fn run_flow() {
     assert_eq!(status, 201, "invitation failed: {invitation}");
     let invite = invitation["invite"].as_str().expect("invite").to_owned();
     // `channel join` is an operator command.
-    let mut join_child = command(home.path())
-        .args(["channel", "join", "--profile", "ops", "--stdin", "--yes"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn join");
-    join_child
+    let mut join_guard = SessionGuard(Some(
+        command(home.path())
+            .args(["channel", "join", "--profile", "ops", "--stdin", "--yes"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn join"),
+    ));
+    join_guard
+        .0
+        .as_mut()
+        .expect("join child")
         .stdin
         .take()
         .expect("join stdin")
         .write_all(format!("{invite}\n").as_bytes())
+        .or_else(|error| match error.kind() {
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write invite");
-    let joined = join_child.wait_with_output().expect("join");
+    let joined = join_guard
+        .0
+        .take()
+        .expect("join child")
+        .wait_with_output()
+        .expect("join");
     let joined_value = envelope(&joined);
     assert!(
         joined.status.success(),
@@ -513,8 +552,7 @@ fn run_flow() {
         receipt_count(&server, &operation_a) == 1
     });
     daemon.kill();
-    let _ = sender.kill();
-    let _ = sender.wait();
+    sender.kill_and_wait();
     daemon = start_daemon(home.path());
     let accepted_a = wait_receipt_state(
         home.path(),
@@ -567,8 +605,7 @@ fn run_flow() {
         assert_eq!(value["data"]["state"].as_str(), Some("queued"));
     }
     {
-        let journal =
-            rusqlite::Connection::open(home.path().join("journal.sqlite")).expect("journal");
+        let journal = support::server::open_db(home.path().join("journal.sqlite"));
         journal
             .execute(
                 "UPDATE outbox SET allow_queue = 0 WHERE operation_id = ?1",
@@ -576,8 +613,13 @@ fn run_flow() {
             )
             .expect("flip consent");
     }
-    assert!(!queue_text(home.path()).contains("Synthetic B"));
-    assert!(!queue_text(home.path()).contains("Synthetic C"));
+    let listed = queue_text(home.path());
+    for shown in [&operation_b, &operation_c] {
+        assert!(listed.contains(&**shown), "{listed}");
+    }
+    for content in ["Synthetic B", "Synthetic C", "Kill before send"] {
+        assert!(!listed.contains(content), "{listed}");
+    }
     daemon.kill();
     server = TestServer::start(&config_path, directory);
     wait_until_ready(server.address);
@@ -655,7 +697,7 @@ fn run_flow() {
     server = TestServer::start(&config_path, directory);
     wait_until_ready(server.address);
     {
-        let database = rusqlite::Connection::open(server.database()).expect("server database");
+        let database = support::server::open_db(server.database());
         database
             .execute(
                 "UPDATE channels SET generation = generation + 1 WHERE channel_id = ?1",
@@ -725,8 +767,7 @@ fn run_flow() {
     );
     assert_eq!(refused.status.code(), Some(4));
     {
-        let journal =
-            rusqlite::Connection::open(home.path().join("journal.sqlite")).expect("journal");
+        let journal = support::server::open_db(home.path().join("journal.sqlite"));
         let rows: i64 = journal
             .query_row(
                 "SELECT count(*) FROM outbox WHERE operation_id = ?1",
@@ -763,8 +804,7 @@ fn run_flow() {
     let value = envelope(&sent);
     assert!(sent.status.success(), "queued send failed: {value}");
     {
-        let journal =
-            rusqlite::Connection::open(home.path().join("journal.sqlite")).expect("journal");
+        let journal = support::server::open_db(home.path().join("journal.sqlite"));
         journal
             .execute(
                 "UPDATE outbox SET expires_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour')
@@ -804,6 +844,8 @@ fn run_flow() {
         resubmit_value["error"]["code"].as_str(),
         Some("queue_expired")
     );
+    // No command sends it any more, so nobody is told to try that again.
+    assert_eq!(resubmit_value["error"]["retryable"], false);
     let _ = device_id;
     daemon.kill();
 }
@@ -819,7 +861,7 @@ fn quarantined_rows_are_listed_discarded_and_refused_for_resubmit() {
     assert!(run(home.path(), &["service", "stop"]).status.success());
     drop(guard);
     let database = home.path().join("journal.sqlite");
-    let connection = rusqlite::Connection::open(&database).expect("journal");
+    let connection = support::server::open_db(&database);
     let channel_id = "00000000-0000-4000-8000-0000000000c1";
     let agent_id = "00000000-0000-4000-8000-0000000000a1";
     let regression = "00000000-0000-4000-8000-0000000000f1";

@@ -23,15 +23,14 @@
 //! token's own expiry closes with 4001 even on a quiet server: that is a quiet
 //! reconnect, and the client refreshes its token before reconnecting.
 
-use crate::server::AppState;
 use crate::server::auth::tokens::{
     ACCESS_TOKEN_PREFIX, hash_secret, is_well_formed, lookup_context,
 };
 use crate::server::context::AuthContext;
-use crate::server::db::open_reader;
 use crate::server::error::AuthError;
 use crate::server::http::error_response;
 use crate::server::sessions::parse_rfc3339_seconds;
+use crate::server::{AppState, AuthRuntime};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseCode, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, State};
@@ -41,11 +40,10 @@ use axum::response::{IntoResponse, Response};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 /// The bounded hint broadcast capacity. A subscriber more than this far behind
 /// is closed instead of being fed stale hints.
@@ -71,6 +69,15 @@ pub const CLOSE_POLICY: u16 = 1008;
 pub const CLOSE_TOKEN_EXPIRED: u16 = 4001;
 /// Close code for a subscriber that fell behind the bounded broadcast.
 pub const CLOSE_LAGGED: u16 = 1013;
+/// Close code when the server itself could not check the caller. The client
+/// reconnects: nothing is known to be wrong with its sign-in.
+pub const CLOSE_UNAVAILABLE: u16 = 1011;
+/// The server stops or restarts; the client connects again.
+pub const CLOSE_RESTART: u16 = 1012;
+
+/// How long one frame may take to leave. A peer that stops reading would
+/// otherwise hold the socket open past its own expiry and every recheck.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One content-free change hint. It is not a durable record and never carries
 /// a message body or subject. `org_id` routes the hint inside the server and is
@@ -81,6 +88,9 @@ pub struct Hint {
     pub head_seq: i64,
     pub generation: i64,
     pub org_id: String,
+    /// Somebody joined or left the channel, so each socket reads again which
+    /// channels it may see. Never serialized into a frame.
+    pub members_changed: bool,
 }
 
 /// One channel in a `ready` frame sent on connect.
@@ -93,29 +103,126 @@ pub struct ReadyChannel {
 /// The process-wide hint broadcaster. It is created once per server and shared
 /// by the writer (which publishes after a commit) and every socket.
 pub struct StreamHub {
-    sender: broadcast::Sender<Hint>,
+    /// One queue per organisation that has a connection open, so a busy one
+    /// cannot push the others behind.
+    senders: Mutex<HashMap<String, broadcast::Sender<Hint>>>,
+    open: Arc<Mutex<HashMap<String, usize>>>,
+    stopping: watch::Sender<bool>,
+}
+
+/// The most one incoming message may hold. Clients send only control frames.
+const MAX_INCOMING: usize = 4 * 1024;
+/// How many live connections one account may hold at once: every computer, key
+/// and browser tab of that person. Each one costs the server memory and work.
+pub const MAX_STREAMS_PER_ACCOUNT: usize = 100;
+
+/// One live connection of an account. It is counted until this is dropped.
+pub struct OpenStream {
+    open: Arc<Mutex<HashMap<String, usize>>>,
+    account_id: String,
+}
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = open.get_mut(&self.account_id) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.account_id);
+            }
+        }
+    }
 }
 
 impl StreamHub {
     pub fn new() -> Self {
-        let (sender, _) = broadcast::channel(HINT_CAPACITY);
-        Self { sender }
+        Self {
+            senders: Mutex::default(),
+            open: Arc::default(),
+            stopping: watch::Sender::new(false),
+        }
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<Hint> {
-        self.sender.subscribe()
+    /// Turns true when the server stops.
+    pub fn stopping(&self) -> watch::Receiver<bool> {
+        self.stopping.subscribe()
+    }
+
+    /// The server stops: every open socket says goodbye and ends.
+    pub fn stop(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    pub fn any_open(&self) -> bool {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        !open.is_empty()
+    }
+
+    /// Count one more live connection, or `None` when the account has too many.
+    pub fn open(&self, account_id: &str) -> Option<OpenStream> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = open.entry(account_id.to_owned()).or_default();
+        if *count >= MAX_STREAMS_PER_ACCOUNT {
+            return None;
+        }
+        *count += 1;
+        Some(OpenStream {
+            open: Arc::clone(&self.open),
+            account_id: account_id.to_owned(),
+        })
+    }
+
+    /// The hints of one organisation from now on.
+    pub fn subscribe(&self, org_id: &str) -> broadcast::Receiver<Hint> {
+        let mut senders = self.senders.lock().unwrap_or_else(PoisonError::into_inner);
+        senders
+            .entry(org_id.to_owned())
+            .or_insert_with(|| broadcast::channel(HINT_CAPACITY).0)
+            .subscribe()
+    }
+
+    /// Hand a hint to the connections of its organisation, if it has any.
+    fn send(&self, hint: Hint) {
+        let mut senders = self.senders.lock().unwrap_or_else(PoisonError::into_inner);
+        let org_id = hint.org_id.clone();
+        if let Some(sender) = senders.get(&org_id)
+            && sender.send(hint).is_err()
+        {
+            senders.remove(&org_id);
+        }
     }
 
     /// Publish one hint after a message transaction committed. When no socket
     /// is subscribed the hint is dropped; the durable feed still advances and a
     /// client that connects later receives `ready`.
     pub fn publish_hint(&self, org_id: &str, channel_id: &str, head_seq: i64, generation: i64) {
-        let _ = self.sender.send(Hint {
+        self.send(Hint {
             channel_id: channel_id.to_owned(),
             head_seq,
             generation,
             org_id: org_id.to_owned(),
+            members_changed: false,
         });
+    }
+
+    /// Publish a hint after a channel gained or lost a member. Without it, an
+    /// open socket would not know about a new channel until its next recheck,
+    /// and the first messages there would arrive half a minute late.
+    pub fn publish_members_changed(&self, connection: &Connection, org_id: &str, channel_id: &str) {
+        let head: rusqlite::Result<(i64, i64)> = connection.query_row(
+            "SELECT head_seq, generation FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        );
+        if let Ok((head_seq, generation)) = head {
+            self.send(Hint {
+                channel_id: channel_id.to_owned(),
+                head_seq,
+                generation,
+                org_id: org_id.to_owned(),
+                members_changed: true,
+            });
+        }
     }
 }
 
@@ -182,6 +289,13 @@ pub enum Recheck {
     Lapsed,
 }
 
+const VISIBLE_CHANNELS_SQL: &str = "SELECT c.channel_id, c.head_seq
+ FROM channel_memberships m
+ CROSS JOIN channels c ON c.channel_id = m.channel_id
+ WHERE m.account_id = ?2 AND m.state = 'active' AND c.org_id = ?1
+ GROUP BY m.channel_id
+ ORDER BY m.channel_id";
+
 /// The caller's visible channels and their current heads. Only active channel
 /// memberships in the pinned organisation are returned.
 pub fn visible_channels(
@@ -189,14 +303,7 @@ pub fn visible_channels(
     context: &AuthContext,
 ) -> Result<Vec<ReadyChannel>, AuthError> {
     let mut statement = connection
-        .prepare(
-            "SELECT c.channel_id, c.head_seq
-             FROM channels c
-             JOIN channel_memberships m ON m.channel_id = c.channel_id
-             WHERE c.org_id = ?1 AND m.account_id = ?2 AND m.state = 'active'
-             GROUP BY c.channel_id
-             ORDER BY c.channel_id",
-        )
+        .prepare(VISIBLE_CHANNELS_SQL)
         .map_err(|_| AuthError::Internal)?;
     let rows = statement
         .query_map(params![context.org.org_id, context.account_id], |row| {
@@ -316,48 +423,6 @@ fn bearer_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
     Some(hash_secret(token))
 }
 
-/// One reader connection reused for a socket's whole lifetime. Opening SQLite
-/// per hint was the cost that made every hint pay a file open on every socket.
-struct SocketReader {
-    database: PathBuf,
-    connection: Option<Connection>,
-}
-
-impl SocketReader {
-    fn new(database: PathBuf) -> Self {
-        Self {
-            database,
-            connection: None,
-        }
-    }
-
-    fn connection(&mut self) -> Result<&Connection, AuthError> {
-        if self.connection.is_none() {
-            self.connection = Some(open_reader(&self.database).map_err(|_| AuthError::Internal)?);
-        }
-        Ok(self.connection.as_ref().expect("connection"))
-    }
-
-    fn state(
-        &mut self,
-        token_hash: &[u8; 32],
-        now: SystemTime,
-        context: &AuthContext,
-    ) -> Result<SocketState, AuthError> {
-        socket_state(self.connection()?, token_hash, now, context)
-    }
-
-    fn recheck(
-        &mut self,
-        token_hash: &[u8; 32],
-        now: SystemTime,
-        context: &AuthContext,
-        channel_id: &str,
-    ) -> Result<Recheck, AuthError> {
-        recheck(self.connection()?, token_hash, now, context, channel_id)
-    }
-}
-
 /// `GET /v1/events` upgrade handler. A non-upgrade request is a 400
 /// `invalid_request`; a missing or invalid token is the tenant 401 produced by
 /// the extractor and middleware before this handler runs.
@@ -381,51 +446,40 @@ pub async fn events(
     let Some(token_hash) = bearer_hash(&headers) else {
         return AuthError::InvalidToken.into_response();
     };
-    let database = runtime.database.clone();
     let hub = state.stream();
-    ws.on_upgrade(move |socket| handle_socket(socket, database, hub, context, token_hash))
+    let Some(open) = hub.open(&context.account_id) else {
+        return AuthError::TooManyAttempts.into_response();
+    };
+    // The body limit of the other routes does not reach an upgraded connection.
+    let ws = ws
+        .max_message_size(MAX_INCOMING)
+        .max_frame_size(MAX_INCOMING);
+    ws.on_upgrade(async move |socket| {
+        handle_socket(socket, runtime, hub, context, token_hash).await;
+        drop(open);
+    })
 }
 
 async fn handle_socket(
     mut socket: WebSocket,
-    database: PathBuf,
+    runtime: Arc<AuthRuntime>,
     hub: Arc<StreamHub>,
     context: AuthContext,
     token_hash: [u8; 32],
 ) {
     // Subscribe before computing `ready`, so a hint published while the read
     // runs is queued rather than lost between the snapshot and the stream.
-    let mut receiver = hub.subscribe();
+    let mut receiver = hub.subscribe(&context.org.org_id);
+    let mut stopping = hub.stopping();
 
-    let mut reader = SocketReader::new(database);
-    let prepared = tokio::task::spawn_blocking({
-        let context = context.clone();
-        move || {
-            let result = reader.state(&token_hash, SystemTime::now(), &context);
-            (reader, result)
-        }
-    })
-    .await;
-
-    let (mut reader, prepared) = match prepared {
-        Ok(value) => value,
-        Err(_) => {
-            let _ = close(&mut socket, CLOSE_POLICY, "stream_unavailable").await;
-            return;
-        }
-    };
+    // A socket borrows a database reader for each check and keeps none, because
+    // it is idle most of the time and there may be many.
+    let prepared = check(&runtime, token_hash, &context).await;
     let channels = match prepared {
         Ok(SocketState::Active(channels)) => channels,
-        Ok(SocketState::TokenExpired) => {
-            let _ = close(&mut socket, CLOSE_TOKEN_EXPIRED, "token_expired").await;
-            return;
-        }
-        Ok(SocketState::Lapsed) => {
-            let _ = close(&mut socket, CLOSE_POLICY, "membership_lapsed").await;
-            return;
-        }
-        Err(_) => {
-            let _ = close(&mut socket, CLOSE_POLICY, "stream_unavailable").await;
+        state => {
+            let (code, reason) = close_reason(&state);
+            let _ = close(&mut socket, code, reason).await;
             return;
         }
     };
@@ -459,7 +513,13 @@ async fn handle_socket(
     reauth.tick().await;
 
     loop {
+        // A stop from before this socket subscribed is seen here.
+        if *stopping.borrow_and_update() {
+            let _ = close(&mut socket, CLOSE_RESTART, "server_stopping").await;
+            break;
+        }
         tokio::select! {
+            _ = stopping.changed() => {}
             // A revoked or expired access token must not keep the socket open
             // on a quiet server, with no hint to trigger a recheck. Expiry is a
             // quiet reconnect; a revocation or lapse is a policy close.
@@ -468,83 +528,63 @@ async fn handle_socket(
                 break;
             }
             _ = reauth.tick() => {
-                let context = context.clone();
-                match tokio::task::spawn_blocking(move || {
-                    let result = reader.state(&token_hash, SystemTime::now(), &context);
-                    (reader, result)
-                })
-                .await
-                {
-                    Ok((returned, Ok(SocketState::Active(channels)))) => {
-                        reader = returned;
-                        visible = channels
-                            .iter()
-                            .map(|channel| channel.channel_id.clone())
-                            .collect();
-                    }
-                    Ok((_, Ok(SocketState::TokenExpired))) => {
-                        let _ = close(&mut socket, CLOSE_TOKEN_EXPIRED, "token_expired").await;
-                        break;
-                    }
-                    Ok((_, Ok(SocketState::Lapsed))) | Ok((_, Err(_))) | Err(_) => {
-                        let _ = close(&mut socket, CLOSE_POLICY, "membership_lapsed").await;
-                        break;
-                    }
+                match refresh(&mut socket, &runtime, token_hash, &context).await {
+                    Some(fresh) => visible = fresh,
+                    None => break,
                 }
             }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        if send(&mut socket, Message::Pong(payload)).await.is_err() {
                             break;
                         }
                     }
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) => break,
+                    Some(Ok(Message::Pong(_))) => {}
+                    // A client has nothing to say here.
+                    Some(Ok(_)) | Some(Err(_)) => break,
                 }
             }
             hint = receiver.recv() => {
                 match hint {
                     Ok(hint) => {
+                        if hint.members_changed && hint.org_id == context.org.org_id {
+                            match refresh(&mut socket, &runtime, token_hash, &context).await {
+                                Some(fresh) => visible = fresh,
+                                None => break,
+                            }
+                        }
                         // Drop another organisation's hint and any channel this
                         // socket does not see before opening or querying a
                         // database connection.
                         if !admits_hint(&hint, &context.org.org_id, &visible) {
                             continue;
                         }
-                        let context = context.clone();
-                        let channel_id = hint.channel_id.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            let result = reader.recheck(
-                                &token_hash,
-                                SystemTime::now(),
-                                &context,
-                                &channel_id,
-                            );
-                            (reader, result)
-                        })
-                        .await
-                        {
-                            Ok((returned, Ok(Recheck::Allowed))) => {
-                                reader = returned;
+                        let checked = {
+                            let context = context.clone();
+                            let channel_id = hint.channel_id.clone();
+                            runtime
+                                .read(move |connection| {
+                                    let now = SystemTime::now();
+                                    recheck(connection, &token_hash, now, &context, &channel_id)
+                                })
+                                .await
+                        };
+                        let (code, reason) = match checked {
+                            Ok(Recheck::Allowed) => {
                                 if send_json(&mut socket, &hint_frame(&hint)).await.is_err() {
                                     break;
                                 }
+                                continue;
                             }
-                            Ok((returned, Ok(Recheck::Skipped))) => {
-                                reader = returned;
-                            }
-                            Ok((_, Ok(Recheck::Expired))) => {
-                                let _ = close(&mut socket, CLOSE_TOKEN_EXPIRED, "token_expired")
-                                    .await;
-                                break;
-                            }
-                            Ok((_, Ok(Recheck::Lapsed))) | Ok((_, Err(_))) | Err(_) => {
-                                let _ = close(&mut socket, CLOSE_POLICY, "membership_lapsed").await;
-                                break;
-                            }
-                        }
+                            Ok(Recheck::Skipped) => continue,
+                            Ok(Recheck::Expired) => (CLOSE_TOKEN_EXPIRED, "token_expired"),
+                            Ok(Recheck::Lapsed) => (CLOSE_POLICY, "membership_lapsed"),
+                            Err(_) => (CLOSE_UNAVAILABLE, "stream_unavailable"),
+                        };
+                        let _ = close(&mut socket, code, reason).await;
+                        break;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         // The subscriber fell behind the bounded broadcast. The
@@ -560,21 +600,74 @@ async fn handle_socket(
     }
 }
 
-async fn send_json(socket: &mut WebSocket, value: &Value) -> Result<(), ()> {
-    socket
-        .send(Message::Text(value.to_string().into()))
+/// Why a socket that may not go on is closed. Only a real loss of access tells
+/// the computer to stop; a fault of the server's own lets it reconnect.
+fn close_reason(state: &Result<SocketState, AuthError>) -> (u16, &'static str) {
+    match state {
+        Ok(SocketState::TokenExpired) => (CLOSE_TOKEN_EXPIRED, "token_expired"),
+        Ok(SocketState::Lapsed) => (CLOSE_POLICY, "membership_lapsed"),
+        Ok(SocketState::Active(_)) | Err(_) => (CLOSE_UNAVAILABLE, "stream_unavailable"),
+    }
+}
+
+async fn check(
+    runtime: &AuthRuntime,
+    token_hash: [u8; 32],
+    context: &AuthContext,
+) -> Result<SocketState, AuthError> {
+    let context = context.clone();
+    runtime
+        .read(move |connection| socket_state(connection, &token_hash, SystemTime::now(), &context))
         .await
-        .map_err(|_| ())
+}
+
+/// Check the socket's authorisation again and read which channels it may see
+/// now. `None` means the socket has been closed.
+async fn refresh(
+    socket: &mut WebSocket,
+    runtime: &AuthRuntime,
+    token_hash: [u8; 32],
+    context: &AuthContext,
+) -> Option<HashSet<String>> {
+    let state = check(runtime, token_hash, context).await;
+    if let Ok(SocketState::Active(channels)) = state {
+        let visible = channels.into_iter().map(|channel| channel.channel_id);
+        return Some(visible.collect());
+    }
+    let (code, reason) = close_reason(&state);
+    let _ = close(socket, code, reason).await;
+    None
+}
+
+async fn send_json(socket: &mut WebSocket, value: &Value) -> Result<(), ()> {
+    send(socket, Message::Text(value.to_string().into())).await
 }
 
 async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) -> Result<(), ()> {
-    socket
-        .send(Message::Close(Some(CloseFrame {
-            code: CloseCode::from(code),
-            reason: reason.into(),
-        })))
-        .await
-        .map_err(|_| ())
+    let frame = CloseFrame {
+        code: CloseCode::from(code),
+        reason: reason.into(),
+    };
+    send(socket, Message::Close(Some(frame))).await
+}
+
+/// Send one frame, or fail once `SEND_TIMEOUT` has passed. The caller drops the
+/// socket on failure.
+async fn send<S>(socket: &mut S, message: Message) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    send_within(socket, message, SEND_TIMEOUT).await
+}
+
+async fn send_within<S>(socket: &mut S, message: Message, limit: Duration) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    match tokio::time::timeout(limit, futures_util::SinkExt::send(socket, message)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
 }
 
 #[cfg(test)]
@@ -711,6 +804,7 @@ mod tests {
             head_seq: 7,
             generation: 2,
             org_id: "00000000-0000-4000-8000-0000000000ff".to_owned(),
+            members_changed: false,
         };
         let frame = hint_frame(&hint);
         let object = frame.as_object().expect("object");
@@ -726,7 +820,8 @@ mod tests {
     #[test]
     fn a_lagging_subscriber_is_lagged_not_buffered() {
         let hub = StreamHub::new();
-        let mut receiver = hub.subscribe();
+        let mut receiver = hub.subscribe("org");
+        let mut other = hub.subscribe("other");
         for seq in 1..=(HINT_CAPACITY as i64 + 2) {
             hub.publish_hint("org", "channel", seq, 1);
         }
@@ -736,6 +831,14 @@ mod tests {
             }
             other => panic!("expected Lagged, got {other:?}"),
         }
+        // Another organisation is not pushed behind by it, and hears its own.
+        assert_eq!(other.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+        hub.publish_hint("other", "channel", 1, 1);
+        assert_eq!(other.try_recv().expect("its own").org_id, "other");
+        // An organisation nobody listens to any more is forgotten.
+        drop(other);
+        hub.publish_hint("other", "channel", 2, 1);
+        assert_eq!(hub.senders.lock().expect("senders").len(), 1);
     }
 
     #[test]
@@ -960,18 +1063,21 @@ mod tests {
                 head_seq: 3,
                 generation: 1,
                 org_id: "org-b".to_owned(),
+                members_changed: false,
             },
             Hint {
                 channel_id: "channel-other".to_owned(),
                 head_seq: 3,
                 generation: 1,
                 org_id: "org-a".to_owned(),
+                members_changed: false,
             },
             Hint {
                 channel_id: "channel-own".to_owned(),
                 head_seq: 3,
                 generation: 1,
                 org_id: "org-a".to_owned(),
+                members_changed: false,
             },
         ];
         let mut db_checks = 0;
@@ -1050,5 +1156,85 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0]["type"].as_str(), Some("ready"));
         assert_eq!(frames[0]["channels"].as_array().expect("channels").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_stops_reading_cannot_hold_a_send_open() {
+        struct Stuck;
+        impl futures_util::Sink<Message> for Stuck {
+            type Error = ();
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), ()>> {
+                std::task::Poll::Pending
+            }
+            fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), ()> {
+                Ok(())
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), ()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), ()>> {
+                std::task::Poll::Pending
+            }
+        }
+        let limit = Duration::from_millis(20);
+        let mut stuck = Stuck;
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_within(&mut stuck, Message::Text("x".into()), limit),
+        );
+        assert_eq!(sent.await, Ok(Err(())));
+    }
+
+    #[test]
+    fn a_fault_of_the_servers_own_never_asks_for_a_new_sign_in() {
+        use crate::client::ws::{StreamFailure, close_failure};
+        let failure = |state| close_failure(Some(close_reason(&state).0)).failure;
+        assert_eq!(failure(Err(AuthError::Internal)), StreamFailure::Transport);
+        let lapsed = failure(Ok(SocketState::Lapsed));
+        assert!(matches!(lapsed, StreamFailure::Auth { .. }));
+        let expired = failure(Ok(SocketState::TokenExpired));
+        assert_eq!(expired, StreamFailure::TokenExpired);
+    }
+
+    #[test]
+    fn one_account_cannot_hold_every_connection() {
+        let hub = StreamHub::new();
+        let mut open: Vec<_> = (0..MAX_STREAMS_PER_ACCOUNT)
+            .map(|_| hub.open("maya").expect("within the limit"))
+            .collect();
+        assert!(hub.open("maya").is_none());
+        assert!(hub.open("sam").is_some(), "others are not affected");
+        open.pop();
+        assert!(hub.open("maya").is_some(), "a closed one makes room");
+    }
+
+    #[test]
+    fn cycle48_visible_channels_uses_active_by_account_index() {
+        let mut connection = Connection::open_in_memory().expect("db");
+        crate::server::migrate::run(&mut connection).expect("migrate");
+        let mut stmt = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {VISIBLE_CHANNELS_SQL}"))
+            .expect("prepare");
+        let plan = stmt
+            .query_map(params!["org-1", "acc-1"], |row| row.get::<_, String>(3))
+            .expect("plan")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("channel_memberships_active_by_account")
+                && !plan.contains("SCAN c")
+                && !plan.contains("SCAN m"),
+            "VISIBLE_CHANNELS_SQL must drive via channel_memberships_active_by_account:\n{plan}"
+        );
     }
 }

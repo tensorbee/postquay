@@ -1,0 +1,471 @@
+{
+ "checks_run": [
+  "Static read-only source, test, script, and CI workflow audit across the repository checkout (no builds, tests, clippy, npm commands, or benchmarks were executed because the sandbox is read-only with no network and shell commands are disallowed in this pass).",
+  "Reviewed cycle-1 verification records in review-context/findings.md, review-context/evidence.md, review-context/baseline.md, review-context/coverage.md, and portions of review-context/changes.diff against the current code."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "CONC-01",
+   "note": "Incomplete fix verified in src/ipc/unix.rs and src/service.rs: whole-message 2s read deadline was added (tested by a_request_sent_byte_by_byte_cannot_hold_up_the_service), but handle_connection (src/service.rs:5652) and response writes still run synchronously on the single daemon thread. Reported as ARCH2-001."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-02",
+   "note": "Primary blocking hash offload fixed (same as LC-004/SYNC-008 via PendingChecksums -> FilePool); RealFs.quarantine remains on daemon thread as metadata rename+dir fsync. New defects found in PendingChecksums (missing deadline and mismatched random request_id on overflow/shutdown), reported as ARCH2-004."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-03",
+   "note": "Incomplete fix verified in src/workers.rs: only DownloadAttachment moved to postquay-downloads-{name}; UploadChunk, CompleteUpload (no overall timeout, server 600s hash), HistoryRetrieve (up to 500 sequential pages), and QueueReconcile still head-of-line block postquay-profile-{name} and its WebSocket keepalives. Reported as ARCH2-002."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-04",
+   "note": "Partially fixed and shutdown rejection challenged: DB reads in purge.rs/retention.rs were moved to spawn_blocking and MAX_STREAMS_PER_ACCOUNT=16 was added, but handle_socket (src/server/stream.rs) ignores shutdown and holds unmanaged SocketReader SQLite connections across writer.shutdown() WAL truncation, four background tasks lack shutdown tracking/cancellation, and src/server/routes/uploads.rs still runs sync statvfs/create_dir_all on Tokio async threads. Reported as ARCH2-003."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-01",
+   "note": "Fixed (replaced by PQ-075): schema 20 expression index + adaptive addressed_from threshold (FEW_MESSAGES=500) in src/messages.rs + FROM_EVENTS in src/snapshot.rs; verified deterministic SQLite step-counting test an_inbox_stays_cheap_in_a_busy_channel."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-02",
+   "note": "Fixed in src/client/http.rs: kept_agent reuses ureq::Agent with a 10s wall-clock idle TTL and clock-rollback reset across both agent() and streaming_agent(); verified test a_connection_is_kept_only_for_a_short_pause."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-03",
+   "note": "Partially fixed (with WT-06): db::Readers connection pooling (up to 8 idle readers) and incremental/per-thread web reads are in place, but /web/api/live (src/server/web/api.rs:1357-1424) still lacks a per-connection visible-channel pre-filter (unlike stream.rs::admits_hint) and wakes every 1s per tab. Reported as ARCH2-006."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-04",
+   "note": "Partially fixed (with PQ-018): hot queries use prepare_cached, running_targets runs once per loop, and LegacyRuntime sleeps IDLE (3600s) when empty, but WakeSupervisor::supervise (src/wake.rs:960-1081) still unconditionally polls every 50 ms (20 wakeups/sec) when idle. Reported as ARCH2-007."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH-01",
+   "note": "Deferred rationale reviewed and accepted for v0.1.0: src/service.rs grew to 29,828 lines and stringly-typed dispatch contributed to ARCH2-005 (legacy_cutover_activate timeout omission), but splitting a working 30k-line module right before v0.1.0 carries disproportionate regression risk and belongs in its own post-release story."
+  },
+  {
+   "depth": "full",
+   "module": "TEST-01",
+   "note": "Partially fixed: scripts/verify.py runs npm test and checks web/dist drift when web/node_modules exists, and review-context/baseline.md records measurements, but scripts/verify.py silently returns 0 when web/node_modules is absent, web/ still has zero automated component/DOM/a11y tests (ARCH2-009), and docs/audit/bench.py is non-reproducible on a clean checkout (ARCH2-008)."
+  },
+  {
+   "depth": "full",
+   "module": "BUILD-01",
+   "note": "Mostly fixed (with OPS-10): release.yml pins actions/images by SHA-256 and Rust to 1.98.1 and gates on preview.yml; RELEASE_DECISION.md and RELEASE_CANDIDATE.md note current schemas (18/20). Residual gaps: preview.yml installs floating stable Rust (diverging from release.yml) and release.yml lacks SOURCE_DATE_EPOCH/path remapping. Reported as ARCH2-009."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-09",
+   "note": "Fixed: src/server/check.rs uses SCHEMA_VERSION (18) and deploy/pilot-check.sh sets EXPECTED_SCHEMA=\"18\" (minor doc nit: usage text on line 28 still prints \"default 7\")."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-10",
+   "note": "Fixed for release.yml pinning and default installer URL (https://tensorbee.github.io/postquay); residual floating stable Rust in preview.yml tracked in ARCH2-009."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-11",
+   "note": "Fixed: src/server/migrate.rs:709-711 validates index events_work_transferred when version >= 18."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-12",
+   "note": "Partial fix and rejection verified in Cargo.toml and Cargo.lock: single tungstenite 0.29.0, single rustls 0.23.49, single ring 0.17.14; keyring selects sync-secret-service (zbus) rather than dbus-secret-service (libdbus-sys); remaining duplicate crypto/rand crates are forced by transitive dependencies (ureq, keyring, ssh-key)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-001",
+   "note": "Fixed: src/server/mod.rs:444 registers Signals::listen() before TcpListener::bind and ready-line output; tests/server.rs::a_signal_right_after_the_ready_line_still_exits_cleanly tests 40 rapid SIGTERM cycles and can fail on regression."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-016",
+   "note": "Fixed: src/ipc/unix.rs loops on READ_SLICE=100ms until full timeout; a_missed_wake_up_does_not_lose_a_complete_message deterministically tests WouldBlock recovery, size limits, and timeout."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-017",
+   "note": "Fixed for bursts of short jobs via src/workers.rs:1138-1140 elapsed-time check and test a_long_run_of_jobs_does_not_delay_change_hints; single long-running jobs remain head-of-line blocking (ARCH2-002)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-018",
+   "note": "Partially fixed: idle wakeups dropped from ~120/s to ~28-29/s; remaining ~20/s from WakeSupervisor tracked in ARCH2-007."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-019",
+   "note": "Fixed: deny.toml defines explicit license policy and vulnerable test-only dependency is removed from Cargo.toml/Cargo.lock."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-021",
+   "note": "Fixed (with PQ-075): schema 20 index and adaptive inbox/snapshot queries; src/release.rs::the_release_script_names_the_current_schema guards scripts/release.py schema sync."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-022",
+   "note": "Fixed: src/workers.rs drains up to MAX_FRAMES_PER_VISIT=256 frames per poll; verified by a_burst_of_change_hints_is_read_at_once."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-023",
+   "note": "Fixed: web/vite.config.ts restricts fontLicence plugin with apply: 'build' so Vitest runs do not rewrite dist assets."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-024",
+   "note": "Fixed: src/client/ws.rs sets POLL_TIMEOUT=1ms, restoring p95 remote send latency in baseline.md."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-038",
+   "note": "Fixed (with PQ-074): src/server/web/passwords.rs moves OwnedSemaphorePermit into spawn_blocking so cancelled HTTP requests cannot bypass the Argon2id concurrency cap."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-039",
+   "note": "Fixed: src/server/limiter.rs adds Limiter::starts() (MAX_STARTS=60), IPv6 /64 masking, and bounded MAX_KEYS=4096 eviction."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-054",
+   "note": "Fixed: src/server/stream.rs bounds WebSocket sends with SEND_TIMEOUT=10s via send_within, tested with a Stuck sink in a_peer_that_stops_reading_cannot_hold_a_send_open."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-056",
+   "note": "Fixed: src/client/http.rs raises cap for list_channels and channel_roster to MAX_PAGE_RESPONSE_BYTES; verified by the_largest_channel_list_and_roster_are_accepted."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-062",
+   "note": "Fixed (with LC-006): src/service.rs:5822 enforces sync_runtime.remote_full and imports_full before dispatching work; start_hydration checks sync_runtime.downloads_full at line 5521 before mark_hydrating or workers.submit."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-074",
+   "note": "Fixed: password concurrency test in src/server/web/passwords.rs uses deterministic channel gating rather than wall-clock timing."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-075",
+   "note": "Fixed: src/messages.rs uses adaptive addressed_from (FEW_MESSAGES=500) and src/snapshot.rs uses FROM_EVENTS; verified by SQLite progress_handler step-counting test an_inbox_stays_cheap_in_a_busy_channel."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-076",
+   "note": "Fixed: src/schema_020.sql adds outbox_by_operation index; verified by an_operation_id_is_checked_without_reading_every_send."
+  },
+  {
+   "depth": "full",
+   "module": "LC-004",
+   "note": "Fixed for offloading hash_file to FilePool, but PendingChecksums introduces missing timeout and mismatched random request_id bugs (ARCH2-004)."
+  },
+  {
+   "depth": "full",
+   "module": "LC-006",
+   "note": "Fixed: bounds are checked before DB state changes or remote job submission in dispatch_async and start_hydration; PendingChecksums overflow reply bug tracked in ARCH2-004."
+  },
+  {
+   "depth": "full",
+   "module": "LC-010",
+   "note": "Fixed: src/service.rs:795 passes MAX_PENDING_ATTACHMENTS directly to resume_uploads, which checks pending_uploads.len() >= limit."
+  },
+  {
+   "depth": "full",
+   "module": "LC-012",
+   "note": "Fixed for draining waiting clients and marking unanswered publishes uncertain on daemon stop (src/service.rs:1344-1406); workers.stop_all() deliberately drops channels without blocking shutdown; PendingChecksums shutdown reply uses wrong request_id (ARCH2-004)."
+  },
+  {
+   "depth": "full",
+   "module": "LC-013",
+   "note": "Replaced by PQ-075 and verified fixed in src/messages.rs and src/snapshot.rs."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-007",
+   "note": "Incomplete (same as CONC-03): downloads split onto dedicated thread, but uploads/complete/retrieve/reconcile still block the profile worker and WebSocket stream (ARCH2-002)."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-008",
+   "note": "Same as LC-004/CONC-02; hash offload verified, follow-up PendingChecksums bugs reported in ARCH2-004."
+  },
+  {
+   "depth": "full",
+   "module": "WT-06",
+   "note": "Partially fixed (with PERF-03): Readers pool and per-account stream cap added; /web/api/live still lacks visible-channel pre-filter (ARCH2-006)."
+  },
+  {
+   "depth": "full",
+   "module": "src/main.rs",
+   "note": "Read in full (54 lines); thin CLI entrypoint delegating to cli::run()."
+  },
+  {
+   "depth": "partial",
+   "module": "src/service.rs",
+   "note": "Read ~11,000 of 29,828 lines covering daemon startup/shutdown, daemon_loop, AcceptLoop, client_read_timeout, request_at_with, PendingRemote/Attach/Upload/Hydration/Wait/Checksums/Ingest/Import/Cutover, handle_connection, dispatch_async, remote_command, legacy/history handlers, and tail unit tests. Remaining middle command helpers and older unit tests skimmed/not read."
+  },
+  {
+   "depth": "partial",
+   "module": "src/workers.rs",
+   "note": "Read lines 1-3200, 3201-4000, 4001-6400, 6779-7578 of 7578 covering WorkerRegistry, WorkerHandle, run_worker, stream loop, publish/reconcile/upload/download/retrieve, and worker unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/ipc/mod.rs & src/ipc/unix.rs",
+   "note": "Read in full (187 + 688 lines); verified framing, timeouts, peer UID checks, fallback socket directories, and unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/file_io.rs",
+   "note": "Read in full (1451 lines); verified FilePool bounds, RealFs operations, and unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/client/mod.rs, src/client/http.rs, src/client/ws.rs",
+   "note": "Read in full (410 + 2092 + 768 lines); verified kept_agent reuse, streaming_agent timeouts, response caps, WebSocket 1ms polling, and unit tests."
+  },
+  {
+   "depth": "partial",
+   "module": "src/messages.rs & src/schema_020.sql",
+   "note": "Read src/schema_020.sql in full and src/messages.rs lines 1-1600, 2401-4500 of 5888 covering inbox/thread/outbox queries, adaptive addressed_from, and step-counting tests."
+  },
+  {
+   "depth": "partial",
+   "module": "src/sync.rs, src/snapshot.rs, src/journal.rs, src/backup.rs",
+   "note": "Read src/sync.rs lines 1-3200 of 4774, src/snapshot.rs lines 1-1200 of 2024, src/journal.rs lines 1-800 of 3782, src/backup.rs lines 1-800 of 4099."
+  },
+  {
+   "depth": "partial",
+   "module": "src/wake.rs & src/legacy/adapter.rs",
+   "note": "Read src/wake.rs lines 1-1300 of 2176 (including WakeSupervisor::supervise) and src/legacy/adapter.rs lines 1-800 of 3064 (including LegacyRuntime::run)."
+  },
+  {
+   "depth": "full",
+   "module": "src/release.rs & build.rs",
+   "note": "Read in full (978 + 10 lines); verified release manifest/trust verification and POSTQUAY_TARGET build script."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/mod.rs, shutdown.rs, db.rs, stream.rs, limiter.rs, auth/",
+   "note": "Read in full (993, 85, 3111, 1229, 202, 183 lines); verified startup, shutdown ordering, Readers pool, Writer thread, WebSocket stream lifecycle, and rate limiter."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/http.rs, routes/*, purge.rs, retention.rs, migrate.rs, check.rs, sync.rs, coordination.rs",
+   "note": "Read all route modules in full (routes/uploads.rs lines 1-800 of 891), http.rs lines 1-1300 of 1872, purge.rs lines 1-800 and 1601-3200, retention.rs lines 1-800 and 2400-4800, migrate.rs lines 1-760, check.rs lines 1-250, sync.rs lines 1-800, coordination.rs lines 1-800."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/web/mod.rs, api.rs, passwords.rs",
+   "note": "Read in full (438 + 1424 + 565 lines); verified SSE live handler, session/CSRF checks, and Argon2id semaphore concurrency bounds."
+  },
+  {
+   "depth": "partial",
+   "module": "web/ (package.json, vite.config.ts, pages/channels.tsx, lib/live.ts, lib/*.test.ts)",
+   "note": "Read package.json, vite.config.ts, channels.tsx, live.ts, threads.test.ts, session.test.ts, and clipboard.test.ts in full; other web pages/components not read."
+  },
+  {
+   "depth": "partial",
+   "module": "tests/ (server.rs, release.rs, service.rs, onboard.rs, web.rs, tui.rs)",
+   "note": "Read tests/server.rs (905 lines), tests/release.rs (1031 lines), tests/onboard.rs (438 lines), and tests/web.rs (688 lines) in full; tests/service.rs (lines 1-600 of 2433) and tests/tui.rs (lines 1-800 of 2239) partially. Remaining ~70 integration test files not read individually."
+  },
+  {
+   "depth": "full",
+   "module": "scripts/verify.py, scripts/release.py, docs/audit/bench.py, deploy/pilot-check.sh, .github/workflows/*, Cargo.toml, deny.toml, docs/release/*",
+   "note": "Read all listed scripts, workflows, manifests, and release records in full; Cargo.lock read across lines 1-800 and 1400-3723 (partial)."
+  }
+ ],
+ "findings": [
+  {
+   "category": "concurrency / architecture",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "In src/service.rs:1431-1474, AcceptLoop only executes listener.accept() and forwards raw Connection handles over mpsc::Sender<Connection> to daemon_loop. In src/service.rs:1221-1335 and src/service.rs:5649-5677, handle_connection calls connection.recv(REQUEST_LIMIT) synchronously on the single daemon thread, and all reply paths call connection.send(...) synchronously on that same thread (with IO_TIMEOUT = 2s read/write timeouts from src/ipc/unix.rs:110-116). The cycle-1 fix for CONC-01 added whole-message deadline enforcement inside src/ipc/unix.rs::read_message (whole = true), capping each stalled read at 2 seconds, but did not move socket I/O off the single daemon loop thread.",
+   "id": "ARCH2-001",
+   "impact": "Any stalled, slow, or misbehaving local client (e.g., an agent subprocess paused by SIGSTOP or failing to half-close its socket, or failing to drain a large response) freezes the entire local service for up to 2 full seconds per connection. Because standard local commands use ANSWER_TIMEOUT = 2s, unrelated concurrent clients (status, inbox, send, TUI snapshot) experience cascading timeouts, and worker event draining, upload polling, hydration polling, and bounded waits stall completely. Repeated connections sustain continuous local DoS.",
+   "location": "src/service.rs:5649-5677 (handle_connection), src/service.rs:1221-1335 (daemon_loop), src/ipc/unix.rs:34-66, 108-121",
+   "recommendation": "Move IPC request reading (connection.recv) off daemon_loop into a small bounded reader thread pool (or per-connection worker pool fed by AcceptLoop with a bounded sync_channel) that delivers already-read (Connection, Result<Vec<u8>, ipc::Error>) pairs to daemon_loop. For responses, either use non-blocking writes with a short write budget or hand response serialization/writes to a bounded writer pool so a stalled reader cannot freeze the daemon thread.",
+   "regression_risk": "low",
+   "reproduction": "1. Start `postquay service start`. 2. Connect a UnixStream to `$POSTQUAY_HOME/service.sock`, write 1 byte without calling shutdown(Write), and sleep 2 seconds (or send a `snapshot` request and stop reading from the socket so the kernel buffer fills). 3. Concurrently run `postquay service status` from another terminal. 4. Observe `daemon_loop` blocked inside `connection.recv` (or `connection.send`) for 2 seconds, causing `service status` to stall ~2s or fail with client timeout.",
+   "root_cause": "CONC-01 was only mitigated by bounding each individual read to a 2s whole-message timeout in src/ipc/unix.rs rather than decoupling blocking IPC socket I/O from the single-threaded daemon_loop.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Single-threaded daemon still performs synchronous IPC read and write on the event loop (CONC-01 incomplete)",
+   "tradeoffs": "Adds a small fixed pool of OS threads (e.g. 4-8) for IPC framing/writes, preserving single-threaded journal ownership in daemon_loop without introducing an async runtime into the client daemon.",
+   "verification": "Add an integration test in tests/service.rs that opens a local Unix socket, sends 1 byte and stalls for 1.5s, and concurrently runs `postquay service status` asserting that `status` completes in <200 ms while the slow peer is still connected."
+  },
+  {
+   "category": "concurrency / performance",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "In src/workers.rs:957-962, WorkerHandle::queue only dispatches WorkerRequest::DownloadAttachment to the dedicated postquay-downloads-{name} thread (`&self.downloads`). Every other WorkerRequest still executes sequentially on postquay-profile-{name} (`&self.sender`), the single blocking thread that also owns the WebSocket hint connection, 20s pings, and 45s dead-socket detection (run_worker, src/workers.rs:1120-1155). Specifically: (1) CompleteUpload calls streaming_agent() (src/client/http.rs:1671-1684) with no overall timeout against a server route that allows up to 600s to hash and rename a 256 MiB file; (2) UploadChunk streams 1 MiB chunks over streaming_agent() against a 120s server route; (3) HistoryRetrieve (src/workers.rs:2401-2510) loops up to MAX_RETRIEVE_PAGES = 500 sequential blocking HTTP calls inside a single run_job() invocation; and (4) QueueReconcile loops sequentially over all queued/uncertain rows (each with receipt lookup, backoff sleeps, and up to 2 reposts) inside one run_job(). PQ-017's elapsed-time check (src/workers.rs:1138-1140) only runs between jobs, not during a single blocking job.",
+   "id": "ARCH2-002",
+   "impact": "A single slow CompleteUpload (>45s on a slow server disk), slow multi-chunk upload link, or multi-page HistoryRetrieve head-of-line blocks every other RPC for that profile (PublishMessage, FetchEvents, Claim, RenewLease, HeartbeatSession, Logout) and starves the WebSocket hint stream past its 45s DEAD_SOCKET deadline, triggering spurious disconnects, reconnect churn, and 75s client timeouts across all channels on the profile.",
+   "location": "src/workers.rs:957-962 (WorkerHandle::queue), src/workers.rs:1120-1155 (run_worker), src/client/http.rs:1671-1684 (complete_upload)",
+   "recommendation": "Route bulk/long-running transfer requests (UploadChunk, CompleteUpload, ReserveUpload, UploadStatus, CancelUpload, and HistoryRetrieve) off postquay-profile-{name} onto a dedicated transfer worker thread (or separate upload and download transfer threads sharing SharedToken and a mutex-guarded or per-thread SessionCache), leaving postquay-profile-{name} dedicated to short control-plane RPCs and the WebSocket hint loop.",
+   "regression_risk": "medium",
+   "reproduction": "1. Start a remote profile with an active WebSocket hint stream. 2. Trigger a CompleteUpload on a server whose `/complete` endpoint takes 50 seconds to hash a 256 MiB upload (or run `history retrieve` across 100+ pages over a high-latency link). 3. While that job runs, issue `agent send` or publish a message from another computer on another channel of the same profile. 4. Observe the send blocking behind CompleteUpload/HistoryRetrieve and no WebSocket hints or pings being processed until the job finishes, followed by a dead-socket disconnect.",
+   "root_cause": "The cycle-1 fix for CONC-03 / SYNC-007 only split DownloadAttachment onto a separate thread, leaving other multi-minute or multi-hundred-request blocking jobs on the profile control/WebSocket thread.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Profile worker thread is still head-of-line blocked by CompleteUpload, UploadChunk, HistoryRetrieve, and QueueReconcile (CONC-03 / SYNC-007 incomplete)",
+   "tradeoffs": "One additional transfer thread per signed-in profile (or sharing the downloads thread for all bulk transfers, though separate upload/download avoids uploads blocking downloads) and thread-safe session cache sharing or per-thread session caching.",
+   "verification": "Extend the src/workers.rs test suite (mirroring downloads_do_not_queue_with_the_other_work_of_a_profile) with gated CompleteUpload and multi-page HistoryRetrieve stubs asserting that a concurrent PublishMessage and incoming WebSocket hint complete without waiting for the blocked upload/retrieve."
+  },
+  {
+   "category": "reliability / concurrency",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "1. In src/server/mod.rs:640-705 (serve_async), SIGTERM triggers state.set_shutting_down(), notify.notify_one() for axum::serve graceful shutdown, readers.close(), and writer.shutdown(remaining) (which executes PRAGMA wal_checkpoint(TRUNCATE)). However, upgraded WebSocket tasks in src/server/stream.rs:463-615 (handle_socket) receive neither AppState nor a shutdown signal and each opens a private SocketReader (open_reader(&database), outside db::Readers). Because hyper/axum graceful shutdown does not close already-upgraded WebSockets and state (holding StreamHub's broadcast sender) stays alive until serve_async returns, open WebSocket tasks stay alive holding SQLite read connections while writer.shutdown() attempts WAL truncation, and clients receive no Close frame on shutdown. 2. Four background tasks spawned in src/server/mod.rs:515-635 (purge::worker, retention::worker, retention::policy_scheduler, hourly upload sweep) are never tracked or signaled on shutdown, open raw unmanaged open_reader(&database) connections (purge.rs:2481, 2504; retention.rs:2560, 2576, 4128) outside db::Readers, and can execute spawn_blocking DB reads or filesystem deletions concurrently with readers.close() and writer.shutdown(). Moreover, dropping the Tokio runtime at the end of serve_result waits indefinitely for any running spawn_blocking task without honoring config.shutdown_timeout. 3. src/server/routes/uploads.rs still runs synchronous filesystem syscalls directly on Tokio async worker threads: uploads::headroom(&data_dir) (statvfs) at line 54 and uploads::prepare_channel_dirs(&data_dir, &status.channel_id) (create_dir_all + set_permissions) at lines 152 and 297.",
+   "id": "ARCH2-003",
+   "impact": "On graceful server shutdown (deploy, upgrade, backup), open WebSocket clients are abruptly reset instead of receiving Close(1001), unmanaged SQLite reader connections from active WebSockets and background workers can block PRAGMA wal_checkpoint(TRUNCATE) leaving dirty WAL sidecars, in-flight blocking sweep/purge/trim work can exceed shutdown_timeout and trigger systemd SIGKILL, and slow filesystems stall Tokio async workers on upload routes.",
+   "location": "src/server/mod.rs:515-705 (serve_async), src/server/stream.rs:437-615 (events, handle_socket), src/server/purge.rs:2480-2510, src/server/retention.rs:2560-2585, 4125-4210, src/server/routes/uploads.rs:54, 152, 297",
+   "recommendation": "Create a shared shutdown watch channel in serve_async: (1) select on it inside handle_socket to send WebSocket Close(1001, \"going_away\") and drop SocketReader promptly before readers.close()/writer.shutdown(); (2) pass it to purge::worker, retention::worker, retention::policy_scheduler, and the upload sweep task, track their JoinHandles, and await them within config.shutdown_timeout; (3) route background DB reads through db::Readers instead of raw open_reader; (4) move uploads::headroom and uploads::prepare_channel_dirs in src/server/routes/uploads.rs into tokio::task::spawn_blocking.",
+   "regression_risk": "low",
+   "reproduction": "1. Start `postquay serve` and open a client WebSocket to `GET /v1/events`. 2. Trigger a write so WAL frames exist, then send SIGTERM to `postquay serve`. 3. Observe that handle_socket never exits during axum graceful shutdown, holds its private SQLite connection open across readers.close() and writer.shutdown(), sends no Close frame, and competes with PRAGMA wal_checkpoint(TRUNCATE). Similarly, trigger a purge/trim file-deletion batch during shutdown and observe untracked background tasks continuing past shutdown initiation.",
+   "root_cause": "The cycle-1 rejection of CONC-04's shutdown-tracking portion assumed Tokio runtime drop + stopping the writer last is sufficient, overlooking upgraded WebSockets holding unmanaged SQLite readers outside db::Readers and untracked background tasks running across WAL checkpointing.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Server shutdown does not close upgraded WebSockets or stop background tasks before WAL truncation (CONC-04 rejection flawed; sync FS I/O remains in upload routes)",
+   "tradeoffs": "Requires passing a lightweight watch::Receiver<bool> (or checking AppState::readiness + Notify) to stream and background workers; adds minimal complexity while making shutdown deterministic and bounded.",
+   "verification": "Add an integration test in tests/server.rs that connects an authenticated WebSocket to /v1/events, writes an event, sends SIGTERM, and asserts that (a) the client receives a WebSocket Close frame cleanly before process exit, (b) the server exits 0 within shutdown_timeout, and (c) server.sqlite3-wal is truncated/removed cleanly."
+  },
+  {
+   "category": "correctness / resource lifecycle",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/service.rs:4951-4986, struct PendingChecksums stores only `value`, `connection`, `waiting`, and `done` \u2014 omitting both `request_id` and `deadline`. When pending_checksums overflows (`pending_checksums.len() >= MAX_PENDING_ATTACHMENTS`, src/service.rs:1244-1255) or when the daemon stops while checksums are pending (src/service.rs:1383-1387), daemon_loop constructs `failure(domain::request_id(), ...)` with a newly generated random UUID instead of the caller's request_id. The client's validate_response (src/service.rs:2772-2777) strictly checks `object[\"request_id\"] == expected_id` and fails with `ServiceError::Protocol(\"response request ID mismatch\")`. Additionally, unlike PendingRemote, PendingAttach, PendingHydration, PendingWait, PendingImport, and PendingCutover, PendingChecksums has no deadline check in daemon_loop (src/service.rs:1203-1219), so a stalled hash_file job (e.g. hung mount or permanently saturated FilePool) pins a Connection and one of the 16 slots indefinitely.",
+   "id": "ARCH2-004",
+   "impact": "Clients invoking `agent attachment` or `agent resolve --evidence` during backpressure or daemon shutdown fail with non-retryable `protocol_error` instead of retryable `service_busy` / `service_unavailable`. Stalled filesystem reads can permanently leak pending_checksums slots and open IPC socket descriptors.",
+   "location": "src/service.rs:1203-1219, 1244-1255, 1383-1387, 4951-4986 (PendingChecksums, daemon_loop)",
+   "recommendation": "Add `request_id: String` (from the already-validated request_id in dispatch_async) and `deadline: Instant` (e.g. `Instant::now() + WORKER_RESULT_TIMEOUT`) to PendingChecksums. Use `checksums.request_id` for overflow, timeout, and shutdown failure envelopes, and evict timed-out entries in daemon_loop.",
+   "regression_risk": "low",
+   "reproduction": "1. Block FilePool with a slow hash_file stub and send an `agent attachment` or `agent resolve --evidence` request over IPC. 2. Either submit 16 more requests to hit MAX_PENDING_ATTACHMENTS or send `service stop` while the checksum is pending. 3. Observe the daemon returning a response envelope whose `request_id` is a random UUID that does not match the client's request_id, causing request_at_with -> validate_response to fail with `protocol_error` (\"response request ID mismatch\"). 4. Leave a single hash_file blocked past 80s and observe the PendingChecksums entry never expiring.",
+   "root_cause": "PendingChecksums was introduced in cycle 1 (fix for LC-004 / CONC-02) without carrying request_id or a timeout deadline like the other pending queues in daemon_loop.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "PendingChecksums lacks a timeout/deadline and replies with a random mismatched request_id on overflow or shutdown (LC-004 regression)",
+   "tradeoffs": "Trivial struct field additions; fully aligns PendingChecksums with PendingAttach and PendingHydration contracts.",
+   "verification": "Add daemon unit tests in src/service.rs covering (1) PendingChecksums overflow returning service_busy with the caller's exact request_id, (2) daemon stop while a checksum is pending returning service_unavailable with the caller's exact request_id, and (3) a stalled hash_file expiring after deadline and releasing the slot."
+  },
+  {
+   "category": "correctness / CLI contract",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/service.rs:6880-6947, the `legacy_cutover_activate` handler spawns a `postquay-legacy-cutover-scan` worker thread running `legacy::import::scan_share(&share_root)` (which reads and hashes every manifest and attachment in the legacy share) and returns `DispatchResult::DeferredCutover` with `deadline: Instant::now() + IMPORT_TIMEOUT` (75s). Every other deferred legacy command (`legacy_import`, `legacy_cutover_plan`, `legacy_cutover_freeze`, `legacy_cutover_import_delta`, `legacy_cutover_parity`, `legacy_cutover_rollback_export`) is explicitly listed in `client_read_timeout` (src/service.rs:2727-2733) to receive `ipc::DEFERRED_READ_TIMEOUT` (80s). However, `\"legacy_cutover_activate\"` is absent from `client_read_timeout`, so `service::legacy_cutover_activate` (src/service.rs:2127-2136) falls into `_ => ipc::ANSWER_TIMEOUT` (2 seconds).",
+   "id": "ARCH2-005",
+   "impact": "On any legacy share whose verification scan takes more than 2 seconds (e.g., realistic multi-hundred-MB history or network-mounted SMB/NFS share), `postquay legacy cutover activate` times out on the CLI after 2 seconds while the daemon continues scanning and irreversibly activates cutover (retiring the legacy attachment) in the background without returning the activation report.",
+   "location": "src/service.rs:2678-2735 (client_read_timeout), src/service.rs:6880-6947 (dispatch_async)",
+   "recommendation": "Add `\"legacy_cutover_activate\"` to the `ipc::DEFERRED_READ_TIMEOUT` match arm in `client_read_timeout`, and add a unit test verifying that every deferred command (including all legacy cutover steps) maps to `ipc::DEFERRED_READ_TIMEOUT`.",
+   "regression_risk": "low",
+   "reproduction": "1. Prepare an attached legacy channel in `parity_ok` state backed by a share large enough (or throttled) that `scan_share` exceeds 2 seconds. 2. Run `postquay legacy cutover activate --channel NAME --json`. 3. Observe the CLI failing after 2s with `ClientTimeout(\"legacy_cutover_activate\")` while the daemon subsequently completes `cutover::activate` and transitions the cutover state to `active`.",
+   "root_cause": "`legacy_cutover_activate` was omitted when maintaining the hardcoded string list in `client_read_timeout` (an error mode amplified by ARCH-01's stringly-typed command dispatch).",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "legacy_cutover_activate is omitted from client_read_timeout, causing 2s CLI timeouts while cutover activates in the background",
+   "tradeoffs": "None; aligns activate with all five sibling deferred cutover commands and IMPORT_TIMEOUT (75s).",
+   "verification": "Add a unit test in src/service.rs asserting `client_read_timeout(\"legacy_cutover_activate\") == ipc::DEFERRED_READ_TIMEOUT` alongside all other deferred commands."
+  },
+  {
+   "category": "performance / scalability",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/server/web/api.rs:1357-1424 (`live`, `still_visible`), every org-wide `Hint` received on the broadcast channel where `hint.org_id == live.session.context.org.org_id` unconditionally calls `still_visible(&live, Some(channel_id))` -> `runtime.read(...)` -> `spawn_blocking` executing both `sessions::lookup_hash` and `membership::channel_detail`. Unlike `/v1/events` (`src/server/stream.rs:547-554`, `admits_hint`), which maintains an in-memory `visible: HashSet<String>` (refreshed only on `hint.members_changed` or `REAUTH_INTERVAL = 60s`) to drop non-member channel hints with zero DB work, `/web/api/live` has no visible-channel pre-filter. In addition, line 1371 wakes every open SSE stream once per 1 second (`tokio::time::timeout(Duration::from_secs(1), live.receiver.recv())`) purely to poll `state.readiness()` instead of awaiting a shutdown notification. Meanwhile, `web/src/pages/channels.tsx:166` also polls `GET /web/api/channels` every 10 seconds while on the Channels page and triggers both `follow()` and `detail.reload()` on each live channel event.",
+   "id": "ARCH2-006",
+   "impact": "In an organisation with multiple channels and concurrent browser tabs (up to 16 per account), every message in any private channel fans out SQLite `spawn_blocking` queries across every open browser tab in the entire organisation \u2014 even tabs viewing unrelated pages or belonging to non-members of that channel. Under burst traffic, concurrent `spawn_blocking` DB queries exceed `IDLE_READERS = 8` (src/server/db.rs:212) and force repeated fresh SQLite connection opens, while idle tabs generate N timer wakeups/sec on the server.",
+   "location": "src/server/web/api.rs:1357-1424 (live, still_visible), web/src/pages/channels.tsx:160-170",
+   "recommendation": "Mirror `src/server/stream.rs`'s `visible: HashSet<String>` pre-filter inside `Live` (populated when the SSE stream opens, refreshed on `hint.members_changed` and `REAUTH_INTERVAL`, and checked before calling `still_visible`), and replace the 1-second readiness timeout loop with `tokio::select!` against a shared shutdown `watch::Receiver<bool>` (shared with ARCH2-003).",
+   "regression_risk": "low",
+   "reproduction": "1. Open 20 browser sessions across an organisation with 10 private channels. 2. Publish 10 messages/sec to a private channel with only 2 members. 3. Observe all 20 `/web/api/live` handlers waking on every broadcast hint and running 200 `spawn_blocking` DB queries/sec (180 of them wasted membership denials for non-members), plus 20 1-second readiness timer wakeups/sec even when completely idle.",
+   "root_cause": "The cycle-1 fix for PERF-03 / WT-06 pooled SQLite reader connections and capped streams per account, but did not port `stream.rs::admits_hint`'s in-memory visibility pre-filter or event-driven shutdown wakeup to `/web/api/live`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Web SSE /web/api/live lacks a visible-channel pre-filter and wakes every 1s per tab, fanning out SQLite reads across all org browser tabs (PERF-03 / WT-06 incomplete)",
+   "tradeoffs": "Small per-tab memory overhead for a HashSet of visible channel IDs (identical to `/v1/events`); membership revocation still takes effect immediately on `hint.members_changed` and `still_visible` recheck.",
+   "verification": "Add a unit test in `src/server/web/api.rs` (mirroring `stream::tests::a_foreign_hint_is_dropped_before_any_database_work`) proving that a hint for a channel outside the session's visible set triggers zero database reads, and an integration test confirming that joining a new channel (`members_changed = true`) refreshes visibility immediately."
+  },
+  {
+   "category": "performance / resource efficiency",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/wake.rs:953-1081 (`WakeSupervisor::supervise`), the supervisor loop unconditionally blocks on `incoming.recv_timeout(SUPERVISOR_POLL)` (50 ms = 20 wakeups/sec) even when `running.is_empty()` and `pending.is_empty()` (zero running wake children and zero configured wake bindings). In cycle 1, LegacyRuntime (src/legacy/adapter.rs:444) was fixed to sleep `IDLE` (3600s) when `adapters.is_empty()`, cutting idle daemon wakeups from ~120/s to 28-29/s in review-context/baseline.md, but WakeSupervisor was missed and now accounts for ~20 of the remaining ~28 idle wakeups/sec.",
+   "id": "ARCH2-007",
+   "impact": "Every running local Postquay daemon wakes 20 times per second unnecessarily on the WakeSupervisor thread even when host wake automation is completely unused, increasing idle CPU wakeups and laptop battery drain by ~70% over the 100ms daemon_loop baseline.",
+   "location": "src/wake.rs:953-965, 1076-1081 (supervise, SUPERVISOR_POLL)",
+   "recommendation": "Unify `incoming` (LaunchRequest) and `controls` (Cancel) into a single `SupervisorMsg` enum over one bounded channel (which also eliminates the separate sequence-ordering machinery between two channels). When `running.is_empty()`, wait indefinitely on `commands.recv()` (0 wakeups/sec) and only use `recv_timeout(SUPERVISOR_POLL)` while at least one child process is active.",
+   "regression_risk": "low",
+   "reproduction": "1. Start `postquay service start` with a fresh empty home (zero channels, zero wake bindings). 2. Sample voluntary context switches per thread via `/proc/<pid>/task/*/status` over 10 seconds. 3. Observe the WakeSupervisor thread waking ~20 times/second continuously while `running` is empty.",
+   "root_cause": "WakeSupervisor polls two separate mpsc channels on a fixed 50 ms `SUPERVISOR_POLL` interval unconditionally instead of sleeping until a command arrives when no child processes are running.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "WakeSupervisor unconditionally polls every 50 ms when idle, causing ~20 of the daemon's ~28 idle wakeups/sec (PERF-04 / PQ-018 incomplete)",
+   "tradeoffs": "Slightly simpler implementation once unified onto one channel; shutdown wakes immediately by dropping the sender or sending Shutdown.",
+   "verification": "Run `docs/audit/bench.py` (once fixed via ARCH2-008) or a unit test checking WakeSupervisor thread wakeups when idle, verifying idle daemon wakeups drop from ~28-29/s to ~10/s (daemon_loop only)."
+  },
+  {
+   "category": "testing / performance benchmarking",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "`docs/audit/bench.py` (the sole performance benchmark referenced by `review-context/baseline.md` and `TEST-01`) has three concrete reproducibility defects: (1) line 36 runs `s.run('run', 'python3', '/tmp/sess.py', ...)`, referencing an external `/tmp/sess.py` file that is neither committed to the repository nor generated by `bench.py`; (2) line 5 hardcodes `ROOT = '/ram/bench'` and deletes/recreates it unconditionally instead of using a portable temp directory or CLI argument; (3) lines 11-23 (`proc(pid)`) iterate `os.listdir(f'/proc/{pid}/task')` and open each task's `status` without catching `FileNotFoundError`/`ProcessLookupError` when transient threads exit mid-read \u2014 and summing surviving threads' voluntary context switches produces negative/impossible deltas whenever a thread exits between samples (explicitly noted in `review-context/baseline.md:27` as having broken server wakeup measurements).",
+   "id": "ARCH2-008",
+   "impact": "Performance measurements in `review-context/baseline.md` cannot be reproduced from a clean repository checkout by CI or contributors, and server wakeup measurements crash or yield bogus numbers under transient `spawn_blocking` thread churn.",
+   "location": "docs/audit/bench.py:5, 11-23, 36",
+   "recommendation": "Generate the session driver script inline inside a `tempfile.TemporaryDirectory()` (removing the missing `/tmp/sess.py` and hardcoded `/ram/bench` dependencies, with an optional `--root` flag for ramdisk runs), guard `proc(pid)` against `FileNotFoundError`/`ProcessLookupError`, and measure process-level wakeup/CPU metrics safely (or document per-thread delta filtering by TID intersection).",
+   "regression_risk": "low",
+   "reproduction": "1. From a clean checkout without `/tmp/sess.py` or `/ram`, run `python3 docs/audit/bench.py`. 2. Fails immediately on `/ram/bench` creation or at line 36 when `python3 /tmp/sess.py` exits with \"No such file or directory\". 3. On a server spawning short-lived `spawn_blocking` threads, `proc(pid)` either raises `FileNotFoundError` or returns negative wakeup deltas.",
+   "root_cause": "`docs/audit/bench.py` was committed directly from an ad-hoc container session without bundling its session helper or hardening `/proc` task sampling.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Checked-in benchmark docs/audit/bench.py is non-reproducible (missing /tmp/sess.py, hardcoded /ram/bench, uncaught /proc thread-exit race)",
+   "tradeoffs": "Zero production impact; makes performance regressions reproducibly verifiable from any Linux checkout.",
+   "verification": "Run `python3 docs/audit/bench.py` on a clean Linux checkout with no pre-created `/ram` or `/tmp/sess.py` and confirm it completes end-to-end with valid non-negative metrics."
+  },
+  {
+   "category": "build / CI / testing",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "1. `.github/workflows/preview.yml:22` and `:60` install floating unpinned `stable` Rust (`rustup toolchain install stable`), while `.github/workflows/release.yml:10` builds shipped binaries with pinned `RUST_VERSION: '1.98.1'`. Because `release.yml` calls `preview.yml` as its `check` gate, the test/Clippy gate and the release binary build can execute on different Rust compiler versions, and future Clippy lints in `stable` can break tag releases. 2. `.github/workflows/release.yml` does not pass `--remap-path-prefix` or `SOURCE_DATE_EPOCH` to `cargo build --release`, leaving runner-specific build paths in compiled panic metadata/binaries across build hosts even though `scripts/release.py` normalizes tarball metadata. 3. `scripts/verify.py:24-26` returns `0` silently (`if not (WEB / \"node_modules\").is_dir(): return 0`) whenever `web/node_modules` is absent, bypassing both `npm test` and the `web/dist` drift check without even printing a warning. 4. `web/package.json` contains only Vitest with 3 pure-function unit test files (`threads.test.ts`, `session.test.ts`, `clipboard.test.ts`) and zero automated React component or DOM/accessibility tests; WCAG 2.2 AA verification relies solely on manual Chrome runs.",
+   "id": "ARCH2-009",
+   "impact": "Tag releases can be tested on a different Rust toolchain than the one building release binaries or fail unexpectedly on upstream Clippy updates; contributors running `scripts/verify.py` on a fresh checkout can silently skip web tests and `web/dist` drift detection; web UI/accessibility regressions are not caught automatically in CI.",
+   "location": ".github/workflows/preview.yml:22, 60, .github/workflows/release.yml:10, 49, 77, scripts/verify.py:21-38, web/package.json",
+   "recommendation": "Pin the Rust toolchain once in `rust-toolchain.toml` (shared by `preview.yml`, `release.yml`, and local dev), add `--remap-path-prefix` (and `SOURCE_DATE_EPOCH`) to `release.yml` builds, make `scripts/verify.py` emit an explicit warning or fail unless `--skip-web` is passed when `web/node_modules` is missing, and add a lightweight automated component/a11y smoke test suite to `web/` CI.",
+   "regression_risk": "low",
+   "reproduction": "1. Inspect `.github/workflows/preview.yml` lines 22 & 60 (`stable`) vs `.github/workflows/release.yml` line 10 (`1.98.1`). 2. On a clean checkout without `web/node_modules`, edit `web/src/pages/channels.tsx` without rebuilding `web/dist` and run `python3 scripts/verify.py`: it silently skips web checks and exits 0.",
+   "root_cause": "`preview.yml` was not aligned to `release.yml`'s pinned toolchain during OPS-10/BUILD-01 fixes, and `verify.py` treats missing `web/node_modules` as a silent pass rather than an explicit skip/failure.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "preview.yml uses floating stable Rust (diverging from release.yml 1.98.1), scripts/verify.py silently skips web checks without node_modules, and web UI lacks automated component/a11y tests (BUILD-01 / TEST-01 residual)",
+   "tradeoffs": "Pinning a single `rust-toolchain.toml` requires explicit intentional bumps on Rust upgrades, which is desirable for reproducible releases and stable `-D warnings` Clippy gates.",
+   "verification": "Verify `preview.yml` and `release.yml` resolve the identical pinned `rustc --version`; verify `scripts/verify.py` fails (or loudly warns under an explicit opt-out flag) when `web/node_modules` is absent; verify `npm test` runs automated component/a11y checks in CI."
+  }
+ ],
+ "limitations": [
+  "Read-only static audit without shell execution or network access: no Cargo build, cargo test, cargo clippy, cargo audit/deny, npm test, Playwright/Chrome browser run, or docs/audit/bench.py execution was performed. Runtime measurements cited come from review-context/baseline.md and review-context/evidence.md.",
+  "Because src/service.rs is 29,828 lines and there are ~77 integration test files in tests/, middle command-handler helpers in src/service.rs and most feature-specific integration test files outside server.rs, release.rs, service.rs, onboard.rs, web.rs, and tui.rs were not read line-by-line.",
+  "Windows platform code paths were not audited (explicitly unsupported in this release per docs/release/RELEASE_DECISION.md).",
+  "Live infrastructure (DigitalOcean Droplet, Caddy TLS, live coding-host CLIs, and native macOS CI) remains unverified externally as documented in docs/release/RELEASE_DECISION.md."
+ ],
+ "release_blockers": [
+  "ARCH2-001 (P1): Move blocking IPC socket reads/writes off the single-threaded local daemon_loop so a stalled local peer cannot freeze the daemon for 2s per connection (CONC-01 incomplete).",
+  "ARCH2-002 (P1): Move blocking CompleteUpload, UploadChunk, HistoryRetrieve, and QueueReconcile off the per-profile control/WebSocket worker thread so large uploads or thread retrievals do not stall RPCs and starve WebSocket keepalives (CONC-03 / SYNC-007 incomplete).",
+  "ARCH2-003 (P1): Signal upgraded WebSockets (src/server/stream.rs) and background tasks (purge, retention, policy_scheduler, upload sweep) on server shutdown and await them before readers.close() and writer.shutdown() WAL truncation; offload sync FS calls in src/server/routes/uploads.rs (CONC-04).",
+  "External conditional release gates already documented in docs/release/RELEASE_DECISION.md remain open (native macOS CI job, production Ed25519 key ceremony and stable HTTPS URL, live DigitalOcean and coding-host pilots)."
+ ],
+ "strengths": [
+  "Substantial cycle-1 performance and reliability wins verified in code: schema-20 adaptive inbox queries (PQ-075, verified with SQLite VM step counting) and outbox_by_operation index (PQ-076), HTTP keep-alive connection reuse with clock-rollback safety (PERF-02), WebSocket burst draining up to 256 frames (PQ-022) and 1ms polling (PQ-024), bounded server reader pooling (db::Readers) and per-account stream caps (MAX_STREAMS_PER_ACCOUNT = 16), and clean SIGTERM signal registration before readiness (PQ-001) backed by a 40-iteration stress test.",
+  "Strong concurrency and security hygiene on several hardened surfaces: deterministic channel-gated Argon2id concurrency control (PQ-038 / PQ-074), IPv6 /64 rate-limiting with bounded key eviction (PQ-039), bounded WebSocket send timeouts with Stuck-sink unit test (PQ-054), strict capacity gating before remote job submission or hydrating state mutation (PQ-062 / LC-006), and clean single-writer SQLite discipline with dedicated FilePool isolation.",
+  "Release verification and supply-chain discipline improved meaningfully: release.yml pins actions, container images, and Rust 1.98.1 by SHA-256 and gates tag builds on preview.yml; src/release.rs enforces Ed25519 sshsig verification with monotonic key rotation and keeps scripts/release.py synced to journal::SCHEMA_VERSION via unit test; deny.toml enforces license policy.",
+  "High-quality Rust unit and integration tests with real PTY rendering (tests/tui.rs), real disposable Secret Service onboarding/attachment flows (tests/onboard.rs), HTTP/CSRF/CSP contract tests (tests/web.rs), and deterministic fault-injection stubs in src/workers.rs and src/file_io.rs."
+ ],
+ "summary": "Cycle-2 specialist audit (pass 8-architecture-performance-tests) verified all 40 earlier findings in our area and reviewed the architecture, performance, concurrency, testing, and build/packaging surface afresh. Most cycle-1 fixes are solid \u2014 notably adaptive schema-20 inbox queries (PQ-075), HTTP keep-alive reuse (PERF-02), WebSocket burst draining and 1ms polling (PQ-022/PQ-024), early SIGTERM registration (PQ-001), Argon2id semaphore ownership (PQ-038), rate-limiter IPv6/start caps (PQ-039), WebSocket send timeouts (PQ-054), capacity pre-checks (PQ-062/LC-006), and release workflow pinning (OPS-10). However, 9 concrete defects remain (3 P1, 5 P2, 1 P3): three P1 concurrency/architecture gaps where cycle-1 fixes were incomplete or wrongly rejected \u2014 synchronous IPC I/O still blocking the single daemon thread (ARCH2-001 / CONC-01), CompleteUpload/UploadChunk/HistoryRetrieve/QueueReconcile still head-of-line blocking the profile WebSocket/RPC worker thread (ARCH2-002 / CONC-03), and server shutdown failing to close upgraded WebSockets (holding unmanaged SQLite WAL readers) or track/cancel background tasks before WAL truncation alongside sync FS I/O in upload routes (ARCH2-003 / CONC-04). Five P2 defects were also confirmed: PendingChecksums missing a deadline and returning a mismatched random request_id on overflow/shutdown (ARCH2-004), legacy_cutover_activate omitted from client_read_timeout (ARCH2-005), /web/api/live SSE lacking a visible-channel pre-filter and polling readiness every 1s per tab (ARCH2-006 / PERF-03), WakeSupervisor polling every 50 ms when idle for ~20 of the ~28 idle wakeups/sec (ARCH2-007 / PERF-04), and a non-reproducible docs/audit/bench.py referencing missing /tmp/sess.py (ARCH2-008). One P3 residual covers floating stable Rust in preview.yml, silent web-check skipping in scripts/verify.py, and lack of automated web component/a11y tests (ARCH2-009)."
+}

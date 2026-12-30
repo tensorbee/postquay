@@ -326,7 +326,7 @@ Remove eligible cached bodies and unused files on this device only, keeping dura
 
 **Acceptance**  Trim offline and restart. Another device retains history. Normal sync respects eviction. Explicit retrieval succeeds only while remote data exists.
 
-**Evidence**  Local schema 13 adds `messages.remote_seq`, `messages.evicted_at`, `messages.eviction_reason`, `channels.retention_revision` and `local_trims`; there is no server migration. Whole-thread eviction clears `subject`, `body` and `manifest_digest` into content-free placeholder rows that keep IDs, kind, timestamps, attribution and thread links, deletes the thread's attachment rows and schedules cache and quarantine file removal on the file pool after the row transaction commits; attachment-only eviction resets a row to `remote` with no cache path. The engine excludes local-only, purged and revoked channels, spool files, queued/uncertain/held work and verified evidence cited by a local resolution or `work_transferred` event (`handover_evidence`). `history apply --preview` consumes one 15-minute in-memory ticket, recomputes eligibility at the recorded cutoff and high-water mark, refuses `stale_preview` (exit 6) on a missing, expired or changed ticket, applies one thread per short transaction and reports counts, cache bytes remaining, SQLite free pages and WAL bytes only. Catch-up and snapshot repair preserve placeholders (`INSERT OR IGNORE`) and only fill a missing `remote_seq`; pages update `channels.retention_revision`; the startup sweep removes leftover unreferenced cache files. Explicit `history retrieve` uses the optional `thread_id` filter on the existing events route, rehydrates one thread in one transaction with attachments as `remote`, answers `already_present` for a thread that was never evicted, and maps an absent or retired thread to 410 `content_unavailable` (exit 3). `tests/local_trim.rs` proves an offline apply and restart, cleared content, deleted files, preserved events/cursor, a second home untouched, the startup sweep, attachment-only reset, a readable new reply, the local/purged/revoked refusals and a stale ticket. `tests/sync.rs` proves a snapshot repair never re-downloads an evicted body and an online retrieval rehydrates one thread, refuses an absent thread with `content_unavailable` and reports `already_present`; `tests/server_retention.rs` proves the events `thread_id` filter and its 410; `tests/service.rs` proves the `history_apply`/`history_retrieve` IPC names, exits and content-free envelopes; `tests/cli.rs` proves the exact spellings; `src/tui.rs` and `tests/tui.rs` prove `F` previews and applies without rendering content. Native macOS and Windows acceptance is deferred to F-065.
+**Evidence**  Local schema 13 adds `messages.remote_seq`, `messages.evicted_at`, `messages.eviction_reason`, `channels.retention_revision` and `local_trims`; there is no server migration. Whole-thread eviction clears `subject`, `body` and `manifest_digest` into content-free placeholder rows that keep IDs, kind, timestamps, attribution and thread links, deletes the thread's attachment rows and schedules cache and quarantine file removal on the file pool after the row transaction commits; attachment-only eviction resets a row to `remote` with no cache path. The engine excludes local-only, purged and revoked channels, spool files, queued/uncertain/held work and verified evidence cited by a `work_transferred` event, or on an attached legacy share by a resolution (`handover_evidence`). `history apply --preview` consumes one 15-minute in-memory ticket, recomputes eligibility at the recorded cutoff and high-water mark, refuses `stale_preview` (exit 6) on a missing, expired or changed ticket, applies one thread per short transaction and reports counts, cache bytes remaining, SQLite free pages and WAL bytes only. Catch-up and snapshot repair preserve placeholders (`INSERT OR IGNORE`) and only fill a missing `remote_seq`; pages update `channels.retention_revision`; the startup sweep removes leftover unreferenced cache files. Explicit `history retrieve` uses the optional `thread_id` filter on the existing events route, rehydrates one thread in one transaction with attachments as `remote`, answers `already_present` for a thread that was never evicted, and maps an absent or retired thread to 410 `content_unavailable` (exit 3). `tests/local_trim.rs` proves an offline apply and restart, cleared content, deleted files, preserved events/cursor, a second home untouched, the startup sweep, attachment-only reset, a readable new reply, the local/purged/revoked refusals and a stale ticket. `tests/sync.rs` proves a snapshot repair never re-downloads an evicted body and an online retrieval rehydrates one thread, refuses an absent thread with `content_unavailable` and reports `already_present`; `tests/server_retention.rs` proves the events `thread_id` filter and its 410; `tests/service.rs` proves the `history_apply`/`history_retrieve` IPC names, exits and content-free envelopes; `tests/cli.rs` proves the exact spellings; `src/tui.rs` and `tests/tui.rs` prove `F` previews and applies without rendering content. Native macOS and Windows acceptance is deferred to F-065.
 
 ### F-046, Authorised server history trim
 
@@ -418,7 +418,7 @@ Freeze old writers, capture a delta, compare parity and export new events for a 
 
 **Acceptance**  Recover from a failure between freeze and activation. Quarantine unrepresentable events and document the operator decision before any real cutover.
 
-**Evidence**  Local schema 19 adds `legacy_cutovers` and `legacy_quarantine` plus the partial unique index `legacy_cutover_one_open`; server 001-015 and local 001-018 stay byte-identical (S10-R1), and a failed 19 leaves 18 intact (`tests/journal_schema.rs`). `src/legacy/cutover.rs` owns the persisted state machine `planned -> frozen -> delta_imported -> parity_ok -> active`, plus `rolled_back`, with every transition one durable compare-and-set; `src/service.rs` runs the read-only share scan and the export write off the service thread, keeps the short journal transition on it and reconciles every non-terminal cutover at daemon start (frozen writer for `planned`/`frozen`/`delta_imported`/`parity_ok`, retired attachment for `active`). Freeze stops only this device's adapter, marks pending publications `held` and records the watermark; it never locks or writes a peer role or the share, and `status` reports whether the peer's `.lock` exists as an operator check. `import-delta` reuses F-055's bounded, idempotent import and CASes to `delta_imported` only on a complete run; `parity` compares counts, ordered IDs, per-message legacy manifest digests, the attachment subset digest, attachment digests and unresolved-thread IDs digests, never a body, and leaves the state unchanged on `legacy_parity_failed` (exit 8). `rollback-export --out DIR` writes a legacy-layout bundle (`channel.json`, role directories with `state.json`, message directories with verified manifests and `quarantine.json`) to an empty directory that is never the share, inside it or containing it, CASes to `rolled_back`, sets the attachment `idle` and returns held publications to `pending`; claims, handovers, coordinator changes, membership and every non-`message_published` event are quarantined by ID and reason only. `tests/legacy_cutover.rs` proves plan idempotence, freeze holding a publication and stopping the writer, delta import, equal and mismatched parity, activation, rollback from an active state, detach closing a planned and a non-terminal cutover, the bundle layout and manifest verification, the non-empty and inside-share refusals and a crash between freeze and activation resumed by the next command, with the share's entry set, sizes, modes and mtimes identical before and after every Postquay step (S10-R3). `tests/exit_s10.rs` is Linux-only with no skip path and proves the whole demonstration (replay twice, freeze, delta import, parity, rollback to a bundle, unchanged share) under 120 s without a server, Secret Service or OIDC issuer. `tests/local_trim.rs` proves a repeat delta import honours a local retirement without restoring content. Native Linux strict Clippy is clean; Windows x64 and macOS ARM64 cross Clippy need C cross-compilers this host does not provide, and native acceptance on both is deferred to F-065.
+**Evidence**  Local schema 19 adds `legacy_cutovers` and `legacy_quarantine` plus the partial unique index `legacy_cutover_one_open`; server 001-015 and local 001-018 stay byte-identical (S10-R1), and a failed 19 leaves 18 intact (`tests/journal_schema.rs`). `src/legacy/cutover.rs` owns the persisted state machine `planned -> frozen -> delta_imported -> parity_ok -> active`, plus `rolled_back`, with every transition one durable compare-and-set; `src/service.rs` runs the read-only share scan and the export write off the service thread, keeps the short journal transition on it and reconciles every non-terminal cutover at daemon start (running writer for `planned`, frozen for `frozen`/`delta_imported`/`parity_ok`, retired attachment for `active`). Freeze stops only this device's adapter, marks pending publications `held` and records the watermark; it never locks or writes a peer role or the share, and `status` reports whether the peer's `.lock` exists as an operator check. `import-delta` reuses F-055's bounded, idempotent import and CASes to `delta_imported` only on a complete run; `parity` compares counts, ordered IDs, per-message legacy manifest digests, the attachment subset digest, attachment digests and unresolved-thread IDs digests, never a body, and leaves the state unchanged on `legacy_parity_failed` (exit 8). `rollback-export --out DIR` writes a legacy-layout bundle (`channel.json`, role directories with `state.json`, message directories with verified manifests and `quarantine.json`) to an empty directory that is never the share, inside it or containing it, CASes to `rolled_back`, sets the attachment `idle` and returns held publications to `pending`; claims, handovers, coordinator changes, membership and every non-`message_published` event are quarantined by ID and reason only. `tests/legacy_cutover.rs` proves plan idempotence, freeze holding a publication and stopping the writer, delta import, equal and mismatched parity, activation, rollback from an active state, detach closing a planned and a non-terminal cutover, the bundle layout and manifest verification, the non-empty and inside-share refusals and a crash between freeze and activation resumed by the next command, with the share's entry set, sizes, modes and mtimes identical before and after every Postquay step (S10-R3). `tests/exit_s10.rs` is Linux-only with no skip path and proves the whole demonstration (replay twice, freeze, delta import, parity, rollback to a bundle, unchanged share) under 120 s without a server, Secret Service or OIDC issuer. `tests/local_trim.rs` proves a repeat delta import honours a local retirement without restoring content. Native Linux strict Clippy is clean; Windows x64 and macOS ARM64 cross Clippy need C cross-compilers this host does not provide, and native acceptance on both is deferred to F-065.
 
 ## S11, Cross-platform production readiness
 
@@ -477,3 +477,121 @@ Consolidate support matrix, residual risks, upgrade notes, migration gate and re
 **Acceptance**  Reproduce a fresh deployment, two-machine handover and retention recovery from the guide. Record release decision separately from shipping.
 
 **Evidence (F-060)**  `docs/guide/index.html` is one self-contained offline HTML file with inline CSS, a skip link, semantic headings, a table of contents and a print stylesheet; it has no script, no remote font, image or stylesheet, no `@import`, no `url(http...)` and no Windows command. It covers the support matrix, local and DigitalOcean server setup, OIDC, backup/restore and the restore drill, server upgrades and rollback, the POSIX installer and its download-inspect-verify trust boundary, the per-user layout, PATH, `--version`, `doctor` and uninstall, Linux systemd and macOS launchd login startup, sign-in, channel create/join/invite/bind, the live terminal and demo with `--plain`, `--no-color`, `--no-alt-screen` and `NO_COLOR`, the 64×20 floor, the 60×16 mutation gate, the full key reference and typed phrases, stale and partial states, the terminal's non-actions, approved sessions and the agent contract, project-local skills for Codex, Claude Code, Antigravity, OpenCode and OMP, wake configuration and safety, a worked ask/answer/handover example, client updates and rollback, the S10-O1 legacy caveat with inventory/import/adapter/cutover/rollback, troubleshooting and exit codes, and the release status and gaps. `tests/guide.rs` extracts every `postquay` command from `<code class="cmd">` and `<pre class="cmd">` blocks, parses `postquay --help` into literal verb paths and flags, and fails on any unknown verb or flag; it also asserts no `<script>`, no external `href`/`src`/`url(http...)`/`@import`/`@font-face`/`<img>`, no Windows command term, the one S11-O1 Windows statement, the required verb coverage, and POSIX `sh` syntax for the installer snippets. `docs/release/RELEASE_CANDIDATE.md` records the support matrix (Linux x86-64 passed locally; Linux arm64 and macOS pending F-065 CI; Windows deferred by S11-O1), residual risks, upgrade notes, the migration gate (server 015 and local 19 unchanged, no F-060 migration), the `docs/installation.md` § Release evidence checklist per target with exact commands and latest local results, the evidence table and every external gap with its owner (S5-O1, S9-O1, S10-O1, S11-O3, S11-O4, S11-O1). `docs/release/RELEASE_DECISION.md` records S11-R10 as `decision: conditional`, `shipping:false`, `tag:none`, `publish:none`, `deploy:none`, version `0.1.0`, kept separate from shipping. The guide reproduction ran on Linux: `tests/release_reproduction.rs` starts one real `postquay serve` on loopback and one real `postquay service start` in disposable directories, creates and binds a local channel, starts and stops it, and passes `doctor --json` at schema 19 in 0.72 s; `tests/exit_s09.rs` runs the two-home ask/answer/consented handover in 6.28 s; `tests/exit_s08.rs` runs retention recovery with the returning laptop, exported deletion log and restored backup in 4.75 s. All three fit the 120 s budget (S9-R7) and stop every daemon with a drop guard. `tests/exit_s11.rs` (83.13 s) proves the Linux one-command install, verified update, queue and stopped-channel preservation, interrupted-update recovery, rollback, tampered/expired refusal, rerun and uninstall. `tests/installer.rs` (15), `tests/self_update.rs` (8), `tests/doctor.rs` (7), `tests/release.rs` (14) and `tests/journal_schema.rs` (5) pass. Native Linux strict Clippy and both cross-Clippy targets (`x86_64-pc-windows-gnu` and `aarch64-apple-darwin`) are clean. No server or local migration is added (S11-R2), no real release host, URL, key, credential, identity provider, Desktop share, legacy share or coding host is used (S11-O3, S9-O1, S10-O1), and no environment-gated production hook is added (R1).
+
+## S12, Links, keys and the web app
+
+### F-066, Invite links and keys replace OpenID
+
+Issue sign-ins from the server itself: single-use invite links for people, fixed keys for scripts, and `postquay server` commands to manage both. Remove OpenID. Follow the [design](17-keys-and-web-app.md).
+
+**Acceptance**  Two people opening the same link cannot both use it. Revoking a key or removing a person ends open connections and stops tokens at once. An existing database migrates with accounts, memberships and message authorship unchanged. An OpenID configuration is refused with an explanation. Codes and keys stay out of logs.
+
+### F-067, Passkeys and approval of deletions
+
+Add passkeys for the web app, and require a person's approval for archive, purge, history trimming and standing retention policies.
+
+**Acceptance**  An approval works once, for the exact action and person it was given to, and expires. A stolen computer credential can neither approve a deletion nor add a passkey. An operator can approve on the server without a browser.
+
+### F-068, One-command setup for people and folders
+
+Add `postquay connect`, `here`, `run` and `web`, and a server that starts without a configuration file.
+
+**Acceptance**  Two people on separate computers go from a link to an exchanged message with `connect`, `here` and `run`. Every question has a usable suggestion. An agent in a session cannot run these commands.
+
+### F-069, Server web app
+
+Serve setup, people, computers, settings, channels and live messages from the `postquay` program, with the built files committed.
+
+**Acceptance**  Set up a server in a real browser with a passkey. A new message appears without a reload. Message text containing HTML is shown literally under a strict content security policy. An administrator cannot read a private channel they do not belong to. The committed build matches its source in CI.
+
+## S13, Local task memory and recovery
+
+### F-070, Durable local task journal
+
+Resolve project and session from the binding and persist task events, brief state and idempotency receipt together in the existing journal. Follow [the design](18-task-memory-and-reviews.md#local-task-memory).
+
+**Acceptance**  Upgrade a disposable previous-schema home with existing data intact. Kill the daemon after acknowledgement and recover the task. Interrupt an in-flight write and check for atomic rollback. Replay the same operation and compare receipts, then refuse a changed payload and unrelated binding.
+
+### F-071, Resume and parallel worktree progress
+
+Add explicit task selection, attributed worktree progress and resume that checks saved references against Git. Keep stale brief proposals available for resolution. Follow [the design](18-task-memory-and-reviews.md#local-task-memory).
+
+**Acceptance**  Use two bound worktrees and agents to append to one task. Verify attribution, moved HEAD, a dirty checkout, missing references and stale brief edits. Exercise new task and resume with a keyboard, a compact terminal and no profile. State which check needs to run again.
+
+### F-072, Incremental capture and Claude Code–Codex recovery
+
+Add opt-in task capture for verified Claude Code and Codex lifecycle boundaries. Make manual save and resume discoverable with automation disabled. Follow [the design](18-task-memory-and-reviews.md#capture-and-local-controls).
+
+**Acceptance**  Record a decision and progress, kill the agent and daemon before exit hooks, and resume in the other harness. Record versions and captured versus unverified progress. Repeat with manual save and resume, pause, and a bounded capture that excludes transcripts and file contents.
+
+### F-073, Local controls, private preferences and recovery runbook
+
+Add local-user preferences and task controls, including previewed deletion, capture settings and recovery guidance in both HTML guides. Follow [the design](18-task-memory-and-reviews.md#capture-and-local-controls).
+
+**Acceptance**  Inspect, edit, pin and delete a preference. Preview, cancel and confirm task deletion. Check redaction, restore a disposable local backup and show stale, missing and removed records. Walk from a fresh local setup through recovery using the HTML instructions.
+
+## S14, Opt-in cross-machine task memory
+
+### F-074, Authorised task publication and remote event storage
+
+Add a human-approved share preview and remote task event storage with server-derived author, order, receipt and advertised capability. Follow [the design](18-task-memory-and-reviews.md#shared-memory).
+
+**Acceptance**  Share selected records into an authorised channel. Compare task ID and attributed versions on two devices. Deny an unrelated binding, non-member and viewer below the history boundary, including through summaries. Keep private drafts and preferences out of the queue. Exercise mixed-version messaging.
+
+### F-075, Offline replay, sync state and concurrent edits
+
+Make the write and queue intent atomic and expose clear sync, conflict and hold states on both devices. Follow [the design](18-task-memory-and-reviews.md#shared-memory).
+
+**Acceptance**  Drop the response after server commit and verify replay settles the original operation after restart. Resume with the origin offline. Append concurrently and preserve both updates. Conflict on brief edits and resolve explicitly. Exercise archive, generation change, revocation and stale restore with queued updates.
+
+### F-076, Retention, deletion and backup for shared memory
+
+Apply revision-bound cleanup previews and existing deletion evidence to shared memory and update the HTML guides. Follow [the design](18-task-memory-and-reviews.md#shared-memory).
+
+**Acceptance**  Exercise active-task protection, stale previews, device-only eviction, retirement and purge. Restore a stale backup and prove retired content stays unavailable after replay. Show unconfirmed offline devices and follow the documented restore path.
+
+## S15, Seven-harness rollout
+
+### F-077, Grok Build, Antigravity, OpenCode, Pi and Oh My Pi adapters
+
+Extend project-scoped discovery and the common resume and append contract to the five additional harnesses. Keep Pi distinct from Oh My Pi. Follow [the design](18-task-memory-and-reviews.md#host-integration).
+
+**Acceptance**  For each installed version prove discovery, authorised save and resume and cross-project refusal. Test startup and capture independently and record manual fallback. Reuse verified OpenCode and Oh My Pi roots. Record per-host and OS gaps.
+
+### F-078, Optional local MCP bridge
+
+Route typed MCP requests from configured local hosts through the same scoped daemon operations. Provide opt-in setup, a connection check and a CLI fallback. Follow [the design](18-task-memory-and-reviews.md#host-integration).
+
+**Acceptance**  Compare read and append via CLI and MCP. Deny an unknown or unbound session and a child without its expected session. Disable the bridge and exercise the normal CLI path.
+
+### F-079, Seven-host pilot and operator guide
+
+Run the seven-harness pilot and add a versioned compatibility matrix and tested setup and troubleshooting to both HTML guides. Follow [the design](18-task-memory-and-reviews.md#host-integration).
+
+**Acceptance**  Record each harness result, one-machine parallel work, abrupt local recovery and cross-device recovery with an offline origin. Verify manual fallback and the sync states. Separate synthetic and controlled host evidence and list every untested host and OS.
+
+## S16, Revision-linked review requests
+
+### F-080, Request a review of a fixed Git revision
+
+Request one review for a previewed repository, full base and head, scope and authorised reviewer, with optional task and check references. Follow [the design](18-task-memory-and-reviews.md#review-target-and-passes).
+
+**Acceptance**  Exercise local and shared review requests and replay one operation without duplicating its inbox thread. Move the branch and prove the target is fixed. Block a verdict when a commit is unavailable. Change a local working-tree diff and verify the old target is stale.
+
+### F-081, Findings, verdicts and re-review
+
+Create immutable targets on numbered passes, preserve attributed findings and require a new verdict on the active revision. Follow [the design](18-task-memory-and-reviews.md#review-target-and-passes).
+
+**Acceptance**  Record changes requested at A, propose a fix at B and open the next pass. Verify or reopen a carried finding. Preserve a late verdict on A. Reject a stale concurrent re-review and refuse clean when required evidence or findings remain unresolved.
+
+### F-082, Review queue and evidence export
+
+Show shared review status on the web and local or shared status in the TUI and CLI. Export one chosen pass explicitly as Markdown and update the HTML instructions. Follow [the design](18-task-memory-and-reviews.md#review-queue-and-operator-guidance).
+
+**Acceptance**  Verify each status, reason and exact target in keyboard-only use, compact terminal and narrow browser. Refresh and replay without duplicating rows. Compare export, thread and queue targets, and redact unavailable linked evidence.
+
+### F-083, Local and cross-machine review pilot
+
+Run the revision-linked exit scenario locally and across devices. Include OpenCode, Pi and Oh My Pi as reviewer targets and validate both HTML guides. Follow [the design](18-task-memory-and-reviews.md#review-queue-and-operator-guidance).
+
+**Acceptance**  Record harness versions, revisions, checks and verdicts. Exercise unavailable commit, changed local diff, lost acknowledgement and revoked reviewer access. Compare queue, thread, export and audit history and list unverified hosts and OSes.

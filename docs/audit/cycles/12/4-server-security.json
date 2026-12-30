@@ -1,0 +1,452 @@
+{
+ "summary": "Two findings, no release blocker. One deletion gap: files of messages that were already deleted stay on disk while a channel is archived, if the trim was cut short or its files were left to the sweep. One incomplete documentation fix (4SS11-005). The other earlier fixes in this area that I traced are present in the code. Everything here comes from reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "4SS12-001",
+   "title": "Files of deleted messages stay on the server when the channel is archived before the file sweep reaches them",
+   "category": "data deletion / privacy",
+   "location": "src/server/uploads.rs sweep_plan (blob candidates, `WHERE c.state = 'open'`); src/server/retention.rs retire_batch (phase check, fail_trim_job), delete_trim_files and trim_files_done (deferred files); src/server/lifecycle.rs archive (no check for a running trim)",
+   "evidence": "A trim removes message rows in batches of 50 threads (TRIM_BATCH_THREADS) and deletes their files only afterwards, in `reclaiming`. Two paths leave files to the hourly sweep: (a) retire_batch finds that the channel is no longer open and calls fail_trim_job with resume phase `retiring`, so the files of threads retired in earlier batches are never reclaimed by the job; each later wake resumes in `retiring` and fails the same way; (b) delete_trim_files defers every file while a backup lease exists, trim_files_done expires the upload, and the job completes, leaving the file to the sweep. sweep_plan selects blobs only of channels with state 'open'. lifecycle::archive does not look at trim_jobs. remove_unrecorded_blobs does not help, because the `blobs` row still exists. In path (a) the uploads row also keeps the file name and checksum, because the statement in sweep_plan that clears them only touches expired uploads, and backup.rs referenced_blobs still copies the file into every new backup, because that uploads row names it.",
+   "reproduction": "By reading, not run. (a) Start a server trim of more than 50 threads with attachments; have an administrator archive the channel after the first batch and before the last. The job fails with reason channel_not_open. Leave the channel archived. (b) Start a backup, run a trim to completion while its lease is held, then archive the channel before the lease ends and the next hourly sweep runs. In both cases the messages are gone, but files/<channel>/<blob> stays for as long as the channel is archived.",
+   "root_cause": "The sweep treats every unreferenced file of an archived channel as frozen state, although a file whose message was retired can never be used again.",
+   "impact": "Attachment content that an administrator deleted, and that members are told is deleted, stays on the server's disk with no time limit, in path (a) also with its name and in new backups. It cannot be downloaded through the server. It goes away only if the channel is restored or purged, and automatic purge is off. The timing is narrow: a trim still running, or a backup lease of at most six hours plus one sweep interval.",
+   "recommendation": "In sweep_plan also select blobs of archived channels when no attachment refers to them and either no upload names them any more or the message of the upload that names them is in message_retirements. Keep the open-only rule for completed uploads whose message was not retired, and leave channels in `purging` to the purge.",
+   "tradeoffs": "The sweep then changes files of an archived channel, but only those of messages that were already deleted. Refusing to archive during a trim would be simpler but does not cover the deferred files.",
+   "verification": "A sweep test with an archived channel and three old blobs: one of a retired message with a completed upload, one deferred by a trim (upload expired, blob_id NULL), one of a completed upload without retirement. The first two files must go and the first upload must lose its name and checksum; the third must stay. The test fails on the current code.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "4SS12-002",
+   "title": "The server document still lists routes that do not exist and a sign-in check that was removed (4SS11-005 is incomplete)",
+   "category": "documentation of the security contract",
+   "location": "docs/digitalocean.md:27, 159, 162, 163, 164 and 165; docs/implementation-notes.md:418",
+   "evidence": "The route table in docs/digitalocean.md names POST /v1/messages/{id}/claims, POST /v1/channels/{id}/transition-preview and POST /v1/transitions. The route table in src/server/http.rs has /v1/channels/{channel_id}/messages/{message_id}/claim, /v1/channels/{channel_id}/transitions/preview and /v1/channels/{channel_id}/transitions. Line 27 still lists /v1/auth/config, which is not in http.rs. Lines 164 and 165 say that the archive/restore/purge preview needs a sign-in inside the last ten minutes (`reauth_required`) and that the actions need a freshly authenticated grant; implementation-notes.md:418 says the same of the commands. No code under src/server produces reauth_required or tests the age of a sign-in on these routes: the guard is now the approval in the web app (approvals::require), as docs/removal.md says. Other rows of the same table are current, and the /changes row is marked as not implemented, so a reader takes these for current too.",
+   "reproduction": "Compare the paths in docs/digitalocean.md with the `path:` entries in src/server/http.rs, and search src/server for reauth_required.",
+   "root_cause": "The table mixes the first proposal with rows that were updated later. The fix of 4SS11-005 did not cover this file's remaining rows.",
+   "impact": "Somebody who writes a client or judges the server's protection from this file gets a 404, or counts on a check that is not there. No access is gained.",
+   "recommendation": "Correct the three paths, drop /v1/auth/config, and replace the ten-minute rule by the approval. A small check that every /v1 path in the current documents exists in the route table would keep this from coming back.",
+   "tradeoffs": "None for the text. The check needs an exception for the history in docs/sprints and docs/hld.",
+   "verification": "Search the document again for the four paths and for reauth_required on lines about archive, restore and purge.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Authorisation is read again inside the writer transaction, so a change that waited its turn cannot use a right that was lost.",
+  "Downloads, sockets and the browser feed check the session, device, membership and channel again while they are open.",
+  "Purge treats what it cannot see as an error, checks for zero rows and files, and keeps retirement records until the tombstone is written.",
+  "An upload completion cannot leave a file behind a finished purge: the purge removes both channel folders, so the rename fails.",
+  "Restore revokes links, sessions, tickets and approvals and pauses deletion policies; what comes back is stated in the runbooks."
+ ],
+ "coverage": [
+  {
+   "module": "PQ-012",
+   "depth": "full",
+   "note": "Seen in the current code: retirements_feed reports complete_through_revision no higher than the published revision. The test was located by name, not read."
+  },
+  {
+   "module": "PQ-013",
+   "depth": "full",
+   "note": "Seen in the current code: retirement records are kept until the transaction that writes the tombstone. Test read: it checks this at every step, so it can fail."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "full",
+   "note": "Seen in the current code: the download recheck looks up the browser session hash. The test was located by name, not read."
+  },
+  {
+   "module": "PQ-025",
+   "depth": "full",
+   "note": "Seen in the current code: all candidates are counted; only a settled entry is refunded. Test read: it tries both orders and can fail."
+  },
+  {
+   "module": "PQ-026",
+   "depth": "full",
+   "note": "Seen in the current code: unless_absent and count_files treat an unreadable folder as an error."
+  },
+  {
+   "module": "PQ-027",
+   "depth": "full",
+   "note": "Seen in the current code: the session is looked up again in the writer transaction and challenges are deleted on reset."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "full",
+   "note": "Seen in the current code: rename and assign read the administrator role inside the transaction; assign read in full. The test was located by name, not read."
+  },
+  {
+   "module": "PQ-029",
+   "depth": "full",
+   "note": "Seen in the current code: an early end is announced and a resumed job takes the current revision."
+  },
+  {
+   "module": "PQ-030",
+   "depth": "full",
+   "note": "Seen in the current code: every record is checked before the first deletes anything; merge_deletions refuses another owner. The test was located by name, not read."
+  },
+  {
+   "module": "PQ-031",
+   "depth": "full",
+   "note": "Seen in the current code: the approved end date is the one used."
+  },
+  {
+   "module": "PQ-032",
+   "depth": "full",
+   "note": "Seen in the current code: restore revokes invitations and invites, consumes tickets and previews and deletes approvals. The test was located by name, not read."
+  },
+  {
+   "module": "PQ-033",
+   "depth": "full",
+   "note": "Seen in the current code: the page holds the token of its own sign-in and refuses to act after a change. The Chrome check was not repeated."
+  },
+  {
+   "module": "PQ-034",
+   "depth": "full",
+   "note": "Seen in the current code: active membership rows come first. Test not read."
+  },
+  {
+   "module": "PQ-035",
+   "depth": "full",
+   "note": "Seen in the current code: join_channel respects pending reservations. Test not read."
+  },
+  {
+   "module": "PQ-036",
+   "depth": "full",
+   "note": "Seen in the current code: useData clears on not_found or forbidden, and a channel that left the list is no longer shown."
+  },
+  {
+   "module": "PQ-037",
+   "depth": "full",
+   "note": "Seen in the current code: each person's entry is settled by itself."
+  },
+  {
+   "module": "PQ-038",
+   "depth": "full",
+   "note": "Seen in the current code: the permit is kept inside the blocking task."
+  },
+  {
+   "module": "PQ-039",
+   "depth": "full",
+   "note": "Seen in the current code: sign_in_starts has its own limit, IPv6 by /64. The test was located by name, not read."
+  },
+  {
+   "module": "PQ-040",
+   "depth": "full",
+   "note": "Seen in the current code: an unknown job goes through the purge status check and gives 404."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "partial",
+   "note": "Seen in the current code: only the ending of proposals on archive was seen; transitions.rs was not read. The test was located by name, not read."
+  },
+  {
+   "module": "4SS2-001",
+   "depth": "full",
+   "note": "Seen in the current code: short and display names are looked up together."
+  },
+  {
+   "module": "4SS2-002",
+   "depth": "full",
+   "note": "Seen in the current code: announce_early_end runs on failure and cancel."
+  },
+  {
+   "module": "4SS2-003",
+   "depth": "full",
+   "note": "Seen in the current code: settled_refresh on a reader answers unknown secrets. The rejected address limit is reasonable: the secrets cannot be guessed. The test was located by name, not read."
+  },
+  {
+   "module": "4SS2-004",
+   "depth": "full",
+   "note": "Seen in the current code: the web layer sets no-store and the common headers. The test was located by name, not read."
+  },
+  {
+   "module": "4SS3-001",
+   "depth": "full",
+   "note": "Seen in the current code: approvals are deleted by revoke_all and are in DELETE_TABLES."
+  },
+  {
+   "module": "4SS3-002",
+   "depth": "full",
+   "note": "Seen in the current code: settled_refresh and settled_logout answer ended secrets on a reader."
+  },
+  {
+   "module": "4SS3-003",
+   "depth": "full",
+   "note": "Seen in the current code: the administrator row is taken first."
+  },
+  {
+   "module": "ARCH3-004",
+   "depth": "full",
+   "note": "Seen in the current code: each socket borrows a reader for one check. The rejected server-wide limit is reasonable. The test was located by name, not read."
+  },
+  {
+   "module": "4SS6-001",
+   "depth": "full",
+   "note": "Seen in the current code: pending items are skipped once the policy ended; a failed trim can be cancelled. First test read in full: it can fail."
+  },
+  {
+   "module": "4SS6-002",
+   "depth": "full",
+   "note": "Seen in the current code: restore pauses enabled policies and skips pending trim items. The test was located by name, not read."
+  },
+  {
+   "module": "4SS6-003",
+   "depth": "full",
+   "note": "Seen in the current code: the limiter evicts unblocked entries, oldest first."
+  },
+  {
+   "module": "4SS6-004",
+   "depth": "full",
+   "note": "Seen in the current code: the default is 7,776,000 seconds."
+  },
+  {
+   "module": "4SS6-005",
+   "depth": "full",
+   "note": "Seen in the current code: names and checksums are cleared by trim, restore and schema 18. One remaining path is finding 4SS12-001."
+  },
+  {
+   "module": "4SS6-006",
+   "depth": "full",
+   "note": "Seen in the current code: replay_membership needs an active row."
+  },
+  {
+   "module": "4SS7-001",
+   "depth": "full",
+   "note": "Seen in the current code: pause_reason is kept with COALESCE. Test read: it can fail."
+  },
+  {
+   "module": "4SS7-002",
+   "depth": "full",
+   "note": "Seen in the current code: a longer age skips pending items. Test read: it can fail."
+  },
+  {
+   "module": "4SS7-003",
+   "depth": "full",
+   "note": "Seen in the current code: the sweep clears names and checksums of retired messages. Test read in part: it can fail. The sweep passes over archived channels; see 4SS12-001."
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "full",
+   "note": "Seen in the current code: end_computer_links runs on a password change."
+  },
+  {
+   "module": "4SS7-005",
+   "depth": "full",
+   "note": "Seen in the current code: places count active agents and open invitations, with 10,000 for all time."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "full",
+   "note": "Seen in the current code: same code as 4SS7-005."
+  },
+  {
+   "module": "4SS8-001",
+   "depth": "full",
+   "note": "Seen in the current code: end_computer_links runs when a passkey is removed and a browser is signed out."
+  },
+  {
+   "module": "4SS8-002",
+   "depth": "full",
+   "note": "Seen in the current code: expiry ends the job. Test read: it can fail."
+  },
+  {
+   "module": "4SS8-003",
+   "depth": "full",
+   "note": "Seen in the current code: the device list needs a grant row of the organisation."
+  },
+  {
+   "module": "4SS9-001",
+   "depth": "full",
+   "note": "Seen in the current code: incoming messages are limited to 4 KiB and any data ends the socket. The test was located by name, not read."
+  },
+  {
+   "module": "4SS9-002",
+   "depth": "full",
+   "note": "Seen in the current code: require_recent guards links, keys and passkeys. Test read: it can fail."
+  },
+  {
+   "module": "4SS9-003",
+   "depth": "full",
+   "note": "Seen in the current code: purge request, approval and preview need a human member. The test was located by name, not read."
+  },
+  {
+   "module": "4SS9-004",
+   "depth": "full",
+   "note": "Seen in the current code: the description in digitalocean.md matches the code (one-hour repeat)."
+  },
+  {
+   "module": "4SS10-001",
+   "depth": "full",
+   "note": "Seen in the current code: require_recent covers role admin and state active. Test read: it can fail."
+  },
+  {
+   "module": "4SS10-002",
+   "depth": "full",
+   "note": "Seen in the current code: at most 100 rows of each kind go a day after expiry; both expiry indexes exist. Test read: it checks counts and query plans and can fail."
+  },
+  {
+   "module": "4SS10-003",
+   "depth": "full",
+   "note": "Seen in the current code: join_with_password ends computer links. Test not read."
+  },
+  {
+   "module": "4SS11-001",
+   "depth": "full",
+   "note": "Seen in the current code: secrets with a key_id are included in the removal. Test read: 20 exchanges must leave at most 3 rows, so it can fail."
+  },
+  {
+   "module": "4SS11-002",
+   "depth": "full",
+   "note": "Seen in the current code: list_keys takes the end of the key, device or grant. The same test covers the grant, not the device."
+  },
+  {
+   "module": "4SS11-003",
+   "depth": "full",
+   "note": "Seen in the current code: begin_session signs out the replaced session only when a new one was made. The test checks for 401 and can fail."
+  },
+  {
+   "module": "4SS11-004",
+   "depth": "full",
+   "note": "Seen in the current code: docs/hld/17, Security rules, says that an administrator who knows the channel can invite themselves and that members see it."
+  },
+  {
+   "module": "4SS11-005",
+   "depth": "full",
+   "note": "Seen in the current code: incomplete: docs/digitalocean.md still names four routes that do not exist; see 4SS12-002."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "full",
+   "note": "Seen in the current code: hand_over waits four times 30 seconds and rechecks access each time; a cut stream ends with an error, not as a whole file. Test read: it covers lost access, standing still, slow and gone readers and can fail."
+  },
+  {
+   "module": "src/server/web/{mod,passkeys,sessions,passwords,api}.rs",
+   "depth": "full",
+   "note": "Production code; tests only where named above."
+  },
+  {
+   "module": "src/server/{people,tenancy,invitations,approvals,limiter,account_leave}.rs",
+   "depth": "full",
+   "note": "Production code; tests only where named above."
+  },
+  {
+   "module": "src/server/auth/",
+   "depth": "full",
+   "note": "tokens, extractor, config and mod; tests only where named."
+  },
+  {
+   "module": "src/server/{membership,purge}.rs",
+   "depth": "full",
+   "note": "Production code; purge.rs including the worker."
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "full",
+   "note": "Production code, read in parts."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "full",
+   "note": "Production code, read in parts."
+  },
+  {
+   "module": "src/server/config.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "partial",
+   "note": "Route table, middleware and headers; not its tests."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "partial",
+   "note": "Variants and part of the codes; not the whole mapping to answers."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "full",
+   "note": "Start, stop, setup link, sweep loop and pending deletions."
+  },
+  {
+   "module": "src/server/routes/{admin,org,invitations,channels,uploads,lifecycle,retention,messages,sessions}.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/server/routes/{claims,transitions}.rs",
+   "depth": "partial",
+   "note": "Input checks and first handlers."
+  },
+  {
+   "module": "src/server/routes/coordination.rs",
+   "depth": "not_read",
+   "note": "Not read."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "partial",
+   "note": "Reservation, chunks, completion, cancel, download, recheck, sweep; not insert_published_attachments."
+  },
+  {
+   "module": "src/server/stream.rs and sync.rs",
+   "depth": "full",
+   "note": "Production code of the socket, events and snapshot pages."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "partial",
+   "note": "assign in full, start of rename."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "Restore, record logs and deletion export; not creation of a set."
+  },
+  {
+   "module": "src/server/schema/",
+   "depth": "partial",
+   "note": "002, 003, 016, 017 and 018 read; the rest searched."
+  },
+  {
+   "module": "web/src sign-in, session, people, computers, settings, approval and channel pages",
+   "depth": "partial",
+   "note": "welcome, approve, people, settings, computers, channels, threads, api, session, live, router and passkeys read; layout and ui components not. Message text is rendered as React text; a search found no innerHTML or eval."
+  },
+  {
+   "module": "deploy/",
+   "depth": "partial",
+   "note": "Caddyfile, unit, configuration template, firewall and rollback read; README in part; provision.sh and pilot-check.sh not."
+  },
+  {
+   "module": "docs",
+   "depth": "partial",
+   "note": "hld/17 read in full; removal, retention, release and digitalocean in part; system.md only searched."
+  },
+  {
+   "module": "deny.toml and dependencies",
+   "depth": "partial",
+   "note": "Allow list and the four ignored advisories with their reasons read. No advisory data was consulted."
+  }
+ ],
+ "checks_run": [
+  "Read-only shell commands (cat, sed, grep, head, tail, awk, wc, ls) on the checkout, the brief and the schema.",
+  "Python only to search documents and to write and validate this report."
+ ],
+ "limitations": [
+  "Nothing was built and no test, server, browser or network check was run. Both findings and all fix checks rest on reading.",
+  "Many regression tests were only located by name. The coverage notes say which were read.",
+  "The findings list was read filtered for this area for cycles 1 to 8. changes.diff was searched, not read through.",
+  "No vulnerability database was consulted, so nothing is claimed about advisories beyond deny.toml.",
+  "coordination routes, transitions.rs, claims.rs and most of messages.rs were not reviewed here."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,149 @@
+{
+  "summary": "Independent read-only audit of Postquay Round 39 pass 1-local-core covering all non-test code in src/messages.rs (lines 1-4560), lines 1-4257 of src/service.rs, and followed call paths across src/service.rs, src/bindings.rs, src/profiles.rs, src/spool.rs, src/workers.rs, src/wake.rs, and src/schema_020.sql. Verified all Cycle 35-38 fixes in scope (LC38-01, LC38-02, LC38-03, LC37-01, LC37-03, LC37-04, LC36D-03, LC35-02, ARCH37-005, plus LC-005, LC-006, LC-012, PQ-090). Found one confirmed P2 defect (LC39-01): PendingAttach::poll does not recheck remote profile auth/revocation state, sign-in epoch, or offline sendability after asynchronous FilePool copy, allowing concurrent logout/revocation/lock to commit remote attachment sends and allowing revocation plus re-login during copy to bypass S4-R3 revocation hold.",
+  "findings": [
+    {
+      "id": "LC39-01",
+      "title": "PendingAttach::poll omits profile auth, sign-in epoch, and offline revalidation after FilePool copy, allowing S4-R3 revocation-hold bypass and post-logout attachment commits",
+      "category": "Messaging integrity and trust boundaries",
+      "location": "src/service.rs:3920-4215 (PendingAttach, PendingAttach::poll); src/service.rs:940-965 (daemon_loop); src/service.rs:8854-8896, 8955-9005 (dispatch_async send/reply); src/service.rs:22616-22663 (start_attachment)",
+      "evidence": "At request arrival, dispatch_async validates remote_profile(journal.connection(), profiles, &context)? and checks !allow_queue && !profile_sendable(...) before invoking start_attachment (src/service.rs:8869-8879, 8970-8980). start_attachment constructs PendingAttach without capturing sync_runtime.sign_in(&profile_id) (src/service.rs:22616-22663). In daemon_loop, pending_attachments[attach_index].poll(journal, files, spool_dir, sessions, lifecycle) is called without profiles or sync_runtime (src/service.rs:940-941). When AttachPhase::Copy finishes (src/service.rs:4088-4117), PendingAttach::poll re-checks only sessions.check(&self.grant.session_id), bindings::validate_session_context(journal.connection(), &self.grant, action), and lifecycle.preferences().paused. bindings::validate_session_context (src/bindings.rs:1265-1330) checks only binding enabled state, membership origin, generation, channels.observed_state != 'archived', channels.desired_state == 'running', and workspace root; it does not check profiles.desired_state, profiles.observed_state, profiles.last_error, or ProfileRuntime status. Neither DeferredKind::Logout (src/service.rs:17104-17180), mark_profile_reauth (src/service.rs:19594-19627), mark_profile_locked (src/service.rs:19629-19649), nor login_complete (src/service.rs:8690-8800) revokes local agent sessions or sets channels.desired_state = 'stopped' (profiles::set_observed_and_pause_channels only updates channels.observed_state). messages::stage_remote (src/messages.rs:651-664) likewise checks only channels.observed_state == 'archived'. Thus PendingAttach::poll commits messages::send_remote_with_attachments / reply_remote_with_attachments into outbox (state = 'queued'), spool_files, and upload_progress, answers ok: true with state: 'uploading', and enqueues PendingUpload.",
+      "reproduction": "1. Sign in to remote profile P (sign_in epoch 0), start a remote channel, and launch an agent session.\n2. Issue `send --attach` or `reply --attach` with a file on that session; dispatch_async accepts it and PendingAttach enters AttachPhase::Inspect / AttachPhase::Copy on FilePool.\n3a (S4-R3 revocation + re-login bypass): While FilePool::copy is running, the server revokes the device grant (mark_profile_reauth + hold_profile_drafts runs while the operation is not yet in outbox) and the operator immediately signs in again via login_complete (which runs hold_profile_drafts while the operation is still not in outbox, clears profiles.last_error, and increments sync_runtime.sign_ins[P] to 1). When FilePool::copy completes, PendingAttach::poll commits the pre-revocation operation into outbox as state='queued' and enqueues PendingUpload, which uploads and publishes it under the new sign-in.\n3b (Concurrent logout / revocation / lock): While FilePool::copy is running, profile_logout completes, grant_revoked marks the profile reauth_required, or the credential store locks. When FilePool::copy completes, PendingAttach::poll still commits the outbox row and replies ok: true with state='uploading' (and under reauth_required, PendingUpload::poll at src/service.rs:4922 returns early before barrier_for, leaving the row queued in outbox rather than refused or held).\n3c (Concurrent offline with allow_queue=false): While FilePool::copy is running, the profile transitions to known-offline. When FilePool::copy completes for a new allow_queue=false send, PendingAttach::poll still commits outbox/upload_progress and returns state='uploading' instead of remote_unavailable.",
+      "root_cause": "PendingAttach separates initial remote profile validation (at dispatch_async) from durable outbox commit (in PendingAttach::poll after asynchronous FilePool inspection and copy), but re-checks only local session/binding/pause state at commit time and lacks both ProfileRuntime access and the sign-in epoch captured by DeferredKind::Publish in LC38D-01.",
+      "impact": "Violates the S4-R3 revocation hold invariant by allowing a pre-revocation attachment send whose file copy overlapped grant_revoked and re-login to upload and publish automatically under the new sign-in without operator review. Also violates the synchronous send/reply contract by committing outbox/upload_progress rows and returning ok: true (state: 'uploading') after profile_logout, grant_revoked, credential-store lock, or offline transition without allow_queue consent.",
+      "recommendation": "Record `sign_in: u64` (from `sync_runtime.sign_in(&profile_id)`) on `PendingAttach` in `start_attachment` and pass `profiles: &ProfileRuntime` and `sync_runtime: &SyncRuntime` into `PendingAttach::poll`. Immediately before calling `send_remote_with_attachments` / `reply_remote_with_attachments` in `AttachPhase::Copy`, re-check: (1) if `sign_in != sync_runtime.sign_in(&profile_id)`, fail with `ErrorBody::grant_revoked()` and release `self.spool_ids`; (2) `remote_profile(journal.connection(), profiles, &self.context)?` (returning `reauth_required` or `credential_store_unavailable` and triggering `profiles.look_for_open_store()` on lock); and (3) `let allow_queue = may_wait(journal, &self.context, &self.fields)?; if !allow_queue && !profile_sendable(journal.connection(), profiles, &profile_id) { self.fail(..., ErrorBody::remote_unavailable()); return true; }`. Keep existing settled/replayed operation handling intact because `may_wait` returns `Ok(true)` when `outbox_state` already exists.",
+      "tradeoffs": "Slightly widens the PendingAttach::poll parameter list and adds a fast local SQLite read before committing remote attachment sends, matching the existing synchronous send/reply checks. No wire protocol or schema change is needed.",
+      "verification": "Add unit tests in src/service.rs covering PendingAttach::poll completing AttachPhase::Copy after: (1) grant_revoked followed by login_complete (sign_in epoch bump) asserts grant_revoked error, 0 outbox/upload_progress rows, and released spool_ids; (2) profile_logout asserts reauth_required error and no outbox/upload_progress rows; (3) profile status LOCKED asserts credential_store_unavailable and look_for_open_store flag set; (4) known-offline profile with allow_queue=false asserts remote_unavailable and no outbox rows, while allow_queue=true still stages.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer local SQLite discipline on the daemon loop thread eliminates concurrent local DB write races while keeping disk hashing/copying on FilePool and network I/O on per-profile worker threads.",
+    "Schema 20 expression/partial indexes (events_by_message, outbox_by_operation, outbox_due with +channel_id planner hints) and bounded inbox/thread/queue pagination (PAGE_BYTES, MAX_INBOX, MAX_THREAD, QUEUE_ROWS) keep hot queries and IPC envelopes strictly bounded.",
+    "Cycle 38 fixes in scope (LC38-01 startup ordering, LC38-02 single-timestamp expire_queued_at with complementary may_have_arrived guard, LC38-03 PendingAttach::poll fail-closed replay and context refresh) are clean, minimal, and backed by targeted regression tests that would fail against the pre-fix code.",
+    "AcceptLoop self-pipe waker (PQ-090), bounded slow-client Attendants pool, Seat open-command cap, and ordered daemon shutdown with unanswered-send settlement and calls_not_begun replies are well-structured."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs",
+      "depth": "full",
+      "note": "Read all non-test code in full (lines 1-4560), plus regression tests at lines 4561-4800 and 7300-7819. Did not read intermediate test lines 4801-7299."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read assigned lines 1-4257 in full. Followed calls into lines 4258-7200, 8000-12799, 13600-18400, 19200-23000, and test lines 38100-38738. Did not read lines 7201-7999, 12800-13599, 18401-19199, or test lines 23001-38099 (assigned to other specialist passes)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Followed calls into lines 650-850 and 1050-1360 (reattach, for_folder, binding_context, validate_session_context, membership_name). Did not read the rest of src/bindings.rs."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Followed calls into lines 180-420 (upsert_signed_in, set_observed_and_pause_channels, set_observed_and_reopen_channels, ProfileRuntime::restore). Did not read the rest of src/profiles.rs."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "partial",
+      "note": "Followed calls into lines 200-480 (stage_rows, unreferenced_staged, release, reclaim, sweep, manifest_from_payload, merge_manifest_into_payload). Did not read the rest of src/spool.rs."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Followed calls into lines 250-450, 600-850, and 900-1150 (WorkerRequest, WorkerOutcome, WorkerRegistry, WorkerHandle Drop). Did not read the rest of src/workers.rs."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Followed calls into lines 760-1095 (record_claimed, record_session_started, apply_report, WakeSupervisor::stop_closed). Did not read the rest of src/wake.rs."
+    },
+    {
+      "module": "src/schema_020.sql",
+      "depth": "partial",
+      "note": "Read lines 1-100 to verify event_sequence triggers and outbox_by_operation/may_have_arrived schema invariants. Did not read lines 101-174."
+    },
+    {
+      "module": "review-context/findings.md",
+      "depth": "full",
+      "note": "Read lines 1-1447 (Cycles 1, 6-12, 17-26, 32-38) to identify all earlier findings and pending-review fixes in scope."
+    },
+    {
+      "module": "LC38-01",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:469-471, 577, 718-719, 9702-9746: collect_legacy_adapters, claims::active_leases, and claims::uncertain_effects now run under at_start(...) before workers.ensure, AcceptLoop::start, set_manual_stop(false), and print_ready. Regression test in cycle38_local_service_regressions (lines 38534-38567) drops claim_leases and verifies run_daemon fails with manual_stop preserved."
+    },
+    {
+      "module": "LC38-02",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:1730-1792: expire_queued binds a single UTC timestamp via expire_queued_at / expire_queued_with_timestamps and guards the failing UPDATE with (may_have_arrived = 0 OR EXISTS(<incomplete upload_progress>)). Regression test expire_queued_at_never_fails_may_have_arrived_row_across_statements (lines 7735-7818) tests both single-timestamp uncertain promotion and simulated clock-tick divergence."
+    },
+    {
+      "module": "LC38-03",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:4096-4198: PendingAttach::poll refreshes self.context from validate_session_context, replaces .ok() with .optional() failing closed on journal errors, and propagates receipt_of_send errors via self.fail. Regression test in cycle38_local_service_regressions (lines 38586-38737) verifies both renamed agent refresh and fail-closed journal_error. New distinct gap found in the same method and reported as LC39-01."
+    },
+    {
+      "module": "LC37-01",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:2166-2189: mark_archived_in_transaction preserves purged, detached, and membership_revoked observed_state and their last_error via SQL CASE guards. Regression test mark_archived_in_transaction_preserves_purged_detached_and_revoked (lines 7650-7695) covers all three states."
+    },
+    {
+      "module": "LC37-03",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:403-471 (completed by LC38-01): all fallible local SQLite startup checks and crash-recovery steps run before AcceptLoop::start, set_manual_stop(false), print_ready, and worker/adapter launches."
+    },
+    {
+      "module": "LC37-04",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:106, 207, 307, 410, 554, 589: optional_bool(fields, \"allow_queue\")? rejects non-boolean values in prepare_send, prepare_reply, resolve, send_remote_with_attachments, reply_remote_with_attachments, and resolve_remote. Regression test at lines 7697-7733 asserts invalid_payload."
+    },
+    {
+      "module": "LC36D-03",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:2376-2392: mark_membership_revoked excludes observed_state = 'purged' and preserves observed_state = 'detached' when detached_at IS NOT NULL. Regression test mark_membership_revoked_preserves_detached_and_purged_observed_state (lines 7600-7648) verifies both cases."
+    },
+    {
+      "module": "LC35-02",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:407, 435-471, 21671-21676: mark_purge_checks returns Result<(), ErrorBody> via collect_purge_checks, and run_daemon propagates at_start(...) on all critical startup crash-recovery writes and reads."
+    },
+    {
+      "module": "ARCH37-005",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:2847-2866: count_may_have_arrived uses +channel_id = ?1 so SQLite uses outbox_due; regression test at lines 7718-7730 checks EXPLAIN QUERY PLAN for USING INDEX outbox_due."
+    },
+    {
+      "module": "LC-005",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:1063-1078, 6812-6860: timed-out DeferredKind::Publish enters keep_for_a_late_result -> record_unanswered -> messages::mark_unanswered, and final timeout/shutdown runs settle_unanswered and schedules reconcile_due."
+    },
+    {
+      "module": "LC-006",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:1234-1238, 1277-1340, 6616, 6926, 22630: capacity flags (remote_full, downloads_full, attachments_full, imports_full) are enforced before mutating DB or spawning work; PendingChecksums submits no FilePool jobs until accepted in daemon_loop."
+    },
+    {
+      "module": "LC-012",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:599-610, 1370-1445: daemon shutdown settles unanswered remote operations and active uploads, replies to all waiting clients and calls_not_begun, stops AcceptLoop, drops legacy/wake supervisors, drains ANSWERING up to LAST_ANSWERS, and stops all workers."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:1615-1725: AcceptLoop uses ipc::Waker and a Drop guard (stop_inner) so shutdown never depends on connecting to the socket path on disk; covered by accept_loop_stops_even_after_its_socket_is_removed (lines 22769-22784)."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection only (no shell commands, builds, cargo tests, or runtime diagnostics executed per read-only audit constraints)."
+  ],
+  "limitations": [
+    "Did not execute cargo test, cargo clippy, or any shell commands per audit boundaries; verification of earlier regression tests and LC39-01 is based on static execution-path tracing.",
+    "Only src/messages.rs (non-test code) and src/service.rs lines 1-4257 were audited in full; other sections of src/service.rs and other modules were read only where needed to follow calls."
+  ],
+  "release_blockers": []
+}

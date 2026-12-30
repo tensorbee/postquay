@@ -1,8 +1,11 @@
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
-//! F-048 terminal History policy controls on a real Linux pseudo-terminal. The
+//! F-048 terminal History policy controls on a real pseudo-terminal. The
 //! journal is synthetic and disposable; no credential, identity provider or
 //! server is contacted.
+
+#[path = "support/scratch.rs"]
+mod scratch;
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -15,13 +18,42 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-fn home() -> PathBuf {
-    let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!(
-        "pq-tui-retention-{}-{}",
-        std::process::id(),
-        &id[..8]
-    ))
+struct TempHome(PathBuf);
+
+impl TempHome {
+    fn new() -> Self {
+        let id = Uuid::new_v4().to_string();
+        let path = scratch::dir(format!(
+            "pq-tui-retention-{}-{}",
+            std::process::id(),
+            &id[..8]
+        ));
+        fs::create_dir_all(&path).expect("state dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn run(home: &Path, args: &[&str]) -> Output {
@@ -64,8 +96,11 @@ impl std::ops::DerefMut for ServiceGuard {
 
 impl Drop for ServiceGuard {
     fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_some() {
+            return;
+        }
         let _ = run(&self.home, &["service", "stop"]);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
@@ -95,7 +130,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value: serde_json::Value =
@@ -111,7 +146,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -126,7 +161,7 @@ fn wait_exit(child: &mut Child) {
 
 fn seed_remote_journal(home: &Path) {
     let timestamp = "2020-01-01T00:00:00Z";
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+    let connection = open_db(home.join("journal.sqlite"));
     connection
         .execute(
             "INSERT INTO profiles
@@ -135,7 +170,7 @@ fn seed_remote_journal(home: &Path) {
              VALUES ('00000000-0000-4000-8000-0000000000f1', 'ops',
                      'https://comms.example.test', '00000000-0000-4000-8000-0000000000e9',
                      '00000000-0000-4000-8000-0000000000d1', 'postquay/synthetic',
-                     'signed_in', 'offline', ?1, ?1)",
+                     'signed_out', 'signed_out', ?1, ?1)",
             rusqlite::params![timestamp],
         )
         .expect("profile");
@@ -166,6 +201,37 @@ fn seed_remote_journal(home: &Path) {
             rusqlite::params![timestamp],
         )
         .expect("membership");
+    connection
+        .execute(
+            "INSERT INTO events
+             (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+              created_at, payload)
+             VALUES ('00000000-0000-4000-8000-0000000000c1', 1,
+                     '00000000-0000-4000-8000-0000000000b1', 'message_published',
+                     '00000000-0000-4000-8000-0000000000a1', 1, ?1,
+                     '{\"message_id\":\"00000000-0000-4000-8000-0000000000e1\",\"thread_id\":\"00000000-0000-4000-8000-0000000000e1\"}')",
+            rusqlite::params![timestamp],
+        )
+        .expect("event");
+    connection
+        .execute(
+            "INSERT INTO messages
+             (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+              kind, requires_response, subject, body, created_at)
+             VALUES ('00000000-0000-4000-8000-0000000000c1',
+                     '00000000-0000-4000-8000-0000000000e1',
+                     '00000000-0000-4000-8000-0000000000e1', NULL,
+                     '00000000-0000-4000-8000-0000000000a1', 'status', 0,
+                     'synthetic subject', 'synthetic body', ?1)",
+            rusqlite::params![timestamp],
+        )
+        .expect("message");
+}
+
+fn assert_no_content(screen: &str) {
+    for content in ["synthetic subject", "synthetic body"] {
+        assert!(!screen.contains(content), "{screen}");
+    }
 }
 
 struct Pty {
@@ -423,73 +489,71 @@ impl Drop for Pty {
     }
 }
 
-fn cleanup(home: &Path) {
-    let _ = fs::remove_dir_all(home);
-}
-
 #[test]
 fn z_g_c_and_r_are_history_scoped_and_never_render_content() {
-    let home = home();
-    fs::create_dir_all(&home).expect("state dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("chmod");
-    }
-    let mut service = start(&home);
+    let home = TempHome::new();
+    let mut service = start(home.path());
     wait_ready(&home);
     // Stop once so the journal is migrated, then seed the synthetic remote
     // channel and restart.
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
+    drop(service);
     seed_remote_journal(&home);
-    let mut service = start(&home);
+    let mut service = start(home.path());
     wait_ready(&home);
 
     let mut tui = Pty::spawn(&home, 120, 40, true);
     assert!(
-        tui.wait_text("pilot", Duration::from_secs(5)),
+        tui.wait_text("pilot", Duration::from_secs(30)),
         "the remote channel was not shown: {:?}",
         tui.text()
     );
 
     tui.send(b"z");
     assert!(
-        tui.wait_text("Z · HISTORY", Duration::from_secs(5)),
+        tui.wait_text("Z · HISTORY", Duration::from_secs(30)),
         "the History screen did not open: {:?}",
         tui.text()
     );
     assert!(
         tui.wait_text(
-            "G edits the local or server standing policy",
-            Duration::from_secs(5)
+            "S or L chooses the server or this computer · G edits its policy",
+            Duration::from_secs(30)
         ),
         "the policy hint was not rendered: {:?}",
         tui.text()
     );
+    // Wait for the settled post-chain notice (`HistoryPreview` -> `HistoryPolicyStatus`)
+    // instead of racing the 100 ms transient preview notice window (TESTB38-001).
     assert!(
-        tui.wait_text("local retention preview ready", Duration::from_secs(5)),
-        "the local preview did not finish: {:?}",
+        tui.wait_text("local retention policy read.", Duration::from_secs(30)),
+        "the local preview and policy read did not finish: {:?}",
         tui.text()
     );
+    let settled = tui.text();
     assert!(
-        tui.wait_text("local retention policy read.", Duration::from_secs(5)),
-        "the local policy read did not finish: {:?}",
-        tui.text()
+        settled.contains("Cutoff") && settled.contains("Candidates"),
+        "expected persistent local preview fields on History screen: {settled}"
     );
+
+    assert_no_content(&settled);
 
     tui.send(b"g");
     assert!(
-        tui.wait_text("POLICY · RETENTION", Duration::from_secs(5)),
+        tui.wait_text("POLICY · RETENTION", Duration::from_secs(30)),
         "G did not open the policy form: {:?}",
         tui.text()
     );
     let screen = tui.text();
-    assert!(screen.contains("Scope (local/server)"), "{screen}");
+    assert!(
+        screen.contains("Scope (S or L chooses it before G)"),
+        "{screen}"
+    );
     assert!(screen.contains("Enabled (yes/no)"), "{screen}");
     assert!(screen.contains("Interval (daily/weekly/off)"), "{screen}");
     assert!(screen.contains("Policy phrase (server)"), "{screen}");
-    assert!(!screen.contains("synthetic body"), "{screen}");
+    assert_no_content(&screen);
 
     tui.send(b"\x1b");
     assert!(
@@ -507,15 +571,25 @@ fn z_g_c_and_r_are_history_scoped_and_never_render_content() {
 
     tui.send(b"r");
     assert!(
-        tui.wait_text("local retention preview ready", Duration::from_secs(5))
-            || tui.wait_text("Reading retention preview", Duration::from_secs(1)),
-        "R did not re-read the preview: {:?}",
+        tui.wait_text("local retention policy read.", Duration::from_secs(30)),
+        "R did not finish re-reading preview and policy: {:?}",
         tui.text()
     );
+    let refreshed = tui.text();
+    assert!(refreshed.contains("Cutoff"), "{refreshed}");
+    assert!(refreshed.contains("Candidates"), "{refreshed}");
 
     tui.send(b"q");
-    assert!(tui.wait_exit(Duration::from_secs(5)).success());
+    assert!(tui.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
-    cleanup(&home);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

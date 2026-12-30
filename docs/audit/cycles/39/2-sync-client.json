@@ -1,0 +1,212 @@
+{
+  "summary": "Independent read-only audit of Postquay Cycle 39 pass 2-sync-client across src/sync.rs, src/workers.rs, src/client/*, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, and their integration in src/service.rs (plus supporting execution paths in src/messages.rs, src/bindings.rs, and src/sync_quarantine.rs). Verified all Cycle 38 fixed-pending-review items in scope: SC38-001, SC38-002/ARCH38-001, SC38-003, ARCH38-002, LC38D-02, LC38D-03, LC38-03, LC38C-02, LC38-02, and LC38-01 are sound and complete in the inspected code. Found two confirmed incomplete fixes from Cycle 38: (1) SC39-001 (P2), a parallel gap to LC38D-01 where DeferredKind::QueueReconcile and PendingUpload (UploadPhase::Publish) lack sign-in epoch tracking (and PendingUpload lacks hold-after-revocation handling), allowing pre-revocation consented writes that were in flight during grant_revoked + login_complete to bypass S4-R3 and replay silently under the new sign-in; and (2) SC39-002 (P3), an incomplete fix for LC38C-01 where UploadPhase::MarkUncertain drops out of operations_being_sent during its 60 s UPLOAD_COOLDOWN while outbox remains queued with may_have_arrived = 0, allowing queue_discard, channel_detach, queue_resubmit, and hold_profile_drafts to discard or lose the uncertain-delivery flag for an already-published upload, and skipping MarkUncertain on clean daemon shutdown.",
+  "findings": [
+    {
+      "id": "SC39-001",
+      "title": "LC38D-01 incomplete for QueueReconcile and PendingUpload: in-flight sends across grant_revoked and re-login bypass S4-R3 and replay under the new sign-in",
+      "category": "Messaging integrity and durability",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/src/service.rs:3805-3808, 4759-4781, 4838-4924, 5402-5555, 8717-8789, 17471-17535, 22048-22065; /private/tmp/claude-501/s/619143845653/scratchpad/neon/src/workers.rs:3013-3018",
+      "evidence": "Cycle 38 fixed LC38D-01 for DeferredKind::Publish by recording sign_in: u64 (src/service.rs:3555, 20055) and calling hold_publish_after_revocation (src/service.rs:22067-22093), which holds the operation as grant_revoked whenever sign_in != sync_runtime.sign_in(profile_id) or the profile is currently revoked. However, operations_being_sent (src/service.rs:6744-6758) also protects two other in-flight remote publish mechanisms from messages::hold_profile_drafts (called at src/service.rs:16417 on grant_revoked and at src/service.rs:8719 in login_complete): (1) DeferredKind::QueueReconcile { profile_id, operation_ids } (src/service.rs:3805-3808) has no sign_in epoch, and hold_after_revocation (src/service.rs:22048-22065) only checks whether profiles.observed_state == 'reauth_required' && profiles::is_revoked(last_error); once login_complete (src/service.rs:8729-8789) calls workers.stop(&profile_id) (setting SignIn::ended = true, which causes workers::refresh at src/workers.rs:3013-3018 to return WorkerFailure::Unavailable instead of GrantRevoked), runs profiles::upsert_signed_in (clearing last_error = NULL and setting observed_state = 'connected'), and bumps sync_runtime.sign_ins, hold_after_revocation sees revoked == false and leaves all unfinished operation_ids in outbox while note_queue_pass reschedules them; (2) PendingUpload (src/service.rs:4759-4781) has no sign_in epoch and never calls hold_after_revocation or hold_publish_after_revocation anywhere in poll, handle_report, handle_failure, commit_uncertain, or resume_after_break. While a profile is revoked, a PendingUpload in UploadPhase::Publish that returns Uncertain/Panicked/Disconnected commits state = 'uncertain' and drops out without holding; on Unavailable/ReauthRequired/Locked/MissingSecret it exits without holding (src/service.rs:4918-4922, 5490-5492). If login_complete runs while PendingUpload is in UploadPhase::Publish, login_complete skips holding it (because it is in being_sent), stops the old worker, and clears last_error; when the old worker returns Unavailable (including from SignIn::ended), resume_after_break retries and PendingUpload::poll sees profiles.by_id == CONNECTED and barrier_for == Ok(None) and directly re-publishes on the new worker, while Uncertain/Panicked/Disconnected marks outbox.state = 'uncertain' and triggers reconcile_due (src/service.rs:5848), where prepare_queue_entries (src/service.rs:21600) and queue_pass (src/workers.rs:5100-5160) replay the consented attachment message on the new sign-in.",
+      "reproduction": "1. Stage a consented remote message (allow_queue = true) either queued for background_queue_reconcile (DeferredKind::QueueReconcile) or with completed attachments entering UploadPhase::Publish (PendingUpload). 2. Confirm sync_runtime.being_sent contains its operation_id. 3. Deliver grant_revoked / device_revoked to the profile via another worker job or StreamAuth: apply_worker_status sets profiles.observed_state = 'reauth_required', last_error = 'device_revoked', and calls hold_profile_drafts, which skips operation_id because it is in being_sent. 4. Before the in-flight old worker request returns, complete login_complete for the same profile: login_complete calls hold_profile_drafts (again skipping operation_id because it is still in being_sent), calls workers.stop (setting SignIn::ended = true), calls profiles::upsert_signed_in (clearing last_error = NULL and setting observed_state = 'connected'), starts the new worker, and increments sync_runtime.sign_ins. 5. Let the old worker's QueueReconcile return QueueOutcome::Retry / Uncertain (or Unavailable from SignIn::ended), or let the old PendingUpload's PublishMessage return Unavailable / Uncertain / Panicked / Disconnected. 6. Observe that the pre-revocation row is never moved to held_drafts (reason = 'grant_revoked') and is instead automatically replayed under the new sign-in by PendingUpload::poll or the next background_queue_reconcile pass.",
+      "root_cause": "Both apply_worker_status and login_complete defer holding in-flight operations in sync_runtime.being_sent until those operations finish, expecting completion handlers to enforce the S4-R3 grant_revoked hold. Cycle 38 added sign-in epoch tracking and revocation-hold enforcement only to DeferredKind::Publish, omitting the same epoch check on DeferredKind::QueueReconcile and omitting both epoch tracking and post-revocation holding on PendingUpload.",
+      "impact": "Violates S4-R3 (an administrator revoking a device grant must hold every pre-revocation queued write for explicit operator review rather than silently replaying it after re-login). Pre-revocation consented messages and attachment sends that were in flight during revocation + re-login are silently transmitted under the newly issued grant. Even before re-login, an in-flight attachment publish that ends with Unavailable, Uncertain, Panicked, or ReauthRequired remains queued or uncertain in outbox instead of moving to held_drafts (reason = 'grant_revoked').",
+      "recommendation": "Track a per-profile revocation epoch (e.g., sync_runtime.revoked_epoch bumped whenever grant_revoked/device_revoked is observed or login_complete transitions out of a revoked profile) or capture the sign_in epoch on both DeferredKind::QueueReconcile and PendingUpload (captured when submitting PublishMessage). In DeferredKind::QueueReconcile resolution, if the captured revocation/sign-in epoch no longer matches (or the profile is currently revoked), move every remaining non-accepted consented/uploading operation_id from that pass to held_drafts with reason = 'grant_revoked' (and ensure error early-return paths cannot skip the check). In PendingUpload, when PublishMessage settles with any non-accepted outcome (Unavailable, Uncertain, Panicked, Disconnected, ReauthRequired, Locked, MissingSecret) and the profile is revoked or its revocation/sign-in epoch advanced since publish submission, hold the draft as grant_revoked (preserving may_have_arrived for Uncertain/Panicked/Disconnected via move_to_held after mark_unanswered or directly) instead of retrying or triggering background replay. Using a dedicated revocation counter rather than plain sign_ins avoids spuriously holding sends across non-revoked access/refresh token expiry re-logins.",
+      "tradeoffs": "Adding a revocation epoch counter to SyncRuntime and carrying one u64 on DeferredKind::QueueReconcile and PendingUpload adds negligible memory and keeps revocation semantics strictly scoped to administrator revocations rather than routine re-login after token expiry.",
+      "verification": "Add unit regression tests in src/service.rs::tests covering: (1) DeferredKind::QueueReconcile in flight across grant_revoked followed by login_complete (returning Retry, Uncertain, and Panicked) moves every unaccepted consented row to held_drafts with reason = 'grant_revoked' and never replays; (2) PendingUpload in UploadPhase::Publish across grant_revoked both before re-login and across login_complete (returning Unavailable, Uncertain, Panicked, and Disconnected) moves the row to held_drafts with reason = 'grant_revoked' (with may_have_arrived = 1 on Uncertain/Panicked/Disconnected) and does not re-publish or trigger replay on the new sign-in.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC39-002",
+      "title": "LC38C-01 incomplete: PendingUpload in UploadPhase::MarkUncertain drops out of operations_being_sent during its 60 s cooldown and is skipped on daemon shutdown",
+      "category": "Messaging integrity and durability",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/src/service.rs:1383-1387, 4753-4755, 4908-4913, 5508-5541, 6744-6758, 7164-7176, 8357-8364, 14046",
+      "evidence": "When an attachment PublishMessage returns WorkerFailure::Uncertain, WorkerOutcome::Panicked, or TryRecvError::Disconnected and messages::mark_unanswered fails transiently, PendingUpload::commit_uncertain (src/service.rs:5508-5528) transitions self.phase to UploadPhase::MarkUncertain, sets self.next_attempt = Instant::now() + UPLOAD_COOLDOWN (60 s, src/service.rs:688), leaves self.receiver = None, and keeps the PendingUpload in pending_uploads while the SQLite outbox row remains state = 'queued' with may_have_arrived = 0. On the next daemon_loop tick (src/service.rs:1084, 1217), operations_being_sent (src/service.rs:6744-6758) computes uploads with `.filter(|upload| matches!(upload.phase, UploadPhase::Publish) && upload.receiver.is_some())`, which excludes UploadPhase::MarkUncertain. Consequently, as soon as SQLite recovers anywhere within the 60 s cooldown: (1) queue_discard (src/service.rs:7164-7176) sees !sync_runtime.being_sent.contains(operation_id) and calls messages::discard (src/messages.rs:2853-2918), which sees outbox.state == 'queued' and may_have_arrived == 0 (src/messages.rs:2972-2990), deletes the outbox and upload_progress rows, reclaims spool files, and returns {\"discarded\": true, \"state\": \"queued\", \"may_have_arrived\": false} instead of refusing with being_sent/not_discardable; (2) channel_detach --discard-pending / --keep-held (src/service.rs:8357-8364) and queue_resubmit (src/service.rs:14046) similarly bypass the being_sent guard; (3) hold_profile_drafts (src/service.rs:8719, 16420) moves the row to held_drafts with may_have_arrived = 0, permanently losing the uncertain-delivery flag. In addition, clean daemon shutdown (src/service.rs:1383-1387) checks `if upload.receiver.is_some() { upload.stop_unanswered(journal); }` and stop_unanswered (src/service.rs:5534-5539) rejects `!matches!(self.phase, UploadPhase::Publish)`, skipping any final commit_uncertain retry for uploads parked in MarkUncertain.",
+      "reproduction": "1. Start a remote attachment send whose uploads finish and enter UploadPhase::Publish. 2. Inject a transient SQLite failure on outbox UPDATE (as in cycle38_local_service_regressions) when PublishMessage returns WorkerFailure::Uncertain. PendingUpload transitions to UploadPhase::MarkUncertain with next_attempt = now + 60s and receiver = None; outbox stays state = 'queued', may_have_arrived = 0. 3. Clear the transient SQLite failure immediately (before the 60 s UPLOAD_COOLDOWN elapses). 4. Run operations_being_sent and observe operation_id is absent from sync_runtime.being_sent. 5. Dispatch queue_discard for operation_id: messages::discard deletes the outbox row and upload_progress and replies discarded: true, state: 'queued', may_have_arrived: false even though the message was sent over the network with an uncertain outcome. 6. When MarkUncertain retries 60 s later, mark_unanswered updates 0 rows and completes silently without ever reconciling the receipt.",
+      "root_cause": "Cycle 38 introduced UploadPhase::MarkUncertain to keep an unanswered publish alive until messages::mark_unanswered commits, but did not update operations_being_sent (which checks only UploadPhase::Publish && receiver.is_some()) or daemon shutdown's stop_unanswered guard to cover UploadPhase::MarkUncertain.",
+      "impact": "Under a brief SQLite write fault during an uncertain attachment publish, operators or concurrent commands during the 60 s retry window can discard an already-transmitted uncertain operation (violating S4-R1 not_discardable and falsely reporting may_have_arrived: false), detach or hold it with may_have_arrived = false, or resubmit it before its uncertain state is persisted.",
+      "recommendation": "Include `matches!(upload.phase, UploadPhase::MarkUncertain)` in operations_being_sent (src/service.rs:6755) so queue_discard, queue_resubmit, channel_detach, and hold_profile_drafts treat an upload awaiting its durable uncertain transition as being_sent until commit_uncertain commits. Also update daemon_loop shutdown (src/service.rs:1383-1387) and PendingUpload::stop_unanswered (src/service.rs:5534-5539) to attempt commit_uncertain when `matches!(upload.phase, UploadPhase::MarkUncertain)` even though `upload.receiver` is None.",
+      "tradeoffs": "Keeping MarkUncertain operations in being_sent means queue_discard/resubmit/detach return retryable being_sent for up to UPLOAD_COOLDOWN (or until the retry succeeds), which is the exact fail-closed behavior required by S4-R1. Optionally using a shorter initial retry interval before backing off to UPLOAD_COOLDOWN would reduce that window without adding complexity.",
+      "verification": "Extend the LC38C-01 regression test in src/service.rs::tests::cycle38_local_service_regressions to assert that while upload is in UploadPhase::MarkUncertain: (1) operations_being_sent contains upload.operation_id; (2) queue_discard, queue_resubmit, and channel_detach --discard-pending refuse with being_sent even after the SQLite write trigger is removed; and (3) stop_unanswered commits state = 'uncertain' for an upload in UploadPhase::MarkUncertain when receiver is None.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict single-writer architecture: workers (src/workers.rs) never touch SQLite directly; all journal mutations occur on the service thread with bounded rooms (Room::left, MAX_PENDING_REMOTE, MAX_BACKGROUND_REMOTE, MAX_PROFILE_BACKGROUND) and single-flight per-channel sync/probe/retirement tracking in SyncRuntime.",
+    "Refresh-token rotation safety: SignIn::token mutex serializes token refresh from credential-store load through rotated secret store, and SignIn::ended (while_current) prevents a stopped worker from reading or overwriting a newer sign-in's credential.",
+    "Strong fail-closed synchronization and data-integrity invariants: retention_revision barriers discard out-of-order events/snapshot pages before retirement feeds land, tombstone probes gate replay after reconnect/start/re-login, regression detection quarantines pending rows and rewinds cursors safely, and attachment hydration verifies digests via FilePool before promoting cache paths.",
+    "Cycle 38 fixes for SC38-001, SC38-002/ARCH38-001, SC38-003, ARCH38-002, LC38D-02, LC38D-03, LC38-03, LC38C-02, LC38-02, and LC38-01 are cleanly implemented with targeted regression tests including SQLite authorizer and query-plan assertions."
+  ],
+  "coverage": [
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3280) and key tests including Cycle 38 regression tests (lines 3281-4000, 6100-6513): SyncRuntime, cursor planning, events/snapshot parsing and ingest, lifecycle guards, demoted wake cancellation, retirement feed application, thread rehydration, and repair."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5270) and tests (lines 5271-6400): WorkerRegistry, SignIn/TokenCache, SessionCache, run_worker, stream lifecycle, all WorkerRequest arms, publish_message/reconcile_publish, queue_pass, upload/download pipelines, and mutation_with_recovery."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-489): origin/profile validation, invitation parsing, web page URL validation, and ClientError mapping."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-274): CredentialStore trait, fail-closed OS keyring wrappers, MemoryStore, and zeroizing secret handling."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-2181): HTTP agents, timeouts (including 605 s completion agent), response size bounds, RemoteApi/AuthHttp implementations, and credential parsing."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read lines 1-800 of 842 (all production code and tests except trailing 42 lines of last test): WebSocket hint stream client, frame parsing, backoff/jitter, 4001 token expiry vs 1008 auth close, and polling interval calculation."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-1156): profile persistence, upsert_signed_in, atomic set_observed_and_pause_channels and set_observed_and_reopen_channels, ProfileRuntime::restore, and revocation helpers."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-2576): TUI snapshot aggregation, all_channel_bindings, all_spool_bytes, all_outbox_summary, leave_local, CoordinationCache, and SQLite authorizer regression test."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-1338): portable name validation, manifest/evidence digests, cache path resolution, orphan cache detection, and hydration state transitions."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-2924): WakeSupervisor, stop_closed membership origin check, channel_summary_for_bindings, delivery/handled recording, cancellation helpers, and sweep."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-22750) plus Cycle 38 regression tests (lines 38000-38738): startup ordering, daemon_loop, AcceptLoop, PendingAttach, PendingUpload, PendingHydration, DeferredRemote, resolve_deferred, sync/purge/retirement/queue schedulers, StoreCheck, profile state transitions, and revocation handling."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3400 covering remote staging, outbox/upload_progress state transitions, expire_queued, barrier_for, hold_draft/hold_profile_drafts/hold_channel_drafts/hold_agent_drafts, queue_values, discard, may_have_arrived, and resubmit_source/resubmit_commit/accept_held."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 1200-1600 and 1800-2150 covering validate_session_context, adopt_remote_channel, local_channel, channel_detached, remote_session_target, and running_remote_targets."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-605): quarantine_regression, quarantine_purged, quarantine_rows (+channel_id hints), find, discard, and tests."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "partial",
+      "note": "Read lines 1-300 to inspect server mutation_receipts behavior for agent rename and assign."
+    },
+    {
+      "module": "SC38-001",
+      "depth": "full",
+      "note": "Verified fixed: all 5 lifecycle UPDATE channels statements in src/sync.rs (lines 1995-2046, 2180-2260) guard observed_state IN ('purged', 'detached', 'membership_revoked') and preserve last_error; sync_runtime.bump_epoch is called in stop_departed_channel (src/service.rs:21712), apply_tombstone 404 (20776), Publish (17371), QueueReconcile (17507), and Resubmit (17624); regression tests exist in src/sync.rs:6277-6512 and src/service.rs:38496-38522."
+    },
+    {
+      "module": "SC38-002",
+      "depth": "full",
+      "note": "Verified fixed: snapshot::all_channel_bindings (src/snapshot.rs:365-395) loads (agent_id, binding_id) once, snapshot() passes at most 11 sorted binding IDs to wake::channel_summary_for_bindings (src/snapshot.rs:868-908, src/wake.rs:312-338), and wake::channel_summary is #[cfg(test)]; verified by SQLite authorizer test at src/snapshot.rs:2418-2575."
+    },
+    {
+      "module": "ARCH38-001",
+      "depth": "full",
+      "note": "Verified fixed (duplicate of SC38-002): per-channel bindings scan via wake::channel_summary eliminated in src/snapshot.rs and src/wake.rs."
+    },
+    {
+      "module": "SC38-003",
+      "depth": "full",
+      "note": "Verified fixed: WakeSupervisor::stop_closed (src/wake.rs:1012-1055) joins memberships checking COALESCE(m.origin <> 'remote_peer', 0) and cancels with CLASS_MEMBERSHIP_REVOKED; sync::cancel_demoted_wakes returns cancelled_bindings from ingest_events_notifying and ingest_snapshot (src/sync.rs:1505-1522, 1938-1960, 2138-2148); apply_events_page and apply_snapshot_page cancel those bindings on the supervisor (src/service.rs:20856-20860, 20976-20994); record_arrival gates on own.contains(recipient); covered by tests in src/wake.rs:2853-2923 and src/sync.rs:6277-6512."
+    },
+    {
+      "module": "ARCH38-002",
+      "depth": "full",
+      "note": "Verified fixed in audited scope: single grouped all_outbox_summary query in src/snapshot.rs:480-519, and +channel_id = ?1 planner hints in snapshot::leave_local (src/snapshot.rs:556-567), service::legacy_pending_counts (src/service.rs:9515-9525), and sync_quarantine::quarantine_rows (src/sync_quarantine.rs:146-175). (retention::local_preview_inner is outside primary area and not read.)"
+    },
+    {
+      "module": "LC38D-01",
+      "depth": "full",
+      "note": "Verified fixed for DeferredKind::Publish (src/service.rs:3555, 17315-17415, 22067-22093), but found incomplete for the other two operations_being_sent paths (DeferredKind::QueueReconcile and PendingUpload in UploadPhase::Publish): reported as SC39-001."
+    },
+    {
+      "module": "LC38C-01",
+      "depth": "full",
+      "note": "Verified UploadPhase::MarkUncertain and PendingUpload::commit_uncertain (src/service.rs:4753-4755, 4908-4913, 5508-5541), but found incomplete because operations_being_sent (src/service.rs:6755) and shutdown stop_unanswered (src/service.rs:1383-1387, 5534-5539) omit UploadPhase::MarkUncertain: reported as SC39-002."
+    },
+    {
+      "module": "LC38D-02",
+      "depth": "full",
+      "note": "Verified fixed: TransactionBehavior::Immediate helpers set_observed_and_pause_channels and set_observed_and_reopen_channels (src/profiles.rs:256-306) are used in ProfileRuntime::restore, DeferredKind::Logout (src/service.rs:17189-17198), mark_profile_reauth (19560-19570), mark_profile_locked (19595-19605), and reopen_profile (19523-19532), with idempotent runtime cleanup in profile_logout_command (14002-14006); tested in src/service.rs:38361-38424."
+    },
+    {
+      "module": "LC38D-03",
+      "depth": "full",
+      "note": "Verified fixed: DeferredKind::WebLink maps WorkerOutcome::Panicked to ErrorBody::reauth_required() (src/service.rs:17003); tested in src/service.rs:38219-38239."
+    },
+    {
+      "module": "LC38-03",
+      "depth": "full",
+      "note": "Verified fixed: PendingAttach::poll updates self.context = fresh_context (src/service.rs:4061-4069) and uses .optional() failing closed on journal errors for outbox state and receipt_of_send (src/service.rs:4117-4161); tested in src/service.rs:38569-38737."
+    },
+    {
+      "module": "LC38C-02",
+      "depth": "full",
+      "note": "Verified fixed: may_wait (src/service.rs:19852-19866) returns Result<bool, ErrorBody> rejecting non-boolean allow_queue with invalid_payload, propagated by reply_refusal and send/reply/resolve paths; tested in src/service.rs:38262-38304."
+    },
+    {
+      "module": "LC38-02",
+      "depth": "full",
+      "note": "Verified fixed: messages::expire_queued_with_timestamps (src/messages.rs:2024-2075) binds a single UTC timestamp and guards the failing UPDATE against may_have_arrived = 1 rows with complete/absent uploads."
+    },
+    {
+      "module": "LC38-01",
+      "depth": "full",
+      "note": "Verified fixed: run_daemon runs collect_legacy_adapters, claims::active_leases, and claims::uncertain_effects via at_start before AcceptLoop::start, set_manual_stop(false), print_ready, and worker/adapter launch (src/service.rs:463-466); tested in src/service.rs:38524-38552."
+    },
+    {
+      "module": "LC37-01",
+      "depth": "full",
+      "note": "Verified fixed together with SC38-001: messages::mark_archived_in_transaction (src/messages.rs:2261-2285) and all 5 sync.rs lifecycle UPDATE statements preserve purged, detached, and membership_revoked states and last_error."
+    },
+    {
+      "module": "LC37C-002",
+      "depth": "full",
+      "note": "Verified fixed for PendingUpload::fail (src/service.rs:5717-5729) which calls wait_for_journal() on waiting_upload journal errors; its Uncertain/stop_unanswered follow-up (LC38C-01) has the residual MarkUncertain gap reported as SC39-002."
+    },
+    {
+      "module": "LC37D-02",
+      "depth": "full",
+      "note": "Verified fixed together with SC38-003: TransitionApply leave propagates has_another_agent errors and cancels departing-agent wakes/launchers when another agent remains (src/service.rs:18748-18782); tested in src/service.rs:38087-38217."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code audit only; no shell commands, cargo build, cargo test, runtime benchmarks, or live network/process checks were executed (prohibited by audit boundaries)."
+  ],
+  "limitations": [
+    "No compilation, unit tests, integration tests, or runtime performance measurements could be run because shell execution and running Postquay/tests are prohibited by this read-only audit pass.",
+    "Modules outside the assigned 2-sync-client area (server internals except src/server/agents.rs, CLI, TUI, web frontend, packaging, and retention/legacy internals) were not audited except where directly called along client sync/service execution paths."
+  ],
+  "release_blockers": []
+}

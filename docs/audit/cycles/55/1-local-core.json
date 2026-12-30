@@ -1,0 +1,69 @@
+{
+  "summary": "Independent read-only audit of specialist pass 1-local-core (src/messages.rs non-test lines 1..5037 and src/service.rs lines 1..4514, tracing execution paths through the rest of src/service.rs, src/sync.rs, src/bindings.rs, src/snapshot.rs, src/workers.rs, src/sync_quarantine.rs, src/spool.rs, and local journal schemas). Verified all Cycle 54 fixes in and touching this area (SC54-001, LC54D-001, SC54-002) as well as earlier pending-review fixes (LC-003..006, LC-008, LC-010, LC-012, LC38C-01, LC38D-01, LC39C-01, LC39D-01, LC40-002, LC40B-001, LC40C-001, LC40D-003, CONC-01, PERF-04). Found zero actionable defects and zero release blockers in this pass.",
+  "findings": [],
+  "strengths": [
+    "Single-writer journal architecture on the daemon thread with strict separation from blocking file I/O (FilePool) and per-profile remote I/O (WorkerRegistry), preventing journal lock contention and head-of-line blocking.",
+    "Strong S4-R1 and S4-R3 messaging durability: outbox, held_drafts, and sync_quarantine preserve disjoint rowid ordering via NEXT_PLACE, delivery doubt (may_have_arrived) survives crashes and concurrent moves, and mark_accepted/mark_unanswered/doubt_operation reconcile rows moved out of outbox concurrently.",
+    "Comprehensive Cycle 54 per-agent ownership and archive barrier enforcement: barrier_for and resubmit_commit enforce memberships.origin = 'remote_self' (SC54-002), and sync ingest atomically holds demoted agents' waiting rows + dependent replies and marks last-agent revocations (SC54-001) as well as same-generation waiting rows on archived channels (LC54D-001).",
+    "Clean startup and shutdown discipline: all fallible local SQLite startup reads/recovery execute before IPC bind, manual_stop clearing, readiness announcement, and worker/adapter launches; daemon shutdown drains pending logouts/auth-loss/revoked-holds, settles unanswered sends and active uploads, answers all waiting clients, and flushes answers via ANSWERING.finish.",
+    "Well-bounded concurrency and IPC isolation: MAX_CALLS Seat accounting, MAX_SLOW_CLIENTS Attendants pools (READING/ANSWERING) with panic-safe Attending drop guards, Room per-profile background quotas, and consistent client_read_timeout budgets matching every deferred command."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs",
+      "depth": "full",
+      "note": "Read all non-test code (lines 1..5037) plus inspected key test helpers (lines 5038..5600). Verified SC54-001 helpers hold_demoted_agent_in_transaction (2335-2353) and mark_channel_membership_revoked_in_transaction (2358-2365); LC54D-001 helper hold_waiting_channel_in_transaction (2505-2518); SC54-002 barrier_for sender_agent_id ownership check (2238-2295) and resubmit_commit remote_self re-check (3448-3465); send/reply/resolve local & remote staging, digest & conflict checks, expire_queued_excluding (1825-1890), mark_accepted/mark_state/mark_refused/mark_unanswered/mark_unanswered_by_operation/doubt_operation, discard, resubmit_source/commit/accept_held, inbox/thread ONLY_HERE pagination, and NEXT_PLACE rowid ordering."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read assigned lines 1..4514 in full, plus followed execution paths through lines 4515..10950, 13700..14500, 15300..16100, 16900..25700 (non-test code; test suite lines 25701..50045 not read). Verified LC-003/SYNC-001 (5266-5271), LC-004/SYNC-008/CONC-02 (1244-1273, 6417-6520, 10275-10288, 10402-10417), LC-005/SYNC-005 (1032-1053, 7423-7533), LC-006/SYNC-010 (1239-1243, 7106, 7948-7955, 25344-25347), LC-008 (3675-3680, 18312-18345), LC-010 (6299-6390), LC-012 (645-655, 1443-1522), LC38C-01/LC39C-02 (5028-5037, 5247-5255, 5925-5975, 7535-7572), LC38D-01/LC39C-01/LC39D-01/SC39-001/LC40-002/LC40C-001/LC40D-001/SC40-001/SC40-002/LC40D-003 (861-863, 1453-1483, 3692-3715, 4265-4274, 5140-5148, 7461-7533, 7810-7916, 18500-18640, 24584-24760), LC40B-001 (9437-9440, 9486-9488), CONC-01 (1671-1890), PERF-04 (1203-1219), SC54-001 epoch bumps (23117-23127, 23275-23310), and SC54-002 call sites (5292-5298, 15419-15425, 19540-19546, 23824-23830)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1..3000 (SyncRuntime, page parsers, retirement application, ingest_events_notifying, ingest_snapshot, follow_owners, follow_departure, follow_assignment). Verified SC54-001 (2300-2392, 2482-2501), LC54D-001 (2415-2427, 2575-2615), and LC40B-001 (730-758, 2235-2258)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 1..2400 (all non-test code). Verified channel lifecycle resolution, detach/reattach, set_observed_lifecycle (1032-1102), validate_session_context (1297-1370), adopt_remote_channel (1780-1880), and LC-002/LC-007/LC-009/LC46B-001/LC53-002 interactions."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "partial",
+      "note": "Read lines 1..800. Verified SC54-002 channel-wide barrier_for(..., None, ...) call in leave_local (568) and outbox/binding pre-aggregation."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 1..1250 to verify WorkerRegistry queue serialization (WorkerHandle::queue lines 1129-1142), WorkerHandle::drop, SignIn lifecycle, and WorkerReply sign_in tagging."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "partial",
+      "note": "Read lines 1..250 to verify quarantine_regression, quarantine_purged, quarantine_rows, and discard upload_progress cleanup."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "partial",
+      "note": "Read lines 1..300 to verify quota reservation, stage_rows, delete_rows, and unreferenced_staged."
+    },
+    {
+      "module": "src/journal.rs and src/schema_{007,014,020,021}.sql",
+      "depth": "partial",
+      "note": "Read src/journal.rs lines 1..250 and schema migrations 7, 14, 20, and 21 to verify held_drafts CHECK constraints, rowid migration, outbox_by_operation, events_by_message, event_sequence triggers, and drain_pending."
+    }
+  ],
+  "checks_run": [
+    "Static read-only line-by-line audit of src/messages.rs (lines 1..5037) and src/service.rs (lines 1..4514), plus end-to-end call-graph tracing across src/service.rs, src/sync.rs, src/bindings.rs, src/snapshot.rs, src/workers.rs, src/sync_quarantine.rs, src/spool.rs, and local journal SQL schemas.",
+    "Direct code-level verification of Cycle 54 fixes (SC54-001, LC54D-001, SC54-002) and earlier pending-review fixes in this area against /tmp/pq-audit/neon.",
+    "Verified every request_with/request_at_with IPC wrapper in src/service.rs (lines 1950..3270) against client_read_timeout (lines 3386..3444)."
+  ],
+  "limitations": [
+    "Read-only static audit only: no builds, unit/integration tests, cargo clippy/fmt, or live runtime/fault-injection experiments were executed per sandbox rules.",
+    "Windows platform code paths were not verified at runtime and Windows is out of scope for this release.",
+    "Modules outside pass 1-local-core (server routes/storage, CLI parsing, TUI/web UI, self-update/packaging, and full unit/integration test suites) were not audited exhaustively except where execution paths directly crossed from src/messages.rs or src/service.rs:1..4514."
+  ],
+  "release_blockers": []
+}

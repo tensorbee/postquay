@@ -1,0 +1,96 @@
+{
+  "summary": "Round 42 server-security audit (commit d69beae) covering server identity, authentication, web sessions/passkeys/passwords, tenancy, membership, invitations, approvals, rate limiting, HTTP/CSP/CSRF boundaries, browser sign-in/rendering code, and channel lifecycle/purge/retention/upload deletion paths. Every Cycle 40-41 'fixed pending review' item in scope was verified directly against the snapshot: 3SM41-002, ARCH41-002, ARCH40-001, and PQ-074 are confirmed fixed; 4SS41-001 / 3SM41-001 / ARCH41-001 (and the two-phase retention path from ARCH40-002) are confirmed fixed for in-process writes and claim expiry ticks, but one concrete gap remains and is reopened as 4SS42-001 (P3): the in-process Writer::write_epoch CAS bypasses ChannelStamp validation without checking SQLite PRAGMA data_version, allowing concurrent cross-process commits from 'postquay server remove' or 'postquay server key revoke' (which revoke active claims and mark claim effects uncertain) to go undetected between WAL-reader preparation and writer-thread commit in preview_with_prepared, trim_request_with_prepared, and policy_run_with_prepared. No P0/P1/P2 defects or release blockers were found.",
+  "findings": [
+    {
+      "id": "4SS42-001",
+      "title": "Writer::write_epoch retention CAS misses concurrent cross-process SQLite commits from 'postquay server' CLI commands (reopens 4SS41-001 / 3SM41-001 / ARCH41-001)",
+      "category": "data-deletion-integrity",
+      "location": "src/server/retention.rs:871-893, 990-997, 1860-1867, 4825-4832; src/server/db.rs:703-707, 1205-1216, 1236-1248, 1383-1396, 1506, 1624-1626; src/cli/server_admin.rs:4-6, 514-525, 586-593",
+      "evidence": "1) src/cli/server_admin.rs:4-6 explicitly supports running 'postquay server' administrative commands against server.sqlite3 in a separate OS process while 'postquay serve' is live ('The server may be running at the same time: each command is one short transaction and SQLite makes the two take turns.'). 2) 'postquay server remove NAME' (src/cli/server_admin.rs:514-525 -> tenancy::remove_member -> end_account_sessions at src/server/tenancy.rs:641-664 -> claims::end_claims_of_closed_sessions at src/server/claims.rs:664-702) and 'postquay server key revoke KEY_ID' (src/cli/server_admin.rs:586-593 -> people::revoke_key -> tenancy::revoke_device_transaction -> end_device_sessions at src/server/tenancy.rs:621-637 -> claims::end_claims_of_closed_sessions) commit direct SQLite writes to the 'claims' and 'claim_effects' tables in another process. 3) In the live server, routes/retention.rs:84-99 (preview), routes/retention.rs:444-462 (trim), and retention.rs:5219-5234 (policy_tick) capture runtime.writer.write_epoch() (an in-process AtomicU64 at src/server/db.rs:703-707, incremented only after the server's own writer thread handles a WriteRequest at src/server/db.rs:1506) and pass Some(writer_epoch) into prepare_preview / prepare_trim_request / prepare_policy_run. 4) Whenever writer_epoch is Some(_), prepare_preview (retention.rs:990-997), prepare_trim_request (retention.rs:1860-1867), and prepare_policy_run (retention.rs:4825-4832) skip ChannelStamp::load (setting stamp: None). 5) Inside the writer's BEGIN IMMEDIATE transaction, prepared_matches (retention.rs:871-893) returns Ok(true) solely on 'prepared_epoch == current_epoch' (once earliest_open_expiry has not elapsed) without checking SQLite's cross-process PRAGMA data_version.",
+      "reproduction": "1) Start 'postquay serve' with a channel containing old messages where at least one message in the cutoff window has an active claim held by account A (on device D). 2) Issue a preview ticket (recording eligible_digest excluding account A's claimed thread), then start a trim request (POST /v1/channels/{id}/retention/trim), retention preview (POST /v1/channels/{id}/retention/preview), or scheduled policy tick. 3) After prepare_trim_request / prepare_preview / prepare_policy_run reads writer.write_epoch() and finishes its WAL-reader snapshot (but before the writer thread executes the queued WriteRequest), run 'postquay server remove <A>' or 'postquay server key revoke <key_id>' against the same config/database in another process so account A's active claim is revoked and its 'intent'/'started' claim_effects become 'uncertain'. 4) When the writer thread runs trim_request_with_prepared / preview_with_prepared / policy_run_with_prepared, thread_write_epoch is unchanged, so prepared_matches returns Ok(true) and commits the stale prepared evaluation (e.g., trim_request_with_prepared succeeds instead of returning StalePreview('candidate_changed'); preview_with_prepared mints a ticket with stale active_claims and eligible_digest; policy_run_with_prepared evaluates max_batch_threads/max_batch_bytes and schedules a trim job using stale counts).",
+      "root_cause": "The Cycle 41 fix for 4SS41-001 / 3SM41-001 / ARCH41-001 assumed that all concurrent SQLite writes pass through postquay serve's single in-process db::Writer thread and therefore increment Writer::write_epoch. However, postquay server CLI subcommands ('remove', 'key revoke', etc.) intentionally open and commit transactions directly against server.sqlite3 from a separate OS process, which never touches the running server's in-process AtomicU64.",
+      "impact": "During the window between WAL-reader preparation and writer-thread commit, a concurrent 'postquay server remove' or 'postquay server key revoke' mutation to 'claims' and 'claim_effects' is invisible to prepared_matches: (1) an operator trim commits against a stale candidate set instead of rejecting with StalePreview('candidate_changed'), (2) a retention preview ticket is minted with stale active_claims/eligible_digest, and (3) a scheduled retention policy run can schedule a stale batch or fail to pause with volume_exceeded when newly released claims push eligible volume past max_batch_threads/max_batch_bytes. Because 'postquay server remove' and 'key revoke' only revoke claims (expanding eligibility or turning intent/started effects into uncertain) rather than adding new active claims, this does not delete an actively claimed thread, limiting severity to P3.",
+      "recommendation": "Track the writer connection's last observed SQLite 'PRAGMA data_version' integer (initialized after opening the writer connection in src/server/db.rs) and pass a helper or mutable state into preview_with_prepared, trim_request_with_prepared, and policy_run_with_prepared. Inside the BEGIN IMMEDIATE transaction (after SQLite acquires the write lock and refreshes its pager/WAL read mark), query O(1) 'PRAGMA data_version' on the transaction connection; if it differs from the writer's last observed value, update the stored data_version and treat prepared_matches as false so the writer recomputes from live database state (fail-closed).",
+      "tradeoffs": "Querying PRAGMA data_version inside BEGIN IMMEDIATE adds one O(1) in-memory SQLite pragma read per two-phase retention commit with zero table scans. A cross-process write that committed before prepare_* started (with no intervening in-process writer request) can trigger one harmless fail-closed recomputation, which is negligible on low-frequency retention control-plane calls.",
+      "verification": "Add an integration/regression test in src/server/retention.rs or src/server/db.rs using a file-backed SQLite database in WAL mode with two separate rusqlite::Connection handles (simulating postquay serve's writer + reader alongside a separate 'postquay server' process): run prepare_trim_request / prepare_preview / prepare_policy_run with Some(writer_epoch), commit tenancy::remove_member or people::revoke_key on the second connection without incrementing writer_epoch, then invoke trim_request_with_prepared / preview_with_prepared / policy_run_with_prepared on the writer connection and assert that prepared_matches detects the PRAGMA data_version change, recomputes from live rows, and returns StalePreview('candidate_changed') for trim (and fresh counts/digest for preview and policy run).",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong fail-closed authentication and authorization architecture across all routes: uniform 404 on unknown/unauthorized channel, upload, job, and message IDs; mandatory OrgRole::Admin checks enforced inside writer transactions rather than relying solely on stale AuthContext snapshots; last-active-human-admin protection across remove_member, patch_member_if, and account leave.",
+    "Browser session security is well engineered: HttpOnly/SameSite=Strict cookies with __Host- prefix under HTTPS, double-submit CSRF header checked in constant time (subtle::ConstantTimeEq) alongside Origin validation, nonce-based strict CSP (script-src 'nonce-...'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'), Argon2id bounded password worker pool, recent-sign-in enforcement for sensitive browser mutations, and immediate URL fragment stripping (#code) plus strict open-redirect validation (/^\\/[a-z0-9]/) in web/src/pages/welcome.tsx.",
+    "All user-controlled message bodies, subjects, usernames, channel names, and attachment names are rendered as plain React text nodes with zero dangerouslySetInnerHTML/innerHTML usage, and bidirectional control characters are stripped from attachment filenames both server-side (routes/uploads.rs:716-745) and client-side (web/src/lib/utils.ts:39-41).",
+    "Data deletion (purge, retention trim, upload sweep) keeps file I/O off the single SQLite writer thread, enforces maintenance lease deferral (fail-closed on unreadable leases), drains open download streams before channel purge file deletion (with drain guard acquired before SQLite authorization in routes/uploads.rs:571), and rechecks download authorization (token/web session, device grant, org membership, channel membership) at least every 16 MiB or 30 s.",
+    "Cycle 40-41 retention and purge indexing/correctness fixes are cleanly implemented: 3SM41-002 (AND resolution IS NULL on active_effects), ARCH41-002 (schema v22 partial index uploads_by_channel_message matched by reconcile_message_retired), ARCH40-001 (INDEXED BY uploads_retired_pending and limit=1 probe in trim_files_done), lossless sorted-row SHA-256 ChannelStamp fallback, earliest_open_expiry guard, and deterministic channel-based test synchronization for PQ-074."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/retention.rs",
+      "depth": "full",
+      "note": "Audited full production code (lines 1-5350) and Cycle 41 regression tests (lines 8150-8343). Verified 3SM41-002 fixed (lines 394-399: active_effects includes 'AND resolution IS NULL'), ARCH40-001 fixed (lines 2784-2812, 2850-2863 use uploads_retired_pending; line 3265 uses limit=1 probe), ARCH40-002 fixed (lines 146-156 removes only.is_some() gate; two-phase prepare/commit wired). Verified 4SS41-001 / 3SM41-001 / ARCH41-001 fixed for in-process writes and claim expiry ticks (earliest_open_expiry lines 640-666, lossless sorted-row SHA-256 ChannelStamp lines 677-869, always-fresh devices lines 1077-1080), but reopened cross-process write_epoch gap as 4SS42-001 (lines 871-893, 990-997, 1860-1867, 4825-4832)."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "full",
+      "note": "Audited Writer, WriterClient, Readers, and all WriteRequest handlers (lines 1-2000). Verified in-process write_epoch implementation (lines 703-707, 1205-1216, 1236-1248, 1383-1396, 1506, 1624-1626) and traced its blind spot to external SQLite connections (4SS42-001)."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Audited all CLI server administration subcommands (lines 1-674). Confirmed concurrent external SQLite writes to claims/claim_effects via 'postquay server remove' (lines 514-525) and 'postquay server key revoke' (lines 586-593) while 'postquay serve' is running (lines 4-6), establishing 4SS42-001."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Audited full production code (lines 1-2980) including approve, request, job_status, revoke_all, verify, step, check_deletion, reconcile_deletion, reconcile_channel_purge, restored_reclaimable_blobs, reconcile_message_retired, scan_channel_files, DrainCache, run_job, settle_jobs, and worker. Verified ARCH41-002 fixed (lines 2059-2075 include 'AND message_id IS NOT NULL' matching uploads_by_channel_message) and ARCH40-001 fixed (lines 1927-1949 use uploads_retired_pending; lines 2022-2077 stamp uploads.retired_at and redact metadata)."
+    },
+    {
+      "module": "src/server/migrate.rs & src/server/schema/022_uploads_channel_message_index.sql",
+      "depth": "full",
+      "note": "Verified ARCH41-002 fixed: SCHEMA_VERSION = 22 (migrate.rs:16), migration 022 wired (migrate.rs:44-47), validate_objects verifies uploads_by_channel_message (migrate.rs:567-569) and ARCH40-001 index message_retirements_by_job (migrate.rs:564-566); 022_uploads_channel_message_index.sql:4-6 defines partial index on uploads(channel_id, message_id) WHERE message_id IS NOT NULL."
+    },
+    {
+      "module": "src/server/auth/{mod,config,extractor,tokens}.rs",
+      "depth": "full",
+      "note": "Audited token issuance, SHA-256 hashing, single-use refresh rotation with replay revocation, device/grant/org checks, and Axum auth extraction. No defects found."
+    },
+    {
+      "module": "src/server/web/{mod,api,sessions,passwords,passkeys}.rs",
+      "depth": "full",
+      "note": "Audited browser routes, CSP/cookie/Origin/CSRF enforcement, session lifecycle and replacement chain (goes_on), WebAuthn passkey registration/assertion/approvals, and Argon2id password verifier pool. Verified PQ-074 fixed (passwords.rs:607-637 uses deterministic mpsc channel barriers instead of wall-clock sleeps)."
+    },
+    {
+      "module": "src/server/{people,tenancy,membership,invitations,approvals,limiter,http,error,config,context,fs,check,lifecycle}.rs",
+      "depth": "full",
+      "note": "Audited identity, tenancy, membership, invitations, approvals, rate limiting, HTTP parsing, error mapping, config/fs/check-config validation, and archive/restore lifecycle. Re-verified earlier fixes intact: 4SS36-001 (tenancy.rs:656-662 revokes web_sessions in end_account_sessions), 4SS36-002 (tenancy.rs:413-415 rejects MembershipState::Removed in patch_member_if), and 4SS38-001 (http.rs:1013-1025 rejects unknown fields)."
+    },
+    {
+      "module": "src/server/routes/{mod,admin,org,channels,invitations,lifecycle,messages,retention,sessions,claims,coordination,transitions,uploads}.rs",
+      "depth": "full",
+      "note": "Audited all 13 HTTP route modules for authz boundaries, payload validation (4SS38-001 verified at routes/retention.rs:41-45 and routes/admin.rs:200-220), download drain guards, Content-Disposition bidi sanitization, and two-phase retention wiring (routes/retention.rs:84-99, 444-462)."
+    },
+    {
+      "module": "src/server/{uploads,claims,stream,agents,account_leave,mod}.rs",
+      "depth": "full",
+      "note": "Audited AppState wiring, startup deletion reconciliation, upload reservation/commit/download/recheck_stream/sweep_plan/apply_sweep, claim revocation on session close (claims.rs:664-702), stream authorization, agent rename/assign, and account leave."
+    },
+    {
+      "module": "web/{index.html,src/**}",
+      "depth": "full",
+      "note": "Audited index.html, main.tsx, lib/{api,session,threads,passkeys,utils,live,router,approvals}.ts, components/{password,recent-sign-in,layout}.tsx, and pages/{welcome,channels,approve,settings,people,computers}.tsx. Verified XSS resistance, CSRF header handling, fragment stripping, open-redirect guard, and filename bidi sanitization."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source audit of /tmp/pq-audit/neon at commit d69beae across all server identity, authorization, web, route, CLI admin, database, lifecycle, purge, retention, and upload modules plus browser TypeScript/TSX sources.",
+    "Cross-checked review-context/{findings.md,baseline.md,coverage.md,evidence.md,changes.diff} against actual implementation code for all Cycle 40-41 'fixed pending review' items (4SS41-001/3SM41-001/ARCH41-001, 3SM41-002, ARCH41-002, ARCH40-001, ARCH40-002, PQ-074) and key prior 4SS fixes (4SS36-001, 4SS36-002, 4SS38-001)."
+  ],
+  "limitations": [
+    "Read-only audit environment: no builds, unit/integration tests, SQLite runtime experiments, fuzzing, or live browser/WebAuthn tests were executed.",
+    "Findings and verification outcomes are derived strictly from static inspection of the read-only snapshot at /tmp/pq-audit/neon (commit d69beae)."
+  ],
+  "release_blockers": []
+}

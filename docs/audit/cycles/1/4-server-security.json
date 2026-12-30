@@ -1,0 +1,411 @@
+{
+  "summary": "Specialist pass 4-server-security reviewed commit b1be06b1262439b4178ba4809d6426bcce320437. I found 15 defects through static execution-path analysis, including six P1 findings. The principal release risks are stale authorisation during privileged writes, incomplete deletion verification, unsafe retirement revision reuse and inconsistent restoration of deletion records. I recommend withholding release until the P1 findings are resolved and independently exercised. No files were changed, product code executed or network services contacted.",
+  "findings": [
+    {
+      "id": "PQ-4SS-001",
+      "title": "Purge can certify removal while unreadable attachment directories remain",
+      "category": "Data deletion and privacy",
+      "location": "src/server/purge.rs:1216-1236,1297-1356 verify; 1753-1771 reconcile_channel_purge; 2198-2301 delete_channel_files, collect_and_remove, scan_channel_files, count_files",
+      "evidence": "collect_and_remove returns success when metadata or directory enumeration fails. scan_channel_files ignores removal errors. count_files again treats failed metadata and enumeration as zero files, and flatten discards individual directory-entry errors. Both the live worker and restore reconciler accept these zero counts before recording a removed tombstone. tests/server_purge.rs:1355-1429 exercises a readable directory without write permission, which takes a different error path.",
+      "reproduction": "Use a synthetic channel containing an attachment. Under an unprivileged server account, make its channel-level files directory inaccessible while retaining the file. Complete the authorised purge. Directory enumeration and recursive removal can both fail, yet the final scan reports zero and permits the tombstone. The same condition affects startup reconciliation.",
+      "root_cause": "Filesystem absence and inability to observe filesystem state are represented by the same successful result.",
+      "impact": "The server can report verified deletion while recoverable message attachments remain in its live data tree. A restored server can also become ready with those files present. This exceeds the documented limits concerning backups, WAL and physical erasure.",
+      "recommendation": "Treat only NotFound as proven absence. Propagate all other metadata, enumeration, entry and removal errors. Require a successful post-removal verification before publishing a removed outcome. Preserve unknown observations explicitly in failure reports.",
+      "tradeoffs": "Permission or transient storage failures will block completion until repaired. That is appropriate for an affirmative deletion guarantee.",
+      "verification": "Extend the existing Unix permission test with an unreadable channel root, inaccessible parent and injected enumeration errors. Assert failure, absence of a removed tombstone, refusal of restored readiness and successful retry after repair.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "PQ-4SS-002",
+      "title": "An in-flight passkey registration can recreate access after browser revocation or reset",
+      "category": "Session revocation and credential enrolment",
+      "location": "src/server/web/mod.rs:306-330 require_session; src/server/web/api.rs:1087-1121 signed_in, add_passkey; src/server/web/sessions.rs:158-187 browser_device, 340-374 registrant, 408-413 start_registration, 425-452 forget_ways_in, 659-736 finish_registration",
+      "evidence": "Middleware authenticates the cookie before the handler consumes its JSON body. signed_in reduces the session to account, organisation and sign-in time. The writer checks recency and spends the registration challenge but never validates the initiating session hash. Reset removes existing credentials and revokes sessions without clearing that registration challenge. browser_device can create a new grant, and finish_registration issues a fresh strong session. change_password correctly revalidates the original session at line 592.",
+      "reproduction": "Start registration from a recently authenticated browser. Admit its completion request through middleware and pause before the writer runs. From another connection, reset that person's sign-in or revoke the browser device. Resume completion with the valid registration response while the challenge is current and the person remains an active member.",
+      "root_cause": "The registration transaction trusts a previously authenticated identity snapshot and does not bind completion to a currently valid browser session.",
+      "impact": "A compromised browser can retain access through a newly registered passkey and seven-day strong session even after the administrator has completed a reset or revocation.",
+      "recommendation": "Carry the initiating session hash into registration, bind the challenge to that session and organisation, and call lookup_hash inside the completion transaction. Revoke outstanding registration challenges during credential resets.",
+      "tradeoffs": "Registrations interrupted by a legitimate sign-out or session replacement will need to restart.",
+      "verification": "Add deterministic writer-barrier tests covering logout, browser-device revocation, password reset and passkey removal between admission and completion. Assert that no passkey, replacement device grant or session is created.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "PQ-4SS-003",
+      "title": "Privileged bearer mutations can commit after the caller loses administrator rights",
+      "category": "Authorisation and privilege revocation",
+      "location": "src/server/auth/extractor.rs:44-76 from_request_parts, require_session; src/server/routes/sessions.rs:157-176 assign_agent; src/server/agents.rs:78-89 rename, 235-249,343-386 assign; src/server/membership.rs:1381-1397 require_active_member, 1608-1621 require_channel_admin; src/server/tenancy.rs:749-778 require_admin_transaction",
+      "evidence": "The extractor captures the organisation role before request-body processing and writer dispatch. assign and rename re-read only active membership, then consult context.org.role. The shared channel-admin helper also accepts the cached organisation-admin role immediately. By contrast, tenancy mutations explicitly detect demotion between token validation and the writer transaction.",
+      "reproduction": "Start an agent assignment as organisation administrator A and pause after authentication. Administrator B demotes A to an active ordinary member. Resume A's request with an active agent and eligible target device. The active-member check succeeds and A's cached role authorises reassignment, including the membership transfer and termination of prior agent sessions.",
+      "root_cause": "Different privileged operations use different freshness guarantees for the same authenticated principal.",
+      "impact": "A demoted administrator can complete a privileged transfer or rename after demotion, changing agent ownership and potentially granting access to private-channel history. Other cached-role fast paths share the risk.",
+      "recommendation": "Centralise transaction-time authorisation. Resolve the current organisation role, membership and relevant device or credential state before each privileged mutation. Use the existing tenancy transaction guard as a starting point.",
+      "tradeoffs": "Additional indexed reads increase individual write cost slightly. Shared checks also need to preserve legitimate channel-admin privileges.",
+      "verification": "Extend the existing concurrent-demotion tests to agent assignment, rename and channel invitation creation. Use barriers around extraction and writer execution, then assert unchanged ownership, sessions, membership and audit state after refusal.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "PQ-4SS-004",
+      "title": "A failed trim can resume under an already published retirement revision",
+      "category": "Retention consistency and deletion propagation",
+      "location": "src/server/schema/014_retention_jobs.sql:85-86 trim_jobs_one_active; src/server/retention.rs:1276-1318 trim_request, 1772-1798 retire_thread, 1803-1914 retire_batch, 2162-2187 verify_trim, 2242-2261 trim_step, 2584-2598 pending_trim_jobs, 2833-2858 worker, 2917-2929 retirements_feed; src/service.rs:18003,18147; src/sync.rs:1012-1021",
+      "evidence": "Failed jobs free the channel's active-job slot, yet remain resumable on subsequent worker wakes. Generation and retention revision are checked when admitting a new trim, not when resuming a failed one. Retirement rows and completion both use the original job revision plus one. Completion assigns that value unconditionally. A client that has already applied that revision requests only later revisions.",
+      "reproduction": "At revision zero, start trim A covering two eligible age groups. Cause failure before retirement by removing its operator's administrative qualification. Let another qualified operator complete narrower trim B at revision one and let a client apply that revision. Restore A's qualification and restart the server. A can resume and retire the remaining eligible threads under revision one again.",
+      "root_cause": "A failed job is simultaneously treated as terminal for admission and resumable for execution, without a revision fence on resumption.",
+      "impact": "Clients that consumed B's revision can permanently miss A's additional retirement records and retain deleted message bodies or attachment caches. Multiple intervening jobs can also allow the published revision to move backwards.",
+      "recommendation": "Fence every resumed job against the current generation and retention revision. Either preserve exclusive ownership of its revision until terminal resolution or supersede stale jobs and require a fresh preview. Publish revisions with conditional updates that cannot regress or reuse a completed revision.",
+      "tradeoffs": "Superseding failed work may require a new operator approval. Retaining exclusive ownership instead requires explicit recovery or cancellation controls.",
+      "verification": "Add a two-operator, two-job restart test with a client that has already advanced its cursor. Verify monotonically increasing revisions, complete retirement delivery and cache removal across failure, resumption and another intervening trim.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "large",
+      "regression_risk": "high"
+    },
+    {
+      "id": "PQ-4SS-005",
+      "title": "Restore can delete an unrelated thread and certify the requested message as retired",
+      "category": "Restore integrity and destructive operations",
+      "location": "src/backup.rs:180-237 DeletionRecord::validate, 1725-1754 merge_deletions; src/server/mod.rs:433-453 reconcile_pending_deletions; src/server/purge.rs:1714-1721 reconcile_channel_purge, 1897-1907,1946-2055,2134-2155 reconcile_message_retired",
+      "evidence": "Deletion validation checks identifier syntax and required fields. Reconciliation looks up the channel by channel_id alone. For a retirement it deletes every message matching the supplied thread_id, then independently inserts the supplied message_id as retired. Verification checks that the supplied thread is empty and that a retirement record exists for the supplied message. It does not check that a locally present message belongs to that thread or that the channel belongs to the record's organisation.",
+      "reproduction": "Restore a synthetic backup with two live threads A and B in one channel. Supply a structurally valid independent retirement record naming a message from A and the thread ID of B. Reconciliation deletes B, inserts a retirement row for A's message and passes its final checks while that message remains live.",
+      "root_cause": "Destructive reconciliation accepts independently valid identifiers without checking their relationships against the restored database.",
+      "impact": "An inconsistent replicated deletion log can destroy unrelated history, leave the intended content available and still produce an applied deletion record. The input is operator-controlled, so this is a recovery-integrity defect rather than an unauthenticated remote attack.",
+      "recommendation": "Before destructive work, validate organisation ownership and every locally knowable message-to-thread relationship. Reject contradictory records and conflicting existing retirement evidence. Retain support for legitimate messages absent from an older backup.",
+      "tradeoffs": "Some previously accepted inconsistent logs will require operator repair. Preflight validation adds database reads during restore.",
+      "verification": "Add restore fixtures with mismatched organisation, message and thread IDs, including conflicting duplicate records. Require deletion failure before unrelated history changes. Retain tests for absent messages, already-applied records and legitimate complete-thread retirement.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "high"
+    },
+    {
+      "id": "PQ-4SS-006",
+      "title": "Retention approval does not bind the effective policy expiry shown to the approver",
+      "category": "Destructive-action consent",
+      "location": "src/server/retention.rs:3443-3463,3484-3518,3544-3571 policy_change; src/server/approvals.rs:59-120 require, 141-147 record; web/src/lib/approvals.ts:35-44 describe",
+      "evidence": "The approval summary contains row.expires_at, but the digest contains the optional input.expires_in_seconds. An update with no expiry inherits the current stored expiry each time. The approval consumer matches the digest without comparing the saved summary or policy version. Explicit relative lifetimes are also recalculated from the later execution time.",
+      "reproduction": "Request approval to shorten a policy's minimum age while leaving expiry unspecified. Before the approved command is repeated, have another administrator extend only the policy expiry. Repeat the first command with its original inputs. Its digest still matches, so the shorter age takes effect with the later expiry, although the original approval displayed the earlier date.",
+      "root_cause": "Consent is bound to a mixture of input parameters and resolved policy fields rather than the complete effective policy and its prior state.",
+      "impact": "Automatic irreversible deletion can continue beyond the date the person reviewed. Two independently approved modifications can produce a combined policy that neither person approved.",
+      "recommendation": "Freeze the effective policy, absolute expiry and policy version when creating the approval. Apply those values once, or refuse the command as stale if the underlying policy changed.",
+      "tradeoffs": "Concurrent policy changes will invalidate outstanding approvals. The preview must preserve its resolved timestamp for a valid retry.",
+      "verification": "Test an intervening expiry-only update, a revoke and regrant, and delayed consumption across a date boundary. Assert that the resulting policy exactly matches the approved values or requires fresh consent.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "PQ-4SS-007",
+      "title": "Restore retains channel invitations and recorded second-approver consent",
+      "category": "Backup security and replay",
+      "location": "src/backup.rs:1280-1297 restore cleanup; src/server/schema/004_membership.sql:74-93 invitations; src/server/schema/012_purge.sql:94-100 purge_approvals; src/server/membership.rs:915-1008 redeem_invitation; src/server/purge.rs:427-458 approve, 561-602 request; docs/hld/17-keys-and-web-app.md Limits",
+      "evidence": "Restore deletes web_sessions, web_links, passkey_challenges and approvals and revokes invites. Channel membership links use a separate invitations table, and committed second-approver consent uses purge_approvals. Neither is invalidated. The purge request still checks the ticket and current eligibility of the second administrator, but accepts the restored consent record.",
+      "reproduction": "Back up while a private-channel invitation is pending. Consume it and leave the channel, then restore the backup before the original invitation expires. The intended active account can redeem the restored pending invitation again. Separately, restore a still-valid purge ticket after its second administrator has recorded consent and observe that the second consent is already satisfied.",
+      "root_cause": "Restore cleanup covers the newer web credential tables without accounting for all durable authorisation records in the server schema.",
+      "impact": "An ostensibly spent channel invitation can grant access again. A restored purge can reuse earlier second-party consent, although it still requires a valid requester approval and eligible second administrator. This conflicts with the documented assurance that unused links and approvals do not return.",
+      "recommendation": "Invalidate pending channel invitations and outstanding destructive-action tickets during restore. Preserve historical approval records separately from records that remain executable.",
+      "tradeoffs": "Administrators will need to reissue pending invitations and repeat outstanding destructive previews after recovery.",
+      "verification": "Back up and restore fixtures containing every invite type, a consumed-after-backup channel invitation and a second-approved purge ticket. Verify that all pre-restore capabilities are unusable while historical audit evidence remains available.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "PQ-4SS-008",
+      "title": "An open browser tab can submit an administrative action to a different organisation",
+      "category": "Browser identity and tenant isolation",
+      "location": "web/src/lib/api.ts:31-49 csrf, api; web/src/main.tsx:30-47 App, 76-83 SignedIn; web/src/pages/people.tsx:66-83 add; src/server/web/api.rs:792-829 add_person; web/dist/app.js corresponding bundled handlers",
+      "evidence": "The app retains the initial identity in React state. Focus refreshes approvals, not the signed-in identity. Each mutation reads the current shared CSRF cookie immediately before fetch. The Add person request carries name, admin and returning, with the organisation supplied entirely by the current server session. The committed bundle contains the same behaviour.",
+      "reproduction": "Open the Add person dialog as an administrator of organisation A. In a second tab on the same origin, sign in as an administrator of organisation B. Return to the first tab and submit its existing dialog. The request carries B's session and matching CSRF cookie while the page still presents A's identity.",
+      "root_cause": "Browser state and mutations are not bound to the session that populated the page. Cookie rotation silently changes the principal used by an existing form.",
+      "impact": "A legitimate administrator can accidentally create a person or grant administrator rights in the wrong organisation. Other actions with no explicit tenant identifier have the same exposure. The server still enforces the new session's actual permissions.",
+      "recommendation": "Bind the rendered application to a session-specific identity marker and CSRF value. Invalidate existing forms and cached data when that identity changes. Recheck identity on focus and propagate sign-in changes across tabs.",
+      "tradeoffs": "Switching accounts can discard unfinished forms. A session-bound client context requires coordinated handling of legitimate session refreshes.",
+      "verification": "Use two browser tabs and two synthetic organisations. Switch sessions while an add-person or settings dialog is open and assert that the stale form cannot mutate either organisation without a fresh review.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "PQ-4SS-009",
+      "title": "Revoked historical membership shadows a valid new channel membership",
+      "category": "Membership lifecycle and access control",
+      "location": "src/server/account_leave.rs:317-351 account_leave; src/server/membership.rs:973-1056 redeem_invitation, 1085-1104 join_channel, 1195-1203 list_channels, 1498-1522 channel_membership, 1580-1605 require_channel_member_read; src/server/schema/004_membership.sql:59-72; src/server/sync.rs:185-195; src/server/uploads.rs:941-972",
+      "evidence": "Account leave retains revoked membership rows. Redemption with a different agent name can insert a new active membership for the same account and channel. The channel list selects active rows, while channel_membership selects the oldest row without filtering state and only subsequently checks whether that row is active. The schema permits multiple agents per account.",
+      "reproduction": "Join a private channel, leave through account-leave, and later redeem a fresh invitation with a different agent name. The redemption succeeds and the channel appears in the active list. Fetch events or an authorised attachment. The older revoked membership is selected and the read is refused.",
+      "root_cause": "Historical agent membership and current account access use inconsistent selection rules.",
+      "impact": "A legitimately re-enrolled person can see a channel but cannot synchronise or download its content. Team-open rejoining can also be blocked by the historical agent row.",
+      "recommendation": "Separate historical membership lookup from active access lookup. Define the effective role and visible history when an account has multiple active agents, and use that rule consistently across joining, listing, reading and administration.",
+      "tradeoffs": "Changing selection order without defining the history rule could unintentionally broaden access. Existing multi-agent and transfer cases need regression coverage.",
+      "verification": "Exercise leave and rejoin under both history policies, including multiple agents, reassignment and retired names. Confirm channel listing, event access, attachments and the exact new history floor.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "high"
+    },
+    {
+      "id": "PQ-4SS-010",
+      "title": "Team-open joins can consume names and capacity reserved by pending invitations",
+      "category": "Invitation integrity and resource limits",
+      "location": "src/server/membership.rs:674-690 create_invitation, 959-970 redeem_invitation, 1085-1125 join_channel, 1638-1676 agent_name_taken, pending_reservation_exists, agent_count; src/server/agents.rs:146-158 rename; src/server/schema/004_membership.sql:90-93",
+      "evidence": "Invitation creation checks both reserved names and the combined agent-plus-pending count. Agent rename also protects pending reservations. Direct team-open joining checks only existing agent names and the current agent count. The invitation-name unique index covers invitations alone.",
+      "reproduction": "Create a team-open channel and reserve an unused agent name for account A with a pending invitation. Before redemption, account B joins directly using that name. A's valid invitation then fails with agent_name_taken. At the channel limit a direct join can likewise take the last reserved slot.",
+      "root_cause": "The direct-join path omits the reservation invariants implemented by the other name-allocation paths.",
+      "impact": "An ordinary member can strand another person's valid invitation or occupy its reserved identity. Account-bound secret verification still prevents direct redemption by the wrong person.",
+      "recommendation": "Use one transaction-level name and capacity reservation check for direct joins, invites, redemption and rename. Sweep expired reservations consistently and exclude only the invitation being legitimately consumed.",
+      "tradeoffs": "A direct join may have to wait for an outstanding reservation to expire or be revoked.",
+      "verification": "Add integration tests for competing direct joins and invitations, capacity at the boundary, expiry and simultaneous writers. Confirm the intended account can redeem its live reservation.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "PQ-4SS-011",
+      "title": "A channel removed from the browser's authorised list can remain visible with cached messages",
+      "category": "Browser privacy and revocation",
+      "location": "web/src/pages/channels.tsx:57-89 useMessages, 115-158 Channels, 171-194,233-238,317-359 ChannelView and Conversation; web/src/lib/api.ts:73-97 useData; src/server/web/api.rs:1353-1411 live, still_visible",
+      "evidence": "The channel list refreshes periodically, but an explicit channelId remains selected even when it disappears from the refreshed list. The component key therefore stays unchanged. Failed detail and message reads leave their last successful data in memory, and the conversation continues rendering alongside an error. The server correctly filters inaccessible live hints.",
+      "reproduction": "Open a private channel using its explicit browser URL and display a message. From a separate authorised client, remove that account's channel access while leaving its organisation session active. Wait for the browser's channel-list refresh and subsequent detail refusal. The listing loses the channel while the existing conversation remains rendered.",
+      "root_cause": "The browser treats an authorisation loss like a transient reload failure and does not invalidate the selected channel's cached content.",
+      "impact": "Previously displayed private message text and participant details remain visible after access is withdrawn, including on a shared workstation. This is a client-side privacy problem. It does not establish that the server returns new unauthorised messages.",
+      "recommendation": "Unmount or clear the channel view when a successful authoritative list no longer contains its ID. Clear sensitive cached data on explicit access refusal, and distinguish those responses from transient connectivity failures.",
+      "tradeoffs": "Users lose the previous view when access is withdrawn. A temporary network outage can still retain the last good view if the product explicitly chooses that behaviour.",
+      "verification": "Run a browser test with an open explicit channel URL, revoke membership and assert that message text, roster and attachment links disappear. Verify that an unrelated channel remains available.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "PQ-4SS-012",
+      "title": "Multi-organisation password lookup can exclude valid credentials and block unrelated successful sign-ins",
+      "category": "Authentication correctness and rate limiting",
+      "location": "src/server/web/passwords.rs:23-28 MAX_CANDIDATES, 158-205 Gate::check, 211-224 find, 241-255 select, 368-391 one_known_password_does_not_clear_guesses_at_another; src/server/web/api.rs:499-524 sign_in_password; src/server/tenancy.rs:242-255,281-305 add_member",
+      "evidence": "A single account may belong to several organisations with separate passwords. The lookup limits matching password rows to three even for an exact account handle. The supplied organisation selector is applied only after this limited lookup and password checks. The gate counts every candidate before verification, clears only successful matches and rejects the entire set if any candidate is blocked. The unit test's successful single-candidate check bypasses the public lookup behaviour.",
+      "reproduction": "Give an account four active organisation memberships and four distinct passwords. The fourth organisation in SQL order cannot be selected by its valid password, even with its organisation ID. With two memberships, repeatedly sign in successfully to A within the 15-minute window. B accumulates failures and eventually prevents the public endpoint from checking A's correct password too.",
+      "root_cause": "The limit intended to bound ambiguous display names is applied to organisation memberships, and tenant selection happens after shared candidate throttling.",
+      "impact": "Valid users can be locked out of an organisation, and successful use of one organisation can deny access to another. The documented independent credentials do not provide independent availability.",
+      "recommendation": "Disambiguate accounts separately from memberships. Support an organisation-scoped lookup before candidate limiting and expensive verification. Keep guessing protections scoped to the credentials actually being tested without revealing unauthenticated membership details.",
+      "tradeoffs": "The sign-in flow may require an additional organisation-selection mechanism. Avoid weakening guessing resistance or introducing a membership-discovery response.",
+      "verification": "Test one account in four organisations, distinct and shared passwords, organisation selection and repeated successful sign-ins. Verify that the intended credential remains reachable and that wrong guesses still trigger the correct limits.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "high"
+    },
+    {
+      "id": "PQ-4SS-013",
+      "title": "Password hashing concurrency is not bounded when request futures are cancelled",
+      "category": "Authentication resource exhaustion",
+      "location": "src/server/web/passwords.rs:63-75 Gate, 148-152 Gate::hash, 176-197 Gate::check; src/server/web/mod.rs:68-75 router; src/server/http.rs:38-39 REQUEST_TIMEOUT",
+      "evidence": "The two-permit semaphore guard is held by the async caller awaiting spawn_blocking. Dropping that caller releases its permit even though an already-running blocking hash continues. The web timeout layer can cancel a request while its blocking work is in progress. The module explicitly relies on two simultaneous operations to bound Argon2 memory use.",
+      "reproduction": "In a controlled test, pause two blocking hash workers after they start. Cancel their awaiting request futures or expire the request timeout. Submit additional checks before releasing the original workers. The semaphore permits are available to the new tasks while the first hashes are still active.",
+      "root_cause": "The capacity permit belongs to the request future rather than the lifetime of the expensive blocking operation.",
+      "impact": "Under cancellation or heavy load, actual simultaneous password hashing can exceed the intended two-operation memory budget and compete with unrelated blocking work. No runtime resource measurements were made.",
+      "recommendation": "Acquire owned permits and move them into the blocking closures. Preserve the pre-check of guessing limits and consider a bounded admission queue with an explicit overload response.",
+      "tradeoffs": "Cancelled requests will continue occupying capacity until their hashes finish. This reduces availability briefly while maintaining the intended resource bound.",
+      "verification": "Instrument active blocking jobs in a deterministic cancellation test. Assert that the peak remains at two across request cancellation, timeout and normal completion, and verify that permits are always returned.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "PQ-4SS-014",
+      "title": "Unauthenticated passkey challenge creation has no successful-request budget",
+      "category": "Resource exhaustion and authentication availability",
+      "location": "src/server/web/api.rs:35-46 open_routes, 157-178 Guard, 398-412 sign_in_start; src/server/web/sessions.rs:26 CHALLENGE_LIFETIME, 266-289 new_challenge; src/server/schema/016_keys.sql:72-78 passkey_challenges; src/server/limiter.rs:38-80",
+      "evidence": "The public sign-in start route checks only whether the source has already accumulated failures. Successful challenge requests do not consume that budget. Each reaches the single writer, deletes expired challenge rows and inserts another five-minute entry. The schema has a challenge-hash primary key and no expiry index or outstanding-challenge cap.",
+      "reproduction": "In an isolated harness, issue repeated valid sign-in-start requests without completing authentication. Observe the outstanding challenge count and writer operations over the challenge lifetime. The existing failure limiter does not bound successful starts.",
+      "root_cause": "A failure-based guessing limiter is also being relied upon for a successful unauthenticated operation that allocates durable state.",
+      "impact": "Challenge creation can consume writer capacity and grow the active challenge table. Repeated unindexed expiry cleanup increases work as the table grows, affecting legitimate authentication and messaging writes. The practical throughput impact remains unmeasured.",
+      "recommendation": "Add separate admission limits for challenge issuance, bound outstanding challenges, index expiration and clean up in bounded batches. Keep sign-in failure accounting independent.",
+      "tradeoffs": "Shared networks need enough allowance for legitimate concurrent sign-ins. A global limit also needs a predictable recovery path.",
+      "verification": "Use a synthetic fixed-clock load test to establish maximum outstanding rows, writer responsiveness, expiry recovery and fair access for another source. Verify normal passkey enrolment and sign-in remain functional.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "PQ-4SS-015",
+      "title": "The trim cancellation endpoint distinguishes another tenant's purge job from an unknown job",
+      "category": "Tenant isolation and metadata disclosure",
+      "location": "src/server/routes/retention.rs:415-439 cancel; src/server/retention.rs:1493-1519 trim_cancel; src/server/purge.rs:753-785 job_status; src/server/error.rs:365,399-410 status",
+      "evidence": "When the trim lookup misses, trim_cancel checks for a purge job by job_id alone and immediately returns job_not_cancellable if one exists. This occurs before organisation, active-member and channel-admin checks. The ordinary purge status path checks organisation and authorised operator visibility. Unknown IDs return 404 and existing purge IDs return 409.",
+      "reproduction": "Use two synthetic tenants. Obtain a purge job identifier in tenant A. Submit a valid cancellation request for it as an authenticated member of B, then submit the same request with an unknown UUID. Compare the 409 and 404 responses.",
+      "root_cause": "A special-case error for purge jobs bypasses the normal tenant-scoped job lookup.",
+      "impact": "A caller possessing a candidate identifier can confirm that a purge job exists outside their authorised scope. UUID entropy limits discovery, and the endpoint does not grant cancellation or disclose message content.",
+      "recommendation": "Route the purge fallback through the same tenant and visibility checks as job status. Return job_not_cancellable only to callers who may see that job.",
+      "tradeoffs": "An unauthorised caller will receive a less specific error, consistent with the existing tenant concealment contract.",
+      "verification": "Add paired cancellation tests for unknown, foreign-tenant, unauthorised same-tenant and authorised purge jobs. Require indistinguishable 404 responses for the first three cases and 409 only for the authorised case.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Opaque access and refresh credentials are stored as hashes. Refresh rotation, reuse detection and organisation-specific revocation have explicit transactional handling.",
+    "The tenancy mutation path rechecks administrator status inside the writer transaction and protects the last active human administrator. Existing concurrency tests provide a useful pattern for the missing checks elsewhere.",
+    "Browser middleware checks Origin, session-bound CSRF and strong-session status. View-only command-line sessions and script devices have explicit restrictions.",
+    "Password hashing uses salted Argon2id. Passkey assertions check the relying-party identity, origin, user verification, challenge purpose and signature.",
+    "Browser message bodies and subjects are rendered as React text children. The reviewed committed JavaScript bundle preserves this behaviour. Security headers include a nonce-based script policy and no-referrer.",
+    "Ordinary event reads and attachment downloads enforce membership and visible history floors. Request logging records matched route templates instead of raw request URIs.",
+    "Purge and trim use durable checkpoints, content-free retirement evidence and bounded batches. The existing failure and recovery fixtures provide a substantial foundation for the missing negative cases."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/auth/{config,extractor,mod,tokens}.rs",
+      "depth": "partial",
+      "note": "Reviewed credential lifetimes, bearer extraction, token lookup, rotation, logout, reuse handling, device resolution and selected tests. Did not execute credential flows."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "partial",
+      "note": "Reviewed setup, names and returning identities, invitation purposes and replacement, device enrolment, script-key issuance and exchange, and selected tests."
+    },
+    {
+      "module": "src/server/tenancy.rs",
+      "depth": "partial",
+      "note": "Reviewed organisation grants, membership creation, role changes, administrative guards, removal, device revocation and concurrent-demotion tests."
+    },
+    {
+      "module": "src/server/{membership,invitations}.rs",
+      "depth": "partial",
+      "note": "Traced reservation, preview, redemption, repeated joins, membership lookup and history selection. Reviewed selected invitation and tenant-isolation tests."
+    },
+    {
+      "module": "src/server/{approvals,lifecycle}.rs",
+      "depth": "partial",
+      "note": "Reviewed approval binding, storage, expiry, consumption, ticket extension, archive and restore authorisation. Did not enumerate every lifecycle receipt combination."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "partial",
+      "note": "Traced second-party approval, job verification, file deletion, rescan, restoration of purge and retirement records, and selected failure tests. Did not simulate filesystem failures."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Reviewed preview fencing, trim admission, operator validation, cancellation, retirement, reclamation, verification, worker resumption, retirement pagination and policy consent. Scheduler and policy outcome paths received selective review."
+    },
+    {
+      "module": "src/server/{limiter,http,error,config}.rs",
+      "depth": "partial",
+      "note": "Reviewed route classification, guard placement, request bounds, failure accounting, forwarded addresses, public-origin validation, error distinctions and logging. Did not exhaustively inspect every response or configuration permutation."
+    },
+    {
+      "module": "src/server/web/{mod,api,sessions}.rs",
+      "depth": "partial",
+      "note": "Traced browser routing, origin and CSRF checks, setup, strong and view-only sessions, registration, resets, administrative mutations, message reads and live hints."
+    },
+    {
+      "module": "src/server/web/{passkeys,passwords}.rs",
+      "depth": "partial",
+      "note": "Reviewed WebAuthn registration and assertion handling, password normalisation, candidate discovery, expensive-work admission, guessing limits and selected tests. No real authenticator interoperability testing."
+    },
+    {
+      "module": "src/server/routes/{admin,channels,invitations,lifecycle,retention,sessions}.rs",
+      "depth": "partial",
+      "note": "Reviewed selected authenticated handlers, request validation, writer dispatch and job or membership error paths."
+    },
+    {
+      "module": "src/server/routes/{mod,org,messages,claims,coordination,transitions,uploads}.rs",
+      "depth": "skimmed",
+      "note": "Inspected route boundaries and selected identity or attachment paths. Claim, coordination and handover state machines were outside the primary specialist pass."
+    },
+    {
+      "module": "src/server/{agents,account_leave,sync,uploads,db,mod,fs}.rs",
+      "depth": "partial",
+      "note": "Followed ownership transfer, account departure, visibility checks, writer dispatch, startup reconciliation, stream authorisation and filesystem protections where relevant."
+    },
+    {
+      "module": "src/server/schema/{004_membership,012_purge,014_retention_jobs,016_keys}.sql and related migrations",
+      "depth": "partial",
+      "note": "Inspected relevant primary keys, indexes, job constraints, approval records, challenge storage and deletion triggers. Migration execution was unavailable."
+    },
+    {
+      "module": "src/backup.rs, src/service.rs, src/sync.rs, src/client/mod.rs",
+      "depth": "partial",
+      "note": "Followed restore validation, cleanup, independent deletion handling, client retirement cursors and origin validation. Did not audit the entire backup format or local service."
+    },
+    {
+      "module": "web/src/{main.tsx,lib/api.ts,lib/live.ts,lib/approvals.ts,pages/channels.tsx,pages/people.tsx,pages/welcome.tsx}",
+      "depth": "partial",
+      "note": "Reviewed identity refresh, cookie and CSRF handling, sign-in navigation, tenant-sensitive forms, message rendering, cached data and event updates."
+    },
+    {
+      "module": "web/src/lib/passkeys.ts, web/src/pages/settings.tsx, web/dist/app.js",
+      "depth": "skimmed",
+      "note": "Checked selected passkey options, password UI constraints and bundled security-relevant handlers. Did not rebuild or compare the complete generated bundle."
+    },
+    {
+      "module": "tests/{web,auth,server_tenancy,server_membership,server_purge,server_trim,server_deletions}.rs and inline Rust tests",
+      "depth": "partial",
+      "note": "Inspected existing security and recovery scenarios and selected assertions. Tests were read only."
+    },
+    {
+      "module": "Cargo.toml, Cargo.lock, web/package.json, web/package-lock.json, deploy/Caddyfile.template",
+      "depth": "skimmed",
+      "note": "Checked selected authentication dependencies, lockfile presence, frontend stack, TLS proxy boundaries and access-log filtering. No advisory or complete licence audit."
+    },
+    {
+      "module": "docs/hld/17-keys-and-web-app.md, docs/system.md, docs/release/{RELEASE_DECISION,RELEASE_CANDIDATE}.md, docs/sprints/CURRENT_SPRINT.md",
+      "depth": "partial",
+      "note": "Compared implementation against documented security and recovery limits, current release decision and platform matrix. The web identity design received detailed review."
+    }
+  ],
+  "checks_run": [
+    "Read-only repository inspection and commit identification with git rev-parse, file listings, line-numbered source reads and targeted text searches.",
+    "Static tracing from HTTP middleware through request handlers, writer transactions, SQL predicates and credential or deletion state transitions.",
+    "Cross-checked server-side deletion revisions against client retirement ingestion and cursor advancement.",
+    "Inspected selected existing unit and integration test assertions, including Unix permission failure, tenant isolation, invitation reservation, password guessing and browser logout.",
+    "Compared selected browser source handlers with their committed web/dist/app.js representations.",
+    "No builds, product executions, test suites, benchmarks, network calls or repository-writing diagnostics were performed."
+  ],
+  "limitations": [
+    "All confirmed findings are established by static code analysis. Their reproduction sequences are proposed controlled tests and were not executed.",
+    "The read-only, offline review constraints precluded cargo tests, npm tests, scripts/verify.py, live server and browser workflows, fault injection, screenshots and multi-client concurrency measurements.",
+    "No latency, throughput, memory, disk-growth or resource-exhaustion measurements were collected. Performance implications are inferred from the implementation.",
+    "No current vulnerability database, dependency advisory scan, complete transitive licence check or release-artifact verification was available.",
+    "Linux and macOS runtime behaviour, native authenticators, keychains, production TLS and Caddy deployment were not exercised. Windows is outside this release's supported scope.",
+    "The review concentrated on domains 3 and 12. Other domains were followed where they affected identity, privacy, deletion or recovery. This is not a complete product-wide architecture, usability or delivery audit.",
+    "The repository's conditional S11 release evidence does not establish runtime verification of the later identity and password migrations reviewed in this snapshot."
+  ],
+  "release_blockers": [
+    "PQ-4SS-001 — A removed tombstone must require successful observation and verification of live attachment deletion.",
+    "PQ-4SS-002 — Revoked browser sessions must be unable to register replacement credentials.",
+    "PQ-4SS-003 — Privileged writes must revalidate current authority inside the writer transaction.",
+    "PQ-4SS-004 — Failed trim recovery must preserve monotonic, complete retirement delivery to clients.",
+    "PQ-4SS-005 — Restore must reject contradictory deletion records before deleting unrelated history.",
+    "PQ-4SS-006 — The effective automatic deletion policy must match the precise consent granted by the operator."
+  ]
+}

@@ -1,0 +1,63 @@
+{
+  "summary": "Completed a full read-only audit of src/messages.rs (non-test code, lines 1..5000) and src/service.rs (lines 1..4514), following execution paths out into src/service.rs (lines 4515..25600), src/bindings.rs, src/sync.rs, src/sync_quarantine.rs, src/workers.rs, and src/server/lifecycle.rs. All Cycle 53 fixes in this area (LC53-002/LC53B-001, LC53-001/LC53B-002/LC53C-001/LC53D-001, LC53D-002/LC53C-002/SC53-001, LC53D-003) and prior Cycle 1 fixes touching this area (LC-003, LC-004, LC-005, LC-006, LC-008, LC-010, LC-012, CONC-01, CONC-02, PERF-04) were verified directly against the snapshot code. Zero actionable defects were found.",
+  "findings": [],
+  "strengths": [
+    "Atomic single-transaction message, event, outbox, attachment, and legacy publication commits in src/messages.rs (publish, stage_remote, hold_draft, hold_draft_archived, record_membership_revoked, accept_held, mark_accepted, resubmit_commit) prevent local/outbox divergence across crashes and concurrent channel holds.",
+    "Cycle 53 S4-R3 barrier unification (messages::is_waiting_for_hold, hold_waiting_channel_in_transaction, revoke_agent_in_transaction, bindings::set_observed_lifecycle, and prepare_queue_entries waits_for_files handling) consistently holds both consented and default (allow_queue = false) queued attachment-staged rows on archived and membership_revoked channels while leaving non-consented receipt-only rows in outbox for settlement.",
+    "Bounded concurrency and IPC isolation in src/service.rs (AcceptLoop, READING/ANSWERING Attendants with MAX_SLOW_CLIENTS = 32, RAII Seat capping MAX_CALLS = 128, Room background slot budgeting, MAX_PENDING_REMOTE = 64, MAX_PENDING_ATTACHMENTS = 16, PendingChecksums on FilePool) keep local commands responsive under slow clients, hung remotes, and large attachment I/O.",
+    "Ordered daemon startup and shutdown in src/service.rs (all fallible journal recovery steps before IPC bind/readiness announcement; shutdown draining pending_logout, pending_stream_auth, pending remote publishes/reconciles, pending uploads, pending_revoked_holds, settled uploads, and queued calls with explicit error replies) preserve delivery doubt and prevent silent drops.",
+    "Channel epoch fencing across Sync, Tombstone, and Retirements (give_up, resolve_deferred, rearm_stale_sync, rearm_stale_tombstone with channel_owes_purge_probe, rearm_stale_retirements) prevents stale pre-detach/pre-regression replies from mutating detached, purged, or freshly reattached stopped channels while still re-arming active or pending channels.",
+    "Query-plan discipline in src/messages.rs (+channel_id planner hints on WAITING_OF_CHANNEL and CHANNEL_PENDING_OPERATION_IDS_SQL, indexed inbox/thread queries with ONLY_HERE handling and PAGE_BYTES bounding, and consistent 20-char UTC RFC 3339 expiry comparisons) prevents full-history scans and oversized IPC responses."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs (non-test code, lines 1..5000)",
+      "depth": "full",
+      "note": "Read end-to-end: send/reply/resolve local & remote validation and staging, upload_progress lifecycle, mark_accepted/mark_state/mark_refused/mark_unanswered/mark_unanswered_by_operation/doubt_operation, expire_queued_excluding, barrier_for, hold_draft/hold_draft_archived/record_membership_revoked/hold_agent_drafts/move_to_held/hold_waiting_channel_in_transaction/revoke_agent_in_transaction, channel_pending_operation_ids, queue_values, discard, resubmit_source/refuse_before_older/resubmit_commit/accept_held, inbox/thread pagination and cursor validation, receipt_for_owner. Verified LC53-002/LC53B-001 at src/messages.rs:2300-2401 (is_waiting_for_hold, revoke_agent_in_transaction, hold_draft, record_membership_revoked, hold_agent_drafts, hold_draft_archived) and src/messages.rs:2482-2494 (hold_waiting_channel_in_transaction)."
+    },
+    {
+      "module": "src/service.rs (lines 1..4514, assigned area)",
+      "depth": "full",
+      "note": "Read end-to-end: state_dir, lock_after_a_stop, run_foreground, run_daemon, Room, daemon_loop, calls_not_begun, rearm_stale_sync, channel_owes_purge_probe, rearm_stale_tombstone, rearm_stale_retirements, give_up, Attendants, Seat, AcceptLoop, all client IPC wrappers, change_lifecycle, client_read_timeout, request_at_with, validate_response, named_channel, preflight_allows, DeferredRemote/DeferredKind, PendingAttach. Verified LC53D-003 at src/service.rs:1509-1556 (channel_owes_purge_probe + rearm_stale_tombstone) and lines 1621-1635 (give_up Tombstone stale-epoch path). Verified Cycle 1 LC-004/CONC-02 at src/service.rs:1202-1255, LC-005/SYNC-005 at src/service.rs:1053-1071, LC-006 at src/service.rs:1192-1196, LC-008 at src/service.rs:3678-3685, LC-012 at src/service.rs:601-610 and 1425-1505, CONC-01 at src/service.rs:1656-1925, PERF-04 at src/service.rs:1179-1191."
+    },
+    {
+      "module": "src/service.rs (lines 4515..25600, followed execution paths)",
+      "depth": "partial",
+      "note": "Traced execution paths out of lines 1..4514 and src/messages.rs into PendingHydration, PendingWait, PendingUpload, resume_uploads, release_settled_uploads, PendingChecksums, check_resolution_evidence, start_hydration, keep_for_a_late_result, settle_unanswered, refresh_being_sent, drain_pending_logout, drain_pending_stream_auth, drain_pending_revoked_holds, dispatch_async, channel_start/stop/detach, login_complete, send/reply/resolve/receipt/queue_list/queue_discard/queue_resubmit, apply_worker_status_guarded, resolve_deferred, apply_tombstone, apply_retirements_page, apply_events_page, apply_snapshot_page, drain_worker_events, prepare_queue_entries, background_purge_checks, background_retirement_checks, background_queue_reconcile, preserve_failed_queue_outcomes, hold_after_revocation, hold_publish_after_revocation, apply_queue_outcomes, hold_refused, start_attachment. Verified LC53-001/LC53B-002/LC53C-001/LC53D-001 at src/service.rs:23805-23845 (prepare_queue_entries waits_for_files and entry.allow_queue || waits_for_files hold guard). Verified Cycle 1 LC-003/SYNC-001 at src/service.rs:5235-5243 and 5762-5764, LC-004/CONC-02 at src/service.rs:6406-6655 and 6725-7000, LC-005/SYNC-005 at src/service.rs:7330-7470, LC-006 at src/service.rs:7035-7045 and 8035-8040, LC-008 at src/service.rs:17535 and 18349, LC-010 at src/service.rs:6282-6388. Unit test module (lines 25601..49881) not read in full."
+    },
+    {
+      "module": "src/bindings.rs (lines 1..2400)",
+      "depth": "partial",
+      "note": "Traced channel lifecycle, detach/reattach, apply_purged, set_observed_lifecycle, adopt_remote_channel, validate_session_context, roster, channel_list. Verified LC53-002/LC53B-001 at src/bindings.rs:990-1054 (set_observed_lifecycle calling messages::hold_waiting_channel_in_transaction whenever post-update observed_state == 'archived' regardless of generation, and hold_older_generation_in_transaction on restore with generation > 0). Test module not read."
+    },
+    {
+      "module": "src/sync.rs (lines 1..3200)",
+      "depth": "partial",
+      "note": "Traced SyncRuntime, parse_events_page, parse_snapshot_page, parse_retirement_feed, apply_retirements, ingest_events_notifying, ingest_snapshot, rehydrate_thread. Verified LC53D-002/LC53C-002/SC53-001 at src/sync.rs:1357-1434 (parse_events_page non-negative bounds, generation >= 1, !(has_more && parsed.is_empty()), next_after_seq <= head_seq for non-empty or has_more pages while preserving empty !has_more restore regression detection; parse_snapshot_page generation >= 1, non-negative bounds, has_more && next_after_seq <= snapshot_head, own_agents[*].visible_from_seq >= 0). Remainder of file and tests not read."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1..605) to verify quarantine_regression, quarantine_purged, quarantine_rows, find, discard, and count interactions with src/messages.rs (move_to_held, mark_accepted, accept_held, discard, resubmit_source)."
+    },
+    {
+      "module": "src/workers.rs (lines 250..450, 750..1300)",
+      "depth": "partial",
+      "note": "Traced WorkerRequest, WorkerOutcome, WorkerFailure, ReportedFailure/uncertain_status, WorkerHandle::drop (SignIn::end on early return/drop), WorkerReply, and WorkerRegistry."
+    },
+    {
+      "module": "src/server/lifecycle.rs (lines 250..450, 500..820)",
+      "depth": "partial",
+      "note": "Traced archive transaction (lines 780-810) to confirm server archive unconditionally increments channel generation, validating local hold_older_generation_in_transaction behavior in sync::ingest_events_notifying and sync::ingest_snapshot."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code audit of /tmp/pq-audit/neon/src/messages.rs (lines 1..5000) and /tmp/pq-audit/neon/src/service.rs (lines 1..4514) plus end-to-end execution path tracing into src/service.rs (lines 4515..25600), src/bindings.rs, src/sync.rs, src/sync_quarantine.rs, src/workers.rs, and src/server/lifecycle.rs.",
+    "Direct code verification of all Cycle 53 fixed-pending-review items in area (LC53-002/LC53B-001, LC53-001/LC53B-002/LC53C-001/LC53D-001, LC53D-002/LC53C-002/SC53-001, LC53D-003) and Cycle 1 fixed-pending-review items touching area (LC-003, LC-004, LC-005, LC-006, LC-008, LC-010, LC-012, CONC-01, CONC-02, PERF-04) against /tmp/pq-audit/neon/review-context/findings.md."
+  ],
+  "limitations": [
+    "Read-only static audit only: no builds, cargo test, clippy, runtime benchmarks, or live IPC/network fault-injection tests were executed in this pass.",
+    "Audit focused on assigned area (src/messages.rs non-test code and src/service.rs lines 1..4514) and execution paths traced out of it across domains 1, 2, 5, and 9; server routes, web frontend, TUI, installer/self-update, and test suites outside those traced paths were not audited."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,120 @@
+{
+  "summary": "Static architecture and performance review of Postquay 8971433 found three actionable issues in local retention, claim recovery, and the benchmark harness. The ARCH58-001 indexes are wired into journal schema 22 and match the intended recurring and startup query predicates.",
+  "findings": [
+    {
+      "id": "ARCH59-001",
+      "title": "Local retention evaluates a whole channel on the daemon even with an empty cutoff",
+      "category": "Local retention performance",
+      "location": "src/retention.rs:552 local_preview_inner, src/service.rs:13810 history_preview_command, src/service.rs:13978 history_apply_command, src/service.rs:14539 run_local_policy_due_at",
+      "evidence": "The first event pass loads all publication metadata through the high-water sequence into a hash map (src/retention.rs:580–609). The loader collects every non-evicted message and builds another message-to-thread map (lines 612–703). A second event pass decodes full publication and handover payloads without a cutoff predicate (lines 807–850). Manual IPC and the hourly local policy run this work synchronously on the daemon loop (src/service.rs:1216–1223, 1300–1321). Preview size and policy volume checks occur after computation (src/service.rs:13828–13846, 14540–14542).",
+      "reproduction": "Use disposable caches holding increasing numbers of recent, unrelated status threads. Request a local preview at a cutoff before the first message. Observe memory, database work, and a simultaneous local service status call. A due policy with this cutoff uses the same loader.",
+      "root_cause": "The algorithm materializes full-channel projections before determining which threads can qualify. It runs on the thread that dispatches local requests.",
+      "impact": "Even an empty result requires memory and payload decoding proportional to channel history. Local requests and sync coordination wait during manual previews and automatic policy runs.",
+      "recommendation": "Prepare previews on a bounded journal reader worker. Choose candidate threads by cutoff and sequence before loading their details. Preserve complete-thread and cross-thread barrier checks and revalidate prepared data on operations that can delete.",
+      "tradeoffs": "An exact preview may still examine many qualifying threads. Reader preparation and mutation need a consistent decision when new replies, drafts, or evidence arrive.",
+      "verification": "Compare the eligible thread digest and reason counts on recent-only, mixed-age, and cross-thread evidence fixtures. Check scaling and concurrent IPC latency for both manual and scheduled previews.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "ARCH59-002",
+      "title": "Startup claim recovery repeatedly walks the saturated part of its in-memory backlog",
+      "category": "Local scheduling and memory",
+      "location": "src/service.rs:461 startup recovery, src/service.rs:22679 background_lease_renewals, src/service.rs:22836 background_effect_reports, src/claims.rs:147 active_leases and src/claims.rs:370 uncertain_effects",
+      "evidence": "The service loads both complete vectors before binding IPC (src/service.rs:458–483). The unresolved effects query includes rows whose lease is terminal (src/claims.rs:369–392). On each daemon visit, both schedulers take and walk the full remaining vector (src/service.rs:1159–1180, 22695, 22852). They perform row lookups and resolve targets before checking the profile's capacity (lines 22697–22709, 22853–22875). One profile can occupy only 16 slots, leaving the 48-slot global allowance open and bypassing the global early exit (lines 636–684).",
+      "reproduction": "Use a disposable fixture with one signed-in profile, increasing recovery work tied to active leases, and delayed replies from a fake remote. Count SQL statements per daemon iteration after the profile reaches 16 pending jobs.",
+      "root_cause": "The cap applies to dispatch. Startup recovery input and per-turn traversal are global vectors without a scan budget or a way to skip a blocked profile before the database lookups.",
+      "impact": "Startup memory is proportional to unresolved journal work. A backlog behind a slow connection induces repeated SQLite work on the daemon and delays independent requests.",
+      "recommendation": "Page bounded recovery candidates from the journal. Group ready candidates by profile and revisit saturated profiles when capacity changes. Keep lifecycle and authorization rechecks and preserve durable uncertain effects.",
+      "tradeoffs": "Pagination must make progress across profiles and preserve local holds when leases expire or cannot be reported.",
+      "verification": "Extend the quota test around src/service.rs:27356 with a larger backlog and slow fake remote. Check SQL work per turn, service status latency, cross-profile progress, and preservation of unresolved holds.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "ARCH59-003",
+      "title": "The benchmark can hang or accept readiness from the wrong server",
+      "category": "Performance regression evidence",
+      "location": "docs/audit/bench.py:48 User.start and docs/audit/bench.py:123 serve",
+      "evidence": "The service-status poll has no deadline or child-exit check (lines 48–51). The server binds port 8799, and the readiness curl loop has neither probe timeout, child-exit check, nor overall deadline (lines 123–138). The server exits on a bind error (src/server/mod.rs:514–520). An unrelated ready responder on that port can satisfy the probe after the new child exits. A failed child without a responder leaves the loop running and prevents normal entry into the cleanup at lines 173–185.",
+      "reproduction": "Use stub children to exercise an immediate service exit, a readiness probe that never succeeds, and a loopback port occupied by an independent responder.",
+      "root_cause": "Readiness tests only response text or HTTP status. There is no deadline or evidence that the reply came from the child under measurement.",
+      "impact": "A startup regression or port collision can indefinitely block benchmark completion and cleanup, or contaminate startup evidence with a different instance.",
+      "recommendation": "Use monotonic startup deadlines, per-probe timeouts and child-exit checks. Bind an ephemeral loopback port and use the address announced by the child for probes and client setup.",
+      "tradeoffs": "Reading the readiness announcement adds a small dependency on an existing output format. Retain useful diagnostics and the benchmark's JSON output.",
+      "verification": "Test early exit, readiness timeout, a competing responder and success with disposable child processes. Assert bounded failure and cleanup, then run one synthetic benchmark smoke check.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Schema 22 partial indexes omit historical finished work, and the regression asserts both index use and the absence of temporary sort trees.",
+    "Server WAL readers are reused, queued writes are bounded, and sync event pages limit both row counts and serialized bytes.",
+    "Deterministic SQLite VM-step inbox checks complement the historical wall-clock baselines.",
+    "The release build depends on the preview workflow with locked Rust checks and committed web bundle parity."
+  ],
+  "coverage": [
+    {
+      "module": "Local journal claims and schema 22",
+      "depth": "full",
+      "note": "ARCH58-001 verified through src/schema_022.sql:5–12, registration at src/journal.rs:39–63, validation at 524–528 and 847–851, production predicates at src/claims.rs:147–181 and 350–405, and plan regression at 711–747. ARCH59-002 covers a separate scheduling gap."
+    },
+    {
+      "module": "Daemon IPC, idle scheduling and inbox",
+      "depth": "partial",
+      "note": "CONC-01 and ARCH2-001 checked through ingress at src/service.rs:482–483 and 1298–1321 and the regression at 25726. PERF-04 checked at src/service.rs:1190–1227 and src/legacy/adapter.rs:730–735. PQ-075 and ARCH4-001 have index evidence in src/schema_020.sql:34–48 and VM step coverage in src/messages.rs:5177."
+    },
+    {
+      "module": "Local snapshot, detach, queue and retention",
+      "depth": "partial",
+      "note": "ARCH37-005 and ARCH38-002 checked at src/messages.rs:3289–3296, src/bindings.rs:607–665, src/snapshot.rs:398, 564 and 644–652, src/service.rs:10816, src/retention.rs:777–784, and src/sync_quarantine.rs:160–180. ARCH39-001 checked at src/bindings.rs:393–395. Followed manual and scheduled preview callers into the journal loader."
+    },
+    {
+      "module": "Client transport and server database and sync paths",
+      "depth": "partial",
+      "note": "PERF-02 reuses HTTP agents (src/client/http.rs:67–115 and test at 1821). PERF-03 uses pooled readers (src/server/db.rs:509–587). CONC-04 checked for blocking worker handoffs at src/server/purge.rs:3233–3554 and src/server/retention.rs:3716–3922, and writer shutdown ordering at src/server/mod.rs:806–820. Reviewed row and byte page bounding at src/server/sync.rs:278–334."
+    },
+    {
+      "module": "Server retention, restore and uploads",
+      "depth": "partial",
+      "note": "ARCH38-003 and ARCH39-002 checked in src/server/uploads.rs:1381–1397, 1509–1564 and 4075. ARCH40-001 and ARCH41-002 checked in src/server/schema/021_message_retirements_job_index.sql:5, src/server/schema/022_uploads_channel_message_index.sql:4, src/server/retention.rs:2985–3116 and src/server/purge.rs:2754–2778. ARCH40-002 checked in src/server/retention.rs:185–223 and 5399–5415 and src/server/routes/retention.rs:81–98 and 430–445. ARCH42-001 rejection confirmed by the existing expiry indexes at src/server/schema/018_transfer_index.sql:32–34. Sampled purge and trim continuation regressions at src/server/purge.rs:5915 and src/server/retention.rs:8761."
+    },
+    {
+      "module": "Server claims and coordination",
+      "depth": "partial",
+      "note": "ARCH56-001 and ARCH56-002 checked against schema 31, index validation at src/server/migrate.rs:855–860, usage at src/server/coordination.rs:1876–1894 and src/server/retention.rs:527 and 748, and plan regressions at src/server/claims.rs:3762–3892. ARCH54-001 checked at src/server/coordination.rs:2065–2188 and 4509. The tier fanout is limited by the membership cap at src/server/membership.rs:30, 695 and 1140."
+    },
+    {
+      "module": "Benchmark and current evidence",
+      "depth": "full",
+      "note": "Read docs/audit/bench.py:1–185. ARCH2-008 is addressed by the single-file harness and optional directory at lines 1–8. ARCH5-005 and ARCH48-004 use message-ID latency checking, connection cleanup and teardown at lines 154–185. ARCH59-003 concerns readiness before teardown. Read historical baselines and the current supplied verification evidence."
+    },
+    {
+      "module": "Dependencies, embedded web build and release gate",
+      "depth": "partial",
+      "note": "Reviewed Cargo.toml, Cargo.lock, build.rs, scripts/verify.py:12–34, .github/workflows/preview.yml:75–104 and .github/workflows/release.yml:14–16, 38 and 57–63 for TEST-01, BUILD-01 and ARCH2-009. Checked TESTB33-001 in tests/test_portable.py:11–43 and TESTB35-001 in .gitattributes:5 and tests/test_deploy.py:68–96."
+    },
+    {
+      "module": "Web rendering, TUI, integration suites and live systems",
+      "depth": "skimmed",
+      "note": "Sampled supporting sources and candidate evidence as they related to architecture. Detailed product, platform, UI and test-suite review remains outside this specialist pass."
+    }
+  ],
+  "checks_run": [
+    "Static source tracing, SQL predicate/index comparison, and inspection of existing EXPLAIN and SQLite VM-step assertions."
+  ],
+  "limitations": [
+    "No product, tests, benchmark, EXPLAIN execution, load run, browser walkthrough, or dependency advisory scan ran in this pass.",
+    "Current Linux x86-64 tests are supplied verification evidence. The benchmark figures are historical Linux arm64 measurements. macOS, CI and production services remain unverified here. Windows is deferred in the release decision."
+  ],
+  "release_blockers": []
+}

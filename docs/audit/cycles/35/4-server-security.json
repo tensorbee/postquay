@@ -1,0 +1,178 @@
+{
+  "summary": "Independent specialist audit (pass 4-server-security, cycle 35) of server identity, authentication, authorisation, data deletion/retention, web session/CSRF/XSS boundaries, and dependencies. All pending fixes in scope (WT33-01, TESTA34-01, TESTA34-02, TESTA34-03, PQ-074) and spot-checked earlier security fixes (4SS23-001 through 4SS29-001) are verified sound in the snapshot, and the partial rejection of 4SS2-003 and deferral of PQ-079 remain well justified. Fresh end-to-end review across the full server security surface found one substantiated defect (4SS35-001, P3): sessions::redeem_link mints a 12-hour web session for a disabled account because tenancy::patch_member_if leaves pending web_links intact on disable and redeem_link does not re-check organisation membership or device grant state.",
+  "findings": [
+    {
+      "id": "4SS35-001",
+      "title": "postquay web sign-in link mints a 12-hour browser session for a disabled account",
+      "category": "Identity, authorization and trust boundaries",
+      "location": "src/server/web/sessions.rs:1014-1054 (redeem_link); src/server/tenancy.rs:423-430 (patch_member_if); src/server/web/api.rs:329-342 (open_link)",
+      "evidence": "In src/server/web/sessions.rs:1014-1054, redeem_link deletes the matching web_links row and checks only expires_at <= rfc3339_utc(now) before calling new_session(..., Opened::Link, now) and committing a 12-hour web_sessions row. Unlike sign_in (sessions.rs:910) and sign_in_with_password (sessions.rs:680), which both call people::org_context(&transaction, &org_id, &account_id)? inside the transaction, redeem_link performs no org_memberships.state = 'active', devices.revoked_at IS NULL, or device_org_grants.state = 'active' check. In src/server/tenancy.rs:423-430, disabling a member via patch_member_if calls end_account_sessions (which ends agent sessions, coordinator leases, and claims) but does not delete web_links (unlike revoke_device_transaction at tenancy.rs:659 and revoke_account at tenancy.rs:752). When POST /web/api/link succeeds via begin_session (api.rs:187-220), it calls sessions::replace (ending any other user's session in that browser) and returns 204 No Content with Set-Cookie for the new 12-hour session. In web/src/pages/welcome.tsx:339-342, SignIn treats the 204 as success, calls onSignedIn() (GET /web/api/state returns 200 with me: null because lookup_hash joins org_memberships.state = 'active'), and navigates to '/' with no error message while retaining the dormant 12-hour session cookie.",
+      "reproduction": "1. Sign in a computer as active member Alice and call POST /v1/auth/web-link (the request made by `postquay web`) at t=0, creating a web_links row valid for 60 seconds.\n2. At t=10s, an administrator disables Alice via PATCH /web/api/people/{alice_id} or PATCH /v1/admin/members/{alice_id} with {\"state\": \"disabled\"}. The web_links row remains in the database.\n3. At t=20s, open the /sign-in#<code > link in a browser (which calls POST /web/api/link with {\"code\": \"...\"}).\n4. Observe POST /web/api/link returns 204 No Content with Set-Cookie for a new 12-hour web_sessions row (and revokes any previous browser session on that browser), while the browser redirects to the Sign In form with no `account_disabled` error.\n5. Re-enable Alice within 12 hours (PATCH with {\"state\": \"active\"}) and reload the browser: lookup_hash now accepts the cookie that was minted while Alice was disabled.",
+      "root_cause": "sessions::redeem_link omits the active membership and active device/grant validation performed by every other sign-in path (sign_in, sign_in_with_password, view_invite/redeem_invite, open_key), and tenancy::patch_member_if omits deleting pending web_links when transitioning a member to disabled.",
+      "impact": "While the account remains disabled, lookup_hash (sessions.rs:236-277) blocks data access because it joins org_memberships.state = 'active', so this does not leak channel data during disablement. However, it violates the invariant that a disabled account cannot mint new credentials or browser sessions: it writes a live 12-hour web_sessions row while disabled, signs out any other account currently signed in on the same browser via sessions::replace, silently activates the dormant session if the account is later re-enabled within 12 hours without requiring a new login, and suppresses the `account_disabled` error in the browser UI.",
+      "recommendation": "In src/server/web/sessions.rs::redeem_link, inside the immediate transaction before calling new_session (and before returning Ok(None) for keeps), verify active organisation membership via people::org_context(&transaction, &org_id, &account_id)? and verify that the originating device is unrevoked and has an active device_org_grants row for (device_id, org_id) (returning AuthError::DeviceRevoked if not). Also delete pending web_links for (account_id, org_id) in tenancy::patch_member_if when new_state != MembershipState::Active (or inside end_account_sessions).",
+      "tradeoffs": "Adds one primary-key/indexed membership and device-grant check inside the single-use web-link redemption transaction, matching the existing cost of sign_in and sign_in_with_password with negligible overhead.",
+      "verification": "Add a unit test in src/server/web/sessions.rs (extending a_link_from_the_command_line_opens_a_view_only_session_once) and an HTTP integration test in tests/web.rs that creates a web link via POST /v1/auth/web-link, disables the member via PATCH /web/api/people/{id} (and also tests a revoked device grant), then submits POST /web/api/link and asserts 403 account_disabled (or 401 device_revoked), zero new web_sessions rows created, no Set-Cookie header, and that re-enabling the account afterwards does not grant access.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single route table (src/server/http.rs::ROUTES) enforces AuthClass::Tenant middleware on all 66 tenant routes with no Option<OrgContext>; access tokens, refresh secrets, script keys, invites, and session/CSRF cookies are stored exclusively as SHA-256 hashes (and passwords as salted Argon2id m=19456,t=2,p=1 hashes).",
+    "Password sign-in (src/server/web/passwords.rs) bounds concurrent Argon2id evaluations to 2 off-writer permits that survive client disconnect, normalises Unicode via NFKC, rejects common words and account/org names, uses constant-time/dummy-hash paths and name-only refusal selection to prevent user enumeration, and separates unknown-name and per-account rate-limit tables.",
+    "Browser API (src/server/web/mod.rs and api.rs) enforces strict Origin matching, constant-time CSRF header checks, SameSite=Strict HttpOnly (__Host- on HTTPS) cookies, nonced CSP blocking inline/external scripts, plain-text React rendering with zero dangerouslySetInnerHTML/innerHTML sinks, cross-tab identity-change detection (web/src/lib/session.ts), and 10-minute recent sign-in re-verification inside writer transactions for privilege-granting actions.",
+    "Data deletion and retention (src/server/lifecycle.rs, purge.rs, retention.rs, approvals.rs) enforce human-only operators, fresh passkey/password approvals bound by action digest, phase CAS fencing between restore and purge, legal hold enforcement across preview/request/execution/hourly sweep, active-admin rechecks in every transaction, and honest content-free residual reporting.",
+    "Backup restore (src/backup.rs) strips browser sessions, web links, passkey challenges, approvals, invites, and preview tickets, applies revocations, and validates deletion records before reconciling any deletions prior to server readiness."
+  ],
+  "coverage": [
+    {
+      "module": "WT33-01",
+      "depth": "full",
+      "note": "Verified fixed in web/src/pages/welcome.tsx:174-182 (refused regex includes account_disabled, showing 'This link does not work' without Try again) and web/src/lib/api.ts:29; regression test in web/src/pages/pages.test.tsx:171-174 asserts 403 account_disabled renders the refusal heading and message."
+    },
+    {
+      "module": "TESTA34-01",
+      "depth": "full",
+      "note": "Verified fixed in tests/web.rs:561-634 (a_member_has_no_rights_of_an_administrator); tests all 9 admin web mutation routes as a member plus admin creating a key for another human, asserting 403 forbidden and unchanged DB rows after every call."
+    },
+    {
+      "module": "TESTA34-02",
+      "depth": "full",
+      "note": "Verified fixed in tests/server_purge.rs:678-810 (legal_hold_and_second_approver_refuse_the_request_without_writing); proves self-approval returns 403 forbidden, a forged self-approval row in purge_approvals still blocks with 409 second_approver, and a demoted second approver blocks with 409 second_approver until restored."
+    },
+    {
+      "module": "TESTA34-03",
+      "depth": "full",
+      "note": "Verified fixed in tests/server_lifecycle.rs:1425-1461 (who_is_no_administrator_any_more_neither_archives_nor_restores), tests/server_purge.rs:814-847 (who_is_no_administrator_any_more_neither_purges_nor_approves), and tests/server_trim.rs:964-987; each demotes the admin after preview and asserts 403 forbidden on execute/approve/cancel."
+    },
+    {
+      "module": "PQ-074",
+      "depth": "full",
+      "note": "Verified fixed in src/server/web/passwords.rs:609-637 (hanging_up_does_not_start_more_slow_work_than_allowed); blocking work waits on an mpsc::channel controlled by the test rather than CPU-speed timing."
+    },
+    {
+      "module": "4SS29-001",
+      "depth": "full",
+      "note": "Verified in src/server/web/sessions.rs:966-990 (create_link rechecks access_tokens revoked_at IS NULL AND expires_at > now and require_active_member inside the writer transaction); tested in a_link_from_the_command_line_opens_a_view_only_session_once."
+    },
+    {
+      "module": "4SS28-001",
+      "depth": "full",
+      "note": "Verified in src/server/agents.rs:416-423; assign excludes COALESCE(d.platform, '') <> 'web' when selecting target_device."
+    },
+    {
+      "module": "4SS28-002",
+      "depth": "full",
+      "note": "Verified in src/server/limiter.rs:117-125; source() inspects the last x-forwarded-for header and last comma-separated address when peer is loopback, covered by only_a_local_proxy_can_name_the_source."
+    },
+    {
+      "module": "4SS27-001",
+      "depth": "full",
+      "note": "Verified in src/client/mod.rs:129-135 (validate_origin restricts domain names to ASCII alphanumeric and .-_) and src/server/web/mod.rs:193 (validates both code and origin before generating the /join/{code} shell script)."
+    },
+    {
+      "module": "4SS26-001",
+      "depth": "full",
+      "note": "Verified in src/server/http.rs:1066 (parse_exchange rejects platform matching 'web' case-insensitively) and src/server/auth/tokens.rs:556 (resolve_device prevents non-browser devices reusing browser device rows)."
+    },
+    {
+      "module": "4SS25-001",
+      "depth": "full",
+      "note": "Verified in src/server/lifecycle.rs:1333-1351 (computers excludes COALESCE(d.platform, '') <> 'web' and is shared across lifecycle preview, lifecycle status, and retention preview)."
+    },
+    {
+      "module": "4SS23-001",
+      "depth": "full",
+      "note": "Verified in src/server/purge.rs:1463-1482 and 2452; legal_hold halts purge steps prior to rescanning with waiting_on='legal_hold' and excludes held jobs from routine pending_jobs polls."
+    },
+    {
+      "module": "4SS24-001",
+      "depth": "full",
+      "note": "Verified in src/server/uploads.rs:1370-1396 and 1572-1580; sweep_plan and remove_unrecorded_blobs skip stage and blob cleanup for channels with non-completed purge jobs."
+    },
+    {
+      "module": "4SS2-003",
+      "depth": "full",
+      "note": "Verified partial fix and rejection in src/server/http.rs:946-1007 and src/server/auth/tokens.rs:212-238; unknown/revoked/expired refresh secrets are answered on a reader without reaching the writer, and omitting a per-IP rate limit on refresh/logout is justified for 256-bit secrets behind shared NAT."
+    },
+    {
+      "module": "PQ-079",
+      "depth": "full",
+      "note": "Verified deferral rationale in Cargo.toml and deny.toml:20-29; RUSTSEC-2026-0724 in zbus (via keyring 3) only affects local same-user D-Bus connections (one connection per operation) and waits on a stable keyring 5 release."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "full",
+      "note": "Reviewed route table, AuthClass enforcement, body/timeout limits, unread body draining, exchange/refresh/logout/invite_view/web_link handlers, and request log redaction."
+    },
+    {
+      "module": "src/server/config.rs",
+      "depth": "full",
+      "note": "Reviewed TOML schema (deny_unknown_fields), loopback default, lifecycle bounds, public_origin validation, and organisation seed validation."
+    },
+    {
+      "module": "src/server/error.rs",
+      "depth": "full",
+      "note": "Reviewed error codes, HTTP statuses, static non-echoing descriptions, and structured JSON payloads."
+    },
+    {
+      "module": "src/server/limiter.rs",
+      "depth": "full",
+      "note": "Reviewed sliding-window counting, bounded map eviction preserving blocked keys, IPv6 /64 bucketing, and loopback-only X-Forwarded-For parsing."
+    },
+    {
+      "module": "src/server/auth/{mod,config,extractor,tokens}.rs",
+      "depth": "full",
+      "note": "Reviewed bearer token extraction, SHA-256 hashing, refresh rotation and 1-hour repeat window, reuse revocation, expired credential pruning, and device resolution."
+    },
+    {
+      "module": "src/server/web/{mod,api,sessions,passwords,passkeys}.rs",
+      "depth": "full",
+      "note": "Reviewed web router, CSP/security headers, Origin/CSRF/cookie middleware, WebAuthn verification, Argon2id password gate and anti-enumeration, SSE live stream rechecks, and browser session lifecycle; found 4SS35-001 in sessions::redeem_link."
+    },
+    {
+      "module": "src/server/{people,tenancy,membership,invitations,approvals,account_leave}.rs",
+      "depth": "full",
+      "note": "Reviewed setup, invite/key lifecycle, last-admin guards, member disable/remove/device revocation, channel/invitation isolation, human approval requirements, and account departure; found missing web_links cleanup on disable in tenancy::patch_member_if."
+    },
+    {
+      "module": "src/server/{lifecycle,purge,retention}.rs",
+      "depth": "full",
+      "note": "Reviewed archive/restore/purge/trim/policy state machines, ticket and approval binding, legal hold enforcement, backup lease waiting, verification gates, and deletion reconciliation."
+    },
+    {
+      "module": "src/server/routes/{admin,channels,claims,coordination,invitations,lifecycle,messages,org,retention,sessions,transitions,uploads}.rs",
+      "depth": "full",
+      "note": "Reviewed all route parsers for strict field allowlists, caller-identity rejection, operator-only session_id refusal, Content-Disposition sanitisation, and streaming download rechecks."
+    },
+    {
+      "module": "src/server/{agents,fs,mod,stream,sync,uploads,db}.rs and src/backup.rs",
+      "depth": "partial",
+      "note": "Traced cross-module security boundaries: agent rename/assign, data-dir permission hardening and locking, startup deletion reconciliation, WebSocket/SSE stream reauth, events visibility floor, upload sweep and download recheck, writer approval recording, and backup restore credential stripping."
+    },
+    {
+      "module": "web/src/{main.tsx,lib/*,pages/*,components/*}",
+      "depth": "full",
+      "note": "Reviewed all browser sign-in, session/CSRF/cross-tab handling, approval flows, message/attachment rendering, URL/navigation sinks, and XSS surface."
+    },
+    {
+      "module": "Cargo.toml, deny.toml, web/package.json, deploy/Caddyfile.template",
+      "depth": "full",
+      "note": "Reviewed dependency manifest, license/advisory allowlists, and reverse-proxy header/logging template."
+    }
+  ],
+  "checks_run": [
+    "Static source inspection and cross-module path tracing inside the read-only snapshot (/private/tmp/claude-501/s/619143845653/scratchpad/neon).",
+    "Read-only grep/python searches for DOM/URL sinks (dangerouslySetInnerHTML, innerHTML, href, location.assign), route/auth coverage, approval recording, and regression test verification.",
+    "JSON schema validation of this report file with python3 against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json."
+  ],
+  "limitations": [
+    "Per review rules, did not build or run Postquay, cargo test, vitest, cargo audit/deny, or live browser/HTTP/WebSocket tests; runtime evidence in review-context/evidence.md was not independently executed.",
+    "Offline vulnerability databases (RustSec / npm audit) were not queried because network access and external tooling were disallowed.",
+    "Client-side local core, TUI, installer/updater, and legacy share modules belong to other specialist passes and were not audited except where server security paths called into them (src/client/mod.rs::validate_origin, src/backup.rs)."
+  ],
+  "release_blockers": []
+}

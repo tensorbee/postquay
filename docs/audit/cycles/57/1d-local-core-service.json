@@ -1,0 +1,61 @@
+{
+  "summary": "Completed Round 57 independent read-only audit pass 1d-local-core-service against commit 7e3b012 covering src/service.rs:14078-25503 end-to-end across domains 1, 2, 5, and 9. Verified all earlier fixed-pending-review findings in this slice directly against the snapshot code—including Cycle 56 fixes LC56-001/LC56D-002/SC56-001 (superseded multi-profile worker replies skipped in ChannelList, Session, and ReconcileBackground, plus purged-channel preservation in bindings::adopt_remote_channel) and LC56-002/LC56D-001 (sync_runtime.bump_epoch across all six observed-archive channel_not_open paths and generation-guarded archived->stopped transition in sync::ingest_snapshot). Audited all deferred completion handlers, worker-event draining, history commands, background sync/queue scheduling, and fault-preservation paths afresh against supporting modules (src/sync.rs, src/bindings.rs, src/messages.rs, src/workers.rs, src/client/http.rs, src/server/lifecycle.rs) and found no new proven defects.",
+  "findings": [],
+  "strengths": [
+    "Superseded worker reply handling is consistent across multi-profile deferred completions: DeferredKind::ChannelList (src/service.rs:18276-18302), DeferredKind::Session (src/service.rs:19688-19707), and DeferredKind::ReconcileBackground (src/service.rs:21428-21445) zip reports with the superseded vector and skip status updates, reconcile application, and removal probes for stale workers.",
+    "Observed-archive epoch invalidation and stale-snapshot defense are coordinated end-to-end: all six observed-archive refusal paths (Publish allow_queue true/false, QueueReconcile, Resubmit, PendingUpload::hold/note_upload_end, and drain_pending_revoked_holds) invoke sync_runtime.bump_epoch, backed by the generation < ?3 SQL guard in sync::ingest_snapshot (src/sync.rs:2565-2593) and generation increments on server archive/restore (src/server/lifecycle.rs).",
+    "S4-R3 revocation, logout, and membership-revocation barriers preserve durability across transient SQLite write errors via preserve_failed_queue_outcomes (src/service.rs:24604-24722), record_pending_revoked_holds (src/service.rs:24727-24748), hold_after_revocation (src/service.rs:24755-24815), hold_publish_after_revocation (src/service.rs:24822-24847), and drain_pending_revoked_holds (src/service.rs:7915-7975), preventing silent replay or premature queue expiration.",
+    "In-flight publish and queue-reconcile uncertainty handling preserves message integrity: worker panics, timeouts, and ambiguous publish outcomes retain outbox rows as uncertain or mark may_have_arrived via doubt_operation (including when rows moved concurrently to held_drafts or sync_quarantine), and non-consented rows settle only via verified GET /v1/operations/{id} receipts."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:14078-25503",
+      "depth": "full",
+      "note": "Read all 11,426 lines of the assigned area (history policy/retention/retrieve commands, apply_worker_status/apply_worker_status_guarded, complete_deferred for all DeferredKind variants, apply_events_page/apply_snapshot_page/apply_tombstone/apply_retirements_page, drain_worker_events, prepare_queue_entries, background sync/retirement/reconcile/queue scheduling, preserve_failed_queue_outcomes, hold_after_revocation, hold_publish_after_revocation, apply_queue_outcomes, hold_refused). Verified prior fixed-pending-review IDs: LC56-001/LC56D-002/SC56-001 (superseded zip+continue guards at src/service.rs:18276-18281, 19688-19691, 21428-21431); LC56-002/LC56D-001 (sync_runtime.bump_epoch on archived refusal at src/service.rs:19015-19017, 19155-19164, 19388-19421, 19640-19671); LC-003/SYNC-001 (auth/keychain failure handling in apply_worker_status_guarded); LC-005/SYNC-005 (publish timeout and unanswered settlement); LC-008 (DeferredKind::Roster local_channel_id at src/service.rs:18345-18355); LC-012 (shutdown settlement); SYNC-009 (DownloadProgress local channel_id filter at src/service.rs:23592-23606); SYNC-013 (HistoryRetrieve and rehydrate_thread); SYNC-014 (Tombstone/Retirements parse/apply error retry backoff at src/service.rs:21170-21182, 21247-21265); LC38D-01/LC39D-01/SC39-001/LC40-002/LC40C-001/LC40D-001/LC40D-003/SC40-001/SC40-002/LC41-002/LC41D-002/LC42-001/LC42-004/LC42D-001/LC42D-002/LC43D-002/LC45C-001/LC49D-001/LC50D-002 (revocation_epoch barriers, profile_barrier_reason, preserve_failed_queue_outcomes, hold_after_revocation, hold_publish_after_revocation, operation_target fallback, and non-consented channel/membership refusal side effects)."
+    },
+    {
+      "module": "src/service.rs:1-14077, 50600-51394",
+      "depth": "partial",
+      "note": "Traced daemon loop callers, PendingUpload::hold (src/service.rs:6167-6198) and note_upload_end (src/service.rs:6440-6459) plus drain_pending_revoked_holds (src/service.rs:7915-7975) to complete LC56-002/LC56D-001 verification across all six archive-refusal paths, and inspected Cycle 56 regression tests (src/service.rs:50885-51393)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-4000 covering SyncRuntime epoch/backoff/hint/pending state machines, parse_events_page, parse_snapshot_page, parse_retirement_feed, apply_retirements, ingest_events_notifying, ingest_snapshot (verified LC56-002 generation < ?3 guard at src/sync.rs:2565-2593), rehydrate_thread, and target/plan/repair helpers."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2400 covering adopt_remote_channel (verified LC56-001/SC56-001 observed_state == 'purged' guard at src/bindings.rs:1803-1816), set_observed_lifecycle, apply_purged, set_resolved_state, detach/reattach, and session target resolution."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 801-3800 covering outbox/held_drafts/sync_quarantine transitions: mark_accepted, mark_state, mark_refused, mark_unanswered, mark_unanswered_by_operation, doubt_operation, hold_draft, hold_draft_archived, hold_profile_drafts_with_reason, record_membership_revoked, and accept_held."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 1-5600 covering WorkerRegistry, worker job execution, fetch_operation, held_reason, archived_refusal, Blocked, queue_pass (src/workers.rs:5363-5588), read_thread, and download_attachment to verify worker-to-service contracts end-to-end."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 to verify UreqRemoteApi::refusal (src/client/http.rs:157-170) normalizes non-JSON proxy 408/429/5xx responses to Value::Null before reaching apply_events_page/apply_snapshot_page."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 to confirm server archive and restore endpoints both advance channels.generation, validating the generation < ?3 guard in sync::ingest_snapshot (LC56-002)."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code inspection of src/service.rs:14078-25503 and cross-module call-path tracing into src/sync.rs, src/bindings.rs, src/messages.rs, src/workers.rs, src/client/http.rs, and src/server/lifecycle.rs in /tmp/pq-audit/neon at commit 7e3b012.",
+    "Direct code verification of all fixed-pending-review findings in this slice (including Cycle 56 LC56-001/LC56D-002/SC56-001 and LC56-002/LC56D-001) against /tmp/pq-audit/neon/review-context/findings.md and Cycle 56 regression tests in src/service.rs:50885-51393."
+  ],
+  "limitations": [
+    "Read-only audit sandbox prohibited running cargo check, cargo test, clippy, or runtime fault-injection harnesses; verification is based strictly on static source inspection of /tmp/pq-audit/neon at commit 7e3b012.",
+    "Supporting modules outside src/service.rs:14078-25503 (src/sync.rs, src/bindings.rs, src/messages.rs, src/workers.rs, src/client/http.rs, src/server/lifecycle.rs) were read partially along traced call paths rather than exhaustively."
+  ],
+  "release_blockers": []
+}

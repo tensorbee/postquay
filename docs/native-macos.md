@@ -2,20 +2,18 @@
 
 This runbook records the macOS checks that need a logged-in desktop. The
 automatic half runs in the `macos-native` job in
-[the preview workflow](../.github/workflows/preview.yml) on `macos-13` (Intel)
-and `macos-14` (Apple Silicon), and in `tests/native_macos.rs`. The desktop half
+[the preview workflow](../.github/workflows/preview.yml) on `macos-15-intel` (Intel)
+and `macos-15` (Apple Silicon), and in `tests/native_macos.rs`. The desktop half
 is run by an operator on a disposable account and recorded below.
 
-**Status: pending.** The implementation, the native tests and the CI job exist
-in this tree, but the CI job has not run yet. This repository is not pushed by
-the coordinator, so the CI run is an operator step (S11-O4). This machine can
-only cross-compile the macOS target and run strict Clippy for it; it cannot run
-the macOS binary or the native tests. A cross-compile is supplementary evidence
-and is never recorded as native acceptance.
+**Status: automatic half passed locally on Apple silicon (2026-12-26).** The full
+test suite, `tests/native_macos.rs` and strict Clippy pass on macOS 27 arm64.
+The CI job has not run yet, macOS on Intel is untested, and the desktop half
+below is still pending.
 
 Windows native acceptance is out of scope and deferred by S11-O1; the Windows
 half of every earlier platform deferral is listed by F-ID in
-[the acceptance catalogue](../hld/16-development-backlog.md) § S11 F-065.
+[the acceptance catalogue](hld/16-development-backlog.md) § S11 F-065.
 
 ## What the CI job covers
 
@@ -38,6 +36,10 @@ with different bindings, expiry, revocation and service restart, a local
 question and answer recovered after a service restart, and one real `postquay
 tui` PTY view with keyboard onboarding, narrow resize, `NO_COLOR` and detach.
 The portable suite also runs the macOS IPC, terminal and session tests.
+
+A coding tool may close the handle that carries the session. The launcher then
+answers its commands on a private socket in the state directory. It checks the
+user and the process ancestry with `LOCAL_PEERPID` and `proc_pidinfo`.
 
 The macOS session capability lives in an unlinked POSIX shared-memory object.
 The launcher creates it with a random `O_EXCL` name and mode 0600, reopens it
@@ -108,7 +110,7 @@ export POSTQUAY_HOME="$PQ_BASE/state"
 ```
 
 Confirm `service status` reports `running` twice. Create a synthetic channel and
-two bindings as in the [Unix two-terminal walkthrough](../README.md#unix-two-terminal-walkthrough).
+two bindings as in the [Unix two-terminal walkthrough](implementation-notes.md#unix-two-terminal-walkthrough).
 
 ### 2. Install the launchd plist and activate it
 

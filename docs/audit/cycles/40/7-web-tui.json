@@ -1,0 +1,131 @@
+{
+  "summary": "Round 40 specialist audit (7-web-tui) of the web app (web/src/, web/dist/), web server routes (src/server/web/, src/server/routes/uploads.rs), terminal UI (src/tui.rs, src/ui.rs), and operator guides (docs/guide/). Verified all prior fixed-pending-review findings in scope (WT-01..WT-13, WT35-01, WT38-03, WT39-01, and the TUI portion of 3SM39-02). Found 3 confirmed defects in the live TUI: (1) WT40-001 (P3) parallel channel-pinning gap where LiveView::Wake reads mutable selected_channel() across views and confirmation creation, allowing silent sibling-channel retargeting on snapshot refresh; (2) WT40-002 (P3) RollbackPreview ('B' in LiveView::Updates) bypasses update_block() and action_pending despite running mutating recover_pending_locked() recovery, violating the <64x20 blind-mutation and reconciliation/serialization gates; and (3) WT40-003 (P4) incomplete WT39-01 fix where view_handover() still renders mutable coordination_block() instead of pinned_coordination_block(). No actionable defects were found in web/src/, src/server/web/, or docs/guide/.",
+  "findings": [
+    {
+      "id": "WT40-001",
+      "title": "LiveView::Wake is unpinned and silently retargets a sibling channel on snapshot refresh",
+      "category": "UI/UX & State Safety (Domain 14)",
+      "location": "src/tui.rs:5140-5144, src/tui.rs:5848-5906, src/ui.rs:2163-2175, src/ui.rs:2454-2465",
+      "evidence": "LiveState pins opened channel identity for Lifecycle (lifecycle_target), History (history_target), Coordination views (coord_target/departure_target), and Detach (detach), but stores no pinned channel target for LiveView::Wake. open_wake_view() (src/tui.rs:5848-5870) switches to LiveView::Wake without recording (channel.id, channel.name, profile). view_wake() (src/ui.rs:2163-2175), view_list_len() (src/tui.rs:5140-5144), and open_wake_disable_confirm() (src/tui.rs:5872-5906) all read mutable self.selected_channel(). When a snapshot arrives without the opened channel, LiveState::apply() -> resolve_selection() (src/tui.rs:3344-3367) silently shifts self.selected_channel to the first remaining channel. Pressing D then constructs CoordFormKind::WakeDisableConfirm populated with the sibling channel's id, name, and binding_id; pinned_channel_error() in submit_coord_form() (src/tui.rs:6000-6006) checks the sibling's id/name against the snapshot and passes. Likewise, if WakeDisableConfirm is already open when selected_channel() shifts, draw_coord_form() (src/ui.rs:2454-2465) looks up the binding on state.selected_channel() instead of form.channel_id and drops the Agent/host metadata line.",
+      "reproduction": "1. Open live TUI with two channels (alpha, beta), both having enabled wake bindings. 2. Select alpha and press W to open LiveView::Wake. 3. Deliver a snapshot refresh where alpha is removed (e.g. detached elsewhere) and only beta remains. 4. resolve_selection() moves selected_channel from alpha to beta; view_wake() silently renders beta's bindings. 5. Press D; open_wake_disable_confirm() opens CONFIRM · DISABLE targeting beta's binding (channel_id = beta, binding_id = beta's binding). 6. Type DISABLE and press Enter; submit_coord_form() passes pinned_channel_error() and submits OperatorAction::WakeDisable for beta's binding. Similarly, if alpha is renamed while W is open, pressing D silently accepts the renamed channel.",
+      "root_cause": "Channel-pinning hardening in WT38-03 (Lifecycle, History) and WT39-01 (Coordinator, Handover, Transfer, Departure) omitted LiveView::Wake, leaving Wake view rendering, list bounds, confirmation dialog creation, and confirmation metadata lookup coupled to the mutable selected_channel() cursor.",
+      "impact": "An operator inspecting or disabling host wake for one channel can silently be shown and disable a wake binding on a different sibling channel after a background snapshot refresh or R refresh, violating immutable channel-ID pinning for operator mutations.",
+      "recommendation": "Add wake_target: Option<(String, String, String)> (or (String, String)) on LiveState, set it in open_wake_view() and clear it on Esc. Add a pinned_wake_channel() helper that looks up the pinned channel_id in self.snapshot (and checks pinned_channel_error). Use it in view_wake(), view_list_len(), and open_wake_disable_confirm() (refusing D with pinned_channel_error when the pinned channel vanished or was renamed). In draw_coord_form() for WakeDisableConfirm, look up the binding by form.channel_id in state.snapshot rather than state.selected_channel().",
+      "tradeoffs": "Minimal extra field on LiveState (~3 strings cleared on Esc); strictly improves safety and consistency with Lifecycle, History, and Coordination views with negligible complexity.",
+      "verification": "Add a unit test in src/tui.rs (alongside detach_r_never_fires_coordination_rpc_and_pinned_views_do_not_query_sibling) that opens LiveView::Wake on alpha with wake bindings on alpha and beta, applies a snapshot containing only beta (and a snapshot renaming alpha to alpha-old), verifies view_wake() does not render beta's bindings, verifies pressing D returns KeyAction::Continue without opening WakeDisableConfirm, and verifies draw_coord_form() still shows Agent/host metadata for an open WakeDisableConfirm when selected_channel shifts.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT40-002",
+      "title": "RollbackPreview ('B' in Updates) bypasses update_block() and action_pending despite running mutating pending-update recovery",
+      "category": "Reliability & Mutation Gating (Domain 14 / Domain 5)",
+      "location": "src/tui.rs:624-631, src/tui.rs:3252-3260, src/tui.rs:3297-3306, src/tui.rs:4959-4966, src/tui.rs:6777-6785, src/self_update.rs:2964-2976, src/ui.rs:197-227",
+      "evidence": "self_update::rollback_preview() (src/self_update.rs:2964-2976) unconditionally acquires update.lock and executes recover_pending_locked(&root, &state_dir, true)?, which can finish an interrupted update or rollback (stopping the daemon, swapping the active binary, restoring journal backups, rewriting install.json/update-state.json, and restarting the daemon). src/tui.rs:624-627 explicitly acknowledges this in may_exchange_the_program() ('/// A preview first finishes an update that was cut off.'). However, OperatorAction::changes_something() (src/tui.rs:629-631) returns false for RollbackPreview, and LiveState::block_for() (src/tui.rs:3297-3306) only gates UpdateApply and RollbackApply with self.update_block(), returning None for RollbackPreview. Pressing 'B' in LiveView::Updates (src/tui.rs:4959-4966) only checks self.update_loading and submits RollbackPreview directly. Consequently: (1) when the terminal is resized below 64x20 (state.too_small == true), draw_live() (src/ui.rs:197-227) hides the view behind 'Mutations stay blocked below 64x20.' yet pressing 'B' still submits RollbackPreview and runs recover_pending_locked; (2) when reconcile_required == true after an uncertain outcome, 'B' still runs RollbackPreview; (3) because changes_something() is false, action_started() (src/tui.rs:3252-3260) leaves action_pending = false while RollbackPreview executes on ActionWorker, so once ActionWorker dequeues RollbackPreview from its sync_channel(1) (src/tui.rs:6876-6896), pressing Esc and triggering another mutation passes settling_block() and queues behind the in-flight recovery.",
+      "reproduction": "1. Open live TUI and press ',' to enter LiveView::Updates (with a pending interrupted update/rollback record on disk, or any managed install). 2. Resize the terminal below 64x20 so state.too_small == true and draw_live() shows only the resize notice stating 'Mutations stay blocked below 64x20.'. 3. Press 'B'; handle_view_key() returns KeyAction::Submit(OperatorAction::RollbackPreview) and submit_action() calls block_for(&RollbackPreview) -> None, executing self_update::rollback_preview() -> recover_pending_locked(..., true) blindly. Alternatively, while state.reconcile_required == true (uncertain prior action), pressing 'B' in Updates also bypasses update_block(); or pressing 'B', Esc, and a channel mutation while rollback_preview is running queues the mutation into ActionWorker's empty sync_channel(1) because action_pending remained false.",
+      "root_cause": "RollbackPreview was classified as a read-only preview in block_for() and changes_something() even though rollback_preview() performs mutating recovery via recover_pending_locked() (which may_exchange_the_program() already tracks for quit protection).",
+      "impact": "Violates the TUI's blind-mutation safety invariant below 64x20, permits mutating install/service recovery while an earlier uncertain action has not reconciled, and allows an operator mutation to queue behind an in-flight binary/service recovery operation.",
+      "recommendation": "Gate OperatorAction::RollbackPreview with self.update_block() in LiveState::block_for() (matching UpdateApply and RollbackApply) and either include RollbackPreview in action_pending/settling_block() (e.g., check self.action_pending || self.update_running in settling_block()) so no other mutation can queue while RollbackPreview recovery is in flight.",
+      "tradeoffs": "Operators below 64x20 or with an unresolved uncertain action must resize to 64x20+ or refresh before pressing B in Updates; this matches the documented contract for all actions that can alter disk/service state and does not block Q or R.",
+      "verification": "Add unit tests in src/tui.rs verifying: (1) state.block_for(&OperatorAction::RollbackPreview) returns Some(...) when too_small, action_pending, update_running, or reconcile_required is true; (2) pressing B in Updates while too_small refuses the action via action_refused and clears update_loading; and (3) while RollbackPreview is in flight (action_started called), settling_block() blocks subsequent mutations until action_ended.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT40-003",
+      "title": "Incomplete WT39-01 fix: view_handover still reads mutable coordination_block() instead of pinned_coordination_block()",
+      "category": "UI/UX & State Consistency (Domain 14)",
+      "location": "src/ui.rs:948-956, src/tui.rs:4507-4509, src/tui.rs:4530-4540",
+      "evidence": "WT39-01 introduced LiveState::pinned_coordination_block() (src/tui.rs:4530-4540) to look up snapshot coordination metadata by pinned coord_target rather than mutable selected_channel(), and updated awaits(Receipt), schedule_receipt_read(), and the 'I' key handler in src/tui.rs. However, pinned_coordination_block() was left private and view_handover() in src/ui.rs:948-956 still calls state.coordination_block() (src/tui.rs:4507-4509), which reads self.selected_channel()?.coordination.as_ref().",
+      "reproduction": "1. Open LiveView::Handover on channel alpha (with last_receipt == None and coordination read loaded), alongside sibling channel beta whose snapshot coordination block has a last_transition. 2. Apply a snapshot refresh where alpha disappears so resolve_selection() shifts selected_channel to beta. 3. Render LiveView::Handover via draw_live(): view_handover() displays beta's 'Last transition  <op_id> · <kind> · press I to read the receipt' inside alpha's Handover card, contradicting pressing I which refuses via pinned_channel_error.",
+      "root_cause": "The WT39-01 patch updated all coordination_block() call sites inside src/tui.rs but missed the rendering call site in src/ui.rs:948.",
+      "impact": "Displays a sibling channel's last transition ID/kind inside the pinned Handover view and instructs the operator to press I to read a receipt that I then refuses to load.",
+      "recommendation": "Make LiveState::pinned_coordination_block() pub and call state.pinned_coordination_block() in src/ui.rs:948 (and only show the block when the pinned channel has not been renamed/removed).",
+      "tradeoffs": "Two-line change with zero behavioral downside; completes WT39-01 consistently between rendering and key handling.",
+      "verification": "Add a rendering test in src/tui.rs verifying that when LiveView::Handover is open on alpha (last_receipt == None) and a snapshot removes alpha leaving beta with coordination.last_transition set, render() does not contain beta's operation_id.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Web server security posture (src/server/web/mod.rs, api.rs, sessions.rs, passwords.rs, passkeys.rs, routes/uploads.rs) is thorough: strict per-request nonce CSP with default-src 'none' and frame-ancestors 'none', __Host- HttpOnly SameSite=Lax cookies over HTTPS, exact Origin/Sec-Fetch-Site CSRF enforcement on mutations, Argon2id password hashing with constant-time/timing-safe checks, fresh-auth (5 min) gating for sensitive operations, pooled SQLite reads and per-account stream caps on SSE, and safe attachment downloads (Content-Disposition: attachment with RFC 5987 + bidi stripping, X-Content-Type-Options: nosniff, Cache-Control: no-store, mid-stream auth rechecks).",
+    "Web frontend (web/src/) avoids dangerous HTML injection sinks completely, maintains clear focus management and accessible dialog/menu semantics (Radix Dialog with conditional aria-describedby, explicit h1 in all channel states, route-change scroll resets on both main and window), cleanly isolates concurrent dialog/action errors via useAction() and generation counters, and properly handles passkey vs target account_disabled attribution (WT35-01/WT36-01/WT37-01/WT38-01).",
+    "TUI input/rendering architecture cleanly separates state transitions (src/tui.rs) from rendering (src/ui.rs), sanitizes control/bidi sequences across untrusted strings, supports NO_COLOR and ASCII plain chrome, keeps blocking IPC off the input thread, and enforces explicit confirmation phrases and immutable channel-ID pinning across Bind, Lifecycle, History, Detach, and Coordination views.",
+    "Operator guides (docs/guide/index.html and docs/guide/operator-reference.html) closely match shipped CLI commands, TUI workflows, and web UI pages without misrepresenting platform or feature support."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read all 485 lines. Verified strict CSP nonce injection, static asset serving with cached ETag (ARCH36-004), and WT-02 fixed (address() uses runtime.public_origin().await at lines 249-254)."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Read all 1677 lines. Verified CSRF/Origin checks, tenant/admin role enforcement, recent-auth checks, WT-02 fixed (state() uses runtime.public_origin().await at lines 226-263), and WT-06 fixed (SSE capped via state.stream().open and pooled runtime.read in still_visible at lines 1491-1610)."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Read lines 1-1600 (all production code lines 1-1160 plus unit tests). Verified __Host- cookie flags, session rotation, expiry, recent_auth window, and redeem_link active-org/device/grant checks (4SS35-001/4SS36-001)."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Read all 652 lines. Verified Argon2id hashing, rate limits, password validation, and session rotation."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Read all 393 lines. Verified WebAuthn challenge TTL/single-use, origin/RP-ID verification, and passkey sign-in/registration flows."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 1-300 and 450-750 covering download_attachment and disposition. Verified WT-12 fixed (X-Content-Type-Options: nosniff, Cache-Control: no-store, Content-Disposition: attachment with bidi stripping and RFC 5987 filename encoding at lines 648-687)."
+    },
+    {
+      "module": "web/src/ (main.tsx, lib/*, components/*, pages/*, app.css) and web/dist/index.html",
+      "depth": "full",
+      "note": "Read all production TypeScript/TSX/CSS source files, package.json, vite.config.ts, index.html, web/dist/index.html, and pages.test.tsx (1247 lines). Verified WT-05 (channels.tsx:104-127,318-323; threads.ts:62-77), WT-10 (welcome.tsx:92-104; people.tsx:55-58; computers.tsx), WT-11 (live.ts:10; channels.tsx:231,241,254,327; ui/dialog.tsx:56), WT35-01 & WT37-01 (people.tsx:72-84,136-143; computers.tsx), WT36-01, WT36-02 (layout.tsx), and WT38-01 (people.tsx workload admin label)."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-7800) and recent regression tests (lines 11200-12006). Verified WT-01 (is_mutation includes HistoryApply at 629-654; block_for at 3297-3306; see WT40-002 for RollbackPreview gap), WT-03 (channel_action 3426-3439, open_bind_form 3452-3464, execute 6924-6935), WT-04 (open_view Departure 4805-4835, selected_successor 5198-5209), WT-07 (show_roster key interception 6649-6659), WT-13 (Enter -> Pane::Detail 6668-6670), WT38-02 (Detach R -> Refresh 4976), WT38-03 (lifecycle_target/history_target pinning 4000-4012,4980-5008,5378-5440), WT39-01 (coord_target pinning 3625-3637,3704-3713,4514-4572,4826-4832,5010-5023,5077-5108,5963-5995; see WT40-001 and WT40-003), and 3SM39-02 TUI part (ResidualView Option<i64> 1803-1844)."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read all 3433 lines. Verified WT-04 (view_departure 1414-1444), WT-08 (live_sidebar 2563-2639), WT-09 (draw_coord_form/draw_popup dynamic wrapped height 344-367,2320-2486), WT-13 (History footer 480-481), 3SM39-02 TUI rendering (Option<i64> -> 'unknown' 1553-1575,1655-1677), and identified WT40-001 (view_wake 2163-2175, draw_coord_form WakeDisableConfirm 2454-2465) and WT40-003 (view_handover 948-956)."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "partial",
+      "note": "Read rollback_preview() and rollback() (lines 2960-3050) to trace RollbackPreview execution path and confirm recover_pending_locked(&root, &state_dir, true)? mutation for WT40-002."
+    },
+    {
+      "module": "docs/guide/index.html and docs/guide/operator-reference.html",
+      "depth": "full",
+      "note": "Read all of operator-reference.html (965 lines) and all text sections of index.html (skipped raw base64 webp payloads) plus docs/hld/17-keys-and-web-app.md and docs/system.md (partial) to check documented contracts and limits against web/TUI implementations."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection and end-to-end control/data-flow tracing across web/src/, web/dist/index.html, src/server/web/, src/server/routes/uploads.rs, src/tui.rs, src/ui.rs, src/self_update.rs, and docs/guide/.",
+    "Direct code verification of all prior fixed-pending-review findings in scope from review-context/findings.md (WT-01..WT-13, WT35-01, WT38-03, WT39-01, 3SM39-02)."
+  ],
+  "limitations": [
+    "Read-only sandbox with no shell execution or network access: could not run cargo test, vitest, playwright/browser accessibility checks, interactive PTY/TUI rendering sessions, or rebuild web/dist/ to verify bundle hash parity with web/src/.",
+    "Visual rendering, color contrast measurement in a live browser, and real screen-reader / browser-zoom testing were not executable in this read-only static pass."
+  ],
+  "release_blockers": []
+}

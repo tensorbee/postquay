@@ -1,0 +1,179 @@
+{
+  "summary": "Round 42 independent read-only audit of commit d69beae across local core files (src/retention.rs, src/journal.rs, src/bindings.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, and src/ipc/{mod,unix,windows}.rs) plus connected service, sync, messages, attachments, quarantine, server retention, and legacy adapter paths. All prior 'fixed pending review' items in this area (LC-002, LC-007, LC-008, LC-009, LC-011, LC28C-03, LC31B-01, LC35C-01, LC35D-04, LC36C-01, LC36D-03, LC37B-001, ARCH37-005, ARCH38-002, LC39B-001, LC40B-001, LC41B-001, LC41B-002, SC41-004) were directly verified in code and hold. Three fresh proven defects were identified: (1) LC42B-001 (P2): bindings::adopt_remote_channel never updates memberships.display_name (nor frees name collisions before update) when an existing remote membership is re-adopted after a server-side rename, breaking bind/reattach and leaving permanently stale local agent names when visible_from_seq skips the rename event; (2) LC42B-002 (P3): run_local_policy_due_at does not check bindings::channel_detached and bindings::detach leaves retention_policies.enabled = 1, causing unattended hourly local retention policies to silently evict cached messages and delete verified cache files on detached channels (even after a detach without --remove-cache); and (3) LC42B-003 (P4): retention::local_preview_inner omits sync_quarantine from its pending-reply parent protection barriers, allowing local trim or scheduled local policy runs after a server regression to evict threads referenced by unsettled quarantined replies.",
+  "findings": [
+    {
+      "id": "LC42B-001",
+      "title": "bindings::adopt_remote_channel leaves memberships.display_name stale when re-adopting a renamed remote agent, breaking bind and reattach",
+      "category": "data-integrity",
+      "location": "src/bindings.rs:1805-1834 (bindings::adopt_remote_channel); callers in src/service.rs:17148-17156, 17191-17200, 20636-20650",
+      "evidence": "In src/bindings.rs:1805-1829, adopt_remote_channel iterates over `agents: &[(String, String)]` and executes: `if !crate::sync::is_member(&transaction, &channel_id, agent_id)? { crate::sync::free_agent_name(&transaction, &channel_id, agent_id, agent_name)?; }` followed by `INSERT INTO memberships (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin) VALUES (?1, ?2, ?3, ..., ?4, 'remote_self') ON CONFLICT(channel_id, agent_id) DO UPDATE SET origin = 'remote_self', visible_from_seq = excluded.visible_from_seq WHERE origin = 'remote_peer'`. Neither `display_name` nor `origin = 'remote_self'` rows are updated on conflict, and `free_agent_name` is skipped whenever `is_member` is true. By contrast, `sync::follow_owners` (src/sync.rs:1495-1510) calls `set_name` (which frees conflicting names and updates `display_name`) and updates `WHERE origin LIKE 'remote_%'`. Meanwhile, `bindings::bind_resolved` (src/bindings.rs:1032-1042) and `bindings::reattach` (src/bindings.rs:789-796) look up own agents strictly by `memberships.display_name`, and `server::sync::events_page` (src/server/sync.rs:212) clamps catch-up reads to `max(after_seq + 1, membership.visible_from_seq)`.",
+      "reproduction": "1. Have remote channel `pilot` in the local journal with agent `A1` recorded in `memberships` as `display_name = 'alice'`, `origin = 'remote_peer'` (e.g., after leaving `pilot` so `give_up_agent` demoted `A1` and marked `membership_revoked`, or after seeing `A1` as a peer, or after `detach --remove-cache` which preserves `memberships` while resetting `sync_cursors`). 2. While this device is not syncing `pilot`, rename `A1` on the server from `alice` to `alice-v2` at server seq 10, then rejoin/assign `A1` to this account with `visible_from_seq = 11` (`from_join` policy). 3. On this device, run `postquay channel join <invite>`, `postquay channel create --join-existing`, or `postquay channel list --all` (`remote_ids` excludes `membership_revoked` channels, so `reconcile` fetches the roster and passes `[(A1, \"alice-v2\")]` to `adopt_remote_channel`). 4. `adopt_remote_channel` flips `A1` to `origin = 'remote_self'` and `visible_from_seq = 11` but keeps `memberships.display_name = 'alice'`. 5. Running `postquay bind --channel pilot --profile <p> --agent alice-v2` fails with `unknown_agent` (and `channel reattach --agent alice-v2` fails with `membership_revoked`). 6. If `sync_cursors.last_seq` starts at `visible_from_seq - 1 = 10` (e.g., after `--remove-cache` or fresh cursor), even `postquay channel start` fetches from seq 11 (`first = max(11, 11)`) with no sequence gap and no snapshot rebuild, leaving `memberships.display_name` permanently stuck at `alice`.",
+      "root_cause": "The `ON CONFLICT(channel_id, agent_id) DO UPDATE` clause in `bindings::adopt_remote_channel` omitted `display_name = excluded.display_name`, restricted updates to `WHERE origin = 'remote_peer'`, and gated `sync::free_agent_name` on `!sync::is_member`, assuming an existing `memberships` row always already has the current server display name.",
+      "impact": "Operators re-joining, re-adopting via `channel list --all`, or taking over a previously seen agent whose name changed while offline/departed cannot bind or reattach workspaces using the agent name reported by the server and by `channel join` / `channel create --join-existing`. When `visible_from_seq` starts after the rename event (the default `from_join` policy), starting the channel does not heal the stale name either, leaving local bindings, roster display, and session grants permanently mismatched with the server's current agent name.",
+      "recommendation": "In `bindings::adopt_remote_channel` (src/bindings.rs:1805-1829), validate each `agent_name` with `valid_name(agent_name)` (returning `invalid_name()` if invalid), unconditionally call `crate::sync::free_agent_name(&transaction, &channel_id, agent_id, agent_name)?` before upserting so a name swap with a stale `remote_peer` row cannot trigger a `UNIQUE(channel_id, display_name)` constraint failure, and update the `ON CONFLICT(channel_id, agent_id) DO UPDATE` clause to `SET display_name = excluded.display_name, origin = 'remote_self', visible_from_seq = excluded.visible_from_seq WHERE origin IN ('remote_peer', 'remote_self')` (matching `sync::follow_owners`).",
+      "tradeoffs": "Slightly modifies `memberships.display_name` during adoption/reconciliation using authoritative server roster/redeem data; matches existing `sync::follow_owners` behavior. Existing message attribution snapshots remain untouched because messages copy display names at write time.",
+      "verification": "Add unit tests in `src/bindings.rs` verifying that `adopt_remote_channel` updates `memberships.display_name` for both an existing `remote_peer` row and an existing `remote_self` row, frees a colliding name held by another stale peer row without `journal_error`, and allows subsequent `bind_resolved` and `reattach` with the new agent name.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC42B-002",
+      "title": "Scheduled local retention policies continue trimming detached channels in the background",
+      "category": "data-integrity",
+      "location": "src/service.rs:13706-13756 (run_local_policy_due_at) and src/bindings.rs:480-520 (bindings::detach)",
+      "evidence": "In src/bindings.rs:480-514, `bindings::detach` sets `desired_state = 'stopped'`, `observed_state = 'detached'`, and `detached_at = now` without disabling or pausing `retention_policies`. In src/service.rs:13706-13756, `run_local_policy_due_at` loads due rows via `retention::local_policy_due` (`WHERE enabled = 1 AND pause_reason IS NULL AND next_due_at <= ?1`) and pauses with `reason: \"channel_unavailable\"` for `bindings::channel_purged`, `history_membership_revoked`, and `only_copy_here`, but does NOT check `bindings::channel_detached`. Meanwhile, `history_retrieve_command` (src/service.rs:13886-13889) refuses detached channels with `channel_detached`, and LC41B-001 (`sync::purge_target`, `apply_tombstone`, `apply_retirements_page`) stops all tombstone probes and sync for detached channels.",
+      "reproduction": "1. On a remote channel `pilot` with resolved threads older than `older_than_seconds` and verified cached attachments, enable a local retention policy (`postquay history policy --channel pilot --scope local --enable ...`). 2. Detach the channel without `--remove-cache` (`postquay channel detach --profile <p> --channel pilot --keep-held`), intending to keep the local cached history and verified files intact (`docs/removal.md`). 3. Advance the clock past `next_due_at` (or restart the daemon / wait for the hourly tick) so `run_local_policy_due_at` runs. 4. `run_local_policy_due_at` does not pause the policy as `channel_unavailable`; it calls `retention::apply_local_rows` and `finish_local_trim`, evicting the detached channel's cached message bodies and unlinking its verified cache files from disk. Because the channel is detached, this device will also never probe `/tombstone` to learn if the channel was purged or left remotely while detached, so the evicted local history may be the operator's only remaining copy.",
+      "root_cause": "`run_local_policy_due_at` enumerated unavailable channel conditions (`channel_purged`, `history_membership_revoked`, `only_copy_here`) to pause unattended local trimming, but omitted `bindings::channel_detached` (and `bindings::detach` left `retention_policies.enabled = 1` unpaused).",
+      "impact": "Unattended daemon ticks silently evict preserved message bodies and delete verified attachment cache files on a channel the operator explicitly detached without `--remove-cache`, violating detach isolation and risking irreversible loss if the remote channel was purged or revoked while detached. On a channel detached with `--remove-cache`, the orphaned policy also keeps executing no-op scheduled runs and appending `retention_policy_audit` rows indefinitely.",
+      "recommendation": "In `run_local_policy_due_at` (src/service.rs:13726-13756), add `|| bindings::channel_detached(journal.connection(), &channel_id)?` to the `channel_unavailable` pause condition so unattended scheduled trims visibly pause (`pause_reason = 'channel_unavailable'`) on detached channels. Manual `history preview --scope local`, `history apply`, and `channel detach --remove-cache` remain available for explicit operator cleanup.",
+      "tradeoffs": "An operator who later reattaches a detached channel will see `pause_reason = 'channel_unavailable'` in `history policy status` and must explicitly re-enable/update the local policy to resume unattended trimming, which matches the existing documented F-048 pause-never-resumes-silently guarantee.",
+      "verification": "Add a regression test in `src/service.rs` that enables a local retention policy on a remote channel with eligible old threads and cached attachments, detaches the channel without `--remove-cache`, invokes `run_local_policy_due_at` past `next_due_at`, and asserts that the policy pauses with `pause_reason = 'channel_unavailable'`, zero messages are evicted, and the cache file remains on disk.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC42B-003",
+      "title": "retention::local_preview_inner omits sync_quarantine from pending-reply thread barriers",
+      "category": "data-integrity",
+      "location": "src/retention.rs:765-788 (retention::local_preview_inner)",
+      "evidence": "In src/retention.rs:747-788, `local_preview_inner` reads `reply_to` parent IDs from `outbox` (`state = 'queued'`, `state = 'uncertain'`) and `held_drafts` to populate `facts.queued_work`, `facts.uncertain_work`, and `facts.held_drafts`, protecting any thread with an unsent local reply. However, `sync_quarantine` (populated by `sync_quarantine::quarantine_regression` in src/sync_quarantine.rs:124-174 with the exact same `payload` JSON containing `reply_to` when moving rows out of `outbox` and `held_drafts`) is never queried. Unlike `spool::unreferenced_staged` (src/spool.rs:277) and `bindings::pending_counts`/`export_pending`/`discard_pending_rows` (src/bindings.rs:384, 590, 667), `local_preview_inner` ignores `sync_quarantine`.",
+      "reproduction": "1. On a remote channel, have a resolved thread `T` committed at `seq <= server_head` older than the retention cutoff, and a queued or held reply `R` in `outbox`/`held_drafts` whose `payload` has `reply_to` pointing to a message in `T`. 2. Trigger a server regression (`sync_quarantine::quarantine_regression` with `server_head >= T`'s max seq so `T`'s `events` rows survive and remain `time_confirmed = true`). `R` moves from `outbox`/`held_drafts` into `sync_quarantine`. 3. Run `retention::local_preview` (or `run_local_policy_due_at`). Because `sync_quarantine` is not checked, `T` is no longer excluded and is evicted locally while `R` remains unsettled in `sync_quarantine`.",
+      "root_cause": "When F-042 added `sync_quarantine` to hold queued, uncertain, and held rows after a server regression, `spool.rs` and `bindings.rs` were updated to treat `sync_quarantine` alongside `outbox`/`held_drafts`, but `retention::local_preview_inner` was not updated to include `sync_quarantine` in its `collect_parent` barrier queries.",
+      "impact": "After a server regression on a still-active channel, a local trim or scheduled local policy can evict the local context thread of an unsettled quarantined reply before the operator inspects, exports, or discards it. Severity is low (P4) because quarantined rows cannot be resubmitted automatically, threads above the regressed `server_head` already have their `events` deleted (`time_confirmed = false`), and threads at or below `server_head` remain recoverable from the server via `history retrieve` unless retired remotely.",
+      "recommendation": "In `retention::local_preview_inner` (src/retention.rs:777-781), also call `collect_parent(\"SELECT payload FROM sync_quarantine WHERE channel_id = ?1\", &mut facts.held_drafts)?;` so unsettled quarantined replies keep protecting their parent threads until exported/discarded.",
+      "tradeoffs": "Slightly delays local cache eviction of threads referenced by unsettled `sync_quarantine` rows until the operator resolves the quarantine, matching the documented conservative local retention model.",
+      "verification": "Add a unit test in `src/retention.rs` that quarantines a queued/held reply to an old resolved thread via `sync_quarantine::quarantine_regression` (preserving the thread's `events` at `seq <= server_head`), runs `local_preview`, and asserts the thread is excluded under `held_draft` until the quarantined row is discarded.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All 19 prior 'fixed pending review' findings touching this area (including LC41B-001 epoch fencing on Tombstone/Retirements, LC41B-002 stopped-snapshot follow-up gating, LC40B-001 SyncRuntime::reset_channel and snapshot state preservation, LC37B-001/LC36C-01/LC35C-01 synchronous deterministic cache unlinking, LC36D-03/LC35D-04 observed_state preservation, LC39B-001/ARCH38-002/ARCH37-005 outbox_due planner hints, LC-002/LC-007/LC-008/LC-009/LC-011, and LC28C-03/LC31B-01 transient checksum handling) are cleanly implemented and verified in the codebase.",
+    "src/file_io.rs enforces strong local filesystem safety: O_NOFOLLOW | O_NONBLOCK source opening with (dev, ino) identity checks before and after two-pass SHA-256 copy + fsync + directory fsync, bounded FilePool worker queues with separate import concurrency caps (ImportPlace RAII guard), and atomic quarantine moves.",
+    "src/journal.rs validates all 20 local schema migrations (tables, columns, indexes, triggers, application_id, user_version, STRICT tables, foreign_keys = ON, WAL mode, owner-only 0600 journal permissions) inside single transactions with fail-closed diagnosis.",
+    "src/ipc/unix.rs implements peer-UID/PID credential checks, descendant verification, O_CLOEXEC non-blocking self-pipe wakeups (fixing PQ-090), symlink-safe owner-verified fallback socket directories (LC-011), and clean EOF/broken-pipe handling.",
+    "src/retention.rs shares one pure eligibility engine between local and server adapters, derives thread states strictly from ordered events (including blocked status subjects and exact nanosecond RFC3339 comparisons), counts unique reclaimable files once, and applies trims in savepoint-isolated batches."
+  ],
+  "coverage": [
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all 3639 lines. Verified pure evaluate(), nanosecond timestamp parsing, status_blocked handling (LC36B-001/LC36B-002), local_preview_inner, HistoryPreviewStore, local_policy_set/status/due/pause/record_run (LC38B-001), apply_local_rows/trim_thread, and ARCH38-002 `+channel_id` planner hints (lines 770-776). Found LC42B-003 (sync_quarantine omitted from local_preview_inner barriers, lines 765-788)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all 2939 lines. Verified LC-002 (lines 517-545: detach keeps verified cache files without --remove-cache), LC-007/LC-008 (lines 1931-1944: roster origin/binding_count), LC-009 (lines 575-720: discard_pending_rows and export_pending cover sync_quarantine), LC35D-04/LC36D-03 (lines 953-990: set_observed_lifecycle preserves purged/detached/last_error), LC37B-001 (lines 527-545: synchronous std::fs::remove_file for deterministic cache paths), LC37B-002 (lines 250-258: purged checked before detached), ARCH37-005/LC39B-001 (lines 367-373, 588, 629: `+channel_id` outbox_due hints), and LC39B-002 (validate_session_context preserves journal_error). Found LC42B-001 (adopt_remote_channel lines 1805-1834 leaves memberships.display_name stale) and LC42B-002 interaction (detach lines 480-520 leaves retention_policies active)."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-888) and tests (lines 889-1600), plus all local schema SQL files (src/schema.sql and src/schema_002.sql through src/schema_020.sql). Confirmed migration atomicity, validate() completeness for v1..v20, journal_mode=WAL, foreign_keys=ON, 0600 permissions, and diagnose() behavior."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all 1165 lines. Verified quota reservation, stage_rows, pending_ids, unreferenced_staged (covers message_attachments, outbox, held_drafts, upload_progress, and sync_quarantine), release, reclaim, and startup sweep (ARCH37-004 HashSet lookup)."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all 1736 lines. Verified RealFs inspect/copy/open_source_regular (LC38B-002 O_NOFOLLOW|O_NONBLOCK + fstat identity), read_chunk, append_cache, finalize_cache, hash_file, quarantine, and FilePool worker scheduling/ImportPlace concurrency cap/Drop drain."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1998 lines. Verified Envelope, ErrorBody, exit_code_for (including LC35B-002 codes), retryable semantics, and serialization bounds."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines. Verified protocol version, command/field lists, limits, and capability_block consistency with src/service.rs."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read all 203 lines. Verified protocol framing, read timeouts, and platform dispatch."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1067 lines. Verified LC-011 (lines 402-474: endpoint_path fallback_dirs to user-private runtime dir on /tmp squatting), PQ-090 self-pipe Listener::waker, peer credential checks, descendant checks, and lock acquisition."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read all 966 lines. Confirmed named-pipe DACL and client/server framing (Windows is unsupported in this release)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Traced all connected paths end-to-end: run_daemon startup orphan sweep (LC37B-001, lines 365-372), PendingAttach/PendingHydration/settle_hydration/start_hydration/check_resolution_evidence (LC28C-03, LC31B-01, LC35C-01, LC36C-01, lines 4001-4796, 6401-6770), channel_detach/reattach (LC40B-001, lines 8850-9000), history_preview/apply/finish_local_trim/policy/retrieve/run_local_policy_due_at (lines 12880-14060; found LC42B-002 at lines 13706-13756), apply_reconcile/complete_join/DeferredKind::Roster/Tombstone/Retirements/Sync (LC-008 lines 16826-16831, 17395-17408; LC40B-001 lines 20037-20046; LC41B-001 lines 19949-20010, 21549-21552, 21632-21635, 22819, 22921; LC41B-002/SC41-004 lines 21779-21780, 21902-21903)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3200. Verified SyncRuntime::reset_channel and epoch fencing (LC40B-001 lines 688-712), apply_retirements detached check (LC41B-001 lines 1244-1258), follow_owners/set_name/free_agent_name (lines 1495-1635), ingest_events_notifying snapshot preservation (LC40B-001 lines 1877-1897), follow_up_target/snapshot_targets_in_progress (LC41B-002/SC41-004 lines 3054-3097), and purge_target detached/purged filter (LC41B-001 lines 3102-3109)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3200. Verified mark_archived_in_transaction (lines 2250-2270), mark_membership_revoked (LC36D-03 lines 2513-2532), hold_channel_in_transaction, hold_retired_in_transaction, count_may_have_arrived (ARCH37-005 line 3068), may_have_arrived, and resubmit_source."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 (all production code). Verified cache/quarantine path helpers, orphan_cache_files, channel_cache_files, clear_channel_cache_rows, and mark_hydrating/verified/corrupt."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read all 605 lines. Verified quarantine_regression, quarantine_purged, quarantine_rows (`+channel_id` hints lines 146-168), find, discard, and count."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 801-1600 and 2401-4000. Verified reconcile/remote_agents interaction with bindings::adopt_remote_channel and DownloadAttachment."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800. Verified shared retention::evaluate call, load_input, counts (3SM41-002 active_effects), earliest_open_expiry, and ChannelStamp."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-450. Verified events_page `visible_from_seq` clamping (line 212) confirming LC42B-001 persistence after channel start."
+    },
+    {
+      "module": "src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 and 1601-2400. Verified share_in_use and messages_on_share used by src/retention.rs and src/service.rs."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 (all production code). Verified profile transitions and channel pause/reopen helpers."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source inspection of /tmp/pq-audit/neon at commit d69beae (no builds, tests, git, or shell commands executed per audit isolation rules)",
+    "Direct code verification of all prior 'fixed pending review' findings in this specialist pass from /tmp/pq-audit/neon/review-context/findings.md",
+    "Cross-file dataflow and SQLite query tracing across src/bindings.rs, src/retention.rs, src/journal.rs, src/schema*.sql, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, src/ipc/{mod,unix,windows}.rs, src/service.rs, src/sync.rs, src/messages.rs, src/attachments.rs, src/sync_quarantine.rs, src/workers.rs, src/server/retention.rs, src/server/sync.rs, and src/legacy/adapter.rs"
+  ],
+  "limitations": [
+    "Read-only inspection only: no compiler, unit tests, integration tests, or runtime verification commands were executed.",
+    "This specialist sandbox has no file-writing tool; the schema-validated JSON report was delivered directly to the parent orchestrator via send_message and as the raw JSON final reply rather than written to /tmp/pq-audit/rev/reports/c42-1b-local-core-files.json.",
+    "Windows IPC (src/ipc/windows.rs) was inspected for obvious safety issues only; Windows is unsupported in this release and was not runtime-verified."
+  ],
+  "release_blockers": []
+}

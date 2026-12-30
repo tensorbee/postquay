@@ -1,0 +1,126 @@
+{
+  "summary": "Round 53 read-only operations, deployment, packaging, backup/restore, self-update, legacy migration, and supply-chain audit of Postquay snapshot c45349a found zero new actionable defects. All prior fixed-pending-review and fixed-in-part findings in scope (OPS-01 through OPS-12, BUILD-01, TEST-01) as well as Cycle 37-51 operations and restore-reconciliation fixes (C37-OPS-003, C37-OPS-004, C38-OPS-001, C39-OPS-001/002/003, C42-OPS-001/002/003, C43-OPS-001, C44-OPS-001, C45-OPS-001, C46-OPS-001/002, C48-OPS-001/002, C49-OPS-001/002, C50-OPS-001, and 3SM51-001) were directly verified against code, scripts, templates, workflows, and lockfiles in /tmp/pq-audit/neon. No code-level release blockers exist in this domain; shipping remains gated only on the documented external operator prerequisites in docs/release/RELEASE_DECISION.md (S5-O1, S9-O1, S10-O1, S11-O3, S11-O4).",
+  "findings": [],
+  "strengths": [
+    "Verified release pipeline end-to-end: Ed25519 sshsig verification (ssh-key 0.7 in Rust and ssh-keygen -Y verify in POSIX sh) enforces manifest signature, expiry, trust-store rotation/revocation, target/schema/protocol bounds, replay/downgrade floors, and archive size/SHA-256 before extraction or execution.",
+    "Crash-recoverable self-update and rollback state machine: updates/update.lock and atomic updates/pending.json cover staging, verification, pre-migration snapshot creation, symlink swap, paused startup health checks (version, schema, doctor --json), trust-rotation commit, rollback abort reconciliation, and service-start handoff via continue_as_current() without self-deadlock or unpaused launch of unverified binaries.",
+    "Fail-closed backup and restore with deletion reconciliation: online SQLite backup bounds Busy/Locked spins to 30s and throttles maintenance lease rewrites to 60s, verifies checksums/digests/schemas before swap, enforces independent deletion-log verification or explicit acknowledgement, and settles pre-backup purge/trim jobs before serving.",
+    "Hardened deployment, packaging, and CI supply chain: deploy/provision.sh preserves existing server.toml settings and keeps previous artifacts across retries; systemd/Caddy/nftables templates follow least-privilege hardening; GitHub Actions workflows pin actions by full commit SHA, manylinux containers by sha256 digest, Rust by exact version (1.98.1), and rustup-init/cargo-deny by SHA-256, gating release builds on preview checks, cargo-deny, npm audit --omit=dev, web tests, and web/dist drift checks.",
+    "Pure-POSIX packaging/install.sh pre-validates owned files (rejecting symlinks and digest mismatches), managed current/bin symlink targets (rejecting .. traversal), and lexical/canonical state-dir purge overlaps before executing any installed binary, stopping daemons, or mutating files."
+  ],
+  "coverage": [
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-4550). Verified OPS-02 (doctor_check_bounds at lines 3995-4064 parses top-level ok and data.* fields: ok, protocol_major, schema_version, non-empty checks with no fail), OPS-03 (update() at lines 1975-2025 verifies signed metadata, rotation, revocation, and expiry before returning current), OPS-04 (login_executable at lines 133-138 resolves <install_root>/current/postquay), OPS-07 (rollback() at lines 3138-3142 re-reads InstallRecord and UpdateState after recover_pending_locked), OPS-10 (DEFAULT_BASE_URL at line 1244 is https://tensorbee.github.io/postquay), C37-OPS-003/C37-OPS-004/C38-OPS-001/C39-OPS-001/002/003 (finish_replacement guards restart_prior_service on went_back.is_ok(); rollback uses restore_current, runs health checks before record_rollback, writes PHASE_ROLLBACK_ABORTING, avoids self-deadlock when spawn_service==false, and checks cannot_resume), C42-OPS-001/002 (recover_pending_before_start_at lines 2020-2046 clears paused only after terminal recovery; journal_fingerprint propagates errors and rejects empty sentinels), C43-OPS-001/C44-OPS-001 (set_paused(true) enforced while service.lock is held in rollback and run_update), C45-OPS-001/C46-OPS-001/002 (restore_current non-symlink guard, path_under_root/symlink_under canonical+lexical support, aborted_and_restarted gating end_pending), and C48-OPS-002 (purge_paths_overlap canonical+lexical checks and multi-root supervisor uninstall)."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Audited all 1038 lines. Verified ssh-key 0.7 Ed25519 sshsig verification, canonical manifest parsing, trust-store rotation/revocation monotonicity, replay/downgrade checks, strict 20-byte RFC3339 Gregorian validation (C42-OPS-003), and metadata-only verification used by self_update."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Audited all 1542 lines. Verified OPS-01 (lines 321-326, 380, 1130-1180 read install.json and updates/{pending,state}.json via crate::self_update::managed_install_root()), C42-OPS-003 (strict parse_rfc3339), read-only diagnostic guarantees, content-free allowlist, and 0600 bundle writing refusing symlinks and existing files."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Audited all production code (lines 1-2660). Verified OPS-08 (BUSY_LIMIT=30s at lines 64 and 943-965; LEASE_RENEW_SECONDS=60s throttling in Lease::renew at lines 62 and 659-673), referenced_blobs consistency with expired/retired uploads, age tool invocation and recipient/identity validation, checksum/digest/schema verification, independent deletion-log requirement, and atomic restoration."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "partial",
+      "note": "Audited restore deletion reconciliation and purge step/verify paths (lines 1-800 and 1800-3100). Verified check_deletion, reconcile_deletion, reconcile_channel_purge (unconditional message_retirements drain and 3SM51-001 pre-backup purge_jobs settlement plus step/verify tombstone defense-in-depth), and reconcile_message_retired (synthetic source='restore' trim job and blob reclamation)."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "partial",
+      "note": "Audited upload sweep and blob reclamation paths (lines 1-1760) to verify sweep_plan/apply_sweep/reclaim_disk_blobs interaction with backup::referenced_blobs and maintenance leases."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Audited all 1160 lines. Verified OPS-04 (lines 64-68 Linux and 165-169 macOS resolve crate::self_update::login_executable(&exe)), C48-OPS-002 (uninstall_for_install accepts &[&Path] and matches lexical and canonical aliases), escaping, and marker-scoped conflict protection."
+    },
+    {
+      "module": "src/lifecycle.rs",
+      "depth": "full",
+      "note": "Audited all 273 lines. Verified atomic lifecycle persistence for paused and manual_stop flags across service startup, self-update, and rollback."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Audited startup, recovery handoff, and daemon loop initialization (lines 1-1200). Verified lock_after_a_stop, recover_pending_before_start, is_superseded/continue_as_current handoff, Lifecycle reload after recovery, and startup crash-reconciliation ordering."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "full",
+      "note": "Audited all 575 lines. Verified OPS-09 (uses crate::server::migrate::SCHEMA_VERSION = 29 at lines 19, 122, 174-245) and read-only config/data-dir/DB/lock/headroom validation without mutating or migrating state."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Audited all production migration and object validation code (lines 1-920). Verified OPS-11 (validate_objects lines 720-835 checks events_work_transferred and all indexes/columns across schemas 18-29; SCHEMA_VERSION = 29)."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "full",
+      "note": "Audited mod.rs (full), protocol.rs (full), share.rs (full), writer.rs (full), inventory.rs (all production lines 1-800), import.rs (all production lines 1-1600), adapter.rs (all production lines 1-2800), and cutover.rs (all production lines 1-2500). Verified OPS-05 (adapter.rs lines 1025-1031 and 1887-1940 symmetrically map OWNER <-> INFRA for status and reply/top-level delivery), reparse/symlink refusals, bounded manifest/body/attachment verification, and cutover freeze/parity/rollback-export invariants."
+    },
+    {
+      "module": "src/cli.rs and src/cli/server_admin.rs",
+      "depth": "partial",
+      "note": "Audited main.rs (full), cli.rs routing and command dispatch for backup, doctor, self_update, self_rollback, uninstall, service, and legacy (lines 1-800, 2800-3600, 4000-5600), and server_admin.rs DB open/migration lock handling (lines 1-250)."
+    },
+    {
+      "module": "src/ipc/mod.rs and src/ipc/unix.rs",
+      "depth": "partial",
+      "note": "Audited ipc/mod.rs (full, 203 lines) and ipc/unix.rs (lines 1-250) for lock semantics, timeouts, and reparse guards used by service/self_update/legacy."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Audited all 1567 lines. Verified OPS-06 (preserve_path_edit key-order tolerance lines 871-881; check_release_order updates/state.json replay/downgrade checks lines 605-641; --base-url character and http:// refusal lines 1418-1429), OPS-10 (DEFAULT_BASE_URL line 15), C46-OPS-001 (remove_owned_login_unit lexical+canonical matching lines 1295-1325), C49-OPS-001/002 and C50-OPS-001 (canonical_path/require_purge_consent overlap checks lines 1003-1051; check_fallback_uninstall pre-delegation owned_files/current/bin validation lines 1072-1135; parse_managed_current_target and is_managed_bin_target traversal guards lines 421-457), and compatibility of trust_objects/store_revoked_ids with serde_json BTreeMap key order in trust/keys.json."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Audited provision.sh (299 lines), pilot-check.sh (264 lines), Caddyfile.template (83 lines), postquay.service (41 lines), firewall.nft (55 lines), server.toml.template (35 lines), rollback.md (111 lines), README.md (lines 1-100 plus diff), and tests/deploy.rs (593 lines). Verified OPS-09 (pilot-check.sh lines 31, 52, 218-219 default EXPECTED_SCHEMA=29 scoped to current _SYSTEMD_INVOCATION_ID, guarded by tests/deploy.rs parity assertions) and C48-OPS-001."
+    },
+    {
+      "module": ".github/workflows/",
+      "depth": "full",
+      "note": "Audited preview.yml (128 lines) and release.yml (215 lines). Verified OPS-10 and BUILD-01: all actions pinned by full commit SHA, Linux manylinux containers pinned by @sha256 digest, RUST_VERSION pinned to 1.98.1, rustup-init and cargo-deny verified by SHA-256, SOURCE_DATE_EPOCH set in build, release.yml gated on preview.yml (Rust tests, cargo-deny, npm audit --omit=dev --audit-level=high, npm test, npm run build, git diff --exit-code -- dist), and publish job refuses overwriting already-published releases or regressing release_seq."
+    },
+    {
+      "module": "scripts/",
+      "depth": "full",
+      "note": "Audited verify.py (72 lines), release.py (526 lines), sprint_workflow.py (241 lines), sync_agent_skills.py (223 lines), and host_pilot.py (578 lines). Verified TEST-01 (verify.py lines 13-35, 64 runs npm test and checks web/dist drift across npm run build) and deterministic USTAR/gzip archive generation and keygen/sign safety in release.py."
+    },
+    {
+      "module": "Cargo.toml, Cargo.lock, deny.toml, build.rs, web/package.json, web/package-lock.json",
+      "depth": "partial",
+      "note": "Audited Cargo.toml (full), deny.toml (full), build.rs (full), web/package.json (full), Cargo.lock (lines 1-900 and 1400-3723), and web/package-lock.json (skimmed lines 1-300). Verified OPS-12: single tungstenite 0.29 in Cargo.toml/Cargo.lock; keyring 3 enables async-secret-service/crypto-rust/tokio (pure-Rust zbus on Linux; dbus-secret-service/libdbus-sys appear in Cargo.lock solely from Cargo's feature-independent optional-dependency lockfile resolution, alongside sqlite-wasm-rs/wasm-bindgen); deny.toml enforces license allowlist and documents RUSTSEC-2026-0370/0371/0372/0724 ignores."
+    },
+    {
+      "module": "docs/publishing.md, docs/installation.md, docs/release/",
+      "depth": "full",
+      "note": "Audited docs/publishing.md (69 lines), docs/installation.md (80 lines), docs/release/RELEASE_CANDIDATE.md (193 lines), docs/release/RELEASE_DECISION.md (49 lines), and review-context/findings.md, evidence.md, coverage.md, and changes.diff (lines 1-800). Verified C48-OPS-001 schema parity (server schema 29, local journal schema 21) and documented external operator gaps."
+    }
+  ],
+  "checks_run": [
+    "Static read-only line-by-line code review of src/self_update.rs, src/release.rs, src/doctor.rs, src/backup.rs, src/supervisor.rs, src/lifecycle.rs, src/server/check.rs, src/server/migrate.rs, src/server/purge.rs, src/server/uploads.rs, src/service.rs, src/cli.rs, src/cli/server_admin.rs, src/ipc/{mod,unix}.rs, and src/legacy/*.rs inside /tmp/pq-audit/neon.",
+    "Static read-only audit of packaging/install.sh, deploy/*, tests/deploy.rs, scripts/*, .github/workflows/{preview,release}.yml, build.rs, Cargo.toml, Cargo.lock, deny.toml, web/package.json, web/package-lock.json, and release/installation/publishing documentation.",
+    "Direct code verification of all prior fixed-pending-review and fixed-in-part operations findings (OPS-01 through OPS-12, BUILD-01, TEST-01) and Cycle 37-51 operations/restore fixes from review-context/findings.md."
+  ],
+  "limitations": [
+    "Strictly read-only audit: no cargo test, cargo deny, cargo audit, npm audit, shellcheck, dash -n, bash -n, systemd-analyze, caddy validate, or Python test execution was performed.",
+    "Live RustSec and npm advisory databases were not queried (no network access); supply-chain review relied on Cargo.toml, Cargo.lock, deny.toml, web/package.json, and workflow gates.",
+    "macOS-only, Windows-only, and CI-only execution paths (launchd, macos-native CI job, GitHub Pages publish workflow, live Droplet provisioning/pilot) were audited statically and not executed."
+  ],
+  "release_blockers": [
+    "No code defects block release in the operations, packaging, backup/restore, self-update, legacy, or supply-chain domains; however, shipping remains conditional on the documented external operator prerequisites in docs/release/RELEASE_DECISION.md: S5-O1 (live Linux Droplet pilot), S9-O1 (live coding-host pilot), S10-O1 (real legacy-share inventory), S11-O3 (production release key ceremony, HTTPS URL, and DNS verification), and S11-O4 (native macOS CI job execution)."
+  ]
+}

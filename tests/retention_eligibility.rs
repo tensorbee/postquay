@@ -5,6 +5,9 @@
 //! itself is covered by the in-module unit tests; the server route is covered
 //! by `tests/server_retention.rs`.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -12,7 +15,7 @@ use uuid::Uuid;
 
 fn home() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-retention-{}-{}", std::process::id(), &id[..8]))
+    scratch::dir(format!("pq-retention-{}-{}", std::process::id(), &id[..8]))
 }
 
 fn run(home: &Path, args: &[&str]) -> Output {

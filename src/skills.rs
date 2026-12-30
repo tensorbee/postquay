@@ -32,8 +32,9 @@ const LOCK_FILE: &str = "skills.lock";
 const MAX_DIFF_BYTES: usize = 16 * 1024;
 /// The private namespace for temp files written beside a target.
 const TEMP_PREFIX: &str = ".postquay-tmp-";
-/// How long a mutating command waits for another one's manifest lock.
-const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// How long a mutating command waits for another one's manifest lock. An
+/// install writes a few dozen files, which takes seconds on a busy computer.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Skill files and the manifest are owner-only.
 #[cfg_attr(not(unix), allow(dead_code))]
 const FILE_MODE: u32 = 0o600;
@@ -444,6 +445,13 @@ fn lock_manifest(state_dir: &Path) -> Result<ManifestLock, ErrorBody> {
             Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
             }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ErrorBody::new(
+                    "write_failed",
+                    true,
+                    "Another skills command is still running in this project. Nothing was changed; try again when it has finished.",
+                ));
+            }
             Err(_) => return Err(write_failed()),
         }
     }
@@ -535,6 +543,27 @@ fn selected_roots(
 
 /// Refuse an empty target set: install and plan need an existing host root,
 /// while update and uninstall need an ownership entry.
+/// The same for a run that changes what is already installed: without `--host`
+/// that is every root in the manifest. A folder that only another program put
+/// there is not ours to update or remove.
+fn managed_roots(
+    selection: &Selection,
+    manifest: &ManifestState,
+    project: &Path,
+) -> Result<Vec<(&'static str, Vec<String>)>, ErrorBody> {
+    if !matches!(selection, Selection::Default) {
+        return selected_roots(selection, manifest, project);
+    }
+    let mut roots = Vec::new();
+    for (root, _) in ALL_ROOTS {
+        if let Some(entry) = manifest.entries().and_then(|state| state.entry(root)) {
+            safe_path(project, root)?;
+            roots.push((*root, entry.hosts.clone()));
+        }
+    }
+    Ok(roots)
+}
+
 fn require_roots(
     roots: Vec<(&'static str, Vec<String>)>,
     action: Action,
@@ -809,6 +838,20 @@ fn install(
         ManifestState::Valid(manifest) => manifest,
         ManifestState::Missing | ManifestState::Corrupt => Manifest::empty(),
     };
+    // Written down first where nothing was installed yet: if this run stops
+    // halfway, its files are known as ours and the next one can go on.
+    let mut intended = false;
+    for (root, hosts, _, installed_at) in &planned {
+        if installed_at.is_none() {
+            manifest
+                .roots
+                .push(installed_entry(root, hosts, now_text()));
+            intended = true;
+        }
+    }
+    if intended {
+        save_manifest(project, &manifest)?;
+    }
     let mut wrote = false;
     let mut root_values = Vec::new();
     for (root, hosts, files, installed_at) in &planned {
@@ -884,7 +927,7 @@ fn update(
         return Err(ErrorBody::skill_unmanaged());
     };
     let roots = require_roots(
-        selected_roots(selection, &manifest_state, project)?,
+        managed_roots(selection, &manifest_state, project)?,
         Action::Update,
         &manifest_state,
     )?;
@@ -1041,7 +1084,7 @@ fn uninstall(
         return Err(ErrorBody::skill_unmanaged());
     };
     let roots = require_roots(
-        selected_roots(selection, &manifest_state, project)?,
+        managed_roots(selection, &manifest_state, project)?,
         Action::Uninstall,
         &manifest_state,
     )?;
@@ -1142,11 +1185,11 @@ fn preflight(
     action: Action,
     force: bool,
 ) -> Result<(), ErrorBody> {
-    let roots = require_roots(
-        selected_roots(selection, manifest, project)?,
-        action,
-        manifest,
-    )?;
+    let selected = match action {
+        Action::Install => selected_roots(selection, manifest, project)?,
+        _ => managed_roots(selection, manifest, project)?,
+    };
+    let roots = require_roots(selected, action, manifest)?;
     let mut conflicts = Vec::new();
     for (root, _) in roots {
         let entry = manifest.entries().and_then(|state| state.entry(root));
@@ -1199,29 +1242,24 @@ pub fn run(
     let project_root = canonical_project(project)?;
     let selection = selection(host)?;
     let manifest = load_manifest(&project_root)?;
+    if action == Action::Plan {
+        return plan(&project_root, &selection, &manifest);
+    }
+    // A refusal here leaves an untouched project untouched. Once another command
+    // has begun to write, its files are not yet in the manifest: wait for it.
+    if let Err(conflict) = preflight(&project_root, &selection, &manifest, action, force)
+        && !project_root.join(MANIFEST_DIR).is_dir()
+    {
+        return Err(conflict);
+    }
+    let state_dir = ensure_state_dir(&project_root)?;
+    let _lock = lock_manifest(&state_dir)?;
+    let manifest = load_manifest(&project_root)?;
+    preflight(&project_root, &selection, &manifest, action, force)?;
     match action {
-        Action::Plan => plan(&project_root, &selection, &manifest),
-        Action::Install => {
-            preflight(&project_root, &selection, &manifest, action, force)?;
-            let state_dir = ensure_state_dir(&project_root)?;
-            let _lock = lock_manifest(&state_dir)?;
-            let manifest = load_manifest(&project_root)?;
-            install(&project_root, &selection, manifest, force)
-        }
-        Action::Update => {
-            preflight(&project_root, &selection, &manifest, action, force)?;
-            let state_dir = ensure_state_dir(&project_root)?;
-            let _lock = lock_manifest(&state_dir)?;
-            let manifest = load_manifest(&project_root)?;
-            update(&project_root, &selection, manifest, force)
-        }
-        Action::Uninstall => {
-            preflight(&project_root, &selection, &manifest, action, force)?;
-            let state_dir = ensure_state_dir(&project_root)?;
-            let _lock = lock_manifest(&state_dir)?;
-            let manifest = load_manifest(&project_root)?;
-            uninstall(&project_root, &selection, manifest)
-        }
+        Action::Update => update(&project_root, &selection, manifest, force),
+        Action::Uninstall => uninstall(&project_root, &selection, manifest),
+        Action::Install | Action::Plan => install(&project_root, &selection, manifest, force),
     }
 }
 

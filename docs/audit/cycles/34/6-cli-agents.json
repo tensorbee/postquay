@@ -1,0 +1,317 @@
+{
+ "summary": "The command line, skills and guides are sound in what was read. CLI33-001 is fixed and its test can fail. One small finding remains: the text for an expired queued message, a place that CLI8-001 missed.",
+ "findings": [
+  {
+   "id": "CLI34-001",
+   "title": "The error for an expired queued message tells the operator to do something no command can do",
+   "severity": "P4",
+   "category": "CLI and integration contracts",
+   "location": "src/domain.rs:1425-1431 (ErrorBody::queue_expired); returned from src/service.rs:13924 and src/messages.rs:2995",
+   "evidence": "The text is \"The queued operation expired; resubmit with a new operation.\" and retryable is true. It is returned to `queue resubmit OPERATION_ID`, which always keeps the operation ID (help at src/cli.rs:6341, docs/agents.md line 187) and has no form with a new one. messages::resubmit_source refuses every row with state failed and result queue_expired, so the same command can never succeed later. CLI8-001 corrected the claim that a resubmit gets a new operation ID in four places; this text was left.",
+   "reproduction": "By reading, not run: 1. Send with allow_queue while the server cannot be reached. 2. Leave it for more than 24 hours. 3. Run `postquay queue resubmit OPERATION_ID --json`. The answer is queue_expired, exit 4, retryable true, with the text above. Repeating it gives the same answer.",
+   "root_cause": "The text and the retryable flag still describe the older behaviour, where a resubmit made a new operation.",
+   "impact": "The operator looks for a way to resubmit under a new ID that does not exist, and a script that follows retryable repeats a command that cannot succeed. No message is lost or sent twice.",
+   "recommendation": "Say what works: the message was not sent in time and will not be; the agent has to send it again as a new message. Set retryable to false, or state in docs/agents.md why it stays true. The exit code can stay.",
+   "tradeoffs": "Changing retryable changes a published field, and docs/agents.md line 104 lists the code among the retryable ones, so both have to change together. Changing only the text has no such cost.",
+   "verification": "Extend the test in src/domain.rs that checks the exit code of queue_expired, so that it checks the flag and that the text does not offer a resubmit.",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One table maps error codes to exit codes for the client and service answers.",
+  "Tests compare the commands in the guides, documents and skills with the help text.",
+  "Broken-pipe handling is in one place and covers all modules.",
+  "Only programs started by the launcher can use its session socket."
+ ],
+ "coverage": [
+  {
+   "module": "CLI33-001",
+   "depth": "full",
+   "note": "src/main.rs shadows print!, println!, eprint! and eprintln! before the first mod line, so every module uses write_out, which ignores only a broken pipe. tests/cli.rs a_reader_that_leaves_early_is_no_crash closes the reader first and expects exit codes 0 and 2; with the standard macros it would get the panic code 101, so it can fail. Read only, not run."
+  },
+  {
+   "module": "CLI32-001",
+   "depth": "full",
+   "note": "Help of agent wait names position_lost, as docs/agents.md, the guide and the skill do."
+  },
+  {
+   "module": "CLI31-002",
+   "depth": "full",
+   "note": "ServiceError::Ended leads to remote_pending with the operation ID."
+  },
+  {
+   "module": "CLI8-001",
+   "depth": "full",
+   "note": "The four corrected places are right, but the error text of queue_expired still says the opposite: see CLI34-001."
+  },
+  {
+   "module": "CLI-001",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (session guard for device and agent rename|assign). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI-004",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (managed_roots). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI5-004",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (managed_roots). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI-005",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (--json without --yes gives confirmation_required). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI-006",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (one exit-code table). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI-007",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (run starts in the person's folder). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI-010",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (checked_profiles waits only for refused sign-in codes). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI-011",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (read_masked_line restores the terminal on drop). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI2-001",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (preflight repeated under the lock). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI2-003",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (may_ask). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI2-004",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (wants_json and own_words). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI2-005",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (signals module; session ended after the wait). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI3-001",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (may_ask). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI3-004",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (next_name). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI4-001",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (asks only on confirmation_required). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI5-001",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (current_folder refuses a path that is not text). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI5-002",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (LAUNCHER_ARG). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI5-005",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (manifest saved before the files). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI6-005",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (own_arguments and refuse_arguments). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI6-006",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (printable, shown, sanitize_lines). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI8-002",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (printable, shown). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI13-002",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (absolute_path). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI13-003",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (reattach takes the caller's folder). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI14-001",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (sanitize_lines). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI15-001",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (asks only on confirmation_required). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI28-001",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (skill section on the role alone). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI28-002",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (service_answers). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "CLI29-001",
+   "depth": "partial",
+   "note": "Fix present in the current code by reading (service_answers treats Ended, Io and Unavailable as not running). Its regression test was not examined for its ability to fail."
+  },
+  {
+   "module": "other earlier CLI findings",
+   "depth": "partial",
+   "note": "CLI-008, CLI-009, CLI2-007, CLI3-002, CLI3-003, CLI4-002, CLI4-003, CLI6-001, CLI6-002, CLI7-002, CLI7-005, CLI15-003, CLI16-001, CLI17-001, CLI17-002, CLI18-001, CLI18-003, CLI19-001 to 003, CLI20-002, CLI20-003, CLI21-001, CLI21-002, CLI22-001, CLI24-001, CLI25-001, CLI25-002, CLI27-001 and CLI27-002: the fix was seen while reading the area; tests not examined. Ids not named in this list were not checked one by one."
+  },
+  {
+   "module": "src/main.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/cli.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/cli/onboard.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/cli/server_admin.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/skills.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/session.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "skills/",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "prompts/README.md",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "README.md",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "docs/agents.md",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "docs/guide/index.html",
+   "depth": "full",
+   "note": "All text read with the tags removed; screenshots not looked at."
+  },
+  {
+   "module": "docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Text read except the end of section 10.4 and section 11."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Client functions, time budgets, channel_detach and queue_resubmit only."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "partial",
+   "note": "Connections, launcher sockets, descendant check, state folder and lock."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "skimmed",
+   "note": "Resubmit and expiry only."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "not_read",
+   "note": ""
+  },
+  {
+   "module": "tests/guide.rs",
+   "depth": "partial",
+   "note": "The checks of the documented commands."
+  },
+  {
+   "module": "tests/cli.rs",
+   "depth": "skimmed",
+   "note": "Test names and the last tests."
+  },
+  {
+   "module": "tests/skills.rs, onboard.rs, session.rs, wake.rs, agent_contract.rs, agent_wait.rs",
+   "depth": "skimmed",
+   "note": "Test names only."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "skimmed",
+   "note": "File list only."
+  }
+ ],
+ "checks_run": [
+  "Read and searched files in the exported directory with cat, sed, grep, Python for removing HTML tags, and the Read tool. No product code was built or run.",
+  "The report was parsed with Python and its required keys were compared with the schema by script."
+ ],
+ "limitations": [
+  "No build, test, product run, network or git was used, so every statement rests on reading.",
+  "For most earlier findings only the fix was read, not whether its test can fail.",
+  "Noticed and left out as too small: the illustrative context example in docs/agents.md shows claims as true but no claim command in its list; the help says the foreground service is available on Windows while Windows is not supported in this release.",
+  "No real coding tool was used with the skills."
+ ],
+ "release_blockers": []
+}

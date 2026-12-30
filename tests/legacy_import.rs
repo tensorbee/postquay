@@ -4,12 +4,12 @@
 //! (S10-O1). No real Desktop/comms share, credential or channel is used. The
 //! import runs through the real `postquay service` binary against a stopped
 //! local channel, so the deferred chunk commit, the file-pool copies and the
-//! journal writes are the production paths. Native macOS and Windows acceptance
-//! is deferred to F-065, so this target is Linux-only.
+//! journal writes are the production paths.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -302,7 +302,14 @@ fn standard_share(share: &Path) {
 
 struct Node {
     home: PathBuf,
-    _guard: ServiceGuard,
+    guard: Option<ServiceGuard>,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        agent::cleanup(&self.home);
+    }
 }
 
 fn node() -> Node {
@@ -316,7 +323,7 @@ fn node() -> Node {
     agent::wait_ready(&home);
     Node {
         home,
-        _guard: guard,
+        guard: Some(guard),
     }
 }
 
@@ -383,7 +390,7 @@ fn attach(node: &Node, share: &Path, channel: &str) {
 }
 
 fn journal(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 fn count(connection: &rusqlite::Connection, table: &str, channel_id: &str) -> i64 {
@@ -495,7 +502,7 @@ fn message_ids(connection: &rusqlite::Connection, channel_id: &str) -> Vec<Strin
 
 #[test]
 fn double_import_is_idempotent_and_preserves_legacy_provenance() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     standard_share(&share);
     let node = node();
@@ -811,12 +818,11 @@ fn double_import_is_idempotent_and_preserves_legacy_provenance() {
     );
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
 fn a_dry_run_writes_nothing_and_reports_the_same_plan() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     standard_share(&share);
     let node = node();
@@ -871,12 +877,11 @@ fn a_dry_run_writes_nothing_and_reports_the_same_plan() {
     assert_eq!(snapshot(&share), before);
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
 fn a_tampered_share_is_refused_before_any_write() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     standard_share(&share);
     // Change a body without updating the manifest.
@@ -906,12 +911,11 @@ fn a_tampered_share_is_refused_before_any_write() {
     assert_eq!(snapshot(&share), before);
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
 fn a_retirement_record_is_honoured_and_a_changed_message_is_a_conflict() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     standard_share(&share);
     let node = node();
@@ -1027,12 +1031,11 @@ fn a_retirement_record_is_honoured_and_a_changed_message_is_a_conflict() {
     }
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
 fn isolation_role_map_and_frozen_publish_rules() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     standard_share(&share);
     let node = node();
@@ -1255,12 +1258,11 @@ fn isolation_role_map_and_frozen_publish_rules() {
     }
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
 fn a_broken_chain_is_reported_and_imported_when_the_parent_arrives() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     write_peer_message(
@@ -1353,12 +1355,49 @@ fn a_broken_chain_is_reported_and_imported_when_the_parent_arrives() {
     }
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
+}
+
+/// The file workers take fewer jobs at a time than one step can have files.
+#[test]
+fn an_import_with_many_small_files_finishes() {
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
+    let share = root.join("share");
+    make_share(&share, CHANNEL);
+    let names: Vec<String> = (0..8).map(|index| format!("note-{index}.txt")).collect();
+    let files: Vec<(&str, &[u8])> = names
+        .iter()
+        .map(|name| (name.as_str(), b"synthetic".as_slice()))
+        .collect();
+    for index in 0..12 {
+        let id = Uuid::new_v4().to_string();
+        write_peer_message(
+            &share,
+            "OWNER",
+            &id,
+            &id,
+            None,
+            "question",
+            &format!("2026-01-02T03:00:{index:02}.000Z"),
+            SUBJECT_MARKER,
+            b"synthetic",
+            &files,
+        );
+    }
+    write_state(&share, "OWNER", &[]);
+    write_state(&share, "INFRA", &[]);
+    let node = node();
+    create_channel(&node, "migration", "owner");
+    let (done, code) = import(&node, &share, "migration", "OWNER=owner,INFRA=infra", false);
+    assert_eq!(code, Some(0), "{done}");
+    assert_eq!(done["data"]["inserted"].as_i64(), Some(12));
+    assert_eq!(spool_files(&node.home), 96);
+    drop(node);
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn a_bounded_import_commits_parent_first_and_resumes_on_the_next_run() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let timestamp =
@@ -1475,7 +1514,6 @@ fn a_bounded_import_commits_parent_first_and_resumes_on_the_next_run() {
     assert_eq!(imported, 505);
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 /// The SHA-256 of `len` zero bytes without materialising the whole buffer.
@@ -1494,6 +1532,26 @@ fn sha256_zeros(len: u64) -> String {
 /// A one-root share whose single attachment is a sparse file of `len` zero
 /// bytes. The import hashes the whole attachment in preflight, so a large one
 /// keeps the worker busy while other requests are answered.
+/// Large enough that several commands are answered before it was read.
+const LARGE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Detaching does nothing to a channel without a share, and its refusal says
+/// when the service has begun the import.
+fn wait_for_import(node: &Node) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let detach = agent::run(
+            &node.home,
+            &["legacy", "detach", "--channel", "migration", "--json"],
+        );
+        let answer = agent::envelope(&detach);
+        if answer["error"]["details"]["reason"] == "import_running" {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no import began: {answer}");
+    }
+}
+
 fn write_large_share(share: &Path, attachment: &str, len: u64) -> String {
     make_share(share, CHANNEL);
     let dir = share.join("OWNER").join(ROOT_A);
@@ -1548,7 +1606,7 @@ fn write_large_share(share: &Path, attachment: &str, len: u64) -> String {
 
 #[test]
 fn a_dry_run_refuses_a_corrupted_attachment_digest_and_writes_nothing() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     standard_share(&share);
     // Same size, different bytes: only the SHA-256 can detect the corruption.
@@ -1584,14 +1642,13 @@ fn a_dry_run_refuses_a_corrupted_attachment_digest_and_writes_nothing() {
     );
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
 fn a_slow_preflight_keeps_the_daemon_answering() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
-    write_large_share(&share, "large.bin", 64 * 1024 * 1024);
+    write_large_share(&share, "large.bin", LARGE_BYTES);
     let node = node();
     create_channel(&node, "migration", "owner");
     let channel = channel_id(&node, "migration");
@@ -1615,9 +1672,9 @@ fn a_slow_preflight_keeps_the_daemon_answering() {
             ],
         )
     });
-    // The worker hashes the 64 MiB attachment in preflight; the accept loop must
+    // The worker hashes the large attachment in preflight; the accept loop must
     // still answer another request before the import finishes (S5-R3).
-    std::thread::sleep(Duration::from_millis(100));
+    wait_for_import(&node);
     let started = Instant::now();
     let list = agent::run(&node.home, &["channel", "list", "--all", "--json"]);
     let elapsed = started.elapsed();
@@ -1651,14 +1708,13 @@ fn a_slow_preflight_keeps_the_daemon_answering() {
     );
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
 fn channel_mutations_are_refused_while_an_import_is_running() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
-    write_large_share(&share, "large.bin", 64 * 1024 * 1024);
+    write_large_share(&share, "large.bin", LARGE_BYTES);
     let node = node();
     create_channel(&node, "migration", "owner");
     let channel = channel_id(&node, "migration");
@@ -1681,7 +1737,7 @@ fn channel_mutations_are_refused_while_an_import_is_running() {
             ],
         )
     });
-    std::thread::sleep(Duration::from_millis(100));
+    wait_for_import(&node);
 
     // Starting the channel would let the deferred chunks commit into a running
     // channel.
@@ -1759,5 +1815,4 @@ fn channel_mutations_are_refused_while_an_import_is_running() {
     }
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }

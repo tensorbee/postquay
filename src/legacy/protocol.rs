@@ -97,6 +97,18 @@ pub fn canonical_uuid(value: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// Format a UTC `SystemTime` as the 24-byte millisecond-precision RFC 3339
+/// timestamp required by the legacy v1 protocol (`YYYY-MM-DDTHH:MM:SS.sssZ`).
+pub fn rfc3339_utc_millis(time: std::time::SystemTime) -> String {
+    let base = crate::server::events::rfc3339_utc(time);
+    let millis = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_millis())
+        .unwrap_or(0);
+    let prefix = base.strip_suffix('Z').unwrap_or(&base);
+    format!("{prefix}.{millis:03}Z")
+}
+
 /// RFC 3339 UTC with milliseconds: `YYYY-MM-DDTHH:MM:SS.sssZ`.
 pub fn rfc3339_millis(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -554,5 +566,25 @@ mod tests {
             parse_manifest(&bytes).expect_err("refused"),
             "malformed_manifest"
         );
+    }
+
+    #[test]
+    fn rfc3339_utc_millis_matches_v1_parser() {
+        let ts = rfc3339_utc_millis(
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_767_225_600_123),
+        );
+        assert_eq!(ts, "2026-01-01T00:00:00.123Z");
+        assert!(rfc3339_millis(&ts));
+        let channel = json!({
+            "protocol_version": 1,
+            "channel_id": "00000000-0000-4000-8000-000000000001",
+            "roles": ["OWNER", "INFRA"],
+            "poll_interval_ms": 1000,
+            "created_at": ts,
+        })
+        .to_string();
+        assert!(parse_channel(channel.as_bytes()).is_ok());
+        let state = json!({"processed": [], "updated_at": ts}).to_string();
+        assert!(parse_state(state.as_bytes()).is_ok());
     }
 }

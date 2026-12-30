@@ -1,0 +1,219 @@
+{
+ "summary": "Lines 4119-13036 of src/service.rs were read in full, with the daemon loop around them. The upload, hydration, wait, checksum, evidence and local trim paths hold up: failures of the journal keep messages and files, and limits are checked before work starts. Three small findings remain: the time limit of a legacy import or cutover ends work that cannot resume (P3), the same time limit can leave files in the spool until a restart (P4), and the fix of LC23D-03 misses the service's own time limit (P4). All are from reading code; nothing was run.",
+ "findings": [
+  {
+   "id": "LC24C-01",
+   "title": "An old share whose check takes more than 75 seconds can never be imported or moved, and every retry starts again from nothing",
+   "category": "Reliability and recovery",
+   "location": "src/service.rs:633 IMPORT_TIMEOUT; daemon_loop pending_imports/pending_cutovers deadline branches (742-805); PendingImport::poll 9972; PendingImport::fail 10322; PendingCutover::poll 10469; src/legacy/import.rs:657 scan_share",
+   "evidence": "The one deadline (IMPORT_TIMEOUT = 75 s) starts when the command is accepted and covers the whole-share scan as well as the copies. scan_share reads message.json, manifest.json and the body and hashes every attachment of every message in both role folders; it has no bound and keeps no result. When the deadline passes while plan is still None, daemon_loop calls fail(), answers 'The legacy import did not finish in time; re-run it; the next run resumes.' and drops the receiver, so the finished scan is thrown away. The per-run bound (500 messages or 256 MiB) is applied only in build_plan, after the full scan. Freeze, delta import, parity, activate and rollback export start with the same scan under the same deadline; freeze and export have stopped the channel by then.",
+   "reproduction": "1. Take a legacy share whose full read takes more than 75 s, for example several thousand small messages on a slow network share, or several GB of attachments. 2. Run `postquay legacy import --share ... --channel ... --map ... --json`. 3. After 75 s it answers service_busy. 4. Run it again: scan_share starts at the first message again and fails at the same point. No batch row was written, so nothing resumes. Traced in code, not run.",
+   "root_cause": "The time limit belongs to the caller's wait (80 s IPC budget) but is used to end the work, and the scan is the only part that is neither bounded nor resumable.",
+   "impact": "A user with a large or slow old share cannot import or cut over at all, while the message promises that repeating helps. The detached scan thread also goes on reading, and it no longer counts towards the limit of running imports, so each retry adds another reader to the slow share. No data is lost. How large a share must be was not measured.",
+   "recommendation": "When the caller's time is up while the scan or copy still runs, answer the caller and let the job go on, as hydrations and attachment staging already do (`answer_timeout`), so the import commits and a later call finds its result. Alternatively keep the finished scan for the next call. At least say in the answer and in docs/legacy-protocol.md that the share must be readable within this time.",
+   "tradeoffs": "A job that goes on without a caller keeps its channel reserved in active_imports longer; a repeated command must answer that one is running. Keeping only a scan costs memory and needs a fresh check of the share before activation.",
+   "verification": "Give the scan an injectable delay longer than an injectable deadline. Check that the caller is answered, that the messages are nevertheless imported or the next call succeeds, and that a second call meanwhile starts no second scan.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "LC24C-02",
+   "title": "An import that runs out of time can leave copied files in the spool that no row names until the service restarts",
+   "category": "Resource lifecycle and concurrency",
+   "location": "src/service.rs daemon_loop pending_imports deadline branch (742) -> PendingImport::fail 10322; src/spool.rs:314 release; src/file_io.rs:663 FilePool::remove and :150 RealFs::copy",
+   "evidence": "Every other path that releases an import chunk waits until all its copies have answered. The deadline branch calls fail() while phase is Copy with receivers still open. fail() calls spool::release, which deletes the rows and queues removals. Up to 4 copies run and up to 16 more jobs wait in the queue. FilePool::remove unlinks at once when the queue is full, so it runs before queued copies have created their files. A running copy that is still in its first (hashing) read has created no temp file either, so another file thread removes nothing. Those copies then write the temp file and rename it to its final name. No spool_files row names it, spool::reclaim works from rows only, and only spool::sweep at service start lists the folder.",
+   "reproduction": "1. Import a chunk with more than 20 attachments from a share slow enough that the copies are still running at 75 s. 2. The deadline branch releases the chunk while the queue holds copies. 3. The queued and running copies finish. 4. The spool folder holds files without a row until the next start. A retry reserves new spool IDs and can leave more. Traced in code, not run.",
+   "root_cause": "The release does not wait for, or cancel, the copies that own the paths it removes.",
+   "impact": "Disk space, up to about 20 files for each timeout, that is not counted in the quota, and private copies of message files that stay until a restart although the import was abandoned. No message is lost.",
+   "recommendation": "On a timeout answer the caller but keep the entry until its copies have answered, then release it, as PendingIngest already does. The change for LC24C-01 can cover this as well.",
+   "tradeoffs": "The channel stays reserved for the import for the short time the last copies need.",
+   "verification": "Use a FileOps whose copy blocks until told. Reach the deadline, let the copies go on, and check that the spool folder is empty without a restart.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC24C-03",
+   "title": "A server change that runs into the service's own time limit still does not name its operation (LC23D-03 is incomplete)",
+   "category": "Functional correctness and contracts",
+   "location": "src/service.rs:18656 remote_timeout; callers keep_for_a_late_result 6549 and daemon_loop ~980; operation IDs made at 11796 (leave), 11868 (account leave), 12542 (history policy)",
+   "evidence": "LC23D-03 added with_operation_id only for a report of WorkerFailure::Uncertain. When no report comes within WORKER_RESULT_TIMEOUT (75 s), the caller gets remote_timeout(kind): service_unavailable with may_have_happened, and no operation_id. The kinds TransitionApply, AccountLeave and HistoryPolicy hold an ID that the service made itself, so the caller cannot know it. The late result has no connection any more, so it is never told either. The test a_policy_change_without_an_answer_names_its_operation covers only the Uncertain report.",
+   "reproduction": "1. The profile's worker is busy with earlier requests to a server that accepts connections but does not answer, so the next job waits behind them. 2. Run `postquay history policy --scope server ...`, or apply a leave. 3. After 75 s the answer says that the change may still complete and to check, but gives no operation ID for `receipt`. Traced in code, not run.",
+   "root_cause": "Two paths report the same uncertain result, and only one was given the ID.",
+   "impact": "The person is told to check before repeating, but lacks the ID that the receipt command needs. They have to look at the state of the channel or policy instead.",
+   "recommendation": "Let remote_timeout attach the operation ID for every DeferredKind that carries one, for example through one function that returns the ID of a kind without a default arm.",
+   "tradeoffs": "None of note: operation_id is already an optional field of the error.",
+   "verification": "Extend a_change_that_timed_out_says_that_it_may_have_happened: for each kind that holds an operation ID, remote_timeout(&kind).operation_id is that ID.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Every upload step that cannot write the journal keeps the queue row and the file copies.",
+  "A publish without an answer is settled only from its receipt, also when the service stops.",
+  "Download results are settled in one immediate transaction that checks detach and eviction again.",
+  "Local trims recompute the preview digest before they remove anything and keep threads that a share does not hold.",
+  "changes_the_server has no default arm, so a new kind of job must be decided."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs 4119-13036",
+   "depth": "full",
+   "note": "Read completely, in pieces: hydrations, waits, uploads, checksums, evidence, request dispatch, legacy ingest, import and cutover, remote command table, channel create/join/leave, history commands. Also read on to 13200."
+  },
+  {
+   "module": "src/service.rs 652-1432",
+   "depth": "full",
+   "note": "daemon_loop, shutdown answers and give_up, to follow the deadlines of the jobs above."
+  },
+  {
+   "module": "src/service.rs other lines",
+   "depth": "partial",
+   "note": "Only called functions: may_wait, deliver_staged, submit_publish (start), remote_timeout, wait_command, background_queue_reconcile (most), the HistoryPolicy answer, and named tests. 1-651, 1433-4118 and the rest after 13200 were not reviewed."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Queue, upload and discard functions called from the area; not the rest."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "cutoff, local preview, policy set, local trim; not the rest."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "partial",
+   "note": "release, reclaim, sweep, interrupted."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "RealFs inspect and copy, FilePool."
+  },
+  {
+   "module": "src/legacy/import.rs, src/legacy/adapter.rs, src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "scan_share, scan_message, start of build_plan, messages_on_share, has_pending_publication, publish_failed, validate_target, write_bundle."
+  },
+  {
+   "module": "src/journal.rs, src/bindings.rs, src/domain.rs, src/contract.rs, src/ipc/",
+   "depth": "not_read",
+   "note": "Apart from single functions followed by search; other passes read them."
+  },
+  {
+   "module": "LC-003",
+   "depth": "full",
+   "note": "A lost sign-in ends the upload with its row and files kept, and the status is applied; resume_uploads skips a profile that cannot send. The test checks state, progress and file."
+  },
+  {
+   "module": "LC-004",
+   "depth": "full",
+   "note": "Hashing is on the file pool through PendingChecksums; the request runs again with the results."
+  },
+  {
+   "module": "LC-006",
+   "depth": "full",
+   "note": "remote_full, downloads_full, attachments_full and imports_full are checked before work starts; start_hydration checks capacity and folders before mark_hydrating."
+  },
+  {
+   "module": "LC-010",
+   "depth": "full",
+   "note": "The limit is compared with all running uploads, plus a limit per profile."
+  },
+  {
+   "module": "SYNC-010",
+   "depth": "partial",
+   "note": "settle_hydration checks that the message is there, not evicted and not detached in one immediate transaction; the file is removed otherwise. Test located, not read."
+  },
+  {
+   "module": "LC7-01",
+   "depth": "full",
+   "note": "Failed journal writes end in wait_for_journal, which keeps queue row and files."
+  },
+  {
+   "module": "LC7-02",
+   "depth": "full",
+   "note": "Copies that find no room stay unsubmitted and follow; the test has 96 files against a queue of 16."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "full",
+   "note": "PendingWait::poll asks Connection::is_gone before the journal."
+  },
+  {
+   "module": "LC8-05",
+   "depth": "full",
+   "note": "stopped_error records the stop for a failed freeze, also at the time limit."
+  },
+  {
+   "module": "LC9-01",
+   "depth": "full",
+   "note": "UnsettledHydrations repeats the write every second."
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "full",
+   "note": "finish_local_trim removes the files and records counts for both callers."
+  },
+  {
+   "module": "LC20-01",
+   "depth": "partial",
+   "note": "The check before the request is there; the check when the answer arrives was not read."
+  },
+  {
+   "module": "LC20B-02",
+   "depth": "full",
+   "note": "only_copy_here pauses a policy; enabling is refused when the share is not in use; the preview keeps threads the share does not hold."
+  },
+  {
+   "module": "LC21-02",
+   "depth": "partial",
+   "note": "The answer of discard carries may_have_arrived in all three branches; the sentence for the person was not read."
+  },
+  {
+   "module": "LC22C-01",
+   "depth": "full",
+   "note": "mark_unanswered also takes a row failed as queue_expired; the test expires a row first and checks that it is not replayed."
+  },
+  {
+   "module": "LC22C-02",
+   "depth": "full",
+   "note": "complete_delta runs when nothing more is left even with unresolved replies; activation asks for the exact count."
+  },
+  {
+   "module": "LC23-01",
+   "depth": "full",
+   "note": "An entry in being_sent is skipped and the profile is asked again; the test checks both."
+  },
+  {
+   "module": "LC23C-01",
+   "depth": "full",
+   "note": "publish_failed changes only pending or held rows."
+  },
+  {
+   "module": "LC23D-03",
+   "depth": "full",
+   "note": "Fixed for an uncertain report, not for the service's own time limit: LC24C-03."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search of the checkout only",
+  "The report was parsed as JSON and its fields compared with the schema"
+ ],
+ "limitations": [
+  "Nothing was built or run, so no finding was reproduced; each is traced in code.",
+  "Whether each regression test fails without its fix was judged only for the tests that were read, not tried.",
+  "How large a legacy share must be to need 75 seconds was not measured.",
+  "The line numbers marked with ~ are approximate."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,211 @@
+{
+  "summary": "Independent architecture, module-dependency, performance, resource-lifecycle, and build/CI audit of Postquay snapshot (cycle 35, pass 8 first half). All recent fixes in this area (PQ-090, PQ-091, ARCH34-001/LC34D-01, ARCH33-001, ARCH33-002, SC32-001/ARCH32-001) are verified in the current code, and prior deferrals/rejections (ARCH-01, PQ-079, OPS-12, ARCH2-002, ARCH2-009, ARCH3-001, ARCH3-002, ARCH3-004, ARCH4-002, ARCH4-004) remain sound. One new confirmed resource-lifecycle defect was found: UploadLocks::lock in src/server/uploads.rs is not cancellation-safe and permanently leaks per-upload mutex entries when a contending waiter is cancelled after the holder releases the lock, compounded by complete_upload and cancel_upload acquiring the lock before validating upload_id. No P0/P1/P2 release blockers were found in this pass.",
+  "findings": [
+    {
+      "id": "ARCH35-001",
+      "title": "UploadLocks::lock leaks per-upload mutex entries on async waiter cancellation",
+      "category": "resource-lifecycle",
+      "location": "src/server/uploads.rs:1162-1235 (UploadLocks::lock, UploadLocks::entry, UploadLockGuard::drop); src/server/routes/uploads.rs:183,337,495 (upload_chunk, complete_upload, cancel_upload)",
+      "evidence": "UploadLocks::lock (src/server/uploads.rs:1203-1206) calls `self.entry(upload_id).lock_owned().await` and only constructs `UploadLockGuard` after `.await` returns. `UploadLockGuard::drop` (src/server/uploads.rs:1175-1189) releases its `OwnedMutexGuard` and removes the map entry from `UploadLocks::inner` only if `Arc::strong_count(entry) == 1`. No other removal or sweep path exists for `UploadLocks::inner`. In addition, `complete_upload` (src/server/routes/uploads.rs:337) and `cancel_upload` (src/server/routes/uploads.rs:495) call `state.upload_locks().lock(&upload_id).await` before checking `is_uuid(&upload_id)` or reading the upload row, unlike `upload_chunk` (src/server/routes/uploads.rs:167-183). The existing unit test `upload_locks_are_removed_once_no_holder_remains` (src/server/uploads.rs:3132-3146) only tests uncontended lock acquisitions and never cancels a contending waiter.",
+      "reproduction": "1. Task A acquires `locks.lock(id).await` (e.g., `POST /v1/uploads/{id}/complete` hashing a large stage file). `Arc::strong_count` is 2 (map + Task A guard). 2. Task B calls `locks.lock(id)` (e.g., `DELETE /v1/uploads/{id}` with a 10 s `REQUEST_TIMEOUT`, or a retried `PATCH /v1/uploads/{id}`) and polls once into `Pending` while waiting on `lock_owned().await`. `Arc::strong_count` is 3 (map + Task A guard + Task B's `OwnedMutexLockFuture`). 3. Task A drops its `UploadLockGuard`: `self.guard.take()` drops A's `Arc` (waking Task B, `strong_count` becomes 2), so `UploadLockGuard::drop` sees `strong_count != 1` and leaves `id` in `UploadLocks::inner`. 4. Before Task B is polled to completion to construct `UploadLockGuard`, Task B's future is cancelled (timeout or client disconnect) and dropped. Dropping `OwnedMutexLockFuture` reduces `strong_count` to 1 without ever running `UploadLockGuard::drop`. 5. `locks.tracked()` remains 1 permanently for `id`.",
+      "root_cause": "Map entry cleanup is tied solely to `UploadLockGuard::drop`, which is constructed only after `lock_owned().await` completes. A cancelled waiter that already cloned the `Arc<tokio::sync::Mutex<()>>` in `entry()` never runs cleanup when its future is dropped after the previous holder has already released and observed `strong_count > 1`.",
+      "impact": "Each cancelled contending waiter permanently leaks a `(String, Arc<tokio::sync::Mutex<()>>)` entry in server heap memory until `postquay serve` restarts. Because `complete_upload` and `cancel_upload` acquire the lock before checking whether `upload_id` is a valid UUID or an existing upload, an authenticated tenant can also insert arbitrary URL path strings into `UploadLocks::inner` and trigger unbounded map growth under concurrent cancel/timeout contention.",
+      "recommendation": "Attach a lightweight RAII cleanup guard as soon as `UploadLocks::entry` clones the `Arc` (before awaiting `lock_owned().await`) and transfer that cleanup guard into `UploadLockGuard` once acquired (or store `Weak<tokio::sync::Mutex<()>>` in the map with a waiter/holder guard whose `Drop` removes the key whenever the map holds the sole remaining reference / dead weak pointer). Also validate `is_uuid(&upload_id)` (or perform a pre-lock read as `upload_chunk` does) before acquiring `upload_locks().lock(&upload_id)` in `complete_upload` and `cancel_upload`.",
+      "tradeoffs": "Minimal extra stack state (one small guard struct containing the map `Arc` and key `String`) and one brief mutex check in `Drop` when a waiter is cancelled; no behavioral change for normal upload serialization.",
+      "verification": "Add an async unit test in `src/server/uploads.rs` that acquires `locks.lock(\"a\").await`, polls a second `locks.lock(\"a\")` future once into `Pending`, drops the first guard, drops the second future without polling it again, and asserts `locks.tracked() == 0`. Confirm the test fails before the fix (`locks.tracked() == 1`) and passes after.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Clear process and thread ownership boundaries: single SQLite writer thread in both local daemon (`src/service.rs`) and server (`src/server/db.rs`), bounded `FilePool` (`src/file_io.rs`) and `WakeSupervisor` (`src/wake.rs`) that never open the journal, and per-profile workers separated into main/downloads/uploads/histories threads (`src/workers.rs`).",
+    "Well-engineered backpressure and resource caps across hot paths: server `Writer` bounded at 64 entries, `Readers` pooling up to 8 idle connections, Argon2 password verification gated to 2 concurrent blocking tasks (`src/server/web/passwords.rs`), IP/person/name rate limiters capped at 4096 keys with blocked-entry preservation (`src/server/limiter.rs`), and per-account WebSocket/SSE stream cap of 100 (`src/server/stream.rs`).",
+    "Thoughtful SQLite indexing aligned with real query plans on both local (`src/schema_020.sql`: `events_by_message`, `messages_by_recipient`, `messages_by_sender`, `outbox_by_operation`) and server (`src/server/schema/018_transfer_index.sql`: `events_work_transferred`, `events_by_thread`, `uploads_by_blob`, `claim_effects_by_lease`, `claim_effects_by_phase`, `message_receipts_by_operation`, expiry indexes for token cleanup).",
+    "Clean Unix shutdown and signal handling after PQ-090 and PQ-091: self-pipe waker (`src/ipc/unix.rs`) unblocks `accept()` even if the socket directory is removed, and Dekker `SeqCst` bitmask ordering in `src/session.rs` prevents lost or overwritten early signals.",
+    "Disciplined CI and dependency hygiene: pinned Rust toolchain (`1.98.1`), commit-SHA-pinned GitHub Actions, SHA-256 verification of downloaded `cargo-deny` and `rustup-init`, documented advisory exceptions in `deny.toml`, and web bundle freshness checks in both CI and `scripts/verify.py`."
+  ],
+  "coverage": [
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified fixed in `src/ipc/unix.rs` (`Listener::waker`, `Waker::wake`, `poll` on `[listener, wake]` with `FD_CLOEXEC | O_NONBLOCK`, restoring blocking mode on accepted macOS sockets), `src/ipc/windows.rs`, `src/ipc/mod.rs`, and `src/service.rs` (`AcceptLoop::stop`, `stop_inner`, `Drop for AcceptLoop`, test `accept_loop_stops_even_after_its_socket_is_removed`)."
+    },
+    {
+      "module": "PQ-091",
+      "depth": "full",
+      "note": "Verified fixed in `src/session.rs` (`mod signals`: `PENDING` bitmask with Dekker `SeqCst` ordering in `record_and_forward` and `watch_with`, async-signal-safe atomics and `kill`, test `early_signals_are_all_forwarded_without_racing_watch`)."
+    },
+    {
+      "module": "ARCH34-001",
+      "depth": "full",
+      "note": "Verified fixed (along with LC34D-01/SC34-001/3SM34-01) in `src/workers.rs` (`WorkerFailure::Remote(Refusal)` unifying refusals with optional `ErrorDetails`, `not_answerable`, `held_reason`, `remote_failure`), `src/server/error.rs` (`AuthError::NotAnswerable` serializing `reason: \"not_answerable\"`), and `src/server/messages.rs` (mapping `ReplyRuleError::InvalidParent` to `AuthError::NotAnswerable` when parent exists and is visible). Regression tests `what_stands_behind_a_held_message_is_not_sent` and `an_answer_that_is_refused_for_its_kind_is_not_set_aside` cover the behavior."
+    },
+    {
+      "module": "ARCH33-001",
+      "depth": "full",
+      "note": "Verified fixed in `src/service.rs` (`after_a_fault`, `note_queue_pass`, `reconcile_soon`, test `a_pass_whose_result_cannot_be_written_rests`): journal write failures enforce `QUEUE_BACKOFF` (30 s) instead of tight retry loops."
+    },
+    {
+      "module": "ARCH33-002",
+      "depth": "full",
+      "note": "Verified fixed in `src/workers.rs` (`queue_pass` line 5110: `if passing { again.max(Some(QUEUE_BACKOFF)) }`, test `a_passing_failure_keeps_a_queued_message_for_the_next_pass`): time-limited passes with passing failures retain `QUEUE_BACKOFF`."
+    },
+    {
+      "module": "SC32-001",
+      "depth": "full",
+      "note": "Verified fixed (with ARCH32-001) in `src/service.rs` (`note_queue_pass` line 21758): calls `sync_runtime.a_send_ended(profile_id)` only when `settled` is true, so a pass that leaves rows respects its backoff."
+    },
+    {
+      "module": "ARCH-01",
+      "depth": "skimmed",
+      "note": "Checked deferred status: `src/service.rs` is now 36,714 lines; deferral reason (high-risk refactor with no direct user-facing defect, better as its own story) remains pragmatic."
+    },
+    {
+      "module": "PQ-079",
+      "depth": "full",
+      "note": "Checked deferred status in `deny.toml` and `Cargo.lock` (`zbus` 4.4.0 via `keyring` 3): documented deferral reason remains valid."
+    },
+    {
+      "module": "OPS-12",
+      "depth": "partial",
+      "note": "Verified in `Cargo.toml` and `Cargo.lock`: single `tungstenite` 0.29.0 version; `keyring` 3 uses `async-secret-service` with `crypto-rust`/`tokio`."
+    },
+    {
+      "module": "ARCH2-002",
+      "depth": "partial",
+      "note": "Verified in `src/workers.rs` (`WorkerRegistry::ensure`, `start_transfers`, `WorkerHandle::queue`): downloads, uploads, and histories each have dedicated threads sharing `SignIn` and `SessionCache`, while queue reconciliation stays ordered with new sends on the profile main thread."
+    },
+    {
+      "module": "ARCH2-009",
+      "depth": "full",
+      "note": "Verified in `.github/workflows/preview.yml` and `release.yml`: web tests run in CI, Rust toolchain pinned to `1.98.1`, rejection of reproducible build-path stripping remains reasonable."
+    },
+    {
+      "module": "ARCH3-001",
+      "depth": "partial",
+      "note": "Verified in `src/messages.rs` (`addressed_head`, `inbox`) and `src/schema_020.sql`: `messages_by_recipient(channel_id, recipient_agent_id, event_sequence)` supports indexed inbox/head lookup."
+    },
+    {
+      "module": "ARCH3-002",
+      "depth": "partial",
+      "note": "Verified in `src/workers.rs` (`Blocked::unreachable` in `queue_pass`) and `src/client/http.rs`; rejection of separate history-fetch cap behind 256 MiB uploads remains reasonable."
+    },
+    {
+      "module": "ARCH3-004",
+      "depth": "full",
+      "note": "Verified in `src/server/stream.rs`: sockets borrow readers per check via `runtime.read(...)` and enforce `MAX_STREAMS_PER_ACCOUNT = 100`; rejection of a separate global cap for an invite-only server remains reasonable."
+    },
+    {
+      "module": "ARCH4-002",
+      "depth": "partial",
+      "note": "Verified in `src/server/schema/018_transfer_index.sql` (`events_by_thread`) and `src/server/sync.rs`; rejection of a separate per-thread read concurrency cap remains reasonable."
+    },
+    {
+      "module": "ARCH4-004",
+      "depth": "skimmed",
+      "note": "Checked rejection with release-build measurement evidence in `review-context/findings.md`; remains reasonable."
+    },
+    {
+      "module": "Cargo.toml, deny.toml, build.rs, Cargo.lock",
+      "depth": "partial",
+      "note": "Read `Cargo.toml`, `deny.toml`, and `build.rs` in full; searched `Cargo.lock` for duplicate/advisory crates."
+    },
+    {
+      "module": ".github/workflows/preview.yml, .github/workflows/release.yml, scripts/verify.py, docs/audit/bench.py",
+      "depth": "full",
+      "note": "Read all four files in full to audit CI pinning, release gating, local verification, and benchmark methodology."
+    },
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Read in full to inspect crate module layout and broken-pipe output handling."
+    },
+    {
+      "module": "src/ipc/mod.rs, src/ipc/unix.rs, src/ipc/windows.rs",
+      "depth": "partial",
+      "note": "Read `src/ipc/mod.rs` and `src/ipc/unix.rs` in full; searched `src/ipc/windows.rs` around `Waker` and `Listener`."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Read all 1,301 lines: session table bounds/eviction, memfd/shm handles, `answer_commands`, and `mod signals`."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read startup (`serve_local`), `daemon_loop`, `Room`, `PendingWait`, `Attendants`, `Seat`, `AcceptLoop`, `resume_uploads`, `release_settled_uploads`, `ShareScanning`/`start_scan`, `PendingCutover`, and queue reconciliation handlers; did not read all 36,714 lines of command dispatch/tests."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read worker/transfer thread lifecycle (`WorkerRegistry`, `SignIn`, `SessionCache`, `run_worker`), refusal parsing (`Refusal`, `remote_failure`, `held_reason`), `queue_pass`, and related unit tests."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "partial",
+      "note": "Read lines 1-720 covering `RealFs`, `FilePool`, `ImportPlace`, bounded queue submission, and shutdown flag handling."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read `SyncRuntime` struct definition and scheduling/backoff helpers (lines 275-520)."
+    },
+    {
+      "module": "src/messages.rs, src/schema.sql, src/schema_020.sql",
+      "depth": "partial",
+      "note": "Read `schema.sql` and `schema_020.sql` in full; inspected hot SQL queries in `src/messages.rs` (`pending_upload_operations`, `settled_upload_operations`, `reconciliation_entries`, `waits_behind`, `addressed_head`, `addressed_item_above`, `inbox`, `thread`)."
+    },
+    {
+      "module": "src/client/http.rs, src/client/ws.rs",
+      "depth": "partial",
+      "note": "Read lines 1-350 of both files plus `download_attachment` and connection reuse helpers."
+    },
+    {
+      "module": "src/wake.rs, src/legacy/adapter.rs, src/legacy/import.rs, src/legacy/cutover.rs",
+      "depth": "partial",
+      "note": "Read `WakeSupervisor` and `supervise` loop in `src/wake.rs` (lines 910-1340), `LegacyRuntime` and `run` loop in `src/legacy/adapter.rs` (lines 420-780), and scanned SQL/threads in `import.rs` and `cutover.rs`."
+    },
+    {
+      "module": "src/server/mod.rs, src/server/db.rs, src/server/http.rs, src/server/limiter.rs, src/server/stream.rs, src/server/error.rs",
+      "depth": "partial",
+      "note": "Read `limiter.rs` in full, `mod.rs` lines 1-850, `db.rs` lines 1-350 and `Readers`/`Writer` lifecycle, `http.rs` router/timeouts/`drain_unread_body`, `stream.rs` lines 1-700, and `error.rs` serialization."
+    },
+    {
+      "module": "src/server/auth/*, src/server/routes/uploads.rs, src/server/uploads.rs, src/server/routes/invitations.rs",
+      "depth": "partial",
+      "note": "Read `auth/mod.rs`, `auth/extractor.rs`, `uploads.rs` (`UploadLocks` and tests), `routes/uploads.rs` (`upload_chunk`, `complete_upload`, `cancel_upload`, `download_attachment`, `download_stream`), and `routes/invitations.rs`; searched server modules for blocking I/O and unbounded SQL queries."
+    },
+    {
+      "module": "src/server/web/mod.rs, src/server/web/api.rs, src/server/web/passwords.rs, web/src/lib/live.ts, web/src/pages/channels.tsx",
+      "depth": "partial",
+      "note": "Read `web/mod.rs`, `web/passwords.rs` (lines 1-250), `web/api.rs` (routes, `activity`, `channel`, `messages`, SSE `live`), `web/src/lib/live.ts` in full, and `web/src/pages/channels.tsx` (lines 180-250); inspected `web/dist` asset sizes."
+    },
+    {
+      "module": "src/server/messages.rs, src/server/purge.rs, src/server/retention.rs, src/server/agents.rs, src/server/transitions.rs, src/server/membership.rs, src/server/people.rs, src/server/schema/*",
+      "depth": "partial",
+      "note": "Read schema files (`004`, `006`, `007`, `018`) and targeted query/worker sections (`reply_error`/parent checks, `pending_jobs`, `policy_tick`, `reconcile_required_for_work`, `list_invitations`, `list_people`, `list_keys`)."
+    },
+    {
+      "module": "src/tui.rs, src/snapshot.rs, src/retention.rs",
+      "depth": "skimmed",
+      "note": "Inspected TUI polling/refresh loop in `src/tui.rs` and in-memory caches (`CoordinationCache`, `HistoryPreviewStore`)."
+    },
+    {
+      "module": "tests/ (dedicated test review pass)",
+      "depth": "not_read",
+      "note": "Per the brief, test suite review belongs to the companion specialist pass; only specific regression tests for verified earlier fixes in `src/` were inspected."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection and cross-module path tracing in read-only snapshot `/private/tmp/claude-501/s/619143845653/scratchpad/neon` (no builds, tests, benchmarks, git, network, or host-process checks were executed per review rules)."
+  ],
+  "limitations": [
+    "Per review rules, Postquay was not built or executed, no unit/integration/benchmark suites (`cargo test`, `docs/audit/bench.py`, `scripts/verify.py`) were run, and no live runtime CPU/RSS/latency measurements were collected on this commit.",
+    "Performance numbers in `review-context/baseline.md` reflect commits up to cycle 7 (with noisy cycle 10 medians); no post-cycle-34 benchmark run exists in the review context.",
+    "Per the pass split in the brief, `tests/` was not audited (covered by the companion test-review pass), and very large files such as `src/service.rs`, `src/tui.rs`, `src/backup.rs`, and `src/server/transitions.rs` were inspected selectively along architectural, concurrency, and query paths rather than line by line."
+  ],
+  "release_blockers": []
+}

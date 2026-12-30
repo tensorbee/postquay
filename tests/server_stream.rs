@@ -1,6 +1,6 @@
 //! F-025 real-binary WebSocket hint acceptance tests.
 //!
-//! Synthetic accounts, devices and an in-process OIDC issuer only. The real
+//! Synthetic accounts, devices and one-use invites only. The real
 //! `postquay serve` binary is used; no real provider, keyring or user data is
 //! involved.
 
@@ -10,37 +10,40 @@ use serde_json::{Value, json};
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text_with_access_ttl, post, private_tempdir,
+    OrganisationSeed, TestServer, config_text_with_access_ttl, invite, post, private_tempdir,
     wait_until_ready,
 };
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::HeaderValue;
 use tungstenite::protocol::Message;
+use tungstenite::protocol::frame::{
+    Frame,
+    coding::{Data, OpCode},
+};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as WsError, WebSocket};
 
 const ORG_A: &str = "33333333-3333-4333-8333-333333333333";
 const ORG_B: &str = "44444444-4444-4444-8444-444444444444";
 
-fn start(issuer: &TestIssuer) -> TestServer {
-    start_with_ttl(issuer, 900)
+fn start() -> TestServer {
+    start_with_ttl(900)
 }
 
-fn start_with_ttl(issuer: &TestIssuer, access_token_ttl_seconds: u64) -> TestServer {
+fn start_with_ttl(access_token_ttl_seconds: u64) -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [
         OrganisationSeed {
             id: ORG_A,
             name: "Synthetic A",
-            bootstrap_subject: "subject-a",
+            admin: "subject-a",
         },
         OrganisationSeed {
             id: ORG_B,
             name: "Synthetic B",
-            bootstrap_subject: "subject-b",
+            admin: "subject-b",
         },
     ];
     std::fs::write(
@@ -48,7 +51,6 @@ fn start_with_ttl(issuer: &TestIssuer, access_token_ttl_seconds: u64) -> TestSer
         config_text_with_access_ttl(
             directory.path(),
             "127.0.0.1:0",
-            issuer.issuer(),
             &seeds,
             access_token_ttl_seconds,
         ),
@@ -59,20 +61,9 @@ fn start_with_ttl(issuer: &TestIssuer, access_token_ttl_seconds: u64) -> TestSer
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    organisation: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, organisation: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": organisation,
-        "device": {"hostname_label": "host-synthetic", "platform": "linux"},
+        "invite": invite(server.address, subject, organisation),"device": {"hostname_label": "host-synthetic", "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -188,13 +179,14 @@ fn close_code(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>) -> Option<u16> 
     loop {
         match socket.read() {
             Ok(Message::Close(frame)) => return frame.map(|frame| u16::from(frame.code)),
+            Ok(Message::Text(text)) => panic!("nothing more may be told: {text}"),
             Ok(_) => continue,
             Err(_) => return None,
         }
     }
 }
 
-/// Read frames until the server closes, ignoring data frames. Returns `None`
+/// Read until the server closes. It must not tell anything more. Returns `None`
 /// when the socket produced no close frame before the deadline.
 fn wait_for_close(
     socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
@@ -204,6 +196,7 @@ fn wait_for_close(
     loop {
         match socket.read() {
             Ok(Message::Close(frame)) => return frame.map(|frame| u16::from(frame.code)),
+            Ok(Message::Text(text)) => panic!("nothing more may be told: {text}"),
             Ok(_) => {}
             Err(WsError::Io(error))
                 if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
@@ -219,8 +212,7 @@ fn wait_for_close(
 
 #[test]
 fn an_unauthenticated_upgrade_is_refused() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
+    let server = start();
     match connect(&server, None) {
         Err(WsError::Http(response)) => {
             assert_eq!(response.status().as_u16(), 401);
@@ -230,17 +222,53 @@ fn an_unauthenticated_upgrade_is_refused() {
     let _ = server.stop_gracefully();
 }
 
+/// Nothing a client sends here is kept, so it cannot fill the server's memory.
+#[test]
+fn a_client_that_sends_data_is_disconnected() {
+    let server = start();
+    let token = access(&exchange(&server, "subject-a", ORG_A));
+    let open = || {
+        let mut socket = connect(&server, Some(&token)).expect("connect");
+        set_read_timeout(&mut socket, Duration::from_secs(10));
+        assert_eq!(read_json(&mut socket)["type"].as_str(), Some("ready"));
+        socket
+    };
+    let ended = |socket: &mut WebSocket<MaybeTlsStream<TcpStream>>| loop {
+        match socket.read() {
+            Ok(Message::Close(_)) => return true,
+            Ok(_) => {}
+            Err(WsError::Io(error))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                return false;
+            }
+            Err(_) => return true,
+        }
+    };
+    let mut asks = open();
+    asks.send(Message::Ping(Default::default())).expect("ping");
+    assert!(matches!(asks.read(), Ok(Message::Pong(_))));
+    asks.send(Message::Text("synthetic".into())).expect("send");
+    assert!(ended(&mut asks));
+
+    // The start of a message that never ends.
+    let mut fills = open();
+    let part = Frame::message(vec![b'x'; 8 * 1024], OpCode::Data(Data::Text), false);
+    let _ = fills.send(Message::Frame(part));
+    assert!(ended(&mut fills));
+    let _ = server.stop_gracefully();
+}
+
 #[test]
 fn ready_then_content_free_hints_then_a_lapsed_grant_closes_with_1008() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
+    let server = start();
 
     // Two devices for the same account: one observes the stream, the other
     // publishes. The observer's grant is then revoked.
-    let observer = exchange(&server, &issuer, "subject-a", "nonce-a1", ORG_A);
+    let observer = exchange(&server, "subject-a", ORG_A);
     let observer_token = access(&observer);
     let observer_device = device_id(&observer);
-    let publisher = exchange(&server, &issuer, "subject-a", "nonce-a2", ORG_A);
+    let publisher = exchange(&server, "subject-a", ORG_A);
     let publisher_token = access(&publisher);
 
     let channel = create_channel(&server, &publisher_token);
@@ -290,11 +318,10 @@ fn ready_then_content_free_hints_then_a_lapsed_grant_closes_with_1008() {
 
 #[test]
 fn an_expired_access_token_closes_the_socket_without_a_hint() {
-    let issuer = TestIssuer::start();
     // A short access lifetime is injected through the server configuration,
     // not an environment hook (ruling R1).
-    let server = start_with_ttl(&issuer, 3);
-    let observer = exchange(&server, &issuer, "subject-a", "nonce-expiry", ORG_A);
+    let server = start_with_ttl(3);
+    let observer = exchange(&server, "subject-a", ORG_A);
     let mut socket = connect(&server, Some(&access(&observer))).expect("authenticated upgrade");
     let ready = read_json(&mut socket);
     assert_eq!(ready["type"].as_str(), Some("ready"));
@@ -311,9 +338,8 @@ fn an_expired_access_token_closes_the_socket_without_a_hint() {
 
 #[test]
 fn a_logout_closes_the_socket_within_the_recheck_window_without_a_hint() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let observer = exchange(&server, &issuer, "subject-a", "nonce-logout", ORG_A);
+    let server = start();
+    let observer = exchange(&server, "subject-a", ORG_A);
     let mut socket = connect(&server, Some(&access(&observer))).expect("authenticated upgrade");
     let ready = read_json(&mut socket);
     assert_eq!(ready["type"].as_str(), Some("ready"));
@@ -340,11 +366,10 @@ fn a_logout_closes_the_socket_within_the_recheck_window_without_a_hint() {
 
 #[test]
 fn an_organisation_b_credential_receives_no_hint_for_organisation_a() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange(&server, &issuer, "subject-a", "nonce-a", ORG_A);
+    let server = start();
+    let a = exchange(&server, "subject-a", ORG_A);
     let a_token = access(&a);
-    let b = exchange(&server, &issuer, "subject-b", "nonce-b", ORG_B);
+    let b = exchange(&server, "subject-b", ORG_B);
     let b_token = access(&b);
 
     let channel = create_channel(&server, &a_token);
@@ -368,4 +393,102 @@ fn an_organisation_b_credential_receives_no_hint_for_organisation_a() {
     }
 
     let _ = server.stop_gracefully();
+}
+
+/// The first conversation after joining is the one people notice most. An open
+/// socket must learn about its new channel at once, not at its next recheck.
+#[test]
+fn a_channel_joined_while_connected_gets_hints_at_once() {
+    let server = start();
+    let token = access(&exchange(&server, "subject-1", ORG_A));
+    let mut socket = connect(&server, Some(&token)).expect("connect");
+    let ready = read_json(&mut socket);
+    assert_eq!(ready["channels"].as_array().map(Vec::len), Some(0));
+
+    let channel = create_channel(&server, &token);
+    let channel_id = channel["channel_id"].as_str().expect("channel");
+    set_read_timeout(&mut socket, Duration::from_secs(5));
+    assert_eq!(
+        read_json(&mut socket)["channel_id"].as_str(),
+        Some(channel_id)
+    );
+    let agent_id = channel["agent_id"].as_str().expect("agent");
+    let session = create_session(&server, &token, channel_id, agent_id);
+    let sent = publish_question(&server, &token, channel_id, &session);
+    let hint = loop {
+        let hint = read_json(&mut socket);
+        if hint["head_seq"] == sent["seq"] {
+            break hint;
+        }
+    };
+    assert_eq!(hint["channel_id"].as_str(), Some(channel_id));
+
+    // A new name is used by everybody who writes to the agent.
+    let admin = access(&exchange(&server, "subject-a", ORG_A));
+    let (status, renamed) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/agents/{agent_id}/rename"),
+        &json!({"operation_id": uuid::Uuid::new_v4().to_string(), "name": "ops"}),
+        Some(&admin),
+    );
+    assert_eq!(status, 200, "{renamed}");
+    let hint = read_json(&mut socket);
+    assert!(hint["head_seq"].as_i64() > sent["seq"].as_i64(), "{hint}");
+}
+
+/// A stopping server says so, so that a client connects again instead of
+/// waiting for a connection that is gone.
+/// How often the server process has the main database file open.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_databases(pid: u32) -> usize {
+    #[cfg(target_os = "linux")]
+    let files: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("open files")
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    #[cfg(target_os = "macos")]
+    let files: Vec<String> = {
+        let output = std::process::Command::new("/usr/sbin/lsof")
+            .args(["-n", "-P", "-F", "n", "-p", &pid.to_string()])
+            .output()
+            .expect("lsof");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let databases = files.iter().filter(|name| name.ends_with(".sqlite3"));
+    databases.count()
+}
+
+/// Each open database file costs a few descriptors, and there may be a hundred
+/// quiet sockets for every person.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn quiet_sockets_keep_no_database_open() {
+    let server = start();
+    let token = access(&exchange(&server, "subject-a", ORG_A));
+    let mut sockets: Vec<_> = (0..40)
+        .map(|_| connect(&server, Some(&token)).expect("connect"))
+        .collect();
+    for socket in &mut sockets {
+        assert_eq!(read_json(socket)["type"], "ready");
+    }
+    let open = open_databases(server.pid());
+    // The writer, and at most eight idle readers.
+    assert!((1..=12).contains(&open), "{open} for 40 sockets");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stopping_server_says_goodbye_to_open_sockets() {
+    let server = start();
+    let token = access(&exchange(&server, "subject-1", ORG_A));
+    let mut socket = connect(&server, Some(&token)).expect("connect");
+    read_json(&mut socket);
+    let (status, stderr) = server.stop_gracefully();
+    assert!(status.is_some_and(|status| status.success()), "{stderr}");
+    set_read_timeout(&mut socket, Duration::from_secs(5));
+    assert_eq!(close_code(&mut socket), Some(1012));
 }

@@ -1,0 +1,486 @@
+{
+ "summary": "The web app, its routes and the terminal view were reviewed by reading. One P3 defect remains: the terminal view calls a change failed when its own wait for the local service ended, although the change may still happen, so the fix of WT6-01 is incomplete. The fixes that were still marked as pending review in this area (WT-01 to WT-13 and WT29-01) are present in the code. Nothing else that needs a change was proven.",
+ "findings": [
+  {
+   "id": "WT31-01",
+   "title": "In the terminal view, a change whose local answer did not come in time is still shown as a plain failure (WT6-01 is incomplete)",
+   "category": "UI and error handling (domains 14, 7)",
+   "location": "src/tui.rs:7247 outcome_from_error; src/service.rs:3299-3304 request_at_with; src/tui.rs:7302-7310 run",
+   "evidence": "When the client's own read budget ends, request_at_with returns ServiceError::ClientTimeout; its comment says that the service may still finish the operation. The CLI turns this into ErrorBody::remote_pending (src/cli.rs:5657), which sets may_have_happened for every command that is not in the list of reads (src/domain.rs, remote_pending). The terminal view does not use that function: outcome_from_error names Unavailable, PeerRejected, Io and Protocol, and ClientTimeout falls into `other`, giving 'Action failed: the local service did not answer <command> before the remote timeout' with uncertain: false. The run loop sets reconcile_required only if the outcome is uncertain. The test a_change_that_timed_out_is_uncertain covers only outcome_from_envelope, that is, a timeout the service itself reported, and no test in src/tui.rs names ClientTimeout. The same function errs the other way for reads: it does not know the action, so an Io or Protocol error of a plain read says 'Action outcome uncertain' and blocks changes until the next snapshot.",
+   "reproduction": "By reading, not run: 1. Open `postquay tui` with a running service. 2. Let the service be unable to answer for more than 10 s, for example suspended or held up by slow storage. 3. Press P, or confirm a detach. pause, channel_detach, history_apply, bind, channel_create, channel_start and channel_stop have no entry in client_read_timeout and so use ipc::ANSWER_TIMEOUT, 10 s; commands that ask the server get 80 s. 4. The request was already sent; after 10 s the view says 'Action failed'. 5. The service goes on and carries out the request. No guard was found between request_at_with and outcome_from_error: execute passes the error on unchanged.",
+   "root_cause": "The fixes of WT6-01 and WT7-09 marked the timeouts in service answers and in the CLI's error body. The terminal view has its own mapping of ServiceError, whose catch-all arm takes the timeout for a failure.",
+   "impact": "The person is told that a change failed when it may have been made or may still be made, and the next change is not held back until a newer snapshot, which is what the view promises for an unknown outcome (operator reference 6.4). They may repeat it or decide on a wrong state. It needs a service that is silent for over 10 s (80 s for remote commands, whose own 75 s answer normally comes first). No data is lost by this itself.",
+   "recommendation": "Give outcome_from_error the action. For ClientTimeout, Io and Protocol, report an uncertain outcome if action.changes_something(), and a failed read that changed nothing otherwise. For the timeout, the text of ErrorBody::remote_pending can be used.",
+   "tradeoffs": "A change that never reached the service is then also called uncertain; that costs one refresh. Naming the variants instead of `other` makes the compiler ask about a new one.",
+   "verification": "A unit test: outcome for a ClientTimeout with Pause is uncertain, with HistoryPreview it is not; the same pair for Io. The first fails on the present code. Optionally a test with a socket that accepts a request and does not answer.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The web app notices when another tab has changed who is signed in, and drops forms and pages of the person before.",
+  "Changes in the web routes need the origin, a session token and a recent proof; pages have a strict content policy with a nonce and are not stored.",
+  "In the terminal, a late answer is matched to the view and target that asked for it, and confirmations are pinned to IDs.",
+  "Text from others is cleaned of control and direction characters before a terminal shows it.",
+  "The guide agrees with the keys, sizes and typed words in the parts that were compared."
+ ],
+ "coverage": [
+  {
+   "module": "WT-01",
+   "depth": "partial",
+   "note": "block_for gates every change; updates and rollback need a visible window and nothing unsettled. The test sets reconcile_required and would fail for an ungated action. By reading only."
+  },
+  {
+   "module": "WT-02",
+   "depth": "partial",
+   "note": "mod.rs and api.rs ask runtime.public_origin(), which includes the saved address; the test sets it later and reads the state again. By reading only."
+  },
+  {
+   "module": "WT-03",
+   "depth": "partial",
+   "note": "Start, stop and bind take the profile of the selected channel; the test compares all three. By reading only."
+  },
+  {
+   "module": "WT-04",
+   "depth": "partial",
+   "note": "The view reads the coordination and the choice is passed on as departure_successor. tests/tui_coordination.rs was only searched: its part for the departure chooses 'No successor'. By reading only."
+  },
+  {
+   "module": "WT-05",
+   "depth": "partial",
+   "note": "One conversation is read with thread_id; the web test compares one message with two. By reading only."
+  },
+  {
+   "module": "WT-06",
+   "depth": "partial",
+   "note": "Readers are used again and streams have a limit for each account; both unit tests check numbers. By reading only."
+  },
+  {
+   "module": "WT-07",
+   "depth": "partial",
+   "note": "The open roster takes every key first; the test tries X, Z, Q and Esc. By reading only."
+  },
+  {
+   "module": "WT-08",
+   "depth": "partial",
+   "note": "Read in the drawing code of ui.rs only; not seen on a screen. By reading only."
+  },
+  {
+   "module": "WT-09",
+   "depth": "partial",
+   "note": "The test renders 80x24 and looks for the phrase, 30 words of error and the keys. By reading only."
+  },
+  {
+   "module": "WT-10",
+   "depth": "partial",
+   "note": "The setup returns to the code step, and clear() is called when dialogs open or close. By reading only."
+  },
+  {
+   "module": "WT-11",
+   "depth": "partial",
+   "note": "Headings are there for the empty, refused and normal page; the dialog leaves out aria-describedby without a description. By reading only."
+  },
+  {
+   "module": "WT-12",
+   "depth": "partial",
+   "note": "nosniff and Content-Disposition: attachment are set; the unit test covers the header value. By reading only."
+  },
+  {
+   "module": "WT-13",
+   "depth": "partial",
+   "note": "The words 'nothing is removed' are gone from ui.rs and tui.rs. By reading only."
+  },
+  {
+   "module": "WT3-01",
+   "depth": "partial",
+   "note": "The phrase is made from server_channel_id. By reading only."
+  },
+  {
+   "module": "WT3-02",
+   "depth": "partial",
+   "note": "An answer nobody waits for returns early in apply_action. By reading only."
+  },
+  {
+   "module": "WT4-02",
+   "depth": "partial",
+   "note": "awaits checks each answer against the open view and its target. By reading only."
+  },
+  {
+   "module": "WT5-02",
+   "depth": "partial",
+   "note": "uncertain_outcome and may_have_happened in an answer close the gate; the path for ServiceError is WT31-01. By reading only."
+  },
+  {
+   "module": "WT5-08",
+   "depth": "partial",
+   "note": "trim_approval keeps the same preview and phrase for the second try. By reading only."
+  },
+  {
+   "module": "WT6-01",
+   "depth": "partial",
+   "note": "INCOMPLETE. Timeouts in service answers are marked, but the client's own timeout is still a plain failure in the terminal view: WT31-01. By reading only."
+  },
+  {
+   "module": "WT6-02",
+   "depth": "partial",
+   "note": "action_ended clears only the mark of the change that ended; block_for asks settling_block. By reading only."
+  },
+  {
+   "module": "WT6-06",
+   "depth": "partial",
+   "note": "The open conversation is kept by a ref and hints are joined. By reading only."
+  },
+  {
+   "module": "WT6-12",
+   "depth": "partial",
+   "note": "quit is refused during an update. By reading only."
+  },
+  {
+   "module": "WT6-15",
+   "depth": "partial",
+   "note": "Same as WT7-06. By reading only."
+  },
+  {
+   "module": "WT7-01",
+   "depth": "partial",
+   "note": "awaits compares the body of the preview with the pending one. By reading only."
+  },
+  {
+   "module": "WT7-04",
+   "depth": "partial",
+   "note": "The local policy is read and written by channel ID. By reading only."
+  },
+  {
+   "module": "WT7-06",
+   "depth": "partial",
+   "note": "The live connection closes when the page is hidden. By reading only."
+  },
+  {
+   "module": "WT7-09",
+   "depth": "partial",
+   "note": "The list in ErrorBody::remote_pending has reads only and no default for changes, so the CLI is right. The terminal view does not use it: WT31-01. By reading only."
+  },
+  {
+   "module": "WT8-01",
+   "depth": "partial",
+   "note": "is_where_asked is checked before a change moves the screen. By reading only."
+  },
+  {
+   "module": "WT9-01",
+   "depth": "partial",
+   "note": "action_refused ends the waiting mark of each view. By reading only."
+  },
+  {
+   "module": "WT10-01",
+   "depth": "partial",
+   "note": "action_refused clears both after-preview marks. By reading only."
+  },
+  {
+   "module": "WT11-01",
+   "depth": "partial",
+   "note": "Same as WT23-03. By reading only."
+  },
+  {
+   "module": "WT11-02",
+   "depth": "partial",
+   "note": "One shared question serves all waiting actions. By reading only."
+  },
+  {
+   "module": "WT12-01",
+   "depth": "partial",
+   "note": "A replaced session goes on for a running download (replaced_by, goes_on). By reading only."
+  },
+  {
+   "module": "WT13-01",
+   "depth": "partial",
+   "note": "The offer uses the marked member. By reading only."
+  },
+  {
+   "module": "WT13-02",
+   "depth": "partial",
+   "note": "Same mechanism as WT15-02. By reading only."
+  },
+  {
+   "module": "WT13-03",
+   "depth": "partial",
+   "note": "UpdateApply carries the confirmed version to self_update::update. By reading only."
+  },
+  {
+   "module": "WT14-01",
+   "depth": "partial",
+   "note": "Same mechanism as WT15-02. By reading only."
+  },
+  {
+   "module": "WT14-02",
+   "depth": "partial",
+   "note": "Loading and failure have their own texts. By reading only."
+  },
+  {
+   "module": "WT14-03",
+   "depth": "partial",
+   "note": "keep_transfer is called after each coordination read. By reading only."
+  },
+  {
+   "module": "WT15-01",
+   "depth": "partial",
+   "note": "The selection is cleared after the transfer was applied. By reading only."
+  },
+  {
+   "module": "WT15-02",
+   "depth": "partial",
+   "note": "The dialog gives the focus back. By reading only."
+  },
+  {
+   "module": "WT16-01",
+   "depth": "partial",
+   "note": "The sender comes from the attribution of the message. By reading only."
+  },
+  {
+   "module": "WT16-02",
+   "depth": "partial",
+   "note": "name_key is used on both sides. By reading only."
+  },
+  {
+   "module": "WT17-01",
+   "depth": "partial",
+   "note": "still_member keeps the channel. By reading only."
+  },
+  {
+   "module": "WT17-02",
+   "depth": "partial",
+   "note": "The confirmation names who leaves. By reading only."
+  },
+  {
+   "module": "WT17-03",
+   "depth": "partial",
+   "note": "fileName removes direction characters. By reading only."
+  },
+  {
+   "module": "WT18-02",
+   "depth": "partial",
+   "note": "Long views and confirmations scroll and show what is left. By reading only."
+  },
+  {
+   "module": "WT18-03",
+   "depth": "partial",
+   "note": "An older release is named as such. By reading only."
+  },
+  {
+   "module": "WT18-04",
+   "depth": "partial",
+   "note": "The year is shown if it is not the present one. By reading only."
+  },
+  {
+   "module": "WT19-01",
+   "depth": "partial",
+   "note": "The updates view scrolls like the others. By reading only."
+  },
+  {
+   "module": "WT20-01",
+   "depth": "partial",
+   "note": "open_view resets view_scroll. By reading only."
+  },
+  {
+   "module": "WT21-01",
+   "depth": "partial",
+   "note": "Same rule; not looked at in a browser. By reading only."
+  },
+  {
+   "module": "WT21-02",
+   "depth": "partial",
+   "note": "The person asked about is kept with the question. By reading only."
+  },
+  {
+   "module": "WT21-03",
+   "depth": "partial",
+   "note": "The activity list has its own sentence for an approval. By reading only."
+  },
+  {
+   "module": "WT22-02",
+   "depth": "partial",
+   "note": "BackTab steps back (CoordForm::step). By reading only."
+  },
+  {
+   "module": "WT22-03",
+   "depth": "partial",
+   "note": "One overflow-wrap rule in app.css; not looked at in a browser. By reading only."
+  },
+  {
+   "module": "WT23-01",
+   "depth": "partial",
+   "note": "The pane and the page are scrolled to the top on a change. By reading only."
+  },
+  {
+   "module": "WT23-03",
+   "depth": "partial",
+   "note": "The state is cleared if the refresh fails. By reading only."
+  },
+  {
+   "module": "WT24-01",
+   "depth": "partial",
+   "note": "The answer replaces the shown approval without a reload. By reading only."
+  },
+  {
+   "module": "WT24-02",
+   "depth": "partial",
+   "note": "A separate text says that nothing was written lately. By reading only."
+  },
+  {
+   "module": "WT25-01",
+   "depth": "partial",
+   "note": "`expired` is decided by the server. By reading only."
+  },
+  {
+   "module": "WT25-02",
+   "depth": "partial",
+   "note": "The focus moves only if the list is hidden. By reading only."
+  },
+  {
+   "module": "WT26-01",
+   "depth": "partial",
+   "note": "handover_missing refuses the offer; the reference says the same. By reading only."
+  },
+  {
+   "module": "WT26-02",
+   "depth": "partial",
+   "note": "signedIn reports a page that could not be loaded. By reading only."
+  },
+  {
+   "module": "WT26-03",
+   "depth": "partial",
+   "note": "408, 502 and 504 count as unknown for a change in the web app. By reading only."
+  },
+  {
+   "module": "WT26-04",
+   "depth": "partial",
+   "note": "The words are in the help and the reference. By reading only."
+  },
+  {
+   "module": "WT27-01",
+   "depth": "partial",
+   "note": "A cut-off or broken answer to a change gives the text for an unknown outcome. By reading only."
+  },
+  {
+   "module": "WT27-02",
+   "depth": "partial",
+   "note": "The policy phrases are in the help and in operator-reference.html 6.3. By reading only."
+  },
+  {
+   "module": "WT28-01",
+   "depth": "partial",
+   "note": "The age is written with retention::age_text; the same test asserts that 129600 s stays. By reading only."
+  },
+  {
+   "module": "WT28-02",
+   "depth": "partial",
+   "note": "The help lines are short and name all typed words. By reading only."
+  },
+  {
+   "module": "WT29-01",
+   "depth": "partial",
+   "note": "The `followed` ref is set on click and ChannelView focuses the current link once. Its test clicks, rerenders and compares the focused element, so it would fail without the fix. By reading only."
+  },
+  {
+   "module": "WT29-02",
+   "depth": "partial",
+   "note": "welcome.tsx names whoever runs the server and `postquay server reset`. By reading only."
+  },
+  {
+   "module": "WT29-03",
+   "depth": "partial",
+   "note": "The form shows an uncommon interval exactly and accepts it unchanged (kept_interval); a_local_policy_names_its_channel_by_id asserts 1h stays and 2h is refused. By reading only."
+  },
+  {
+   "module": "Earlier findings not re-traced one by one",
+   "depth": "skimmed",
+   "note": "No defect was noticed when the surrounding code was read, and the tests that their rows name in full were found by name, but the cause and the test of each were not checked: WT2-01, WT2-02, WT2-03, WT2-04, WT2-05, WT2-06, WT2-07, WT2-08, WT2-09, WT3-03, WT3-04, WT3-05, WT4-01, WT4-03, WT4-04, WT4-05, WT5-01, WT5-03, WT5-04, WT5-05, WT5-06, WT5-07, WT5-09, WT5-10, WT5-11, WT6-03, WT6-04, WT6-05, WT6-07, WT6-08, WT6-09, WT6-10, WT6-11, WT6-13, WT6-14, WT6-16, WT6-17, WT7-02, WT7-03, WT7-05, WT7-07, WT7-08, WT8-02, WT8-03, WT8-04, WT8-05, WT8-06, WT9-02, WT9-03, WT9-04, WT10-02, WT10-03, WT13-04, WT18-01, WT22-01, WT23-02."
+  },
+  {
+   "module": "web/src (non-test files)",
+   "depth": "full",
+   "note": "All pages, components, lib files, main.tsx and app.css were read."
+  },
+  {
+   "module": "web/src tests",
+   "depth": "partial",
+   "note": "Only pages.test.tsx 268-312 was read; the others were searched by name."
+  },
+  {
+   "module": "web/dist",
+   "depth": "skimmed",
+   "note": "Four sentences of the present source were found in app.js. It was not rebuilt or compared."
+  },
+  {
+   "module": "src/server/web/mod.rs, api.rs",
+   "depth": "full",
+   "note": "Read, with the tests of api.rs."
+  },
+  {
+   "module": "src/server/web/sessions.rs, passwords.rs, passkeys.rs",
+   "depth": "partial",
+   "note": "All production code; the later tests were not read."
+  },
+  {
+   "module": "src/server/approvals.rs",
+   "depth": "partial",
+   "note": "Production code, lines 1-330."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "Lines 3181-7359 (state, keys, workers, run loop) were read, and of 1-3180 the actions, forms, policy, preview, message and sanitising parts. The other parsers were not read; of the tests only single ones."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "partial",
+   "note": "Lines 187-2961, the live view. The first 186 lines and the drawing of the demo were not read."
+  },
+  {
+   "module": "src/service.rs, src/domain.rs, src/cli.rs, src/ipc/mod.rs",
+   "depth": "partial",
+   "note": "Only the client request, its time budgets and the mapping of timeouts, for WT31-01."
+  },
+  {
+   "module": "src/server/people.rs, limiter.rs, sync.rs, tenancy.rs",
+   "depth": "partial",
+   "note": "Only the functions the web routes call: invitations, limits, event pages, member changes."
+  },
+  {
+   "module": "docs/guide/index.html",
+   "depth": "full",
+   "note": "The text was read and compared with the interface; no mismatch found."
+  },
+  {
+   "module": "docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Sections 6.1 to 6.4 were read; the rest was only searched."
+  },
+  {
+   "module": "docs/hld/17-keys-and-web-app.md",
+   "depth": "partial",
+   "note": "Only the section Limits."
+  },
+  {
+   "module": "review-context",
+   "depth": "partial",
+   "note": "findings.md: all WT rows and cycles 28 to 30. changes.diff, baseline.md and coverage.md were not read, evidence.md only in a shortened print."
+  }
+ ],
+ "checks_run": [
+  "Read and searched files with cat, sed, grep, ls, find and wc; python3 to print the text of the guide without its tags and to write and parse this report.",
+  "Searched src, web/src and tests for each test name given in the WT rows of findings.md: every full test name was found. The three strings without a match were file names. The rows WT-01 to WT-13 were checked separately, and tests/tui_coordination.rs was only searched.",
+  "No build, test, browser, terminal session, measurement or accessibility tool was run, as the brief requires."
+ ],
+ "limitations": [
+  "All results come from reading. WT31-01 was traced through the code but not reproduced in a running program.",
+  "Layout, contrast, focus rings, zoom and screen reader output were not seen; no statement about WCAG conformance is made.",
+  "web/dist was not proven to be the build of web/src.",
+  "Whether the regression tests fail without their fixes was judged for only a few, by reading; none was run.",
+  "Seen but not proven, so not reported: if a stopped channel is renamed on this computer while its history or lifecycle view is open, R may ask by the new name while the view waits for the old one, so that it goes on saying that it reads until Esc.",
+  "No performance figure was measured."
+ ],
+ "release_blockers": []
+}

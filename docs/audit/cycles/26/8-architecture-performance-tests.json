@@ -1,0 +1,196 @@
+{
+ "summary": "The division of work holds up: one thread owns the local journal, network and file work run elsewhere with limits, and the server has one writer with borrowed readers. The five architecture fixes still pending review are in place and four of their causes are gone. The limit on copies from a slow old share was added only for imports, so ordinary delivery over such a share can still take every file thread. Two minor points concern share checks that go on after their command ended and large local cleanups.",
+ "findings": [
+  {
+   "id": "ARCH26-001",
+   "title": "Messages with files arriving over an attached old share still take every file thread and the whole file queue (ARCH25-001 is incomplete)",
+   "category": "performance / resource bounds",
+   "location": "src/service.rs begin_legacy_ingest (9735-9785, files.copy at 9757), PendingIngest::poll (9798-9835), MAX_PENDING_LEGACY_INGESTS (629); src/file_io.rs IMPORT_COPIES / copy_for_import",
+   "evidence": "ARCH25-001 limited only PendingImport, the single caller of FilePool::copy_for_import (service.rs:10144). The running adapter of the same kind of share goes through begin_legacy_ingest, which submits every attachment of a message at once with the unlimited FilePool::copy. Up to 32 ingests may be pending, each with up to 16 files of 256 MiB (contract.rs ATTACHMENTS_MAX, ATTACHMENT_BYTES), against 4 threads and a queue of 16. A copy reads its source twice, from the share. While the queue is full, `agent send` with a file is refused at inspect (service.rs:21876 returns service_busy), upload chunk reads are put off, and a download waits in append_cache_blocking. When a message does not fit completely (submit_failed), the files that were copied are thrown away by release() and the whole message is copied again after a retry.",
+   "reproduction": "Start a channel attached to an old share on a slow network drive, where the peer has published two messages with 16 files each. The first message takes the 4 threads and 12 queue places, the second the remaining 4 places and is marked submit_failed. Until those copies end, any agent in any channel that sends a file gets service_busy and uploads and downloads of all profiles stand still. The second message's four finished copies are then deleted and read again. Found by reading; not run.",
+   "root_cause": "The limit was added for one caller instead of for every copy whose source is an old share.",
+   "impact": "One slow share holds up file transfers of all channels and profiles, which is the effect that ARCH25-001 was to remove, and it occurs in normal delivery, not only in a one-off import. Large files are read from the slow drive more often than needed. No message is lost: the retry goes on.",
+   "recommendation": "Submit the copies of an ingest through copy_for_import as PendingImport does: keep the slots empty, fill them when a place is free, and drop submit_failed. The limit then holds for imports and ingests together.",
+   "tradeoffs": "Ingest of many small files is limited to two at a time; the other threads stay free.",
+   "verification": "With a FileOps whose copy blocks, let two 16-file messages arrive over a share, then check that a local send with a file finishes, and that every file of both messages is copied exactly once after the block is lifted.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH26-002",
+   "title": "A share check whose command was interrupted goes on unseen, and each repeat starts another one beside it (follows from ARCH25-003)",
+   "category": "resource lifecycle",
+   "location": "src/service.rs PendingImport::poll (nobody_waits branch), PendingCutover::ended_by_its_caller (10516), the seven scan spawns (7439, 7505, 7592, 7679, 7745, 7818, 7909); src/legacy/import.rs scan_share (657)",
+   "evidence": "When the client is gone, the pending entry is removed and the channel leaves active_imports, but the scan thread is only detached. scan_share takes no stop flag and reads and hashes every file of the share before it returns. The limit on pending imports counts entries, not these threads, so nothing bounds them. Before ARCH25-003 a repeat was refused with import_running while the first scan ran.",
+   "reproduction": "On a share that takes five minutes to check, run `postquay legacy import` from a shell that ends commands after two minutes, and repeat it. The second run starts a second full read while the first still has three minutes to go, the third a third one. They compete for the same drive, so each takes longer. On a drive that does not answer, every repeat leaves one thread for as long as the drive hangs. Found by reading; not run.",
+   "root_cause": "Ending a step frees its lock but does not tell its reader to stop.",
+   "impact": "Repeated tries make a slow share slower, and threads and disk or network load add up in the service until the reads end. Data is not affected, because the result of an abandoned scan is dropped.",
+   "recommendation": "Give scan_share a shared stop flag, checked between messages and between the pieces of sha256_file, and set it when the entry is dropped. For a drive that hangs, also refuse or limit new scans of a share while an abandoned one is still running.",
+   "tradeoffs": "A little plumbing through the scan functions. A read that hangs in the system cannot be ended by a flag, hence the limit.",
+   "verification": "Scan a share through a reader that blocks after the first file, drop the client, and check that the thread ends once the read returns without opening a further file, and that repeats do not raise the number of scans without limit.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH26-003",
+   "title": "A local history cleanup commits once per conversation on the service thread, without a limit on how many",
+   "category": "performance",
+   "location": "src/service.rs history_apply_command (12209-12400); src/retention.rs apply_local_rows (1495) and trim_thread (1570-1711)",
+   "evidence": "history_apply passes every eligible thread to apply_local_rows, which opens and commits one transaction for each, all in one call on the thread that owns the journal and answers every local command. The scheduled local policy has a limit (100 threads by default), the command has none. Each message without a reply is a thread of its own. The client waits 10 seconds (ipc::ANSWER_TIMEOUT) and docs/retention.md says the command keeps that budget. journal.rs sets WAL and no `synchronous`, so by SQLite's default each commit is synced. baseline.md shows 1,500 to 1,900 small commits a second on an M1 Pro, which puts a cleanup of 5,000 threads at roughly three seconds there, and more on a slower disk. This is an estimate; the command was not measured.",
+   "reproduction": "Join a channel with a year of status messages, for example 20,000, and run `postquay history preview --scope local` and `postquay history apply`. By the estimate the service answers nobody for more than ten seconds: this command and every other local command in that time report a timeout although the work goes on.",
+   "root_cause": "One transaction per thread, and the whole list in one turn of the service loop.",
+   "impact": "On a large first cleanup all agents on the computer are held up, sends included, and the person is told that the command timed out. Each thread is removed completely or not at all, so no data is damaged.",
+   "recommendation": "Put many threads into one transaction, for example 100, keeping a savepoint for each so that a failing thread still stops cleanly, and handle one such batch per turn of the service loop. The answer can be deferred as for other long commands.",
+   "tradeoffs": "Batches alone remove most of the cost with a small change. Yielding between them needs a pending entry and a guard against a second cleanup of the channel.",
+   "verification": "Count commits for a cleanup of 1,000 threads, and time a `service status` during a cleanup of 20,000.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "medium",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Limits on background work leave places for commands and for other profiles.",
+  "Idle threads sleep until something happens, and per-round queries are prepared once and indexed.",
+  "Hints are only signals: a slow reader is closed or told to reload, and the stored feed decides.",
+  "Resources such as import places, seats, readers and stream counts are given back by drop guards."
+ ],
+ "coverage": [
+  {
+   "module": "ARCH25-001",
+   "depth": "full",
+   "note": "The import holds at most two places, given back by a drop guard, and fills empty slots later. The test can fail. The same cause remains for messages arriving over an attached share: ARCH26-001."
+  },
+  {
+   "module": "ARCH25-002",
+   "depth": "full",
+   "note": "A stopping pool drops waiting jobs except removals, and copy and hash end at the next piece; the test covers both. workers.stop_all does not join, so no worker can hold up the stop."
+  },
+  {
+   "module": "ARCH25-003",
+   "depth": "full",
+   "note": "Import scan and cutover validate and scan phases end when the client is gone; a freeze is recorded as stopped as on a timeout. The test drives real connections. The abandoned scan goes on: ARCH26-002."
+  },
+  {
+   "module": "ARCH25-004",
+   "depth": "full",
+   "note": "parents_first keeps a ready set and a list of waiters per missing ID; each message is examined again only when what it waited for arrived. The test counts the looks."
+  },
+  {
+   "module": "ARCH23-001",
+   "depth": "full",
+   "note": "settle_jobs repeats a list that cannot be read, for purge and trim, and keeps the retry of failed jobs for the first good list. Jobs under a legal hold are left out of later lists, so it does not spin."
+  },
+  {
+   "module": "ARCH2-001 / ARCH5-001",
+   "depth": "full",
+   "note": "Requests are read and answers written on at most 32 threads each, 128 open commands; the service thread queues answers."
+  },
+  {
+   "module": "ARCH17-001 / ARCH16-001",
+   "depth": "full",
+   "note": "Room limits background work to 48 in all and 16 per profile, uploads to 4 per profile; every scheduler checked asks it."
+  },
+  {
+   "module": "ARCH13-001",
+   "depth": "full",
+   "note": "ask() drains events while it waits, and scan and publish give way to waiting commands."
+  },
+  {
+   "module": "ARCH2-006 / ARCH3-004",
+   "depth": "full",
+   "note": "The live page wakes for hints, a stop or the sign-in check; sockets borrow a reader for each check."
+  },
+  {
+   "module": "ARCH-01",
+   "depth": "partial",
+   "note": "Deferral judged reasonable: service.rs is very large, but splitting it changes nothing for users and is its own story."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "All product code and the pool tests; later tests not read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Start, daemon loop, accept and answer threads, client requests, pending attachments, uploads (not the end of the reset paths), hydrations, waits, ingests, imports, cutovers, background scheduling, local policy and history_apply. Most command handlers and the test module were not read."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Registry, worker loop, stream handling, thread retrieval and queue pass. Individual requests not read."
+  },
+  {
+   "module": "src/legacy/adapter.rs, import.rs, share.rs, writer.rs",
+   "depth": "partial",
+   "note": "Runtime, scan, verification, publish, share scan and ordering. Journal helpers skimmed."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "Supervisor and its loop."
+  },
+  {
+   "module": "src/server/mod.rs, stream.rs",
+   "depth": "partial",
+   "note": "Start, background work, shutdown, hub and socket loop."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Readers, writer life cycle and queue; the typed request wrappers were skimmed."
+  },
+  {
+   "module": "src/server/purge.rs, retention.rs, uploads.rs",
+   "depth": "partial",
+   "note": "Job runners, listing, retirement feed and hourly sweep only."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "Live feed only."
+  },
+  {
+   "module": "src/retention.rs, src/messages.rs",
+   "depth": "partial",
+   "note": "Local preview and trim; thread reading and the upload queries of each round."
+  },
+  {
+   "module": "src/schema*.sql",
+   "depth": "partial",
+   "note": "Local indexes and the outbox table."
+  },
+  {
+   "module": "docs/audit/bench.py",
+   "depth": "full",
+   "note": "Read, not run. It checks stored counts and keeps late arrivals apart; it does not cover a local cleanup or an old share."
+  },
+  {
+   "module": "tests/, .github/workflows/",
+   "depth": "not_read",
+   "note": "The other reviewer of this area reads the tests; only the regression tests named above were read here."
+  },
+  {
+   "module": "src/tui.rs, web/",
+   "depth": "skimmed",
+   "note": "Only the terminal's refresh loop; the web source was not read."
+  }
+ ],
+ "checks_run": [
+  "Read-only search and reading of the checkout; nothing was built, run or measured."
+ ],
+ "limitations": [
+  "No measurement was made. The duration in ARCH26-003 is estimated from the commit rate in review-context/baseline.md.",
+  "Large parts of service.rs and of the server were not read in this pass, as listed in coverage.",
+  "Three of my searches ran past the output limit and the tool stored their output by itself in its own folder; I did not open those files."
+ ],
+ "release_blockers": []
+}

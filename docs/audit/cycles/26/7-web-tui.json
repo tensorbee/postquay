@@ -1,0 +1,242 @@
+{
+ "summary": "The web app, its session handling and the live terminal were read again in full or in large part. The fixes of cycle 25 in this area hold. Four findings remain: the terminal offers transfers of work and duties that the server can never complete (P2), and three small ones (P4) about a silent failure after signing in, a wrong statement after a timed-out change, and words missing in the guide and the help.",
+ "findings": [
+  {
+   "id": "WT26-01",
+   "title": "A transfer of work or duties offered in the terminal can never be accepted",
+   "category": "UI / functional correctness",
+   "location": "src/tui.rs PendingTransfer::body (about line 3136), transfer_preview, submit_coord_form (TransferConfirm); src/server/transitions.rs commit_transfer lines 1322-1338",
+   "evidence": "PendingTransfer::body sends action, target_agent_id, work_ids, duty_ids and include_coordinator, and no handover_ref; src/tui.rs has no field or key for one. The service accepts handover_ref in this command (src/service.rs 14520-14604) and simply passes none on. The server answers the preview with the warning handover_missing (transitions.rs 3155) but still stores the offer with handover_ref NULL (3455-3490). Accepting it runs commit_transfer, which returns HandoverRequired when work or duties move and the proposal has no reference; the only exception, reconcile_required, belongs to an administrator's override. An accept that carries handover_ref is invalid_payload (transitions.rs 391-398). skills/postquay-coordinator/SKILL.md says the same: 'It cannot be added to a proposal later. The warning handover_missing means: stop and add it.' tests/tui_coordination.rs selects work and a duty, sees handover_missing and then presses Esc; it only completes a transfer of the role alone.",
+   "reproduction": "On a shared channel with an open question or a named duty held by your agent: press T, Space on that line, Enter, type TRANSFER. The terminal says 'Transfer sent, it waits for approval, see H'. The recipient presses H, A and types ACCEPT: handover_required, every time, until the proposal expires after 24 hours.",
+   "root_cause": "The terminal offers items whose transfer needs a handover message, but cannot name that message and does not stop on the warning.",
+   "impact": "Two of the three kinds of item in the Transfer view cannot be transferred with it. The person who offers is told that it was sent, and only the other person finds out, with an error neither can solve in the terminal. The confirmation shows the bare code 'handover_missing'. The operator guide lists T for this without a restriction.",
+   "recommendation": "Either let the person give the ID of a committed status message in the transfer view when work or duties are chosen (the service and server already take handover_ref), or refuse to open the TRANSFER confirmation when the preview warns handover_missing, and say in words that the agent has to send a handover status and make the offer. Say it in the guide too.",
+   "tradeoffs": "A field needs a message ID that a person must copy; choosing from the agent's recent status messages is friendlier but larger. Refusing is small and honest, and leaves the terminal able to transfer the role only.",
+   "verification": "Extend tests/tui_coordination.rs: offer work in T and accept it in H until the holder changes; or, for the smaller fix, a unit test that a preview with handover_missing opens no confirmation and names the next step.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT26-02",
+   "title": "After a successful sign-in the page shows nothing when the next request fails",
+   "category": "UI / error state",
+   "location": "web/src/main.tsx App.refresh, signedIn and the 'if (!state)' branch; web/src/pages/welcome.tsx SignIn and Join",
+   "evidence": "signedIn is 'void (await refresh())'. refresh catches a failure, stores it with setError and returns undefined. App shows error only while state is undefined, and on the sign-in and join pages state is always set. SignIn then goes on to next() and Join to go('/'), as if it had worked. While state.me was null, held in lib/session.ts is undefined, so changedElsewhere() is false and returning to the tab does not read the state again either. The same path after a sign-out was fixed as WT23-03.",
+   "reproduction": "Sign in with a right password on a connection that drops, or a server that restarts, between POST /web/api/sign-in/password (204) and GET /web/api/state. The form stays, enabled, with no message. After a join link the new password is saved and the link is used up, and the person sees an empty sign-in form without a word.",
+   "root_cause": "The failure of the state request is swallowed by refresh and has no place on a page that already has a state.",
+   "impact": "The browser is signed in but the person sees a form that did nothing. Trying again or loading the page again helps. No wrong person is shown.",
+   "recommendation": "Let signedIn throw when refresh returned nothing, so that the useAction of the form shows it, for example 'You are signed in, but the page could not be loaded. Try again.', and do not navigate then.",
+   "tradeoffs": "Signing in again ends the session just made and opens a new one, which is harmless.",
+   "verification": "A web test: POST /sign-in/password answers 204, GET /state answers 503; an alert must be on the page.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT26-03",
+   "title": "The web app says a change was not made when the server only ran out of time",
+   "category": "UI / partial failure",
+   "location": "web/src/lib/api.ts api(), the '!response.ok' branch; src/server/web/mod.rs router (TimeoutLayer); src/server/db.rs run, lines 1614-1627",
+   "evidence": "Every web change is under a TimeoutLayer of 10 seconds that answers 408 with an empty body. The write itself is a job already handed to the writer; dropping the request drops only the receiver, and the job still runs and commits. api() finds no error code in the 408 and shows 'The server could not do that.' The terminal was corrected for the same situation (WT6-01, WT7-09); the web app was not.",
+   "reproduction": "While the writer is busy for more than 10 seconds, for example behind a slow disk or a long maintenance write, choose Add person. The page says that the server could not do it. The person is added a moment later, the link is lost, and a second try says 'Someone here already has that name.' The same holds for creating a script key, whose secret is then never shown.",
+   "root_cause": "A 408 from the timeout layer is treated like a refusal with an unknown code.",
+   "impact": "A wrong statement about a change that was made, and for a key or link a working secret that nobody has seen. It needs a stalled writer, so it is rare.",
+   "recommendation": "For a method other than GET, treat 408 (and a gateway's 502 or 504 without an error code) as an unknown outcome: 'The server did not answer in time. It may have been done. Reload and check before you try again.'",
+   "tradeoffs": "None worth naming.",
+   "verification": "A web test: a POST answered with 408 and no body must not say that it could not be done. The delay itself was traced in the code, not run.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT26-04",
+   "title": "The guide and the help window leave out the words that answer a proposal",
+   "category": "Documentation / discoverability",
+   "location": "docs/guide/operator-reference.html section 6.3 (row H and the paragraph after the table); src/ui.rs draw_help, 'Confirm' lines",
+   "evidence": "Since WT6-05 the keys A, D and C in the handover view open a form that wants ACCEPT, DECLINE or CANCEL (src/tui.rs proposal_response). The guide names the word for T, J, V, L, Y, Z, W and Updates but for H says only 'A accept; D decline; C cancel'. draw_help lists the confirmation words without these three, and without POLICY, while the guide says the help lists 'the typed confirmation phrases'. The guide also says 'a typed phrase always carries the immutable ID'; TRANSFER, JOIN, LEAVE, DETACH and others carry none.",
+   "reproduction": "Compare the H row with src/tui.rs proposal_response; open the help with ? in the terminal.",
+   "root_cause": "The texts were not changed with WT6-05.",
+   "impact": "Small: the form itself names the word. The reference is wrong for anybody who prepares or documents the steps.",
+   "recommendation": "Add the three words to the H row and to the help, and correct the sentence about the ID: the form is pinned to the ID, and only the server's phrases contain part of it.",
+   "tradeoffs": "The help is close to its full height at 64x20, so put the words into an existing line and check that size.",
+   "verification": "cargo test --test guide, and a drawing test of the help at 64x20.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "A page keeps the token of the sign-in it was loaded with, so a second tab cannot make it act for another person.",
+  "Every write checks the session and role again inside its own transaction.",
+  "Message text is rendered only as text, under a policy with no inline script; the terminal strips control and direction characters.",
+  "Late answers in the terminal are matched to the view and channel they were asked for.",
+  "Deletions between pages are noticed through one revision number and start the reading again."
+ ],
+ "coverage": [
+  {
+   "module": "web/src (all pages, components, lib)",
+   "depth": "full",
+   "note": "read completely, except the tests, which were read in part"
+  },
+  {
+   "module": "web/dist",
+   "depth": "skimmed",
+   "note": "only looked for the latest changes; that it matches the source is taken from evidence.md"
+  },
+  {
+   "module": "src/server/web/mod.rs, api.rs, sessions.rs, passwords.rs, passkeys.rs",
+   "depth": "full",
+   "note": "product code read completely; the Rust test modules were not"
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "state, keys, forms, results, workers and the main loop (2868-7328) read; parsing of views only in part, tests not read apart from names"
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "partial",
+   "note": "the live view read completely; the demo drawing and the tests not"
+  },
+  {
+   "module": "docs/guide/",
+   "depth": "full",
+   "note": "text of both pages read; the terminal and web parts checked against the code, the command lists not one by one"
+  },
+  {
+   "module": "src/server/transitions.rs, approvals.rs, sync.rs, db.rs, src/service.rs",
+   "depth": "partial",
+   "note": "only the paths followed from the interfaces"
+  },
+  {
+   "module": "web/package-lock.json, build scripts",
+   "depth": "not_read",
+   "note": "belongs to other passes"
+  },
+  {
+   "module": "WT25-01",
+   "depth": "full",
+   "note": "expired comes from the server clock in approval_json and Approve uses only that; the test has a date in 2099 with expired true, so it fails with the old comparison"
+  },
+  {
+   "module": "WT25-02",
+   "depth": "full",
+   "note": "the focus moves only when the pressed entry has no offsetParent, which is so when the list is hidden; the test covers both cases with a replaced offsetParent, not a real layout"
+  },
+  {
+   "module": "4SS25-001",
+   "depth": "not_read",
+   "note": "another pass"
+  },
+  {
+   "module": "WT24-01",
+   "depth": "full",
+   "note": "replace() puts the answer of the approval on the page; the test makes the following read fail"
+  },
+  {
+   "module": "WT24-02",
+   "depth": "full",
+   "note": "hasEarlier chooses the other sentence"
+  },
+  {
+   "module": "WT23-01",
+   "depth": "full",
+   "note": "scrollTop is reset for each conversation and path"
+  },
+  {
+   "module": "WT23-03",
+   "depth": "full",
+   "note": "signedOut clears the state; the opposite direction is WT26-02"
+  },
+  {
+   "module": "WT21-02",
+   "depth": "full",
+   "note": "the add action keeps the person it is about"
+  },
+  {
+   "module": "WT17-03",
+   "depth": "full",
+   "note": "fileName strips direction characters in the label and the download name"
+  },
+  {
+   "module": "WT13-01",
+   "depth": "full",
+   "note": "marked_member is what the grant form is filled with"
+  },
+  {
+   "module": "WT13-03",
+   "depth": "full",
+   "note": "UpdateApply carries the version that was checked"
+  },
+  {
+   "module": "WT11-01",
+   "depth": "full",
+   "note": "a failed reload after a changed sign-in clears the page"
+  },
+  {
+   "module": "WT11-02",
+   "depth": "full",
+   "note": "one question is shared and a late answer closes only its own"
+  },
+  {
+   "module": "WT9-04",
+   "depth": "full",
+   "note": "a stale policy is read again, compared with what the form was filled from, and the typed fields stay"
+  },
+  {
+   "module": "WT7-01",
+   "depth": "full",
+   "note": "a preview is accepted only when its body equals the pending transfer"
+  },
+  {
+   "module": "WT6-01",
+   "depth": "partial",
+   "note": "right in the terminal; the web app has the same fault, WT26-03"
+  },
+  {
+   "module": "WT6-05",
+   "depth": "partial",
+   "note": "typed words are there; guide and help were not adapted, WT26-04"
+  },
+  {
+   "module": "WT5-03",
+   "depth": "full",
+   "note": "retention_revision is compared on every page and a difference starts the reading again"
+  },
+  {
+   "module": "WT5-08",
+   "depth": "full",
+   "note": "the waiting trim keeps its preview and phrase"
+  },
+  {
+   "module": "WT18-02",
+   "depth": "full",
+   "note": "warnings are in the confirmation, but as bare codes; see WT26-01"
+  },
+  {
+   "module": "WT-01",
+   "depth": "full",
+   "note": "history removal, update and rollback pass block_for and the size check (id WT-01)"
+  }
+ ],
+ "checks_run": [
+  "Reading and searching the source with sed, grep and Python; the text of both guide pages was extracted and read",
+  "The path of a transfer was followed from the key in src/tui.rs through src/service.rs to commit_transfer in src/server/transitions.rs",
+  "This report was parsed as JSON and compared with the required fields of the schema"
+ ],
+ "limitations": [
+  "Nothing was built or run, as the rules require: no tests, no browser, no terminal, no screenshots, no contrast or screen reader check. All findings come from tracing the code.",
+  "Test results are those of evidence.md and were not repeated.",
+  "Of the older findings only those listed in coverage were verified again."
+ ],
+ "release_blockers": []
+}

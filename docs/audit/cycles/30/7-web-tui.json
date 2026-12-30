@@ -1,0 +1,50 @@
+{
+ "summary": "The three fixes of cycle 29 and the earlier fixes still marked as pending review hold in the current code. A fresh read of the web app, its server routes, the terminal client and its drawing found nothing that still needs a change. This is based on reading only: nothing was built or run.",
+ "findings": [],
+ "strengths": [
+  "Answers in the terminal client are matched to the view, channel and scope that asked, and a change that was sent from another place moves nothing on the current screen.",
+  "The policy form shows and keeps values that it does not offer, and a channel without a policy is shown with the documented defaults, locally and on the server.",
+  "The browser session checks who is signed in on both sides of a request, so a form is not sent for somebody whom another tab signed in.",
+  "Passkey checks bind type, origin, site, user verification and the signature counter."
+ ],
+ "coverage": [
+  {"module": "WT29-01", "depth": "full", "note": "Focus moves to the open link only when that link was used. The test clicks a real link, checks the active element and checks that another way to a channel does not move it; it would fail without the focus call."},
+  {"module": "WT29-02", "depth": "full", "note": "The page names whoever runs the server and the command. src/cli/server_admin.rs makes the reset link for any active person, also one without a sign-in, so the advice works. The test looks for both texts. The text is in web/dist/app.js."},
+  {"module": "WT29-03", "depth": "full", "note": "The stored interval is shown and accepted unchanged; another value that is not offered (2h) is refused. The test covers both."},
+  {"module": "WT28-01", "depth": "full", "note": "The exact age is shown and kept. The test uses 36 hours and checks 129600 seconds in the request."},
+  {"module": "WT-01", "depth": "partial", "note": "Read the gate and its test every_change_waits_for_a_settled_view."},
+  {"module": "WT-02", "depth": "partial", "note": "state asks runtime.public_origin(); the test sets the address after the start and reads it back."},
+  {"module": "WT-03", "depth": "full", "note": "Start, stop and bind carry the profile; the test checks all three."},
+  {"module": "WT-04", "depth": "partial", "note": "Successor list and its first line \"no successor\" read in tui.rs; the scenario in tests/tui_coordination.rs was only located."},
+  {"module": "WT-05", "depth": "full", "note": "Conversations without their start are read by thread; server test and threads.test.ts read."},
+  {"module": "WT-06", "depth": "full", "note": "Limit per account and reused readers in place; both tests read. The timing in the findings list was not measured again."},
+  {"module": "WT-07", "depth": "full", "note": "The open roster takes every key; the test checks x, z, q and Esc."},
+  {"module": "WT-08", "depth": "partial", "note": "Row height is right in the code; not seen on a screen."},
+  {"module": "WT-09", "depth": "full", "note": "The popup is sized to the wrapped text; the test counts all words of a long error at 80x24."},
+  {"module": "WT-10", "depth": "partial", "note": "Going back in Setup and clearing errors per dialog read in the code; not tried in a browser."},
+  {"module": "WT-11", "depth": "partial", "note": "Connecting state, headings and dialog description read in the code; not tried in a browser."},
+  {"module": "WT-12", "depth": "partial", "note": "Both headers are set in src/server/routes/uploads.rs; read the header lines and the name test only."},
+  {"module": "WT-13", "depth": "partial", "note": "The false footer text is gone from ui.rs and tui.rs; Enter detail is still in the help and Enter opens the details."},
+  {"module": "web/src (application code)", "depth": "full", "note": "All pages, components and lib files except components/logo.tsx. Of the tests, only threads.test.ts and the named or neighbouring tests in pages.test.tsx."},
+  {"module": "web/dist", "depth": "skimmed", "note": "Searched for a few current texts and class names. Whether it is the exact build of web/src was not checked."},
+  {"module": "src/server/web", "depth": "partial", "note": "mod.rs, api.rs, sessions.rs, passwords.rs and passkeys.rs without most of their tests."},
+  {"module": "src/tui.rs", "depth": "partial", "note": "All code before the tests; of the tests only those named here."},
+  {"module": "src/ui.rs", "depth": "full", "note": "Read in full."},
+  {"module": "src/retention.rs, src/service.rs, src/server/retention.rs (policy paths)", "depth": "partial", "note": "Only the policy change and status paths that the terminal form uses."},
+  {"module": "docs/guide/index.html", "depth": "skimmed", "note": "Statements on sign-in, links, approvals and keys, found by keyword."},
+  {"module": "docs/guide/operator-reference.html", "depth": "not_read", "note": "Mostly not read."},
+  {"module": "web/package-lock.json", "depth": "not_read", "note": "Not read."}
+ ],
+ "checks_run": [
+  "Reading and searching files in the clean checkout only",
+  "Search of web/dist/app.js and app.css for current texts and class names",
+  "The report was parsed as JSON and its keys were compared with the schema"
+ ],
+ "limitations": [
+  "No build, test, browser, terminal, screen reader, git, network or docker was used, as the brief requires. The test results in evidence.md are the implementer's and were not repeated.",
+  "Findings marked independently verified in earlier cycles were not traced again one by one.",
+  "Noted, not reported as a finding: if an approved trim is sent again and fails for another reason, for example because the local service is unavailable, src/tui.rs forgets the waiting approval. The person may have to preview and approve again; nothing wrong is deleted.",
+  "Noted, not proven to occur: if the channel of an open Lifecycle or History view vanished from the snapshot, a new preview would ask about the channel selected instead. The answer is dropped and the view shows loading until it is closed."
+ ],
+ "release_blockers": []
+}

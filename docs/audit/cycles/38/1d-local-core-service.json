@@ -1,0 +1,192 @@
+{
+  "summary": "Independent read-only audit pass 1-local-core (lines 12919-22593 of src/service.rs and directly called helpers/regression tests) for cycle 38. All prior findings in this slice (including Cycle 37 fixes LC37D-01/SC37-001, LC37D-02, LC37D-03, SC37-003, and Cycle 36 fixes LC36-01/LC36D-01, LC36D-02/SC36-001, LC36D-04, LC36D-05/LC35D-05, LC36D-06, SC36-003, plus LC-005, LC-008, SYNC-014) were verified as fixed in production code and regression tests. Three new genuine defects were identified: (1) LC38D-01 (P2): DeferredKind::Publish omits hold_after_revocation (unlike DeferredKind::QueueReconcile), leaving an in-flight consented publish unheld in outbox after a concurrent grant_revoked and allowing silent replay across re-login if login_complete runs while the publish is still in pending/being_sent; (2) LC38D-02 (P3): non-atomic profiles::set_observed + profiles::pause_profile_channels in DeferredKind::Logout and mark_profile_reauth/WorkerEvent::StreamAuth leaves split DB/in-memory state (stale connected ProfileRuntime, unpaused channels, uncancelled wakes) that retrying profile logout cannot repair; (3) LC38D-03 (P4): DeferredKind::WebLink omits a WorkerOutcome::Panicked arm and misreports worker panics as non-retryable invalid_response.",
+  "findings": [
+    {
+      "id": "LC38D-01",
+      "title": "DeferredKind::Publish omits hold_after_revocation, leaving an in-flight consented send unheld after concurrent grant_revoked and allowing S4-R3 replay bypass on re-login",
+      "category": "messaging_integrity",
+      "location": "src/service.rs:17038-17202 (resolve_deferred, DeferredKind::Publish), src/service.rs:21944-21961 (hold_after_revocation), src/service.rs:6800-6810 (operations_being_sent), src/service.rs:8657-8664 (login_complete)",
+      "evidence": "operations_being_sent (src/service.rs:6800-6810) inserts both DeferredKind::QueueReconcile::operation_ids and DeferredKind::Publish::operation_id into sync_runtime.being_sent. When grant_revoked arrives concurrently via apply_worker_status (src/service.rs:16322) or WorkerEvent::StreamAuth (src/service.rs:21072), messages::hold_profile_drafts (src/messages.rs:2335) explicitly skips every operation in sync_runtime.being_sent. DeferredKind::QueueReconcile compensates by calling hold_after_revocation(journal, sync_runtime, &profile_id, &operation_ids) at src/service.rs:17321-17325 once the pass finishes. DeferredKind::Publish (src/service.rs:17038-17202) never calls hold_after_revocation. When apply_worker_status_guarded runs for a profile already marked REAUTH_REQUIRED with is_revoked(last_error), src/service.rs:16292-16297 returns Ok(()) immediately. On WorkerOutcome::Failed(passing) with allow_queue == true (src/service.rs:17122-17141), DeferredKind::Publish leaves the row in outbox with state='queued', inserts profile_id into sync_runtime.reconcile_due, and returns success (state='queued'); on WorkerOutcome::Failed(Uncertain) or WorkerOutcome::Panicked (src/service.rs:17107-17121, 17183-17199), it leaves the row in outbox with state='uncertain'.",
+      "reproduction": "1. Send a remote message with allow_queue: true, creating an in-flight DeferredKind::Publish { operation_id: OP1, allow_queue: true } so OP1 is in sync_runtime.being_sent. 2. Before the publish HTTP call returns, deliver WorkerEvent::StreamAuth { profile_id, error: \"grant_revoked\" } (or a concurrent worker's ReauthRequired { error: \"grant_revoked\" }). mark_profile_reauth sets profiles.observed_state='reauth_required', last_error='grant_revoked', and hold_profile_drafts skips OP1 because OP1 is in being_sent. 3. (a) If OP1 then finishes with WorkerOutcome::Failed(WorkerFailure::Unavailable) (or Uncertain/Panicked), resolve_deferred leaves OP1 in outbox as state='queued' (returning Ok(state='queued')) instead of moving it to held_drafts with reason='grant_revoked'. (b) Worse, if the operator re-logs in via login_complete (src/service.rs:8657-8664) while OP1 is still in pending/being_sent, login_complete's hold_profile_drafts also skips OP1 and upsert_signed_in clears profiles.last_error to NULL; when the stale Publish then resolves with WorkerOutcome::Failed(Unavailable) (or ReauthRequired), DeferredKind::Publish leaves OP1 queued and inserts profile_id into sync_runtime.reconcile_due, causing background_queue_reconcile to silently replay the pre-revocation draft under the new sign-in.",
+      "root_cause": "hold_after_revocation was wired only into DeferredKind::QueueReconcile (src/service.rs:17322) and omitted from DeferredKind::Publish (and DeferredKind::Publish does not record the profile's sign_in epoch as DeferredKind::Logout does at src/service.rs:13999 to detect a revocation + re-login while the publish was in flight).",
+      "impact": "Violates the S4-R3 grant_revoked pause barrier: (1) an in-flight consented publish remains in outbox (queued/uncertain) instead of held_drafts(grant_revoked) after revocation and returns a misleading success(queued) response; (2) if re-login completes before the slow/hung pre-revocation publish finishes, the draft bypasses hold_profile_drafts entirely and is automatically replayed under the new sign-in without operator review.",
+      "recommendation": "Capture sign_in: sync_runtime.sign_in(&profile_id) on DeferredKind::Publish (mirroring DeferredKind::Logout). When DeferredKind::Publish finishes without MessagePublished (on Failed, Uncertain, or Panicked) and allow_queue is true: (a) if sign_in != sync_runtime.sign_in(&profile_id), or if the profile is currently revoked (via hold_after_revocation(journal, sync_runtime, &profile_id, std::slice::from_ref(&operation_id))), move the outbox row to held_drafts with reason 'grant_revoked' and return ErrorBody::grant_revoked() instead of success(queued) or re-arming reconcile_due for a pre-revocation draft.",
+      "tradeoffs": "Adds one u64 field to DeferredKind::Publish and a lightweight profile status check on non-accepted publish completions; negligible overhead.",
+      "verification": "Add unit tests in src/service.rs: (1) with OP1 in sync_runtime.being_sent and the profile already marked REAUTH_REQUIRED/grant_revoked, resolve DeferredKind::Publish with WorkerOutcome::Failed(Unavailable) and assert OP1 moves to held_drafts with reason='grant_revoked' and the response is grant_revoked; (2) resolve a DeferredKind::Publish from an older sign_in epoch after re-login with WorkerOutcome::Failed(Unavailable) and assert OP1 is held rather than left queued for automatic replay.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC38D-02",
+      "title": "Non-atomic profiles::set_observed and pause_profile_channels in DeferredKind::Logout and mark_profile_reauth leaves unrecoverable split runtime/DB state on partial DB failure",
+      "category": "reliability_and_recovery",
+      "location": "src/service.rs:16954-17011 (resolve_deferred, DeferredKind::Logout), src/service.rs:13972-13984 (profile_logout_command), src/service.rs:19381-19446 (mark_profile_reauth, mark_profile_locked), src/service.rs:21072-21088 (drain_worker_events, WorkerEvent::StreamAuth), src/profiles.rs:250-268,448-469",
+      "evidence": "Unlike profiles::upsert_signed_in (fixed in LC37-02 to update profiles and channels inside a single TransactionBehavior::Immediate transaction), profiles::set_observed (src/profiles.rs:250-268) and profiles::pause_profile_channels (src/profiles.rs:448-469) execute as two separate autocommit SQL statements. In DeferredKind::Logout -> WorkerOutcome::LoggedOut (src/service.rs:16966-17003), set_observed commits desired_state='signed_out', observed_state='logged_out' first; if pause_profile_channels (line 16978) then returns Err, resolve_deferred returns failure(...) before wake::cancel_profile / supervisor.cancel (lines 16990-16999), sync_runtime.stream_started.remove / clear_stream_paused (lines 17000-17001), and profiles.remove_by_name(&row.name) (line 17002). On retry, profile_logout_command (src/service.rs:13972-13984) sees row.desired_state != profiles::SIGNED_IN and immediately returns success {\"logged_out\": true} without executing any cleanup. Symmetrically, in mark_profile_reauth (src/service.rs:19381-19422) called from WorkerEvent::StreamAuth (src/service.rs:21072-21088), set_observed commits REAUTH_REQUIRED first; if pause_profile_channels fails, drain_worker_events ignores the Err (let _ = apply_worker_status(...)) and stops the worker (workers.stop(&profile_id)), leaving ProfileRuntime status='connected', channels observed_state='running', wakes uncancelled, and messages::hold_profile_drafts (src/service.rs:16322) skipped.",
+      "reproduction": "1. Sign in a profile with a running remote channel and an active wake record. 2. Trigger DeferredKind::Logout -> WorkerOutcome::LoggedOut while causing pause_profile_channels to fail after set_observed commits (e.g., via a SQLite BEFORE UPDATE trigger on channels or transient busy/IO fault). 3. Observe that resolve_deferred returns journal_error, profiles.desired_state is now 'signed_out', yet ProfileRuntime still holds the profile with status='connected', channels remain observed_state='running', and wake_records remain active. 4. Retry profile_logout_command for the same profile: it returns {\"logged_out\": true, \"state\": \"logged_out\"} immediately without removing the profile from ProfileRuntime, pausing channels, or cancelling wakes. The same split occurs when WorkerEvent::StreamAuth triggers mark_profile_reauth and pause_profile_channels fails.",
+      "root_cause": "Profile state updates (profiles::set_observed) and dependent channel state transitions (profiles::pause_profile_channels) are executed in separate autocommit statements rather than one SQLite IMMEDIATE transaction, and DeferredKind::Logout's retry path assumes desired_state='signed_out' implies all local channel, wake, and in-memory cleanup completed.",
+      "impact": "After a transient SQLite failure between the two statements during logout or StreamAuth revocation, the daemon remains in an inconsistent split-brain state until restart or re-login: profile/channel list and TUI snapshots report a logged-out or revoked profile as connected with running channels, pending wakes and launchers stay active, and retrying logout falsely reports success without repairing local state.",
+      "recommendation": "Provide a transactional helper in src/profiles.rs (using TransactionBehavior::Immediate, matching upsert_signed_in) that updates profiles and pauses/reopens profile channels atomically, and use it in DeferredKind::Logout, mark_profile_reauth, mark_profile_locked, and reopen_profile. In profile_logout_command's already-signed-out branch, also ensure any lingering ProfileRuntime/stream_started entry for that profile is cleaned up idempotently.",
+      "tradeoffs": "Slightly wider transaction scope in SQLite (two small local table updates in one IMMEDIATE transaction), negligible latency impact and eliminates partial-commit states.",
+      "verification": "Add unit tests in src/service.rs injecting a failure on channels UPDATE (e.g. a temporary BEFORE UPDATE trigger) during DeferredKind::Logout and WorkerEvent::StreamAuth/mark_profile_reauth, verifying that profiles.desired_state/observed_state rolls back cleanly when pause_profile_channels fails so a retry completes both DB and in-memory/wake cleanup.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC38D-03",
+      "title": "DeferredKind::WebLink lacks a WorkerOutcome::Panicked arm and reports local worker panics as non-retryable invalid_response",
+      "category": "functional_correctness",
+      "location": "src/service.rs:16762-16786 (resolve_deferred, DeferredKind::WebLink)",
+      "evidence": "In resolve_deferred, every other client-facing DeferredKind arm explicitly matches WorkerOutcome::Panicked (returning uncertain_outcome for mutating arms, reauth_required for read-only arms, or retryable service_unavailable for Logout). DeferredKind::WebLink (src/service.rs:16775-16785) matches only WorkerOutcome::WebLink(url) and WorkerOutcome::Failed(cause), so WorkerOutcome::Panicked (including an unreported reply synthesized at src/service.rs:16535-16546) falls through to _ => failure(request_id, invalid_remote_response()).",
+      "reproduction": "Invoke resolve_deferred with DeferredKind::WebLink and a WorkerReport whose outcome is WorkerOutcome::Panicked (status ReauthRequired). Observe that the returned error code is non-retryable invalid_response (\"The remote service returned an invalid response.\") instead of reauth_required or retryable service_unavailable.",
+      "root_cause": "Oversight when adding explicit WorkerOutcome::Panicked handling across DeferredKind arms in LC35D-05/LC36D-05/LC37D-01.",
+      "impact": "When the profile worker thread panics during a web_link request, callers receive a misleading non-retryable invalid_response error blaming the remote server rather than reauth_required (matching JoinPreview/Roster/Coordination/etc.) or retryable service_unavailable.",
+      "recommendation": "Add an explicit WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()) arm (consistent with other non-mutating/disposable-read arms after apply_worker_status_guarded marks the profile reauth_required on worker panic) in DeferredKind::WebLink.",
+      "tradeoffs": "None; aligns DeferredKind::WebLink with every other deferred arm in resolve_deferred.",
+      "verification": "Add DeferredKind::WebLink with WorkerOutcome::Panicked to the panic-handling unit test in src/service.rs and assert the expected error code instead of invalid_response.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All Cycle 37 and Cycle 36 fixes in src/service.rs:12919-22593 (LC37D-01, LC37D-02, LC37D-03, SC37-003, LC36-01/LC36D-01, LC36D-02, LC36D-04, LC36D-05, LC36D-06, SC36-003) are cleanly implemented with targeted, non-trivial regression tests that genuinely fail if reverted.",
+    "Sync retry scheduling cleanly preserves explicit Retry-After delays via schedule_retry inserting into SyncRuntime::more before retry_fetch checks !self.more.contains(channel_id), avoiding backoff clobbering on 429/503 responses.",
+    "Input validation across the 25+ IPC command handlers in lines 12919-22593 consistently enforces reject_fields, strict optional field typing (no silent type coercion), UUID parsing on route/body identifiers, and bounded array/string lengths.",
+    "Tombstone and retirement gating strictly preserves fail-closed replay semantics: inconclusive probes (404/4xx/5xx/panic/timeout/parse error) never prove a purge or complete retirement pass and always release single-flight inflight slots before retrying with backoff."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:12919-22593",
+      "depth": "full",
+      "note": "Read all 9,675 lines in full in contiguous chunks. Audited local policy status/runner, history retrieve/trim/cancel, job status, channel lifecycle/list, profile logout, queue resubmit, device label, claim/lease/effect commands, coordination/transition/duty/override commands, rename/assign/web-link/roster, background reconcile/status application, resolve_deferred (every DeferredKind arm), timeout/cutoff helpers, StoreCheck and profile transitions, staged send delivery, session/lease/effect/heartbeat background jobs, regression/retirement/tombstone/events/snapshot application, worker event draining, sync/purge/retirement/queue schedulers, wait_command, and attachment/request helpers. Lines 1-12918 and non-targeted test functions in 22594-37997 were outside this pass's assigned slice and read only selectively to follow calls or verify regression tests."
+    },
+    {
+      "module": "src/service.rs (followed calls & tests)",
+      "depth": "partial",
+      "note": "Read targeted sections outside 12919-22593 to trace callers/callees and verify regression tests: lines 380-415, 1010-1080, 1380-1500, 6495-6535, 6800-6825, 8185-8245, 8645-8675, 12660-12735, and regression tests at lines 37105-37997."
+    },
+    {
+      "module": "src/messages.rs (followed calls)",
+      "depth": "partial",
+      "note": "Read lines 1881-1925 (barrier_for), 1980-2180 (has_another_agent, hold_agent_drafts, give_up_agent, clear_membership_revoked, hold_draft_archived, mark_archived_in_transaction, hold_channel_drafts, hold_retired_in_transaction), and 2326-2370 (hold_profile_drafts, mark_membership_revoked)."
+    },
+    {
+      "module": "src/sync.rs (followed calls)",
+      "depth": "partial",
+      "note": "Read lines 455-520 (SyncRuntime send/hold_back/a_send_ended), 776-826 (schedule_retry, retry_fetch), 1115-1260 (apply_retirements), 2185-2230 (record_arrival/record_answer), and 2790-2875 (follow_up_target, purge_target)."
+    },
+    {
+      "module": "src/profiles.rs (followed calls)",
+      "depth": "partial",
+      "note": "Read lines 166-268 (upsert_signed_in, set_observed) and 448-487 (pause_profile_channels, resume_profile_channels)."
+    },
+    {
+      "module": "src/bindings.rs (followed calls)",
+      "depth": "partial",
+      "note": "Read lines 470-535 (detach), 955-1010 (set_observed_lifecycle), 1264-1357 (validate_session_context, membership_name), and 2118-2152 (running_remote_targets)."
+    },
+    {
+      "module": "src/snapshot.rs (followed calls)",
+      "depth": "partial",
+      "note": "Read lines 120-335 (CoordinationCache::fill, invalidate, invalidate_generation, note_transition, block)."
+    },
+    {
+      "module": "src/wake.rs (followed calls)",
+      "depth": "partial",
+      "note": "Read lines 560-605 (cancel_channel, cancel_profile), 970-1085 (WakeSupervisor::submit, busy, stop_closed, cancel), and 1484-1538 (request_wake)."
+    },
+    {
+      "module": "src/workers.rs (followed calls)",
+      "depth": "partial",
+      "note": "Read lines 2507-2556 (LifecycleAction, PurgeApprove, LifecycleStatus, JobStatus), 2850-2940 (fetch_events, fetch_snapshot, fetch_tombstone, fetch_retirements), and 3089-3122 (needs_a_sign_in, is_passing, remote_failure)."
+    },
+    {
+      "module": "src/retention.rs, src/attachments.rs, src/file_io.rs (followed calls)",
+      "depth": "partial",
+      "note": "Read retention::local_policy_due (src/retention.rs:1410-1454), attachments::cache_file/cache_temp_file (src/attachments.rs:22-43, 324-376), and FilePool::remove (src/file_io.rs:752-776)."
+    },
+    {
+      "module": "LC37D-01",
+      "depth": "full",
+      "note": "Verified fixed (with duplicate SC37-001): DeferredKind::Create (src/service.rs:16639) returns ErrorBody::uncertain_outcome() on WorkerOutcome::Panicked, while read-only DeferredKind::JoinPreview (src/service.rs:16676) returns ErrorBody::reauth_required(). Regression test remaining_mutating_deferred_arms_return_uncertain_outcome_on_worker_panic (src/service.rs:37621-37695) asserts both and would fail if reverted."
+    },
+    {
+      "module": "LC37D-02",
+      "depth": "full",
+      "note": "Verified fixed: DeferredKind::TransitionApply leave (src/service.rs:18684-18718) propagates messages::has_another_agent errors, hold_agent_drafts demotes the departing agent to remote_peer (src/messages.rs:2017), and when member == true cancels agent-scoped wakes/launchers via wake::bindings_of_agent + wake::cancel_binding + supervisor.cancel. Regression test multi_agent_transition_leave_cancels_departing_agent_wakes_and_invalidates_cache (src/service.rs:37871-37995) asserts wake cancellation and would fail if reverted."
+    },
+    {
+      "module": "LC37D-03",
+      "depth": "full",
+      "note": "Verified fixed: history_policy_status_command (src/service.rs:12960-12964), history_cancel_command (src/service.rs:13778-13792), job_status_command (src/service.rs:13844-13858), and transition_command (src/service.rs:15231-15235) strictly reject non-string non-null profile/event_id values with invalid_request. Audited all remaining value.get/fields.get calls in 12919-22593; no additional silent coercion found. Regression test optional_profile_and_event_id_reject_non_string_values (src/service.rs:37750-37817) tests all four handlers and would fail if reverted."
+    },
+    {
+      "module": "SC37-003",
+      "depth": "full",
+      "note": "Verified fixed: CoordinationCache::note_transition (src/snapshot.rs:235-275) preserves last_transition (inserting placeholder when absent) and sets invalidated = true; CoordinatorTransition (src/service.rs:17951), AccountLeave (src/service.rs:18060), DutyCreate (src/service.rs:18806), and CoordinatorOverride (src/service.rs:18850) call coordination.invalidate(&channel_id); TransitionApply (src/service.rs:18730) calls coordination.note_transition. Regression test multi_agent_transition_leave_cancels_departing_agent_wakes_and_invalidates_cache asserts cache staleness after TransitionApply and CoordinatorTransition."
+    },
+    {
+      "module": "LC36-01",
+      "depth": "full",
+      "note": "Verified fixed (with duplicate LC36D-01) in this slice: collect_purge_checks (src/service.rs:21503-21531) runs before profile/channel mutation in both set_profile_connected (src/service.rs:19471-19521) and reopen_profile (src/service.rs:19339-19378), and apply_purge_checks runs afterwards. Regression test set_profile_connected_keeps_offline_status_when_purge_check_read_fails (src/service.rs:37290-37340) asserts offline status is preserved on read failure."
+    },
+    {
+      "module": "LC36D-02",
+      "depth": "full",
+      "note": "Verified fixed (with duplicate SC36-001): background_retirement_checks (src/service.rs:21693) uses sync::follow_up_target, allowing stopped mid-snapshot/mid-catch-up channels to drain retirement feeds. Regression test background_retirement_checks_drains_stopped_mid_snapshot_channel (src/service.rs:37428-37477) asserts job submission."
+    },
+    {
+      "module": "LC36D-04",
+      "depth": "full",
+      "note": "Verified fixed: stop_departed_channel (src/service.rs:21551-21579) cancels channel wakes/launchers, demotes remote_self to remote_peer, sets desired_state='stopped', and marks purge held; invoked from AccountLeave (src/service.rs:18059) and last-agent TransitionApply leave (src/service.rs:18700). Regression test account_leave_stops_channel_clears_remote_self_and_cancels_wakes (src/service.rs:37479-37530) verifies it."
+    },
+    {
+      "module": "LC36D-05",
+      "depth": "full",
+      "note": "Verified fixed (with LC35D-05 and LC37D-01 follow-up): all server-mutating DeferredKind arms in resolve_deferred return uncertain_outcome (with operation_id for all arms in operation_of including Rename/Assign and Publish) on WorkerOutcome::Panicked. Note: read/disposable DeferredKind::WebLink still lacks a Panicked arm and falls through to invalid_remote_response (reported separately as LC38D-03)."
+    },
+    {
+      "module": "LC36D-06",
+      "depth": "full",
+      "note": "Verified fixed: DeferredKind::Sync (src/service.rs:19077-19088) evaluates ready first, then failed (retry_fetch) before hinted (continue_with), preserving exponential backoff when a hint arrives during a failing fetch. Regression test failed_sync_fetch_with_hint_keeps_exponential_backoff (src/service.rs:37532-37571) verifies it."
+    },
+    {
+      "module": "LC-005",
+      "depth": "full",
+      "note": "Verified fixed: remote_timeout (src/service.rs:19175-19220) and give_up/settle_unanswered handle DeferredKind::Publish timeout by marking outbox uncertain, scheduling reconcile_due, and returning uncertain_outcome with operation_id."
+    },
+    {
+      "module": "LC-008",
+      "depth": "full",
+      "note": "Verified fixed: DeferredKind::Roster (src/service.rs:16808-16820) passes local_channel_id to bindings::binding_count rather than remote channel_id."
+    },
+    {
+      "module": "SYNC-014",
+      "depth": "full",
+      "note": "Verified fixed: DeferredKind::Tombstone (src/service.rs:18881-18915) and DeferredKind::Retirements (src/service.rs:18936-18976) release single-flight inflight state before matching outcome and schedule 30-second backoff retries on parse/protocol errors as well as Failed/Panicked."
+    },
+    {
+      "module": "SC36-003",
+      "depth": "full",
+      "note": "Verified fixed in this slice: background_reconcile (src/service.rs:16204-16237) skips empty incremental submits when replay.is_empty(), and apply_worker_status (src/service.rs:16276-16278) returns Ok(()) immediately on WorkerStatus::Unchanged."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code audit of /private/tmp/claude-501/s/619143845653/scratchpad/neon/src/service.rs lines 12919-22593 in full, plus targeted cross-module call tracing and regression test inspection.",
+    "Automated read-only Python searches verifying all value.get/fields.get input parsing sites, files.remove sites, hold_after_revocation/hold_profile_drafts callers, and exact line numbers.",
+    "JSON syntax and schema validation of the report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json via python3."
+  ],
+  "limitations": [
+    "Read-only audit pass: did not compile Postquay, run cargo test / clippy, run live daemons or servers, inspect git history, or measure runtime performance.",
+    "Scope limited to lines 12919-22593 of src/service.rs and direct callees/callers and regression tests; other files and lines 1-12918 of src/service.rs are covered by sibling specialist passes."
+  ],
+  "release_blockers": []
+}

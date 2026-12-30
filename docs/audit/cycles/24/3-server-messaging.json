@@ -1,0 +1,449 @@
+{
+ "summary": "No finding in this pass. The code of every earlier fix listed under coverage is present and removes the stated cause. The fix of 3SM22-01, still pending review, is correct and its test can fail. The fresh review of the writer, events, claims, coordination, transitions, uploads, live hints and shutdown found no defect that could be proven. This is a result of reading only: nothing was built or run, and the gaps are listed under coverage and limitations.",
+ "findings": [],
+ "strengths": [
+  "Every mutation runs in one immediate transaction on a single writer with a bounded queue, and checks membership, device and channel state inside that transaction.",
+  "Receipts and event attribution are immutable, so retries and later reassignments do not change who sent what.",
+  "Hints carry no content, and a reader that falls behind reloads from durable state.",
+  "Upload steps hold their lock until the writer has answered, also when the HTTP request was dropped."
+ ],
+ "coverage": [
+  {
+   "module": "src/server/messages.rs",
+   "depth": "partial",
+   "note": "Product code read in full. Of the tests, only the reassignment and receipt ones were read."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "Product code read in full; tests not reviewed."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "Product code read in full; tests not reviewed."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "Product code read in full; tests not reviewed."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "partial",
+   "note": "Product code read in full; two of its regression tests read."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "partial",
+   "note": "Product code read in full; tests only checked to exist."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "partial",
+   "note": "Product code read except lines 60-326 (types and constants); two regression tests read."
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "partial",
+   "note": "Read to about line 200."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "partial",
+   "note": "Product code read in full; two regression tests read."
+  },
+  {
+   "module": "src/server/routes/uploads.rs",
+   "depth": "partial",
+   "note": "Product code read in full; three regression tests read, one of them only in part."
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "Product code read in full; tests not reviewed."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "partial",
+   "note": "Product code read in full; tests only checked to exist."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Writer, readers, queue and dispatch read; tests not reviewed."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "partial",
+   "note": "Product code read in full; the index check test read."
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "001, 006 to 010 and 018 read; 005 in part; for the others only the index list."
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "Product code read in full."
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "Product code read in full."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "partial",
+   "note": "The departure transaction read (lines 1-467)."
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "partial",
+   "note": "Archive read in full and restore up to its audit record; the rest not read."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "Shared state, startup, maintenance loop and shutdown read."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Only the membership guards and can_take_work."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "Only the live feed."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "skimmed",
+   "note": "Module comment, limits and time limits only."
+  },
+  {
+   "module": "src/server/routes/sessions.rs",
+   "depth": "partial",
+   "note": "Handlers read; body parsing not read."
+  },
+  {
+   "module": "src/server/routes/transitions.rs",
+   "depth": "skimmed",
+   "note": "Accepted fields and handler outline only."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "partial",
+   "note": "Product code read in full; tests not reviewed."
+  },
+  {
+   "module": "src/server/retention.rs, src/server/purge.rs",
+   "depth": "not_read",
+   "note": "Outside this area; only their calls from the writer and startup were seen."
+  },
+  {
+   "module": "3SM22-01",
+   "depth": "full",
+   "note": "Read in the current code: the receipt query matches the account in the immutable event attribution and falls back to the agent's account only without an event; organisation, channel and agent still restrict it. The test asks as the old and the new holder after a reassignment. By reading, both assertions would fail with a match on the agent's current account."
+  },
+  {
+   "module": "3SM22-02",
+   "depth": "partial",
+   "note": "Read in the current code: the coordination view keeps the entry the caller asked for within the size limit. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM21-01",
+   "depth": "partial",
+   "note": "Read in the current code: rename and assignment publish a membership hint. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM20-02",
+   "depth": "full",
+   "note": "Read in the current code: rename and assignment events make the client's coordination view old. The test checks the event kinds directly."
+  },
+  {
+   "module": "3SM19-01",
+   "depth": "full",
+   "note": "Read in the current code: member and account departures make the client's coordination view old. The test checks the event kinds directly."
+  },
+  {
+   "module": "3SM20-01",
+   "depth": "partial",
+   "note": "Read in the current code: proposals waiting for the caller come first and an expired one stays listed for a day. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM18-02",
+   "depth": "partial",
+   "note": "Read in the current code: all former holders are notified on commit and on expiry. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "full",
+   "note": "Read in the current code: a departure separates items that still need checking from the others. The test covers one item of each kind and checks both."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "partial",
+   "note": "Read in the current code: the same effect ID with another lease or reference is refused. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "partial",
+   "note": "Read in the current code: the two indexes are in schema 018. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "ARCH4-003",
+   "depth": "partial",
+   "note": "Read in the current code: the indexes are in schema 018. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "full",
+   "note": "Read in the current code: a download whose reader stands still ends after four waits of 30 seconds or when access is lost. The test covers lost access, the limit and a slow reader."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "full",
+   "note": "Read in the current code: chunk writes are flushed before the sync, so a late write error is reported. The test uses a file that refuses the write."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "full",
+   "note": "Read in the current code: the indexes of schema 018 are in the checked list. The test drops every index in turn."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "full",
+   "note": "Read in the current code: the index is in the checked list. The test of 3SM10-02 covers it."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "partial",
+   "note": "Read in the current code: the end of the writer thread wakes the server, which then exits with an error. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "partial",
+   "note": "Read in the current code: a proposal can be closed after an item lost its holder. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "partial",
+   "note": "Read in the current code: items are put in one order before they are compared. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "full",
+   "note": "Read in the current code: the upload lock moves into the task that waits for the writer. The test drops the request while the write is pending."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "partial",
+   "note": "Read in the current code: asking back follows the current holder. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "partial",
+   "note": "Read in the current code: lists and event chunks end at 500 with counts beside them. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "partial",
+   "note": "Read in the current code: a cut roster says so. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "partial",
+   "note": "Read in the current code: the cursor addition saturates. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "partial",
+   "note": "Read in the current code: returned work is open to every active member except its requester. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "partial",
+   "note": "Read in the current code: an abandoned effect is promoted and shown before anything else settles it. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "partial",
+   "note": "Read in the current code: one check refuses actions of a silent session. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "partial",
+   "note": "Read in the current code: there is one hint queue per organisation, and the web feed checks the session after falling behind. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "partial",
+   "note": "Read in the current code: chunk, complete, cancel and discard require an open channel. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "partial",
+   "note": "Read in the current code: receipt keys are made from the operation ID. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "partial",
+   "note": "Read in the current code: a rename of an agent that left is refused. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "full",
+   "note": "Read in the current code: the view and the effect resolution cover every agent of the account. The test for resolution uses an account with two agents; the one for the view was only checked to exist."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "partial",
+   "note": "Read in the current code: archive ends sessions and claims in its own transaction, and session calls need an open channel. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "partial",
+   "note": "Read in the current code: a silent session is ended and replaced. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "partial",
+   "note": "Read in the current code: agent and account departures refuse unsettled effects that the agent recorded. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "partial",
+   "note": "Read in the current code: events name at most 500 items each. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "partial",
+   "note": "Read in the current code: same key derivation as 3SM3-01. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "partial",
+   "note": "Read in the current code: completion rechecks channel and membership in the committing transaction. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "partial",
+   "note": "Read in the current code: the upload state is read again under the lock. The list says that the race has no test. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "full",
+   "note": "Read in the current code: every way to close a session ends its claims and keeps effects as uncertain. The start of the test was read: it covers session end, reassignment, device revocation and a disabled member."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "partial",
+   "note": "Read in the current code: receipts that would be too large point to events and are rebuilt on replay. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "partial",
+   "note": "Read in the current code: background tasks stop first, sockets get a restart code, then the writer stops. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "partial",
+   "note": "Read in the current code: an early completion is refused and keeps the bytes. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "Read in the current code: receipts are looked up by operation ID, account and optional scope. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "partial",
+   "note": "Read in the current code: attribution names the sending agent of the session. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "partial",
+   "note": "Read in the current code: claims and effects are checked across the thread. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "PQ-044",
+   "depth": "partial",
+   "note": "Read in the current code: a change without effect still writes its receipt. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "partial",
+   "note": "Read in the current code: archive and restore both close open proposals and consume previews. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "partial",
+   "note": "Read in the current code: an approval counts only while the approving account still holds the agent. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "PQ-047",
+   "depth": "partial",
+   "note": "Read in the current code: a new holder must be able to answer the work. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "PQ-048",
+   "depth": "partial",
+   "note": "Read in the current code: a departure works whatever the number of held items. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "PQ-049",
+   "depth": "partial",
+   "note": "Read in the current code: the view is limited and counts what it leaves out. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "partial",
+   "note": "Read in the current code: delivery is recorded only for notices that the page contains. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "partial",
+   "note": "Read in the current code: a page fails when its attachments cannot be read. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "full",
+   "note": "Read in the current code: the sweep checks the upload again under its lock before it deletes the stage file. The test sends the same file again between plan and deletion."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "full",
+   "note": "Read in the current code: files without a record are removed after the grace period. The test covers a recorded, an old, a recent and a foreign file."
+  },
+  {
+   "module": "PQ-054",
+   "depth": "partial",
+   "note": "Read in the current code: a socket send has a 10 second limit. Its regression test, where the list names one, was only checked to exist."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "partial",
+   "note": "Read in the current code: a server fault closes the socket without asking for a new sign-in. Its regression test, where the list names one, was only checked to exist."
+  }
+ ],
+ "checks_run": [
+  "Read the product code named under coverage with shell commands (cat, sed, grep, awk).",
+  "Searched src and tests for the regression tests named in the findings list for this area: each name searched for exists.",
+  "Read these tests closely enough to judge whether they can fail: those named in the coverage notes.",
+  "Followed a possible finding, that a new proposal or duty sends no hint, to docs/system.md: the coordination view is documented to count as stale after 30 seconds, so it is not reported.",
+  "Parsed this report as JSON."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires. Races, timing, crash recovery and load were judged by reading only.",
+  "Most regression tests were only checked to exist; whether they fail without their fix was not established for those.",
+  "Test results in evidence.md are the implementer's and were not repeated.",
+  "Earlier findings of the area that have no entry under coverage (among them 3SM2-05, 3SM2-08, 3SM3-08, 3SM5-02, 3SM5-04, 3SM6-01, 3SM6-04, 3SM7-01, 3SM7-03, 3SM8-01 to 3SM9-01, 3SM13-01, 3SM15-02, 3SM16-01, 3SM18-01, PQ-009, PQ-010, PQ-028, PQ-056) were not verified individually.",
+  "Growth over time of mutation receipts, previews and notice receipts was not measured or settled.",
+  "changes.diff, baseline.md and coverage.md were not reviewed, apart from one text search in changes.diff.",
+  "Departure from the brief: while this report was written, an empty scratch file (/tmp/.unused) was created by mistake and removed at once. Two long command outputs were also saved by the tool harness under the home directory; those files were not opened."
+ ],
+ "release_blockers": []
+}

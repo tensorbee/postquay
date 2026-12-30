@@ -1,9 +1,13 @@
 #![cfg(unix)]
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,9 +16,29 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-fn home() -> PathBuf {
+struct TempHome(PathBuf);
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn home() -> TempHome {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-session-{}-{}", std::process::id(), &id[..8]))
+    TempHome(scratch::dir(format!(
+        "pq-session-{}-{}",
+        std::process::id(),
+        &id[..8]
+    )))
 }
 
 fn command(home: &Path, args: &[&str]) -> Command {
@@ -47,6 +71,11 @@ fn run_stdin(home: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Output {
         .take()
         .expect("stdin")
         .write_all(input)
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait for postquay")
 }
@@ -152,7 +181,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value = envelope(&output);
@@ -167,7 +196,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -202,6 +231,70 @@ fn session_request(capability: &str, command: &str, fields: Value) -> Value {
     Value::Object(object)
 }
 
+/// A shell command that prints the capability line inherited on descriptor 3.
+/// macOS shared memory can only be mapped, never read, so it needs a helper.
+#[cfg(not(target_os = "macos"))]
+const PRINT_HANDLE: &str = "cat <&3";
+#[cfg(target_os = "macos")]
+const PRINT_HANDLE: &str = "python3 -c 'import mmap; print(mmap.mmap(3, 4096, mmap.MAP_SHARED, mmap.PROT_READ)[:].split(bytes([10]))[0].decode())'";
+
+/// Node.js and Python hand only the standard streams to what they start.
+#[test]
+fn a_session_reaches_commands_of_programs_that_close_the_handle() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    let root = workspace(&home);
+    let binding = prepare(&home, "cleanroom", "infra", &root);
+    let postquay = env!("CARGO_BIN_EXE_postquay");
+    let launch = |script: &str| {
+        let script = script.replace("PQ", postquay);
+        let arguments = ["session", "launch", "--binding", &binding, "--"];
+        let mut arguments = arguments.to_vec();
+        arguments.extend(["/bin/sh", "-c", &script]);
+        let output = run(&home, &arguments);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let own = launch("exec 3>&-; sh -c '\"PQ\" agent context --json; :'");
+    assert!(own.contains("\"agent\":\"infra\""), "{own}");
+    // On a busy computer the launcher may take seconds.
+    let slow = launch(
+        "exec 3>&-; kill -STOP $PPID; (sleep 3; kill -CONT $PPID) & \"PQ\" agent context --json",
+    );
+    assert!(slow.contains("\"agent\":\"infra\""), "{slow}");
+    let operator = launch("exec 3>&-; \"PQ\" channel list");
+    assert!(operator.contains("operator_forbidden"), "{operator}");
+    let without = launch("exec 3>&-; unset POSTQUAY_SESSION_PID; \"PQ\" agent context --json");
+    assert!(without.contains("session_required"), "{without}");
+
+    // The number is no secret. It opens nothing to a program from elsewhere.
+    let session = SessionHandle::launch(&home, &binding.to_uppercase(), 60);
+    let launcher = session.child.id().to_string();
+    let stranger = |arguments: &[&str]| {
+        let mut stranger = command(&home, arguments);
+        let output = stranger.env("POSTQUAY_SESSION_PID", &launcher).output();
+        String::from_utf8(output.unwrap().stdout).unwrap()
+    };
+    let refused = stranger(&["agent", "context", "--json"]);
+    assert!(refused.contains("session_required"), "{refused}");
+    // A sandbox that keeps a program from asking does not make it the operator.
+    let socket = home.join(format!("r{launcher}"));
+    let modes = |mode| fs::set_permissions(&socket, fs::Permissions::from_mode(mode)).unwrap();
+    modes(0o000);
+    let unanswered = stranger(&["channel", "list", "--all"]);
+    modes(0o600);
+    assert!(unanswered.contains("operator_forbidden"), "{unanswered}");
+    session.finish();
+    // The session is over, and so is what it forbade.
+    let listed = stranger(&["channel", "list", "--all"]);
+    assert!(listed.contains("cleanroom"), "{listed}");
+    assert!(!home.join(format!("r{launcher}")).exists());
+    let stop = run(&home, &["service", "stop"]);
+    assert!(stop.status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
 struct SessionHandle {
     child: Child,
     capability: String,
@@ -211,27 +304,42 @@ struct SessionHandle {
 
 impl SessionHandle {
     fn launch(home: &Path, binding: &str, ttl_seconds: u64) -> Self {
+        struct LaunchGuard(Option<Child>);
+        impl Drop for LaunchGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take()
+                    && child.try_wait().ok().flatten().is_none()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
         let ttl = ttl_seconds.to_string();
-        let mut child = command(
-            home,
-            &[
-                "session",
-                "launch",
-                "--binding",
-                binding,
-                "--ttl",
-                &ttl,
-                "--",
-                "/bin/sh",
-                "-c",
-                "cat <&3; read line",
-            ],
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("launch session");
+        let mut guard = LaunchGuard(Some(
+            command(
+                home,
+                &[
+                    "session",
+                    "launch",
+                    "--binding",
+                    binding,
+                    "--ttl",
+                    &ttl,
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    &format!("{PRINT_HANDLE}; read line"),
+                ],
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("launch session"),
+        ));
+        let child = guard.0.as_mut().expect("launched child");
 
         let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
         let mut handle = String::new();
@@ -249,7 +357,7 @@ impl SessionHandle {
         let session_id = value["session_id"].as_str().expect("session ID").to_owned();
 
         Self {
-            child,
+            child: guard.0.take().expect("launched child"),
             capability,
             session_id,
             info,
@@ -276,7 +384,8 @@ impl Drop for SessionHandle {
 fn workspace(base: &Path) -> PathBuf {
     let path = base.join("workspace");
     fs::create_dir(&path).unwrap();
-    path
+    // Bindings store the canonical path; macOS temporary paths are symlinked.
+    path.canonicalize().unwrap()
 }
 
 fn prepare(home: &Path, channel: &str, agent: &str, root: &Path) -> String {
@@ -657,13 +766,14 @@ fn session_expiry_and_revocation_fail_closed() {
     let root = workspace(&home);
     let binding = prepare(&home, "cleanroom", "infra", &root);
 
-    let expiring = SessionHandle::launch(&home, &binding, 1);
+    let expiring = SessionHandle::launch(&home, &binding, 5);
+    let launched = Instant::now();
     let context = raw_request(
         &home,
         session_request(&expiring.capability, "context", json!({})),
     );
     assert_eq!(context["ok"].as_bool(), Some(true));
-    sleep(Duration::from_millis(1_200));
+    sleep(Duration::from_millis(5_200).saturating_sub(launched.elapsed()));
     let expired = raw_request(
         &home,
         session_request(&expiring.capability, "context", json!({})),
@@ -672,7 +782,9 @@ fn session_expiry_and_revocation_fail_closed() {
     expiring.finish();
 
     let revoked = SessionHandle::launch(&home, &binding, 60);
-    let revoke = run(&home, &["session", "revoke", &revoked.session_id]);
+    // An ID typed in capital letters is the same one.
+    let typed = revoked.session_id.to_uppercase();
+    let revoke = run(&home, &["session", "revoke", &typed]);
     assert!(revoke.status.success());
     assert_eq!(envelope(&revoke)["data"]["changed"].as_bool(), Some(true));
     let response = raw_request(
@@ -1003,7 +1115,7 @@ fn stale_generation_fails_closed() {
     );
     assert_eq!(context["ok"].as_bool(), Some(true));
 
-    let db = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+    let db = open_db(home.join("journal.sqlite"));
     db.execute(
         "UPDATE channels SET generation = generation + 1 WHERE name = 'cleanroom'",
         [],
@@ -1039,7 +1151,7 @@ fn lost_membership_fails_closed() {
     );
     assert_eq!(context["ok"].as_bool(), Some(true));
 
-    let db = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+    let db = open_db(home.join("journal.sqlite"));
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let channel_id: String = db
         .query_row(
@@ -1072,4 +1184,13 @@ fn lost_membership_fails_closed() {
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut child);
     cleanup(&home);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

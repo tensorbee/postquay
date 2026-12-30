@@ -25,7 +25,9 @@
 //! the legacy share attachment, ingest dedup map and publish queue (F-054);
 //! schema 18 adds the idempotent legacy history import batches and provenance
 //! records (F-055); schema 19 adds the cutover state machine and its
-//! content-free quarantine (F-056).
+//! content-free quarantine (F-056); schema 20 indexes the event that published
+//! each message (PQ-021); schema 21 tracks the draining of a stopped channel;
+//! schema 22 indexes the leases and effects that are still open.
 //! Unknown future versions, nonempty unversioned databases and incomplete
 //! journals are refused before any migration runs. Each migration is one
 //! transaction, so a failure leaves the previous version intact.
@@ -34,7 +36,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 22;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -56,6 +58,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (17, include_str!("schema_017.sql")),
     (18, include_str!("schema_018.sql")),
     (19, include_str!("schema_019.sql")),
+    (20, include_str!("schema_020.sql")),
+    (21, include_str!("schema_021.sql")),
+    (22, include_str!("schema_022.sql")),
 ];
 
 #[derive(Debug)]
@@ -514,6 +519,24 @@ const V19_QUARANTINE_COLUMNS: &[&str] = &[
 ];
 const V19_INDEXES: &[&str] = &["legacy_cutover_one_open"];
 
+const V20_OUTBOX_COLUMNS: &[&str] = &["may_have_arrived"];
+const V20_SHARE_COLUMNS: &[&str] = &["share_channel_id"];
+const V22_INDEXES: &[&str] = &[
+    "claim_leases_active",
+    "claim_effects_open_by_lease",
+    "claim_effects_uncertain",
+];
+const V20_INDEXES: &[&str] = &[
+    "events_by_message",
+    "messages_by_sender",
+    "outbox_by_operation",
+];
+const V20_TRIGGERS: &[&str] = &[
+    "message_after_its_event",
+    "event_after_its_message",
+    "event_leaves_its_message",
+];
+
 fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version < 0 {
         return Err(JournalError::InvalidSchema { found: version });
@@ -785,6 +808,44 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             V19_QUARANTINE_COLUMNS,
         )?);
         for index in V19_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(*index);
+            }
+        }
+    }
+    if version >= 20 {
+        missing.extend(missing_columns(
+            connection,
+            "messages",
+            &["event_sequence"],
+        )?);
+        missing.extend(missing_columns(connection, "outbox", V20_OUTBOX_COLUMNS)?);
+        for table in ["held_drafts", "sync_quarantine"] {
+            missing.extend(missing_columns(connection, table, V20_OUTBOX_COLUMNS)?);
+        }
+        for table in ["legacy_ingest", "legacy_publish"] {
+            missing.extend(missing_columns(connection, table, V20_SHARE_COLUMNS)?);
+        }
+        for index in V20_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(*index);
+            }
+        }
+        for trigger in V20_TRIGGERS {
+            if !object_exists(connection, "trigger", trigger)? {
+                missing.push(*trigger);
+            }
+        }
+    }
+    if version >= 21 {
+        missing.extend(missing_columns(
+            connection,
+            "sync_cursors",
+            &["drain_pending"],
+        )?);
+    }
+    if version >= 22 {
+        for index in V22_INDEXES {
             if !object_exists(connection, "index", index)? {
                 missing.push(*index);
             }
@@ -1619,19 +1680,19 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_twenty_journal() {
+    fn refuses_a_version_twenty_three_journal() {
         let path = temp_path();
         {
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 20).unwrap();
+            connection.pragma_update(None, "user_version", 23).unwrap();
         }
         let error = match Journal::open(&path) {
-            Ok(_) => panic!("schema 20 must be refused"),
+            Ok(_) => panic!("schema 23 must be refused"),
             Err(error) => error,
         };
         match error {
             JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 20);
+                assert_eq!(found, 23);
                 assert_eq!(supported, SCHEMA_VERSION);
             }
             other => panic!("unexpected error: {other}"),
@@ -1883,6 +1944,164 @@ mod tests {
             let journal = Journal::open(&path).expect("reopen");
             assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
         }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn upgrades_nineteen_to_twenty_and_keeps_the_messages() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..19] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            connection
+                .execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     INSERT INTO messages (channel_id, message_id, thread_id, sender_agent_id,
+                                           recipient_agent_id, kind, created_at)
+                     VALUES ('c', '22222222-2222-4222-8222-222222222222',
+                             '22222222-2222-4222-8222-222222222222', 'a', 'b', 'question', 'now');
+                     INSERT INTO events (channel_id, sequence, event_id, kind, generation,
+                                         created_at, payload)
+                     VALUES ('c', 7, '11111111-1111-4111-8111-111111111111',
+                             'message_published', 1, '2026-01-01T00:00:00Z',
+                             '{\"message_id\":\"22222222-2222-4222-8222-222222222222\"}');
+                     INSERT INTO messages (channel_id, message_id, thread_id, sender_agent_id,
+                                           kind, created_at, evicted_at)
+                     VALUES ('gone', '55555555-5555-4555-8555-555555555555',
+                             '55555555-5555-4555-8555-555555555555', 'a', 'status', 'now', 'now');
+                     INSERT INTO legacy_attachments (channel_id, share_root, role, role_map_json,
+                         legacy_channel_id, protocol_version, state, attached_at, updated_at)
+                     VALUES ('c', '/synthetic', 'OWNER', '{}',
+                             '66666666-6666-4666-8666-666666666666', 1, 'idle', '2026-02', 'now');
+                     INSERT INTO legacy_ingest (channel_id, legacy_message_id, message_id,
+                                                sender_role, ingested_at)
+                     VALUES ('c', '77777777-7777-4777-8777-777777777777',
+                             '77777777-7777-4777-8777-777777777777', 'OWNER', '2026-01'),
+                            ('c', '88888888-8888-4888-8888-888888888888',
+                             '88888888-8888-4888-8888-888888888888', 'OWNER', '2026-03');
+                     INSERT INTO messages (channel_id, message_id, thread_id, sender_agent_id,
+                                           kind, created_at)
+                     VALUES ('old', '77777777-7777-4777-8777-777777777777',
+                             '77777777-7777-4777-8777-777777777777', 'a', 'status', 'now'),
+                            ('old', '88888888-8888-4888-8888-888888888888',
+                             '88888888-8888-4888-8888-888888888888', 'b', 'status', 'now');
+                     INSERT INTO legacy_attachments (channel_id, share_root, role, role_map_json,
+                         legacy_channel_id, protocol_version, state, attached_at, updated_at)
+                     VALUES ('old', '/synthetic', 'OWNER', '{\"OWNER\":\"one\",\"INFRA\":\"two\"}',
+                             '66666666-6666-4666-8666-666666666666', 1, 'idle', '2026-02', 'now');
+                     INSERT INTO memberships (channel_id, agent_id, display_name, joined_at)
+                     VALUES ('old', 'a', 'one', 'now'), ('old', 'b', 'two', 'now');
+                     INSERT INTO legacy_publish (channel_id, message_id, state, attempts,
+                                                 created_at, updated_at)
+                     SELECT channel_id, message_id, 'pending', 0, 'now', 'now'
+                     FROM messages WHERE channel_id = 'old';
+                     PRAGMA ignore_check_constraints = ON;
+                     INSERT INTO channels (channel_id, generation, name, desired_state,
+                         observed_state, policy_revision, created_at, updated_at)
+                     VALUES ('c', 1, 'c', 'stopped', 'stopped', 0, 'now', 'now');
+                     INSERT INTO held_drafts (channel_id, sender_agent_id, operation_id,
+                         message_id, generation, digest, payload, reason, held_at)
+                     VALUES ('c', 'a', 'b0000000-0000-4000-8000-000000000000',
+                             'b0000000-0000-4000-8000-000000000000', 1, 'd', '{}',
+                             'grant_revoked', 'now'),
+                            ('c', 'a', 'a0000000-0000-4000-8000-000000000000',
+                             'a0000000-0000-4000-8000-000000000000', 1, 'd', '{}',
+                             'grant_revoked', 'now');",
+                )
+                .unwrap();
+            for (channel, message, state) in [
+                ("c", "22222222-2222-4222-8222-222222222222", "accepted"),
+                ("c", "33333333-3333-4333-8333-333333333333", "queued"),
+                ("c", "44444444-4444-4444-8444-444444444444", "failed"),
+                ("gone", "55555555-5555-4555-8555-555555555555", "accepted"),
+            ] {
+                connection
+                    .execute(
+                        "INSERT INTO outbox
+                         (channel_id, sender_agent_id, operation_id, message_id, generation,
+                          digest, staged_files, state, created_at, updated_at)
+                         VALUES (?1, 'a', ?2, ?2, 1, 'd', '[1]', ?3, 'now', 'now')",
+                        rusqlite::params![channel, message, state],
+                    )
+                    .unwrap();
+            }
+        }
+        let journal = Journal::open(&path).expect("upgrade");
+        assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
+        let connection = journal.connection();
+        let from_now: String = connection
+            .query_row(
+                "SELECT group_concat(substr(message_id, 1, 1)) FROM legacy_ingest
+                 WHERE share_channel_id IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(from_now, "8", "the other came before this share");
+        // What was set aside before stands before all that still waits.
+        let places: String = connection
+            .query_row(
+                "SELECT group_concat(substr(operation_id, 1, 1) || place) FROM
+                 (SELECT operation_id, rowid AS place FROM held_drafts
+                  UNION ALL SELECT operation_id, rowid FROM outbox ORDER BY place LIMIT 3)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(places, "b-2,a-1,21");
+        let to_publish: String = connection
+            .query_row(
+                "SELECT group_concat(substr(message_id, 1, 1)) FROM legacy_publish",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(to_publish, "7", "only the own role goes to the old share");
+        let named: String = connection
+            .query_row(
+                "SELECT group_concat(state) FROM
+                 (SELECT state FROM outbox WHERE staged_files <> '[]' ORDER BY state)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            named, "accepted,queued",
+            "the names of trimmed files are gone"
+        );
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF; DELETE FROM outbox;
+                 DELETE FROM messages WHERE channel_id IN ('gone', 'old');",
+            )
+            .unwrap();
+        let place = || -> Option<i64> {
+            let sql = "SELECT event_sequence FROM messages";
+            connection.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(place(), Some(7));
+        // The place follows the event, whichever of the two is written first.
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 CREATE TEMP TABLE kept AS SELECT * FROM events;
+                 DELETE FROM events;",
+            )
+            .unwrap();
+        assert_eq!(place(), None);
+        connection
+            .execute_batch(
+                "INSERT INTO events SELECT * FROM kept;
+                 CREATE TEMP TABLE message AS SELECT * FROM messages;
+                 UPDATE message SET event_sequence = NULL;
+                 DELETE FROM messages;
+                 INSERT INTO messages SELECT * FROM message;",
+            )
+            .unwrap();
+        assert_eq!(place(), Some(7));
+        drop(journal);
         cleanup(&path);
     }
 
@@ -2564,7 +2783,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_seven_held_drafts_accept_exactly_the_four_reasons() {
+    fn held_drafts_accept_exactly_the_documented_reasons() {
         let journal = Journal::open_in_memory().unwrap();
         let connection = journal.connection();
         let channel = uuid();
@@ -2586,6 +2805,9 @@ mod tests {
             "grant_revoked",
             "membership_revoked",
             "profile_logged_out",
+            "channel_detached",
+            "thread_retired",
+            "invalid_parent",
         ] {
             insert(reason).expect("documented reason");
         }
@@ -2594,7 +2816,7 @@ mod tests {
             "the CHECK rejects any other reason"
         );
         assert!(insert("").is_err());
-        assert_eq!(count(connection, "held_drafts"), 4);
+        assert_eq!(count(connection, "held_drafts"), 7);
     }
 
     #[test]

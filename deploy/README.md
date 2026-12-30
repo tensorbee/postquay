@@ -2,8 +2,8 @@
 
 This directory is the reproducible deployment package for one Linux Droplet.
 It is a set of reviewed templates and scripts; **nothing here provisions,
-starts, or contacts a paid host, a real domain, a certificate authority or an
-identity provider by itself.** The live pilot is run by an operator against a
+starts, or contacts a paid host, a real domain or a certificate authority by
+itself.** The live pilot is run by an operator against a
 host they have separately authorised, and the automated test suite never runs
 the pilot script (S5-O1).
 
@@ -13,7 +13,7 @@ the pilot script (S5-O1).
 |---|---|
 | `Caddyfile.template` | Automatic TLS, streaming reverse proxy, HSTS/no-store headers, JSON access logs without bodies, URIs or headers |
 | `postquay.service` | Hardened systemd unit for the unprivileged `postquay` user |
-| `server.toml.template` | Exact `[server]` and `[auth]` keys plus a commented `[[organisations]]` block; placeholders only |
+| `server.toml.template` | The exact `[server]` and `[auth]` keys, placeholders only. People are added with `postquay server setup` and the web app |
 | `provision.sh` | Idempotent provisioning: user, directories, binary, rendered config, unit, `--check-config`, then enable |
 | `pilot-check.sh` | Read-only operator checks for TLS, listeners, restart, WebSocket route and a restored host |
 | `firewall.nft` | Default-drop nftables policy; SSH only from the operator CIDR; 8787 loopback-only |
@@ -63,8 +63,6 @@ the sprint review, not a defect):
 - Caddy installed from the operator's package source, plus `nftables`.
 - A key-based SSH administration path and console recovery available before the
   firewall is applied.
-- A disposable identity provider or test tenant. Do not point the pilot at a
-  production identity provider until the operator approves it.
 
 ### 2. Provision
 
@@ -74,11 +72,6 @@ Copy this directory to the host, then run as root:
 deploy/provision.sh \
   --domain comms.example.invalid \
   --acme-email ops@example.invalid \
-  --issuer https://id.example.invalid \
-  --client-id postquay-client \
-  --org-id 11111111-1111-4111-8111-111111111111 \
-  --org-name Engineering \
-  --bootstrap-subject subject-alex \
   --admin-cidr 203.0.113.0/24 \
   --binary /root/postquay \
   --yes
@@ -92,12 +85,37 @@ service user. It enables `postquay.service` and `caddy` only after those checks
 pass. It never fetches a binary, never writes a secret and never applies the
 firewall.
 
+You can run it again, for example with a new binary or another `--admin-cidr`.
+Before you run it with a new binary, follow [Before an upgrade](rollback.md#before-an-upgrade).
+The new version may change the database when it starts, and the old version
+cannot read it after that. A backup is then the only way back.
+It then replaces the binary, the Caddyfile, the unit and the firewall file. It
+keeps `/etc/postquay/server.toml` with every setting in it, such as a legal
+hold, and stops if the address there is not the one of `--domain`. Only
+`--replace-config` writes that file again from the template; the file before
+stays next to it as `server.toml.previous`.
+
+Then set up the server. It asks for your organisation's name and your own, and
+prints the link that connects your first computer:
+
+```console
+runuser -u postquay -- postquay server setup
+```
+
+Every `postquay server` command runs as the `postquay` user in the same way.
+
 ### 3. DNS, TLS and firewall
 
 1. Confirm DNS resolves to the Droplet from an external network.
 2. Confirm Caddy obtained a certificate: `journalctl -u caddy -n 50`.
 3. Review `/etc/postquay/firewall.nft` and apply it:
-   `nft -f /etc/postquay/firewall.nft`.
+   `nft -f /etc/postquay/firewall.nft`. This lasts until the next reboot. Once
+   you have checked from a second session that SSH still works, keep it:
+
+   ```console
+   echo 'include "/etc/postquay/firewall.nft"' >> /etc/nftables.conf
+   systemctl enable nftables
+   ```
 4. Apply the DigitalOcean Cloud Firewall in the console: allow TCP 443 (and
    optional 80), restrict SSH to the operator CIDR, deny everything else.
 5. Keep console recovery available in case a wrong CIDR locks out SSH.
@@ -127,7 +145,8 @@ log.
 
 Use synthetic data only:
 
-1. Sign in from two workstations with a disposable identity provider.
+1. Invite two test people with `postquay server invite` and connect two
+   workstations with `postquay connect`.
 2. Create a channel and send a synthetic message.
 3. Upload and download a 150 MiB synthetic file; confirm the size and SHA-256.
 4. Drop the network during an upload and confirm the client resumes from the
@@ -148,12 +167,23 @@ Use synthetic data only:
    afterwards, so the plaintext staging never touches the off-host destination.
    A recorded failure removes its own partial set; a directory without
    `manifest.json` is incomplete, restore refuses it, and it may be deleted.
-   Copy the set to the replacement host, then on that host with its own
+   Export the deletion log too, after every purge, and copy it off-host:
+   `runuser -u postquay -- /usr/local/bin/postquay backup deletions --config /etc/postquay/server.toml --out /var/lib/postquay-backups/deletions.jsonl`
+   Copy the set and the log to the replacement host, then on that host with its own
    `/etc/postquay/server.toml` naming an absent or empty `data_dir`:
-   `runuser -u postquay -- /usr/local/bin/postquay backup restore --config /etc/postquay/server.toml --set /var/lib/postquay-backups/backup-...`
+   `postquay backup restore --config /etc/postquay/server.toml --set /var/lib/postquay-backups/backup-... --deletions /var/lib/postquay-backups/deletions.jsonl`
+   `chown -R postquay:postquay /var/lib/postquay`
+   Run the restore as root: it builds the new folder beside the old one, where
+   the service account may not write. `--deletions` names the log you exported
+   with `backup deletions`, so removed channels stay removed. Only if there is
+   no such log, use `--no-independent-deletions` instead; channels purged after
+   the backup then come back.
    The restore verifies every digest and the SQLite integrity, applies the
    exported revocations, ends sessions and expires interrupted uploads before
-   it renames the tree into place; it never binds. Start the unit and verify a
+   it renames the tree into place; it never binds. **People, computers, keys,
+   passwords and passkeys return as they were when the backup was made. List
+   those removed since then and remove them again before you let anybody else
+   reach the server.** Start the unit and verify a
    synthetic sign-in, the message and attachment digests, the refused revoked
    device and disabled membership, and the `recovery_ms` the command printed.
    Record the measured recovery time and the data gap. Sets are plaintext by
@@ -161,17 +191,19 @@ Use synthetic data only:
    `age` tool, and an encrypted set restores only with
    `--decrypt-with IDENTITY`. No key material belongs on the Droplet or in the
    repository.
-   **After a restore with a data gap, every existing device is ahead of the
-   restored server.** The restore keeps the snapshot's per-channel sequence
-   heads, but a device that synced after the backup has a cursor above the
-   restored head. New messages on the restored server reuse sequence numbers
-   the device has already passed, so its catch-up skips them and it silently
-   misses new messages. Until F-042 lands, fence the old instance, record the
-   restored per-channel heads from the restore report (`channel_heads`, IDs and
-   `head_seq` only), compare each device's cursor with them, and have every
-   device re-enrol with a fresh journal profile before it is used against the
-   restored server. Do not let an existing device continue syncing across the
-   gap.
+   **After a restore with a data gap, existing devices are ahead of the
+   restored server.** Each device notices this at its next contact, sets its
+   unsent work aside for its user to send again or discard (`postquay queue`)
+   and reads the channel again from the restored server.
+   **Every computer used after the backup must be connected again.** A running
+   service renews its sign-in about every 15 minutes, and the restored server
+   does not know the newer one. Everybody signs in to the web app and makes a
+   link under Computers; for somebody who cannot sign in, use
+   `postquay server reset NAME`. `postquay connect LINK` on the computer keeps
+   its unsent work. Script keys go on working. Plan time for this, and include
+   it in the drill. Before you start the restored server, stop the old one for good, and
+   keep the per-channel heads of the restore report (`channel_heads`, IDs and
+   `head_seq` only): they show how much is missing.
 9. Record TLS chain and expiry, private listeners, restart, WebSocket reconnect
    and restore results.
 
@@ -224,19 +256,23 @@ synthetic sign-in and a synthetic message. Never downgrade the schema in place.
 
 ## Security notes
 
-- The configuration file holds no secret. The OIDC client is public (PKCE) and
-  the server stores only hashes of its own opaque credentials.
-- Never pass a token, invitation code or key on the command line or in a URL.
+- The configuration file holds no secret. The server stores only
+  hashes of its links, keys and tokens.
+- An invite link works once and expires. Send it privately. Never pass a token or
+  script key on the command line; `postquay connect --key-stdin` reads it from
+  standard input.
 - The service writes only `/var/lib/postquay`; `/etc/postquay` is read-only to
   it. The unit runs unprivileged with `NoNewPrivileges`, `ProtectSystem=strict`,
   `ProtectHome` and `PrivateTmp`.
-- Caddy access logs delete the request URI and request headers; the server logs
+- Join links carry a one-time code in the path. With a different proxy or a CDN,
+  keep `/join/` addresses out of its logs too.
+- Caddy's access and error logs delete the request URI and request headers; the server logs
   only the method, matched route template, status and latency. File names never
   appear in URLs because routes use opaque IDs.
 - The diagnostic reads the database header without opening it, so it creates no
   lock, no WAL sidecar and no readiness line. Stop the service before relying on
   the reported schema version if the WAL has uncheckpointed migrations.
-- Automated tests never contact this host, a paid host, a real domain or a real
-  identity provider. The live pilot remains an external gap in the sprint
+- Automated tests never contact this host, a paid host or a real domain. The
+  live pilot remains an external gap in the sprint
   review until the operator records the `pilot-check.sh` output and the manual
   steps.

@@ -1,0 +1,111 @@
+{
+  "summary": "Independent read-only Round 41 audit of Pass 5 (operations and supply chain) across /tmp/pq-audit/neon found zero actionable code-level defects. Both Cycle 40 operations fixes (C40-OPS-001 and C40-OPS-002) and Cycle 40 schema-21 parity (ARCH40-001 / OPS-09) are verified complete in code and tests, along with all prior fixed-pending-review operations and supply-chain items (OPS-01 through OPS-12, BUILD-01, C37-OPS-003, C37-OPS-004, C38-OPS-001) and adjacent recent fixes (C37-OPS-001, C37-OPS-002, C39-OPS-001..003). End-to-end adversarial tracing of self-update and rollback crash recovery, backup/restore and upload sweep blob lifecycle, legacy share import/adapter/cutover, installer/uninstall, deployment templates/scripts, release signing/workflow pinning, and dependency manifests uncovered no remaining proven defects.",
+  "findings": [],
+  "strengths": [
+    "Self-update and rollback state machines (src/self_update.rs) enforce strict verify-before-commit health gates, atomic symlink/record updates, crash-resumable pending journals, service.lock coordination across service start recovery, and non-regressing previous_release metadata (verified C37-OPS-003, C37-OPS-004, C38-OPS-001, C39-OPS-001..003, C40-OPS-002).",
+    "Server backup/restore (src/backup.rs) uses SQLite online backup with bounded 30 s busy retry and 60 s maintenance lease renewal, excludes trim-retired uploads via schema-aware retired_at filtering matching retention::retire_thread and purge::reconcile_message_retired (verified C40-OPS-001, ARCH40-001, OPS-08), re-applies revocations and independent deletion logs, invalidates live sessions/claims/leases/invitations/uploads on restore, and supports optional external age encryption with explicit decryption_failed diagnostics.",
+    "Server schema validation (src/server/migrate.rs, src/server/check.rs) and deployment tooling (deploy/pilot-check.sh, tests/deploy.rs) maintain strict schema-21 parity (including index message_retirements_by_job and partial indexes uploads_in_flight / uploads_retired_pending) and perform read-only header inspection without creating locks or WAL sidecars (verified ARCH40-001, OPS-09, OPS-11).",
+    "Supply-chain and release automation (.github/workflows/release.yml, .github/workflows/preview.yml, scripts/release.py, src/release.rs, packaging/install.sh) gate tagged releases on the full preview workflow, pin GitHub Actions by commit SHA, manylinux containers by SHA-256 digest, rustup-init 1.28.2 by SHA-256, and Rust 1.98.1 with SOURCE_DATE_EPOCH, enforce Ed25519 manifest and key-rotation verification before current-version short-circuits, preserve replay floors, and sanitize installer inputs (verified OPS-03, OPS-06, OPS-10, BUILD-01).",
+    "Legacy share adapter, importer, and cutover tooling (src/legacy/) enforce read-only peer directories, bidirectional OWNER/INFRA role mapping (verified OPS-05), strict 24-byte RFC3339 millisecond timestamps validated in staging verification (verified C37-OPS-002), Kahn parent-first ordering, and content-verified rollback export bundles."
+  ],
+  "coverage": [
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2800) and Cycle 40 test tail (lines 4400-4563). Verified C40-OPS-001: referenced_blobs (lines 1581-1623) checks column_exists(connection, \"uploads\", \"retired_at\") and adds AND u.retired_at IS NULL when present, preventing backup_source_corrupt and retired-blob leakage during trim reclamation; unit test cycle40_backup_excludes_retired_uploads at lines 4463-4562. Verified OPS-08: LEASE_RENEW_SECONDS = 60 (lines 583-595) and BUSY_LIMIT = 30 s (lines 937-946). Traced restore upload expiry, revocation/deletion application, and interaction with server/uploads.rs::sweep_plan and reclaim_disk_blobs."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-4600) and recovery/Cycle 40 tests (lines 5300-5591). Verified C40-OPS-002: finish_replacement (lines 2979-3012) preserves state.previous_version/previous_seq when next.previous_version == Some(manifest.version), passes next.previous_version.as_deref().unwrap_or(&pending.from_version) to both update_install_record and UpdateReport.from_version; test cycle40_finish_replacement_recovery_preserves_previous_release at lines 5453-5590. Verified C37-OPS-003 (line 2878 if went_back.is_ok(); test put_previous_back_returns_error_when_current_cannot_be_restored at lines 5407-5451). Verified C37-OPS-004, C38-OPS-001, C39-OPS-001..003 (rollback lines 3167-3256, finish_rollback lines 2160-2225, abort_rollback lines 2231-2285, cannot_resume lines 2345-2380; test rollback_aborting_and_unhealthy_recovery_restore_from_version at lines 5300-5405). Verified OPS-02 (doctor_check_bounds lines 3790-3866 parses data.*), OPS-03 (update lines 2030-2065 verifies metadata signature/revocation/expiry before current-version check), OPS-04 (login_executable lines 150-156 pins current/postquay), OPS-07 (rollback lines 3045-3052 re-reads InstallRecord/UpdateState after recover_pending_locked), OPS-10 (default base URL line 1330). Verified recover_pending_before_start (lines 1983-2016) clears update-owned lifecycle pause across all non-terminal pending phases."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read all 1507 lines. Verified OPS-01: lines 306-310 read install.json and updates/* from self_update::managed_install_root() rather than state_dir. Checked JSON envelope output, schema/protocol checks, trust expiry reporting, and permission checks."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read all 1061 lines. Verified OPS-04: lines 64-65 and 146-147 pin current/postquay in login registration and compare exact executable path on removal."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read all 1018 lines. Audited Ed25519 manifest/rotation verification, replay floor enforcement, key revocation/expiry, archive SHA-256/size verification, and trust store parsing."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-800) plus schema SQL files 007, 019, 020, 021. Verified ARCH40-001: SCHEMA_VERSION = 21 (line 18) and validate_objects (lines 763-765) checks index message_retirements_by_job. Verified OPS-11: validate_objects (lines 733-765) checks events_work_transferred, all v18 indexes, v19 uploads_in_flight, v20 uploads_retired_pending, and v21 message_retirements_by_job."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "full",
+      "note": "Read all 575 lines. Verified OPS-09 / ARCH40-001: uses migrate::SCHEMA_VERSION directly (lines 108, 162-238) and performs read-only SQLite header inspection without creating locks or WAL sidecars."
+    },
+    {
+      "module": "src/server/uploads.rs, src/server/purge.rs, src/server/retention.rs",
+      "depth": "partial",
+      "note": "Read blob reclamation and retirement paths end-to-end (uploads.rs lines 400-1780, purge.rs lines 1-600 and 1380-2300, retention.rs lines 1500-2700) to cross-check C40-OPS-001 and ARCH40-001. Confirmed retention::retire_thread (retention.rs:2349-2381) and purge::reconcile_message_retired (purge.rs:2010-2095) stamp uploads.retired_at and redact name/sha256, and uploads::sweep_plan (uploads.rs:1456) clears blob_id on expired completed uploads so backup::referenced_blobs agrees with on-disk reclamation."
+    },
+    {
+      "module": "src/service.rs, src/lifecycle.rs",
+      "depth": "partial",
+      "note": "Read service.rs lines 1-550 and 850-1050 and lifecycle.rs lines 1-250 to trace self-update recovery handover (run_foreground lines 285-330 calling recover_pending_before_start, current_release/is_superseded, continue_as_current, and Lifecycle::load) and daemon startup crash-recovery sequencing."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "full",
+      "note": "Read mod.rs, protocol.rs, share.rs, writer.rs, and all production code of inventory.rs, adapter.rs, import.rs, and cutover.rs. Verified OPS-05: adapter.rs::peer_role (lines 985-991) maps OWNER <-> INFRA bidirectionally and is called by recipient_role_for (line 1953) for STATUS messages. Verified C37-OPS-002: protocol::rfc3339_utc_millis (lines 102-111) produces 24-byte millisecond UTC timestamps used by cutover::write_staging (line 2089) and adapter::process_publishes (line 1503), and verified in cutover::verify_staging (lines 2317-2329)."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read all 1400 lines. Verified OPS-06: check_release_order (lines 643-672) enforces replay floor after self_update, preserve_path_edit (lines 849-858) preserves path_edit metadata, and BASE_URL validation (lines 1262-1269) rejects metacharacters/quotes before JSON writing. Verified default mirror (line 15) matches OPS-10 and uninstall/cleanup paths handle partial files, non-UTF-8 profiles, and symlinks."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Read pilot-check.sh, provision.sh, Caddyfile.template, postquay.service, server.toml.template, firewall.nft, rollback.md, and README.md in full. Verified OPS-09 / ARCH40-001 schema-21 parity: pilot-check.sh defaults EXPECTED_SCHEMA=\"21\" (line 31) and documents (default 21) in usage (line 52), cross-checked by tests/deploy.rs (lines 260-285). Verified Caddy error/access log URI/header redaction, systemd TimeoutStopSec=45s and hardening, candidate --check-config gating, and firewall persistence instructions."
+    },
+    {
+      "module": ".github/workflows/",
+      "depth": "full",
+      "note": "Read preview.yml (lines 1-128) and release.yml (lines 1-215) in full. Verified OPS-10 / BUILD-01: release.yml gates on preview.yml, pins all actions by commit SHA, pins manylinux images by @sha256 digest, pins rustup-init 1.28.2 by SHA-256 and RUST_VERSION 1.98.1, sets SOURCE_DATE_EPOCH, and sets git safe.directory for C6-OPS-003."
+    },
+    {
+      "module": "scripts/",
+      "depth": "full",
+      "note": "Read release.py (526 lines), verify.py (72 lines), host_pilot.py (578 lines), sync_agent_skills.py (223 lines), and sprint_workflow.py (241 lines). Verified release.py downgrade refusal, rotation preservation, verify.py web test and dist drift gates, and host_pilot.py require_service ordering."
+    },
+    {
+      "module": "Cargo.toml, Cargo.lock, build.rs, deny.toml, web/package.json, web/package-lock.json",
+      "depth": "partial",
+      "note": "Read Cargo.toml, build.rs, deny.toml, and web/package.json in full; inspected Cargo.lock and web/package-lock.json sections. Verified OPS-12: Cargo.toml line 32 pins tungstenite 0.29 (single version 0.29.0 in Cargo.lock), keyring uses async-secret-service+crypto-rust+tokio (Cargo.toml lines 38-44), and deny.toml enforces explicit OSI license allowlist with only the three unmaintained keyring transitive ignores and documented deferral RUSTSEC-2026-0724 (PQ-079)."
+    },
+    {
+      "module": "docs/publishing.md, docs/installation.md, docs/release/, docs/guide/operator-reference.html, docs/system.md",
+      "depth": "partial",
+      "note": "Read docs/publishing.md, docs/installation.md, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, and docs/guide/operator-reference.html in full, and verified schema-21 (server) / schema-20 (local) parity across docs/system.md, RELEASE_CANDIDATE.md:9, RELEASE_DECISION.md:13, and operator-reference.html:957."
+    },
+    {
+      "module": "tests/test_release.py, tests/test_deploy.py, tests/test_installer.py, tests/test_portable.py, tests/deploy.rs",
+      "depth": "partial",
+      "note": "Read all four Python test suites in full and tests/deploy.rs lines 1-400. Verified TESTB35-001 POSIX shell guards in tests/test_deploy.py and schema-21 parity assertion in tests/deploy.rs."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code path audit of all assigned operations and supply-chain modules inside /tmp/pq-audit/neon (read-only; no builds, tests, git, or network commands executed).",
+    "Direct code and test verification of all fixed-pending-review operations and supply-chain findings from /tmp/pq-audit/neon/review-context/findings.md (C40-OPS-001, C40-OPS-002, ARCH40-001, C37-OPS-003, C37-OPS-004, C38-OPS-001, OPS-01 through OPS-12, BUILD-01) plus adjacent recent fixes (C37-OPS-001, C37-OPS-002, C39-OPS-001..003, TESTB35-001).",
+    "Cross-file schema-21 parity check across src/server/migrate.rs, src/server/check.rs, deploy/pilot-check.sh, tests/deploy.rs, docs/system.md, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, and docs/guide/operator-reference.html.",
+    "Cross-module lifecycle trace of server blob reclamation (src/server/uploads.rs, src/server/retention.rs, src/server/purge.rs) against backup creation and restore (src/backup.rs).",
+    "Cross-module crash-recovery trace of self-update and rollback handover between src/self_update.rs, src/service.rs, and src/lifecycle.rs."
+  ],
+  "limitations": [
+    "Read-only audit environment without shell, compiler, or network access: did not run cargo test, cargo clippy, cargo audit, cargo deny, npm audit, python3 scripts/verify.py, bash -n, shellcheck, systemd-analyze verify, or caddy validate live.",
+    "Dependency lockfiles (Cargo.lock at 3723 lines and web/package-lock.json) were inspected selectively rather than audited against a live vulnerability advisory database.",
+    "Platform and CI-only checks remain externally unverified in this snapshot, including a live GitHub Actions run of .github/workflows/release.yml (C6-OPS-003), Windows CI execution of tests/test_deploy.py and .gitattributes LF enforcement (TESTB35-001), post-Cycle-40 macOS/Windows full test runs, and operator-only external release gates (live DigitalOcean pilot S5-O1, real SMB/NFS legacy cutover S10-O1, and production release key ceremony/mirror verification S11-O3/S11-O4)."
+  ],
+  "release_blockers": []
+}

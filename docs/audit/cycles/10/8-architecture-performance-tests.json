@@ -1,0 +1,92 @@
+{
+ "summary": "Pass 8 (architecture, performance, tests) of cycle 10, by reading only. ARCH9-001 and ARCH9-002 are fixed and their tests can fail. The daemon loop, worker threads, queues, launcher socket, server stream, reader pool and sync feed were traced again. Two findings remain, both about the fix of SC9-001: a profile can leave the state 'locked' by another way than the new reopening, and then its channels, uploads, queue and wakes stay stopped until a restart or a channel start; and agent commands never trigger the promised early check of the credential store and answer with the wrong advice.",
+ "findings": [
+  {
+   "id": "ARCH10-001",
+   "title": "A profile can leave 'locked' without being reopened, so its channels, uploads, queue and wakes stay stopped (SC9-001 incomplete)",
+   "category": "reliability / state machine",
+   "location": "src/service.rs: apply_worker_status (15536), apply_worker_status_guarded (15592), set_profile_connected (18462), set_profile_offline (18440), StoreCheck::run (18274), reopen_profile (18331), drain_worker_events StreamAuth (19792 ff.); src/workers.rs: SignIn::while_current, status_for",
+   "evidence": "mark_profile_locked sets the profile to LOCKED and every channel of it to observed_state 'locked'. Only reopen_profile undoes both: it calls reopen_profile_channels, clears stream_paused and restarts the worker. StoreCheck calls it only for profiles whose runtime status is still LOCKED, and resets itself when there is none. apply_worker_status protects only a revoked REAUTH_REQUIRED against later reports. For LOCKED, any later report of a job that was already queued replaces the status. (A) Connected goes to set_profile_connected, which sets the profile to CONNECTED and never touches channels.observed_state. (B) Offline goes to set_profile_offline; the guard stops only Connected, and only while stream_paused. SignIn::while_current returns WorkerFailure::Unavailable for a stopped worker, and status_for maps that to Offline, so jobs still queued when the StreamAuth handler stops the worker report exactly this. channel_running (18662) needs observed_state = 'running'; resume_uploads, PendingUpload::poll and prepare_queue_entries use it, and wake::channel_running refuses 'locked'. No other code sets observed_state back except a new sign-in, a restart (ProfileRuntime::restore) or a channel start.",
+   "reproduction": "Traced in code, not run. (A) A profile has two running channels, so two fetches or heartbeats are queued on its worker while the access token must be renewed. The first store.load fails (keychain prompt dismissed, or the single failed D-Bus attempt that deny.toml describes for RUSTSEC-2026-0724): report Locked. The second store.load works: report Connected. The service applies them in order: LOCKED with channels 'locked', then CONNECTED with channels still 'locked'. StoreCheck finds nothing locked. Uploads, replays of queued messages and wakes of these channels stay stopped. (B) The stream finds the store locked while other jobs are queued: StreamAuth sets LOCKED and stream_paused and stops the worker; a queued job then reports Offline and the profile becomes OFFLINE. If the store is open by the next poll, the new worker's Connected reports are dropped because stream_paused is still set, so the profile stays offline, start_streams skips it and background_queue_reconcile skips its queue.",
+   "root_cause": "LOCKED is a state with side effects on channels, stream and worker, but leaving it is not restricted to the one function that reverses them. The new check assumes that a locked profile stays LOCKED until it runs.",
+   "impact": "The symptom of SC9-001 remains for a store that is closed only for a moment: files and queued messages are not sent and agents are not woken, while the profile says connected (A) or offline (B). Messages are kept, and expire if they have a deadline. A restart of the service repairs it, and so does starting the channel again in case A.",
+   "recommendation": "Decide the transition in apply_worker_status. While the runtime status is LOCKED, ignore Offline, and on Connected run the same steps as reopen_profile (at least reopen_profile_channels and clear_stream_paused, with a new stream start) before set_profile_connected. A Connected report from a worker that was stopped should not count; a worker generation in the report would tell. Consider ignoring Offline for a sign-in that ran out (REAUTH_REQUIRED, not revoked) as well, because it hides that a new sign-in is needed.",
+   "tradeoffs": "apply_worker_status needs access to the workers or a flag that the loop acts on, because reopening restarts the worker. Only a few lines, but on a path that every report takes.",
+   "verification": "Unit tests with the existing Harness: apply Locked and then Connected, and expect the channel to be 'running'; send StreamAuth with credential_store_unavailable, apply Offline, open the store, run StoreCheck, and expect the channel 'running', stream_paused false and reconcile_due set. Both fail on the present code by reading.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "ARCH10-002",
+   "title": "Agent commands do not make the service look at a locked credential store, and tell the person to connect again (SC9-001 incomplete)",
+   "category": "reliability / error contract",
+   "location": "src/service.rs: remote_profile (18564), worker_profile (18609), profile_access (18503), credential_store_unavailable (18253)",
+   "evidence": "The message of credential_store_unavailable and the answer to SC9-001 say that the service looks again at once when a command needs the store. look_for_open_store is called only in profile_access and in login_preflight. The agent commands send, reply, resolve (8458, 8582, 8700), attachment (6050), claim, renew, release, effects, coordination and transitions go through remote_profile. For LOCKED it returns ErrorBody::reauth_required() and sets nothing. The LOCKED branch of worker_profile, which would give the right error, is reached only by callers that skip remote_profile, such as queue resubmit, and does not ask for a check either.",
+   "reproduction": "Traced in code, not run. Lock the keychain so that the profile becomes 'locked', unlock it, then run `postquay agent send` in a session of a remote channel. The answer is reauth_required, not retryable, 'This computer must connect again ... ask for a new link'. The store is not asked before the next scheduled check, which can be up to 15 minutes away (LONGEST_STORE_CHECK).",
+   "root_cause": "The early check was added to the path of the person's commands only; the path of the agents still treats LOCKED like a lost sign-in.",
+   "impact": "The commands used most cannot end the pause, and they ask for a new link and sign-in although only the keychain has to be opened. An agent that follows the answer stops and involves an administrator for nothing.",
+   "recommendation": "In remote_profile, handle LOCKED apart from REAUTH_REQUIRED: call profiles.look_for_open_store() and return credential_store_unavailable(). Do the same in worker_profile. That error could be marked retryable, since the service now recovers by itself.",
+   "tradeoffs": "Agents see another error code for this state. On systems that ask the person at each attempt, a busy agent could cause more prompts, so keep a short minimum time between checks that commands ask for.",
+   "verification": "Extend everything_goes_on_once_the_credential_store_opens: with the profile LOCKED, dispatch a send, expect credential_store_unavailable, open the store, run StoreCheck without changing `next`, and expect the channel 'running'.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One thread owns the local journal; network, file, answer and credential-store work run elsewhere, with limits checked before most work starts.",
+  "changes_the_server lists every kind of job without a default, so a new kind must be classified.",
+  "The queue refuses to replay a message unless the number of its uploaded files matches what was staged.",
+  "Query costs are guarded by tests of the query plan or of SQLite steps, not by time.",
+  "The launcher socket checks the process that asks by its chain of parents and is covered by a test with real processes, including a stranger.",
+  "The benchmark checks that everything it sent was stored and counts late arrivals apart."
+ ],
+ "coverage": [
+  {"module": "ARCH9-001", "depth": "full", "note": "Fixed. prepare_queue_entries skips a row whose upload rows cannot be read, and queue_request drops the replay when the number of files differs from staged_files. The test deletes and then renames upload_progress, so it fails without either part."},
+  {"module": "ARCH9-002", "depth": "full", "note": "Fixed. message_receipts_by_operation is in server schema 018, and the test reads the plan of the same constant that receipt() uses."},
+  {"module": "SC9-001", "depth": "full", "note": "Incomplete, see ARCH10-001 and ARCH10-002. The new check itself runs on its own thread, one at a time, with a growing pause. Its test covers only a profile that stays LOCKED."},
+  {"module": "SC8-003", "depth": "partial", "note": "StreamAuth with credential_store_unavailable now gives LOCKED. What follows afterwards is ARCH10-001."},
+  {"module": "CLI9-002", "depth": "partial", "note": "Socket, parent check, cleanup of sockets of ended launchers and the test read. No defect found for structure or resources; agent behaviour belongs to pass 6."},
+  {"module": "4SS9-001", "depth": "partial", "note": "Message and frame limits are set on the upgrade, and data ends the loop; the test sends both a text and an unfinished fragment."},
+  {"module": "LC9-01", "depth": "partial", "note": "UnsettledHydrations retries at most once a second and ends when the row is written. Only the start of its test was read."},
+  {"module": "LC9-03", "depth": "partial", "note": "The purge question for a resting channel is single-flight with a backoff; the test covers 'archived' and 'stopped'."},
+  {"module": "SC9-002", "depth": "partial", "note": "remote_ids counts only channels with an own agent, and a roster that cannot be read leaves the channel out until the next list. The tests were located, not read."},
+  {"module": "SC9-004", "depth": "partial", "note": "Only the test was read; it checks both an old archive and a current one."},
+  {"module": "3SM9-01", "depth": "partial", "note": "The test was read; it covers the view and latest_live_session. The four queries were not read."},
+  {"module": "WT9-01", "depth": "partial", "note": "Only the test was read; it uses a channel without room and checks each waiting flag."},
+  {"module": "ARCH8-001", "depth": "full", "note": "is_overdue lists only background reads, and heartbeats that still wait are not repeated."},
+  {"module": "ARCH7-001, ARCH7-002, ARCH7-003", "depth": "partial", "note": "give_up frees the single-flight slots, a paused upload rests, and calls not begun are answered at the stop. Tests not read."},
+  {"module": "ARCH5-001", "depth": "partial", "note": "READING, ANSWERING and Seat bound open calls; a panic in a thread gives its place back. Tests not read."},
+  {"module": "ARCH-01", "depth": "partial", "note": "The deferral is reasonable for this release. ARCH10-001 shows the price: the states of a profile are spread over many functions."},
+  {"module": "src/service.rs", "depth": "partial", "note": "Read: start, daemon loop, accept loop, answers, waits, checksums, part of uploads and downloads, profile states, store check, background sync, purge, retirement and queue passes. Most command handlers and most tests were not read."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "Read: registry, threads, stream loop, token renewal, sessions, reconcile, queue pass and some tests. Not read: publish, transfers, claims, coordination and transition calls."},
+  {"module": "src/session.rs, src/ipc/unix.rs", "depth": "partial", "note": "Product code read, except the end of ipc/unix.rs; tests only in part."},
+  {"module": "src/messages.rs, src/sync.rs, src/bindings.rs, src/profiles.rs", "depth": "partial", "note": "Queue, upload, wait and target queries, stream state, pausing and restoring of channels, remote_ids."},
+  {"module": "src/file_io.rs", "depth": "partial", "note": "File operations read; the pool itself was not."},
+  {"module": "src/schema_020.sql, src/server/schema/018_transfer_index.sql", "depth": "full", "note": "Indexes and triggers compared with the queries that need them."},
+  {"module": "src/server/stream.rs", "depth": "partial", "note": "Product code read in full; its unit tests were not."},
+  {"module": "src/server/sync.rs", "depth": "partial", "note": "Product code read in full; its unit tests were not."},
+  {"module": "src/server/db.rs", "depth": "partial", "note": "Reader pool, end of the writer thread and shutdown read; the list of write requests only skimmed."},
+  {"module": "docs/audit/bench.py", "depth": "full", "note": "Read, not run."},
+  {"module": ".github/workflows, scripts/verify.py, Cargo.toml, build.rs, deny.toml", "depth": "full", "note": "Read. No run on GitHub can be judged from here."},
+  {"module": "tests/", "depth": "skimmed", "note": "Files listed; parts of tests/session.rs and tests/server_stream.rs read. No test is marked as ignored."},
+  {"module": "src/tui.rs, src/ui.rs, web/", "depth": "not_read", "note": "Apart from one test in src/tui.rs; they belong to pass 7."},
+  {"module": "src/legacy, src/backup.rs, src/self_update.rs, src/retention.rs, server purge, retention, transitions, membership", "depth": "not_read", "note": "They belong to other passes."}
+ ],
+ "checks_run": [
+  "Read and searched the source with cat, sed, grep, ls, find and wc",
+  "Checked that this report parses as JSON"
+ ],
+ "limitations": [
+  "Nothing was built, run or measured, as the rules require. The findings are proven by reading, not by a failing test.",
+  "Performance was not measured on this commit by anybody yet, according to evidence.md. No number here is new.",
+  "changes.diff was not read as a whole; the present code was read instead.",
+  "Earlier findings of this area not named in the coverage were not verified again one by one."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,157 @@
+{
+ "summary": "All of src/service.rs lines 4111-12938 was read, and calls were followed into the legacy adapter, import, cutover, retention and attachment code. One confirmed P3: an old share that is unavailable when the service starts is not probed again, contrary to the documents, and its state stays 'running'. The earlier fixes checked in this code are present and no regression was found in them.",
+ "findings": [
+  {
+   "id": "LC26C-01",
+   "title": "A share that is missing when the service starts is never looked at again, and status keeps saying running",
+   "category": "reliability and recovery",
+   "location": "src/service.rs:9477-9540 start_legacy_adapters (Err arm 9529-9537); called at src/service.rs:521; src/legacy/adapter.rs:663-686 start_adapter; probe loop in scan, src/legacy/adapter.rs:851-862",
+   "evidence": "start_adapter returns legacy_share_unavailable (share root missing), or legacy_channel_mismatch / legacy_writer_conflict, before it inserts an Adapter. The Err arm of start_legacy_adapters then writes only last_error; it leaves legacy_attachments.state at its value from the previous run, normally 'running', and channels.desired_state at 'running'. Only adapters in the supervisor's map are probed (run() iterates adapters, scan() resumes a frozen one), so with no entry nothing probes the share. LegacyRuntime::start_channel has only two callers, this start loop and the channel_start command, so there is no retry. The comments (service.rs:518-520 and 9472-9476) say the channel is left 'frozen', but no code sets that. docs/system.md:170, docs/legacy-protocol.md and docs/agents.md:98 promise state='frozen', continued read-only probing, and resumption without an operator command when the mount returns. That holds only when the share disappears while the service is running.",
+   "reproduction": "By reading, not run. 1) Attach and start a local channel on a share; status says running. 2) Stop the service or restart the computer without stopping the channel. 3) Start the service while the share is not mounted, as happens when a login service starts before the network drive. 4) Mount the share. Peer messages are not ingested; new local sends commit and stay 'pending', because Command::Reconcile finds no adapter. `legacy status` reports state running with last_error legacy_share_unavailable, for as long as the service runs, until somebody runs `channel start`.",
+   "root_cause": "A failed start at boot has no adapter entry to carry the frozen, probing state, and the failure path records neither the state nor a retry.",
+   "impact": "After an ordinary restart, delivery in both directions over the share stops until an operator intervenes, while the status field says it runs. Messages are not lost: they stay pending or on the share. No security impact.",
+   "recommendation": "On a failure at service start, record state='frozen' with the matching freeze reason, and retry the start periodically from the daemon loop with a bounded backoff while the channel is desired running and not frozen by a cutover. Alternatively let the supervisor hold a not-yet-opened adapter that performs the whole start_adapter check, including the role lock, on each probe. After success, set running and reconcile the pending publications as the start does now.",
+   "tradeoffs": "A small periodic check per affected share. The role lock must be taken only when the start succeeds, and a stop, detach or cutover freeze must cancel the retry. An explicit `channel start` that fails should go on leaving the channel stopped.",
+   "verification": "Extend tests/legacy_adapter.rs: start the channel, stop the service, rename the share away, start the service, expect frozen/missing_mount, send a local message, rename the share back, and expect the message published and state running without a command. a_missing_mount_freezes_writes_and_resumes_publication covers only a loss while the service runs.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Upload steps check discard, barriers, a stopped channel and the purge gate again before each request, and a lost publish answer is settled only by its receipt.",
+  "A journal write failure during an upload keeps the message and its files instead of failing the send.",
+  "Cutover transitions are compare-and-set in short transactions, and activation scans the share again.",
+  "Hydration results are settled in one transaction with the check for a detached channel."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs:4111-12938",
+   "depth": "full",
+   "note": "Every line of the assigned range read: hydration, wait, uploads, checksums and evidence, dispatch_async, legacy adapters, ingest, import and cutover, remote command dispatch, channel create/join/leave, history preview/apply/policy."
+  },
+  {
+   "module": "src/service.rs outside the range",
+   "depth": "partial",
+   "note": "Read 500-556 (start and shutdown), 690-1416 (daemon loop, give_up) and 3110-3180 (client budgets). The rest, including most tests, was not read."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Read the runtime, start_adapter, scan, freeze, publishing, attachment and status queries to follow calls. Manifest verification and apply_ingest were not read."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "Read running_batch, insert_batch, channel_is_importable and the first half of commit_chunk."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "Read freeze_attachment, complete_delta, record_parity, activate, activation checks, rollback and close_on_detach."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "Read local_preview_inner up to its evidence facts, cutoff_from_age and part of one test. apply_local_rows was not read."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Read the state transitions of an attachment."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "Read hash, quarantine, remove, copy_for_import and one test."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "Read set_resolved_state and stop_legacy_channel."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "partial",
+   "note": "Read is_gone only."
+  },
+  {
+   "module": "src/journal.rs, src/messages.rs, src/domain.rs, src/contract.rs, src/spool.rs, src/ipc/mod.rs, src/ipc/windows.rs",
+   "depth": "not_read",
+   "note": "Outside this part of the pass; only searched or called names were seen."
+  },
+  {
+   "module": "LC25C-01",
+   "depth": "partial",
+   "note": "start_adapter returns Ok for its own unfrozen adapter and drops a frozen one before it tries again; the failure path of channel_start sets the channel stopped. The two named tests assert the second start, and the role being free after a failed one, and would fail without it."
+  },
+  {
+   "module": "LC24C-01",
+   "depth": "partial",
+   "note": "IMPORT_TIMEOUT is one hour and all seven share-reading commands use IMPORT_READ_TIMEOUT. The body of the named test was not read."
+  },
+  {
+   "module": "LC24C-02",
+   "depth": "partial",
+   "note": "time_is_up keeps the Copy phase and poll releases the chunk only when no copy runs. The start of the test was seen, not its assertions."
+  },
+  {
+   "module": "ARCH25-001",
+   "depth": "partial",
+   "note": "copy_for_import allows two copies over all imports and gives the place back on every path, including a full queue. The test asserts the third is Busy while other copies run."
+  },
+  {
+   "module": "ARCH25-002",
+   "depth": "partial",
+   "note": "hash_file ends when the pool stops, and the test stops a pool with a queued copy. The worker loop and the copy itself were not read."
+  },
+  {
+   "module": "ARCH25-003",
+   "depth": "partial",
+   "note": "Import scan and cutover validate and scan phases end when the caller is gone; chunk copies and the bundle write go on. The test polls with a live client and then a closed one, so it can fail."
+  },
+  {
+   "module": "LC23C-01",
+   "depth": "partial",
+   "note": "publish_failed changes only pending and held rows. The body of its test was not read."
+  },
+  {
+   "module": "LC22C-02",
+   "depth": "partial",
+   "note": "complete_delta is called when has_more is false, also with unresolved replies, and activation_unresolved asks for the exact count. Its test was not read."
+  },
+  {
+   "module": "LC20B-02",
+   "depth": "partial",
+   "note": "history apply, the policy command and the scheduled run use share_in_use / only_copy_here."
+  },
+  {
+   "module": "PQ-014",
+   "depth": "partial",
+   "note": "Threads with a message that the share does not hold are local_only_history; a pending publication does not count as held, so a scheduled trim cannot remove its text. The part of the test seen asserts this."
+  },
+  {
+   "module": "LC19B-01",
+   "depth": "partial",
+   "note": "insert_batch ends interrupted trims before the batch starts. Tests not read."
+  },
+  {
+   "module": "LC8-02, LC8-03, LC9-01, LC8-05",
+   "depth": "partial",
+   "note": "The code paths are present: wait_for_journal, an Io failure of a chunk resumes, UnsettledHydrations retries, stopped_error records a failed freeze. Tests not read."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search only",
+  "The report was parsed as JSON and checked against the schema's required keys and enums"
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires; the finding is proven by reading only.",
+  "Most test bodies were not read, so for those fixes it was not established that the test can fail.",
+  "changes.diff was not read. evidence.md was read only in its last part.",
+  "Earlier findings outside this line range were not verified."
+ ],
+ "release_blockers": []
+}

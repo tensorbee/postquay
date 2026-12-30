@@ -20,33 +20,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
-/// Caller-supplied identity and derived fields that the server never accepts.
-const REJECTED_FIELDS: &[&str] = &[
-    "sender",
-    "from",
-    "username",
-    "hostname",
-    "device_id",
-    "account_id",
-    "agent_id",
-    "agent_name",
-    "thread_id",
-    "org_id",
-    "role",
-    "holder_agent_id",
-    "expires_at",
-    "replayed",
-];
-
+/// The body as an object that holds nothing but the allowed fields. Identity and
+/// derived values are never among them, except where a route names one.
 fn object<'a>(
     value: &'a Value,
     allowed: &[&str],
 ) -> Result<&'a serde_json::Map<String, Value>, AuthError> {
     let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
-    if object
-        .keys()
-        .any(|key| REJECTED_FIELDS.contains(&key.as_str()) || !allowed.contains(&key.as_str()))
-    {
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err(AuthError::InvalidPayload);
     }
     Ok(object)
@@ -345,12 +326,17 @@ fn parse_effect_resolve(
     channel_id: String,
     effect_id: String,
 ) -> Result<EffectResolveInput, AuthError> {
-    let object = object(value, &["operation_id", "resolution"])?;
+    let object = object(value, &["operation_id", "resolution", "agent_id"])?;
+    let agent_id = match object.get("agent_id") {
+        None => None,
+        Some(_) => Some(text(object, "agent_id")?),
+    };
     let input = EffectResolveInput {
         channel_id,
         effect_id,
         operation_id: text(object, "operation_id")?,
         resolution: text(object, "resolution")?,
+        agent_id,
     };
     claims::validate_effect_resolve_input(&input)?;
     Ok(input)

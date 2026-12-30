@@ -1,0 +1,290 @@
+{
+ "summary": "The integration tests of the server, web app, sync, drills and backup are sound: they drive the real binary, use synthetic data in private temporary folders, and the earlier fixes in this area hold as far as they were read. Two promised limits are kept by the code but by no test: the refusal of uploads on a nearly full disk, and the 10,000 agents a channel may ever have had. Nothing was run.",
+ "findings": [
+  {
+   "id": "TESTA28-01",
+   "title": "No test holds the refusal of an upload when the server's disk is nearly full",
+   "category": "testing",
+   "location": "src/server/uploads.rs:218-220 (reserve); src/server/routes/uploads.rs:62-74 (headroom passed to the writer); src/server/uploads.rs:3096 (the_headroom_thresholds_refuse_bulk_at_eighty_five_percent)",
+   "evidence": "docs/digitalocean.md and docs/implementation-notes.md promise 503 insufficient_storage for a reservation at 85% disk use. reserve() does this with `if headroom.is_some_and(headroom_refuses) { return Err(AuthError::InsufficientStorage) }`. The only test builds Headroom values for the pure functions headroom_refuses/headroom_alerts. A search finds no test that passes Some(Headroom) to reserve(): the calls in the unit tests of uploads.rs pass None, and `Headroom {` occurs in tests only at lines 3097-3109. No file under tests/ provokes the code: tests/deploy.rs only looks for the word in the runbook and config text, and tests/operational_drills.rs writes the literals refuse_percent 85 and refusal_code insufficient_storage into its record without causing a refusal.",
+   "reproduction": "By reading, not run: remove lines 218-220 of src/server/uploads.rs, or pass None in place of `headroom` in the route. No assertion found in src/ or tests/ depends on either, so the suites should stay green while the server takes uploads until the disk is full.",
+   "root_cause": "The threshold arithmetic was tested apart from the one place that applies it. The end-to-end check was left to the manual pilot runbook.",
+   "impact": "A regression would remove the guard that keeps room for the database on the same disk, unnoticed until the disk fills. The product code is right today.",
+   "recommendation": "Add a unit test beside the existing one that calls reserve() with Some(Headroom { available: 14, total: 100 }), expects AuthError::InsufficientStorage and no row in uploads, and that the same input with available: 30 succeeds. Take the two numbers in the drill's disk_limit record from the constants or from the check's detail, or drop them.",
+   "tradeoffs": "The unit test does not cover the route's reading of the real disk; that stays with the runbook.",
+   "verification": "Remove the three lines in reserve() and see the new test fail; restore them and see it pass.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTA28-02",
+   "title": "The limit of 10,000 agents a channel ever had is held by no test (3SM7-01)",
+   "category": "testing",
+   "location": "src/server/membership.rs:32 and 1714-1731 (MAX_AGENTS_EVER, places_taken); src/server/membership.rs:2396 (the_simple_bounds_apply_to_creation_and_joining)",
+   "evidence": "The record of 3SM7-01 says that only active agents and open invitations count, 'with a limit of 10,000 for all there ever were', and names the_simple_bounds_apply_to_creation_and_joining. That test fills 100 active places, retires one agent and expects room again. It never makes many retired agents. MAX_AGENTS_EVER occurs only at its definition and in places_taken.",
+   "reproduction": "By reading, not run: make places_taken return `active` always. The cited test still sees ChannelFull at 100 active agents and room after one leaves, so it passes, and a member who joins and leaves in a loop can add retained names without end.",
+   "root_cause": "The fix made two rules, and the regression test covers only the first.",
+   "impact": "The only bound on retained agent rows and names of one channel could be lost without a failing test. The product code is right today.",
+   "recommendation": "In the same test, insert MAX_AGENTS_EVER retired rows into channel_agents with one recursive SELECT, and expect ChannelFull from join_channel although few agents are active.",
+   "tradeoffs": "10,000 rows in an in-memory database add a little time to one unit test.",
+   "verification": "Replace the condition in places_taken by false and see the test fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The removal of a purged channel's files on restore is tested with a file that exists (tests/backup.rs, restore_applies_a_deletion_record_before_serving), so the weaker checks in server_deletions.rs and server_purge.rs do not matter.",
+  "Skipped Secret Service flows fail when POSTQUAY_REQUIRE_SECRET_SERVICE is set, as the CI workflow does on Linux; exit_s09 fails outright without the tools.",
+  "exit_s10 compares names, sizes, modes and modification times of the legacy share after each step.",
+  "The web tests hold the database's write lock to show that a waiting request is judged by the session as it is when it runs."
+ ],
+ "coverage": [
+  {
+   "module": "TESTA27-01",
+   "depth": "full",
+   "note": "The test in src/server/coordination.rs tries request, grant, release and lease with an old revision; each must be StaleRevision and the number of leases must not change. It can fail."
+  },
+  {
+   "module": "TESTA27-02",
+   "depth": "full",
+   "note": "a_restart_resumes_deleting_without_a_second_tombstone compares purge time, reference and number of proofs across a restart more than a second later. A repeat would change the time."
+  },
+  {
+   "module": "TESTB27-006",
+   "depth": "full",
+   "note": "restart_with in tests/exit_s08.rs reads the log of the process that took the messages, and requires it not to be empty."
+  },
+  {
+   "module": "TESTA26-01",
+   "depth": "full",
+   "note": "The claim is taken and active_claims is 1 before the account leaves."
+  },
+  {
+   "module": "TESTA26-02",
+   "depth": "partial",
+   "note": "The server_membership and server_tenancy parts use the secrets first and require a log. The part in tests/auth.rs is outside this scope and was not read."
+  },
+  {
+   "module": "TESTA25-01",
+   "depth": "full",
+   "note": "One server and a member of both organisations; the right sign-in can leave."
+  },
+  {
+   "module": "TESTA25-02",
+   "depth": "partial",
+   "note": "As TESTA26-02: the parts in the server_* files are right, tests/auth.rs was not read."
+  },
+  {
+   "module": "TESTA24-01",
+   "depth": "full",
+   "note": "The drill leaves the loop before it counts a sample taken after the transfer was published, and needs at least one sample."
+  },
+  {
+   "module": "TESTA24-02",
+   "depth": "full",
+   "note": "tests/support/scratch.rs removes the folders when the test's thread ends; the suites read here use it or a TempDir."
+  },
+  {
+   "module": "TESTA23-01",
+   "depth": "partial",
+   "note": "tests/sync.rs seeds a signed-out profile. The other suites named by that finding are outside this scope."
+  },
+  {
+   "module": "TESTA22-01",
+   "depth": "full",
+   "note": "Barriers start both sides in the coordination, claims, leave and purge/restore races."
+  },
+  {
+   "module": "TESTA22-02",
+   "depth": "full",
+   "note": "server_sync.rs compares the count before repeats are removed."
+  },
+  {
+   "module": "TESTA22-03",
+   "depth": "full",
+   "note": "Text before the close fails the test."
+  },
+  {
+   "module": "TESTA22-04",
+   "depth": "full",
+   "note": "web.rs reads the log after the server stopped."
+  },
+  {
+   "module": "TESTA22-05",
+   "depth": "full",
+   "note": "A real file and a real upload are asked for."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "partial",
+   "note": "Only its test and places_taken were read. The second limit has no test: TESTA28-02."
+  },
+  {
+   "module": "tests/server.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/server_stream.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/server_sync.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/server_coordination.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/server_lifecycle.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/server_purge.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/server_leave.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/server_membership.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/web.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/sync.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/operational_drills.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/backup.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/exit_s07.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/exit_s08.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/exit_s09.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/exit_s10.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/exit_s11.rs",
+   "depth": "full",
+   "note": "Read whole, most of it with whitespace and expect texts folded."
+  },
+  {
+   "module": "tests/server_messages.rs",
+   "depth": "partial",
+   "note": "All tests read; the start and sign-in helpers in the first 60 to 110 lines were not."
+  },
+  {
+   "module": "tests/server_claims.rs",
+   "depth": "partial",
+   "note": "All tests read; the start and sign-in helpers in the first 60 to 110 lines were not."
+  },
+  {
+   "module": "tests/server_tenancy.rs",
+   "depth": "partial",
+   "note": "All tests read; the start and sign-in helpers in the first 60 to 110 lines were not."
+  },
+  {
+   "module": "tests/server_account_leave.rs",
+   "depth": "partial",
+   "note": "All tests read; the start and sign-in helpers in the first 60 to 110 lines were not."
+  },
+  {
+   "module": "tests/server_deletions.rs",
+   "depth": "partial",
+   "note": "All tests read; the start and sign-in helpers in the first 60 to 110 lines were not."
+  },
+  {
+   "module": "tests/server_retention.rs",
+   "depth": "partial",
+   "note": "All tests read; the start and sign-in helpers in the first 60 to 110 lines were not."
+  },
+  {
+   "module": "tests/server_transfers.rs",
+   "depth": "partial",
+   "note": "All tests read; helper functions were not all read."
+  },
+  {
+   "module": "tests/server_transitions.rs",
+   "depth": "partial",
+   "note": "All tests read; helper functions were not all read."
+  },
+  {
+   "module": "tests/server_trim.rs",
+   "depth": "partial",
+   "note": "All tests read; helper functions were not all read."
+  },
+  {
+   "module": "tests/server_uploads.rs",
+   "depth": "partial",
+   "note": "All tests read; helper functions were not all read."
+  },
+  {
+   "module": "tests/support/",
+   "depth": "full",
+   "note": "server, skip, scratch, mod, leak, agent, host, proxy and terminal."
+  },
+  {
+   "module": "web/src/**/*.test.*",
+   "depth": "full",
+   "note": "utils, clipboard, approvals, session, threads and pages tests."
+  },
+  {
+   "module": "src/server, src/backup.rs, src/self_update.rs",
+   "depth": "skimmed",
+   "note": "Only the places that a test or a promise led to: upload reservation and disk threshold, places in a channel, stream limits, phases of an update, the list of backup unit tests."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching with cat, sed, grep, perl, awk and python3 only."
+ ],
+ "limitations": [
+  "Nothing was built or run, so no pass or fail result here is my own, and the two findings were shown by reading and searching, not by removing the code.",
+  "Linux-only flows (exit_s07 to exit_s09, the drill, the sync acceptance tests) were judged by reading.",
+  "Not every promise in the documents was compared with the tests; error codes and numeric limits of src/server were sampled by search.",
+  "Several suites reserve a free port and release it before the server binds it. Another process could take it in between and fail the test; no failure was seen, so it is not reported as a finding.",
+  "One slip against the rules: a command of mine created an empty file /tmp/.x and deleted it at once. It would have overwritten and removed a file of that name, had there been one; I did not look first. Nothing in the checkout was changed."
+ ],
+ "release_blockers": []
+}

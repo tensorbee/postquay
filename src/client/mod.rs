@@ -1,14 +1,13 @@
-//! Sign-in client: profile/origin validation, browser and device flows, HTTP
-//! against the service and the OS credential store.
+//! Connection client: profile/origin validation, HTTP against the service and
+//! the OS credential store.
 //!
-//! The CLI is a public PKCE client. It never holds a client secret. Origins
+//! An invite is traded for a rotating credential. Origins
 //! must be https except loopback. Refresh material is stored only through the
 //! injected `CredentialStore`; a locked or missing store fails closed with no
 //! plaintext fallback.
 
 pub mod credential;
 pub mod http;
-pub mod oidc;
 pub mod ws;
 
 use crate::domain::ErrorBody;
@@ -23,20 +22,13 @@ pub enum ClientError {
     InvalidProfile,
     InvalidOrigin,
     InsecureOrigin,
-    InvalidIssuer,
     ProfileExists,
-    OidcDiscoveryFailed,
-    OidcStateMismatch,
-    OidcTimeout,
-    OidcDeviceFlowDenied,
-    OidcDeviceFlowExpired,
-    UnsupportedDeviceCode,
     CredentialStoreUnavailable,
     ServiceUnavailable,
     #[allow(dead_code)] // Constructed on platforms without a browser opener.
     UnsupportedPlatform,
     ConfirmationRequired,
-    InvalidLoginArgs,
+    InvalidConnectArgs,
     InvalidResponse,
     InvalidToken,
     InvalidInvitation,
@@ -48,19 +40,12 @@ impl ClientError {
             Self::InvalidProfile => "invalid_profile",
             Self::InvalidOrigin => "invalid_origin",
             Self::InsecureOrigin => "insecure_origin",
-            Self::InvalidIssuer => "invalid_issuer",
             Self::ProfileExists => "profile_exists",
-            Self::OidcDiscoveryFailed => "oidc_discovery_failed",
-            Self::OidcStateMismatch => "oidc_state_mismatch",
-            Self::OidcTimeout => "oidc_timeout",
-            Self::OidcDeviceFlowDenied => "oidc_device_flow_denied",
-            Self::OidcDeviceFlowExpired => "oidc_device_flow_expired",
-            Self::UnsupportedDeviceCode => "unsupported_device_code",
             Self::CredentialStoreUnavailable => "credential_store_unavailable",
             Self::ServiceUnavailable => "service_unavailable",
             Self::UnsupportedPlatform => "unsupported_platform",
             Self::ConfirmationRequired => "confirmation_required",
-            Self::InvalidLoginArgs => "invalid_login_args",
+            Self::InvalidConnectArgs => "invalid_connect_args",
             Self::InvalidResponse => "invalid_response",
             Self::InvalidToken => "invalid_token",
             Self::InvalidInvitation => "invalid_invitation",
@@ -70,10 +55,7 @@ impl ClientError {
     pub fn retryable(&self) -> bool {
         matches!(
             self,
-            Self::ServiceUnavailable
-                | Self::OidcTimeout
-                | Self::OidcDiscoveryFailed
-                | Self::CredentialStoreUnavailable
+            Self::ServiceUnavailable | Self::CredentialStoreUnavailable
         )
     }
 
@@ -86,22 +68,9 @@ impl ClientError {
                 "The service origin must be an absolute http or https URL without a path, query or fragment."
             }
             Self::InsecureOrigin => {
-                "The service origin or identity issuer must use https; loopback http is allowed only for development."
-            }
-            Self::InvalidIssuer => {
-                "The identity provider issuer must be an absolute https URL (loopback http for development) without credentials, query or fragment."
+                "The service origin must use https; loopback http is allowed only for development."
             }
             Self::ProfileExists => "A signed-in profile with this name already exists.",
-            Self::OidcDiscoveryFailed => {
-                "The identity provider could not be discovered or did not complete the sign-in."
-            }
-            Self::OidcStateMismatch => "The sign-in response did not match the request state.",
-            Self::OidcTimeout => "The sign-in did not complete before it timed out.",
-            Self::OidcDeviceFlowDenied => "The device sign-in was denied.",
-            Self::OidcDeviceFlowExpired => "The device sign-in code expired.",
-            Self::UnsupportedDeviceCode => {
-                "The server does not advertise the device authorization flow."
-            }
             Self::CredentialStoreUnavailable => {
                 "The OS credential store is locked or unavailable; no plaintext fallback is used."
             }
@@ -110,10 +79,10 @@ impl ClientError {
             }
             Self::UnsupportedPlatform => "This platform is not supported yet.",
             Self::ConfirmationRequired => {
-                "Saving a profile requires confirmation on a terminal or --yes."
+                "This action requires confirmation on a terminal or --yes."
             }
-            Self::InvalidLoginArgs => {
-                "login requires --profile NAME --origin URL with optional --organisation, --device-code and --yes."
+            Self::InvalidConnectArgs => {
+                "Paste the whole link you were given: postquay connect https://SERVER/join/CODE"
             }
             Self::InvalidResponse => "The service returned an invalid response.",
             Self::InvalidToken => "The credential is invalid or unknown.",
@@ -158,6 +127,15 @@ pub fn validate_origin(origin: &str) -> Result<String, ClientError> {
     if !matches!(url.path(), "" | "/") {
         return Err(ClientError::InvalidOrigin);
     }
+    // The address is written into the script that a computer joins with. The
+    // rules for addresses would allow a quote and other signs of a shell.
+    if let Some(url::Host::Domain(name)) = url.host()
+        && !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
+    {
+        return Err(ClientError::InvalidOrigin);
+    }
     match url.scheme() {
         "https" => {}
         "http" => {
@@ -174,29 +152,87 @@ pub fn validate_origin(origin: &str) -> Result<String, ClientError> {
     Ok(text)
 }
 
-/// Validate the identity provider issuer advertised by the service. Unlike a
-/// service origin, an OIDC issuer may carry a path (for example a realm); it
-/// must still be https except for loopback development, with no credentials,
-/// query or fragment. The exact issuer string is preserved for discovery.
-pub fn validate_issuer(issuer: &str) -> Result<String, ClientError> {
-    let issuer = issuer.trim();
-    let url = Url::parse(issuer).map_err(|_| ClientError::InvalidIssuer)?;
-    if !url.has_host() || url.query().is_some() || url.fragment().is_some() {
-        return Err(ClientError::InvalidIssuer);
+/// Whether an address is a web page that a server may name. It can have another
+/// name there than the one this computer connected to.
+pub fn is_web_page(address: &str) -> bool {
+    if address.is_empty()
+        || address != address.trim()
+        || address
+            .chars()
+            .any(|ch| ch.is_whitespace() || crate::tui::controls_the_screen(ch))
+    {
+        return false;
     }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(ClientError::InvalidIssuer);
+    Url::parse(address).is_ok_and(|url| {
+        url.username().is_empty()
+            && url.password().is_none()
+            && validate_origin(&url.origin().ascii_serialization()).is_ok()
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_web_page_is_opened() {
+    for good in [
+        "https://chat.example.test/join/abc",
+        "http://127.0.0.1:8787/join/abc",
+    ] {
+        assert!(is_web_page(good), "{good}");
     }
-    match url.scheme() {
-        "https" => {}
-        "http" => {
-            if !host_is_loopback(url.host_str()) {
-                return Err(ClientError::InsecureOrigin);
-            }
+    for bad in [
+        "file:///System/Applications/Calculator.app",
+        "smb://host/share",
+        "http://chat.example.test/join/abc",
+        "https://user:pass@chat.example.test/join/abc",
+        "https://user@chat.example.test/join/abc",
+        " https://chat.example.test/join/abc",
+        "https://chat.example.test/join/abc ",
+        "https://chat.example.test/join/a bc",
+        "https://chat.example.test/join/\u{202E}abc",
+        "--help",
+        "https://chat.example.test/\u{1b}[2J",
+        "",
+    ] {
+        assert!(!is_web_page(bad), "{bad}");
+    }
+}
+
+/// Open a page in the person's browser. `BROWSER` overrides the system choice.
+pub fn open_browser(url: &str) -> Result<(), ClientError> {
+    use std::process::{Command, Stdio};
+    let mut command = if let Some(browser) = std::env::var_os("BROWSER") {
+        Command::new(browser)
+    } else if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else if cfg!(windows) {
+        // Not `cmd /C start`, which could read parts of a URL as commands.
+        let mut command = Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    } else {
+        Command::new("xdg-open")
+    };
+    command
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| ClientError::UnsupportedPlatform)
+        .and_then(wait_for_opener)
+}
+
+/// The programs that hand a link to the browser end at once and say whether it
+/// worked. One that still runs after a moment is the browser itself.
+fn wait_for_opener(mut opener: std::process::Child) -> Result<(), ClientError> {
+    for _ in 0..40 {
+        match opener.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) | Err(_) => return Err(ClientError::UnsupportedPlatform),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
         }
-        _ => return Err(ClientError::InvalidIssuer),
     }
-    Ok(issuer.to_owned())
+    Ok(())
 }
 
 /// A parsed `postquay://<origin>/join/<invite_id>#<secret>` invitation. The
@@ -308,6 +344,14 @@ pub fn platform() -> &'static str {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_that_did_not_open_is_noticed() {
+        let opener = |program: &str| std::process::Command::new(program).spawn().unwrap();
+        assert!(wait_for_opener(opener("true")).is_ok());
+        assert!(wait_for_opener(opener("false")).is_err());
+    }
+
     #[test]
     fn accepts_documented_profile_names() {
         for name in ["a", "engineering", "team-1", "a-b-c", "x2"] {
@@ -367,45 +411,15 @@ mod tests {
             "https://user:secret@comms.example.test",
             "ftp://comms.example.test",
             "https://",
+            "https://a';id;'.example.test",
+            "https://$(id).example.test",
+            "https://a\"b.example.test",
+            "https://a`id`.example.test",
         ] {
             assert_eq!(
                 validate_origin(origin).unwrap_err(),
                 ClientError::InvalidOrigin,
                 "{origin}"
-            );
-        }
-    }
-
-    #[test]
-    fn accepts_issuers_with_a_path_and_loopback_http() {
-        for issuer in [
-            "https://id.example.test",
-            "https://id.example.test/realms/main",
-            "https://id.example.test/realms/main/",
-            "http://127.0.0.1:8080/realms/main",
-        ] {
-            assert_eq!(validate_issuer(issuer).unwrap(), issuer, "{issuer}");
-        }
-    }
-
-    #[test]
-    fn refuses_insecure_or_credential_bearing_issuers() {
-        assert_eq!(
-            validate_issuer("http://id.example.test").unwrap_err(),
-            ClientError::InsecureOrigin
-        );
-        for issuer in [
-            "id.example.test",
-            "https://id.example.test?x=1",
-            "https://id.example.test#fragment",
-            "https://user:secret@id.example.test",
-            "ftp://id.example.test",
-            "https://",
-        ] {
-            assert_eq!(
-                validate_issuer(issuer).unwrap_err(),
-                ClientError::InvalidIssuer,
-                "{issuer}"
             );
         }
     }
@@ -457,19 +471,12 @@ mod tests {
             ClientError::InvalidProfile,
             ClientError::InvalidOrigin,
             ClientError::InsecureOrigin,
-            ClientError::InvalidIssuer,
             ClientError::ProfileExists,
-            ClientError::OidcDiscoveryFailed,
-            ClientError::OidcStateMismatch,
-            ClientError::OidcTimeout,
-            ClientError::OidcDeviceFlowDenied,
-            ClientError::OidcDeviceFlowExpired,
-            ClientError::UnsupportedDeviceCode,
             ClientError::CredentialStoreUnavailable,
             ClientError::ServiceUnavailable,
             ClientError::UnsupportedPlatform,
             ClientError::ConfirmationRequired,
-            ClientError::InvalidLoginArgs,
+            ClientError::InvalidConnectArgs,
             ClientError::InvalidResponse,
             ClientError::InvalidToken,
             ClientError::InvalidInvitation,

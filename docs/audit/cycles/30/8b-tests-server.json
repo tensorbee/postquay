@@ -1,0 +1,52 @@
+{
+ "summary": "All files of the area were read in full: tests/server*, exit_*, web, sync, operational_drills, backup, tests/support and the web app's tests. The earlier fixes that could be traced hold, and their tests can fail for the cause they name. No defect that still needs a change was found. A few assertions are weaker than their text suggests, but in each case another test or a check in the product holds the same promise.",
+ "findings": [],
+ "strengths": [
+  "Races are started with a barrier and accept either winner, then check that there is exactly one.",
+  "Tests for secrets use the secret first, require a non-empty log and read the database together with its write-ahead log.",
+  "Restarts, lost answers and replays run against the real program, not a stand-in.",
+  "Tests that need a Secret Service fail in CI on Linux when it is missing, so they cannot be left out unnoticed."
+ ],
+ "coverage": [
+  {"module": "TESTA22-01", "depth": "full", "note": "Claim and coordinator races use Barrier(2) and accept either winner."},
+  {"module": "TESTA22-02", "depth": "full", "note": "server_sync.rs compares the count read before duplicates are removed."},
+  {"module": "TESTA22-03", "depth": "full", "note": "server_stream.rs: the helpers that wait for a close panic on any text frame."},
+  {"module": "TESTA22-04", "depth": "full", "note": "web.rs reads the log after the server stopped and requires it not to be empty."},
+  {"module": "TESTA22-05", "depth": "full", "note": "server_uploads.rs uses a real file and an open upload; five routes answer 404."},
+  {"module": "TESTA23-01", "depth": "full", "note": "tests/sync.rs seeds a signed_out profile, so no keychain is asked."},
+  {"module": "TESTA24-01", "depth": "full", "note": "operational_drills.rs discards a sample taken after publication and requires at least one."},
+  {"module": "TESTA24-02", "depth": "full", "note": "support/scratch.rs removes its folders on drop; sync and exit_s07 to s11 use it."},
+  {"module": "TESTA25-01", "depth": "full", "note": "One member of both organisations on one server; the replay elsewhere is refused."},
+  {"module": "TESTA25-02", "depth": "full", "note": "Secrets are used first and the log must not be empty."},
+  {"module": "TESTA26-01", "depth": "full", "note": "The test claims the question first and sees one, then no, active claim."},
+  {"module": "TESTA26-02", "depth": "partial", "note": "Access tokens are used and a log is required in server_tenancy.rs and server_membership.rs. The part about the script key was not located."},
+  {"module": "TESTA27-01", "depth": "full", "note": "Unit test in src/server/coordination.rs read: request and grant with two old revisions and release with an old one are refused, and no lease row is added by request or grant."},
+  {"module": "TESTA27-02", "depth": "full", "note": "server_purge.rs compares the purge time, audit reference and number of events across another restart, after a wait long enough to show a rewrite."},
+  {"module": "TESTA28-01", "depth": "full", "note": "Unit test in src/server/uploads.rs read: refused at 14% free with no row, accepted at 30%. The drill compares the text with the server's check."},
+  {"module": "TESTA28-02", "depth": "partial", "note": "Unit test in src/server/membership.rs read up to the refused join in a full channel and the start of the case where somebody leaves."},
+  {"module": "TESTB22-001", "depth": "full", "note": "exit_s09.rs and profiles.rs use support::leak::stored, which reads the write-ahead log too, and look for the secret alone."},
+  {"module": "TESTB22-002", "depth": "full", "note": "support/skip.rs fails when POSTQUAY_REQUIRE_SECRET_SERVICE is set; preview.yml sets it on Linux."},
+  {"module": "TESTB22-006", "depth": "not_read", "note": "The session of one second was not located in this area, so the fix is not verified here."},
+  {"module": "TESTB27-006", "depth": "full", "note": "exit_s08.rs checks the log of the first server as well, which must not be empty."},
+  {"module": "4SS29-001", "depth": "full", "note": "create_link checks the access token inside its transaction; the test covers an expired token and a sign-out and would fail without the check."},
+  {"module": "TEST-01", "depth": "partial", "note": "scripts/verify.py runs the web tests and compares the build, seen through a search; CI does both too. Without npm or web/node_modules it prints that it skipped them."},
+  {"module": "TESTB29-001, TESTB29-002, TESTB29-003", "depth": "not_read", "note": "Not located in the files of this area; left to the reviewer of the other tests."},
+  {"module": "tests/server.rs and tests/server_*.rs", "depth": "full", "note": "All files read."},
+  {"module": "tests/exit_s07.rs to tests/exit_s11.rs", "depth": "full", "note": "All files read."},
+  {"module": "tests/web.rs, tests/sync.rs, tests/backup.rs, tests/operational_drills.rs", "depth": "full", "note": "All read. The drill records its latency and backup targets without asserting them; its design plan (F-059) recommends that for latency."},
+  {"module": "tests/support", "depth": "full", "note": "All files read."},
+  {"module": "web/src tests", "depth": "full", "note": "utils, clipboard, approvals, session, threads and pages tests read. Their fixed dates in January 2027 are only shown, so the turn of the year does not break them."},
+  {"module": "src (product code)", "depth": "partial", "note": "Only the parts needed to judge a test: sync, membership, purge, coordination, uploads, web sessions, backup, retention."},
+  {"module": "Other tests, scripts and workflows", "depth": "skimmed", "note": "Searched, with short excerpts of profiles.rs, self_update.rs and preview.yml. Not reviewed."}
+ ],
+ "checks_run": [
+  "Read and searched files in the exported checkout; no build, test, network, git or docker command was run.",
+  "Parsed this report as JSON and compared its keys with the schema."
+ ],
+ "limitations": [
+  "No test was run and no fix was undone to see its test fail; that a test can fail is judged from the code.",
+  "TESTB22-006 and the script-key part of TESTA26-02 were not verified.",
+  "Several tests use an expiry of 2030-01-01 and will need a later date by then."
+ ],
+ "release_blockers": []
+}

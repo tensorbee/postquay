@@ -1,0 +1,139 @@
+{
+  "summary": "Round 51 read-only sync-client audit of snapshot e1d3acd verified all four Cycle 50 sync-client fixes pending review (LC50C-001, LC50D-001, SC50-001, SC50-002/LC50D-002) and prior cycle fixes across src/sync.rs, src/workers.rs, src/client/*, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, src/service.rs, src/messages.rs, src/bindings.rs, src/spool.rs, and src/sync_quarantine.rs. Two new proven defects were identified: (1) SC51-001 (P2), where workers::reconcile_publish and workers::settle_mutation collapse auth-loss and device-revocation errors (GrantRevoked, ReauthRequired, Locked, MissingSecret) into WorkerFailure::Uncertain -> WorkerStatus::Offline, suppressing S4-R3 revocation_epoch bumps, draft holding, wake cancellation, and credential-store unlock polling, and allowing pre-revocation drafts to auto-replay after a subsequent re-login; and (2) SC51-002 (P3), where sync::ingest_snapshot lacks a forward-progress guard on has_more: true pages with next_after_seq <= current.last_seq, causing an unbounded zero-backoff HTTP and SQLite write loop.",
+  "findings": [
+    {
+      "id": "SC51-001",
+      "title": "reconcile_publish and settle_mutation swallow GrantRevoked/ReauthRequired/Locked into WorkerStatus::Offline, bypassing S4-R3 revocation holding",
+      "category": "messaging-integrity-and-auth-loss",
+      "location": "src/workers.rs:2050-2069, src/workers.rs:3640-3688, src/workers.rs:4442-4535; src/service.rs:5450-5456, 5770-5780, 18573-18775, 24115-24124",
+      "evidence": "In src/workers.rs:4450-4526, reconcile_publish discards the exact WorkerFailure from fetch_operation (lines 4463, 4519), renew_session (line 4496), and PublishAttempt::Refused(_) (line 4522, matching GrantRevoked/ReauthRequired/Locked/MissingSecret) and returns Err(WorkerFailure::Uncertain). In src/workers.rs:2059-2065, run_job maps Err(WorkerFailure::Uncertain) for WorkerRequest::PublishMessage to WorkerReport { outcome: Failed(Uncertain), status: WorkerStatus::Offline { error: \"remote_unavailable\" }, last_sync: None }. Identically, settle_mutation (src/workers.rs:3640-3667) maps any call_with_token error (line 3651) and any non-200 HTTP status including 403 device_revoked/account_disabled (line 3654) to Err(WorkerFailure::Uncertain), which mutation_with_recovery callers convert via WorkerReport::failed -> status_for(&WorkerFailure::Uncertain) (src/workers.rs:943-945) into WorkerStatus::Offline. On the service thread, DeferredKind::Publish (src/service.rs:18573) applies Offline instead of ReauthRequired { error: \"device_revoked\" } / Locked; PendingUpload::handle_report (src/service.rs:5450-5456) only sets sign_in_lost on ReauthRequired | Locked and ignores Offline; hold_publish_after_revocation (src/service.rs:18753) and commit_uncertain_with_revocation (src/service.rs:5770) see no revocation_epoch change or revocation error; and background_queue_reconcile (src/service.rs:24115-24124) skips profiles whose runtime status is OFFLINE.",
+      "reproduction": "1. Sign in a profile with a running remote channel and stage a consented send (--allow-queue) or attachment upload (or an operation-keyed mutation such as HistoryTrim/LifecycleAction/AccountLeave). 2. Inject a transport error or proxy 502/504 on the initial POST so publish_message enters reconcile_publish (or mutation_with_recovery enters settle_mutation). 3. Revoke the device grant (403 device_revoked / account_disabled), expire the refresh token (401 invalid_token), or lock the credential store before fetch_operation runs. 4. Observe WorkerReport carries WorkerStatus::Offline { error: \"remote_unavailable\" }. profiles.observed_state becomes offline (last_error = remote_unavailable), sync_runtime.revocation_epoch is not incremented, queued and newly uncertain drafts remain in outbox instead of moving to held_drafts (grant_revoked), pending wakes are not cancelled, and if the user re-logs in before another request discovers the revocation, the pre-revocation outbox rows auto-replay under the new sign-in.",
+      "root_cause": "reconcile_publish and settle_mutation conflate the per-operation delivery outcome (which must remain WorkerFailure::Uncertain so S4-R1 never turns an ambiguous write into a clean failure) with the profile connection/auth status in WorkerReport.status, dropping the underlying auth-loss or revocation failure instead of propagating it in WorkerReport.status.",
+      "impact": "Violates S4-R3 when a device or account revocation occurs during ambiguous publish or mutation recovery: revocation_epoch is not bumped, pre-revocation consented/attachment drafts are not held and can silently auto-replay after a subsequent re-login, pending wakes are not cancelled, the worker/stream are not paused, and profiles with a locked credential store or revoked grant are misreported as offline while background_queue_reconcile skips the profile.",
+      "recommendation": "Preserve the underlying WorkerStatus when reconcile_publish or settle_mutation returns an uncertain outcome: carry an optional auth-loss status alongside Uncertain (e.g., returning (WorkerFailure, WorkerStatus) or WorkerFailure::UncertainWithStatus(WorkerStatus) or computing report.status from the terminal auth failure in publish_message/mutation_with_recovery) so WorkerReport.outcome remains Failed(WorkerFailure::Uncertain) (preserving S4-R1 uncertain_outcome and exit 7) while WorkerReport.status reports ReauthRequired { error: \"device_revoked\" | \"invalid_token\" | \"credential_not_found\" } or Locked. In settle_mutation, inspect non-200 responses through remote_failure(&response) before mapping to Uncertain so 403 device_revoked/account_disabled also emits ReauthRequired { error: \"device_revoked\" }. Also ensure PendingUpload::handle_report applies sign_in_lost before commit_uncertain_with_revocation (or via daemon_loop before holding) so an in-flight upload whose Publish phase hit revocation during reconcile_publish is immediately held as grant_revoked with may_have_arrived = 1.",
+      "tradeoffs": "Slightly enriches the internal error return type between reconcile_publish/settle_mutation and run_job in src/workers.rs. No wire protocol or CLI exit-code change: callers still receive uncertain_outcome (exit 7) while the daemon enforces the observed auth/revocation barrier immediately.",
+      "verification": "Add unit tests in src/workers.rs and src/service.rs covering (a) publish_message where POST #1 is ambiguous and fetch_operation returns 403 device_revoked, 401 invalid_token, or Locked, verifying WorkerReport.outcome == Failed(Uncertain) and WorkerReport.status == ReauthRequired { error: \"device_revoked\" } / ReauthRequired { error: \"invalid_token\" } / Locked; (b) DeferredKind::Publish and PendingUpload receiving that report, verifying revocation_epoch increments, outbox rows move to held_drafts with reason grant_revoked and may_have_arrived = 1, wakes cancel, and a subsequent profile login does not auto-replay the draft; and (c) settle_mutation encountering 403 device_revoked on GET /v1/operations/{id}, verifying ReauthRequired { error: \"device_revoked\" } status alongside Uncertain outcome.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC51-002",
+      "title": "sync::ingest_snapshot lacks a non-progress guard for has_more: true pages, causing an unbounded zero-backoff HTTP and SQLite write loop",
+      "category": "reliability-and-scalability",
+      "location": "src/sync.rs:2419-2445, 2569-2581; src/service.rs:21193-21225, 23110-23127",
+      "evidence": "In src/sync.rs:2419-2430, ingest_snapshot computes last_seq = page.next_after_seq.max(current.last_seq) whenever page.has_more is true, commits the SQLite transaction updating sync_cursors to the unchanged last_seq and state = 'snapshot', and returns Ok(SnapshotResult::Advanced { has_more: true, ... }) at lines 2569-2574. In src/service.rs:23121-23125, apply_snapshot_page clears gap state and calls sync_runtime.continue_with(channel_id). In src/service.rs:21197, DeferredKind::Sync treats Ok(()) with HTTP 200 as fetch_succeeded = true and calls sync_runtime.fetch_worked(&channel_id) (resetting backoff to zero). By contrast, a valid server snapshot page (src/server/sync.rs:321-418) strictly has next_after_seq > after_seq whenever has_more is true, and all three sibling client pagination paths guard against non-progress: ingest_events_notifying (src/sync.rs:2053-2067), apply_retirements_page (src/service.rs:22668-22675), and workers::read_thread (src/workers.rs:5238).",
+      "reproduction": "1. Put a running remote channel cursor into state = 'snapshot' at last_seq = N. 2. Serve HTTP 200 from GET /v1/channels/{id}/snapshot with has_more: true, snapshot_head >= N, generation == current, and next_after_seq <= N (e.g., an empty page or stale cached page with next_after_seq == N). 3. Observe ingest_snapshot commits a SQLite write transaction with last_seq still N and returns SnapshotResult::Advanced { has_more: true }. 4. apply_snapshot_page calls sync_runtime.continue_with(channel_id) and DeferredKind::Sync calls fetch_worked, immediately re-submitting FetchSnapshot with the identical after_seq = N in a tight zero-backoff loop.",
+      "root_cause": "ingest_snapshot clamps last_seq with page.next_after_seq.max(current.last_seq) without rejecting the invalid combination page.has_more && page.next_after_seq <= current.last_seq before committing and signalling continuation.",
+      "impact": "A faulty server or misconfigured intermediary returning a non-advancing snapshot page with has_more: true wedges the channel in an infinite zero-backoff fetch loop, saturating the profile worker queue and generating continuous SQLite WAL write transactions until the channel is stopped or detached.",
+      "recommendation": "In sync::ingest_snapshot (before opening the write transaction, right after snapshot_regression), reject any page where page.has_more && page.next_after_seq <= current.last_seq with Err(invalid_remote_response()). Because DeferredKind::Sync routes Err(...) from apply_snapshot_page into sync_runtime.retry_fetch(&channel_id) (src/service.rs:21227-21230), the channel immediately enters bounded exponential backoff without mutating SQLite or resetting fetch_worked.",
+      "tradeoffs": "Cannot affect valid servers because src/server/sync.rs:321-418 only sets has_more = true when messages is non-empty and every returned message has seq >= after_seq + 1, guaranteeing next_after_seq > current.last_seq.",
+      "verification": "Add a unit test in src/sync.rs asserting that ingest_snapshot returns Err(invalid_remote_response) and performs no cursor update when page.has_more == true and page.next_after_seq <= current.last_seq (both with empty messages and with duplicate messages at <= current.last_seq), plus a service-level sync test verifying retry_fetch backoff is scheduled instead of continue_with.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All four Cycle 50 sync-client fixes (LC50C-001, LC50D-001, SC50-001, SC50-002/LC50D-002) are cleanly implemented end-to-end with matching SQLite transaction boundaries and runtime epoch/state-machine tracking.",
+    "Strong single-writer architecture: workers never touch SQLite, file I/O is isolated to FilePool, and SQLite write transactions remain short with explicit SAVEPOINT rollback guards (messages::mark_accepted, bindings::set_resolved_state, spool::release).",
+    "Transport/client hygiene in src/client/http.rs, src/client/ws.rs, and src/client/credential.rs is thorough: redirects disabled, strict HTTPS/private-address validation with loopback-only HTTP opt-in, bounded response/stream frame limits, server-supplied approval_url stripping, zeroizing secret wrappers, and token/secret redaction.",
+    "Durable crash-recovery machinery (being_sent, pending_accepted, pending_uncertain, pending_revoked_holds, pending_stream_auth, pending_logout, revocation_epoch, drain_pending) handles transient SQLite failures and out-of-order worker reports coherently across publish, upload, reconciliation, and logout paths.",
+    "Attachment spool and cache lifecycle enforces copy-before-publish, atomic rename-after-digest-verification, quarantine on mismatch, and atomic DB-before-unlink release."
+  ],
+  "coverage": [
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3590). Verified LC50C-001 (PendingUncertain and queue_pending_uncertain at lines 344-354, 439-444, 871-891), LC50D-001 (epoch-keyed purge_inflight/retirement_inflight and epoch-checked finish_purge_probe/finish_retirement_fetch at lines 509-527, 893-903, 991-1001), SC42-001 (drain_pending across lifecycle/snapshot/tail), SYNC-001..SYNC-014, LC-004, LC-007, LC-010, LC38C-01, LC40B-001, SC40-002. Found SC51-002 in ingest_snapshot (lines 2419-2445, 2569-2581)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5455). Verified LC-001, LC-003, LC-005, LC-008, LC-009, LC-012, SC40-004, SC41-001, SC47-001, SC48-001, LC49C-001, token refresh serialization, WebSocket frame/backoff/auth handling, download resume bounds, and queue_pass ordering. Found SC51-001 in reconcile_publish (lines 4442-4535), settle_mutation (lines 3640-3667), and run_job PublishMessage (lines 2050-2069)."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-489). Verified origin normalization/validation, loopback HTTP policy, and profile name validation."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1750). Verified LC-006, ARCH38-002, redirect disabling, bounded response reading, proxy non-JSON error handling (refusal -> Value::Null), Retry-After parsing, and multipart/chunked attachment upload/download routes."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-630). Verified 4001/4003/4004 close-code classification, backoff jitter, frame size limits, and stream state transitions."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-274). Verified Zeroizing secret handling, CredentialError classification (NotFound vs Locked/Unavailable), and store abstraction."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-640). Verified profile persistence, is_revoked classification, set_observed_and_pause_channels, and ProfileRuntime state tracking."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1335). Verified status/snapshot aggregation, redaction, and connection/stream/queue reporting."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-845). Verified manifest/evidence digesting, cache path layout, quarantine handling, and clear_channel_cache_rows."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1735). Verified wake scheduling, profile/channel/binding cancellation, demoted-agent wake cancellation, and WakeSupervisor supervision."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "full",
+      "note": "Read production orchestration paths (lines 1-2400, 3201-13600, 14401-25200; skipped only thin IPC client wrappers 2401-3200 and local history apply 13601-14400). Verified LC50C-001 (lines 7277-7341, 7671-7715, 18619-18653, 18740-18747, 18916-18923, 19069-19077, 24455-24472), LC50D-001 (lines 1525-1542, 20975-21060, 22610-22637), SC50-001 (lines 7548-7552, 15197-15204, 18518-18523), SC50-002/LC50D-002 (lines 18868-18882, 19450-19470), and earlier sync-client fixes (LC38D-01 through LC49D-001, SC39-001 through SC49-002). Traced SC51-001 and SC51-002 service-thread impacts."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-4000 covering remote staging, pending_upload_operations, upload_progress transitions, mark_accepted, mark_state, mark_refused, mark_unanswered, mark_unanswered_by_operation (LC50C-001, lines 1417-1467), doubt_operation, expire_queued_excluding, barrier_for, hold_draft, record_membership_revoked (SC50-002/LC50D-002, lines 2338-2353), hold_profile_drafts_with_reason, resubmit_commit, accept_held, and inbox."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1600 covering channel state transitions (LC48B-001 savepoint), detach/export/reattach (LC46B-001), apply_purged, set_observed_lifecycle, and session context validation."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-605). Verified quarantine_regression, quarantine_purged, quarantine_rows (may_have_arrived and staged_files preservation), find, discard, and count."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "partial",
+      "note": "Read production code (lines 1-500). Verified reserve, stage_rows, unreferenced_staged, SAVEPOINT-wrapped release (SC44-002), reclaim, sweep, and manifest payload merging."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "partial",
+      "note": "Read production code (lines 1-570) to cross-check wire contracts: confirmed event_json embeds message.attribution (eliminating a false-positive hypothesis on rehydrate_thread) and confirmed snapshot_page strictly guarantees next_after_seq > after_seq whenever has_more is true (confirming SC51-002)."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code path tracing across src/sync.rs, src/workers.rs, src/client/*, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, src/service.rs, src/messages.rs, src/bindings.rs, src/sync_quarantine.rs, src/spool.rs, and src/server/sync.rs against commit e1d3acd",
+    "Verification of all Cycle 50 and prior sync-client 'fixed pending review' findings from review-context/findings.md directly against the snapshot source code"
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no cargo build, cargo test, clippy, or runtime execution was performed.",
+    "Non-production unit test sections at the tails of large files (src/service.rs, src/messages.rs, src/workers.rs, src/sync.rs) and thin local IPC client wrappers in src/service.rs:2401-3200 were not read line-by-line."
+  ],
+  "release_blockers": []
+}

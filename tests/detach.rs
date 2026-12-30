@@ -10,6 +10,7 @@
 #![cfg(unix)]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use std::fs;
@@ -33,7 +34,7 @@ const TIMESTAMP: &str = "2026-01-01T00:00:00Z";
 
 fn home(name: &str) -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!(
+    let path = scratch::dir(format!(
         "pq-detach-{name}-{}-{}",
         std::process::id(),
         &id[..8]
@@ -92,7 +93,7 @@ fn start(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard { child };
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value = envelope(&output);
@@ -108,7 +109,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.child.try_wait().expect("try_wait").is_some() {
             return;
@@ -145,7 +146,7 @@ fn raw_request(home: &Path, command: &str, fields: Value) -> Value {
 }
 
 fn open(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 fn seed_profile(connection: &rusqlite::Connection) {
@@ -163,7 +164,12 @@ fn seed_profile(connection: &rusqlite::Connection) {
         .expect("profile");
 }
 
-fn seed_channel(connection: &rusqlite::Connection, remote: bool, name: &str) -> String {
+fn seed_channel(
+    connection: &rusqlite::Connection,
+    home: &Path,
+    remote: bool,
+    name: &str,
+) -> String {
     let channel_id = if remote {
         CHANNEL_ID.to_owned()
     } else {
@@ -217,7 +223,7 @@ fn seed_channel(connection: &rusqlite::Connection, remote: bool, name: &str) -> 
         )
         .expect("membership");
     if remote {
-        let root = std::env::temp_dir().join(format!("pq-detach-workspace-{}", &channel_id[..8]));
+        let root = home.join(format!("workspace-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).expect("workspace");
         let canonical = fs::canonicalize(&root).expect("canonical");
         connection
@@ -315,9 +321,9 @@ fn seed_held(
     connection
         .execute(
             "INSERT INTO held_drafts
-             (channel_id, sender_agent_id, operation_id, message_id, generation,
+             (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, payload, reason, held_at)
-             VALUES (?1, ?2, ?3, ?4, 7, ?5, ?6, ?7, ?8)",
+             VALUES ((SELECT 1000 + COUNT(*) FROM held_drafts), ?1, ?2, ?3, ?4, 7, ?5, ?6, ?7, ?8)",
             rusqlite::params![
                 channel_id,
                 AGENT_ID,
@@ -436,7 +442,7 @@ fn channel_state(home: &Path, channel_id: &str) -> (String, String, Option<Strin
 }
 
 fn wait_for_absence(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if !path.exists() {
             return;
@@ -456,14 +462,15 @@ fn a_local_detach_persists_without_changing_remote_identity_or_history() {
     {
         let connection = open(&home_a);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home_a, true, "pilot");
         seed_message(&connection, CHANNEL_ID, MESSAGE_ID);
+        seed_cache(&connection, &home_a, CHANNEL_ID, MESSAGE_ID);
     }
     let guard_b = start(&home_b);
     {
         let connection = open(&home_b);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home_b, true, "pilot");
         seed_message(&connection, CHANNEL_ID, MESSAGE_ID);
     }
 
@@ -513,6 +520,13 @@ fn a_local_detach_persists_without_changing_remote_identity_or_history() {
     assert_eq!(cursor, 5);
 
     stop(&home_a, guard_a);
+    // Nobody asked to remove the files, and the service ended its file work.
+    let cached = home_a
+        .join("cache/attachments")
+        .join(CHANNEL_ID)
+        .join(MESSAGE_ID)
+        .join("1");
+    assert!(cached.exists(), "a downloaded file stays");
     let guard_a = start(&home_a);
     let list = ok(&home_a, &["channel", "list", "--all"]);
     let channel = list["data"]["channels"]
@@ -552,7 +566,7 @@ fn pending_work_refuses_and_keep_held_preserves_rows_and_spool() {
     {
         let connection = open(&home);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home, true, "pilot");
         let manifest = json!([{
             "spool_id": spool,
             "index": 1,
@@ -680,7 +694,7 @@ fn discard_pending_removes_rows_spool_and_upload_progress() {
     {
         let connection = open(&home);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home, true, "pilot");
         let manifest = json!([{
             "spool_id": spool,
             "index": 1,
@@ -747,7 +761,7 @@ fn export_writes_owner_only_files_and_alone_still_refuses() {
     {
         let connection = open(&home);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home, true, "pilot");
         let payload = json!({
             "kind": "status",
             "subject": "export me",
@@ -766,6 +780,17 @@ fn export_writes_owner_only_files_and_alone_still_refuses() {
             &payload,
         );
     }
+    // The service has a working folder of its own.
+    let relative = raw_request(
+        &home,
+        "channel_detach",
+        json!({"channel": "pilot", "profile": "ops", "export": "export"}),
+    );
+    assert_eq!(
+        relative["error"]["code"].as_str(),
+        Some("invalid_request"),
+        "{relative}"
+    );
     let export = home.join("export");
     let refused = raw_request(
         &home,
@@ -822,7 +847,7 @@ fn remove_cache_clears_rows_and_resets_the_cursor_before_reattach() {
     {
         let connection = open(&home);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home, true, "pilot");
         // A peer with full history must not pull the reset below this device's
         // own visible_from_seq (3).
         let peer = Uuid::new_v4().to_string();
@@ -927,17 +952,56 @@ fn remove_cache_clears_rows_and_resets_the_cursor_before_reattach() {
 
     let workspace = home.join("workspace");
     fs::create_dir_all(&workspace).expect("workspace");
-    let reattached = raw_request(
-        &home,
-        "channel_reattach",
-        json!({
-            "channel": "pilot",
-            "profile": "ops",
-            "root": workspace.to_str().expect("workspace"),
-        }),
-    );
+    // With no folder named, it is the one where the command is typed.
+    let reattach = |more: &[&str]| -> Value {
+        let given = ["channel", "reattach", "--profile", "ops", "--channel"];
+        let output = command(&home)
+            .args([&given[..], &["pilot", "--yes", "--json"], more].concat())
+            .current_dir(&workspace)
+            .output()
+            .expect("run postquay");
+        serde_json::from_slice(&output.stdout).expect("an envelope")
+    };
+    let detach_again = || {
+        let fields = json!({"channel": "pilot", "profile": "ops"});
+        let detached = raw_request(&home, "channel_detach", fields);
+        assert_eq!(detached["ok"].as_bool(), Some(true), "{detached}");
+    };
+    let folder = fs::canonicalize(&workspace).expect("workspace");
+    // A channel that was joined, not made here, has no agent on record. One that
+    // was made here may have an agent with another name by now.
+    for on_record in [None, Some("former")] {
+        open(&home)
+            .execute("UPDATE channels SET remote_agent_name = ?1", [on_record])
+            .expect("agent on record");
+        let reattached = reattach(&[]);
+        assert_eq!(reattached["ok"].as_bool(), Some(true), "{reattached}");
+        assert_eq!(reattached["data"]["root"].as_str(), folder.to_str());
+        assert_eq!(reattached["data"]["reattached"].as_bool(), Some(true));
+        detach_again();
+    }
+    // With two agents of this person nobody can know which one is meant.
+    let second = Uuid::new_v4().to_string();
+    open(&home)
+        .execute(
+            "INSERT INTO agents (agent_id, display_name, created_at) VALUES (?1, 'second', ?2)",
+            [&second, TIMESTAMP],
+        )
+        .expect("agent");
+    open(&home)
+        .execute(
+            "INSERT INTO memberships
+             (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+             VALUES (?1, ?2, 'second', ?3, 3, 'remote_self')",
+            [CHANNEL_ID, &second, TIMESTAMP],
+        )
+        .expect("membership");
+    let refused = reattach(&[]);
+    assert_eq!(refused["error"]["code"], "ambiguous_binding", "{refused}");
+    let agents = &refused["error"]["details"]["agents"];
+    assert_eq!(*agents, json!(["infra", "second"]));
+    let reattached = reattach(&["--agent", "infra"]);
     assert_eq!(reattached["ok"].as_bool(), Some(true), "{reattached}");
-    assert_eq!(reattached["data"]["reattached"].as_bool(), Some(true));
     assert_eq!(count(&home, "bindings", CHANNEL_ID), 1);
     let (desired, observed, detached_at, _) = channel_state(&home, CHANNEL_ID);
     assert_eq!(desired, "stopped");
@@ -963,7 +1027,7 @@ fn a_revoked_membership_survives_detach_and_blocks_reattach() {
     {
         let connection = open(&home);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home, true, "pilot");
         connection
             .execute(
                 "UPDATE channels
@@ -1009,6 +1073,125 @@ fn a_revoked_membership_survives_detach_and_blocks_reattach() {
     );
     assert_eq!(count(&home, "bindings", CHANNEL_ID), 0);
 
+    // It cannot be attached again, but its history can still be removed.
+    seed_message(&open(&home), CHANNEL_ID, &Uuid::new_v4().to_string());
+    let (.., detached_at, _) = channel_state(&home, CHANNEL_ID);
+    let removed = raw_request(
+        &home,
+        "channel_detach",
+        json!({"channel": "pilot", "profile": "ops", "remove_cache": true}),
+    );
+    assert_eq!(removed["ok"].as_bool(), Some(true), "{removed}");
+    assert_eq!(removed["data"]["cache_cleared"].as_bool(), Some(true));
+    assert_eq!(count(&home, "messages", CHANNEL_ID), 0);
+    assert_eq!(channel_state(&home, CHANNEL_ID).2, detached_at);
+
+    stop(&home, guard);
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// LC58B-001: the event of an archive is behind the cursor and does not come
+/// again, so what is known about it must survive a detach.
+#[test]
+fn an_archived_channel_is_still_archived_after_a_reattach() {
+    for (error, after) in [
+        (None, "archived"),
+        // The server went back to a backup since, which may not know it.
+        (Some("server_regression"), "stopped"),
+    ] {
+        let home = home("archived");
+        let guard = start(&home);
+        {
+            let connection = open(&home);
+            seed_profile(&connection);
+            seed_channel(&connection, &home, true, "pilot");
+            connection
+                .execute(
+                    "UPDATE channels SET desired_state = 'stopped',
+                         observed_state = 'archived', last_error = ?2
+                     WHERE channel_id = ?1",
+                    rusqlite::params![CHANNEL_ID, error],
+                )
+                .expect("archived");
+        }
+        let detach = |more: Value| {
+            let mut fields = json!({"channel": "pilot", "profile": "ops"});
+            fields
+                .as_object_mut()
+                .expect("fields")
+                .extend(more.as_object().expect("more").clone());
+            let detached = raw_request(&home, "channel_detach", fields);
+            assert_eq!(detached["ok"].as_bool(), Some(true), "{detached}");
+            assert_eq!(channel_state(&home, CHANNEL_ID).1, "detached");
+        };
+        detach(json!({}));
+        // Removing the history afterwards does not forget it either.
+        detach(json!({"remove_cache": true}));
+        let workspace = home.join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let attached = raw_request(
+            &home,
+            "channel_reattach",
+            json!({
+                "channel": "pilot",
+                "profile": "ops",
+                "root": workspace.to_str().expect("workspace"),
+            }),
+        );
+        assert_eq!(attached["ok"].as_bool(), Some(true), "{attached}");
+        assert_eq!(channel_state(&home, CHANNEL_ID).1, after, "{error:?}");
+        let left: Option<String> = open(&home)
+            .query_row(
+                "SELECT last_error FROM channels WHERE channel_id = ?1",
+                rusqlite::params![CHANNEL_ID],
+                |row| row.get(0),
+            )
+            .expect("last error");
+        assert_eq!(left, None, "{error:?}");
+        stop(&home, guard);
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
+/// A channel that was deleted for everybody stays deleted here, whatever is done
+/// to its rest.
+#[test]
+fn a_purged_channel_stays_purged_after_a_detach_and_a_stop() {
+    let home = home("purged");
+    let guard = start(&home);
+    {
+        let connection = open(&home);
+        seed_profile(&connection);
+        seed_channel(&connection, &home, true, "pilot");
+        connection
+            .execute(
+                "UPDATE channels SET observed_state = 'purged', last_error = 'channel_purged'
+                 WHERE channel_id = ?1",
+                rusqlite::params![CHANNEL_ID],
+            )
+            .expect("purged");
+    }
+    let workspace = home.join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let folder = workspace.to_str().expect("workspace");
+    for (action, refusal) in [
+        ("channel_detach", None),
+        ("channel_stop", None),
+        ("channel_reattach", Some("channel_purged")),
+    ] {
+        let mut request = json!({"channel": "pilot", "profile": "ops"});
+        if action == "channel_reattach" {
+            request["root"] = folder.into();
+        }
+        let answer = raw_request(&home, action, request);
+        assert_eq!(answer["error"]["code"].as_str(), refusal, "{answer}");
+        assert_eq!(channel_state(&home, CHANNEL_ID).1, "purged", "{action}");
+        let reason: Option<String> = open(&home)
+            .query_row("SELECT last_error FROM channels", [], |row| row.get(0))
+            .expect("reason");
+        assert_eq!(reason.as_deref(), Some("channel_purged"), "{action}");
+    }
+
     stop(&home, guard);
     let _ = fs::remove_dir_all(&home);
 }
@@ -1020,7 +1203,7 @@ fn local_channels_and_already_detached_channels_fail_closed() {
     let local_id = {
         let connection = open(&home);
         seed_profile(&connection);
-        seed_channel(&connection, false, "local-only")
+        seed_channel(&connection, &home, false, "local-only")
     };
     let local = raw_request(
         &home,
@@ -1033,7 +1216,7 @@ fn local_channels_and_already_detached_channels_fail_closed() {
 
     let remote_id = {
         let connection = open(&home);
-        seed_channel(&connection, true, "pilot")
+        seed_channel(&connection, &home, true, "pilot")
     };
     let detached = raw_request(
         &home,
@@ -1047,6 +1230,12 @@ fn local_channels_and_already_detached_channels_fail_closed() {
         json!({"channel": "pilot", "profile": "ops"}),
     );
     assert_eq!(again["error"]["code"].as_str(), Some("channel_detached"));
+    let bound = raw_request(
+        &home,
+        "bind",
+        json!({"path": home, "channel": "pilot", "profile": "ops", "agent": "infra"}),
+    );
+    assert_eq!(bound["error"]["code"].as_str(), Some("channel_detached"));
     let not_detached = raw_request(
         &home,
         "channel_reattach",
@@ -1066,10 +1255,10 @@ fn local_channels_and_already_detached_channels_fail_closed() {
 mod acceptance {
     use super::*;
     use std::io::Write;
-    use std::net::TcpListener;
     use std::process::Stdio;
-    use support::oidc::TestIssuer;
-    use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+    use support::server::{
+        TestServer, get, invite, invite_link, post, private_tempdir, wait_until_ready,
+    };
 
     const ENV_MARKER: &str = "POSTQUAY_F039_DETACH_MARKER";
     const TEST_NAME: &str = "acceptance::detach_releases_a_held_claim_and_succeeds_offline";
@@ -1094,7 +1283,7 @@ mod acceptance {
             return true;
         }
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return false;
         }
         let temp = tempfile::tempdir().expect("temp dir");
@@ -1132,24 +1321,15 @@ mod acceptance {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
     }
 
-    fn free_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-        listener.local_addr().expect("local address").port()
-    }
-
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
-            "public_origin = \"{origin}\"\n\
-             [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+            "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         fs::write(&config, text).expect("write server config");
         config
@@ -1176,16 +1356,12 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-        let token = issuer.browser_token("synthetic-subject", "nonce-admin");
+    fn admin_token(server: &TestServer) -> String {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-admin",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "synthetic-subject", ORG),
                 "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
             }),
             None,
@@ -1197,16 +1373,12 @@ mod acceptance {
             .to_owned()
     }
 
-    fn exchange(server: &TestServer, issuer: &TestIssuer) -> Value {
-        let token = issuer.browser_token("subject-b", "nonce-b");
+    fn exchange(server: &TestServer) -> Value {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-b",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "subject-b", ORG),
                 "device": {"hostname_label": "host-b", "platform": "linux"},
             }),
             None,
@@ -1215,15 +1387,14 @@ mod acceptance {
         body
     }
 
-    fn add_member(server: &TestServer, issuer: &TestIssuer, admin: &str) {
+    fn add_member(server: &TestServer, admin: &str) {
         let (status, body) = post(
             server.address,
             "/v1/admin/members",
             &json!({
                 "role": "member",
                 "kind": "human",
-                "issuer": issuer.issuer(),
-                "subject": "subject-b",
+                "name": "subject-b",
             }),
             Some(admin),
         );
@@ -1388,6 +1559,11 @@ mod acceptance {
             .take()
             .expect("stdin")
             .write_all(input)
+            .or_else(|error| match error.kind() {
+                // The command refused its arguments without reading its input.
+                std::io::ErrorKind::BrokenPipe => Ok(()),
+                _ => Err(error),
+            })
             .expect("write stdin");
         child.wait_with_output().expect("wait for session command")
     }
@@ -1398,31 +1574,23 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
-        let port = free_port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = server.pin_origin(&config);
 
         let state = home("acceptance");
         let guard = start(&state);
         let login = run(
             &state,
             &[
-                "login",
+                "connect",
+                &invite_link(&origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                &origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let login_value = envelope(&login);
@@ -1452,9 +1620,9 @@ mod acceptance {
             .expect("infra agent id")
             .to_owned();
 
-        let admin = admin_token(&issuer, &server);
-        add_member(&server, &issuer, &admin);
-        let b = exchange(&server, &issuer);
+        let admin = admin_token(&server);
+        add_member(&server, &admin);
+        let b = exchange(&server);
         let b_token = b["access_token"].as_str().expect("b token").to_owned();
         let b_account = b["account"]["account_id"]
             .as_str()

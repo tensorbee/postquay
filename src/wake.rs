@@ -20,12 +20,12 @@
 use crate::domain::ErrorBody;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,8 @@ pub const MAX_FAILURES: usize = 10;
 pub const LAUNCH_QUEUE: usize = 4;
 /// How often the supervisor polls running children.
 const SUPERVISOR_POLL: Duration = Duration::from_millis(50);
+/// For a launcher that was told to end, before it is killed.
+const TIME_TO_END: Duration = Duration::from_secs(2);
 
 pub const OUTCOME_LAUNCHED: &str = "launched";
 pub const OUTCOME_FAILED: &str = "failed";
@@ -340,6 +342,7 @@ pub fn feature_value(connection: &Connection, binding_id: &str) -> Value {
 }
 
 /// The bounded per-channel wake block carried by the operator snapshot.
+#[cfg(test)]
 pub fn channel_summary(connection: &Connection, channel_id: &str) -> Value {
     let mut statement = match connection.prepare(
         "SELECT binding_id FROM bindings WHERE channel_id = ?1
@@ -356,6 +359,13 @@ pub fn channel_summary(connection: &Connection, channel_id: &str) -> Value {
         Err(_) => return json!({"bindings": [], "truncated": false}),
     };
     drop(statement);
+    channel_summary_for_bindings(connection, &ids)
+}
+
+/// Build the bounded per-channel wake block from pre-loaded binding IDs
+/// ordered by `(agent_id, binding_id)` so `snapshot::snapshot` never rescans
+/// `bindings` per channel (SC38-002 / ARCH38-001).
+pub fn channel_summary_for_bindings(connection: &Connection, ids: &[String]) -> Value {
     let truncated = ids.len() > 10;
     let bindings: Vec<Value> = ids
         .iter()
@@ -428,7 +438,11 @@ pub fn configure(
 
     let host = request.host.ok_or_else(ErrorBody::invalid_request)?;
     if !HOSTS.contains(&host) {
-        return Err(ErrorBody::unsupported_host());
+        return Err(ErrorBody::new(
+            "unsupported_host",
+            false,
+            format!("Unknown host. Use one of these: {}.", HOSTS.join(", ")),
+        ));
     }
     let launcher = request.launcher.ok_or_else(ErrorBody::invalid_request)?;
     let path = Path::new(launcher);
@@ -602,40 +616,63 @@ pub fn cancel_profile(
         .map_err(|_| journal_error())
 }
 
-/// The bindings whose pending wakes a channel cancellation covers. The caller
-/// reads this before cancelling, then hands the IDs to the supervisor so an
-/// in-flight launcher is killed promptly (finding 1).
-pub fn pending_bindings_for_channel(connection: &Connection, channel_id: &str) -> Vec<String> {
-    let mut statement = match connection.prepare(
-        "SELECT DISTINCT binding_id FROM wake_records
-         WHERE channel_id = ?1 AND wake_requested_at IS NOT NULL
-           AND session_started_at IS NULL
-           AND (wake_outcome IS NULL OR wake_outcome IN ('launched', 'timeout'))",
-    ) {
-        Ok(statement) => statement,
-        Err(_) => return Vec::new(),
-    };
-    statement
-        .query_map(params![channel_id], |row| row.get::<_, String>(0))
-        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+/// The bindings of a channel, whose launchers a cancellation stops, also those
+/// whose agent has already begun. Read them before a detach or purge deletes
+/// them.
+pub fn bindings_of_channel(connection: &Connection, channel_id: &str) -> Vec<String> {
+    binding_ids(
+        connection,
+        "SELECT binding_id FROM bindings WHERE channel_id = ?1",
+        channel_id,
+    )
+}
+
+/// Cancel every pending wake of one departing/reassigned agent in one channel
+/// and return its binding IDs so callers can stop any running launchers
+/// (SC38-003).
+pub fn cancel_agent(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    class: &str,
+) -> Vec<String> {
+    let bindings = bindings_of_agent(connection, channel_id, agent_id);
+    for binding_id in &bindings {
+        let _ = cancel_binding(connection, binding_id, class);
+    }
+    bindings
+}
+
+/// The bindings of one departing agent in one channel.
+pub fn bindings_of_agent(connection: &Connection, channel_id: &str, agent_id: &str) -> Vec<String> {
+    connection
+        .prepare("SELECT binding_id FROM bindings WHERE channel_id = ?1 AND agent_id = ?2")
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![channel_id, agent_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        })
         .unwrap_or_default()
 }
 
-/// The bindings whose pending wakes a profile cancellation covers.
-pub fn pending_bindings_for_profile(connection: &Connection, profile_id: &str) -> Vec<String> {
-    let mut statement = match connection.prepare(
-        "SELECT DISTINCT binding_id FROM wake_records
-         WHERE wake_requested_at IS NOT NULL
-           AND session_started_at IS NULL
-           AND (wake_outcome IS NULL OR wake_outcome IN ('launched', 'timeout'))
-           AND channel_id IN (SELECT channel_id FROM channels WHERE profile_id = ?1)",
-    ) {
-        Ok(statement) => statement,
-        Err(_) => return Vec::new(),
-    };
-    statement
-        .query_map(params![profile_id], |row| row.get::<_, String>(0))
-        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+/// The bindings of every channel of a profile.
+pub fn bindings_of_profile(connection: &Connection, profile_id: &str) -> Vec<String> {
+    binding_ids(
+        connection,
+        "SELECT binding_id FROM bindings
+         WHERE channel_id IN (SELECT channel_id FROM channels WHERE profile_id = ?1)",
+        profile_id,
+    )
+}
+
+fn binding_ids(connection: &Connection, query: &str, id: &str) -> Vec<String> {
+    connection
+        .prepare(query)
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![id], |row| row.get::<_, String>(0))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        })
         .unwrap_or_default()
 }
 
@@ -711,9 +748,13 @@ pub fn record_claimed(
     binding_id: &str,
     issued_at_millis: u64,
 ) {
-    if !channel_running(connection, channel_id).unwrap_or(false) {
-        let _ = cancel_binding(connection, binding_id, CLASS_CHANNEL_STOPPED);
-        return;
+    match channel_running(connection, channel_id) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = cancel_binding(connection, binding_id, CLASS_CHANNEL_STOPPED);
+            return;
+        }
+        Err(_) => return,
     }
     let _ = connection.execute(
         &format!(
@@ -798,14 +839,36 @@ pub enum WakeReport {
         channel_id: String,
         message_id: String,
     },
-    /// The child exited (`launched`) or was killed at `max_runtime` (`timeout`),
-    /// or the spawn failed (`failed`).
+    /// The child exited (`launched`), was killed at `max_runtime` (`timeout`),
+    /// or could not be started or ended with an error (`failed`).
     Finished {
         binding_id: String,
         channel_id: String,
         message_id: String,
         outcome: &'static str,
     },
+}
+
+fn session_started(connection: &Connection, report: &WakeReport) -> bool {
+    let (WakeReport::Started {
+        binding_id,
+        channel_id,
+        message_id,
+    }
+    | WakeReport::Finished {
+        binding_id,
+        channel_id,
+        message_id,
+        ..
+    }) = report;
+    connection
+        .query_row(
+            "SELECT session_started_at IS NOT NULL FROM wake_records
+             WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
+            params![channel_id, message_id, binding_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
 }
 
 pub fn apply_report(connection: &Connection, report: &WakeReport) {
@@ -849,7 +912,10 @@ pub fn apply_report(connection: &Connection, report: &WakeReport) {
         } => {
             let (state, class) = match *outcome {
                 OUTCOME_TIMEOUT => (OUTCOME_TIMEOUT, Some(CLASS_TIMEOUT)),
-                OUTCOME_FAILED => (OUTCOME_FAILED, Some(CLASS_LAUNCH_FAILED)),
+                // An agent that read its messages was launched, however it ended.
+                OUTCOME_FAILED if !session_started(connection, report) => {
+                    (OUTCOME_FAILED, Some(CLASS_LAUNCH_FAILED))
+                }
                 _ => (OUTCOME_LAUNCHED, None),
             };
             let _ = connection.execute(
@@ -887,8 +953,33 @@ pub struct WakeSupervisor {
     cancellations: Option<mpsc::Sender<(u64, Vec<String>)>>,
     reports: Receiver<WakeReport>,
     sequence: AtomicU64,
+    shared: Shared,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+}
+
+/// What the supervisor has in hand, by binding.
+#[derive(Default)]
+struct InHand {
+    /// How many launches were handed over and have not started.
+    waiting: HashMap<String, usize>,
+    running: HashSet<String>,
+}
+
+type Shared = Arc<Mutex<InHand>>;
+
+fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, InHand> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn no_longer_waits(shared: &Shared, binding_id: &str) {
+    let waiting = &mut lock(shared).waiting;
+    if let Some(count) = waiting.get_mut(binding_id) {
+        *count -= 1;
+        if *count == 0 {
+            waiting.remove(binding_id);
+        }
+    }
 }
 
 impl WakeSupervisor {
@@ -898,12 +989,15 @@ impl WakeSupervisor {
         let (reports_tx, reports) = mpsc::channel::<WakeReport>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&shutdown);
-        let handle = thread::spawn(move || supervise(incoming, controls, reports_tx, flag));
+        let shared = Shared::default();
+        let theirs = Arc::clone(&shared);
+        let handle = thread::spawn(move || supervise(incoming, controls, reports_tx, theirs, flag));
         Self {
             requests: Some(requests),
             cancellations: Some(cancellations),
             reports,
             sequence: AtomicU64::new(0),
+            shared,
             shutdown,
             handle: Some(handle),
         }
@@ -916,10 +1010,83 @@ impl WakeSupervisor {
             return false;
         };
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
+        let binding_id = request.binding_id.clone();
+        *lock(&self.shared)
+            .waiting
+            .entry(binding_id.clone())
+            .or_default() += 1;
         match sender.try_send((sequence, request)) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+            Ok(()) => {
+                self.wake_thread();
+                true
+            }
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                no_longer_waits(&self.shared, &binding_id);
+                false
+            }
         }
+    }
+
+    /// Whether a launch of this binding has still to start. What it starts
+    /// reads every message that is there by then.
+    fn waits(&self, binding_id: &str) -> bool {
+        lock(&self.shared).waiting.contains_key(binding_id)
+    }
+
+    /// Every binding with a program that runs or is about to.
+    fn busy(&self) -> Vec<String> {
+        let in_hand = lock(&self.shared);
+        let waiting = in_hand.waiting.keys();
+        in_hand.running.iter().chain(waiting).cloned().collect()
+    }
+
+    /// Stop what works for a channel that no longer runs. There are many ways to
+    /// stop, archive or lose a channel, here and on another computer, so this
+    /// looks at the result instead of waiting to be told.
+    pub fn stop_closed(&self, connection: &Connection) {
+        let mut closed = Vec::new();
+        for binding_id in self.busy() {
+            let channel = connection
+                .query_row(
+                    "SELECT b.channel_id,
+                            c.desired_state = 'running' AND c.observed_state NOT IN
+                                ('membership_revoked', 'archived', 'purged', 'detached'),
+                            b.enabled,
+                            COALESCE(m.origin <> 'remote_peer', 0)
+                     FROM bindings b
+                     JOIN channels c ON c.channel_id = b.channel_id
+                     LEFT JOIN memberships m
+                       ON m.channel_id = b.channel_id AND m.agent_id = b.agent_id
+                     WHERE b.binding_id = ?1",
+                    params![binding_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, bool>(1)?,
+                            row.get::<_, bool>(2)?,
+                            row.get::<_, bool>(3)?,
+                        ))
+                    },
+                )
+                .optional();
+            match channel {
+                Ok(Some((_, true, true, true))) | Err(_) => continue,
+                Ok(Some((channel_id, false, _, _))) => {
+                    let _ = cancel_channel(connection, &channel_id, CLASS_CHANNEL_STOPPED);
+                }
+                // The folder now belongs to another channel.
+                Ok(Some((_, true, false, _))) => {
+                    let _ = cancel_binding(connection, &binding_id, CLASS_BINDING_DISABLED);
+                }
+                // The agent departed or was reassigned to another account (SC38-003).
+                Ok(Some((_, true, true, false))) => {
+                    let _ = cancel_binding(connection, &binding_id, CLASS_MEMBERSHIP_REVOKED);
+                }
+                Ok(None) => {}
+            }
+            closed.push(binding_id);
+        }
+        self.cancel(&closed);
     }
 
     /// Kill every running child of these bindings and discard launches that were
@@ -934,6 +1101,13 @@ impl WakeSupervisor {
         };
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
         let _ = sender.send((sequence, binding_ids.to_vec()));
+        self.wake_thread();
+    }
+
+    fn wake_thread(&self) {
+        if let Some(handle) = self.handle.as_ref() {
+            handle.thread().unpark();
+        }
     }
 
     pub fn try_report(&self) -> Option<WakeReport> {
@@ -946,6 +1120,7 @@ impl WakeSupervisor {
         self.shutdown.store(true, Ordering::SeqCst);
         self.requests = None;
         self.cancellations = None;
+        self.wake_thread();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -964,14 +1139,48 @@ struct RunningChild {
     binding_id: String,
     channel_id: String,
     message_id: String,
+    cwd: PathBuf,
     started: Instant,
     max_runtime: Duration,
+    /// The launcher ended and was reported, but it left programs behind. They
+    /// are stopped at the same limit and by the same events as the launcher.
+    ended: bool,
+    /// Since when it has been told to end.
+    stopping: Option<Instant>,
+}
+
+impl RunningChild {
+    /// Ask first: `session launch` then closes the session it opened.
+    fn end(&mut self) {
+        if self.stopping.is_none() {
+            ask_to_end(&mut self.child);
+            self.stopping = Some(Instant::now());
+        }
+    }
+
+    /// Whether one that was told to end is gone. When its time is up, it is
+    /// killed.
+    fn is_over(&mut self) -> bool {
+        let ended = !matches!(self.child.try_wait(), Ok(None));
+        if ended && !group_exists(&self.child) {
+            return true;
+        }
+        let late = self
+            .stopping
+            .is_none_or(|since| since.elapsed() >= TIME_TO_END);
+        if late {
+            kill_tree(&mut self.child);
+            let _ = self.child.wait();
+        }
+        late
+    }
 }
 
 fn supervise(
     incoming: Receiver<(u64, LaunchRequest)>,
     controls: Receiver<(u64, Vec<String>)>,
     reports: mpsc::Sender<WakeReport>,
+    shared: Shared,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut running: Vec<RunningChild> = Vec::new();
@@ -994,23 +1203,31 @@ fn supervise(
         // dropped, and a later legitimate wake is still spawned.
         for (sequence, binding_ids) in cancellations {
             let cancelled: HashSet<&str> = binding_ids.iter().map(String::as_str).collect();
-            let mut index = 0;
-            while index < running.len() {
-                if running[index].sequence < sequence
-                    && cancelled.contains(running[index].binding_id.as_str())
-                {
-                    let mut entry = running.remove(index);
-                    kill_tree(&mut entry.child);
-                    let _ = entry.child.wait();
-                } else {
-                    index += 1;
+            for entry in &mut running {
+                if entry.sequence < sequence && cancelled.contains(entry.binding_id.as_str()) {
+                    entry.end();
                 }
             }
             pending.retain(|(submitted, request)| {
-                !(*submitted < sequence && cancelled.contains(request.binding_id.as_str()))
+                let dropped =
+                    *submitted < sequence && cancelled.contains(request.binding_id.as_str());
+                if dropped {
+                    no_longer_waits(&shared, &request.binding_id);
+                }
+                !dropped
             });
         }
-        for (sequence, request) in pending.drain(..) {
+        for (sequence, request) in std::mem::take(&mut pending) {
+            // Two agents must not work in one folder at the same time, whichever
+            // channels woke them.
+            if running
+                .iter()
+                .any(|entry| entry.binding_id == request.binding_id || entry.cwd == request.cwd)
+            {
+                pending.push((sequence, request));
+                continue;
+            }
+            no_longer_waits(&shared, &request.binding_id);
             match spawn(&request) {
                 Ok(child) => {
                     let _ = reports.send(WakeReport::Started {
@@ -1024,8 +1241,11 @@ fn supervise(
                         binding_id: request.binding_id,
                         channel_id: request.channel_id,
                         message_id: request.message_id,
+                        cwd: request.cwd,
                         started: Instant::now(),
                         max_runtime: request.max_runtime,
+                        ended: false,
+                        stopping: None,
                     });
                 }
                 Err(_) => {
@@ -1041,30 +1261,50 @@ fn supervise(
         let mut index = 0;
         while index < running.len() {
             let entry = &mut running[index];
+            if entry.stopping.is_some() {
+                if entry.is_over() {
+                    running.remove(index);
+                } else {
+                    index += 1;
+                }
+                continue;
+            }
+            if entry.ended {
+                if !group_exists(&entry.child) {
+                    running.remove(index);
+                } else {
+                    if entry.started.elapsed() >= entry.max_runtime {
+                        entry.end();
+                    }
+                    index += 1;
+                }
+                continue;
+            }
             match entry.child.try_wait() {
-                Ok(Some(_)) => {
+                Ok(Some(status)) => {
                     let _ = reports.send(WakeReport::Finished {
                         binding_id: entry.binding_id.clone(),
                         channel_id: entry.channel_id.clone(),
                         message_id: entry.message_id.clone(),
-                        outcome: OUTCOME_LAUNCHED,
+                        outcome: if status.success() {
+                            OUTCOME_LAUNCHED
+                        } else {
+                            OUTCOME_FAILED
+                        },
                     });
-                    running.remove(index);
+                    entry.ended = true;
                 }
                 Ok(None) => {
                     if entry.started.elapsed() >= entry.max_runtime {
-                        kill_tree(&mut entry.child);
-                        let _ = entry.child.wait();
+                        entry.end();
                         let _ = reports.send(WakeReport::Finished {
                             binding_id: entry.binding_id.clone(),
                             channel_id: entry.channel_id.clone(),
                             message_id: entry.message_id.clone(),
                             outcome: OUTCOME_TIMEOUT,
                         });
-                        running.remove(index);
-                    } else {
-                        index += 1;
                     }
+                    index += 1;
                 }
                 Err(_) => {
                     kill_tree(&mut entry.child);
@@ -1079,15 +1319,27 @@ fn supervise(
                 }
             }
         }
-        match incoming.recv_timeout(SUPERVISOR_POLL) {
-            Ok(request) => pending.push(request),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+        let now: HashSet<String> = running.iter().map(|e| e.binding_id.clone()).collect();
+        let mut in_hand = lock(&shared);
+        if in_hand.running != now {
+            in_hand.running = now;
+        }
+        drop(in_hand);
+        // Children can only be polled. Without any, sleep until the next launch,
+        // cancellation or stop: each of them unparks this thread, and one that
+        // came after the queues were read makes `park` return at once.
+        if running.is_empty() && pending.is_empty() {
+            thread::park();
+        } else {
+            thread::park_timeout(SUPERVISOR_POLL);
         }
     }
-    for mut entry in running {
-        kill_tree(&mut entry.child);
-        let _ = entry.child.wait();
+    for entry in &mut running {
+        entry.end();
+    }
+    while !running.is_empty() {
+        running.retain_mut(|entry| !entry.is_over());
+        thread::sleep(SUPERVISOR_POLL);
     }
 }
 
@@ -1107,6 +1359,31 @@ fn spawn(request: &LaunchRequest) -> std::io::Result<Child> {
         command.process_group(0);
     }
     command.spawn()
+}
+
+/// Whether a program of this wake still runs after its launcher ended. No other
+/// process gets the number of a group that has members, and a group is asked for
+/// every few milliseconds, long before a number comes round again.
+#[cfg(unix)]
+fn group_exists(child: &Child) -> bool {
+    unsafe { libc::kill(-(child.id() as libc::pid_t), 0) == 0 }
+}
+
+#[cfg(windows)]
+fn group_exists(_: &Child) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn ask_to_end(child: &mut Child) {
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGTERM);
+    }
+}
+
+#[cfg(windows)]
+fn ask_to_end(child: &mut Child) {
+    kill_tree(child);
 }
 
 #[cfg(unix)]
@@ -1316,22 +1593,42 @@ fn request_one(
     if !binding_enabled(connection, binding_id) {
         return Ok(());
     }
-
-    if let Some(pending) = pending_wake(connection, binding_id)
-        && within_coalesce(
-            connection,
-            &pending.wake_requested_at,
-            settings.coalesce_seconds,
+    // One message starts an agent once.
+    let had_its_launch: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM wake_records
+                           WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3
+                             AND wake_requested_at IS NOT NULL)",
+            params![channel_id, message_id, binding_id],
+            |row| row.get(0),
         )
+        .map_err(|_| journal_error())?;
+    if had_its_launch {
+        return Ok(());
+    }
+
+    // An agent that has yet to read its inbox finds this message there. One that
+    // has read it may not look again, so another launch follows it.
+    let pending = pending_wake(connection, binding_id);
+    if supervisor.waits(binding_id)
+        || pending.as_ref().is_some_and(|pending| {
+            within_coalesce(
+                connection,
+                &pending.wake_requested_at,
+                settings.coalesce_seconds,
+            )
+        })
     {
-        let _ = connection.execute(
-            &format!(
-                "UPDATE wake_records SET coalesced = coalesced + 1, updated_at = {}
-                 WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
-                now_sql()
-            ),
-            params![pending.channel_id, pending.message_id, binding_id],
-        );
+        if let Some(pending) = pending {
+            let _ = connection.execute(
+                &format!(
+                    "UPDATE wake_records SET coalesced = coalesced + 1, updated_at = {}
+                     WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
+                    now_sql()
+                ),
+                params![pending.channel_id, pending.message_id, binding_id],
+            );
+        }
         return Ok(());
     }
 
@@ -1580,9 +1877,11 @@ mod tests {
             host: Some("vim"),
             ..base.clone()
         };
-        assert_eq!(
-            configure(connection, &unknown_host).unwrap_err().code,
-            "unsupported_host"
+        let refused = configure(connection, &unknown_host).unwrap_err();
+        assert_eq!(refused.code, "unsupported_host");
+        assert!(
+            refused.description.ends_with("opencode, omp."),
+            "no `all` here"
         );
         let relative = ConfigureRequest {
             launcher: Some("script.sh"),
@@ -1736,6 +2035,45 @@ mod tests {
         assert_eq!(block["awaiting_session"].as_bool(), Some(false));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn one_message_starts_an_agent_once() {
+        let folder = tempfile::tempdir().expect("folder");
+        let journal = journal();
+        let connection = journal.connection();
+        let root = folder.path().to_str().expect("path");
+        connection
+            .execute("UPDATE bindings SET canonical_root = ?1", [root])
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO wake_settings
+                 (binding_id, channel_id, agent_id, enabled, host, launcher_program,
+                  launcher_args_json, coalesce_seconds, rate_limit_per_hour,
+                  max_runtime_seconds, updated_at)
+                 VALUES (?1, ?2, ?3, 1, 'codex', '/usr/bin/true', '[]', 10, 6, 60, ?4)",
+                params![BINDING, CHANNEL, AGENT, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+        let mut supervisor = WakeSupervisor::start();
+        let mut started = 0;
+        for _ in 0..3 {
+            record_delivery(connection, CHANNEL, MESSAGE, Some(AGENT), true);
+            request_wake(connection, &supervisor, CHANNEL, MESSAGE, AGENT, false);
+            // The agent came and read its inbox.
+            record_session_started(connection, BINDING, epoch_millis() + 1000);
+            let deadline = Instant::now() + Duration::from_millis(700);
+            while Instant::now() < deadline {
+                if let Some(WakeReport::Started { .. }) = supervisor.try_report() {
+                    started += 1;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        supervisor.stop();
+        assert_eq!(started, 1);
+    }
+
     #[test]
     fn handled_is_recorded_for_the_addressed_item_in_the_thread() {
         let journal = journal();
@@ -1847,7 +2185,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            pending_bindings_for_profile(connection, profile_id),
+            bindings_of_profile(connection, profile_id),
             vec![BINDING.to_owned()]
         );
         assert_eq!(
@@ -1872,7 +2210,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(started, 1, "a started session is not pending");
-        assert!(pending_bindings_for_profile(connection, profile_id).is_empty());
     }
 
     #[test]
@@ -2130,11 +2467,65 @@ mod tests {
         assert!(started && finished);
         let text = std::fs::read_to_string(&log).unwrap();
         let mut lines = text.lines();
-        assert_eq!(lines.next(), Some(directory.to_str().unwrap()));
+        // `pwd` prints the physical path; macOS temporary paths are symlinked.
+        let physical = directory.canonicalize().unwrap();
+        assert_eq!(lines.next(), physical.to_str());
         assert_eq!(lines.next(), Some("--fixed"));
         assert_eq!(lines.next(), Some("two words"));
         assert_eq!(lines.next(), None);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_that_ends_with_an_error_is_reported() {
+        let mut supervisor = WakeSupervisor::start();
+        assert!(supervisor.submit(LaunchRequest {
+            binding_id: BINDING.to_owned(),
+            channel_id: CHANNEL.to_owned(),
+            message_id: MESSAGE.to_owned(),
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), "exit 3".to_owned()],
+            cwd: std::env::temp_dir(),
+            max_runtime: Duration::from_secs(5),
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            assert!(Instant::now() < deadline, "no report");
+            match supervisor.try_report() {
+                Some(report @ WakeReport::Finished { .. }) => break report,
+                _ => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        supervisor.stop();
+
+        let journal = journal();
+        let connection = journal.connection();
+        let outcome = |started: Option<&str>| -> (String, Option<String>) {
+            connection
+                .execute("DELETE FROM wake_records", [])
+                .expect("clear");
+            connection
+                .execute(
+                    "INSERT INTO wake_records (channel_id, message_id, agent_id, binding_id,
+                         received_at, wake_requested_at, session_started_at, updated_at)
+                     VALUES (?1, ?2, 'infra', ?3, '2026', '2026', ?4, '2026')",
+                    params![CHANNEL, MESSAGE, BINDING, started],
+                )
+                .expect("record");
+            apply_report(connection, &report);
+            connection
+                .query_row(
+                    "SELECT wake_outcome, failure_class FROM wake_records",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("outcome")
+        };
+        let class = Some(CLASS_LAUNCH_FAILED.to_owned());
+        assert_eq!(outcome(None), (OUTCOME_FAILED.to_owned(), class));
+        // It read its messages, so it was there.
+        assert_eq!(outcome(Some("2026")), (OUTCOME_LAUNCHED.to_owned(), None));
     }
 
     #[test]
@@ -2170,5 +2561,364 @@ mod tests {
         supervisor.stop();
         assert_eq!(outcome, Some(OUTCOME_TIMEOUT));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A launcher may start a program and end at once.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_launcher_leaves_behind_is_stopped_with_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = std::env::temp_dir().join(format!("pq-wake-left-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let script = directory.join("launcher.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 60 &\necho $! > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Where nobody collects orphans, as in some containers, an ended process
+        // keeps its number and is shown as `Z`.
+        let alive = |pid: i32| {
+            let shown = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps");
+            let state = String::from_utf8_lossy(&shown.stdout).trim().to_owned();
+            !state.is_empty() && !state.starts_with('Z')
+        };
+        let gone = |pid: i32| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while alive(pid) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(25));
+            }
+            !alive(pid)
+        };
+        let mut supervisor = WakeSupervisor::start();
+        for (name, seconds) in [("limit", 1), ("cancelled", 60), ("stopped", 60)] {
+            let file = directory.join(name);
+            assert!(supervisor.submit(LaunchRequest {
+                binding_id: BINDING.to_owned(),
+                channel_id: CHANNEL.to_owned(),
+                message_id: MESSAGE.to_owned(),
+                program: script.clone(),
+                args: vec![file.to_str().unwrap().to_owned()],
+                cwd: directory.clone(),
+                max_runtime: Duration::from_secs(seconds),
+            }));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let outcome = loop {
+                assert!(Instant::now() < deadline, "{name}");
+                if let Some(WakeReport::Finished { outcome, .. }) = supervisor.try_report() {
+                    break outcome;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(outcome, OUTCOME_LAUNCHED);
+            let pid = std::fs::read_to_string(&file).unwrap();
+            let pid = pid.trim().parse().unwrap();
+            assert!(name == "limit" || alive(pid), "{name}");
+            match name {
+                "cancelled" => supervisor.cancel(&[BINDING.to_owned()]),
+                "stopped" => supervisor.stop(),
+                _ => {}
+            }
+            assert!(gone(pid), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Archived on another computer, for example. Nobody tells the supervisor.
+    #[cfg(unix)]
+    #[test]
+    fn a_channel_or_folder_that_ended_in_any_way_stops_its_programs() {
+        for (change, class) in [
+            (
+                "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'",
+                CLASS_CHANNEL_STOPPED,
+            ),
+            ("UPDATE bindings SET enabled = 0", CLASS_BINDING_DISABLED),
+        ] {
+            stops_its_programs(change, class);
+        }
+    }
+
+    #[cfg(unix)]
+    fn stops_its_programs(change: &str, class: &str) {
+        let journal = journal();
+        let connection = journal.connection();
+        let directory = tempfile::tempdir().expect("folder");
+        let supervisor = WakeSupervisor::start();
+        let launch = |message: &str| {
+            connection
+                .execute(
+                    "INSERT INTO wake_records
+                     (channel_id, message_id, agent_id, binding_id, received_at,
+                      wake_requested_at, wake_outcome, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'now', 'now', 'launched', 'now')",
+                    params![CHANNEL, message, AGENT, BINDING],
+                )
+                .expect("record");
+            assert!(supervisor.submit(LaunchRequest {
+                binding_id: BINDING.to_owned(),
+                channel_id: CHANNEL.to_owned(),
+                message_id: message.to_owned(),
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["30".into()],
+                cwd: directory.path().to_path_buf(),
+                max_runtime: Duration::from_secs(60),
+            }));
+        };
+        launch(MESSAGE);
+        launch(&uuid::Uuid::new_v4().to_string());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(lock(&supervisor.shared).running.contains(BINDING)) {
+            assert!(Instant::now() < deadline, "not started");
+            thread::sleep(Duration::from_millis(5));
+        }
+        supervisor.stop_closed(connection);
+        thread::sleep(SUPERVISOR_POLL * 4);
+        assert_eq!(supervisor.busy().len(), 2, "one runs and one waits");
+        connection.execute(change, []).expect("change");
+        supervisor.stop_closed(connection);
+        while !supervisor.busy().is_empty() {
+            assert!(Instant::now() < deadline, "still busy");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let cancelled: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM wake_records
+                 WHERE wake_outcome = 'cancelled' AND failure_class = ?1",
+                [class],
+                |row| row.get(0),
+            )
+            .expect("records");
+        assert_eq!(cancelled, 2, "{change}");
+    }
+
+    /// Two agents at once would overwrite each other's work.
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_waits_for_the_one_before_it() {
+        let directory = tempfile::tempdir().expect("folder");
+        let log = directory.path().join("log");
+        let mut supervisor = WakeSupervisor::start();
+        let launch = |script: &str| LaunchRequest {
+            binding_id: BINDING.to_owned(),
+            channel_id: CHANNEL.to_owned(),
+            message_id: MESSAGE.to_owned(),
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "sh".into(),
+                log.display().to_string(),
+            ],
+            cwd: directory.path().to_path_buf(),
+            max_runtime: Duration::from_secs(30),
+        };
+        let started = |supervisor: &WakeSupervisor| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < deadline, "not started");
+                match supervisor.try_report() {
+                    Some(WakeReport::Started { .. }) => return,
+                    _ => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        };
+        assert!(supervisor.submit(launch("sleep 0.5; echo first >> \"$1\"")));
+        started(&supervisor);
+        assert!(!supervisor.waits(BINDING));
+        assert!(supervisor.submit(launch("echo second >> \"$1\"; sleep 30")));
+        assert!(supervisor.waits(BINDING), "the first one still runs");
+        started(&supervisor);
+        assert!(!supervisor.waits(BINDING));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let read = || std::fs::read_to_string(&log).unwrap_or_default();
+        while !read().contains("second") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(read(), "first\nsecond\n");
+        // A cancelled one waits no longer.
+        assert!(supervisor.submit(launch("echo third >> \"$1\"")));
+        supervisor.cancel(&[BINDING.to_owned()]);
+        while supervisor.waits(BINDING) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!supervisor.waits(BINDING));
+        supervisor.stop();
+        assert!(!read().contains("third"));
+    }
+
+    /// One folder can belong to an agent in each of two channels.
+    #[cfg(unix)]
+    #[test]
+    fn two_bindings_of_one_folder_take_turns() {
+        let folder = tempfile::tempdir().expect("folder");
+        let elsewhere = tempfile::tempdir().expect("folder");
+        let log = folder.path().join("log");
+        let mut supervisor = WakeSupervisor::start();
+        let launch = |binding: &str, cwd: &Path, script: &str| LaunchRequest {
+            binding_id: binding.to_owned(),
+            channel_id: CHANNEL.to_owned(),
+            message_id: MESSAGE.to_owned(),
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "sh".into(),
+                log.display().to_string(),
+            ],
+            cwd: cwd.to_path_buf(),
+            max_runtime: Duration::from_secs(30),
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let started = |supervisor: &WakeSupervisor| loop {
+            assert!(Instant::now() < deadline, "not started");
+            match supervisor.try_report() {
+                Some(WakeReport::Started { binding_id, .. }) => return binding_id,
+                _ => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        let first = "sleep 1; echo first >> \"$1\"";
+        assert!(supervisor.submit(launch("one", folder.path(), first)));
+        assert_eq!(started(&supervisor), "one");
+        assert!(supervisor.submit(launch("two", folder.path(), "echo second >> \"$1\"")));
+        assert!(supervisor.submit(launch("three", elsewhere.path(), "true")));
+        assert_eq!(started(&supervisor), "three", "another folder is free");
+        assert!(supervisor.waits("two"));
+        assert_eq!(started(&supervisor), "two");
+        let read = || std::fs::read_to_string(&log).unwrap_or_default();
+        while !read().contains("second") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(read(), "first\nsecond\n");
+        supervisor.stop();
+    }
+
+    /// `session launch` closes its session when it is asked to end.
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_is_asked_to_end_before_it_is_killed() {
+        for by_stop in [false, true] {
+            let directory = tempfile::tempdir().expect("folder");
+            let ready = directory.path().join("ready");
+            let ended = directory.path().join("ended");
+            let mut supervisor = WakeSupervisor::start();
+            assert!(supervisor.submit(LaunchRequest {
+                binding_id: BINDING.to_owned(),
+                channel_id: CHANNEL.to_owned(),
+                message_id: MESSAGE.to_owned(),
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                "-c".into(),
+                "trap 'echo ended > ended; exit' TERM; echo > ready; while :; do sleep 0.05; done"
+                    .into(),
+            ],
+                cwd: directory.path().to_path_buf(),
+                max_runtime: Duration::from_secs(60),
+            }));
+            let wait = |path: &Path| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !path.exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                path.exists()
+            };
+            assert!(wait(&ready));
+            if by_stop {
+                supervisor.stop();
+            } else {
+                supervisor.cancel(&[BINDING.to_owned()]);
+            }
+            assert!(wait(&ended), "it had time to end");
+            supervisor.stop();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_closed_cancels_remote_peer_binding_on_running_channel() {
+        let dir = tempfile::tempdir().expect("dir");
+        let journal = Journal::open(dir.path().join("j.sqlite3")).expect("journal");
+        let connection = journal.connection();
+        connection
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, name, desired_state, observed_state, created_at, updated_at)
+                 VALUES (?1, 'chan', 'running', 'running', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![CHANNEL],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'a', '2026-01-01T00:00:00Z')",
+                params![AGENT],
+            )
+            .unwrap();
+        // Demoted to remote_peer while channel remains running and binding enabled.
+        connection
+            .execute(
+                "INSERT INTO memberships (channel_id, agent_id, display_name, origin, joined_at)
+                 VALUES (?1, ?2, 'a', 'remote_peer', '2026-01-01T00:00:00Z')",
+                params![CHANNEL, AGENT],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO bindings (binding_id, channel_id, agent_id, canonical_root, enabled, created_at)
+                 VALUES (?1, ?2, ?3, '/tmp/peer-root', 1, '2026-01-01T00:00:00Z')",
+                params![BINDING, CHANNEL, AGENT],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO wake_records
+                 (channel_id, binding_id, agent_id, message_id, received_at, notified_at,
+                  wake_requested_at, wake_outcome, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z', 'launched', '2026-01-01T00:00:00Z')",
+                params![CHANNEL, BINDING, AGENT, MESSAGE],
+            )
+            .unwrap();
+
+        let ready = dir.path().join("ready");
+        let ended = dir.path().join("ended");
+        let mut supervisor = WakeSupervisor::start();
+        assert!(supervisor.submit(LaunchRequest {
+            binding_id: BINDING.to_owned(),
+            channel_id: CHANNEL.to_owned(),
+            message_id: MESSAGE.to_owned(),
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                "trap 'echo ended > ended; exit' TERM; echo > ready; while :; do sleep 0.05; done"
+                    .into(),
+            ],
+            cwd: dir.path().to_path_buf(),
+            max_runtime: Duration::from_secs(60),
+        }));
+        let wait = |path: &Path| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !path.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            path.exists()
+        };
+        assert!(wait(&ready));
+
+        // SC38-003: stop_closed must cancel the remote_peer binding's wake
+        // record with CLASS_MEMBERSHIP_REVOKED and stop its running launcher.
+        supervisor.stop_closed(connection);
+        assert!(wait(&ended), "remote_peer launcher must be stopped");
+        let (outcome, class): (Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT wake_outcome, failure_class FROM wake_records WHERE binding_id = ?1",
+                params![BINDING],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome.as_deref(), Some(OUTCOME_CANCELLED));
+        assert_eq!(class.as_deref(), Some(CLASS_MEMBERSHIP_REVOKED));
+        supervisor.stop();
     }
 }

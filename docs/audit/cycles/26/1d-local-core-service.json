@@ -1,0 +1,85 @@
+{
+  "summary": "Lines 12938-22004 of src/service.rs were read in full, with the called code in claims.rs, sync.rs, workers.rs, messages.rs, bindings.rs and server/claims.rs where a path led there. Dispatch, deferred results, sync, retirement, purge probes and queue replay are sound. Two gaps remain, both in earlier fixes: the lock kept by LC25D-01 trusts a lease state that is only ended when the service starts, and the answers given when the service stops leave out the operation that LC24C-03 promises.",
+  "findings": [
+    {
+      "id": "LC26D-01",
+      "title": "A claim that ran out counts as live here until the service restarts, so an action settled elsewhere keeps its message locked (LC25D-01 / LC24D-01 incomplete)",
+      "category": "messaging integrity, functional correctness",
+      "location": "src/service.rs:17498-17518 (DeferredKind::EffectResolve); src/claims.rs held_by_active_lease; src/service.rs:430 (only call of claims::end_lapsed); src/retention.rs:682",
+      "evidence": "On `invalid_effect_state` the service keeps the uncertain entry when `claims::held_by_active_lease` is true. That query tests only `l.state = 'active'` and never `expires_at`. The server lease lasts 120 seconds (server/claims.rs LEASE_SECONDS), but the only code that ends a lapsed lease locally, `claims::end_lapsed`, is called once, at service start (service.rs:430). Every other `set_state` call follows an answer to a renew, release or effect record. The comment on `end_lapsed` itself says that most leases belong to finished work which nobody releases. So the local row stays `active` for the life of the service. The same stale state is read by the local retention facts (`SELECT message_id FROM claim_leases WHERE channel_id = ?1 AND state = 'active'`), which exclude the thread as `active_claim`.",
+      "reproduction": "Traced, not run. 1. An agent claims M, records an action with `intent`, `started`, then `uncertain`, as the skill advises when it cannot tell, and does not release the claim. 2. After 120 seconds the claim is over on the server; here the row is still `active`. 3. A channel administrator settles the action from another computer (supported since LC23D-02). 4. The agent claims M again: refused locally at 13975-13984 with `effect_uncertain`, without asking the server. 5. It sends `effect resolve`: the server answers `invalid_effect_state` because a resolution is stored (server/claims.rs:1486); `held_by_active_lease` is true, so the entry stays and the answer says to release the claim. It repeats until somebody releases with the old lease ID or the service restarts. A later agent run does not know that ID, and `agent coordination` does not list execution leases. The same follows without an administrator when the answer to `completed` was lost by a service restart within the life of the claim: the start marks the action uncertain, the renewal at start keeps the row active, and the server refuses the resolution because the action is completed. Second effect: any thread once worked on under a claim that was not released is reported as `active_claim` and is not trimmed by the local history policy until the next service start.",
+      "root_cause": "The local lease state is taken as proof that the claim is live, although nothing ends it when its time is over while the service runs.",
+      "impact": "The message cannot be claimed on this computer for as long as the service runs, and the advice in the error (release the claim) cannot be followed by an agent that has no claim. Local history rules silently skip such threads. No message is lost, and the server state stays correct.",
+      "recommendation": "Run `claims::end_lapsed` regularly in the service loop, for example with the session heartbeat, and also before `held_by_active_lease` is asked. The existing margin of 600 seconds for clock differences can stay. Alternatively compare `expires_at` plus the margin in `held_by_active_lease` and in the retention query.",
+      "tradeoffs": "One small indexed read per tick. With the margin the message stays locked for up to ten minutes after the claim ended, which keeps the protection that LC25D-01 added.",
+      "verification": "Extend `an_action_the_server_does_not_know_can_be_settled` with an `active` lease whose `expires_at` lies more than the margin in the past: the refusal must free the message. The test now uses only the year 2099 for the active case, so it cannot see this. Add a check that a loop tick ends a lapsed lease and that a local history preview no longer reports `active_claim` for it.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC26D-02",
+      "title": "A server change that is cut off by stopping the service names neither its operation nor that it may have happened (LC24C-03 incomplete)",
+      "category": "reliability, error contract",
+      "location": "src/service.rs:1296-1328 (end of daemon_loop, `stopped`), compared with src/service.rs:18805-18833 (remote_timeout)",
+      "evidence": "When the loop ends, every pending remote job except `Publish` is answered with `stopped()`: a plain `service_unavailable` without `details.may_have_happened` and without `operation_id`. For the same jobs `remote_timeout` adds both, through `changes_the_server` and `operation_of`. For history trim, purge, archive, restore, purge approval, transitions, leave and coordination grant, the operation ID is made inside the service (for example 13260, 13330, 13453, 14756, 15477), so the caller has no other way to learn it.",
+      "reproduction": "Traced, not run. Start `postquay channel purge` or `channel leave` against a slow server, and stop the service (or let an update stop it) while the request is on its way. The worker may still deliver the request. The caller gets `service_unavailable`, marked as retryable, with the advice to check the result, but no operation ID for `agent receipt` or the receipt command of the terminal, and no machine-readable mark that the change may have happened.",
+      "root_cause": "The fix of LC24C-03 covers the answer after a timeout only; the answer at shutdown is built separately.",
+      "impact": "A program sees a retryable error for a change that may be done, and the receipt cannot be asked for. The text itself does tell a person to check first, and the terminal view, which reads `may_have_happened`, does not keep the warning on screen.",
+      "recommendation": "For entries where `changes_the_server(&kind)` is true, add `may_have_happened` and the ID from `operation_of(&kind)` to the `stopped()` answer. The entry still holds its kind at that point.",
+      "tradeoffs": "None of note; the error code and exit code stay the same.",
+      "verification": "A unit test that builds the shutdown answer for `AccountLeave` and for `ChannelList`: the first carries the ID and the mark, the second neither.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All journal writes for deferred work happen on the service thread, and results that arrive late or for an older sync epoch are discarded or kept deliberately.",
+    "Queue replay is gated on a conclusive purge probe and on the retirement feed, and inconclusive answers never count as proof.",
+    "An uncertain send is settled by its receipt only; a refusal does not overwrite an accepted or doubtful row.",
+    "Background work is bounded in total and per profile, so one silent server leaves places for others.",
+    "`operation_of` and `changes_the_server` have no default arm, so a new kind of job must be decided."
+  ],
+  "coverage": [
+    {"module": "src/service.rs 12938-22004", "depth": "full", "note": "Every line read in order."},
+    {"module": "src/service.rs 560-1415, 6480-6640", "depth": "partial", "note": "Service loop, late results and shutdown, read to follow calls; other lines before 12938 were not read except for short excerpts."},
+    {"module": "src/service.rs tests (from 22004)", "depth": "skimmed", "note": "Only the tests named for the fixes verified below."},
+    {"module": "src/claims.rs", "depth": "partial", "note": "All non-test code (lines 1-405)."},
+    {"module": "src/sync.rs", "depth": "partial", "note": "SyncRuntime and the start of the page parsers; ingest functions not read."},
+    {"module": "src/server/claims.rs", "depth": "partial", "note": "Session check, lease end, claim, renew, release, effect record and resolve."},
+    {"module": "src/workers.rs", "depth": "partial", "note": "Lease and effect requests, logout, failure classes, stop."},
+    {"module": "src/messages.rs", "depth": "partial", "note": "mark_accepted, mark_state, mark_refused, mark_unanswered, waiting_upload."},
+    {"module": "src/bindings.rs", "depth": "partial", "note": "complete_remote_channel, delete_pending_channel, set_observed_lifecycle."},
+    {"module": "src/retention.rs", "depth": "partial", "note": "Only the queries for claims and effects."},
+    {"module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/spool.rs, src/file_io.rs", "depth": "not_read", "note": "Left to the other passes of this area."},
+    {"module": "LC25D-01", "depth": "full", "note": "The lock stays under a live claim, the server accepts intent to uncertain, and the local refusal carries effect_id and effect_ref. Incomplete for a claim that is over but still active here: LC26D-01."},
+    {"module": "LC24D-01", "depth": "full", "note": "The entry is dropped when no active local lease holds it. Not reached when the local lease is stale: LC26D-01."},
+    {"module": "LC24C-03", "depth": "full", "note": "Every kind with a receipt is named after a timeout, from a match without a default. The shutdown answer is not covered: LC26D-02."},
+    {"module": "LC24D-02", "depth": "full", "note": "Same code as LC24C-03; same remark."},
+    {"module": "LC23D-01", "depth": "full", "note": "A refused record or renewal ends the lease and makes open actions uncertain."},
+    {"module": "LC23D-02", "depth": "full", "note": "An action unknown here is sent to the server with the asking agent named."},
+    {"module": "LC23D-03", "depth": "full", "note": "The uncertain policy answer carries its operation ID."},
+    {"module": "LC24B-01", "depth": "partial", "note": "The timeout text tells reads from changes, and the override preview is a read. The command side was not read."},
+    {"module": "LC21C-01", "depth": "partial", "note": "Override and duty report an uncertain outcome with the ID; rename, assignment and label say that they may have happened. Receipt settling in the worker was not read."},
+    {"module": "LC21C-02", "depth": "full", "note": "A released lease and a repeated resolution reach the server."},
+    {"module": "LC17-01", "depth": "full", "note": "A second send is refused while the first is on its way, and mark_refused leaves doubt alone."},
+    {"module": "LC12-02", "depth": "full", "note": "A failed target read schedules another try instead of passing the check."},
+    {"module": "LC11-02", "depth": "full", "note": "Every failure on this side calls reconcile_soon."},
+    {"module": "LC18B-02", "depth": "partial", "note": "The conflict keeps the pending row; the adoption path was seen in the service only."},
+    {"module": "ARCH19-001", "depth": "full", "note": "Renewals and effect reports take places from Room. Lapsed leases end at start only, see LC26D-01."},
+    {"module": "ARCH20-001", "depth": "full", "note": "Renew, release and effect record filter the lease by channel and agent; resolve names the asking agent."}
+  ],
+  "checks_run": [
+    "Read and search commands on the checkout only."
+  ],
+  "limitations": [
+    "Nothing was built, run or tested, as the brief requires; both findings are proven by reading the code paths.",
+    "Earlier findings of this area whose code lies outside the assigned lines were not verified here."
+  ],
+  "release_blockers": []
+}

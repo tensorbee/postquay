@@ -1,0 +1,190 @@
+{
+ "summary": "The tests for the server, web app, sync, backup and exit demonstrations are sound on the whole. No product defect was found. Five P4 gaps remain, where a test promises more than it checks; in each case the product code that was followed is right.",
+ "findings": [
+  {
+   "id": "TESTA22-01",
+   "title": "The restore-against-purge race test can never let the purge win, and three other race tests run one request after the other",
+   "category": "tests",
+   "location": "tests/server_purge.rs:745 (restore_and_purge_cannot_both_win); tests/server_leave.rs:1424 (two_simultaneous_leaves_commit_once); tests/server_claims.rs:279 (race_two_devices_...); tests/server_coordination.rs:479 (race_release_grant_...)",
+   "evidence": "restore_and_purge_cannot_both_win starts two threads, but both use the post() helper of tests/support/server.rs:416-427, which on approval_required runs the approval and then sends the request again. src/server/purge.rs:595 requires an approval for a purge; src/server/lifecycle.rs has only one approvals::require (line 714, archive), so restore needs none. The first purge request therefore always ends in 403 (or 409 if the restore came first) and changes nothing, and the restore, one request, commits while the approval process is still being started. The branch `if purge_status == 200` and the held lease written for it are not reached in practice. The other three tests send the second request only after the first has answered. docs/hld/16-development-backlog.md lines 227-229, 235, 261 and 293-295 name these tests as evidence for races.",
+   "reproduction": "Read the test with post() and approved() in hand: purge -> 403 approval_required -> run `server approve` -> purge again; restore -> 200 at once. For the leave, claim and coordinator tests, note that `apply`, `claim` and `request_role` are called in sequence on one thread.",
+   "root_cause": "The approval for purges was added to the shared helper after the race test was written; the other tests were written in sequence from the start.",
+   "impact": "A regression that lets both requests pass their check before either writes, for example a deferred transaction, would not be found by these tests. The product code read here is right: both paths use BEGIN IMMEDIATE and check the phase in the same transaction. A restore during a running purge is also refused in purging_refuses_data_and_waits_for_a_held_backup.",
+   "recommendation": "Approve the purge beforehand (post_once, approve, then start both threads behind a Barrier with post_once). Send the two leaves, claims and role requests from two threads, as two_simultaneous_accepts_commit_exactly_once in tests/server_transfers.rs already does, and accept either winner.",
+   "tradeoffs": "The tests must accept either order, so a few exact assertions about the first caller have to follow the winner.",
+   "verification": "With the purge approved first, repeat the test and see both outcomes occur; temporarily drop the phase check from one path and see it fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTA22-02",
+   "title": "The page test removes duplicates before it counts that every message appears once",
+   "category": "tests",
+   "location": "tests/server_sync.rs:348-354 and 402-408 (pages_are_serialized_bounded_and_a_maximal_escaped_message_fits)",
+   "evidence": "`seen.sort(); seen.dedup(); assert_eq!(seen.len(), 13, \"every message appears once across the pages\")`, and the same for `rebuilt` with \"the snapshot rebuilds every message exactly once\". dedup() removes exactly what the messages say cannot happen.",
+   "reproduction": "Let a page begin with the last message of the page before it: seen holds 14 or more ids, dedup() brings it back to 13 and the test passes. The check `next > after` still holds.",
+   "root_cause": "The lists are made unique before their length is compared.",
+   "impact": "A page limit that repeats a message at a boundary passes the one test here that reads several pages of large messages. The client ignores repeated messages, so the effect would be wasted traffic, not wrong data.",
+   "recommendation": "Compare seen.len() with 13 before dedup() and again after it, or check that the seq values only rise. Do the same for the snapshot.",
+   "tradeoffs": "None.",
+   "verification": "Make the query use >= instead of > for one run and see the test fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTA22-03",
+   "title": "Three stream tests promise that no hint is sent before the socket closes, but ignore every frame that arrives",
+   "category": "tests",
+   "location": "tests/server_stream.rs:178-209 (close_code, wait_for_close), used at 312, 329 and 357",
+   "evidence": "close_code() has `Ok(_) => continue` and wait_for_close() has `Ok(_) => {}`. In ready_then_content_free_hints_then_a_lapsed_grant_closes_with_1008 a message is published after the device was revoked and close_code() then skips a hint for it. an_expired_access_token_closes_the_socket_without_a_hint and a_logout_closes_the_socket_within_the_recheck_window_without_a_hint say \"without a hint\" in name and message. docs/implementation-notes.md states that the socket closes with 4001 at expiry with no hint.",
+   "reproduction": "Send the hint first and check the grant afterwards in src/server/stream.rs: the revoked device receives a hint and then close code 1008, and the test passes.",
+   "root_cause": "The helpers were written to find the close code only.",
+   "impact": "The end-to-end tests do not hold the promise that a revoked device learns nothing more. The server is right today: src/server/stream.rs checks again before it sends, and the unit test a_revoked_channel_is_skipped_and_a_lapsed_grant_closes covers the decision.",
+   "recommendation": "Let both helpers fail on a text frame. Ping and pong frames may still be skipped.",
+   "tradeoffs": "If close_code() is also used where a late hint is allowed (line 491), give that place its own reading loop.",
+   "verification": "Swap the check and the send for one run and see the first test fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTA22-04",
+   "title": "The test that no password reaches the server log never reads the log",
+   "category": "tests",
+   "location": "tests/web.rs:820-836 (a_person_signs_in_with_a_name_and_password_alone)",
+   "evidence": "The comment says \"Neither the terminal log nor the database holds a password\", but the loop reads only the files in the data directory. The server log goes to standard error, which tests/support/server.rs:371 collects in a thread and returns only from stop_gracefully() or stop_keep_directory(); this test calls neither. secrets_never_appear_in_logs_or_the_server_database in tests/auth.rs does not use passwords.",
+   "reproduction": "Add a tracing line with the request body to the handler of /sign-in/password: the password is printed to standard error and the test still passes.",
+   "root_cause": "The captured output is available only when the server is stopped, and the test does not stop it.",
+   "impact": "A password written to the log would not be found by the test that claims to prevent it. The code is right today: log_requests in src/server/http.rs logs only method, route, status and time.",
+   "recommendation": "End the test with stop_keep_directory(), search the returned standard error for the three passwords as well as the files, and check that the log is not empty.",
+   "tradeoffs": "None.",
+   "verification": "Log one password for a single run and see the test fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTA22-05",
+   "title": "The check that another organisation reaches no file asks for a route that does not exist",
+   "category": "tests",
+   "location": "tests/server_membership.rs:791-798 (cross_tenant_lookups_are_uniform_404_and_the_exit_scenario_holds)",
+   "evidence": "The test asks for /v1/channels/{id}/files and expects 404 with \"no file endpoint exists in S03\". Files have since been served at /v1/channels/{channel_id}/messages/{message_id}/attachments/{attachment_index} and /v1/uploads/{upload_id} (src/server/http.rs:554-584). tests/server_uploads.rs uses one organisation only, and the unit test another_account_gets_the_uniform_404_for_status_and_cancel changes the account, not the organisation.",
+   "reproduction": "Remove the organisation from the lookup in download_record (src/server/uploads.rs:985) or from the upload query (line 527): an account that belongs to two organisations could then use a token of the second for a file of the first, and no test in these files fails.",
+   "root_cause": "The assertion was written before there were files and was not changed when they were added.",
+   "impact": "Separation of organisations is tested for channels, roster, invitations and events, but not for file contents. The product code is right: both lookups name the organisation of the token.",
+   "recommendation": "Publish a message with a file in the channel of the first organisation and ask for it, and for the upload, with both tokens the test already has (another account, and the same account in the second organisation). Expect the same 404 as for an unknown id.",
+   "tradeoffs": "The test gets a little longer; the upload helper of tests/server_uploads.rs would have to be shared.",
+   "verification": "Drop the organisation from one of the two queries for a single run and see the test fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Tests run the real program against temporary directories, with synthetic people and one-use invites.",
+  "Refusals are checked together with unchanged rows, event counts and heads, not by status alone.",
+  "Linux tests that need a credential store run in a disposable one, with HOME and the XDG folders replaced.",
+  "Two accepts of one transfer and two demotions are sent from separate threads."
+ ],
+ "coverage": [
+  {
+   "module": "web/src/**/*.test.*",
+   "depth": "full",
+   "note": "All six test files read."
+  },
+  {
+   "module": "tests/support/",
+   "depth": "full",
+   "note": "All six files read."
+  },
+  {
+   "module": "tests/web.rs",
+   "depth": "full",
+   "note": "All read."
+  },
+  {
+   "module": "tests/server.rs, server_stream.rs, server_sync.rs, server_messages.rs, server_deletions.rs, server_trim.rs, server_retention.rs, server_purge.rs, server_tenancy.rs, server_leave.rs, server_account_leave.rs, server_claims.rs, server_coordination.rs, server_transfers.rs, server_transitions.rs, server_lifecycle.rs, server_uploads.rs, server_membership.rs",
+   "depth": "partial",
+   "note": "Test functions read; the helper functions at the beginning of most files were not read in full. server_messages.rs has one test in its first 130 lines that was only looked at by search."
+  },
+  {
+   "module": "tests/exit_s07.rs, exit_s08.rs, exit_s09.rs",
+   "depth": "partial",
+   "note": "Test bodies and most helpers read; not lines 1-205 of exit_s08.rs, which were only searched."
+  },
+  {
+   "module": "tests/exit_s10.rs, exit_s11.rs, sync.rs, backup.rs, operational_drills.rs",
+   "depth": "full",
+   "note": "All read."
+  },
+  {
+   "module": "product code",
+   "depth": "skimmed",
+   "note": "Only to follow a call: parts of src/server/{stream,coordination,lifecycle,purge,uploads,http,tenancy}.rs, src/backup.rs and src/supervisor.rs."
+  },
+  {
+   "module": "3SM21-01",
+   "depth": "full",
+   "note": "The stream test renames an agent and reads a hint with a higher head; it can fail."
+  },
+  {
+   "module": "4SS21-001",
+   "depth": "full",
+   "note": "The web test holds the write lock, signs the browser out and expects 401 on five routes; without the fix it would see 200 or 404."
+  },
+  {
+   "module": "WT21-02",
+   "depth": "full",
+   "note": "The page test checks the name in the question and both sent bodies while the form holds another name; it can fail."
+  },
+  {
+   "module": "4SS20-002",
+   "depth": "partial",
+   "note": "The unit test in src/server/tenancy.rs revokes the device and expects DeviceRevoked for adding a member; it can fail. Changing and removing a member were not followed."
+  },
+  {
+   "module": "WT16-01",
+   "depth": "full",
+   "note": "leave_without_a_successor_returns_everything_to_unassigned checks the names after leaving in events and snapshot."
+  },
+  {
+   "module": "4SS10-001, 4SS13-001, 4SS16-002",
+   "depth": "full",
+   "note": "Their tests are in tests/web.rs and can fail."
+  },
+  {
+   "module": "TEST-01",
+   "depth": "full",
+   "note": "The web job in .github/workflows/preview.yml runs the web tests and compares the build."
+  },
+  {
+   "module": "Other findings of cycles 20 and 21",
+   "depth": "not_read",
+   "note": "Their tests are outside this part (src/ or other test files). Only the existence of some was checked by search, among them C21-OPS-003, LC21C-01, 4SS20-001 and 3SM20-01."
+  }
+ ],
+ "checks_run": [
+  "Read the files listed under coverage.",
+  "Searched for skips, sleeps, conditional compilation, use of the environment, fixed dates, removed duplicates and weak assertions.",
+  "Compared the names that tests use to start themselves again with the names of the functions.",
+  "Checked that the report parses and has the fields of the schema."
+ ],
+ "limitations": [
+  "No tests, builds, git commands or programs were run, as the brief requires. All findings come from reading.",
+  "Tests that need a Secret Service print SKIPPED and pass when dbus or gnome-keyring is missing, except exit_s09, which fails. This is documented and the CI installs both, so it is not reported.",
+  "Two search results were too long to be shown whole; the needed parts were read again in smaller pieces."
+ ],
+ "release_blockers": []
+}

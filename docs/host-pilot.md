@@ -15,7 +15,7 @@ project (S9-R4).
 
 - A signed-in local profile: `postquay profile list --json` shows it with
   `observed_state: connected`.
-- A running local service: `postquay service status --json` answers
+- A running local service: `postquay service status` answers
   `state: running`. The harness never starts or stops it.
 - A registered test channel with two agents: `postquay channel list --all
   --json` shows it `desired: running`, and `postquay roster --profile pilot
@@ -64,7 +64,7 @@ Use one synthetic server and one test channel for all five profiles:
 ```sh
 export POSTQUAY_HOME="$(mktemp -d)"
 postquay service start
-postquay login --profile pilot --origin http://127.0.0.1:PORT --device-code --yes
+postquay connect http://127.0.0.1:PORT/join/CODE --profile pilot --yes
 postquay channel create pilot --profile pilot --agent requester
 postquay channel start pilot --profile pilot
 # Invite the second agent through the server's admin route, then redeem the
@@ -74,7 +74,7 @@ POSTQUAY_HOME="$SECOND_HOME" postquay channel start pilot --profile pilot
 postquay channel start pilot --profile pilot
 ```
 
-The synthetic server in `tests/exit_s09.rs` uses a loopback OIDC issuer and a
+The synthetic server in `tests/exit_s09.rs` signs in with invite links and uses a
 disposable Secret Service on Linux. A live operator run uses the same shapes
 with a server the operator is authorised to use.
 
@@ -217,18 +217,16 @@ synthetic bodies, subjects, launcher path and tokens it created, and asserts no
   `tests/exit_s09.rs`.
 - Every live run is operator-owned and recorded as an external gap; no
   automated test invokes a real host (S9-O1).
-- The synthetic server's admin device revocation surfaces on the client as
-  `invalid_token` (a reauthentication pause), not `grant_revoked`. The exit test
-  therefore cancels the pending wake through the documented channel-stop path
-  and records `channel_stopped`; the F-051 `grant_revoked` class remains covered
-  by its unit path.
-- macOS host acceptance runs in the `macos-native` CI job (`macos-13` and
-  `macos-14`) and `tests/native_macos.rs`, with the desktop-only checks in
+- A device revoked by an administrator is reported to its client as revoked. The
+  exit test checks that the pending wake is cancelled as `grant_revoked`
+  (F-051).
+- macOS host acceptance runs in the `macos-native` CI job (`macos-15-intel` and
+  `macos-15`) and `tests/native_macos.rs`, with the desktop-only checks in
   [the macOS runbook](native-macos.md); the CI result is `pending` until the
   operator runs it (S11-O4). Windows host acceptance is deferred by S11-O1. The
   harness and exit test are cross-checked with strict Clippy on both targets;
   the POSIX driver is gated to Unix.
-- F-060's [offline operator guide](../guide/index.html) records the per-host
+- F-060's [offline operator guide](guide/operator-reference.html) records the per-host
   skill, approved-session and wake commands, and the [release candidate](release/RELEASE_CANDIDATE.md)
   records the support matrix and the live-host gaps. The two-home handover is
   automated by `tests/exit_s09.rs` (6.28 s); no real host, model credit,

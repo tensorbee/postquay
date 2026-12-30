@@ -1,0 +1,192 @@
+{
+  "summary": "Independent read-only audit of the Postquay CLI, agent integration, skill installer, session handling, prompts, and user/operator documentation on the Cycle 36 snapshot (commit 5603338). Both Cycle 35 fixes touching this surface (SC35-001 approval_url stripping/sanitization and LC35B-002 exit_code_for parity) plus earlier fixes (CLI32-001, CLI33-001, CLI34-001, PQ-091) are verified sound. Two genuine defects remain: (1) CLI36-001 (P3): incomplete CLI7-001 hardening in client::is_web_page and postquay web allows server-supplied URLs containing embedded userinfo (https://trusted@evil.example/...), leading/trailing ASCII space, or Unicode bidi control characters, and prints the raw URL without terminal sanitization; (2) CLI36-002 (P4): postquay --help and postquay web --help omit the supported --profile NAME option that postquay web itself instructs multi-profile operators to pass. No P0/P1/P2 release blockers were found in this pass.",
+  "findings": [
+    {
+      "id": "CLI36-001",
+      "title": "CLI7-001 incomplete: client::is_web_page permits userinfo, whitespace, and Unicode bidi controls, and postquay web prints URLs unsanitized",
+      "category": "Identity, authorization and trust boundaries / CLI and integration contracts",
+      "location": "src/client/mod.rs:157-161 (is_web_page), src/service.rs:16720-16722 (DeferredKind::WebLink), src/cli/onboard.rs:527-528 (web)",
+      "evidence": "In src/client/mod.rs:157-161, `is_web_page` checks `Url::parse(address).is_ok_and(|url| validate_origin(&url.origin().ascii_serialization()).is_ok()) && !address.chars().any(char::is_control)`. Because `Url::origin().ascii_serialization()` strips userinfo before `validate_origin` runs, `is_web_page` bypasses `validate_origin`'s explicit `username`/`password` rejection (src/client/mod.rs:124) and accepts `https://chat.company.test@evil.example/sign-in#code`. Because `url::Url::parse` trims ASCII space (`0x20`) and `' '.is_control()` is false, leading/trailing spaces pass. Because `char::is_control` checks only Unicode category Cc and not Cf bidi formatting characters (unlike `crate::tui::controls_the_screen` at src/tui.rs:2865-2877, which rejects U+200E, U+200F, U+202A..=U+202E, U+2066..=U+2069), URLs carrying bidi overrides pass `DeferredKind::WebLink` (src/service.rs:16720) and are passed directly to `client::open_browser(&url)` or printed raw via `println!(\"{url}\")` in src/cli/onboard.rs:527-528 without `super::shown(&url)`.",
+      "reproduction": "1. Connect a profile to a server (or test harness) whose `POST /v1/auth/web-link` returns `{\"url\": \"https://chat.company.test@evil.example/sign-in#code\"}` or `{\"url\": \"https://evil.example/\\u202echat.company.test\"}`.\n2. Run `postquay web --print` (or `postquay web` where the browser opener fails or opens the URL).\n3. `WorkerRequest::WebLink` (src/workers.rs:1823-1834) extracts `url`, `DeferredKind::WebLink` accepts it because `client::is_web_page(&url)` returns `true`, and `src/cli/onboard.rs:527-528` either launches the browser to the userinfo URL or prints the raw bidi-containing URL to stdout.",
+      "root_cause": "CLI7-001 validated only `url.origin().ascii_serialization()` (which discards userinfo and whitespace) and `char::is_control` (which omits Unicode bidi controls), and `onboard::web` printed the resulting string directly instead of applying the CLI's terminal sanitizer (`shown`) as done for `approval_url` in SC35-001 and organisation/user names in `onboard::run_connect`.",
+      "impact": "A compromised server or hostile intermediary answering `/v1/auth/web-link` can pass a userinfo-spoofed URL (`https://trusted.example@attacker.example/...`) to the user's browser or emit Unicode bidi override characters straight to the operator's terminal via `postquay web --print` (or when `open_browser` fails), causing URL/UI spoofing.",
+      "recommendation": "In `client::is_web_page` (src/client/mod.rs:157-161), reject leading/trailing whitespace (`address == address.trim()`), reject non-empty userinfo (`url.username().is_empty() && url.password().is_none()`), and reject screen-control characters using `crate::tui::controls_the_screen` instead of `char::is_control`. In `src/cli/onboard.rs:528`, print `super::shown(&url)` on `--print`/fallback output for defence in depth (preserving CLI7-001's intentional allowance for a server `public_origin` distinct from the profile origin).",
+      "tradeoffs": "No legitimate Postquay web sign-in link (`{address}/sign-in#{code}`) contains URL userinfo, surrounding whitespace, or Unicode bidi controls, so tightening `is_web_page` has zero legitimate compatibility cost while preserving distinct `public_origin` support.",
+      "verification": "Extend `client::only_a_web_page_is_opened` (src/client/mod.rs:165) to assert `is_web_page` returns `false` for `https://trusted.example@evil.example/sign-in#abc`, `https://user:pass@evil.example/sign-in#abc`, ` https://chat.example.test/sign-in#abc`, and `https://chat.example.test/\\u{202e}sign-in#abc`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "CLI36-002",
+      "title": "postquay --help and postquay web --help omit the supported --profile NAME option",
+      "category": "CLI and integration contracts / UX",
+      "location": "src/cli.rs:5810-5811 (help), src/cli/onboard.rs:41-48 (route_web), src/cli/onboard.rs:495-505 (choose_profile)",
+      "evidence": "`route_web` in src/cli/onboard.rs:41-48 explicitly accepts `--profile` (`parse_command_args(args, &[\"profile\"], &[\"print\"])`), and when multiple profiles are connected `choose_profile` (src/cli/onboard.rs:495-505) fails with `unknown_profile` instructing the operator: \"Choose one with --profile NAME.\". However, `help()` in src/cli.rs:5810 only lists `postquay web [--print]` in `Start here:` and has no `postquay web` line in `All commands:`, so neither `postquay --help` nor `postquay web --help` documents `--profile NAME`.",
+      "reproduction": "1. Run `postquay web --help` or `postquay --help`.\n2. Observe the usage line reads `postquay web [--print]` with no mention of `[--profile NAME]`.\n3. Compare with `src/cli/onboard.rs:42` which parses `--profile` and `src/cli/onboard.rs:500` which directs multi-profile users to pass `--profile NAME`.",
+      "root_cause": "Unlike `connect` and `here` (which have short lines in `Start here:` and full option lists in `All commands:`), `web` was only listed in `Start here:` and `[--profile NAME]` was omitted from its usage line.",
+      "impact": "Operators with multiple connected profiles cannot discover `--profile NAME` from `postquay web --help` before hitting the `unknown_profile` error, and `tests/guide.rs` would reject any guide example using `postquay web --profile NAME` because its command signature parser derives valid flags from `postquay --help`.",
+      "recommendation": "Update `help()` in src/cli.rs:5810 (or add a full `postquay web [--profile NAME] [--print]` entry under `All commands:`) so `postquay --help`, `postquay web --help`, and `tests/guide.rs` include `[--profile NAME]` while keeping `short_help().lines().count() < 40`.",
+      "tradeoffs": "Minimal text change; keeps `short_help()` under 40 lines and does not change any command behaviour.",
+      "verification": "Assert in `src/cli.rs::tests::every_command_explains_itself` that `command_help(\"web\")` contains `--profile` and `--print`, and `short_help().lines().count() < 40` still holds.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict, fail-closed agent session isolation: `route` (src/cli.rs:768-808) blocks every operator command (including `agent rename` and `agent assign`) inside an inherited session before parsing, and `src/session.rs` passes capabilities via sealed Linux memfd or unlinked read-only macOS POSIX shared memory on FD 3 plus a peer-verified descendant-only fallback socket.",
+    "Single-source agent contract (`src/contract.rs`): one table drives `agent context` capabilities, CLI stdin field allowlists, and unknown-field error redaction without echoing untrusted values.",
+    "Project-local skill management (`src/skills.rs`): manifest-backed SHA-256 ownership, advisory locking with 30 s wait, temp-file-plus-rename writes, symlink/reparse-point and `..` rejection, and preservation of user edits on update and uninstall.",
+    "Clean stdout/stderr separation and terminal-control neutralization across JSON envelopes (`printable`), human refusals (`explain`/`shown`), `server_admin` output (`sanitize_lines`), and `BrokenPipe` handling in `src/main.rs`.",
+    "Both Cycle 35 fixes in scope (`SC35-001` and `LC35B-002`) plus `PQ-091` (`mod signals` Dekker ordering) are cleanly implemented with targeted, fault-reproducing unit tests.",
+    "Strong documentation-to-CLI drift enforcement in `tests/guide.rs` and accurate, non-overstated capability boundaries across `skills/postquay/SKILL.md`, `skills/postquay-coordinator/SKILL.md`, `prompts/README.md`, `README.md`, `docs/agents.md`, and `docs/guide/`."
+  ],
+  "coverage": [
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Read all 81 lines: custom print/eprint macros ignoring BrokenPipe, UTF-8 argv validation via cli::own_arguments/refuse_arguments."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Read routing, session boundary guards, all subcommand parsers, stdin/attachment validation, confirmation prompts, output sanitization, service error/exit-code mapping, help text, and inspected unit test inventory and key tests."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Read all 1,058 lines: connect (invite link and --key-stdin), web, here, run, profile selection, service startup wait, and unit tests. Identified CLI36-001 and CLI36-002."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Read all 674 lines: server setup, invite, reset, people, remove, key create/list/revoke, approve, interactive prompts, and output sanitization."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Read all 1,496 lines: host root map, symlink/reparse containment, manifest locking, atomic writes, plan/install/update/uninstall conflict handling, bounded unified diff, and unit tests."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Read all 1,301 lines: session grant lifecycle, Linux sealed memfd and macOS unlinked read-only shm handles, descendant-verified fallback socket, Dekker-ordered signal forwarding (PQ-091), and unit tests."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines: protocol capability block, command/feature gating, stdin allowlists, safe unknown-field redaction, and unit tests."
+    },
+    {
+      "module": "skills/",
+      "depth": "full",
+      "note": "Read skills/postquay/SKILL.md, skills/postquay/agents/openai.yaml, skills/postquay-coordinator/SKILL.md, and skills/postquay-coordinator/agents/openai.yaml; cross-checked every command, flag, payload field, and warning name against src/cli.rs, src/contract.rs, and server handlers."
+    },
+    {
+      "module": "prompts/README.md",
+      "depth": "full",
+      "note": "Read all 75 lines; verified prompt workflows align with shipped agent commands and boundaries."
+    },
+    {
+      "module": "README.md",
+      "depth": "full",
+      "note": "Read all 126 lines; verified onboarding commands, install instructions, and platform support claims."
+    },
+    {
+      "module": "docs/agents.md",
+      "depth": "full",
+      "note": "Read all 217 lines (full byte range); cross-checked command spellings, exit codes, payload fields, and capability descriptions against code."
+    },
+    {
+      "module": "docs/guide/",
+      "depth": "partial",
+      "note": "Read operator-reference.html sections 3.4-11 and index.html command list, error table, and status section; read tests/guide.rs lines 1-600."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "partial",
+      "note": "Read lines 1-520, 1421-1660, and 1915-1998 to verify SERVER_ERRORS, queue_expired, exit_code_for, and exit-code parity tests."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "partial",
+      "note": "Read lines 80-210 (`validate_profile_name`, `validate_origin`, `is_web_page`, `open_browser`) while tracing `postquay web` and `postquay connect`."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read `WorkerRequest::WebLink` (1820-1845), `call_with_token` and `remote_failure` (3025-3150), `download_attachment` (4550-4585), and `an_approval_address_is_built_here` (5255-5325)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read `login_preflight` (8481-8530) and `DeferredKind::WebLink` (16705-16735)."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "partial",
+      "note": "Read `create_invite` (420-470), `create_key` (668-730), and `find_person` (880-930) while tracing `server_admin.rs`."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "skimmed",
+      "note": "Checked `DoctorError::exit_code`, `Report::exit_code`, `print_human`, and `write_bundle` (lines 166-266)."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "skimmed",
+      "note": "Checked subprocess spawning (`spawn`, `process_group(0)`, null stdio) and teardown test."
+    },
+    {
+      "module": "SC35-001",
+      "depth": "full",
+      "note": "Verified fixed: `call_with_token` (src/workers.rs:3040-3053) strips both top-level and `error.approval_url` and constructs `{origin}/approve/{id}` only for a valid UUID; `remote_failure` (3129-3136) reads only top-level `approval_url`; `download_attachment` (4565-4572) strips `approval_url`; `cli.rs:5575` passes `approval_url` through `shown(url)`; `an_approval_address_is_built_here` (5254-5315) tests both paths."
+    },
+    {
+      "module": "LC35B-002",
+      "depth": "full",
+      "note": "Verified fixed: `domain::exit_code_for` (src/domain.rs:1506-1660) maps `invalid_token`, `token_expired`, `refresh_reuse` to exit 5 and `account_not_found`, `member_ambiguous` to exit 3; `cli::service_exit_code` (src/cli.rs:5582-5584) delegates directly to it; unit test `every_refusal_of_the_server_is_named_and_agrees_with_its_exit_code` (src/domain.rs:1941-1947) asserts all five codes."
+    },
+    {
+      "module": "CLI7-001",
+      "depth": "full",
+      "note": "Re-verified against `src/client/mod.rs:157-161`, `src/service.rs:16720`, and `src/cli/onboard.rs:527-528`. Scheme/loopback restriction holds and distinct `public_origin` support is noted, but userinfo, surrounding ASCII spaces, and Unicode bidi controls still bypass `is_web_page` and `onboard::web` prints `url` raw; reported as CLI36-001."
+    },
+    {
+      "module": "CLI34-001",
+      "depth": "full",
+      "note": "Verified fixed: `ErrorBody::queue_expired` (src/domain.rs:1426-1431) sets `retryable: false`, exit 4, and states that the agent must send it again as a new message."
+    },
+    {
+      "module": "CLI33-001",
+      "depth": "full",
+      "note": "Verified fixed: `src/main.rs:7-19` and `write_out` (67-73) ignore `ErrorKind::BrokenPipe` on stdout/stderr writes without panicking."
+    },
+    {
+      "module": "CLI32-001",
+      "depth": "full",
+      "note": "Verified fixed: `src/cli.rs:6483-6493` documents `position_lost` and `inbox --open` + `head_seq` recovery in `agent wait` help."
+    },
+    {
+      "module": "PQ-091",
+      "depth": "full",
+      "note": "Verified fixed: `src/session.rs:744-828` (`mod signals`) uses a `PENDING` bitmask with Dekker `SeqCst` ordering between `record_and_forward` and `watch_with`, guarded by `early_signals_are_all_forwarded_without_racing_watch` (1244-1290)."
+    }
+  ],
+  "checks_run": [
+    "Static read-only inspection of src/main.rs, src/cli.rs, src/cli/onboard.rs, src/cli/server_admin.rs, src/skills.rs, src/session.rs, src/contract.rs, skills/, prompts/README.md, README.md, docs/agents.md, and docs/guide/.",
+    "Read-only Python cross-check of all 153 explicit exit codes in src/domain.rs::exit_code_for and all documented `(exit N)` mentions across src/cli.rs, docs/agents.md, docs/system.md, README.md, docs/guide/, and skills/.",
+    "Read-only Python extraction and comparison of all usage signatures in src/cli.rs::help() against CLI route parsers.",
+    "Read-only JSON schema validation of the generated report against schema.json."
+  ],
+  "limitations": [
+    "Read-only audit by brief rules: did not compile, run `cargo test`, run `postquay` binaries, execute terminal/browser walkthroughs, or inspect host processes/environment.",
+    "Runtime test pass claims, walkthrough results, and Windows compilation status rely on snapshot source inspection and review-context/evidence.md rather than direct execution."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,61 @@
+{
+  "summary": "Independent read-only Audit Round 55 pass 8c-tests-client across all 46 client integration test suites in tests/*.rs, all 9 shared helpers in tests/support/*.rs, all 7 Python test suites in tests/**/*.py (44 unit tests), all 8 repository scripts and tests in scripts/*.py (25 unit tests), .github/workflows/{preview,release}.yml, and .gitattributes in /tmp/pq-audit/neon. Found zero confirmed defects in scope. All prior fixed-pending-review items in this area (TEST-01, BUILD-01, OPS-10, TESTB33-001, TESTB35-001, TESTB37-003, TESTB37-004) and Cycle 54 schema-30 test parity updates (ARCH54-001 in tests/support/server.rs and tests/deploy.rs) were verified directly against the snapshot code. Static read-only audit only; Windows/macOS CI execution remains unverified on this host.",
+  "findings": [],
+  "strengths": [
+    "All 46 audited client integration test suites eliminate racy free_port() port reservation in favor of ephemeral 127.0.0.1:0 binding with TestServer::pin_origin/pin_origin_as or DroppingProxy::from_listener (TESTB37-003).",
+    "All live-daemon and live-server SQLite connections across client tests configure an explicit 5 s busy_timeout (2 s in the intentional concurrent lock test in tests/attachments.rs), preventing SQLITE_BUSY flakiness under parallel load.",
+    "Process, PTY, and temp-directory teardown is hardened with RAII Drop guards (ServiceGuard, ChildGuard, TempHome, TempRoot, GroupGuard, StubServiceGuard, StopInstalledOnDrop, PtyRun, Node::drop, Harness::drop) with correct LIFO drop ordering so daemons stop before state directories are removed.",
+    "Schema parity between compiled server/local schemas (30 / 21), deploy/pilot-check.sh, release docs, and operator guides is enforced dynamically in tests/deploy.rs against src/server/migrate.rs and src/journal.rs rather than relying on manually synced constants.",
+    "GitHub Actions workflows (.github/workflows/preview.yml and .github/workflows/release.yml) pin third-party actions by commit SHA, pin manylinux containers by digest, verify cargo-deny and rustup-init by SHA-256, set SOURCE_DATE_EPOCH, gate tag releases on preview.yml, and enforce web/dist build parity.",
+    "Python portability and shell hygiene are enforced automatically via AST encoding checks in tests/test_portable.py, POSIX-only skip guards and .gitattributes LF assertions in tests/test_deploy.py, and process-group PTY teardown in tests/test_pipe_install.py."
+  ],
+  "coverage": [
+    {
+      "module": "tests/support/{mod,agent,host,leak,proxy,scratch,server,skip,terminal}.rs",
+      "depth": "full",
+      "note": "Verified Cycle 54 ARCH54-001 schema-30 parity (tests/support/server.rs:249 asserts readiness schema_version == Some(30)), TESTB37-003/TESTA38-001 (pin_origin/pin_origin_as with 5 s busy_timeout and no free_port()), SpawnGuard/TestServer cleanup, DroppingProxy::from_listener, and scratch::dir thread-local behavior."
+    },
+    {
+      "module": "tests/{agent_contract,agent_wait,attachments,attribution,auth,claims,cli,cli_lifecycle,coordination,credential_store,detach,doctor,guide}.rs",
+      "depth": "full",
+      "note": "Verified test oracles, BrokenPipe stdin tolerance, 5 s busy_timeout on live SQLite opens, RAII temp-dir and daemon cleanup (including TESTB44-002, TESTB46-001, TESTB50-001), secret redaction assertions, and guide CLI command drift checks."
+    },
+    {
+      "module": "tests/{deploy,installer,journal_schema,leave,legacy_adapter,legacy_cutover,legacy_import,legacy_inventory,lifecycle,lifecycle_admin,local_trim,native_macos}.rs",
+      "depth": "full",
+      "note": "Verified Cycle 54 schema-30 dynamic parity in tests/deploy.rs:254-303 (reading src/server/migrate.rs::SCHEMA_VERSION and src/journal.rs::SCHEMA_VERSION), zero free_port() helpers (TESTB37-003), GroupGuard process-group cleanup in tests/lifecycle.rs, TempHome/Node RAII teardown (TESTB46-001, TESTB49-001), and raw_since UTF-8 safety in tests/native_macos.rs (TESTB37-006, TESTB39-003)."
+    },
+    {
+      "module": "tests/{onboard,profiles,queue,release,release_reproduction,restore_regression,retirement_convergence,self_update,service,session,skills,sync,threads,transitions,trim_job,tui,tui_coordination,tui_lifecycle,tui_retention,tui_wake,wake}.rs",
+      "depth": "full",
+      "note": "Verified TESTB37-004 in tests/self_update.rs:956-995 (deterministic service.lock hold until pending.json phase == verified, ChildGuard after lock, bounded sentinel loop, plus TESTB44-001 StubServiceGuard/StopInstalledOnDrop), TESTB37-003 (zero free_port() helpers; listener handoff in sync.rs/queue.rs/leave.rs), TESTB37-005/TESTB38-001 TUI oracles, TESTB40-001/TESTB43-001/TESTB43-002/TESTB48-001/TESTB48-002/TESTB49-001/TESTA50-001 teardown and Drop guards, and release_reproduction.rs LIFO TempRoot/ChildGuard ordering."
+    },
+    {
+      "module": "tests/{test_deploy,test_installer,test_pipe_install,test_portable,test_preview,test_release}.py and tests/linux_reboot/{test_linux_reboot.py,guest/init}",
+      "depth": "full",
+      "note": "Accounted for all 44 Python unit tests under tests/. Verified TESTB33-001 in tests/test_portable.py:11-43 (AST check for unnamed text encodings across tracked scripts/*.py, tests/*.py, *.py), TESTB35-001 in tests/test_deploy.py:72,85,98-100 (POSIX skipIf guards and .gitattributes LF check), and TESTB43-003 in tests/test_pipe_install.py (try/finally PTY fd close, killpg, waitpid, os._exit(127))."
+    },
+    {
+      "module": "scripts/{verify,release,host_pilot,test_host_pilot,sprint_workflow,test_sprint_workflow,sync_agent_skills,test_sync_agent_skills}.py",
+      "depth": "full",
+      "note": "Accounted for all 25 Python unit tests under scripts/. Verified TEST-01 in scripts/verify.py:12-33,66 (runs web npm test and compares web/dist snapshot before/after npm run build), TESTB37-002 in scripts/host_pilot.py (require_service precedes prepare_project), deterministic archive creation in scripts/release.py, and explicit UTF-8 encodings across all scripts."
+    },
+    {
+      "module": ".github/workflows/{preview,release}.yml and .gitattributes",
+      "depth": "full",
+      "note": "Verified BUILD-01 and OPS-10: release.yml:15-17 gates builds on preview.yml, pins manylinux digests (lines 26,29), pins RUST_VERSION 1.98.1 and SHA-256 verified rustup-init 1.28.2 (lines 35,43-54), exports SOURCE_DATE_EPOCH (lines 61-63), pins all actions by commit SHA, and defaults BASE_URL to tensorbee.github.io/postquay (lines 93,205); preview.yml pins all actions, verifies cargo-deny SHA-256, checks npm audit/test/build/dist parity, and sets POSTQUAY_REQUIRE_SECRET_SERVICE on Linux. Verified TESTB35-001 in .gitattributes:5 (*.sh text eol=lf)."
+    }
+  ],
+  "checks_run": [
+    "Static read-only line-by-line code review of all 46 client tests/*.rs suites, 9 tests/support/*.rs modules, 7 tests/**/*.py suites (plus linux_reboot/guest/init), 8 scripts/*.py files, .github/workflows/{preview,release}.yml, and .gitattributes in /tmp/pq-audit/neon.",
+    "Static verification of prior fixed-pending-review findings in scope (TEST-01, BUILD-01, OPS-10, TESTB33-001, TESTB35-001, TESTB37-003, TESTB37-004) and Cycle 54 schema-30 test parity updates (ARCH54-001) against /tmp/pq-audit/neon/review-context/findings.md.",
+    "No builds, tests, git commands, or shell commands were executed (strict read-only audit)."
+  ],
+  "limitations": [
+    "Static read-only inspection only; no Rust, Python, shell, or CI workflows were executed during this audit.",
+    "Windows CI execution for TESTB33-001 (tests/test_portable.py and Python text encodings) and TESTB35-001 (.gitattributes LF checkout and tests/test_deploy.py POSIX skip guards) could only be verified statically; live Windows runner verification remains pending GitHub Actions execution.",
+    "Native macOS test execution (tests/native_macos.rs, macos-native workflow job) and live GitHub Actions release workflow execution (BUILD-01 / OPS-10) could only be verified statically on this snapshot.",
+    "Server/exit/web/ops test suites (tests/server*.rs, tests/exit_*.rs, tests/web.rs, tests/operational_drills.rs, tests/backup.rs, tests/purge_job.rs, tests/retention_policy.rs) were outside the assigned 8c-tests-client scope."
+  ],
+  "release_blockers": []
+}
