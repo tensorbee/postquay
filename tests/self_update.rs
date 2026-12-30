@@ -2109,3 +2109,107 @@ fn cycle46_rollback_health_abort_after_snapshot_restore_ends_pending() {
         "doctor must not warn update_unfinished after completed rollback abort: {doc_json}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cycle56_self_update_without_yes_recovers_pending_rollback_and_late_crash() {
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    ensure_journal(&directory);
+    let expires = "2099-01-01T00:00:00Z";
+    build_release_for_schema(
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "21",
+    );
+    let root = install_root(&directory);
+
+    // Upgrade cleanly to stable 0.1.1 (seq 2).
+    let up = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_eq!(up.status.code(), Some(0), "{up:?}");
+
+    let pending_path = root.join("updates/pending.json");
+    let committed_pending = read_json(&pending_path);
+
+    // 1. Simulate a late-stage crash in PHASE_HEALTH_CHECKED after
+    //    `update_install_record` already updated install.json to 0.1.1 (seq 2),
+    //    leaving a valid staged release and non-terminal pending.json.
+    let staging = root.join("updates/staging-c56-late");
+    fs::create_dir_all(&staging).expect("create staging");
+    let release_dir = mirror.join(target()).join("releases").join("0.1.1");
+    for entry in fs::read_dir(&release_dir).expect("read mirror 0.1.1") {
+        let entry = entry.expect("dir entry");
+        if entry.file_type().expect("file type").is_file() {
+            fs::copy(entry.path(), staging.join(entry.file_name())).expect("copy staged asset");
+        }
+    }
+    let mut pending_hc = committed_pending.clone();
+    pending_hc["phase"] = Value::from("health_checked");
+    pending_hc["staging"] = Value::from("staging-c56-late");
+    fs::write(&pending_path, pending_hc.to_string()).expect("write health_checked pending");
+
+    // `self update --check` must stay strictly read-only and never mutate pending.json.
+    let chk = run_installed(&directory, &["self", "update", "--check", "--json"]);
+    assert_eq!(chk.status.code(), Some(0), "{chk:?}");
+    assert_eq!(
+        read_json(&pending_path)["phase"].as_str(),
+        Some("health_checked"),
+        "self update --check must stay strictly read-only"
+    );
+    assert!(
+        staging.exists(),
+        "self update --check must not remove staging"
+    );
+
+    // `self update --json` WITHOUT `--yes` must NOT short-circuit past recovery
+    // when install.json already matches remote stable 0.1.1.
+    let rec = run_installed(&directory, &["self", "update", "--json"]);
+    assert_eq!(rec.status.code(), Some(0), "{rec:?}");
+    let rec_json = envelope(&rec);
+    assert_eq!(rec_json["data"]["outcome"].as_str(), Some("current"));
+    assert!(
+        rec_json["data"]["recovered"].as_str().is_some(),
+        "self update --json without --yes must report pending recovery: {rec_json}"
+    );
+    assert_eq!(
+        read_json(&pending_path)["phase"].as_str(),
+        Some("committed"),
+        "late-stage crash must transition to committed without --yes"
+    );
+    assert!(
+        !staging.exists(),
+        "late-stage recovery must clean stale staging directory"
+    );
+
+    // 2. Simulate an interrupted `self rollback` from stable 0.1.1 -> 0.1.0
+    //    after `<root>/current` was switched to `releases/0.1.0` while
+    //    `install.json` still says 0.1.1 (seq 2).
+    fs::remove_file(root.join("current")).expect("unlink current");
+    std::os::unix::fs::symlink("releases/0.1.0", root.join("current")).expect("symlink 0.1.0");
+    let mut pending_rb = committed_pending;
+    pending_rb["phase"] = Value::from("requested");
+    pending_rb["from_version"] = Value::from("0.1.1");
+    pending_rb["to_version"] = Value::from("0.1.0");
+    pending_rb["prior_service_state"] = Value::from("stopped");
+    pending_rb["staging"] = Value::Null;
+    fs::write(&pending_path, pending_rb.to_string()).expect("write interrupted rollback pending");
+
+    // `self update --json` without `--yes` settles the interrupted rollback
+    // (recording 0.1.0 in install.json and clearing pending.json),
+    // then sees 0.1.1 is available and asks for confirmation instead of falsely
+    // reporting 0.1.1 as current!
+    let after_rb = run_installed(&directory, &["self", "update", "--json"]);
+    assert_ne!(after_rb.status.code(), Some(0));
+    let after_rb_json = envelope(&after_rb);
+    assert_eq!(
+        after_rb_json["error"]["code"].as_str(),
+        Some("confirmation_required"),
+        "after settling rollback to 0.1.0, self update --json without --yes must ask confirmation for 0.1.1: {after_rb_json}"
+    );
+    assert!(
+        !pending_path.exists(),
+        "settled rollback must discard updates/pending.json"
+    );
+    assert_eq!(
+        read_json(&root.join("install.json"))["release_version"].as_str(),
+        Some("0.1.0")
+    );
+}

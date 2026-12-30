@@ -3216,6 +3216,14 @@ impl ReceiptResultView {
 impl LiveState {
     pub fn apply(&mut self, snapshot: Snapshot) {
         let previous_thread = self.selected_thread.clone();
+        let previous_wake_binding = if self.view == LiveView::Wake {
+            self.pinned_wake_channel()
+                .and_then(|channel| channel.wake.as_ref())
+                .and_then(|block| block.bindings.get(self.selection))
+                .map(|binding| binding.binding_id.clone())
+        } else {
+            None
+        };
         self.connected = true;
         self.stale_reason = None;
         self.overflow_reason = None;
@@ -3238,6 +3246,20 @@ impl LiveState {
         });
         self.snapshot = Some(snapshot);
         self.resolve_selection();
+        if self.view == LiveView::Wake {
+            let bindings = self
+                .pinned_wake_channel()
+                .and_then(|channel| channel.wake.as_ref())
+                .map(|block| block.bindings.as_slice())
+                .unwrap_or(&[]);
+            if let Some(id) = previous_wake_binding.as_deref()
+                && let Some(position) = bindings.iter().position(|binding| binding.binding_id == id)
+            {
+                self.selection = position;
+            } else {
+                self.selection = self.selection.min(bindings.len().saturating_sub(1));
+            }
+        }
         if self.selected_thread != previous_thread {
             self.message_scroll = 0;
             self.message_rows.set(0);
@@ -13389,6 +13411,88 @@ mod tests {
         assert!(
             collapsed.contains(&notice),
             "too_small screen must surface action_notice when update_running blocks Q: {rendered}"
+        );
+    }
+
+    #[test]
+    fn cycle56_wake_view_repins_and_clamps_selection_on_snapshot_refresh() {
+        let make_binding = |id: &str, agent: &str| WakeBindingView {
+            binding_id: id.to_owned(),
+            agent_id: agent.to_owned(),
+            host: Some("codex".to_owned()),
+            mode: "wake".to_owned(),
+            enabled: true,
+            configured: true,
+            verified: true,
+            awaiting_session: false,
+            coalesce_seconds: 5,
+            rate_limit_per_hour: 60,
+            max_runtime_seconds: 600,
+            received: 0,
+            notified: 0,
+            wake_requested: 0,
+            session_started: 0,
+            claimed: 0,
+            handled: 0,
+            failures: Vec::new(),
+        };
+        let make_snap = |bindings: Vec<WakeBindingView>| {
+            let mut ch = channel("c1", "ops", Vec::new());
+            ch.wake = Some(WakeBlockView {
+                bindings,
+                truncated: false,
+            });
+            snapshot(vec![ch])
+        };
+
+        let mut state = LiveState::default();
+        state.apply(make_snap(vec![
+            make_binding("b-1", "alpha"),
+            make_binding("b-2", "beta"),
+            make_binding("b-3", "gamma"),
+        ]));
+        state.handle_key(KeyCode::Char('w'));
+        assert_eq!(state.view, LiveView::Wake);
+        assert_eq!(state.selection, 0);
+
+        // Select index 2 (b-3), then shrink bindings to 1 (only b-1 remains).
+        state.handle_key(KeyCode::Down);
+        state.handle_key(KeyCode::Down);
+        assert_eq!(state.selection, 2);
+        state.apply(make_snap(vec![make_binding("b-1", "alpha")]));
+        assert_eq!(
+            state.selection, 0,
+            "shrinking wake bindings must clamp selection in bounds"
+        );
+        let rendered = text(&render(&state, 100, 30, true));
+        assert!(
+            rendered.contains("▸"),
+            "clamped wake row must render highlight marker: {rendered}"
+        );
+        state.handle_key(KeyCode::Char('d'));
+        assert!(
+            matches!(
+                state.coord_form.as_ref().map(|f| &f.kind),
+                Some(CoordFormKind::WakeDisableConfirm { binding_id, .. }) if binding_id == "b-1"
+            ),
+            "pressing D after clamp must target the clamped binding instead of failing"
+        );
+        state.coord_form = None;
+
+        // Re-populate 3 bindings, select b-2 (index 1), remove b-1 so b-2 moves to index 0.
+        state.apply(make_snap(vec![
+            make_binding("b-1", "alpha"),
+            make_binding("b-2", "beta"),
+            make_binding("b-3", "gamma"),
+        ]));
+        state.selection = 1;
+        state.apply(make_snap(vec![
+            make_binding("b-2", "beta"),
+            make_binding("b-3", "gamma"),
+        ]));
+        assert_eq!(
+            state.selection, 0,
+            "removing an earlier binding must keep selection pinned to b-2 by binding_id"
         );
     }
 }

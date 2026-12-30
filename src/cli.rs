@@ -4373,7 +4373,16 @@ fn self_update_command(
             Err(error) => failure(error),
         };
     }
+    let mut pre_recovered = None;
     if !yes {
+        // Settle any interrupted update or rollback journal locally BEFORE
+        // checking remote metadata so an interrupted rollback from `stable`,
+        // a late-stage crash after `install.json` updated, or an offline mirror
+        // never bypasses restart-journal recovery (S11-R12, C56-OPS-001).
+        pre_recovered = match self_update::recover_pending() {
+            Ok(recovered) => recovered,
+            Err(error) => return failure(error),
+        };
         // A no-op needs no confirmation; otherwise preview and require the
         // typed phrase (or `--yes`) before any mutation.
         match self_update::update_check(&options) {
@@ -4389,6 +4398,7 @@ fn self_update_command(
                             "current_release": report.current_release,
                             "release_seq": report.current_seq,
                             "installed": false,
+                            "recovered": pre_recovered,
                         }),
                     ));
                 } else {
@@ -4396,6 +4406,9 @@ fn self_update_command(
                         "postquay {} is current; no changes.",
                         report.current_release
                     );
+                    if let Some(recovered) = pre_recovered.as_deref() {
+                        println!("recovery: {recovered}");
+                    }
                 }
                 return ExitCode::SUCCESS;
             }
@@ -4421,7 +4434,10 @@ fn self_update_command(
         }
     }
     match self_update::update(&options) {
-        Ok(report) => {
+        Ok(mut report) => {
+            if pre_recovered.is_some() {
+                report.recovered = pre_recovered;
+            }
             if json {
                 print_json(&Envelope::success(
                     domain::request_id(),
@@ -4430,6 +4446,9 @@ fn self_update_command(
                 ));
             } else if report.outcome == "current" {
                 println!("postquay {} is current; no changes.", report.to_version);
+                if let Some(recovered) = report.recovered.as_deref() {
+                    println!("recovery: {recovered}");
+                }
             } else {
                 println!(
                     "updated postquay {} -> {} (release_seq {}); service {}; queued {}; held {}",

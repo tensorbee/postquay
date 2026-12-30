@@ -1871,8 +1871,14 @@ pub fn coordination_view_with(
     used += kept;
     // These stop work until somebody looks at them, so they come before what is
     // only history. The oldest come first and make room when they are settled.
+    // The explicit `phase IN ('intent', 'started', 'uncertain')` conjunct lets
+    // SQLite satisfy both the list (ordered by `created_at, effect_id`) and
+    // count queries from `claim_effects_unsettled_by_channel` without a
+    // channel-wide scan or temp B-tree (ARCH56-001).
     let unsettled = format!(
-        "FROM claim_effects WHERE channel_id = ?1 AND resolution IS NULL
+        "FROM claim_effects INDEXED BY claim_effects_unsettled_by_channel
+         WHERE channel_id = ?1 AND resolution IS NULL
+         AND phase IN ('intent', 'started', 'uncertain')
          AND (phase = 'uncertain' OR {})",
         crate::server::claims::abandoned_effect("?2")
     );
@@ -4444,10 +4450,11 @@ mod tests {
                AND (s.ended_at IS NOT NULL OR s.revoked_at IS NOT NULL)";
         let p_claims = plan(close_claims_sql, &[&"s-1", &"ch-1", &"a-1"]);
         assert!(
-            (p_claims.contains("claims_by_agent")
+            (p_claims.contains("claims_active_by_session (session_id=?)")
+                || p_claims.contains("claims_by_agent")
                 || p_claims.contains("claims_one_active (channel_id=?)"))
                 && !p_claims.contains("claims_by_expiry"),
-            "close_session claim cleanup must scope claims by channel/agent index, got:\n{p_claims}"
+            "close_session claim cleanup must scope claims by session/channel/agent index, got:\n{p_claims}"
         );
     }
 

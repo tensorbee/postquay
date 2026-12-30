@@ -1,0 +1,81 @@
+{
+  "summary": "Independent Round 56 read-only specialist audit (8b-tests-server) of Postquay snapshot /tmp/pq-audit/neon across all 17 server integration suites (tests/server*.rs), all 5 exit suites (tests/exit_s07..s11.rs), tests/web.rs, tests/sync.rs, tests/operational_drills.rs, tests/backup.rs, tests/purge_job.rs, tests/retention_policy.rs, all 9 shared harness modules in tests/support/, and all 6 Vitest web test suites (web/src/**/*.test.*). Zero new actionable defects were confirmed. All prior fixed-pending-review and earlier TESTA/TESTB defects in this area—including deterministic update kill-point synchronization (TESTA36-02/TESTA37-01/TESTA38-002), elimination of TOCTOU free_port() races (TESTA36-03/TESTB37-003), universal 5 s SQLite busy_timeout and checked DB writes (TESTA38-001/TESTA39-001/TESTA40-001), Drop-guarded subprocess/PTY/permission/temp-dir cleanup (TESTA40-002/TESTA40-003/TESTA41-001..003/TESTA42-001/TESTA50-001/TESTB40-002), concurrent race barriers (TESTA40-004), IMMEDIATE write transactions (TESTA42-002), live HTTP web approval/attachment/setup coverage (TESTA38-003), and Vitest mock/bidi contract alignment (TESTA48-001/TESTA49-001)—were verified directly against the snapshot source.",
+  "findings": [],
+  "strengths": [
+    "Real-binary end-to-end oracles: tests/server*.rs, tests/exit_s07..s11.rs, tests/web.rs, tests/sync.rs, tests/backup.rs, tests/purge_job.rs, tests/retention_policy.rs, and tests/operational_drills.rs exercise the compiled postquay binary over real loopback sockets, real SQLite WAL files, real Unix sockets/memfd capabilities, and real PTYs rather than mocking server logic.",
+    "Elimination of port-allocation races: all server and proxy harnesses bind ephemeral 127.0.0.1:0 listeners (TestServer::start, TestServer::pin_origin/pin_origin_as, DroppingProxy::from_listener / DroppingProxy::start(..., 0)) with zero remaining bind-and-drop free_port() helpers.",
+    "Deterministic concurrency and fault-injection synchronization: race tests synchronize with std::sync::Barrier::new(2), mid-update crash tests in tests/exit_s11.rs synchronize via SIGSTOP (with ResumeOnDrop) and gated shell release wrappers (with KillChildOnDrop writing gate_go), and session-recheck tests in tests/web.rs hold explicit SQLite IMMEDIATE transactions.",
+    "Consistent SQLite contention handling and fail-closed DB mutations: tests/support/server.rs::open_db and direct rusqlite::Connection::open sites apply 5 s busy_timeout and assert write results with .expect(...), avoiding silent SQLITE_BUSY drops or flaky lock errors.",
+    "Robust unwind-safe resource cleanup: SpawnGuard, StartGuard, TestServer::drop, SessionChild, StepGuard, UploadLauncher (process-group SIGKILL), ServiceGuard, TuiProbe, StopChild, ResumeOnDrop, KillChildOnDrop, UnlockOnDrop, TempHome, Drop for Node, and private_tempdir (0700 TempDir) prevent leaked daemons, orphan subprocesses, locked directories, and leftover temp dirs on panic.",
+    "Non-blocking pipe and PTY draining: support::server::read_log drains server stderr continuously, support::terminal::run spawns concurrent stdout/stderr/PTY-master drain threads while polling try_wait() with timeout kill+reap, and support::host/operational_drills handle BrokenPipe cleanly.",
+    "Contract-aligned frontend unit and component tests: web/src/lib/*.test.ts and web/src/pages/pages.test.tsx cover CSRF/multi-tab session isolation, approval state transitions, thread cursor/ordering invariants, query-param NaN/undefined guards, and bidi/XSS isolation across Frame, SignedIn, Channels, Join, and SignIn."
+  ],
+  "coverage": [
+    {
+      "module": "tests/support/ (mod.rs, server.rs, agent.rs, proxy.rs, host.rs, leak.rs, skip.rs, scratch.rs, terminal.rs)",
+      "depth": "full",
+      "note": "Read all 9 files in full. Verified TESTA36-03/TESTB37-003 (127.0.0.1:0 + TestServer::pin_origin/pin_origin_as at server.rs:109-142, DroppingProxy::from_listener/start(..., 0) at proxy.rs:58-90), TESTA38-001/TESTA39-001/TESTA40-001 (5 s busy_timeout in server.rs:527-534 open_db), TESTA41-001 (SessionChild Drop + wait_exit kill/reap at agent.rs:171-267), TESTA41-002 (SpawnGuard at server.rs:182-255), TESTA41-003 (StepGuard + BrokenPipe tolerance at host.rs:129-174), and TESTB40-002 (concurrent stdout/stderr/PTY-master drain threads + timeout kill/wait at terminal.rs:48-115)."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read in full (851 lines). Verified TESTA36-02, TESTA37-01, and TESTA38-002 at lines 502-696: Kill Point 1 deterministically SIGSTOPs the daemon (ResumeOnDrop guard), wraps updater in KillChildOnDrop, polls pending.json phase == \"verified\", kills updater, verifies phase remains \"verified\" and recovery emits \"resumed an interrupted update to 0.1.2\"; Kill Point 2 uses gated_013 release wrapper (looping on gate_go while gate_hit exists), KillChildOnDrop creates gate_go on drop so wrapper exits cleanly, asserts pending.json phase == \"replaced\" after kill, and proves 0.1.2 service start commits 0.1.3. Verified 5 s busy_timeout at lines 265-273 (TESTA40-001)."
+    },
+    {
+      "module": "tests/exit_s07.rs, tests/exit_s08.rs, tests/exit_s09.rs, tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read all 4 files in full (1089, 1234, 1889, 577 lines). Verified TESTA36-03/TESTB37-003 (no free_port(), uses 127.0.0.1:0 and pin_origin/DroppingProxy), TESTA38-001 (5 s busy_timeout and .expect(...) on DB updates at exit_s07.rs:423-444, exit_s08.rs:733-755, exit_s09.rs:754-766), and TESTA50-001 (TempHome / Drop for Node / TempDir cleanup across all 4 suites)."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read in full (1641 lines) and cross-checked setup startup ordering against src/server/mod.rs:487-720. Verified TESTA38-003 at lines 1240-1641 (web_approvals_attachments_and_setup_security_surfaces covering live approval lifecycle, authenticated attachment upload/download, and first-run PTY /web/api/setup + wrong-code/replay paths with StopChild Drop guard). Verified TESTA40-001 5 s busy_timeout at lines 479, 769, 800. Verified src/server/mod.rs binds TcpListener (line 576) before announce_setup (line 624) and spawns axum::serve (line 708) after set_setup_code, preventing any setup-code startup race."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "Read in full (1355 lines). Verified TESTA36-03 (127.0.0.1:0 + pinned server.toml at lines 673-715), TESTA38-001/TESTA40-001 (5 s busy_timeout at lines 444-525 and 716-741), TESTA42-001 (UploadLauncher immediate guard, BrokenPipe tolerance, unconditional kill(-pgid, SIGKILL) at lines 149-239), and TuiProbe/ServiceGuard Drop cleanup (lines 615-645)."
+    },
+    {
+      "module": "tests/server.rs, tests/server_tenancy.rs, tests/server_membership.rs, tests/server_messages.rs, tests/server_sync.rs",
+      "depth": "full",
+      "note": "Read all 5 files in full (954, 770, 986, 1686, 412 lines). Verified TESTA36-03 (zero free_port() in server_messages.rs), TESTA40-001 (5 s busy_timeout at server.rs:241-249, 735-743), TESTA40-002 (ChildGuard + wait_timeout at server.rs:664-712), TESTA41-002 (StartGuard at server.rs:57-122), TESTA40-004 (Barrier::new(2) at server_tenancy.rs:630 and server_membership.rs:514, 562, 616), and TESTA42-002 (TransactionBehavior::Immediate in seed_escaped_message at server_sync.rs:202-207)."
+    },
+    {
+      "module": "tests/server_uploads.rs, tests/server_transfers.rs, tests/server_transitions.rs, tests/server_leave.rs, tests/server_account_leave.rs",
+      "depth": "full",
+      "note": "Read all 5 files in full (1672, 2805, 1373, 1736, 964 lines). Verified TESTA36-03 (zero free_port() in server_transfers.rs), TESTA40-001 (5 s busy_timeout via open_db and server_uploads.rs:321, 781, 843), TESTA40-004 (Barrier::new(2) at server_transfers.rs:2698 and server_leave.rs:1469), and cross-checked 16 MiB download revocation recheck against src/server/uploads.rs:42-46."
+    },
+    {
+      "module": "tests/server_lifecycle.rs, tests/server_purge.rs, tests/server_trim.rs, tests/server_retention.rs, tests/server_stream.rs, tests/server_coordination.rs, tests/server_claims.rs",
+      "depth": "full",
+      "note": "Read all 7 files in full (1807, 2108, 988, 736, 494, 1123, 1034 lines). Verified TESTA40-001 (5 s busy_timeout via open_db and server_purge.rs:413-429, 595-601, server_lifecycle.rs:629, server_trim.rs:133), TESTA40-003 (UnlockOnDrop restoring 0o700 at server_purge.rs:1564-1575), and TESTA40-004 (Barrier::new(2) at server_purge.rs:947, server_coordination.rs:552, server_claims.rs:277)."
+    },
+    {
+      "module": "tests/sync.rs, tests/backup.rs, tests/purge_job.rs, tests/retention_policy.rs",
+      "depth": "full",
+      "note": "Read all 4 files in full (1478, 1390, 517, 805 lines). Verified TESTA36-03 (ephemeral 127.0.0.1:0 + DroppingProxy in tests/sync.rs), TESTA40-001 (open_db 5 s busy_timeout), TESTA50-001 (TempHome / TempDir cleanup in purge_job.rs and sync.rs), and backup read-only non-mutation assertions in backup.rs:442-515."
+    },
+    {
+      "module": "web/src/pages/pages.test.tsx and web/src/lib/{approvals,clipboard,session,threads,utils}.test.ts",
+      "depth": "full",
+      "note": "Read all 6 Vitest test files in full (1542, 33, 17, 156, 85, 15 lines), matching review-context/evidence.md (90/90 PASS across 6 files). Verified TESTA48-001 (pages.test.tsx:73-75 rejects NaN/undefined query parameters in fetch mock) and TESTA49-001 (pages.test.tsx:1425-1542 contract-aligned bidi rendering tests across Frame, SignedIn, Channels, Join, and SignIn)."
+    },
+    {
+      "module": "review-context/{findings,baseline,coverage,evidence}.md, scripts/verify.py, src/server/{mod,http,uploads,web/passwords}.rs, src/session.rs",
+      "depth": "partial",
+      "note": "Read review-context markdown files and scripts/verify.py in full; selectively inspected production server/session modules only as needed to verify test-to-implementation synchronization and oracle accuracy (e.g., announce_setup ordering, download RECHECK_BYTES, session launch signal/FD handling)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code audit of 43 test and test-support source files plus review-context records and targeted production call sites in /tmp/pq-audit/neon.",
+    "Direct line-level verification of all prior TESTA/TESTB fixed-pending-review and earlier fixes in the 8b-tests-server area against snapshot source.",
+    "No builds, cargo test suites, Vitest runs, linters, or shell commands were executed (strictly read-only sandbox)."
+  ],
+  "limitations": [
+    "Strictly read-only audit without command execution: could not execute cargo test, scripts/verify.py, Vitest, or the opt-in ignored suites (such as tests/operational_drills.rs); pass counts rely on review-context/evidence.md rather than fresh execution.",
+    "No directory-listing tool was available in this read-only session; test file inventory was established from review-context/evidence.md (6 Vitest files), tests/support/mod.rs, web/src imports, and direct file probing across tests/server*.rs and tests/exit_*.rs.",
+    "Platform scope per documented release limits: Windows is unsupported in this release, macOS native tests are outside Linux execution, and tests/web.rs covers HTTP/API/PTY setup surfaces while WebAuthn passkeys rely on server unit tests rather than a live browser authenticator."
+  ],
+  "release_blockers": []
+}

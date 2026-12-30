@@ -715,12 +715,17 @@ pub fn unreconciled_effect_of_agent(
     channel_id: &str,
     agent_id: &str,
 ) -> Result<Option<(String, String)>, AuthError> {
+    // `intent`/`started` rows always have `resolution IS NULL` (only
+    // `resolve_effect` sets `resolution` alongside `phase = 'uncertain'`), so
+    // writing the predicate in conjunctive form lets SQLite satisfy both the
+    // filter and `ORDER BY created_at, effect_id` from
+    // `claim_effects_unsettled_by_holder` with zero temp B-tree (ARCH56-001).
     connection
         .query_row(
             "SELECT effect_id, effect_ref FROM claim_effects
              WHERE channel_id = ?1 AND holder_agent_id = ?2
-               AND ((phase = 'uncertain' AND resolution IS NULL)
-                    OR phase IN ('intent','started'))
+               AND resolution IS NULL
+               AND phase IN ('intent', 'started', 'uncertain')
              ORDER BY created_at, effect_id LIMIT 1",
             params![channel_id, agent_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -3734,6 +3739,157 @@ mod tests {
         assert_eq!(
             effect_state(&connection, &fixture.channel_id, &effect_a).0,
             PHASE_UNCERTAIN
+        );
+    }
+
+    #[test]
+    fn cycle56_claims_and_effects_queries_use_schema31_partial_indexes() {
+        let mut connection = Connection::open_in_memory().expect("in-memory db");
+        let version = crate::server::migrate::run(&mut connection).expect("migrate");
+        assert_eq!(version, 31);
+
+        let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare EQP");
+            stmt.query_map(params, |row| row.get::<_, String>(3))
+                .expect("query EQP")
+                .map(|r| r.expect("detail"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1. promote_effects_on_lease_end -> claim_effects_open_by_lease
+        let p_lease = plan(
+            "UPDATE claim_effects SET phase = 'uncertain', updated_at = ?1
+             WHERE channel_id = ?2 AND lease_id = ?3 AND phase IN ('intent','started')",
+            &[&"2026-01-01T00:00:00Z", &"ch-1", &"lease-1"],
+        );
+        assert!(
+            p_lease.contains("claim_effects_open_by_lease"),
+            "promote_effects_on_lease_end must use claim_effects_open_by_lease, got:\n{p_lease}"
+        );
+
+        // 2. revoke_claims_for_agent open-effects UPDATE -> claim_effects_open_by_holder
+        let p_open_holder = plan(
+            "UPDATE claim_effects SET phase = 'uncertain', updated_at = ?1
+             WHERE channel_id = ?2 AND holder_agent_id = ?3 AND phase IN ('intent','started')",
+            &[&"2026-01-01T00:00:00Z", &"ch-1", &"a-1"],
+        );
+        assert!(
+            p_open_holder.contains("claim_effects_open_by_holder"),
+            "revoke_claims_for_agent effects UPDATE must use claim_effects_open_by_holder, got:\n{p_open_holder}"
+        );
+
+        // 3. unreconciled_effect_of_agent -> claim_effects_unsettled_by_holder, no temp B-tree
+        let p_unrec = plan(
+            "SELECT effect_id, effect_ref FROM claim_effects
+             WHERE channel_id = ?1 AND holder_agent_id = ?2
+               AND resolution IS NULL
+               AND phase IN ('intent', 'started', 'uncertain')
+             ORDER BY created_at, effect_id LIMIT 1",
+            &[&"ch-1", &"a-1"],
+        );
+        assert!(
+            p_unrec.contains("claim_effects_unsettled_by_holder")
+                && !p_unrec.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unreconciled_effect_of_agent must use claim_effects_unsettled_by_holder without temp B-tree, got:\n{p_unrec}"
+        );
+
+        // 4. coordination_view_with unsettled list & count -> claim_effects_unsettled_by_channel, no temp B-tree
+        let unsettled = format!(
+            "FROM claim_effects INDEXED BY claim_effects_unsettled_by_channel
+             WHERE channel_id = ?1 AND resolution IS NULL
+             AND phase IN ('intent', 'started', 'uncertain')
+             AND (phase = 'uncertain' OR {})",
+            abandoned_effect("?2")
+        );
+        let p_coord_list = plan(
+            &format!(
+                "SELECT effect_id, message_id, 'uncertain' {unsettled} ORDER BY created_at, effect_id LIMIT 200"
+            ),
+            &[&"ch-1", &"2026-01-01T00:00:00Z"],
+        );
+        assert!(
+            p_coord_list.contains("claim_effects_unsettled_by_channel")
+                && !p_coord_list.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "coordination_view_with unsettled list must use claim_effects_unsettled_by_channel without temp B-tree, got:\n{p_coord_list}"
+        );
+        let p_coord_count = plan(
+            &format!("SELECT count(*) {unsettled}"),
+            &[&"ch-1", &"2026-01-01T00:00:00Z"],
+        );
+        assert!(
+            p_coord_count.contains("claim_effects_unsettled_by_channel"),
+            "coordination_view_with unsettled count must use claim_effects_unsettled_by_channel, got:\n{p_coord_count}"
+        );
+
+        // 5. retention counts.active_effects and ChannelStamp.effects -> claim_effects_unsettled_by_channel
+        for (label, sql) in [
+            (
+                "counts.active_effects",
+                "SELECT COUNT(*) FROM claim_effects INDEXED BY claim_effects_unsettled_by_channel
+                 WHERE channel_id = ?1
+                   AND phase IN ('intent', 'started', 'uncertain')
+                   AND resolution IS NULL",
+            ),
+            (
+                "ChannelStamp.effects",
+                "SELECT effect_id, message_id, phase, COALESCE(resolution, ''), updated_at
+                 FROM claim_effects INDEXED BY claim_effects_unsettled_by_channel
+                 WHERE channel_id = ?1
+                   AND phase IN ('intent', 'started', 'uncertain')
+                   AND resolution IS NULL
+                 ORDER BY effect_id",
+            ),
+        ] {
+            let p = plan(sql, &[&"ch-1"]);
+            assert!(
+                p.contains("claim_effects_unsettled_by_channel"),
+                "{label} must use claim_effects_unsettled_by_channel, got:\n{p}"
+            );
+        }
+
+        // 6. ARCH56-002: revoke_claims_for_agent -> claims_active_by_holder without temp B-tree
+        let p_rev_claims = plan(
+            "SELECT lease_id FROM claims
+             WHERE channel_id = ?1 AND holder_agent_id = ?2 AND state = 'active'
+             ORDER BY granted_at, lease_id",
+            &[&"ch-1", &"a-1"],
+        );
+        assert!(
+            p_rev_claims.contains("claims_active_by_holder")
+                && !p_rev_claims.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "revoke_claims_for_agent must use claims_active_by_holder without temp B-tree, got:\n{p_rev_claims}"
+        );
+
+        // 7. ARCH56-002: end_claims_of_closed_sessions (close_session & assign)
+        let p_close = plan(
+            "SELECT c.channel_id, c.lease_id FROM claims c
+             JOIN agent_sessions s ON s.session_id = c.session_id
+             WHERE c.state = 'active'
+               AND s.session_id = ?1 AND c.channel_id = ?2 AND c.holder_agent_id = ?3
+               AND (s.ended_at IS NOT NULL OR s.revoked_at IS NOT NULL)",
+            &[&"sess-1", &"ch-1", &"a-1"],
+        );
+        assert!(
+            p_close.contains("claims_active_by_session")
+                || p_close.contains("claims_active_by_holder"),
+            "close_session must use claims_active_by_session or claims_active_by_holder, got:\n{p_close}"
+        );
+        let p_assign = plan(
+            "SELECT c.channel_id, c.lease_id FROM claims c
+             JOIN agent_sessions s ON s.session_id = c.session_id
+             WHERE c.state = 'active'
+               AND s.channel_id = ?1 AND s.agent_id = ?2
+               AND c.channel_id = ?1 AND c.holder_agent_id = ?2
+               AND (s.ended_at IS NOT NULL OR s.revoked_at IS NOT NULL)",
+            &[&"ch-1", &"a-1"],
+        );
+        assert!(
+            p_assign.contains("claims_active_by_holder")
+                || p_assign.contains("claims_active_by_session"),
+            "agents::assign must use claims_active_by_holder or claims_active_by_session, got:\n{p_assign}"
         );
     }
 }

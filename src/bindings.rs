@@ -1879,17 +1879,22 @@ pub fn adopt_remote_channel(
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| journal_error())?;
-    let existing: Option<String> = transaction
+    let existing: Option<(String, String)> = transaction
         .query_row(
-            "SELECT channel_id FROM channels
+            "SELECT channel_id, observed_state FROM channels
              WHERE profile_id = ?1 AND remote_channel_id = ?2",
             params![profile_id, remote_channel_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|_| journal_error())?;
     let channel_id = match existing {
-        Some(channel_id) => channel_id,
+        // A confirmed purged channel is terminal and must never be re-populated
+        // with `remote_self` memberships by a late reconcile reply (S7-R7, SC56-001).
+        Some((channel_id, observed_state)) if observed_state == "purged" => {
+            return Ok(channel_id);
+        }
+        Some((channel_id, _)) => channel_id,
         None => {
             free_the_name(&transaction, profile_id, name)?;
             let channel_id = Uuid::new_v4().to_string();
@@ -3429,5 +3434,83 @@ mod tests {
             )
             .expect("archived with generation == 0 must atomically hold channel outbox rows");
         assert_eq!(reason2, "stale_generation");
+    }
+
+    #[test]
+    fn cycle56_adopt_remote_channel_never_mutates_purged_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path().join("journal.db")).unwrap();
+        let profile_id = "00000000-0000-4000-8000-0000000000p6";
+        let remote_id = "00000000-0000-4000-8000-0000000000r6";
+        let agent_a = "00000000-0000-4000-8000-0000000000a6";
+        let agent_b = "00000000-0000-4000-8000-0000000000b6";
+        crate::profiles::upsert_signed_in(
+            journal.connection_mut(),
+            &crate::profiles::NewProfile {
+                profile_id,
+                name: "p56",
+                origin: "http://127.0.0.1:41956",
+                organisation_id: None,
+                organisation_name: None,
+                subject: Some("sub-56"),
+                account_id: "00000000-0000-4000-8000-0000000000u6",
+                device_id: "00000000-0000-4000-8000-0000000000d6",
+                credential_ref: "cred-56",
+                now: std::time::SystemTime::now(),
+            },
+        )
+        .unwrap();
+        let ch = adopt_remote_channel(
+            journal.connection_mut(),
+            profile_id,
+            remote_id,
+            "purged-ch",
+            1,
+            1,
+            &[(agent_a.to_owned(), "alpha".to_owned())],
+        )
+        .unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'stopped', observed_state = 'purged',
+                 last_error = 'channel_purged' WHERE channel_id = ?1",
+                params![&ch],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE memberships SET origin = 'remote_peer' WHERE channel_id = ?1",
+                params![&ch],
+            )
+            .unwrap();
+
+        let returned = adopt_remote_channel(
+            journal.connection_mut(),
+            profile_id,
+            remote_id,
+            "purged-ch",
+            1,
+            1,
+            &[
+                (agent_a.to_owned(), "alpha".to_owned()),
+                (agent_b.to_owned(), "beta".to_owned()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(returned, ch);
+        let self_count: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM memberships WHERE channel_id = ?1 AND origin = 'remote_self'",
+                params![&ch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            self_count, 0,
+            "adopt_remote_channel must never write remote_self onto a purged channel"
+        );
     }
 }

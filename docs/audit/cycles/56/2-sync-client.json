@@ -1,0 +1,126 @@
+{
+  "summary": "Independent Round 56 read-only specialist audit (2-sync-client) of /tmp/pq-audit/neon covering remote sync, profile workers, HTTP/WebSocket clients, credentials, profiles, snapshots, attachments, wake, and daemon orchestration in src/service.rs (plus supporting paths in src/bindings.rs, src/messages.rs, src/spool.rs, src/sync_quarantine.rs, and src/file_io.rs). Verified Cycle 55 fixed-pending-review items LC55C-001 and LC55D-001 as well as earlier sync/client fixed-pending-review items directly in code. Identified 1 confirmed P2 sibling defect to LC55D-001 (SC56-001): resolve_deferred drops report.status/last_sync for superseded workers (workers.has_newer) and discards superseded Sync/Tombstone/Retirements outcomes, but DeferredKind::ChannelList, DeferredKind::ReconcileBackground, and DeferredKind::Session ignore the superseded flag, allowing a slow pre-supersession worker reply to resurrect departed remote_self memberships and clear membership_revoked (or write remote_self onto a purged channel via bindings::adopt_remote_channel), stamp stale errors via note_runtime_error onto a freshly unlocked OFFLINE profile (flipping profile_sendable to false and blocking non-consented sends and resume_uploads), or clear purge_checked via ask_whether_removed.",
+  "findings": [
+    {
+      "id": "SC56-001",
+      "title": "Superseded worker outcomes in DeferredKind::ChannelList, ReconcileBackground, and Session bypass LC55D-001 supersession fencing and can resurrect departed/purged memberships or poison profile_sendable",
+      "category": "Concurrency, state machines, and sync/reconciliation integrity (LC55D-001 sibling gap)",
+      "location": "src/service.rs:18068-18082, 18259-18307, 19655-19675, 21391-21406; src/bindings.rs:1853-1922",
+      "evidence": "In resolve_deferred (src/service.rs:18068-18082), `superseded` is populated per reply via `workers.has_newer(&pending.profile_id, pending.receiver.sign_in())` and zeroes `report.status`/`report.last_sync`. However, `superseded` is only checked in `DeferredKind::Tombstone` (21006, 21028), `DeferredKind::Retirements` (21071, 21094), and `DeferredKind::Sync` (21159, 21172, 21182). Three sibling arms ignore `superseded` completely: (1) `DeferredKind::ChannelList` (18259-18307) unconditionally runs `apply_reconcile` on `WorkerOutcome::Reconciled(outcome)` and `note_runtime_error(profiles, sync_runtime, &profile_id, body.code.to_owned())` on `WorkerOutcome::Failed(worker_failure)`; (2) `DeferredKind::ReconcileBackground` (21391-21406) unconditionally runs `apply_reconcile` on `WorkerOutcome::Reconciled(outcome)` (which calls `note_runtime_error` on `ReplayOutcome::Failed` and mutates `channels`/`memberships` via `complete_remote_channel`/`delete_pending_channel`/`adopt_remote_channel`); (3) `DeferredKind::Session` (19655-19675) unconditionally calls `ask_whether_removed` -> `sync_runtime.require_purge_check` on `WorkerOutcome::Failed(why) if why.is_not_found()`. Furthermore, `note_runtime_error` (7456-7470) writes `entry.last_error = Some(error)` whenever `entry.status` is `CONNECTED` or `OFFLINE` (which `reopen_profile` at 21678-21681 sets to `OFFLINE, last_error = None` so `profile_sendable` at 22014 returns `true`), and `bindings::adopt_remote_channel` (src/bindings.rs:1866-1922) queries `SELECT channel_id FROM channels WHERE profile_id = ?1 AND remote_channel_id = ?2` without checking `observed_state = 'purged'`, updating `memberships.origin = 'remote_self'` and calling `messages::clear_membership_revoked`.",
+      "reproduction": "Scenario A (poisoning profile_sendable on unlock/re-login): (1) Start a connected profile P (worker sign_in=1) and issue `channel_list` (`DeferredKind::ChannelList`) while the server stalls the reconcile request. (2) While worker 1's reconcile is in flight, a sibling upload/download reports `Locked` (`mark_profile_locked`), then `StoreCheck` observes the keychain unlocked and runs `reopen_profile` (src/service.rs:21678-21685), calling `workers.stop(&P)` (advancing `latest_sign_in`), setting `ProfileRuntime` to `status = OFFLINE, last_error = None` (`profile_sendable == true`), and spawning worker 2 (`sign_in=2`). (3) Worker 1's stalled `ChannelList` finishes with `WorkerOutcome::Failed(WorkerFailure::Locked)` (or `Unavailable`/`ReauthRequired`). (4) `resolve_deferred` sees `is_superseded == true` and clears `report.status = Unchanged`, but `DeferredKind::ChannelList` still executes `note_runtime_error(profiles, sync_runtime, &P, \"credential_store_unavailable\")`, setting `entry.last_error = Some(...)` on the freshly unlocked `OFFLINE` profile. `profile_sendable` now returns `false`, refusing non-consented sends and blocking `resume_uploads`. Scenario B (resurrecting departed/purged memberships): (1) With worker 1 (`sign_in=1`), issue `channel_list` (`full: true`) for a channel C not in `known_remote_ids` (e.g., not yet adopted or previously left); worker 1 fetches `GET /v1/channels` and `GET /v1/channels/{C}/roster` containing `[(A, \"agent-a\")]`, then stalls before replying. (2) Profile P re-logs in (`login_complete`) or unlocks (`reopen_profile`) -> `workers.stop(&P)` spawns worker 2 (`sign_in=2`); on worker 2 the operator adopts and leaves C (`AccountLeave`/`TransitionApply(leave)` -> `memberships.origin = 'remote_peer'`, `observed_state = 'membership_revoked'`, drafts held) OR confirms purge (`apply_tombstone` 200 removed -> `observed_state = 'purged'`), OR runs `profile_logout`. (3) Worker 1's stale `ChannelList` returns `WorkerOutcome::Reconciled(outcome)`. `resolve_deferred` ignores `superseded` and calls `apply_reconcile` -> `bindings::adopt_remote_channel`: on a departed channel it flips `A` back to `origin = 'remote_self'` and calls `messages::clear_membership_revoked` (lifting the S4-R3 `membership_revoked` barrier on `messages::barrier_for`); on a purged channel it still sets `memberships.origin = 'remote_self'`; on a logged-out profile it mutates local channels/memberships.",
+      "root_cause": "LC55D-001 added the `superseded` vector to `resolve_deferred` but only wired it into `Tombstone`, `Retirements`, and `Sync`, leaving `ChannelList`, `ReconcileBackground`, and `Session` unguarded against superseded-worker outcomes and `note_runtime_error` side effects. Independently, `bindings::adopt_remote_channel` omits a guard rejecting adoption into an existing `observed_state = 'purged'` channel row.",
+      "impact": "A slow in-flight `ChannelList` or `ReconcileBackground` from a stopped/superseded worker can (1) resurrect a departed agent from `remote_peer` back to `remote_self` and clear `channels.observed_state = 'membership_revoked'` / `last_error`, bypassing S4-R3 barriers (`messages::barrier_for`, `queue resubmit`, `bind`/`session launch`), (2) write `remote_self` onto a confirmed `purged` channel or adopt channels into a `logged_out` profile, (3) stamp a stale error onto a freshly unlocked (`OFFLINE, last_error = None`) or freshly `CONNECTED` profile via `note_runtime_error`, causing `profile_sendable` to return `false` and falsely blocking non-consented sends and deferred attachment uploads, and (4) via a superseded `Session` `not_found`, invalidate `purge_checked` on the active sign-in.",
+      "recommendation": "In `resolve_deferred` (src/service.rs), zip `reports.into_iter().zip(superseded)` in `DeferredKind::ChannelList`, `DeferredKind::ReconcileBackground`, and `DeferredKind::Session`, and `continue` (skipping `apply_reconcile`, `note_runtime_error`, and `ask_whether_removed`) whenever `is_superseded` is true. In `bindings::adopt_remote_channel` (src/bindings.rs:1866-1874), also read `observed_state` when matching `(profile_id, remote_channel_id)` and return `Ok(channel_id)` (or `Err(ErrorBody::channel_purged())`) without modifying `memberships` when the local channel is already `purged`.",
+      "tradeoffs": "Skipping superseded `ChannelList` replies returns the current local `bindings::channel_list` snapshot for that profile without applying stale remote data; the caller can immediately re-run `channel list` against the new worker if needed. Skipping `adopt_remote_channel` writes on a purged channel matches the existing `channel_purged` immutability invariant (S7-R7) and has no downside.",
+      "verification": "Add unit tests in `src/service.rs::tests` and `src/bindings.rs::tests` covering: (1) a superseded `ChannelList` `WorkerOutcome::Failed(Locked|Unavailable)` after `reopen_profile`/`login_complete` leaves `ProfileRuntime.last_error == None` and `profile_sendable == true`; (2) a superseded `ChannelList` `WorkerOutcome::Reconciled` after `AccountLeave`/`TransitionApply(leave)`/`profile_logout`/`apply_purged` neither restores `memberships.origin = 'remote_self'` nor clears `membership_revoked` nor mutates channels; (3) a superseded `ReconcileBackground` `ReplayOutcome::Failed`/`Created` does not call `apply_reconcile` or `note_runtime_error`; (4) a superseded `Session` `not_found` does not clear `purge_checked`; and (5) `bindings::adopt_remote_channel` refuses to add or flip `remote_self` on an existing `observed_state = 'purged'` channel.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "LC55C-001 (PendingChecksums re-deferral and disconnect handling) is cleanly fixed across src/sync.rs:437 and src/service.rs:1270-1315, 6475-6520, 12855-12875: previously computed checksums and the original deadline are preserved across re-defers, disconnected clients are dropped promptly in both poll() and daemon_loop, and dispatch_with enforces the deadline.",
+    "LC55D-001's epoch fencing for Sync, Tombstone, and Retirements is thorough: resolve_deferred checks is_superseded || epoch != sync_runtime.epoch(&channel_id), bump_profile_epochs clears old-epoch purge_inflight/retirement_inflight while keeping Sync inflight single-flight until old-job drain, and LifecycleAction/TransitionApply/reopen_profile/login_complete all bump epochs.",
+    "S4-R1/S4-R3 outbox durability and auth-loss precedence are systematically enforced across PendingUpload (MarkAccepted/MarkUncertain/MarkHeld), pending_accepted/pending_uncertain/pending_revoked_holds, pending_stream_auth/pending_logout, and revocation_epoch.",
+    "Worker isolation (dedicated downloads/uploads/histories threads sharing SharedToken, strict origin/URL/redirect guards in client/http.rs, bounded WS handshake/frame parsing and non-proxy auth classification in client/ws.rs, and offset-0 truncation in file_io.rs::append_cache) prevents head-of-line blocking and token/file corruption."
+  ],
+  "coverage": [
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3780). Verified LC55C-001 (checksum_deadline at line 437), SC51-002 (snapshot_non_advancing), SC52-003/LC53D-002 (parse_events_page/parse_snapshot_page bounds & generation >= 1), SC54-001/LC54D-001 (atomic archive and demoted-agent holds in ingest_events_notifying and ingest_snapshot), and LC50D-001/LC51D-002 (epoch-tagged purge_inflight/retirement_inflight and purged guards in apply_retirements/ingest_snapshot)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5672). Verified SYNC-002 (download_attachment 401 refresh and status checks at 4846-5015), SYNC-004 (queue_pass session_closed retry at 5490-5590), SYNC-006 (reconcile_publish receipt verification at 4630-4700), SYNC-007 (dedicated downloads/uploads/histories threads with SharedToken at 1115-1155, 1345-1385), SYNC-013/SC52-004 (read_thread 500-page bound and strict cursor progression at 5410-5445), SC48-001 (429/503 Offline status on FetchEvents/FetchSnapshot), SC49-001 (is_running_sign_in at 1487), and SC51-001 (ReportedFailure/uncertain_status auth-loss preservation)."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-489). Verified origin/profile/invitation validation, web-page URL allowlist, and error mapping."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-2189). Verified PERF-02 (pooled ureq::Agent reuse with idle timeout), zero-redirect policy, bounded response reads, proxy non-JSON status preservation, and Content-Range/Range download handling."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-860). Verified bounded handshake/read timeouts, strict content-free hint/ready frame validation, 1008/401/403 proxy-safe auth classification, and backoff/poll_interval bounds."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-274). Verified OS keychain abstraction, zeroizing secrets, and no plaintext fallback."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-700). Verified LC-001 (set_observed_and_pause_channels/reopen_channels preserve purged/revoked/archived/detached/provisioning states) and CLI47-001 (ProfileRuntime overlay in profile_values)."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1420). Verified bounded snapshot sizing, ProfileRuntime connection/error overlay, and CoordinationCache invalidation."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1339). Verified portable name validation, manifest/evidence digesting, and cache verification/quarantine transitions."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1720). Verified WakeSupervisor channel/profile/binding cancellation, rate limits, and session/claim/handled stage transitions."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "full",
+      "note": "Read all remote/sync/upload/hydration/checksum/auth/lifecycle/daemon-loop production code (lines 1-25537 excluding legacy-only helpers). Verified fixed pending review items: LC55C-001 (lines 1270-1315, 6475-6520, 12855-12875), LC55D-001 (lines 9900, 9956, 18068-18082, 20685-20720, 20938, 21006-21188, 21666-21699, 24028-24034 — with sibling defect SC56-001 found in ChannelList 18259-18307, Session 19655-19675, and ReconcileBackground 21391-21406), LC-003/SYNC-001 (5271-5335, 5855-5857), LC-004/SYNC-008 (6475-6520, 10345-10356, 10455-10467), LC-005/SYNC-005 (7300-7391), LC-006/SYNC-010 (4870-4902), LC-008 (18345-18352), LC-010 (975-982, 6285), LC-012 (daemon shutdown drain/settle), SYNC-009 (23495-23510), and SYNC-014 (21045-21145)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 550-2400 covering detach, export_pending, reattach, apply_purged, set_observed_lifecycle, bind_resolved, validate_session_context, complete_remote_channel, adopt_remote_channel, channel_list, roster, remote_session_target, and running_remote_targets. Verified LC-002 (562-569), LC-007/SYNC-012 (2020-2035), LC-009 (607-715), and SYNC-003 (2080-2112); identified missing purged guard in adopt_remote_channel (1866-1922) contributing to SC56-001."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1700-2900 covering operation_target, queue_entry, replay_fields, expire_queued_excluding, mark_unanswered_by_operation, doubt_operation, barrier_for, hold_draft, hold_demoted_agent_in_transaction, mark_channel_membership_revoked_in_transaction, record_membership_revoked, clear_membership_revoked, hold_draft_archived, hold_channel_drafts, hold_waiting_channel_in_transaction, hold_retired_in_transaction, hold_profile_drafts_with_reason, and queue_values. Verified SC50-002, LC53-002, SC54-001, and SC54-002."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 covering FileOps/RealFs and FilePool. Verified open_source_regular O_NOFOLLOW/O_NONBLOCK, append_cache truncation at offset == 0 (289-292), and finalize_cache fsync + atomic rename."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "partial",
+      "note": "Read lines 1-450 covering reserve, stage_rows, unreferenced_staged, release (SAVEPOINT atomicity), reclaim, and sweep. Verified LC-009/SYNC-011 (283-287)."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-245). Verified quarantine_regression, quarantine_purged, and staged_files preservation for SYNC-011/LC-009."
+    },
+    {
+      "module": "docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Read lines 1-121 to confirm documented deliberate design limits."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection of /tmp/pq-audit/neon via read_file only (strictly read-only; no shell commands, builds, or tests executed).",
+    "Direct line-by-line verification of Cycle 55 fixed-pending-review findings LC55C-001 and LC55D-001 plus Cycle 1 sync/client fixed-pending-review findings (LC-001..LC-010, LC-012, SYNC-001..SYNC-014, PERF-02) against /tmp/pq-audit/neon.",
+    "End-to-end static trace of all 27 DeferredKind arms in src/service.rs::resolve_deferred, PendingUpload/PendingHydration/PendingAttach/PendingChecksums state machines, SyncRuntime epoch/purge/retirement/revocation invariants, and bindings::adopt_remote_channel."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: did not execute cargo test, cargo clippy, scripts/verify.py, or dynamic runtime reproduction harnesses.",
+    "macOS Keychain and Windows Credential Manager/named-pipe paths were not dynamically tested (Linux snapshot static review only)."
+  ],
+  "release_blockers": []
+}

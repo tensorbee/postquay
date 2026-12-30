@@ -1,0 +1,129 @@
+{
+  "summary": "Round 56 independent read-only specialist audit (6-cli-agents) of /tmp/pq-audit/neon covering CLI routing, onboarding, server admin, skills management, agent session/contract boundaries, wake launcher integration, and documentation/guide parity. Every fixed-pending-review CLI/agent finding in scope (CLI55-001, CLI38-003, CLI-001 through CLI-012, plus earlier cycle fixes CLI39-001, CLI44-001, CLI45-001, CLI47-001, CLI48-001) was verified directly against the code and confirmed fixed. Candidate leads traced end-to-end (including web URL validation before open_browser in src/service.rs::DeferredKind::WebLink via client::is_web_page, onboard::run_here suffix loop termination, masked invitation length bounds, and --launcher-arg / -- double-dash interaction in own_words/flags_are_clear/wants_json) confirmed proper guards in place. Zero real actionable defects were found in the assigned area.",
+  "findings": [],
+  "strengths": [
+    "Strict session/operator privilege boundary: src/cli.rs::route (lines 774-812) rejects all operator top-level verbs plus `agent rename` and `agent assign` with `operator_forbidden` (exit 5) before help extraction or subcommand parsing whenever a session capability is inherited via sealed memfd/unlinked-fd handoff (`src/session.rs`).",
+    "Consistent, fail-closed flag and `--` handling: `parse_command_args`, `flags_are_clear`, `own_words`, and `wants_json` (src/cli.rs:1580-1647, 3997-4010) reject duplicate flags, literal `--`, and `--`-prefixed values across all routers while preserving `--launcher-arg` passthrough on `wake configure` and child argument passthrough after `--` on `session launch` and `run`.",
+    "Clean non-interactive and JSON output discipline: `for_a_person()` and `may_ask()` both consult `wants_json()`, guaranteeing `--json` never blocks on a TTY prompt; `print_json()` escapes terminal/bidi control characters via `printable()`; human output sanitizes server-supplied fields via `shown()` (`tui::sanitize`) and `tui::sanitize_lines`.",
+    "Defense-in-depth agent contract and attachment hygiene: `src/contract.rs` allowlists stdin fields per command in alignment with daemon `reject_fields` in `src/service.rs`, caps stdin at 128 KiB before IPC, enforces explicit `--stdin` on `claim`/`renew`/`release` so open pipes never block, and validates portable attachment names/paths before staging.",
+    "Safe browser URL and invitation handling: `DeferredKind::WebLink` (`src/service.rs:18341-18347`) enforces `client::is_web_page(&url)` before `open_browser()`, rejecting non-HTTP(S), non-loopback HTTP, embedded credentials, whitespace, control/bidi characters, and flag-like strings; `read_masked_line()` masks terminal input and fails closed on >512 bytes.",
+    "Project-local, conflict-safe skills lifecycle (`src/skills.rs`): bundles skills via `include_str!`, uses exclusive file locking (`.postquay/skills.lock`), rejects symlinks/non-directories before any write, writes owner-only `0600` files atomically, and scopes `update`/`uninstall` without `--host` strictly to manifest-managed roots.",
+    "Unified exit-code mapping (`src/domain.rs:1505-1677`, `src/cli.rs:5526-5528`) and automated documentation/guide/skill verification (`tests/guide.rs`, `tests/agent_contract.rs`, `tests/cli.rs`) keep CLI help, operator reference, README, and bundled `SKILL.md` files synchronized with the implementation."
+  ],
+  "coverage": [
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Read all 81 lines. Verified SIGPIPE handling, UTF-8 argv validation via cli::own_arguments/refuse_arguments, and dispatch into cli::run."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Read all 8,555 lines. Verified CLI55-001 fixed: own_words (1580-1587) no longer stops at `--`, flags_are_clear (1592-1609) rejects literal `--` and `--`-prefixed values after FLAGS_WITH_VALUE, wants_json (3997-4010) stops at `--` only for `session launch`, with regression test cycle55_cli_flags_and_wants_json_handle_double_dash (8504-8554). Verified CLI38-003 & CLI39-001 fixed: route_override_preview (1336-1414) and route_coordination (1416-1495) use single-pass parsing rejecting `--`-prefixed values and missing `--json`. Verified CLI-001 fixed (774-812: `device` in has_session blocklist; `agent rename|assign` -> operator_forbidden), CLI-005 fixed (4435, 4515: self update/rollback --json without --yes returns confirmation_required cleanly without text), CLI-006 fixed (5526-5528: service_exit_code delegates to domain::exit_code_for), CLI-007 fixed (5364: session_launch honors folder override), CLI-008 fixed (2450-2478, 2696-2700: job status / history status / history cancel reject malformed UUIDs with invalid_payload), CLI-009 fixed (1615-1647, 3997-4010: parse_command_args rejects duplicates and `--`-prefixed values; wants_json ignores child args), CLI-011 fixed (4689-4709: read_masked_line tracks too_long past 512 bytes -> input_too_large), CLI-012 fixed (help text lines 5740-6450 matches routes and docs), CLI44-001 fixed (8402-8486), and CLI45-001 fixed (2536-2544, 8489-8502)."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Read all 1,058 lines. Verified CLI-007 fixed (956-975: run_agent passes canonical cwd folder.to_str() to session_launch), CLI-010 fixed (384-399: checked_profiles only polls on revocation/reauth codes; 407-413: free_profile distinguishes multi-org profiles on the same origin via organisation_id), web() browser handoff (523-544, guarded server-side by client::is_web_page), and run_here() conflict/suffix loop termination (825-895)."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Read all 674 lines. Verified CLI-012 fixed (442-450: approve strips query/fragment and trailing slash before taking last path segment), route_server argument parsing, database lock/migration safety, and tui::sanitize_lines/print_json output hygiene."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Read all 1,496 lines. Verified CLI-004 fixed (621-637, 1170: managed_roots restricts update/uninstall without --host strictly to roots recorded in .postquay/skills.json, ignoring unrelated host roots and symlinks). Verified locking, symlink refusal, atomic 0600 writes, and content-free mutation envelopes."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Read all 1,301 lines. Verified sealed memfd / unlinked-file FD capability handoff, CLOEXEC discipline, inherited() detection, process cleanup, and revocation on child exit."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines. Verified protocol version 1.1 capability block, size limits, and per-command stdin field allowlists against src/cli.rs, src/service.rs, and docs/agents.md."
+    },
+    {
+      "module": "skills/postquay/SKILL.md and skills/postquay-coordinator/SKILL.md (plus agents/openai.yaml)",
+      "depth": "full",
+      "note": "Read all bundled skill files. Verified CLI-003 fixed: all referenced commands match shipped CLI routes and are regression-checked by tests/guide.rs:711-741."
+    },
+    {
+      "module": "prompts/README.md, README.md, docs/agents.md, docs/guide/operator-reference.html, docs/guide/index.html",
+      "depth": "full",
+      "note": "Read all documentation files completely (skipping only embedded base64 images in docs/guide/index.html). Verified CLI-012 fixed: command syntax, flags, limits, exit codes, and schema versions (server 30 / local journal 21) match implementation."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2400 of 3,433. Verified CLI-002 fixed: roster() (2010-2090) maps column 4 (c.profile_id) to profile_id and column 5 (p.name) to profile without swapping. Also verified create_channel, bind_resolved, for_folder, detach, reattach, and validate_session_context."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 of 1,245. Verified CLI47-001 fixed: profile_values() (640-700) overlays in-memory RuntimeProfile status (including LOGGED_OUT) and metadata over SQLite rows."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1600, 5401-6200, 8201-13600, 14401-20000, 21001-23800, 24701-26800 of 50,807. Verified CLI48-001 fixed: context_with_session (25140-25152) overlays live ProfileRuntime connection state. Verified DeferredKind::WebLink (18341-18347) enforces client::is_web_page(&url). Traced CLI IPC dispatch for agent, channel, profile, queue, history, wake, legacy, coordination, and session commands."
+    },
+    {
+      "module": "src/client/mod.rs and src/client/http.rs",
+      "depth": "partial",
+      "note": "Read all 489 lines of src/client/mod.rs and lines 1-400 of src/client/http.rs. Verified validate_profile_name, validate_origin, is_web_page, open_browser, parse_invitation, and HTTP error handling."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 and 1400-1998. Verified CLI-006 fixed: unified exit_code_for() mapping (1505-1677) matches documented exit codes 0 and 2-8."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1600 of 2,924. Verified wake::configure validation/confirmation details, status_block content-free contract, WakeSupervisor process-group spawn/kill lifecycle, and cancellation on channel stop/session revoke/binding disable."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 of 1,339. Verified validate_relative_path, portable_name, NFC/case-folding duplicate refusal, and cache clearing."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read all 1,542 lines. Verified read-only diagnostics, bounded metadata parsers, 0600 exclusive bundle creation, exit codes, and content-free output."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2400 of 5,938. Verified version_json, install.json ownership/digest verification, purge_paths_overlap, snapshot locking/0600 permissions, and uninstall confirmation handling."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1,067 lines. Verified peer UID verification, socket directory ownership/mode checks, and bounded read timeouts."
+    },
+    {
+      "module": "src/workers.rs and src/server/people.rs",
+      "depth": "partial",
+      "note": "Read src/workers.rs lines 1-800 and 1601-2400; src/server/people.rs lines 1-1100. Verified WebLink worker parsing and script-key/person validation paths called from CLI."
+    },
+    {
+      "module": "tests/cli.rs, tests/skills.rs, tests/onboard.rs, tests/guide.rs, tests/wake.rs, tests/agent_contract.rs",
+      "depth": "partial",
+      "note": "Read tests/cli.rs (full, 1,898 lines), tests/skills.rs (full, 1,151 lines), tests/guide.rs (full, 741 lines), tests/onboard.rs (1-800 of 811), tests/wake.rs (1-1000 of 1,957), tests/agent_contract.rs (1-400 of 548). Verified test coverage of CLI contracts, PTY non-interactive JSON checks, skill conflicts, wake cancellation, and guide/skill command parity."
+    }
+  ],
+  "checks_run": [
+    "Strictly read-only static source inspection and end-to-end code path tracing inside /tmp/pq-audit/neon only; no builds, cargo tests, or shell commands were executed per audit rules."
+  ],
+  "limitations": [
+    "Read-only sandbox with no shell or network access: cargo test, cargo clippy, live daemon/PTY runs, and live coding-agent host runs (Codex, Claude Code, Antigravity, OpenCode, OMP) could not be executed in this pass.",
+    "Large cross-cutting modules outside the primary CLI/agent ownership (parts of src/service.rs, src/self_update.rs, src/workers.rs, src/wake.rs, src/client/http.rs) were read partially along paths directly reachable from CLI/agent commands.",
+    "Windows is explicitly unsupported in this release and was not audited for native runtime behavior."
+  ],
+  "release_blockers": []
+}

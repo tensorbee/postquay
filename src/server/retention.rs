@@ -524,7 +524,7 @@ fn counts(
             &[],
         )?,
         "active_effects": count(
-            "SELECT COUNT(*) FROM claim_effects
+            "SELECT COUNT(*) FROM claim_effects INDEXED BY claim_effects_unsettled_by_channel
              WHERE channel_id = ?1
                AND phase IN ('intent', 'started', 'uncertain')
                AND resolution IS NULL",
@@ -745,10 +745,10 @@ impl ChannelStamp {
             let mut stmt = transaction
                 .prepare_cached(
                     "SELECT effect_id, message_id, phase, COALESCE(resolution, ''), updated_at
-                     FROM claim_effects
+                     FROM claim_effects INDEXED BY claim_effects_unsettled_by_channel
                      WHERE channel_id = ?1
-                       AND (phase IN ('intent', 'started')
-                            OR (phase = 'uncertain' AND resolution IS NULL))
+                       AND phase IN ('intent', 'started', 'uncertain')
+                       AND resolution IS NULL
                      ORDER BY effect_id",
                 )
                 .map_err(|_| AuthError::Internal)?;

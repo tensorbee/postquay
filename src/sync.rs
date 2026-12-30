@@ -2655,8 +2655,11 @@ pub fn ingest_snapshot(
     if !page.has_more {
         if page.phase != "archived" {
             // A channel restored while this device was offline: the snapshot
-            // proves it reopened. Keep the binding stopped; only an explicit
-            // `channel start` resumes it (F-040).
+            // proves it reopened only when its generation strictly exceeds the
+            // local generation (both archive and restore increment generation on
+            // the server), so a stale pre-archive snapshot at the same
+            // generation can never erase `observed_state = 'archived'`
+            // (F-040, LC56-002 / LC56D-001).
             restored_stopped = transaction
                 .execute(
                     "UPDATE channels
@@ -2675,8 +2678,8 @@ pub fn ingest_snapshot(
                              ELSE NULL
                          END,
                          updated_at = ?2
-                     WHERE channel_id = ?1 AND observed_state = 'archived'",
-                    params![channel_id, now_text()],
+                     WHERE channel_id = ?1 AND observed_state = 'archived' AND generation < ?3",
+                    params![channel_id, now_text(), page.generation],
                 )
                 .map_err(|_| journal_error())?;
         }
@@ -8000,5 +8003,82 @@ mod tests {
                 .unwrap();
             assert_eq!(reason, "membership_revoked");
         }
+    }
+
+    #[test]
+    fn cycle56_ingest_snapshot_preserves_archived_at_same_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path().join("journal.db")).unwrap();
+        let ch = remote_channel(journal.connection_mut(), 1);
+        let rch: String = journal
+            .connection()
+            .query_row(
+                "SELECT remote_channel_id FROM channels WHERE channel_id = ?1",
+                params![&ch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        ensure_cursor(journal.connection(), &ch, DEVICE, 1).unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'
+                 WHERE channel_id = ?1",
+                params![&ch],
+            )
+            .unwrap();
+
+        // A stale pre-archive snapshot at the SAME generation (1 == 1) must NOT
+        // erase `observed_state = 'archived'` back to `'stopped'`.
+        let stale_page = SnapshotPage {
+            channel_id: rch.clone(),
+            phase: "open".to_owned(),
+            generation: 1,
+            snapshot_head: 2,
+            visible_from_seq: 1,
+            messages: Vec::new(),
+            next_after_seq: 2,
+            has_more: false,
+            retention_revision: 0,
+            own_agents: None,
+        };
+        ingest_snapshot(journal.connection_mut(), &ch, DEVICE, &stale_page, false).unwrap();
+        let observed_same_gen: String = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                params![&ch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            observed_same_gen, "archived",
+            "same-generation open snapshot must never erase observed_state='archived'"
+        );
+
+        // A genuine post-restore snapshot with generation > local_generation (2 > 1)
+        // still transitions `observed_state` from `'archived'` to `'stopped'`.
+        let restored_page = SnapshotPage {
+            channel_id: rch,
+            phase: "open".to_owned(),
+            generation: 2,
+            snapshot_head: 3,
+            visible_from_seq: 1,
+            messages: Vec::new(),
+            next_after_seq: 3,
+            has_more: false,
+            retention_revision: 0,
+            own_agents: None,
+        };
+        ingest_snapshot(journal.connection_mut(), &ch, DEVICE, &restored_page, false).unwrap();
+        let observed_next_gen: String = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                params![&ch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(observed_next_gen, "stopped");
     }
 }

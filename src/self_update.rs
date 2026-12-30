@@ -1890,6 +1890,25 @@ pub fn update_check(options: &UpdateOptions) -> Result<CheckReport, ErrorBody> {
     })
 }
 
+/// Settle any non-terminal `updates/pending.json` restart journal under
+/// `updates/update.lock` before checking remote metadata or asking for
+/// confirmation (S11-R12, C56-OPS-001). Never touches remote mirrors and is
+/// never called by read-only `self update --check`.
+pub fn recover_pending() -> Result<Option<String>, ErrorBody> {
+    let root = managed_install_root().ok_or_else(update_unmanaged)?;
+    let record = read_install_record(&root)?;
+    if record.managed_by.as_deref() == Some("package") {
+        return Err(ErrorBody::package_managed().with_details(json!({
+            "upgrade": "use the package manager's upgrade command",
+        })));
+    }
+    let state_dir = service::state_dir().map_err(|_| invalid_record())?;
+    let lock = acquire_update_lock(&root)?;
+    let recovered = recover_pending_locked(&root, &state_dir, true)?;
+    drop(lock);
+    Ok(recovered)
+}
+
 /// `self update`: install the stable (or pinned) release. The caller has already
 /// obtained the operator's confirmation. Returns a no-op report when current.
 pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {

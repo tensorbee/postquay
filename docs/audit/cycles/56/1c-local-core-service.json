@@ -1,0 +1,89 @@
+{
+  "summary": "Completed an independent, strictly read-only Round 56 specialist audit of src/service.rs lines 4520-14063 (PendingHydration through history_policy_command) and traced all outbound execution paths across the surrounding service loop, sync runtime, message queue, bindings, attachments, spool, retention, legacy import/cutover, worker registry, and server upload/purge endpoints. No new proven functional, durability, recovery, or concurrency defects were found in this slice. All fixed-pending-review findings applicable to this area (including Cycle 55 LC55C-001 and LC55D-001, plus prior LC-003/SYNC-001, LC-004/SYNC-008/CONC-02, LC-005/SYNC-005, LC-006/SYNC-010, LC-008, LC-010, LC-012, SYNC-009, LC38C-01, LC39C-01/SC39-001, LC39D-01, LC40-002/LC40C-004/LC40D-001/SC40-001, LC40C-001/SC40-002, LC40B-001, and LC40D-003) were directly verified against the codebase with exact file and line evidence.",
+  "findings": [],
+  "strengths": [
+    "Two-phase attachment upload state machine (PendingUpload at src/service.rs:4959-6309) strictly fences worker replies by sign_in generation and profile revocation epoch, preserves ambiguous states via UploadPhase::MarkUncertain/MarkAccepted/MarkHeld retry phases, protects uncertain/may_have_arrived rows on terminal upload status or shutdown, and releases spool blobs only after settled reconciliation.",
+    "Attachment hydration and resolution checksum verification (PendingHydration at src/service.rs:4520-4915, PendingChecksums at src/service.rs:6449-6567, check_resolution_evidence at src/service.rs:6573-6685, start_hydration at src/service.rs:6740-7156) keep all disk hashing and download writes off the service thread, preserve cached checksums and bounded deadlines across disconnected or timed-out waiters (LC55C-001), and track unsettled hydrations so concurrent requests coalesce cleanly.",
+    "Auth-loss, revocation, and logout deferral paths (queue_pending_auth_loss, drain_pending_logout, drain_pending_stream_auth, settle_pending_auth_loss, apply_or_queue_sign_in_lost, drain_pending_revoked_holds at src/service.rs:7527-7905) enforce severity ranking (device_revoked > reauth_required > locked), exclude actively transmitting operations via being_sent, and retry SQLite/draft-hold persistence safely without prompting locked OS keychains on background ticks.",
+    "Unanswered remote mutations (keep_for_a_late_result, record_unanswered, settle_unanswered at src/service.rs:7356-7485) retain client-timed-out or disconnected mutating jobs until worker completion, preserve durable channel/message state, and fence superseded sign-ins and channel epochs across login_complete, detach/reattach, and reopen_profile (LC55D-001).",
+    "Local history trim and policy preview/apply paths (history_preview_command, history_apply_command, finish_local_trim at src/service.rs:13715-14062) enforce preview token expiry, validate channel/scope bindings, clear attachment cache metadata cleanly, and keep file deletions off the service thread via FilePool."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs (lines 4520-14063, assigned slice)",
+      "depth": "full",
+      "note": "Full line-by-line audit from PendingHydration through finish_local_trim/history_policy_command boundary. Verified fixed pending review findings directly in code: LC55C-001 (PendingChecksums::new preserves sync_runtime.checksums and checksum_deadline, PendingChecksums::poll stops on Connection::is_gone at 6449-6494; dispatch_with enforces and preserves checksum_deadline at 13173-13199); LC55D-001 (login_complete calls collect_profile_channels and bump_profile_epochs at 9899 and 9971); LC-003/SYNC-001 (PendingUpload::poll at 5248-5264 and 5318-5322, handle_report at 5690-5697, handle_failure at 5920-5923); LC-004/SYNC-008/CONC-02 (PendingChecksums at 6449-6494, check_resolution_evidence at 6573-6685, start_hydration at 6740-7010, dispatch_async resolve/attachment at 10255-10268 and 10394-10408); LC-005/SYNC-005 (keep_for_a_late_result at 7356-7376, settle_unanswered at 7394-7485); LC-006/SYNC-010 (settle_hydration at 4868-4914, PendingHydration::apply at 4614, start_hydration at 7048-7061 and 7144-7156, dispatch_async at 7926-7931); LC-010 (resume_uploads at 6311-6415, has_upload_place at 6417-6423); SYNC-009 (start_hydration at 7113); LC38C-01, LC39C-01/SC39-001, LC39D-01, LC40-002/LC40C-004/LC40D-001/SC40-001, LC40C-001/SC40-002, LC40B-001, LC40D-003 (UploadPhase::MarkUncertain/MarkAccepted/MarkHeld at 5044-5055, commit_uncertain_with_revocation at 5987-6005, stop_on_shutdown at 6018-6039, wait_for_journal_or_hold at 6193-6205, settle_unanswered at 7394-7485, operations_being_sent/refresh_being_sent at 7488-7526, drain_pending_logout/drain_pending_stream_auth/drain_pending_revoked_holds at 7663-7887, channel_detach/channel_reattach reset_channel at 9501 and 9577, login_complete at 9853-9976)."
+    },
+    {
+      "module": "src/service.rs (lines 1-4519 and 14064-25800 and 50200-50807)",
+      "depth": "partial",
+      "note": "Traced all callers and callees of the assigned slice: daemon_loop, give_up, rearm_stale_*, PendingAttach, history_policy_*, channel_lifecycle_action_command, resolve_deferred, reopen_profile, drain_worker_events, poll_sync, submit_sync, prepare_queue_entries, bump_profile_epochs, apply_queue_outcomes, wait_command, start_attachment, parse_attachment_fields, and Cycle 55 tests. Verified LC55C-001 daemon_loop checksum handling at 1114-1166 and test at 50200-50320; LC55D-001 reopen_profile epoch bumps at 21749 and 21783, resolve_deferred is_superseded fencing at 18064-18080 and 21118-21275, LifecycleAction/TransitionApply epoch bumps at 20767, 20778, 20791, 20964, and test at 50322-50806; LC-003 daemon_loop upload polling at 956-971; LC-005 give_up at 1619-1665; LC-008 DeferredKind::Roster at 3767-3773, 17580, 18460; LC-010 resume_uploads hook at 988; LC-012 shutdown at 628-636 and 1238-1310; SYNC-009 DownloadProgress at 23539-23552."
+    },
+    {
+      "module": "src/sync.rs (lines 1-2400)",
+      "depth": "partial",
+      "note": "Traced SyncRuntime state, checksum_deadline (413, verified for LC55C-001), PendingLogout, PendingRevokedHold, PendingUncertain, PendingAccepted, reset_channel, event/snapshot/retirement parsing, and ingest_events_notifying was_running checks (2356)."
+    },
+    {
+      "module": "src/messages.rs (lines 801-2900)",
+      "depth": "partial",
+      "note": "Traced upload progress persistence and state transitions (pending_upload_operations at 871, reserve_progress, advance_progress, reset_progress, complete_progress, clear_progress, mark_accepted, mark_state, mark_refused, mark_unanswered, mark_unanswered_by_operation, doubt_operation, waiting_upload, waits_behind, settled_upload_operations, hold_profile_drafts_with_reason, hold_channel_drafts). Verified resume_uploads and QueueReconcile cannot race on pending_accepted rows."
+    },
+    {
+      "module": "src/workers.rs (lines 1-300 and 700-1520)",
+      "depth": "partial",
+      "note": "Traced WorkerRequest, WorkerOutcome, WorkerFailure, WorkerStatus, uncertain_status, SignIn/SharedToken generation fencing, WorkerRegistry::ensure, submit, has_newer, stop, stop_current, stop_all, and is_running_sign_in."
+    },
+    {
+      "module": "src/bindings.rs (lines 450-1600)",
+      "depth": "partial",
+      "note": "Traced detach, discard_pending_rows, export_pending, reattach, apply_purged, set_observed_lifecycle, bind_resolved, binding_context, validate_session_context, resting_remote_channel, and left_remote_channel."
+    },
+    {
+      "module": "src/attachments.rs (lines 1-800)",
+      "depth": "partial",
+      "note": "Traced load_attachment, mark_hydrating, mark_verified, mark_corrupt, reset_hydration, clear_channel_cache_rows, orphan_cache_files, and parse_evidence."
+    },
+    {
+      "module": "src/spool.rs (lines 1-800)",
+      "depth": "partial",
+      "note": "Traced reserve, stage_rows, unreferenced_staged, release, reclaim, and sweep for upload spool lifecycle invariants."
+    },
+    {
+      "module": "src/retention.rs (lines 1-1000)",
+      "depth": "partial",
+      "note": "Traced evaluate, local_preview, local_preview_at, local_preview_inner, and HistoryPreviewStore for history_preview_command and history_apply_command."
+    },
+    {
+      "module": "src/server/uploads.rs (lines 1-800) and src/server/purge.rs (lines 250-450)",
+      "depth": "partial",
+      "note": "Traced server upload reserve/chunk/status/complete/cancel endpoints and purge::revoke_all membership revocation interaction with PendingUpload::handle_report UploadStatus."
+    },
+    {
+      "module": "src/legacy/import.rs (lines 1-400) and src/legacy/cutover.rs (lines 1-400)",
+      "depth": "partial",
+      "note": "Traced import and cutover phases called by PendingImport and PendingCutover in the assigned slice."
+    },
+    {
+      "module": "src/ipc/mod.rs (lines 1-100) and src/contract.rs (lines 1-100)",
+      "depth": "skimmed",
+      "note": "Verified Connection::is_gone and protocol envelope/error contract helpers used by PendingChecksums and dispatch."
+    },
+    {
+      "module": "review-context/findings.md, baseline.md, evidence.md, changes.diff",
+      "depth": "partial",
+      "note": "Read baseline.md and evidence.md in full, reviewed findings.md across Cycles 1-55 to enumerate every fixed-pending-review item in this area, and skimmed changes.diff."
+    }
+  ],
+  "checks_run": [
+    "Static read-only line-by-line audit of src/service.rs:4520-14063 and end-to-end call-graph tracing across caller/callee modules.",
+    "Direct source verification of all fixed-pending-review findings applicable to src/service.rs:4520-14063 (LC55C-001, LC55D-001, LC-003, SYNC-001, LC-004, SYNC-008, CONC-02, LC-005, SYNC-005, LC-006, SYNC-010, LC-008, LC-010, LC-012, SYNC-009, LC38C-01, LC39C-01, SC39-001, LC39D-01, LC40-002, LC40C-004, LC40D-001, SC40-001, LC40C-001, SC40-002, LC40B-001, LC40D-003).",
+    "No commands, builds, or test suites were executed (strictly read-only audit environment)."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no cargo test, clippy, or runtime reproduction commands were executed.",
+    "Unit tests in src/service.rs (outside lines 50200-50807) and modules outside the traced call graph of src/service.rs:4520-14063 were not read.",
+    "Windows target behavior is unsupported in this release and was not audited."
+  ],
+  "release_blockers": []
+}
