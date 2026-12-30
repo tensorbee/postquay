@@ -1,0 +1,92 @@
+{
+  "summary": "Independent Round 57 read-only security audit (pass 4-server-security) of commit 7e3b012 across server identity, authentication, authorisation, tenancy, web API/session/passkey/password handling, browser sign-in and message rendering, approvals, rate limiting, channel lifecycle, purge, retention, uploads, backup/restore, and filesystem hardening. All earlier fixes in scope (including PQ-074, ARCH56-001, ARCH56-002, WT-02, WT-06/PERF-03, WT-12, CONC-04, OPS-08, OPS-11, and Cycles 35-51 4SS/ARCH/3SM fixes) were verified directly against the current code and hold. No new proven security, authorisation, identity, or deletion defects were found.",
+  "findings": [],
+  "strengths": [
+    "Consistent fail-closed multi-tenant isolation: cross-organisation and non-member probes return uniform 404 across channels, invitations, approvals, messages, uploads, lifecycle, purge, retention, and account-leave routes, and admin privileges are re-read inside BEGIN IMMEDIATE transactions on the single writer thread.",
+    "Complete revocation propagation: revoking a member or device grant atomically terminates refresh_credentials, access_tokens, script_keys, web_sessions, web_links, agent_sessions, coordinator_leases, and work claims inside one transaction, while active attachment downloads and live SSE/WS streams periodically re-verify credentials and membership.",
+    "Hardened browser security boundary: strict nonce-based CSP (default-src 'none', frame-ancestors 'none', base-uri 'none'), HttpOnly SameSite=Strict session cookie, constant-time CSRF header check, strict Origin validation on mutating requests, multi-tab account/org binding headers (X-Postquay-Account / X-Postquay-Org), WebAuthn passkey single-use challenge consumption with UV+UP enforcement, bounded Argon2id concurrency with deterministic cancellation guards, and bidi control stripping across user-controlled labels in React.",
+    "Fail-closed destructive lifecycle and deletion architecture: destructive operations require request-digest-bound single-use browser approvals recorded on the writer, SQLite delete triggers enforce purging/trim-item scope, purge verification checks rows, disk files, open handles, and maintenance leases without fabricating zeros on error, retention uses PRAGMA data_version + write-epoch validation inside BEGIN IMMEDIATE, and backup restore enforces deletion-log reconciliation and clears transient sessions, links, challenges, approvals, invites, and preview tickets."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/auth/{mod,config,extractor,tokens}.rs",
+      "depth": "full",
+      "note": "Verified bearer token extraction, SHA-256 secret hashing, rotating refresh credentials with reuse detection, script-key lifetime clamping, and resolve_device platform/account isolation. Verified 4SS47-001: tokens::revoke_device_credentials calls tenancy::end_device_sessions (src/server/auth/tokens.rs:869) and tokens::has_credentials checks open agent_sessions (src/server/auth/tokens.rs:260-262)."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "full",
+      "note": "Verified setup, invites, script keys, key exchange, handle/name sanitisation, and org_context active-membership enforcement. Verified WT47-001: create_key validates hostname/bidi rules via sessions::validate_hostname_label (src/server/people.rs:669)."
+    },
+    {
+      "module": "src/server/tenancy.rs",
+      "depth": "full",
+      "note": "Verified org admin checks, last-human-admin protection, member disable/remove, device revocation, and audit logging. Verified 4SS36-001/4SS47-001: end_account_sessions revokes web_sessions and deletes web_links (src/server/tenancy.rs:582-593), and revoke_device_transaction updates refresh_credentials, access_tokens, script_keys, and web_sessions and calls end_device_sessions even in the already-revoked arm (src/server/tenancy.rs:629,640-655)."
+    },
+    {
+      "module": "src/server/membership.rs & src/server/invitations.rs",
+      "depth": "full",
+      "note": "Verified channel creation, visibility/history policies, channel_membership MIN(visible_from_seq) windowing, require_channel_admin/require_channel_member_read, invitation secret hashing, reserved agent name protection, and places_taken caps."
+    },
+    {
+      "module": "src/server/approvals.rs & src/server/db.rs",
+      "depth": "full",
+      "note": "Verified SHA-256 request-digest approval binding, single-use consumption, 10-minute expiry, and Writer loop coverage: every destructive WriteRequest (PolicyChange, LifecycleArchive, PurgeApprove, PurgeRequest, TrimRequest) wraps its outcome in approvals::record (src/server/db.rs:1330-1470), and every handled write increments thread_write_epoch (src/server/db.rs:1529)."
+    },
+    {
+      "module": "src/server/web/{mod,api,sessions,passwords,passkeys}.rs",
+      "depth": "full",
+      "note": "Verified CSP, cookies, require_origin, require_session (CSRF, multi-tab account/org match, strong-session requirement), join shell script origin validation (via client::validate_origin), WebAuthn attestation/assertion checks, Argon2id concurrency limiting, and per-account password throttling. Verified PQ-074 (src/server/web/passwords.rs:611-639 uses deterministic std::sync::mpsc::channel barrier), WT-02 (src/server/web/api.rs:285 and src/server/mod.rs:106-111 check runtime.public_origin() including DB fallback), WT-06/PERF-03 (src/server/web/api.rs:1512-1627 uses pooled readers and stream::open capped at MAX_STREAMS_PER_ACCOUNT = 100 in src/server/stream.rs:116), 4SS35-001 (src/server/web/sessions.rs:1066-1081 re-checks org_context and active device+grant in redeem_link_in), and ARCH49-003 (single BEGIN IMMEDIATE transaction for begin_session + replace_in in src/server/web/api.rs:212-230)."
+    },
+    {
+      "module": "src/server/{http,error,config,limiter,mod,stream,fs}.rs",
+      "depth": "full",
+      "note": "Verified HTTP router wiring, strict optional-string parsing (4SS38-001 in src/server/http.rs:1000-1004, src/server/routes/admin.rs:189-203, src/server/routes/retention.rs:46-50), platform=='web' rejection in parse_exchange (src/server/http.rs:1091), IP/IPv6-prefix rate limiting (limiter + sign_in_starts), bounded shutdown sequence (src/server/mod.rs:801-840), WebSocket reauth/backpressure (src/server/stream.rs), and filesystem hardening (umask 0077, 0700 data_dir, 0600 DB/lock, symlink/reparse rejection, O_NOFOLLOW, flock/LockFileEx in src/server/fs.rs)."
+    },
+    {
+      "module": "src/server/routes/{mod,admin,channels,invitations,org,lifecycle,retention,sessions,uploads,claims,coordination,messages,transitions}.rs",
+      "depth": "full",
+      "note": "Verified authentication extraction, strict payload parsing, admin/member gates, and download headers. Verified WT-12: attachment downloads set X-Content-Type-Options: nosniff and escaped/bidi-stripped Content-Disposition: attachment (src/server/routes/uploads.rs:689-725)."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "full",
+      "note": "Verified archive/restore/preview/status/purged_status, single-use ticket consumption, recent-auth checks, residual_from_report null preservation, and ARCH49-001/ARCH49-002 (WAL-prepared prepare_preview + preview_with_prepared, purge_jobs_by_channel indexed queries in src/server/lifecycle.rs:1201-1716)."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Verified dual-admin human approval, earliest_purge_at retention/restore-deadline gating, phase state machine, maintenance-lease and open-download draining, fail-closed residual verification, and worker loop (CONC-04). Verified 4SS43-001 (reconcile_channel_purge unconditionally drains RETIREMENTS even when channels row is absent, src/server/purge.rs:2456-2465) and 3SM50-001/3SM51-001 (trim cancellation and existing-tombstone settling)."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "full",
+      "note": "Verified preview/trim/cancel/policy/status/retirements, revision monotonicity, approval binding of policy expiry, legal_hold gating, and worker loop (CONC-04). Verified 4SS42-001 (WriterEpochGuard checking PRAGMA data_version inside BEGIN IMMEDIATE in src/server/retention.rs:943-956) and ARCH56-001 (counts at src/server/retention.rs:499-504 and ChannelStamp::load at src/server/retention.rs:681-687 use INDEXED BY claim_effects_unsettled_by_channel)."
+    },
+    {
+      "module": "src/server/{uploads,sync,sessions,agents,account_leave,claims,coordination,migrate}.rs & schema/031",
+      "depth": "partial",
+      "note": "Traced all security-critical cross-boundary execution paths: upload download_record visible_from_seq and recheck_stream (including web_session, token_hash, device, grant, org, and channel checks in src/server/uploads.rs:971-1126), sweep_plan/apply_sweep lease re-check and per-upload UploadLocks, sync events_page/snapshot_page visibility/retirement enforcement, agent session/rename/assign/account_leave authorization, and schema 031 migration/validation. Verified OPS-11 (src/server/migrate.rs:737) and ARCH56-001/ARCH56-002 (src/server/schema/031_claims_and_effects_indexes.sql:1-30, src/server/migrate.rs:14,62-65,863-876, src/server/claims.rs:479-488,588-665, src/server/coordination.rs:1803-1812)."
+    },
+    {
+      "module": "src/backup.rs & src/client/mod.rs",
+      "depth": "partial",
+      "note": "Verified backup lease locking, online read-only snapshot, optional age encryption, checksum/manifest/digest verification, deletion-log validation and owner-agreement merge, and restore invalidation of web_sessions/web_links/passkey_challenges/approvals/invites/invitations/tickets/agent_sessions/claims/leases/uploads. Verified OPS-08 (BUSY_LIMIT = 30s, LEASE_RENEW_SECONDS = 60s in src/backup.rs:84-86,664-678,1019-1030) and client::validate_origin shell-safe domain character validation (src/client/mod.rs:116-143)."
+    },
+    {
+      "module": "web/index.html, web/src/**, Cargo.toml, deny.toml, web/package.json",
+      "depth": "full",
+      "note": "Audited all browser sign-in, passkey, password, approval, people, computers, settings, channel/message rendering, live SSE, router, and API client code. Verified absence of dangerouslySetInnerHTML/innerHTML/eval, safe open-redirect regex (/^\\/[a-z0-9]/), multi-tab session header binding, stripBidi coverage (4SS48-001), and clean Rust/npm dependency manifests with documented cargo-deny advisory exceptions."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source audit of /tmp/pq-audit/neon at commit 7e3b012 across server auth, tenancy, membership, invitations, approvals, limiter, HTTP/routes, web backend, web frontend, lifecycle, purge, retention, uploads, sync, sessions, agents, account_leave, claims, coordination, db writer, stream hub, filesystem hardening, backup/restore, migrations, and dependency manifests.",
+    "Manual end-to-end verification of every earlier fixed-pending-review finding in scope against the actual source files and line ranges."
+  ],
+  "limitations": [
+    "Read-only audit sandbox: no compiler, cargo test, cargo clippy, cargo audit, cargo deny, npm test, tsc, or browser/runtime tests were executed.",
+    "Dependency security review was limited to static inspection of Cargo.toml, deny.toml, and web/package.json without live advisory database queries.",
+    "Cross-boundary modules outside the core assigned pass (such as claims.rs, coordination.rs, backup.rs, and migrate.rs) were audited along execution paths touching identity, authorisation, deletion, and schema-031 verification rather than exhaustive line-by-line review of unrelated non-security logic."
+  ],
+  "release_blockers": []
+}

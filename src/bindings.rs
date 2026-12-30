@@ -1014,12 +1014,38 @@ pub fn apply_purged(
 /// generation (LC52B-001). A local channel never reaches here.
 /// An administrator may do this in a channel they have left. That they left it
 /// stays on record, because it protects their local history.
+#[cfg(test)]
 pub fn set_observed_lifecycle(
     connection: &mut Connection,
     channel_id: &str,
     observed_state: &str,
     generation: i64,
 ) -> Result<(), ErrorBody> {
+    set_observed_lifecycle_checked(connection, channel_id, observed_state, generation, None)?;
+    Ok(())
+}
+
+/// Apply an observed lifecycle state (`archived` or `stopped`) only when it is
+/// monotonic against the channel's current generation (LC57-001).
+///
+/// - When `generation > 0` (e.g. a `LifecycleAction` reply), strictly older
+///   generations (`current_generation > generation`) are ignored without
+///   mutating `observed_state` or holding newer-generation drafts.
+/// - When `expected_generation` is `Some(expected)` with `expected > 0` (e.g. a
+///   refusal-driven `409 channel_not_open` with `generation == 0`), an update
+///   whose channel already advanced past `expected` (`current_generation >
+///   expected`) is ignored so a delayed pre-restore refusal cannot wedge a
+///   restored channel in `archived`.
+///
+/// Returns `Ok(true)` if the channel lifecycle update was applied, `Ok(false)`
+/// if suppressed as stale.
+pub fn set_observed_lifecycle_checked(
+    connection: &mut Connection,
+    channel_id: &str,
+    observed_state: &str,
+    generation: i64,
+    expected_generation: Option<i64>,
+) -> Result<bool, ErrorBody> {
     if !matches!(observed_state, "archived" | "stopped") {
         return Err(ErrorBody::new(
             "invalid_request",
@@ -1030,6 +1056,22 @@ pub fn set_observed_lifecycle(
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| journal_error())?;
+    let current_generation: Option<i64> = transaction
+        .query_row(
+            "SELECT generation FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let Some(current_generation) = current_generation else {
+        return Err(unknown_channel());
+    };
+    if (generation > 0 && current_generation > generation)
+        || expected_generation.is_some_and(|expected| expected > 0 && current_generation > expected)
+    {
+        return Ok(false);
+    }
     let updated = transaction
         .execute(
             "UPDATE channels
@@ -1078,7 +1120,7 @@ pub fn set_observed_lifecycle(
         )?;
     }
     transaction.commit().map_err(|_| journal_error())?;
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -3512,5 +3554,115 @@ mod tests {
             self_count, 0,
             "adopt_remote_channel must never write remote_self onto a purged channel"
         );
+    }
+
+    #[test]
+    fn cycle57_set_observed_lifecycle_enforces_generation_monotonicity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path().join("journal.db")).unwrap();
+        let profile_id = "00000000-0000-4000-8000-0000000000p7";
+        let remote_id = "00000000-0000-4000-8000-0000000000r7";
+        let agent_a = "00000000-0000-4000-8000-0000000000a7";
+        crate::profiles::upsert_signed_in(
+            journal.connection_mut(),
+            &crate::profiles::NewProfile {
+                profile_id,
+                name: "p57",
+                origin: "http://127.0.0.1:41957",
+                organisation_id: None,
+                organisation_name: None,
+                subject: Some("sub-57"),
+                account_id: "00000000-0000-4000-8000-0000000000u7",
+                device_id: "00000000-0000-4000-8000-0000000000d7",
+                credential_ref: "cred-57",
+                now: std::time::SystemTime::now(),
+            },
+        )
+        .unwrap();
+        let ch = adopt_remote_channel(
+            journal.connection_mut(),
+            profile_id,
+            remote_id,
+            "mono-ch",
+            3,
+            1,
+            &[(agent_a.to_owned(), "alpha".to_owned())],
+        )
+        .unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'running', observed_state = 'running'
+                 WHERE channel_id = ?1",
+                params![&ch],
+            )
+            .unwrap();
+        // Queue a valid gen-3 waiting draft.
+        let op3 = "00000000-0000-4000-8000-0000000000o3";
+        let msg3 = "00000000-0000-4000-8000-0000000000m3";
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, allow_queue, queued_at, expires_at,
+                  payload, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 3, 'd', '[]', 'queued', 1,
+                         '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', '{}',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![&ch, agent_a, op3, msg3],
+            )
+            .unwrap();
+
+        // 1. Delayed archive at gen 2 must NOT overwrite gen-3 running channel or hold gen-3 draft.
+        assert!(
+            !set_observed_lifecycle_checked(journal.connection_mut(), &ch, "archived", 2, None)
+                .unwrap(),
+            "older-generation archive must be suppressed"
+        );
+        // 2. Refusal-driven archive (gen 0) with expected_generation = Some(1) must also be suppressed.
+        assert!(
+            !set_observed_lifecycle_checked(journal.connection_mut(), &ch, "archived", 0, Some(1))
+                .unwrap(),
+            "stale expected_generation refusal archive must be suppressed"
+        );
+        let obs: String = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                params![&ch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(obs, "running");
+        let queued_gen3: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE operation_id = ?1 AND state = 'queued'",
+                params![op3],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued_gen3, 1, "valid gen-3 draft must stay queued");
+
+        // 3. Archive at gen 4 succeeds; a delayed restore at gen 3 must NOT clear archived back to stopped.
+        assert!(
+            set_observed_lifecycle_checked(journal.connection_mut(), &ch, "archived", 4, None)
+                .unwrap()
+        );
+        assert!(
+            !set_observed_lifecycle_checked(journal.connection_mut(), &ch, "stopped", 3, None)
+                .unwrap(),
+            "delayed gen-3 restore must not overwrite gen-4 archive"
+        );
+        let (obs4, gen4): (String, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state, generation FROM channels WHERE channel_id = ?1",
+                params![&ch],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((obs4.as_str(), gen4), ("archived", 4));
     }
 }

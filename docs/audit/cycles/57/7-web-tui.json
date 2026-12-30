@@ -1,0 +1,92 @@
+{
+  "summary": "Round 57 independent read-only audit pass 7-web-tui against commit 7e3b012 found zero actionable defects across the terminal UI (src/tui.rs, src/ui.rs), server web routes/auth/sessions (src/server/web/*, src/server/routes/uploads.rs), React web frontend (web/src/*), and user/operator HTML guides (docs/guide/*). Cycle 56 fix WT56-001 (LiveState::apply wake-view binding_id re-pinning and selection clamping) and all earlier fixed-pending-review findings in this area (WT-01 through WT-13 and WT35-01) were independently verified directly against the audited code.",
+  "findings": [],
+  "strengths": [
+    "TUI state safety and pinning: LiveState pins channels, threads, coordination targets (coord_target, departure_target), lifecycle/history targets, wake_target, and confirmation modals by immutable IDs, enforces uniform mutation/settling/size gates via block_for(), matches draw_live z-order in handle_key (too_small > show_help > form/coord_form > show_roster > view), and cleanly re-pins or clamps Wake selection by binding_id on snapshot refreshes (WT56-001).",
+    "Browser session and authentication isolation: src/server/web/ enforces strict Origin checks, constant-time CSRF header verification, HttpOnly/SameSite=Strict/__Host- cookies on HTTPS, read-only enforcement for CLI web-link sessions, recent-sign-in checks for privilege/credential grants, single-transaction atomic session replacement and challenge creation, Argon2id (19 MiB) with abort-safe permit ownership and decoupled per-person/unknown-name rate limiters, and strict WebAuthn/DER/sign-count validation.",
+    "Frontend security, resilience, and accessibility: web/src/ isolates cross-tab identity via pinned CSRF tokens and full component resets on identity switch, renders all messages as plain text under a nonce-based strict CSP with zero inline scripts, strips Unicode bidi controls across all untrusted names/labels/filenames, handles multi-page thread starts and concurrent retention_revision trims without stale text leakage, and provides semantic landmarks, focus restoration in Dialog, mobile/desktop scroll reset, plain-HTTP clipboard fallback, and unencrypted-HTTP password warnings.",
+    "SSE and attachment download hardening: /web/api/live caps per-account connections via OpenStream, uses pooled WAL readers, caches hidden channels until membership changes or reauth ticks, and terminates cleanly on shutdown or slow consumers; attachment downloads enforce Content-Disposition: attachment with bidi-stripped filenames and X-Content-Type-Options: nosniff."
+  ],
+  "coverage": [
+    {
+      "module": "src/tui.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-7640) and verified key unit tests (lines 13200-13498). Verified WT56-001 in LiveState::apply (lines 3217-3267) and regression test cycle56_wake_view_repins_and_clamps_selection_on_snapshot_refresh (lines 13417-13497): previous_wake_binding is captured before snapshot replacement and selection is re-pinned by binding_id or clamped to bindings.len().saturating_sub(1). Also verified WT-01 (is_mutation lines 670-693, block_for lines 3331-3339, submit_action lines 7057-7065), WT-03 (channel_action lines 3466-3477, open_bind_form line 3499, execute lines 7180-7199), WT-04 (open_view Departure lines 5000-5028, selected_successor lines 5492-5505), WT-07 (show_roster key interception lines 6919-6929), WT-13 (Enter -> Pane::Detail lines 6940-6943), WT51-001 (open_coord_form and show_help z-order lines 4844-4850, 6902-6911), and WT52-001 (too_small top-level key gate lines 6894-6901)."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read all 3,452 lines. Verified WT-08 (live_sidebar row windowing lines 2656-2658), WT-09 (draw_popup/draw_scrolled_popup dynamic wrapped height lines 348-377 and draw_coord_form line 2497), WT-13 (view_keys History footer line 514), WT35-02 (omitted/overflow counts in view_transfer/view_departure), WT52-001 (too_small action_notice rendering during update_running lines 199-203), and ASCII plain/no-color rendering."
+    },
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read all 485 lines. Verified CSP nonce generation, security headers, cached OnceLock ETag static asset serving, /join/{code} shell-script input validation, require_origin, require_session (CSRF + strong session enforcement), cookie flags, and WT-02 (address() consulting runtime.public_origin() lines 256-261)."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Read all 1,731 lines. Verified WT-02 (GET /web/api/state using address() and runtime.public_origin() lines 235-272), WT-06 (GET /web/api/live OpenStream cap, pooled WAL readers in still_visible, hidden-channel caching, shutdown/SEND_TIMEOUT delivery lines 1522-1627), single-transaction begin_session, admin/recent-session re-checks inside writer transactions, and approval/messages/channels/people/computers/keys/passkeys routes."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Read production code and primary test suite (lines 1-1400). Verified lookup_hash active-membership/device/grant joins, recent-session checks, atomic replace_in/new_challenge/start_registration, reset/password-change session and computer-link revocation, redeem_link_in active-device/account checks, last-way-in removal guard, and bounded LIMIT 100 expiry pruning."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Read all 652 lines. Verified NFKC normalization, weak-password policy, Argon2id hashing/verification, abort-safe OwnedSemaphorePermit concurrency cap (AT_ONCE = 2), decoupled per-person and unknown-name rate limiting, and settled(now) refund rule."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Read all 393 lines. Verified Site origin/domain restrictions, ES256/RS256 SPKI parsing with strict DER length checking, UP/UV/AT flags, credential ID match in authenticator_data, and sign_count monotonicity."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 1-750 focusing on download_attachment (lines 530-750) to verify WT-12: Content-Disposition: attachment with bidi-stripped filename and RFC 5987 filename*=UTF-8, X-Content-Type-Options: nosniff, application/octet-stream, Cache-Control: no-store, and web session recheck during streaming."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "full",
+      "note": "Read all 502 lines to verify approval contract, summary_json fields, server-clock expiry, and owner scoping against web/src/lib/approvals.ts and web/src/pages/approve.tsx."
+    },
+    {
+      "module": "web/src/main.tsx, web/src/app.css, web/index.html, web/vite.config.ts, web/package.json",
+      "depth": "full",
+      "note": "Read all files in full. Verified CSP nonce wiring (get-nonce), cross-tab identity switching and form remounting (visit + identityOf key), SIGNED_OUT/IDENTITY_CHANGED blanking on refresh failure, and Tailwind/Vite embedded asset build configuration."
+    },
+    {
+      "module": "web/src/lib/*",
+      "depth": "full",
+      "note": "Read api.ts, session.ts, router.ts, approvals.ts, utils.ts, live.ts, threads.ts, clipboard.ts, passkeys.ts, plus threads.test.ts, session.test.ts, utils.test.ts, and clipboard.test.ts. Verified WT-05 (threadsWithoutStart, mergeMessages, stateOf), WT-10 (useAction form-scoped error clearing and late errors), WT-11 (useLive initial Connecting state), and stripBidi/fileName utilities."
+    },
+    {
+      "module": "web/src/components/*",
+      "depth": "full",
+      "note": "Read layout.tsx, link.tsx, copy.tsx, confirm.tsx, password.tsx, recent-sign-in.tsx, logo.tsx, ui/button.tsx, ui/dialog.tsx, ui/field.tsx, and ui/menu.tsx. Verified WT-11 (Dialog aria-describedby omission when no description), WT36-02 (Frame wide+narrow scroll reset), NotPrivate HTTP warning, recent-sign-in passkey/password re-auth with identity-mismatch guard, and Dialog focus restoration."
+    },
+    {
+      "module": "web/src/pages/*",
+      "depth": "full",
+      "note": "Read approve.tsx, channels.tsx, computers.tsx, people.tsx, settings.tsx, welcome.tsx, and pages.test.tsx (1,542 lines). Verified WT-05 (channels.tsx incremental follow and thread-start backfill), WT-10 (Setup bad-code step(-1) recovery and dialog error clearing), WT-11 (Channels h1 across empty/withdrawn/active views), WT35-01 (People active-state gating on join/reset links and concurrent account_disabled target attribution lines 76-85, 142-151), WT36-01 (Computers Create key account reset and workload account_disabled attribution), WT37-01 (passkey re-auth account_disabled separation), WT47-001/WT48-001 (stripBidi across all display surfaces), and WT35-04 (NotPrivate in Settings PasswordSection)."
+    },
+    {
+      "module": "docs/guide/index.html, docs/guide/operator-reference.html, docs/hld/17-keys-and-web-app.md",
+      "depth": "partial",
+      "note": "Read operator-reference.html and 17-keys-and-web-app.md in full and all prose/command/key tables/doctor SVG sections of index.html (skipping embedded base64 WebP image payloads). Verified parity with TUI keys/layout thresholds, web app capabilities/limits, password/passkey rules, and schema versions (server 31, local journal 21)."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code audit of src/tui.rs, src/ui.rs, src/server/web/{mod,api,sessions,passwords,passkeys}.rs, src/server/routes/uploads.rs, src/server/approvals.rs, web/src/**/*, and docs/guide/{index,operator-reference}.html in read-only snapshot /tmp/pq-audit/neon (commit 7e3b012).",
+    "Direct code verification of all fixed-pending-review findings in area 7-web-tui (WT56-001, WT35-01, WT-01 through WT-13) and cross-checking against review-context/findings.md and review-context/evidence.md."
+  ],
+  "limitations": [
+    "Read-only sandbox with no shell, compiler, test runner, or headless browser execution: did not run cargo test, vitest, vite build/web/dist parity checks, live TUI PTY sessions, or live Chromium/axe-core visual and contrast checks.",
+    "web/dist/ compiled bundle bytes were not diffed against web/src/ (relying on reported verify.py parity check in review-context/evidence.md).",
+    "Embedded base64 WebP screenshots in docs/guide/index.html were not visually rendered or inspected."
+  ],
+  "release_blockers": []
+}

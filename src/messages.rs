@@ -2424,20 +2424,62 @@ pub fn clear_membership_revoked(
     Ok(())
 }
 
-/// Move one queued row to `held_drafts` as `stale_generation`, record the
-/// server-observed archive phase on its channel, and atomically hold all
-/// remaining queued/uncertain rows on that channel in the same transaction
-/// (F-040, LC53-002).
+/// Move one queued row (and any dependent waiting replies) to `held_drafts`
+/// without applying channel-wide archive or membership-revocation side effects
+/// (LC57-001: used when a superseded worker reports a refusal so the draft is
+/// preserved locally without poisoning a newer sign-in's channel or membership).
+pub fn hold_draft_local(
+    connection: &mut Connection,
+    entry: &QueueEntry,
+    reason: &str,
+) -> Result<(), ErrorBody> {
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    move_to_held(&transaction, entry, reason)?;
+    if matches!(
+        reason,
+        "thread_retired" | "membership_revoked" | "invalid_parent"
+    ) {
+        let mut held = HashSet::from([entry.message_id.clone()]);
+        for answer in channel_queue_entries(&transaction, &entry.channel_id)? {
+            hold_answer(&transaction, &answer, &mut held, reason)?;
+        }
+    }
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Move one queued row to `held_drafts` as `stale_generation`, and—only when
+/// the channel has not already advanced past `entry.generation` (LC57-001)—
+/// record the server-observed archive phase on its channel and atomically hold
+/// all remaining waiting rows on that channel in the same transaction
+/// (F-040, LC53-002). Returns `Ok(true)` if the channel was marked archived.
 pub fn hold_draft_archived(
     connection: &mut Connection,
     entry: &QueueEntry,
-) -> Result<(), ErrorBody> {
-    let transaction = connection.transaction().map_err(|_| journal_error())?;
+) -> Result<bool, ErrorBody> {
+    let transaction = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| journal_error())?;
     move_to_held(&transaction, entry, "stale_generation")?;
-    mark_archived_in_transaction(&transaction, &entry.channel_id)?;
-    hold_waiting_channel_in_transaction(&transaction, &entry.channel_id, "stale_generation")?;
+    let current_generation: Option<i64> = transaction
+        .query_row(
+            "SELECT generation FROM channels WHERE channel_id = ?1",
+            params![&entry.channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let marked_archived = if current_generation
+        .is_some_and(|current| entry.generation <= 0 || current <= entry.generation)
+    {
+        mark_archived_in_transaction(&transaction, &entry.channel_id)?;
+        hold_waiting_channel_in_transaction(&transaction, &entry.channel_id, "stale_generation")?;
+        true
+    } else {
+        false
+    };
     transaction.commit().map_err(|_| journal_error())?;
-    Ok(())
+    Ok(marked_archived)
 }
 
 /// Record the server-observed archive phase on one channel inside a caller-owned
@@ -8893,5 +8935,102 @@ mod tests {
             resubmit_commit(journal.connection_mut(), &src).unwrap(),
             op_a
         );
+    }
+
+    #[test]
+    fn cycle57_hold_draft_archived_preserves_restored_channel_and_newer_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = crate::journal::Journal::open(dir.path().join("journal.db")).unwrap();
+        let profile = "00000000-0000-4000-8000-0000000000p7";
+        let remote_id = "00000000-0000-4000-8000-0000000000r7";
+        let agent = "00000000-0000-4000-8000-0000000000a7";
+        crate::profiles::upsert_signed_in(
+            journal.connection_mut(),
+            &crate::profiles::NewProfile {
+                profile_id: profile,
+                name: "p57-msg",
+                origin: "http://127.0.0.1:41957",
+                organisation_id: None,
+                organisation_name: None,
+                subject: Some("sub-57-msg"),
+                account_id: "00000000-0000-4000-8000-0000000000u7",
+                device_id: "00000000-0000-4000-8000-0000000000d7",
+                credential_ref: "cred-57-msg",
+                now: std::time::SystemTime::now(),
+            },
+        )
+        .unwrap();
+        let ch = crate::bindings::adopt_remote_channel(
+            journal.connection_mut(),
+            profile,
+            remote_id,
+            "restored-msg-ch",
+            3,
+            1,
+            &[(agent.to_owned(), "alpha".to_owned())],
+        )
+        .unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'running', observed_state = 'running'
+                 WHERE channel_id = ?1",
+                params![&ch],
+            )
+            .unwrap();
+        let op1 = "00000000-0000-4000-8000-000000000101";
+        let msg1 = "00000000-0000-4000-8000-000000000201";
+        let op3 = "00000000-0000-4000-8000-000000000103";
+        let msg3 = "00000000-0000-4000-8000-000000000203";
+        for (op, msg, generation) in [(op1, msg1, 1i64), (op3, msg3, 3i64)] {
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, allow_queue, queued_at, expires_at,
+                      payload, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'd', '[]', 'queued', 1,
+                             '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', '{\"body\":\"hi\"}',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    params![&ch, agent, op, msg, generation],
+                )
+                .unwrap();
+        }
+
+        // Holding stale gen-1 draft with hold_draft_archived moves op1 to
+        // held_drafts but must NOT archive the gen-3 channel or hold op3.
+        let entry1 = queue_entry(journal.connection(), op1).unwrap().unwrap();
+        assert!(
+            !hold_draft_archived(journal.connection_mut(), &entry1).unwrap(),
+            "stale gen-1 hold_draft_archived must not mark gen-3 channel archived"
+        );
+        let obs: String = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                params![&ch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(obs, "running");
+        assert!(queue_entry(journal.connection(), op1).unwrap().is_none());
+        assert!(queue_entry(journal.connection(), op3).unwrap().is_some());
+
+        // Holding current gen-3 draft with hold_draft_archived DOES archive the channel.
+        let entry3 = queue_entry(journal.connection(), op3).unwrap().unwrap();
+        assert!(
+            hold_draft_archived(journal.connection_mut(), &entry3).unwrap(),
+            "current gen-3 hold_draft_archived must mark gen-3 channel archived"
+        );
+        let obs_after: String = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                params![&ch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(obs_after, "archived");
     }
 }

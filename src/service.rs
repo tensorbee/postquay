@@ -3732,6 +3732,7 @@ enum DeferredKind {
         agent_id: String,
         message_id: String,
         operation_id: String,
+        generation: i64,
         allow_queue: bool,
         /// The revocation epoch when this publish started, bumped ONLY on
         /// administrator revocation (`profiles::is_revoked`) so non-revocation
@@ -5011,6 +5012,7 @@ enum UploadPhase {
     MarkHeld {
         reason: &'static str,
         archived: bool,
+        superseded: bool,
     },
     Done,
 }
@@ -5153,15 +5155,17 @@ impl PendingUpload {
                 return false;
             };
             let sign_in = receiver.sign_in();
+            let superseded = workers.has_newer(&self.profile_id, sign_in);
             match receiver.try_recv() {
                 Ok(report) => {
                     self.receiver = None;
-                    return self.handle_report(
+                    return self.handle_report_with_superseded(
                         journal,
                         sync_runtime,
                         files,
                         spool_dir,
                         sign_in,
+                        superseded,
                         report,
                     );
                 }
@@ -5240,8 +5244,13 @@ impl PendingUpload {
         if matches!(self.phase, UploadPhase::MarkUncertain) {
             return self.commit_uncertain_with_revocation(journal, sync_runtime);
         }
-        if let UploadPhase::MarkHeld { reason, archived } = self.phase {
-            return self.hold(journal, reason, archived);
+        if let UploadPhase::MarkHeld {
+            reason,
+            archived,
+            superseded,
+        } = self.phase
+        {
+            return self.hold_with_superseded(journal, reason, archived, superseded);
         }
         if lifecycle.preferences().paused {
             // Drop any buffered chunk so a long pause does not pin 1 MiB in RAM.
@@ -5534,6 +5543,7 @@ impl PendingUpload {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)] // The daemon state is passed explicitly.
     fn handle_report(
         &mut self,
@@ -5542,6 +5552,28 @@ impl PendingUpload {
         files: &FilePool,
         spool_dir: &Spool,
         sign_in: u64,
+        report: WorkerReport,
+    ) -> bool {
+        self.handle_report_with_superseded(
+            journal,
+            sync_runtime,
+            files,
+            spool_dir,
+            sign_in,
+            false,
+            report,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // The daemon state is passed explicitly.
+    fn handle_report_with_superseded(
+        &mut self,
+        journal: &mut Journal,
+        sync_runtime: &SyncRuntime,
+        files: &FilePool,
+        spool_dir: &Spool,
+        sign_in: u64,
+        superseded: bool,
         report: WorkerReport,
     ) -> bool {
         if matches!(
@@ -5738,9 +5770,14 @@ impl PendingUpload {
                     self.commit_accepted(journal, files, spool_dir, seq)
                 }
             }
-            WorkerOutcome::Failed(failure) => {
-                self.handle_failure(journal, sync_runtime, files, spool_dir, failure)
-            }
+            WorkerOutcome::Failed(failure) => self.handle_failure_with_superseded(
+                journal,
+                sync_runtime,
+                files,
+                spool_dir,
+                superseded,
+                failure,
+            ),
             WorkerOutcome::Panicked => {
                 if matches!(self.phase, UploadPhase::Publish) {
                     self.stop_unanswered_with_revocation(journal, sync_runtime)
@@ -5760,12 +5797,25 @@ impl PendingUpload {
         }
     }
 
+    #[cfg(test)]
     fn handle_failure(
         &mut self,
         journal: &mut Journal,
         sync_runtime: &SyncRuntime,
         files: &FilePool,
         spool_dir: &Spool,
+        failure: WorkerFailure,
+    ) -> bool {
+        self.handle_failure_with_superseded(journal, sync_runtime, files, spool_dir, false, failure)
+    }
+
+    fn handle_failure_with_superseded(
+        &mut self,
+        journal: &mut Journal,
+        sync_runtime: &SyncRuntime,
+        files: &FilePool,
+        spool_dir: &Spool,
+        superseded: bool,
         failure: WorkerFailure,
     ) -> bool {
         // S4-R3: if the profile was revoked or logged out (even if re-logged
@@ -5811,7 +5861,7 @@ impl PendingUpload {
             // An archive refusal also records the channel's archived phase, so
             // the rest of its queue is held without more requests (F-040).
             let archived = crate::workers::archived_refusal(&failure);
-            return self.hold(journal, reason, archived);
+            return self.hold_with_superseded(journal, reason, archived, superseded);
         }
         if let Some(reason) = self.revocation_barrier(journal, sync_runtime) {
             return self.hold(journal, reason, false);
@@ -5988,8 +6038,13 @@ impl PendingUpload {
     ) {
         if let UploadPhase::MarkAccepted { seq } = self.phase {
             let _ = self.commit_accepted(journal, files, spool_dir, seq);
-        } else if let UploadPhase::MarkHeld { reason, archived } = self.phase {
-            let _ = self.hold(journal, reason, archived);
+        } else if let UploadPhase::MarkHeld {
+            reason,
+            archived,
+            superseded,
+        } = self.phase
+        {
+            let _ = self.hold_with_superseded(journal, reason, archived, superseded);
         } else if matches!(
             self.phase,
             UploadPhase::Publish | UploadPhase::MarkUncertain
@@ -6166,28 +6221,48 @@ impl PendingUpload {
     /// `revocation_epoch` and `being_sent` protection) and retry on
     /// `WORKER_RETRY_BACKOFF` instead of dropping the upload (LC40C-001).
     fn hold(&mut self, journal: &mut Journal, reason: &'static str, archived: bool) -> bool {
+        self.hold_with_superseded(journal, reason, archived, false)
+    }
+
+    fn hold_with_superseded(
+        &mut self,
+        journal: &mut Journal,
+        reason: &'static str,
+        archived: bool,
+        superseded: bool,
+    ) -> bool {
         let Ok(entry) = messages::queue_entry(journal.connection(), &self.operation_id) else {
-            self.phase = UploadPhase::MarkHeld { reason, archived };
+            self.phase = UploadPhase::MarkHeld {
+                reason,
+                archived,
+                superseded,
+            };
             self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
             return false;
         };
         if let Some(entry) = entry {
-            let held = if archived {
+            let held = if superseded {
+                messages::hold_draft_local(journal.connection_mut(), &entry, reason).map(|()| false)
+            } else if archived {
                 messages::hold_draft_archived(journal.connection_mut(), &entry)
             } else {
-                messages::hold_draft(journal.connection_mut(), &entry, reason)
+                messages::hold_draft(journal.connection_mut(), &entry, reason).map(|()| false)
             };
             // The held draft keeps the spool copy and upload_progress so a
             // resubmit resumes from the durable offset (S5-R4).
-            if held.is_err() {
-                self.phase = UploadPhase::MarkHeld { reason, archived };
+            let Ok(marked_archived) = held else {
+                self.phase = UploadPhase::MarkHeld {
+                    reason,
+                    archived,
+                    superseded,
+                };
                 self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
                 return false;
-            }
-            if reason == "membership_revoked" {
+            };
+            if !superseded && reason == "membership_revoked" {
                 self.membership_revoked = true;
             }
-            if archived {
+            if !superseded && marked_archived {
                 self.archived = true;
             }
         }
@@ -7952,15 +8027,22 @@ fn drain_pending_revoked_holds(journal: &mut Journal, sync_runtime: &mut SyncRun
         match entry {
             Some(entry) => {
                 let waits_for_files = entry.state == "queued" && entry.staged_files != "[]";
+                let mut marked_archived = false;
                 let held = if !(entry.allow_queue || waits_for_files) {
                     true
                 } else if hold.archived {
-                    messages::hold_draft_archived(journal.connection_mut(), &entry).is_ok()
+                    match messages::hold_draft_archived(journal.connection_mut(), &entry) {
+                        Ok(marked) => {
+                            marked_archived = marked;
+                            true
+                        }
+                        Err(_) => false,
+                    }
                 } else {
                     messages::hold_draft(journal.connection_mut(), &entry, hold.reason).is_ok()
                 };
                 if held {
-                    if hold.archived && (entry.allow_queue || waits_for_files) {
+                    if marked_archived {
                         sync_runtime.bump_epoch(&entry.channel_id);
                     }
                     sync_runtime.pending_revoked_holds.remove(&operation_id);
@@ -18738,12 +18820,14 @@ fn resolve_deferred(
             agent_id,
             message_id,
             operation_id,
+            generation,
             allow_queue,
             revocation_epoch,
             thread_id,
             kind,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
+            let is_superseded = superseded.pop().unwrap_or(false);
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
@@ -19013,50 +19097,59 @@ fn resolve_deferred(
                 WorkerOutcome::Failed(worker_failure) if allow_queue => {
                     if let Some((reason, _)) = crate::workers::held_reason(&worker_failure) {
                         let archived = crate::workers::archived_refusal(&worker_failure);
-                        if archived {
-                            sync_runtime.bump_epoch(&channel_id);
-                        }
-                        if let Err(error) = hold_refused(journal, &operation_id, reason, archived) {
-                            // Preserve S4-R3 revocation/logout/membership barriers
-                            // across transient SQLite failures (LC41-002 / LC41D-002
-                            // / SC41-003).
-                            if reason == "membership_revoked" {
-                                note_membership_revoked(
+                        match hold_refused(journal, &operation_id, reason, archived, is_superseded)
+                        {
+                            Err(error) => {
+                                // Preserve S4-R3 revocation/logout/membership barriers
+                                // across transient SQLite failures (LC41-002 / LC41D-002
+                                // / SC41-003), without applying channel-wide effects
+                                // from superseded workers (LC57-001).
+                                if !is_superseded && reason == "membership_revoked" {
+                                    note_membership_revoked(
+                                        journal,
+                                        sync_runtime,
+                                        &channel_id,
+                                        &agent_id,
+                                        wake,
+                                    );
+                                }
+                                if !is_superseded && archived {
+                                    sync_runtime.bump_epoch(&channel_id);
+                                }
+                                let barrier = profile_barrier_reason(
                                     journal,
                                     sync_runtime,
-                                    &channel_id,
-                                    &agent_id,
-                                    wake,
+                                    &profile_id,
+                                    revocation_epoch,
+                                )
+                                .unwrap_or(reason);
+                                sync_runtime.queue_revoked_hold_with_archived(
+                                    operation_id.clone(),
+                                    barrier,
+                                    false,
+                                    archived && !is_superseded,
                                 );
+                                if barrier != "grant_revoked" && barrier != "profile_logged_out" {
+                                    sync_runtime.reconcile_due.insert(profile_id.clone());
+                                }
+                                return failure(request_id, error);
                             }
-                            let barrier = profile_barrier_reason(
-                                journal,
-                                sync_runtime,
-                                &profile_id,
-                                revocation_epoch,
-                            )
-                            .unwrap_or(reason);
-                            sync_runtime.queue_revoked_hold_with_archived(
-                                operation_id.clone(),
-                                barrier,
-                                false,
-                                archived,
-                            );
-                            if barrier != "grant_revoked" && barrier != "profile_logged_out" {
-                                sync_runtime.reconcile_due.insert(profile_id.clone());
+                            Ok(marked_archived) => {
+                                if !is_superseded && reason == "membership_revoked" {
+                                    note_membership_revoked(
+                                        journal,
+                                        sync_runtime,
+                                        &channel_id,
+                                        &agent_id,
+                                        wake,
+                                    );
+                                }
+                                if !is_superseded && marked_archived {
+                                    sync_runtime.bump_epoch(&channel_id);
+                                }
+                                return failure(request_id, barrier_body(reason));
                             }
-                            return failure(request_id, error);
                         }
-                        if reason == "membership_revoked" {
-                            note_membership_revoked(
-                                journal,
-                                sync_runtime,
-                                &channel_id,
-                                &agent_id,
-                                wake,
-                            );
-                        }
-                        return failure(request_id, barrier_body(reason));
                     }
                     let body = remote_failure_body(&worker_failure, RemoteFailureClass::Command);
                     match messages::mark_refused(
@@ -19137,30 +19230,38 @@ fn resolve_deferred(
                         sync_runtime.reconcile_due.insert(profile_id.clone());
                     }
                     // Apply channel/membership refusal side effects even on
-                    // default non-consented sends (LC49D-001, SC50-002, LC50D-002).
-                    if let Some(("membership_revoked", _)) =
-                        crate::workers::held_reason(&worker_failure)
-                    {
-                        let _ = messages::record_membership_revoked(
-                            journal.connection_mut(),
-                            &channel_id,
-                            &agent_id,
-                        );
-                        note_membership_revoked(
-                            journal,
-                            sync_runtime,
-                            &channel_id,
-                            &agent_id,
-                            wake,
-                        );
-                    } else if crate::workers::archived_refusal(&worker_failure) {
-                        let _ = bindings::set_observed_lifecycle(
-                            journal.connection_mut(),
-                            &channel_id,
-                            "archived",
-                            0,
-                        );
-                        sync_runtime.bump_epoch(&channel_id);
+                    // default non-consented sends (LC49D-001, SC50-002,
+                    // LC50D-002), unless the worker was superseded or the
+                    // channel already advanced past this publish's generation
+                    // (LC57-001).
+                    if !is_superseded {
+                        if let Some(("membership_revoked", _)) =
+                            crate::workers::held_reason(&worker_failure)
+                        {
+                            let _ = messages::record_membership_revoked(
+                                journal.connection_mut(),
+                                &channel_id,
+                                &agent_id,
+                            );
+                            note_membership_revoked(
+                                journal,
+                                sync_runtime,
+                                &channel_id,
+                                &agent_id,
+                                wake,
+                            );
+                        } else if crate::workers::archived_refusal(&worker_failure)
+                            && bindings::set_observed_lifecycle_checked(
+                                journal.connection_mut(),
+                                &channel_id,
+                                "archived",
+                                0,
+                                Some(generation),
+                            )
+                            .unwrap_or(false)
+                        {
+                            sync_runtime.bump_epoch(&channel_id);
+                        }
                     }
                     failure(request_id, body)
                 }
@@ -19321,6 +19422,7 @@ fn resolve_deferred(
             revocation_epoch,
         } => {
             let (returned_profile, report) = reports.pop().expect("one worker reply");
+            let is_superseded = superseded.pop().unwrap_or(false);
             if returned_profile != profile_id {
                 return failure(request_id, invalid_remote_response());
             }
@@ -19340,27 +19442,29 @@ fn resolve_deferred(
                     }
                     _ => (&[][..], None),
                 };
-                for outcome in outcomes {
-                    if let QueueOutcome::Held {
-                        operation_id,
-                        reason,
-                        ..
-                    } = outcome
-                        && reason == "membership_revoked"
-                        && let Some((channel_id, agent_id, _)) =
-                            operation_targets.get(operation_id).cloned().or_else(|| {
-                                messages::operation_target(journal.connection(), operation_id)
-                                    .ok()
-                                    .flatten()
-                            })
-                    {
-                        note_membership_revoked(
-                            journal,
-                            sync_runtime,
-                            &channel_id,
-                            &agent_id,
-                            wake,
-                        );
+                if !is_superseded {
+                    for outcome in outcomes {
+                        if let QueueOutcome::Held {
+                            operation_id,
+                            reason,
+                            ..
+                        } = outcome
+                            && reason == "membership_revoked"
+                            && let Some((channel_id, agent_id, _)) =
+                                operation_targets.get(operation_id).cloned().or_else(|| {
+                                    messages::operation_target(journal.connection(), operation_id)
+                                        .ok()
+                                        .flatten()
+                                })
+                        {
+                            note_membership_revoked(
+                                journal,
+                                sync_runtime,
+                                &channel_id,
+                                &agent_id,
+                                wake,
+                            );
+                        }
                     }
                 }
                 note_queue_pass(sync_runtime, &profile_id, outcomes, after_a_fault(again));
@@ -19371,6 +19475,7 @@ fn resolve_deferred(
                     &operation_ids,
                     &operation_targets,
                     revocation_epoch,
+                    is_superseded,
                     &report.outcome,
                 );
                 return failure(request_id, error);
@@ -19381,44 +19486,62 @@ fn resolve_deferred(
                     // member is asked separately. Use the in-memory target map
                     // first (falling back to `operation_target`) so transient
                     // SQLite errors or concurrent holds never hide revocation
-                    // (LC42D-001 / LC43D-002).
+                    // (LC42D-001 / LC43D-002). Suppress channel-wide side
+                    // effects when this worker reply was superseded (LC57-001).
                     let mut revoked_channels: Vec<(String, String)> = Vec::new();
                     let mut archived_channels: Vec<String> = Vec::new();
-                    for outcome in &outcomes {
-                        if let QueueOutcome::Held {
-                            operation_id,
-                            reason,
-                            archived,
-                            ..
-                        } = outcome
-                            && (reason == "membership_revoked" || *archived)
-                            && let Some((channel_id, agent_id, _)) =
-                                operation_targets.get(operation_id).cloned().or_else(|| {
-                                    messages::operation_target(journal.connection(), operation_id)
+                    if !is_superseded {
+                        for outcome in &outcomes {
+                            if let QueueOutcome::Held {
+                                operation_id,
+                                reason,
+                                archived,
+                                ..
+                            } = outcome
+                                && (reason == "membership_revoked" || *archived)
+                                && let Some((channel_id, agent_id, _)) =
+                                    operation_targets.get(operation_id).cloned().or_else(|| {
+                                        messages::operation_target(
+                                            journal.connection(),
+                                            operation_id,
+                                        )
                                         .ok()
                                         .flatten()
-                                })
-                        {
-                            if reason == "membership_revoked" {
-                                revoked_channels.push((channel_id.clone(), agent_id));
-                            }
-                            if *archived {
-                                archived_channels.push(channel_id);
+                                    })
+                            {
+                                if reason == "membership_revoked" {
+                                    revoked_channels.push((channel_id.clone(), agent_id));
+                                }
+                                if *archived {
+                                    archived_channels.push(channel_id);
+                                }
                             }
                         }
                     }
-                    let applied = apply_queue_outcomes(journal, &outcomes);
-                    for (channel_id, agent_id) in revoked_channels {
-                        note_membership_revoked(
-                            journal,
-                            sync_runtime,
-                            &channel_id,
-                            &agent_id,
-                            wake,
-                        );
-                    }
-                    for channel_id in archived_channels {
-                        sync_runtime.bump_epoch(&channel_id);
+                    let applied =
+                        apply_queue_outcomes_with_superseded(journal, &outcomes, is_superseded);
+                    if !is_superseded {
+                        for (channel_id, agent_id) in revoked_channels {
+                            note_membership_revoked(
+                                journal,
+                                sync_runtime,
+                                &channel_id,
+                                &agent_id,
+                                wake,
+                            );
+                        }
+                        match &applied {
+                            Ok(marked_archived) => {
+                                for channel_id in marked_archived {
+                                    sync_runtime.bump_epoch(channel_id);
+                                }
+                            }
+                            Err(_) => {
+                                for channel_id in &archived_channels {
+                                    sync_runtime.bump_epoch(channel_id);
+                                }
+                            }
+                        }
                     }
                     let again = if applied.is_err() {
                         after_a_fault(again)
@@ -19434,6 +19557,7 @@ fn resolve_deferred(
                             &operation_ids,
                             &operation_targets,
                             revocation_epoch,
+                            is_superseded,
                             &WorkerOutcome::QueueReconciled { outcomes, again },
                         );
                         return failure(request_id, error);
@@ -19517,6 +19641,7 @@ fn resolve_deferred(
             revocation_epoch,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
+            let is_superseded = superseded.pop().unwrap_or(false);
             if profile_id != source.profile_id {
                 return failure(request_id, invalid_remote_response());
             }
@@ -19574,7 +19699,7 @@ fn resolve_deferred(
                     ) {
                         if !source.held
                             && let Err(error) =
-                                hold_refused(journal, &source.operation_id, reason, false)
+                                hold_refused(journal, &source.operation_id, reason, false, false)
                         {
                             return failure(request_id, error);
                         }
@@ -19596,8 +19721,13 @@ fn resolve_deferred(
                     ) {
                         Ok(Some(reason)) => {
                             if !source.held
-                                && let Err(error) =
-                                    hold_refused(journal, &source.operation_id, reason, false)
+                                && let Err(error) = hold_refused(
+                                    journal,
+                                    &source.operation_id,
+                                    reason,
+                                    false,
+                                    false,
+                                )
                             {
                                 return failure(request_id, error);
                             }
@@ -19637,27 +19767,35 @@ fn resolve_deferred(
                 WorkerOutcome::Failed(worker_failure) => {
                     if let Some((reason, _)) = crate::workers::held_reason(&worker_failure) {
                         let archived = crate::workers::archived_refusal(&worker_failure);
+                        let mut marked_archived = false;
                         if !source.held {
-                            if let Err(error) =
-                                hold_refused(journal, &source.operation_id, reason, archived)
-                            {
-                                return failure(request_id, error);
+                            match hold_refused(
+                                journal,
+                                &source.operation_id,
+                                reason,
+                                archived,
+                                is_superseded,
+                            ) {
+                                Ok(marked) => marked_archived = marked,
+                                Err(error) => return failure(request_id, error),
                             }
-                        } else if reason == "membership_revoked" {
+                        } else if !is_superseded && reason == "membership_revoked" {
                             let _ = messages::record_membership_revoked(
                                 journal.connection_mut(),
                                 &source.channel_id,
                                 &source.sender_agent_id,
                             );
-                        } else if archived {
-                            let _ = bindings::set_observed_lifecycle(
+                        } else if !is_superseded && archived {
+                            marked_archived = bindings::set_observed_lifecycle_checked(
                                 journal.connection_mut(),
                                 &source.channel_id,
                                 "archived",
                                 0,
-                            );
+                                Some(source.generation),
+                            )
+                            .unwrap_or(false);
                         }
-                        if reason == "membership_revoked" {
+                        if !is_superseded && reason == "membership_revoked" {
                             note_membership_revoked(
                                 journal,
                                 sync_runtime,
@@ -19666,7 +19804,7 @@ fn resolve_deferred(
                                 wake,
                             );
                         }
-                        if archived {
+                        if !is_superseded && marked_archived {
                             sync_runtime.bump_epoch(&source.channel_id);
                         }
                         return failure(request_id, barrier_body(reason));
@@ -20711,6 +20849,7 @@ fn resolve_deferred(
             operation_id,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
+            let is_superseded = superseded.pop().unwrap_or(false);
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
@@ -20734,38 +20873,29 @@ fn resolve_deferred(
                         object.insert("operation_id".into(), json!(operation_id));
                     }
                     let generation = body.get("generation").and_then(Value::as_i64).unwrap_or(0);
-                    if action == "archive" {
-                        if let Err(error) = bindings::set_observed_lifecycle(
-                            journal.connection_mut(),
-                            &channel_id,
-                            "archived",
-                            generation,
-                        ) {
-                            return failure(request_id, error);
+                    if !is_superseded {
+                        let target_state = if action == "archive" || action == "purge" {
+                            // A purge request freezes the channel like an archive
+                            // until the tombstone proves removal (F-042/F-043).
+                            Some("archived")
+                        } else if action == "restore" {
+                            Some("stopped")
+                        } else {
+                            None
+                        };
+                        if let Some(state) = target_state {
+                            match bindings::set_observed_lifecycle_checked(
+                                journal.connection_mut(),
+                                &channel_id,
+                                state,
+                                generation,
+                                None,
+                            ) {
+                                Ok(true) => sync_runtime.bump_epoch(&channel_id),
+                                Ok(false) => {}
+                                Err(error) => return failure(request_id, error),
+                            }
                         }
-                        sync_runtime.bump_epoch(&channel_id);
-                    } else if action == "restore" {
-                        if let Err(error) = bindings::set_observed_lifecycle(
-                            journal.connection_mut(),
-                            &channel_id,
-                            "stopped",
-                            generation,
-                        ) {
-                            return failure(request_id, error);
-                        }
-                        sync_runtime.bump_epoch(&channel_id);
-                    } else if action == "purge" {
-                        // A purge request freezes the channel like an archive
-                        // until the tombstone proves removal (F-042/F-043).
-                        if let Err(error) = bindings::set_observed_lifecycle(
-                            journal.connection_mut(),
-                            &channel_id,
-                            "archived",
-                            generation,
-                        ) {
-                            return failure(request_id, error);
-                        }
-                        sync_runtime.bump_epoch(&channel_id);
                     }
                     success(request_id, body)
                 }
@@ -22318,6 +22448,7 @@ fn submit_publish(
             agent_id: context.agent_id.clone(),
             message_id: staged.message_id.clone(),
             operation_id: staged.operation_id.clone(),
+            generation: staged.generation,
             allow_queue: staged.allow_queue,
             revocation_epoch,
             thread_id: reply_thread(journal, staged),
@@ -24602,6 +24733,7 @@ fn profile_barrier_reason(
 /// `queue_expired` or get held with `may_have_arrived = 0`, and static S4-R3
 /// holds survive SQLite read failures (LC42-004 / LC42C-002 / LC42D-002 /
 /// SC42-002 / LC43D-002).
+#[allow(clippy::too_many_arguments)]
 fn preserve_failed_queue_outcomes(
     journal: &mut Journal,
     sync_runtime: &mut SyncRuntime,
@@ -24609,6 +24741,7 @@ fn preserve_failed_queue_outcomes(
     operation_ids: &[String],
     operation_targets: &HashMap<String, (String, String, String)>,
     revocation_epoch: u64,
+    is_superseded: bool,
     outcome: &WorkerOutcome,
 ) {
     let mut uncertain_ops: HashMap<String, bool> = HashMap::new();
@@ -24670,7 +24803,7 @@ fn preserve_failed_queue_outcomes(
                                 operation_id.clone(),
                                 static_reason,
                                 false,
-                                *archived,
+                                *archived && !is_superseded,
                             );
                         }
                     }
@@ -24833,7 +24966,7 @@ fn hold_publish_after_revocation(
 ) -> Result<bool, ErrorBody> {
     if revocation_epoch != sync_runtime.revocation_epoch(profile_id) {
         let reason = sync_runtime.revocation_reason(profile_id);
-        hold_refused(journal, operation_id, reason, false)?;
+        hold_refused(journal, operation_id, reason, false, false)?;
         return Ok(true);
     }
     if profile_barrier_reason(journal, sync_runtime, profile_id, revocation_epoch).is_some() {
@@ -24891,7 +25024,18 @@ fn note_queue_pass(
     }
 }
 
+#[cfg(test)]
 fn apply_queue_outcomes(journal: &mut Journal, outcomes: &[QueueOutcome]) -> Result<(), ErrorBody> {
+    apply_queue_outcomes_with_superseded(journal, outcomes, false)?;
+    Ok(())
+}
+
+fn apply_queue_outcomes_with_superseded(
+    journal: &mut Journal,
+    outcomes: &[QueueOutcome],
+    suppress_channel_effects: bool,
+) -> Result<Vec<String>, ErrorBody> {
+    let mut marked_archived_channels = Vec::new();
     for outcome in outcomes {
         match outcome {
             QueueOutcome::Accepted {
@@ -24938,11 +25082,21 @@ fn apply_queue_outcomes(journal: &mut Journal, outcomes: &[QueueOutcome]) -> Res
                 )?;
             }
             QueueOutcome::Held {
+                channel_id,
                 operation_id,
                 reason,
                 archived,
-                ..
-            } => hold_refused(journal, operation_id, reason, *archived)?,
+            } => {
+                if hold_refused(
+                    journal,
+                    operation_id,
+                    reason,
+                    *archived,
+                    suppress_channel_effects,
+                )? {
+                    marked_archived_channels.push(channel_id.clone());
+                }
+            }
             QueueOutcome::Failed { operation_id, code } => {
                 let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
                     continue;
@@ -24976,24 +25130,29 @@ fn apply_queue_outcomes(journal: &mut Journal, outcomes: &[QueueOutcome]) -> Res
             QueueOutcome::Retry { .. } => {}
         }
     }
-    Ok(())
+    Ok(marked_archived_channels)
 }
 
 /// Set a message aside that the server refused, unless it left the queue
-/// meanwhile.
+/// meanwhile. Returns `Ok(true)` if the channel was marked archived.
 fn hold_refused(
     journal: &mut Journal,
     operation_id: &str,
     reason: &str,
     archived: bool,
-) -> Result<(), ErrorBody> {
+    suppress_channel_effects: bool,
+) -> Result<bool, ErrorBody> {
     let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
-        return Ok(());
+        return Ok(false);
     };
-    if archived {
+    if suppress_channel_effects {
+        messages::hold_draft_local(journal.connection_mut(), &entry, reason)?;
+        Ok(false)
+    } else if archived {
         messages::hold_draft_archived(journal.connection_mut(), &entry)
     } else {
-        messages::hold_draft(journal.connection_mut(), &entry, reason)
+        messages::hold_draft(journal.connection_mut(), &entry, reason)?;
+        Ok(false)
     }
 }
 
@@ -36076,6 +36235,7 @@ mod tests {
                     agent_id,
                     message_id: Uuid::new_v4().to_string(),
                     operation_id,
+                    generation: 1,
                     allow_queue: false,
                     revocation_epoch: 0,
                     thread_id: Uuid::new_v4().to_string(),
@@ -37211,6 +37371,7 @@ mod tests {
                     agent_id: agent_id.clone(),
                     message_id: Uuid::new_v4().to_string(),
                     operation_id: operation_id.clone(),
+                    generation: 1,
                     allow_queue: false,
                     revocation_epoch: 0,
                     thread_id: Uuid::new_v4().to_string(),
@@ -37273,6 +37434,7 @@ mod tests {
                 agent_id,
                 message_id: Uuid::new_v4().to_string(),
                 operation_id,
+                generation: 1,
                 allow_queue,
                 revocation_epoch: 0,
                 thread_id: Uuid::new_v4().to_string(),
@@ -37464,6 +37626,7 @@ mod tests {
                 agent_id,
                 message_id: Uuid::new_v4().to_string(),
                 operation_id: operation_id.clone(),
+                generation: 1,
                 allow_queue: true,
                 revocation_epoch: 0,
                 thread_id: Uuid::new_v4().to_string(),
@@ -37538,6 +37701,7 @@ mod tests {
             agent_id,
             message_id: Uuid::new_v4().to_string(),
             operation_id: operation_id.clone(),
+            generation: 1,
             allow_queue: true,
             revocation_epoch: 0,
             thread_id: Uuid::new_v4().to_string(),
@@ -41223,6 +41387,7 @@ mod tests {
                     agent_id,
                     message_id: Uuid::new_v4().to_string(),
                     operation_id: op_id.clone(),
+                    generation: 1,
                     allow_queue: true,
                     revocation_epoch: 0,
                     thread_id: Uuid::new_v4().to_string(),
@@ -41731,6 +41896,7 @@ mod tests {
                     agent_id,
                     message_id: Uuid::new_v4().to_string(),
                     operation_id: op_id.clone(),
+                    generation: 1,
                     allow_queue: true,
                     revocation_epoch: 0,
                     thread_id: Uuid::new_v4().to_string(),
@@ -41822,6 +41988,7 @@ mod tests {
                     agent_id,
                     message_id: Uuid::new_v4().to_string(),
                     operation_id: op_id.clone(),
+                    generation: 1,
                     allow_queue: true,
                     revocation_epoch: 0,
                     thread_id: Uuid::new_v4().to_string(),
@@ -42403,6 +42570,7 @@ mod tests {
                         agent_id: "ag-1".into(),
                         message_id: "msg-1".into(),
                         operation_id: op_id.clone(),
+                        generation: 1,
                         allow_queue: true,
                         revocation_epoch: 0,
                         thread_id: "msg-1".into(),
@@ -42438,6 +42606,7 @@ mod tests {
                     agent_id: agent_id.clone(),
                     message_id: Uuid::new_v4().to_string(),
                     operation_id: op_pub.clone(),
+                    generation: 1,
                     allow_queue: true,
                     revocation_epoch: 0,
                     thread_id: Uuid::new_v4().to_string(),
@@ -42503,6 +42672,7 @@ mod tests {
                     agent_id: agent_id.clone(),
                     message_id: Uuid::new_v4().to_string(),
                     operation_id: op_id.clone(),
+                    generation: 1,
                     allow_queue: true,
                     revocation_epoch: 0,
                     thread_id: Uuid::new_v4().to_string(),
@@ -42869,6 +43039,7 @@ mod tests {
                     agent_id: agent_id.clone(),
                     message_id: Uuid::new_v4().to_string(),
                     operation_id: op_id.clone(),
+                    generation: 1,
                     allow_queue: true,
                     revocation_epoch: 0,
                     thread_id: Uuid::new_v4().to_string(),
@@ -43001,6 +43172,7 @@ mod tests {
                     agent_id: agent_id.clone(),
                     message_id: Uuid::new_v4().to_string(),
                     operation_id: op_id.clone(),
+                    generation: 1,
                     allow_queue: true,
                     revocation_epoch: 0,
                     thread_id: Uuid::new_v4().to_string(),
@@ -43516,6 +43688,7 @@ mod tests {
                     agent_id: agent_id.clone(),
                     message_id: msg_pub.clone(),
                     operation_id: op_pub.clone(),
+                    generation: 1,
                     allow_queue: true,
                     revocation_epoch: 0,
                     thread_id: msg_pub.clone(),
@@ -44627,6 +44800,7 @@ mod tests {
                 agent_id,
                 message_id: msg_id,
                 operation_id: op_id.clone(),
+                generation: 1,
                 allow_queue: true,
                 revocation_epoch: rev_epoch,
                 thread_id: Uuid::new_v4().to_string(),
@@ -45097,6 +45271,7 @@ mod tests {
                         agent_id,
                         message_id: msg_id,
                         operation_id: op_id.clone(),
+                        generation: 1,
                         allow_queue: true,
                         revocation_epoch: rev_epoch,
                         thread_id: Uuid::new_v4().to_string(),
@@ -47237,6 +47412,7 @@ mod tests {
                         message_id: msg_id.clone(),
                         thread_id: msg_id.clone(),
                         kind: "question".to_owned(),
+                        generation: 1,
                         allow_queue: false,
                         revocation_epoch: harness.sync_runtime.revocation_epoch(&profile_id),
                     },
@@ -47322,6 +47498,7 @@ mod tests {
                         message_id: msg_id.clone(),
                         thread_id: msg_id.clone(),
                         kind: "question".to_owned(),
+                        generation: 1,
                         allow_queue: false,
                         revocation_epoch: harness.sync_runtime.revocation_epoch(&profile_id),
                     },
@@ -47450,6 +47627,7 @@ mod tests {
                         message_id: msg_id.clone(),
                         thread_id: msg_id.clone(),
                         kind: "question".to_owned(),
+                        generation: 1,
                         allow_queue: true,
                         revocation_epoch: rev_epoch,
                     },
@@ -47560,6 +47738,7 @@ mod tests {
                     message_id: msg_id.clone(),
                     thread_id: msg_id.clone(),
                     kind: "question".to_owned(),
+                    generation: 1,
                     allow_queue: true,
                     revocation_epoch: rev_epoch,
                 },
@@ -47905,6 +48084,7 @@ mod tests {
                             message_id: msg_id.clone(),
                             thread_id: msg_id,
                             kind: "question".to_owned(),
+                            generation: 1,
                             allow_queue: false,
                             revocation_epoch: harness.sync_runtime.revocation_epoch(&profile_id),
                         },
@@ -48692,6 +48872,7 @@ mod tests {
                         agent_id: agent_id.clone(),
                         message_id: msg_id.clone(),
                         operation_id: op_id.clone(),
+                        generation: 1,
                         allow_queue: true,
                         revocation_epoch: rev_before,
                         thread_id: msg_id,
@@ -50425,8 +50606,9 @@ mod tests {
         .unwrap();
         sync::ensure_cursor(harness.journal.connection(), &channel_id, &device_id, 1).unwrap();
 
-        // Ensure worker #1 (sign_in = 1) exists for the profile.
+        // Ensure worker #1 exists for the profile.
         harness.workers.ensure(WorkerIdentity::from_row(&row), None);
+        let initial_sign_in = harness.workers.current_sign_in(&profile_id).unwrap();
 
         // 1. DeferredKind::LifecycleAction (archive, restore, purge) must bump
         //    channel epoch so an in-flight older-generation Sync is discarded
@@ -50447,7 +50629,7 @@ mod tests {
                     },
                     replies: vec![PendingReply {
                         profile_id: profile_id.clone(),
-                        receiver: WorkerReply::from_receiver(rx, 1),
+                        receiver: WorkerReply::from_receiver(rx, initial_sign_in),
                         report: Some(WorkerReport {
                             outcome: WorkerOutcome::LifecycleAction(json!({
                                 "generation": next_gen,
@@ -50902,11 +51084,13 @@ mod tests {
         .unwrap();
         sync::ensure_cursor(harness.journal.connection(), &channel_id, &device_id, 1).unwrap();
 
-        // Worker 1 (sign_in = 1) superseded by Worker 2 (sign_in = 2).
+        // Worker 1 (sign_in = 1) superseded by current worker.
         harness.workers.ensure(WorkerIdentity::from_row(&row), None);
         harness.workers.stop(&profile_id);
         harness.workers.ensure(WorkerIdentity::from_row(&row), None);
+        let current_sign_in = harness.workers.current_sign_in(&profile_id).unwrap();
         assert!(harness.workers.has_newer(&profile_id, 1));
+        assert!(!harness.workers.has_newer(&profile_id, current_sign_in));
         assert!(profile_sendable(
             harness.journal.connection(),
             &harness.runtime,
@@ -51137,12 +51321,13 @@ mod tests {
                     message_id: msg1.clone(),
                     thread_id: msg1.clone(),
                     kind: "question".to_owned(),
+                    generation: 1,
                     allow_queue: true,
                     revocation_epoch: 0,
                 },
                 replies: vec![PendingReply {
                     profile_id: profile_id.clone(),
-                    receiver: WorkerReply::from_receiver(rx, 2),
+                    receiver: WorkerReply::from_receiver(rx, current_sign_in),
                     report: Some(WorkerReport {
                         outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
                             crate::workers::Refusal {
@@ -51187,12 +51372,13 @@ mod tests {
                     message_id: msg2.clone(),
                     thread_id: msg2.clone(),
                     kind: "question".to_owned(),
+                    generation: 1,
                     allow_queue: false,
                     revocation_epoch: 0,
                 },
                 replies: vec![PendingReply {
                     profile_id: profile_id.clone(),
-                    receiver: WorkerReply::from_receiver(rx, 2),
+                    receiver: WorkerReply::from_receiver(rx, current_sign_in),
                     report: Some(WorkerReport {
                         outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
                             crate::workers::Refusal {
@@ -51243,7 +51429,7 @@ mod tests {
                 },
                 replies: vec![PendingReply {
                     profile_id: profile_id.clone(),
-                    receiver: WorkerReply::from_receiver(rx, 2),
+                    receiver: WorkerReply::from_receiver(rx, current_sign_in),
                     report: Some(WorkerReport {
                         outcome: WorkerOutcome::QueueReconciled {
                             outcomes: vec![crate::workers::QueueOutcome::Held {
@@ -51306,7 +51492,7 @@ mod tests {
                 },
                 replies: vec![PendingReply {
                     profile_id: profile_id.clone(),
-                    receiver: WorkerReply::from_receiver(rx, 2),
+                    receiver: WorkerReply::from_receiver(rx, current_sign_in),
                     report: Some(WorkerReport {
                         outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
                             crate::workers::Refusal {
@@ -51390,5 +51576,721 @@ mod tests {
             harness.sync_runtime.epoch(&channel_id) > ep,
             "note_upload_end must bump epoch when upload.archived is true"
         );
+    }
+
+    #[test]
+    fn cycle57_stale_generation_and_superseded_publish_resubmit_queue_lifecycle_fencing() {
+        let mut harness = Harness::new();
+        let profile_id = Uuid::new_v4().to_string();
+        let account_id = Uuid::new_v4().to_string();
+        let device_id = Uuid::new_v4().to_string();
+        let org_id = Uuid::new_v4().to_string();
+        profiles::upsert_signed_in(
+            harness.journal.connection_mut(),
+            &profiles::NewProfile {
+                profile_id: &profile_id,
+                name: "p-c57",
+                origin: "http://127.0.0.1:41957",
+                organisation_id: Some(&org_id),
+                organisation_name: Some("Org C57"),
+                subject: Some("sub-c57"),
+                account_id: &account_id,
+                device_id: &device_id,
+                credential_ref: &credential_ref(&profile_id),
+                now: SystemTime::now(),
+            },
+        )
+        .unwrap();
+        let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+            .unwrap()
+            .unwrap();
+        harness.runtime.insert(RuntimeProfile {
+            profile_id: row.profile_id.clone(),
+            name: row.name.clone(),
+            origin: row.origin.clone(),
+            organisation_id: row.organisation_id.clone(),
+            organisation_name: row.organisation_name.clone(),
+            subject: row.subject.clone(),
+            account_id: row.account_id.clone(),
+            device_id: row.device_id.clone(),
+            credential_ref: row.credential_ref.clone(),
+            status: profiles::CONNECTED.to_owned(),
+            last_sync: None,
+            last_error: None,
+        });
+        let remote_channel_id = Uuid::new_v4().to_string();
+        let agent_a = Uuid::new_v4().to_string();
+        // Start channel at restored generation 3, running.
+        let channel_id = bindings::adopt_remote_channel(
+            harness.journal.connection_mut(),
+            &profile_id,
+            &remote_channel_id,
+            "remote-c57",
+            3,
+            1,
+            &[(agent_a.clone(), "alpha".to_owned())],
+        )
+        .unwrap();
+        sync::ensure_cursor(harness.journal.connection(), &channel_id, &device_id, 1).unwrap();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'running', observed_state = 'running',
+                 last_error = NULL WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+            )
+            .unwrap();
+
+        // Worker sign_in=1 superseded by current worker.
+        harness.workers.ensure(WorkerIdentity::from_row(&row), None);
+        harness.workers.stop(&profile_id);
+        harness.workers.ensure(WorkerIdentity::from_row(&row), None);
+        let current_sign_in = harness.workers.current_sign_in(&profile_id).unwrap();
+        assert!(harness.workers.has_newer(&profile_id, 1));
+        assert!(!harness.workers.has_newer(&profile_id, current_sign_in));
+
+        let insert_outbox = |j: &mut Journal,
+                             rowid: i64,
+                             op: &str,
+                             msg: &str,
+                             generation: i64,
+                             allow_q: i64| {
+            j.connection()
+                .execute(
+                    "INSERT INTO outbox
+                         (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
+                          digest, staged_files, state, created_at, updated_at, allow_queue,
+                          queued_at, expires_at, payload, may_have_arrived)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'd', '[]', 'queued',
+                                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?7,
+                                 '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z',
+                                 '{\"body\":\"hi\"}', 0)",
+                    rusqlite::params![rowid, &channel_id, &agent_a, op, msg, generation, allow_q],
+                )
+                .unwrap();
+        };
+
+        // Keep a valid gen-3 waiting draft on the channel throughout.
+        let op_gen3 = Uuid::new_v4().to_string();
+        let msg_gen3 = Uuid::new_v4().to_string();
+        insert_outbox(&mut harness.journal, 100, &op_gen3, &msg_gen3, 3, 1);
+
+        let assert_channel_healthy = |h: &Harness, ep_before: u64, label: &str| {
+            let obs: String = h
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(obs, "running", "{label}: channel must stay running");
+            let origin: String = h
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT origin FROM memberships WHERE channel_id = ?1 AND agent_id = ?2",
+                    rusqlite::params![&channel_id, &agent_a],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                origin, "remote_self",
+                "{label}: agent must stay remote_self"
+            );
+            let queued_gen3: i64 = h
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE operation_id = ?1 AND state = 'queued'",
+                    rusqlite::params![&op_gen3],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(queued_gen3, 1, "{label}: gen-3 draft must remain queued");
+            assert_eq!(
+                h.sync_runtime.epoch(&channel_id),
+                ep_before,
+                "{label}: stale/superseded reply must not bump epoch"
+            );
+            assert!(
+                h.sync_runtime.purge_checked(&channel_id),
+                "{label}: stale/superseded reply must not clear purge_checked"
+            );
+        };
+        harness.sync_runtime.mark_purge_checked(&channel_id);
+
+        // 1. Stale gen-1 non-consented Publish returning 409 channel_not_open
+        //    on current worker (sign_in=2) must NOT archive gen-3 channel.
+        let op_pub_nq = Uuid::new_v4().to_string();
+        let msg_pub_nq = Uuid::new_v4().to_string();
+        insert_outbox(&mut harness.journal, 101, &op_pub_nq, &msg_pub_nq, 1, 0);
+        let ep = harness.sync_runtime.epoch(&channel_id);
+        let (_tx, rx) = mpsc::channel();
+        let _ = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c57-stale-pub-nq".to_owned(),
+                kind: DeferredKind::Publish {
+                    channel_id: channel_id.clone(),
+                    agent_id: agent_a.clone(),
+                    operation_id: op_pub_nq,
+                    message_id: msg_pub_nq.clone(),
+                    generation: 1,
+                    thread_id: msg_pub_nq,
+                    kind: "question".to_owned(),
+                    allow_queue: false,
+                    revocation_epoch: 0,
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, current_sign_in),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
+                            crate::workers::Refusal {
+                                code: "channel_not_open".to_owned(),
+                                details: None,
+                            },
+                        )),
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert_channel_healthy(&harness, ep, "stale gen-1 non-consented Publish");
+
+        // 2. Stale gen-1 consented Publish returning 409 channel_not_open must
+        //    hold only op_pub_q, leaving gen-3 channel and op_gen3 intact.
+        let op_pub_q = Uuid::new_v4().to_string();
+        let msg_pub_q = Uuid::new_v4().to_string();
+        insert_outbox(&mut harness.journal, 102, &op_pub_q, &msg_pub_q, 1, 1);
+        let ep = harness.sync_runtime.epoch(&channel_id);
+        let (_tx, rx) = mpsc::channel();
+        let _ = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c57-stale-pub-q".to_owned(),
+                kind: DeferredKind::Publish {
+                    channel_id: channel_id.clone(),
+                    agent_id: agent_a.clone(),
+                    operation_id: op_pub_q.clone(),
+                    message_id: msg_pub_q.clone(),
+                    generation: 1,
+                    thread_id: msg_pub_q,
+                    kind: "question".to_owned(),
+                    allow_queue: true,
+                    revocation_epoch: 0,
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, current_sign_in),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
+                            crate::workers::Refusal {
+                                code: "channel_not_open".to_owned(),
+                                details: None,
+                            },
+                        )),
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert_channel_healthy(&harness, ep, "stale gen-1 consented Publish");
+
+        // 3. Stale gen-1 held Resubmit returning 409 channel_not_open must NOT
+        //    archive gen-3 channel.
+        let ep = harness.sync_runtime.epoch(&channel_id);
+        let (_tx, rx) = mpsc::channel();
+        let _ = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c57-stale-resub".to_owned(),
+                kind: DeferredKind::Resubmit {
+                    source: Box::new(messages::ResubmitSource {
+                        channel_id: channel_id.clone(),
+                        remote_channel_id: remote_channel_id.clone(),
+                        profile_id: profile_id.clone(),
+                        sender_agent_id: agent_a.clone(),
+                        operation_id: Uuid::new_v4().to_string(),
+                        message_id: Uuid::new_v4().to_string(),
+                        generation: 1,
+                        digest: "d".to_owned(),
+                        payload: json!({"body": "hi"}).to_string(),
+                        staged_files: "[]".to_owned(),
+                        allow_queue: true,
+                        state: "held".to_owned(),
+                        expires_at: None,
+                        held: true,
+                        reason: Some("stale_generation".to_owned()),
+                    }),
+                    revocation_epoch: 0,
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, current_sign_in),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
+                            crate::workers::Refusal {
+                                code: "channel_not_open".to_owned(),
+                                details: None,
+                            },
+                        )),
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert_channel_healthy(&harness, ep, "stale gen-1 held Resubmit");
+
+        // 4. Superseded-worker (sign_in=1) Publish (consented & non-consented),
+        //    QueueReconcile, Resubmit, and LifecycleAction returning
+        //    membership_revoked / channel_not_open / archive must NOT demote
+        //    remote_self, clear purge_checked, archive channel, or bump epoch.
+        let op_sup_pub_q = Uuid::new_v4().to_string();
+        let msg_sup_pub_q = Uuid::new_v4().to_string();
+        insert_outbox(
+            &mut harness.journal,
+            103,
+            &op_sup_pub_q,
+            &msg_sup_pub_q,
+            3,
+            1,
+        );
+        let ep = harness.sync_runtime.epoch(&channel_id);
+        let (_tx, rx) = mpsc::channel();
+        let _ = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c57-sup-pub-q".to_owned(),
+                kind: DeferredKind::Publish {
+                    channel_id: channel_id.clone(),
+                    agent_id: agent_a.clone(),
+                    operation_id: op_sup_pub_q,
+                    message_id: msg_sup_pub_q.clone(),
+                    generation: 3,
+                    thread_id: msg_sup_pub_q,
+                    kind: "question".to_owned(),
+                    allow_queue: true,
+                    revocation_epoch: 0,
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, 1),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
+                            crate::workers::Refusal {
+                                code: "membership_revoked".to_owned(),
+                                details: None,
+                            },
+                        )),
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert_channel_healthy(
+            &harness,
+            ep,
+            "superseded consented Publish(membership_revoked)",
+        );
+
+        let op_sup_pub_nq = Uuid::new_v4().to_string();
+        let msg_sup_pub_nq = Uuid::new_v4().to_string();
+        insert_outbox(
+            &mut harness.journal,
+            104,
+            &op_sup_pub_nq,
+            &msg_sup_pub_nq,
+            3,
+            0,
+        );
+        let ep = harness.sync_runtime.epoch(&channel_id);
+        let (_tx, rx) = mpsc::channel();
+        let _ = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c57-sup-pub-nq".to_owned(),
+                kind: DeferredKind::Publish {
+                    channel_id: channel_id.clone(),
+                    agent_id: agent_a.clone(),
+                    operation_id: op_sup_pub_nq,
+                    message_id: msg_sup_pub_nq.clone(),
+                    generation: 3,
+                    thread_id: msg_sup_pub_nq,
+                    kind: "question".to_owned(),
+                    allow_queue: false,
+                    revocation_epoch: 0,
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, 1),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
+                            crate::workers::Refusal {
+                                code: "membership_revoked".to_owned(),
+                                details: None,
+                            },
+                        )),
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert_channel_healthy(
+            &harness,
+            ep,
+            "superseded non-consented Publish(membership_revoked)",
+        );
+
+        let op_sup_qr = Uuid::new_v4().to_string();
+        let msg_sup_qr = Uuid::new_v4().to_string();
+        insert_outbox(&mut harness.journal, 105, &op_sup_qr, &msg_sup_qr, 3, 1);
+        let mut qr_targets = HashMap::new();
+        qr_targets.insert(
+            op_sup_qr.clone(),
+            (channel_id.clone(), agent_a.clone(), msg_sup_qr),
+        );
+        let ep = harness.sync_runtime.epoch(&channel_id);
+        let (_tx, rx) = mpsc::channel();
+        let _ = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c57-sup-qr".to_owned(),
+                kind: DeferredKind::QueueReconcile {
+                    profile_id: profile_id.clone(),
+                    operation_ids: vec![op_sup_qr.clone()],
+                    operation_targets: qr_targets,
+                    revocation_epoch: 0,
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, 1),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::QueueReconciled {
+                            outcomes: vec![crate::workers::QueueOutcome::Held {
+                                channel_id: channel_id.clone(),
+                                operation_id: op_sup_qr,
+                                reason: "membership_revoked".to_owned(),
+                                archived: true,
+                            }],
+                            again: None,
+                        },
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert_channel_healthy(
+            &harness,
+            ep,
+            "superseded QueueReconcile(membership_revoked+archived)",
+        );
+
+        let ep = harness.sync_runtime.epoch(&channel_id);
+        let (_tx, rx) = mpsc::channel();
+        let _ = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c57-sup-resub".to_owned(),
+                kind: DeferredKind::Resubmit {
+                    source: Box::new(messages::ResubmitSource {
+                        channel_id: channel_id.clone(),
+                        remote_channel_id: remote_channel_id.clone(),
+                        profile_id: profile_id.clone(),
+                        sender_agent_id: agent_a.clone(),
+                        operation_id: Uuid::new_v4().to_string(),
+                        message_id: Uuid::new_v4().to_string(),
+                        generation: 3,
+                        digest: "d".to_owned(),
+                        payload: json!({"body": "hi"}).to_string(),
+                        staged_files: "[]".to_owned(),
+                        allow_queue: true,
+                        state: "held".to_owned(),
+                        expires_at: None,
+                        held: true,
+                        reason: Some("stale_generation".to_owned()),
+                    }),
+                    revocation_epoch: 0,
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, 1),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
+                            crate::workers::Refusal {
+                                code: "membership_revoked".to_owned(),
+                                details: None,
+                            },
+                        )),
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert_channel_healthy(&harness, ep, "superseded held Resubmit(membership_revoked)");
+
+        let ep = harness.sync_runtime.epoch(&channel_id);
+        let (_tx, rx) = mpsc::channel();
+        let _ = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c57-sup-life".to_owned(),
+                kind: DeferredKind::LifecycleAction {
+                    profile: "p-c57".to_owned(),
+                    profile_id: profile_id.clone(),
+                    channel_id: channel_id.clone(),
+                    channel: "remote-c57".to_owned(),
+                    action: "archive".to_owned(),
+                    operation_id: Uuid::new_v4().to_string(),
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, 1),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::LifecycleAction(json!({"generation": 4})),
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert_channel_healthy(&harness, ep, "superseded LifecycleAction(archive)");
+
+        // 5. Superseded PendingUpload::handle_report_with_superseded must NOT
+        //    demote remote_self or set membership_revoked/archived flags.
+        let op_sup_up = Uuid::new_v4().to_string();
+        let msg_sup_up = Uuid::new_v4().to_string();
+        insert_outbox(&mut harness.journal, 106, &op_sup_up, &msg_sup_up, 3, 1);
+        let mut upload = PendingUpload {
+            profile_id: profile_id.clone(),
+            channel_id: channel_id.clone(),
+            remote_channel_id: remote_channel_id.clone(),
+            agent_id: agent_a.clone(),
+            operation_id: op_sup_up,
+            message_id: msg_sup_up,
+            generation: 3,
+            entries: Vec::new(),
+            current: 0,
+            phase: UploadPhase::Publish,
+            receiver: None,
+            chunk_receiver: None,
+            next_attempt: Instant::now(),
+            attempts: 0,
+            publish_resets: 0,
+            revocation_epoch: 0,
+            sign_in_lost: None,
+            membership_revoked: false,
+            archived: false,
+            end: UploadEnd::Settled,
+        };
+        assert!(upload.handle_report_with_superseded(
+            &mut harness.journal,
+            &harness.sync_runtime,
+            &harness.files,
+            &harness.spool_dir,
+            1,
+            true,
+            WorkerReport {
+                outcome: WorkerOutcome::Failed(WorkerFailure::Remote(crate::workers::Refusal {
+                    code: "channel_not_open".to_owned(),
+                    details: None,
+                })),
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            },
+        ));
+        assert!(!upload.archived);
+        assert!(!upload.membership_revoked);
+        assert_channel_healthy(&harness, ep, "superseded PendingUpload(channel_not_open)");
+
+        // 6. Non-superseded LifecycleAction archive(gen 2 on gen 3) is suppressed;
+        //    archive(gen 4) applies and bumps epoch; delayed restore(gen 3 on gen 4)
+        //    is suppressed without clearing archived.
+        let ep = harness.sync_runtime.epoch(&channel_id);
+        let (_tx, rx) = mpsc::channel();
+        let _ = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c57-old-arch".to_owned(),
+                kind: DeferredKind::LifecycleAction {
+                    profile: "p-c57".to_owned(),
+                    profile_id: profile_id.clone(),
+                    channel_id: channel_id.clone(),
+                    channel: "remote-c57".to_owned(),
+                    action: "archive".to_owned(),
+                    operation_id: Uuid::new_v4().to_string(),
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, current_sign_in),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::LifecycleAction(json!({"generation": 2})),
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        assert_channel_healthy(&harness, ep, "older-gen LifecycleAction(archive gen 2)");
+
+        let (_tx, rx) = mpsc::channel();
+        let _ = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c57-gen4-arch".to_owned(),
+                kind: DeferredKind::LifecycleAction {
+                    profile: "p-c57".to_owned(),
+                    profile_id: profile_id.clone(),
+                    channel_id: channel_id.clone(),
+                    channel: "remote-c57".to_owned(),
+                    action: "archive".to_owned(),
+                    operation_id: Uuid::new_v4().to_string(),
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, current_sign_in),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::LifecycleAction(json!({"generation": 4})),
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        let ep4 = harness.sync_runtime.epoch(&channel_id);
+        assert!(ep4 > ep);
+        let (_tx, rx) = mpsc::channel();
+        let _ = resolve_deferred(
+            DeferredRemote {
+                request_id: "req-c57-old-restore".to_owned(),
+                kind: DeferredKind::LifecycleAction {
+                    profile: "p-c57".to_owned(),
+                    profile_id: profile_id.clone(),
+                    channel_id: channel_id.clone(),
+                    channel: "remote-c57".to_owned(),
+                    action: "restore".to_owned(),
+                    operation_id: Uuid::new_v4().to_string(),
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, current_sign_in),
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::LifecycleAction(json!({"generation": 3})),
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            },
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            harness.store.as_ref(),
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &harness.files,
+            false,
+            None,
+        );
+        let obs4: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(obs4, "archived");
+        assert_eq!(harness.sync_runtime.epoch(&channel_id), ep4);
     }
 }

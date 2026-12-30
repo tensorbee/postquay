@@ -2655,10 +2655,13 @@ pub fn ingest_snapshot(
     if !page.has_more {
         if page.phase != "archived" {
             // A channel restored while this device was offline: the snapshot
-            // proves it reopened only when its generation strictly exceeds the
+            // proves it reopened when its generation strictly exceeds the
             // local generation (both archive and restore increment generation on
-            // the server), so a stale pre-archive snapshot at the same
-            // generation can never erase `observed_state = 'archived'`
+            // the server) OR when `quarantine_regression` lowered the local
+            // generation to a pre-archive server backup and recorded
+            // `last_error = 'server_regression'` (SC57-001). A stale
+            // pre-archive snapshot at the same generation (`last_error` not
+            // `'server_regression'`) can never erase `observed_state = 'archived'`
             // (F-040, LC56-002 / LC56D-001).
             restored_stopped = transaction
                 .execute(
@@ -2678,7 +2681,9 @@ pub fn ingest_snapshot(
                              ELSE NULL
                          END,
                          updated_at = ?2
-                     WHERE channel_id = ?1 AND observed_state = 'archived' AND generation < ?3",
+                     WHERE channel_id = ?1
+                       AND observed_state = 'archived'
+                       AND (generation < ?3 OR COALESCE(last_error, '') = 'server_regression')",
                     params![channel_id, now_text(), page.generation],
                 )
                 .map_err(|_| journal_error())?;
@@ -8080,5 +8085,101 @@ mod tests {
             )
             .unwrap();
         assert_eq!(observed_next_gen, "stopped");
+    }
+
+    #[test]
+    fn cycle57_ingest_snapshot_clears_archived_after_backup_restore_regression() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path().join("journal.db")).unwrap();
+        let ch = remote_channel(journal.connection_mut(), 2);
+        let rch: String = journal
+            .connection()
+            .query_row(
+                "SELECT remote_channel_id FROM channels WHERE channel_id = ?1",
+                params![&ch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        ensure_cursor(journal.connection(), &ch, DEVICE, 6).unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'running', observed_state = 'archived',
+                 last_error = NULL WHERE channel_id = ?1",
+                params![&ch],
+            )
+            .unwrap();
+
+        // Simulate a server backup restore to pre-archive generation 1 / head 5:
+        // quarantine_regression lowers channels.generation to 1 and stamps
+        // last_error = 'server_regression' while keeping observed_state = 'archived'.
+        crate::sync_quarantine::quarantine_regression(
+            journal.connection_mut(),
+            &ch,
+            DEVICE,
+            5,
+            1,
+            crate::sync_quarantine::GENERATION_REGRESSION,
+        )
+        .unwrap();
+
+        let (gen_after_q, obs_after_q, err_after_q): (i64, String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT generation, observed_state, last_error FROM channels WHERE channel_id = ?1",
+                params![&ch],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(gen_after_q, 1);
+        assert_eq!(obs_after_q, "archived");
+        assert_eq!(err_after_q.as_deref(), Some("server_regression"));
+
+        // Post-regression snapshot arrives open at generation 1 (matching
+        // lowered channels.generation == 1). It must clear observed_state to
+        // 'stopped', clear last_error, and set drain_pending = 1.
+        let post_reg_page = SnapshotPage {
+            channel_id: rch,
+            phase: "open".to_owned(),
+            generation: 1,
+            snapshot_head: 5,
+            visible_from_seq: 1,
+            messages: Vec::new(),
+            next_after_seq: 5,
+            has_more: false,
+            retention_revision: 0,
+            own_agents: None,
+        };
+        ingest_snapshot(journal.connection_mut(), &ch, DEVICE, &post_reg_page, false).unwrap();
+
+        let (desired, observed, last_error): (String, String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, observed_state, last_error FROM channels WHERE channel_id = ?1",
+                params![&ch],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(desired, "stopped");
+        assert_eq!(
+            observed, "stopped",
+            "post-regression open snapshot must unstick observed_state='archived'"
+        );
+        assert_eq!(
+            last_error, None,
+            "post-regression open snapshot must clear server_regression last_error"
+        );
+        let drain_pending: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT drain_pending FROM sync_cursors WHERE channel_id = ?1 AND device_id = ?2",
+                params![&ch, DEVICE],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            drain_pending, 1,
+            "was_running channel cleared from archived by post-regression snapshot must set drain_pending=1"
+        );
     }
 }

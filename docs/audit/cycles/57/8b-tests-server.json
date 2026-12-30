@@ -1,0 +1,213 @@
+{
+  "summary": "Round 57 independent read-only audit of pass 8b-tests-server at commit 7e3b012 (/tmp/pq-audit/neon) completed full line-by-line review of all 41 test and test-support files in scope (16 tests/server*.rs suites, 5 tests/exit_*.rs suites, 6 standalone integration suites, 8 tests/support/ modules, and 6 web/src/**/*.test.* Vitest suites) plus cross-checks against src/server/migrate.rs and src/server/schema/031_claims_and_effects_indexes.sql. All Cycle 56 schema-31 test updates (ARCH56-001/ARCH56-002 parity across tests/support/server.rs, tests/server.rs, tests/backup.rs, tests/server_leave.rs, tests/server_lifecycle.rs, and tests/server_transfers.rs) and every prior fix in this area (TESTA22 through TESTA50, including fixed-pending-review and earlier verified items) were verified directly against the code. Zero proven defects were found.",
+  "findings": [],
+  "strengths": [
+    "All 10 server schema-version assertions across tests/support/server.rs, tests/server.rs, tests/backup.rs, tests/server_leave.rs, tests/server_lifecycle.rs, and tests/server_transfers.rs match src/server/migrate.rs (SCHEMA_VERSION = 31), and tests/backup.rs cleanly drops claims and claim_effects (auto-dropping all six schema-31 partial indexes) before testing forward migration from schema 6 to 31.",
+    "Consistent SQLite concurrency hygiene: every live database handle across server, exit, web, sync, backup, purge, retention, and operational-drill suites uses support::server::open_db or an explicit 5-second busy_timeout, and seed_escaped_message in tests/server_sync.rs uses TransactionBehavior::Immediate (TESTA39-001, TESTA40-001, TESTA42-002).",
+    "Zero free_port() TOCTOU races across the assigned scope: all servers bind 127.0.0.1:0, DroppingProxy binds port 0 directly or accepts an already-bound TcpListener via from_listener, and origin pinning writes checked server.toml/server_settings with a 5-second busy_timeout (TESTA36-03, TESTA38-001, TESTB37-003).",
+    "Robust RAII resource, process, and permission teardown: SpawnGuard/StartGuard/ChildGuard, ServiceGuard/SessionChild, StepGuard, StopChild (ordered after setup_dir), UploadLauncher (unconditional kill(-pgid, SIGKILL) and BrokenPipe tolerance), UnlockOnDrop (ordered after TestServer in tests/server_purge.rs), and TempHome/Node drop guards across tests/exit_s07..11.rs, tests/purge_job.rs, and tests/sync.rs prevent leaked daemons, orphan subprocesses, locked directories, and scratch-dir leaks on both pass and panic paths.",
+    "Strong deterministic concurrency and fault-injection oracles: all two-thread server race tests synchronize on Barrier::new(2) (TESTA40-004), exit_s11.rs uses SIGSTOP/ResumeOnDrop and a gated --version wrapper with KillChildOnDrop for Kill Points 1 and 2 (TESTA36-02, TESTA37-01, TESTA38-002), and server_stream.rs fails fast on unexpected text frames during close waits (TESTA22-03).",
+    "Independent, contract-faithful web Vitest coverage in web/src/pages/pages.test.tsx resets URL/mocks/globals cleanly in afterEach, enforces a shared fetch guard rejecting NaN/undefined query parameters, and exercises real API shapes and bidi-stripping across all pages and Frame (TESTA35-02, TESTA36-04, TESTA48-001, TESTA49-001)."
+  ],
+  "coverage": [
+    {
+      "module": "tests/support/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-11; confirmed exact 8-module support inventory (agent, host, leak, proxy, scratch, server, skip)."
+    },
+    {
+      "module": "tests/support/server.rs",
+      "depth": "full",
+      "note": "Read lines 1-560. Verified Cycle 56 schema-31 readiness assertion at line 255 (schema_version == Some(31)), SpawnGuard (lines 206-218, TESTA41-002), open_db with 5s busy_timeout (lines 527-534, TESTA39-001), and pin_origin/pin_origin_as with 5s busy_timeout and checked writes (lines 114-147, TESTA38-001, TESTB37-003)."
+    },
+    {
+      "module": "tests/support/agent.rs",
+      "depth": "full",
+      "note": "Read lines 1-273. Verified ServiceGuard and SessionChild Drop teardown plus wait_exit reaping (TESTA41-001)."
+    },
+    {
+      "module": "tests/support/proxy.rs",
+      "depth": "full",
+      "note": "Read lines 1-443. Verified DroppingProxy::start binds port 0 atomically via from_listener (lines 51-90, TESTA36-03) and drops exact requested HTTP responses without free_port races."
+    },
+    {
+      "module": "tests/support/host.rs",
+      "depth": "full",
+      "note": "Read lines 1-216. Verified StepGuard cleanup and BrokenPipe tolerance on child stdin writes (TESTA41-003)."
+    },
+    {
+      "module": "tests/support/leak.rs",
+      "depth": "full",
+      "note": "Read lines 1-14. Verified secret scan inspects both main SQLite DB file and -wal sidecar (TESTB22-001)."
+    },
+    {
+      "module": "tests/support/skip.rs",
+      "depth": "full",
+      "note": "Read lines 1-15. Verified POSTQUAY_REQUIRE_SECRET_SERVICE fail-closed guard (TESTB22-002)."
+    },
+    {
+      "module": "tests/support/scratch.rs",
+      "depth": "full",
+      "note": "Read lines 1-30. Verified thread-local MADE cleanup semantics; confirmed all single-test suites in scope use explicit RAII TempHome/TempDir guards rather than relying on main-thread thread-local Drop."
+    },
+    {
+      "module": "tests/server.rs",
+      "depth": "full",
+      "note": "Read lines 1-954. Verified Cycle 56 schema-31 readiness assertions at lines 110 and 476, StartGuard (TESTA41-002), 5s busy_timeout on journal_mode/user_version (TESTA40-001), and ChildGuard + wait_timeout in a_signal_right_after_the_ready_line_still_exits_cleanly (TESTA40-002)."
+    },
+    {
+      "module": "tests/server_claims.rs",
+      "depth": "full",
+      "note": "Read lines 1-1034. Verified Barrier::new(2) race synchronization, open_db 5s busy_timeout, fencing/expiry/effect-promotion assertions."
+    },
+    {
+      "module": "tests/server_coordination.rs",
+      "depth": "full",
+      "note": "Read lines 1-1123. Verified Barrier::new(2) race test, open_db usage, and role/policy/lease/receipt contract assertions."
+    },
+    {
+      "module": "tests/server_leave.rs",
+      "depth": "full",
+      "note": "Read lines 1-1736. Verified Cycle 56 schema-31 user_version assertion at line 1592, Barrier::new(2) in two_simultaneous_leaves_commit_once, cycle50_leave_preview_route_uses_wal_reader_while_writer_locked (ARCH50-003), and open_db usage."
+    },
+    {
+      "module": "tests/server_lifecycle.rs",
+      "depth": "full",
+      "note": "Read lines 1-1807. Verified Cycle 56 schema-31 user_version assertion at line 1775, role-downgrade archive/restore refusal (TESTA34-03), and open_db usage."
+    },
+    {
+      "module": "tests/server_membership.rs",
+      "depth": "full",
+      "note": "Read lines 1-986. Verified three Barrier::new(2) race blocks at lines 560, 616, and 672 (TESTA40-004), secret DB/WAL/log scan (TESTA25-02), and open_db usage."
+    },
+    {
+      "module": "tests/server_messages.rs",
+      "depth": "full",
+      "note": "Read lines 1-1686. Verified member_before.len() == 1 and admin_before.len() == 1 assertions at lines 942-952 (TESTA36-05), DroppingProxy::from_listener without free_port (TESTA36-03), and open_db usage."
+    },
+    {
+      "module": "tests/server_purge.rs",
+      "depth": "full",
+      "note": "Read lines 1-2108. Verified 5s busy_timeout on all DB helpers (TESTA40-001), UnlockOnDrop declared after server for 0o500 permission recovery (lines 1559-1645, TESTA40-003), legal hold/second approver/role-downgrade/proof checks (TESTA27-02, TESTA32-01, TESTA34-02, TESTA34-03), override FK-cycle purge and backup-restore reconciliation, and Barrier::new(2) in restore_and_purge_cannot_both_win."
+    },
+    {
+      "module": "tests/server_retention.rs",
+      "depth": "full",
+      "note": "Read lines 1-736. Verified open_db usage, retention/retirement assertions, and browser exclusion check (4SS25-001)."
+    },
+    {
+      "module": "tests/server_stream.rs",
+      "depth": "full",
+      "note": "Read lines 1-494. Verified close_code/wait_for_close fail fast on unexpected text frames (TESTA22-03) and WebSocket auth/chunked-ready/reauth coverage."
+    },
+    {
+      "module": "tests/server_sync.rs",
+      "depth": "full",
+      "note": "Read lines 1-412. Verified seed_escaped_message uses open_db + TransactionBehavior::Immediate (TESTA42-002) and duplicate-event check precedes dedup (TESTA22-02)."
+    },
+    {
+      "module": "tests/server_tenancy.rs",
+      "depth": "full",
+      "note": "Read lines 1-770. Verified Barrier::new(2) at line 584 (TESTA40-004), secret DB/WAL/log leak scan after real use (TESTA25-02), and open_db usage."
+    },
+    {
+      "module": "tests/server_transfers.rs",
+      "depth": "full",
+      "note": "Read lines 1-2805. Verified Cycle 56 schema-31 user_version assertion at line 2792, Barrier::new(2) in two_simultaneous_accepts_commit_exactly_once at line 2681 (TESTA40-004), DroppingProxy::start(server.address, 0) at line 1018 (TESTA36-03), open_db 5s busy_timeout throughout (TESTA39-001), and full atomic transfer/override/effect/privacy assertions."
+    },
+    {
+      "module": "tests/server_transitions.rs",
+      "depth": "full",
+      "note": "Read lines 1-1373. Verified open_db usage and proposal/preview/override/approval contract assertions."
+    },
+    {
+      "module": "tests/server_trim.rs",
+      "depth": "full",
+      "note": "Read lines 1-988. Verified set_role('member') refuses cancel_job and trim_request (TESTA34-03) and open_db usage."
+    },
+    {
+      "module": "tests/server_uploads.rs",
+      "depth": "full",
+      "note": "Read lines 1-1672. Verified cross-org file isolation (TESTA22-05), 401 device_revoked check at lines 1199-1206 (TESTA36-06), oversized/EOF chunk non-corruption (3SM38-02), and 5s busy_timeout/open_db usage."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "full",
+      "note": "Read lines 1-1089. Verified TempHome RAII drop guards (TESTA50-001), port-0 bind + checked origin pinning with 5s busy_timeout (TESTA36-03, TESTA38-001, TESTA39-001)."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "full",
+      "note": "Read lines 1-1234. Verified TempHome RAII drop guards (TESTA50-001), 5s busy_timeout, server log inspection (TESTB27-006), and port-0 origin pinning (TESTA36-03, TESTA38-001)."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "full",
+      "note": "Read lines 1-1889. Verified TempHome RAII drop guards (TESTA50-001), 5s busy_timeout, secret sweep across both journals, server DB, and captured output (TESTA33-01), and port-0 origin pinning (TESTA36-03, TESTA38-001)."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read lines 1-577. Verified Drop for Node drops ServiceGuard before agent::cleanup (TESTA50-001), tempfile::TempDir usage, and verify_bundle counts/timestamps/state parity (TESTA37-02)."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read lines 1-851. Verified TempHome with stop_any_service + remove_dir_all, deterministic Kill Point 1 (SIGSTOP + ResumeOnDrop) and Kill Point 2 (gated --version wrapper + KillChildOnDrop checking [ -e '{hit}' ], TESTA36-02, TESTA37-01, TESTA38-002)."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read lines 1-1641. Verified a_member_has_no_rights_of_an_administrator (TESTA34-01), web_approvals_attachments_and_setup_security_surfaces with StopChild declared after setup_dir (TESTA38-003), open_db/5s busy_timeout (TESTA39-001), and password log/DB leak scan (TESTA22-04)."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "full",
+      "note": "Read lines 1-1478. Verified TempHome RAII guard (TESTA50-001), local journal schema 21 check (line 206), DroppingProxy::from_listener (TESTA36-03), and open_db usage (TESTA39-001)."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "Read lines 1-1355. Verified UploadLauncher immediate guard, BrokenPipe tolerance, and unconditional kill(-pgid, SIGKILL) (TESTA42-001), TuiProbe Drop cleanup, local_upload_state/server_upload_state 5s busy_timeout (TESTA40-001), active-transfer samples >= 1 (TESTA24-01), and port-0 origin pinning (TESTA36-03, TESTA38-001)."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "Read lines 1-1390. Verified Cycle 56 schema-31 assertions at lines 421, 515, 892, and 1134, schema-6 downgrade cleanly dropping claims/claim_effects (and all 6 schema-31 partial indexes) at lines 842-844 before forward migration to 31, and backup_target_not_empty tested against intact set first at lines 651-670 (TESTA35-01)."
+    },
+    {
+      "module": "tests/purge_job.rs",
+      "depth": "full",
+      "note": "Read lines 1-517. Verified TempHome RAII guard (TESTA50-001), pin_origin, and open_db 5s busy_timeout (TESTA39-001)."
+    },
+    {
+      "module": "tests/retention_policy.rs",
+      "depth": "full",
+      "note": "Read lines 1-805. Verified open_db usage, policy/preview/receipt/permission assertions, and clean server shutdown."
+    },
+    {
+      "module": "web/src/pages/pages.test.tsx",
+      "depth": "full",
+      "note": "Read lines 1-1542. Verified afterEach URL/mock/global resets (TESTA35-02, TESTA36-04), Lee disabled-account check (TESTA36-01), request/payload assertions (TESTA31-01, TESTA32-02), Frame bidi test (TESTA48-001), and real contract mocks plus shared NaN/undefined query guard at lines 73-75 (TESTA49-001)."
+    },
+    {
+      "module": "web/src/lib/*.test.ts",
+      "depth": "full",
+      "note": "Read all 5 unit test files in full: approvals.test.ts (1-33), clipboard.test.ts (1-17), session.test.ts (1-156), threads.test.ts (1-85), and utils.test.ts (1-15); verified direct behavioral assertions and bidi-stripping edge cases."
+    },
+    {
+      "module": "src/server/migrate.rs & src/server/schema/031_claims_and_effects_indexes.sql",
+      "depth": "partial",
+      "note": "Cross-checked SCHEMA_VERSION = 31 (migrate.rs:14) and all 6 partial indexes in 031_claims_and_effects_indexes.sql (lines 1-30) against all server test schema assertions and tests/backup.rs schema-6 downgrade SQL."
+    }
+  ],
+  "checks_run": [
+    "Static read-only source inspection via read_file across all 41 assigned test/support files, review-context/{baseline,coverage,evidence,findings}.md, review-context/changes.diff, Cargo.toml, web/package.json, scripts/verify.py, src/server/migrate.rs, and src/server/schema/031_claims_and_effects_indexes.sql.",
+    "No build, cargo test, vitest, shell command, or network check was executed (strict read-only sandbox)."
+  ],
+  "limitations": [
+    "Read-only static audit only: cargo test, vitest, clippy, and runtime concurrency/flake stress runs were not executed in this sandbox; runtime pass counts rely on review-context/evidence.md rather than direct execution.",
+    "Windows and macOS runtime test behavior (and CI-only workflows) cannot be verified by static inspection of this Linux snapshot."
+  ],
+  "release_blockers": []
+}

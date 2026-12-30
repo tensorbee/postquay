@@ -1,0 +1,86 @@
+{
+  "summary": "Round 57 independent read-only audit of pass 8c-tests-client at commit 7e3b012 found zero new actionable defects across 47 client Rust integration test suites, client test support helpers, all 6 Python test suites in tests/, all 7 scripts and script tests in scripts/, GitHub Actions workflows (.github/workflows/preview.yml and release.yml), and .gitattributes. Verified the Cycle 56 C56-OPS-001 regression test (tests/self_update.rs::cycle56_self_update_without_yes_recovers_pending_rollback_and_late_crash) end-to-end against src/cli.rs and src/self_update.rs, and re-verified earlier fixes in this area (TEST-01, BUILD-01, TESTB33-001, TESTB35-001, TESTB37-003, TESTB37-004, TESTB37-005, TESTB38-001, TESTB39-001, TESTB40-001, TESTB40-002, TESTB43-001, TESTB46-001, TESTB48-001, TESTB48-002, TESTB49-001, TESTB50-001).",
+  "findings": [],
+  "strengths": [
+    "Cycle 56 regression test tests/self_update.rs::cycle56_self_update_without_yes_recovers_pending_rollback_and_late_crash (lines 2124-2215) exercises both a late-stage PHASE_HEALTH_CHECKED crash and an interrupted rollback against real installed binaries without --yes, while separately asserting that self update --check stays strictly read-only.",
+    "Every client integration test that opens SQLite against a live daemon or server uses busy_timeout (5s via open_db/support::server::open_db, 2s in tests/attachments.rs:719-721, 10s in tests/legacy_cutover.rs:1281), and zero TOCTOU free_port() helpers remain across the client suite.",
+    "Spawned daemons, servers, approved sessions, PTYs, and process groups are consistently protected by Drop guards (ServiceGuard, DaemonGuard, ChildGuard, Guard, TestServer, SessionChild, GroupGuard, WaitsGuard, PollingSession, Pty), with graceful service stop before SIGKILL in tests/wake.rs Harness::drop and concurrent stdout/stderr/master draining in tests/support/terminal.rs.",
+    "Cross-platform and CI supply-chain hygiene is enforced in code: .gitattributes pins *.sh to LF, tests/test_portable.py AST-checks explicit UTF-8 encoding across all tracked Python scripts and tests, scripts/verify.py includes web Vitest and web/dist byte-parity checks, and .github/workflows/release.yml gates on preview.yml with SHA-pinned actions, digest-pinned manylinux containers, pinned Rust 1.98.1, SOURCE_DATE_EPOCH, and monotonic release_seq publication checks.",
+    "Secret and content-free redaction oracles are thoroughly asserted across doctor, sync, queue, wake, legacy cutover/import/adapter, profiles, TUI, and credential-store suites, including scanning SQLite databases and WAL files via tests/support/leak.rs."
+  ],
+  "coverage": [
+    {
+      "module": "tests/self_update.rs",
+      "depth": "full",
+      "note": "Read lines 1-2215. Verified Cycle 56 C56-OPS-001 test cycle56_self_update_without_yes_recovers_pending_rollback_and_late_crash (lines 2124-2215) end-to-end against src/cli.rs:4377-4452 and src/self_update.rs:1891-1907, 2046-2142; also verified TESTB37-004 (deterministic service.lock hold in a_start_that_finishes_an_update_runs_the_new_program, lines 956-1055) and TESTB43-001."
+    },
+    {
+      "module": "tests/support/{agent.rs,host.rs,scratch.rs,terminal.rs,mod.rs,skip.rs,proxy.rs,leak.rs,server.rs}",
+      "depth": "full",
+      "note": "Read all client-used support modules in full. Verified TESTB40-002 concurrent stdout/stderr/PTY master draining in tests/support/terminal.rs:54-119, SessionChild Drop guard in tests/support/agent.rs:199-238, support::server::open_db busy_timeout(5s) in tests/support/server.rs:536-543, DroppingProxy::from_listener in tests/support/proxy.rs:64-99, and explicit CI Secret Service gate in tests/support/skip.rs:8-15."
+    },
+    {
+      "module": "tests/{tui.rs,tui_coordination.rs,tui_lifecycle.rs,tui_retention.rs,tui_wake.rs}",
+      "depth": "full",
+      "note": "Read all five TUI integration test suites in full. Verified TESTB37-005 demo-key check after unacknowledged stand-down receipt (tests/tui_coordination.rs:985-1002), TESTB38-001 settled policy-read wait (tests/tui_retention.rs:536-546 and tests/tui.rs:2127-2135), TempHome RAII cleanup (TESTB46-001/TESTB48-001), PTY Drop guards, and busy_timeout on all live DB opens."
+    },
+    {
+      "module": "tests/{service.rs,session.rs,lifecycle.rs,lifecycle_admin.rs,cli.rs,cli_lifecycle.rs}",
+      "depth": "full",
+      "note": "Read all six service/session/lifecycle/CLI suites in full. Verified TESTB48-002 CleanupDir teardown order in tests/service.rs:1170-1180 and 2224-2235, GroupGuard process-group reaping in tests/lifecycle.rs:986-1035, TempHome guards in tests/session.rs and tests/cli_lifecycle.rs, and explicit cleanup across all passing tests."
+    },
+    {
+      "module": "tests/{wake.rs,claims.rs,coordination.rs,transitions.rs,leave.rs,detach.rs,threads.rs}",
+      "depth": "full",
+      "note": "Read all seven coordination/messaging/wake suites in full. Verified TESTB40-001 graceful service stop before SIGKILL in tests/wake.rs:341-361, zero free_port() helpers (TESTB37-003), Drop-guarded daemons/sessions, and busy_timeout(5s) via support::server::open_db (TESTB39-001)."
+    },
+    {
+      "module": "tests/{sync.rs,queue.rs,profiles.rs,onboard.rs,auth.rs,attribution.rs,credential_store.rs}",
+      "depth": "full",
+      "note": "Read all seven sync/auth/profile suites in full. Verified ephemeral 127.0.0.1:0 binding and DroppingProxy::from_listener (TESTB37-003), disposable dbus-run-session/gnome-keyring-daemon isolation, secret leak sweeps via support::leak::stored, and busy_timeout(5s) via support::server::open_db (TESTB39-001)."
+    },
+    {
+      "module": "tests/{attachments.rs,doctor.rs,journal_schema.rs,local_trim.rs,trim_job.rs,retention_eligibility.rs,retirement_convergence.rs,restore_regression.rs}",
+      "depth": "full",
+      "note": "Read all eight storage/retention/diagnostics suites in full. Verified busy_timeout on all live DB opens (TESTB39-001), TempHome/explicit directory cleanup (TESTB48-001/TESTB49-001), ServiceGuard/DaemonGuard reaping, and redaction/non-mutation assertions in tests/doctor.rs."
+    },
+    {
+      "module": "tests/{legacy_inventory.rs,legacy_adapter.rs,legacy_import.rs,legacy_cutover.rs}",
+      "depth": "full",
+      "note": "Read all four legacy migration suites in full. Verified share-immutability snapshots, Node Drop teardown ordering (service stop before directory cleanup), busy_timeout(5s/10s) on journal connections, and explicit root cleanup on all tests."
+    },
+    {
+      "module": "tests/{agent_contract.rs,agent_wait.rs,skills.rs,guide.rs,deploy.rs,installer.rs,release.rs,release_reproduction.rs,native_macos.rs}",
+      "depth": "full",
+      "note": "Read all nine contract/packaging/macOS suites in full. Verified TESTB49-001/TESTB50-001 cleanup guards, SessionChild guards in agent_wait.rs, command-surface verification in guide.rs, and macOS-gated assertions in native_macos.rs."
+    },
+    {
+      "module": "tests/{test_portable.py,test_deploy.py,test_installer.py,test_pipe_install.py,test_release.py,test_preview.py}",
+      "depth": "full",
+      "note": "Read all six Python test suites in full. Verified TESTB33-001 AST encoding check in tests/test_portable.py:11-44, TESTB35-001 POSIX guards and LF gitattributes check in tests/test_deploy.py:69-94, and release workflow publication/idempotency tests in tests/test_release.py:39-118."
+    },
+    {
+      "module": "scripts/{verify.py,release.py,host_pilot.py,test_host_pilot.py,sync_agent_skills.py,test_sync_agent_skills.py,sprint_workflow.py,test_sprint_workflow.py}",
+      "depth": "full",
+      "note": "Read all scripts and script tests in full. Verified TEST-01 web test and web/dist byte-parity check in scripts/verify.py:12-34, 66; explicit UTF-8 encoding across all scripts (TESTB33-001); and reproducible archive/signing/rotation checks in scripts/release.py."
+    },
+    {
+      "module": ".github/workflows/{preview.yml,release.yml} and .gitattributes",
+      "depth": "full",
+      "note": "Read both workflows and .gitattributes in full. Verified BUILD-01: release.yml calls preview.yml (lines 15-16), pins all actions by commit SHA, pins manylinux images by digest (lines 25-29), pins RUST_VERSION 1.98.1, sets SOURCE_DATE_EPOCH (lines 55-58), and enforces monotonic release_seq and immutable published releases (lines 163-195). Verified TESTB35-001 *.sh text eol=lf in .gitattributes:5."
+    },
+    {
+      "module": "src/{cli.rs,self_update.rs} (Cycle 56 oracle cross-check)",
+      "depth": "partial",
+      "note": "Read src/cli.rs:4330-4452 and src/self_update.rs:1-3400 to cross-verify Cycle 56 C56-OPS-001 production behavior against tests/self_update.rs::cycle56_self_update_without_yes_recovers_pending_rollback_and_late_crash."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code audit of commit 7e3b012 in /tmp/pq-audit/neon across all assigned 8c-tests-client files (no builds, tests, git commands, or network calls executed per read-only sandbox rules)."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: cargo test, scripts/verify.py, Python unittest, and CI workflows were not executed during this audit pass.",
+    "Platform-specific and CI-only verifications (Windows python-reference / TESTB33-001 / TESTB35-001, macOS arm64/Intel native_macos.rs, and GitHub Actions release.yml execution) were verified statically from source only and remain unexecuted on those target platforms."
+  ],
+  "release_blockers": []
+}
