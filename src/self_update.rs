@@ -1981,26 +1981,36 @@ pub fn recover_pending_before_start(state: &Path) -> Result<Option<String>, Erro
     let Some(root) = managed_install_root() else {
         return Ok(None);
     };
-    let lock = match acquire_update_lock(&root) {
+    recover_pending_before_start_at(&root, state)
+}
+
+fn recover_pending_before_start_at(root: &Path, state: &Path) -> Result<Option<String>, ErrorBody> {
+    let lock = match acquire_update_lock(root) {
         Ok(lock) => lock,
         // An active updater owns the restart journal and will commit or roll
         // back itself. The daemon it starts must not fight that lock.
         Err(error) if error.code == "update_in_progress" => return Ok(None),
         Err(error) => return Err(error),
     };
-    // The update paused a running service while it worked. Here that service is
-    // the one that starts, so the pause ends with the update, however it ended.
-    let pause_is_ours = holds_a_pause(&root)?;
-    // Before the update is marked as finished: after that nothing tells any more
-    // whose pause it was. Nothing is sent until this start is through.
-    if pause_is_ours {
+    // The update paused a running service while it worked. Only clear that
+    // pause once recovery actually leaves pending.json in a terminal state so
+    // a failed recovery never lets a subsequent update/rollback spawn an
+    // unverified target binary unpaused (C42-OPS-001).
+    let pause_is_ours = holds_a_pause(root)?;
+    let recovered = recover_pending_locked(root, state, false);
+    let unpause = if pause_is_ours && !holds_a_pause(root).unwrap_or(true) {
         crate::lifecycle::Lifecycle::load(state)
             .and_then(|mut lifecycle| lifecycle.set_paused(false))
-            .map_err(|_| write_failed())?;
-    }
-    let recovered = recover_pending_locked(&root, state, false);
+            .map_err(|_| write_failed())
+    } else {
+        Ok(())
+    };
     drop(lock);
-    recovered
+    match (recovered, unpause) {
+        (Ok(summary), Ok(())) => Ok(summary),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), _) => Err(error),
+    }
 }
 
 /// True while an unfinished update answers for the pause of a service that was
@@ -2181,6 +2191,11 @@ fn finish_rollback(
                 state.previous_schema_max,
             )?;
             if spawn_service && (prior == "running" || prior == "paused") {
+                if prior == "running" {
+                    crate::lifecycle::Lifecycle::load(state_dir)
+                        .and_then(|mut lifecycle| lifecycle.set_paused(true))
+                        .map_err(|_| write_failed())?;
+                }
                 spawn_daemon(&root.join("current").join(BIN_NAME))?;
                 wait_service_running()?;
             }
@@ -2316,7 +2331,9 @@ fn record_rollback(
     next.current_protocol_major = state.previous_protocol_major;
     // Rollback never lowers the replay floor.
     next.last_release_seq = state.last_release_seq;
-    next.journal_fingerprint = Some(journal_fingerprint(state_dir).unwrap_or_default());
+    next.journal_fingerprint = journal_fingerprint(state_dir)
+        .ok()
+        .filter(|value| !value.is_empty());
     next.last_service_state = prior_state.to_owned();
     next.last_outcome = "rolled_back".to_owned();
     record_release(root, &next)?;
@@ -2768,6 +2785,11 @@ fn finish_replacement(
         run_version(&binary)?;
         check_schema(state_dir, manifest)?;
         if spawn_service && (prior == "running" || prior == "paused") {
+            if prior == "running" {
+                crate::lifecycle::Lifecycle::load(state_dir)
+                    .and_then(|mut lifecycle| lifecycle.set_paused(true))
+                    .map_err(|_| write_failed())?;
+            }
             spawn_daemon(&binary)?;
             pending.phase = PHASE_SERVICE_STARTED.to_owned();
             pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
@@ -2848,11 +2870,17 @@ fn finish_replacement(
     )?);
     write_pending(root, pending)?;
 
-    // What was written while the update was open counts as well.
+    // What was written while the update was open counts as well. Never store
+    // `Some("")` for an unknown or unreadable fingerprint (C42-OPS-002).
     let fingerprint = match &pending.new_journal {
-        Some(before) if !resumed => before.clone(),
-        before if resumed && pending.snapshot_id.is_some() => before.clone().unwrap_or_default(),
-        _ => journal_fingerprint(state_dir).unwrap_or_default(),
+        Some(before) if !resumed && !before.is_empty() => Some(before.clone()),
+        Some(before) if resumed && pending.snapshot_id.is_some() && !before.is_empty() => {
+            Some(before.clone())
+        }
+        None if resumed && pending.snapshot_id.is_some() => None,
+        _ => journal_fingerprint(state_dir)
+            .ok()
+            .filter(|value| !value.is_empty()),
     };
     let compiled =
         run_version_output(&binary).unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
@@ -2876,7 +2904,7 @@ fn finish_replacement(
             .trust_rotation_seq
             .unwrap_or(state.trust_rotation_seq),
         snapshot_id: pending.snapshot_id.clone(),
-        journal_fingerprint: Some(fingerprint),
+        journal_fingerprint: fingerprint,
         last_service_state: prior.clone(),
         last_outcome: "committed".to_owned(),
     };
@@ -2998,7 +3026,7 @@ pub fn rollback_preview() -> Result<RollbackPreview, ErrorBody> {
     }
     let schema = journal_schema(&state_dir)?;
     let (queued, held) = journal_counts(&state_dir)?;
-    let fingerprint = journal_fingerprint(&state_dir).unwrap_or_default();
+    let fingerprint = journal_fingerprint(&state_dir)?;
     let newer_writes = has_newer_writes(&state, schema, &fingerprint);
     Ok(RollbackPreview {
         current_version: state.current_version,
@@ -3016,7 +3044,11 @@ pub fn rollback_preview() -> Result<RollbackPreview, ErrorBody> {
 /// does not know what was written before that.
 fn has_newer_writes(state: &UpdateState, schema: i64, fingerprint: &str) -> bool {
     let restores = !(state.previous_schema_min..=state.previous_schema_max).contains(&schema);
+    if fingerprint.is_empty() {
+        return true;
+    }
     match state.journal_fingerprint.as_deref() {
+        Some("") => true,
         Some(recorded) => recorded != fingerprint,
         None => restores,
     }
@@ -3087,7 +3119,7 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
 
     let schema = journal_schema(&state_dir)?;
     let (queued, held) = journal_counts(&state_dir)?;
-    let fingerprint = journal_fingerprint(&state_dir).unwrap_or_default();
+    let fingerprint = journal_fingerprint(&state_dir)?;
     let newer_writes = has_newer_writes(&state, schema, &fingerprint);
     let would_lose_writes = || {
         ErrorBody::rollback_would_lose_writes().with_details(json!({
@@ -3146,7 +3178,9 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
             lock_held = stop_for_rollback(&state_dir, &prior_state)?;
             // The service could still take messages after the first look. Now it is
             // gone and cannot come back, so this one counts.
-            let restored = if journal_fingerprint(&state_dir).unwrap_or_default() == fingerprint {
+            let restored = if journal_fingerprint(&state_dir)
+                .is_ok_and(|now| !now.is_empty() && now == fingerprint)
+            {
                 restore_snapshot(&state_dir, snapshot_id)
             } else {
                 Err(would_lose_writes())
@@ -3244,7 +3278,9 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
             record_rollback(&root, &state_dir, &record, &state, &previous, &prior_state)?;
         // Once more, now that the service wrote to the journal, and before any
         // message is accepted.
-        next.journal_fingerprint = Some(journal_fingerprint(&state_dir).unwrap_or_default());
+        next.journal_fingerprint = journal_fingerprint(&state_dir)
+            .ok()
+            .filter(|value| !value.is_empty());
         if prior_state == "running" {
             let _ = service::resume();
         }
@@ -4059,7 +4095,7 @@ pub fn journal_fingerprint(state_dir: &Path) -> Result<String, ErrorBody> {
     let _ = connection.busy_timeout(Duration::from_secs(5));
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap_or(0);
+        .map_err(|_| invalid_record())?;
     hasher.update(format!("user_version={version};").as_bytes());
     let mut tables = connection
         .prepare(
@@ -4077,14 +4113,14 @@ pub fn journal_fingerprint(state_dir: &Path) -> Result<String, ErrorBody> {
             .query_row(&format!("SELECT COUNT(*) FROM {quoted}"), [], |row| {
                 row.get(0)
             })
-            .unwrap_or(0);
+            .map_err(|_| invalid_record())?;
         let max_rowid: i64 = connection
             .query_row(
                 &format!("SELECT COALESCE(MAX(rowid), 0) FROM {quoted}"),
                 [],
                 |row| row.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|_| invalid_record())?;
         let has_updated: bool = connection
             .prepare(&format!("PRAGMA table_info({quoted})"))
             .map_err(|_| invalid_record())?
@@ -4101,7 +4137,7 @@ pub fn journal_fingerprint(state_dir: &Path) -> Result<String, ErrorBody> {
                     [],
                     |row| row.get(0),
                 )
-                .unwrap_or_default()
+                .map_err(|_| invalid_record())?
         } else {
             String::new()
         };
@@ -5283,12 +5319,12 @@ mod tests {
             current_seq: 2,
             last_release_seq: 2,
             current_schema_min: 1,
-            current_schema_max: 20,
+            current_schema_max: 21,
             current_protocol_major: 1,
             previous_version: Some("0.1.0".to_owned()),
             previous_seq: 1,
             previous_schema_min: 1,
-            previous_schema_max: 20,
+            previous_schema_max: 21,
             previous_protocol_major: 1,
             previous_archive_sha256: Some(digest_010.clone()),
             snapshot_id: None,
@@ -5468,7 +5504,7 @@ mod tests {
         let bin_010 = root.join("releases/0.1.0").join(BIN_NAME);
         let bin_011 = root.join("releases/0.1.1").join(BIN_NAME);
         let script_010 = "#!/bin/sh\necho postquay 0.1.0\n";
-        let script_011 = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo postquay 0.1.1; exit 0; fi\nprintf '{\"ok\":true,\"data\":{\"ok\":true,\"protocol_major\":1,\"schema_version\":20,\"checks\":[{\"name\":\"journal\",\"status\":\"ok\"}]}}\\n'\n";
+        let script_011 = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo postquay 0.1.1; exit 0; fi\nprintf '{\"ok\":true,\"data\":{\"ok\":true,\"protocol_major\":1,\"schema_version\":21,\"checks\":[{\"name\":\"journal\",\"status\":\"ok\"}]}}\\n'\n";
         fs::write(&bin_010, script_010).unwrap();
         fs::write(&bin_011, script_011).unwrap();
         fs::set_permissions(&bin_010, fs::Permissions::from_mode(0o755)).unwrap();
@@ -5508,12 +5544,12 @@ mod tests {
             current_version: "0.1.1".to_owned(),
             current_seq: 2,
             current_schema_min: 1,
-            current_schema_max: 20,
+            current_schema_max: 21,
             current_protocol_major: 1,
             previous_version: Some("0.1.0".to_owned()),
             previous_seq: 1,
             previous_schema_min: 1,
-            previous_schema_max: 20,
+            previous_schema_max: 21,
             previous_protocol_major: 1,
             previous_archive_sha256: Some(digest_010),
             trust_rotation_seq: 0,
@@ -5538,7 +5574,7 @@ mod tests {
             expires_at: "2030-01-01T00:00:00Z".to_owned(),
             key_id: "test-key".to_owned(),
             local_schema_min: 1,
-            local_schema_max: 20,
+            local_schema_max: 21,
             protocol_major: 1,
             notes: String::new(),
         };
@@ -5550,7 +5586,7 @@ mod tests {
             archive_sha256: "0".repeat(64),
             archive_size: 1,
             local_schema_min: 1,
-            local_schema_max: 20,
+            local_schema_max: 21,
             protocol_major: 1,
             snapshot_id: None,
             from_limits: None,
@@ -5587,5 +5623,153 @@ mod tests {
             Some("0.1.0"),
             "recovered install.json must preserve previous_release 0.1.0, not overwrite with 0.1.1"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cycle42_self_update_regressions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. C42-OPS-001: recover_pending_before_start_at must NOT clear
+        //    lifecycle.json paused=true when recovery fails leaving pending.json
+        //    open, and MUST clear it once recovery reaches a terminal phase.
+        {
+            let dir = tempfile::tempdir().expect("dir");
+            let root = dir.path().join("install");
+            let state_dir = dir.path().join("state");
+            fs::create_dir_all(root.join("releases/0.1.0")).unwrap();
+            fs::create_dir_all(root.join("releases/0.1.1")).unwrap();
+            fs::create_dir_all(root.join(UPDATE_DIR)).unwrap();
+            fs::create_dir_all(&state_dir).unwrap();
+            let bin_010 = root.join("releases/0.1.0").join(BIN_NAME);
+            let bin_011 = root.join("releases/0.1.1").join(BIN_NAME);
+            fs::write(&bin_010, "#!/bin/sh\necho postquay 0.1.0\n").unwrap();
+            fs::write(&bin_011, "#!/bin/sh\necho postquay 0.1.1\n").unwrap();
+            fs::set_permissions(&bin_010, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&bin_011, fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("releases/0.1.1", root.join("current")).unwrap();
+            let mut lifecycle = crate::lifecycle::Lifecycle::load(&state_dir).unwrap();
+            lifecycle.set_paused(true).unwrap();
+
+            // Write an open PHASE_ROLLBACK_ABORTING pending record while
+            // install.json is missing so abort_rollback fails leaving
+            // pending.json open.
+            let pending = PendingUpdate {
+                phase: PHASE_ROLLBACK_ABORTING.to_owned(),
+                from_version: "0.1.0".to_owned(),
+                to_version: "0.1.1".to_owned(),
+                target: env!("POSTQUAY_TARGET").to_owned(),
+                archive_sha256: "0".repeat(64),
+                archive_size: 1,
+                local_schema_min: 1,
+                local_schema_max: 21,
+                protocol_major: 1,
+                snapshot_id: None,
+                from_limits: None,
+                prior_service_state: "running".to_owned(),
+                prior_channel_states: Vec::new(),
+                staging: None,
+                trust_rotation_seq: Some(0),
+                new_journal: None,
+                started_at: "2026-01-01T00:00:00Z".to_owned(),
+                updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            };
+            write_pending(&root, &pending).unwrap();
+
+            let err = recover_pending_before_start_at(&root, &state_dir)
+                .expect_err("missing install.json must fail recovery");
+            assert_eq!(err.code, "invalid_request");
+            assert!(
+                holds_a_pause(&root).unwrap(),
+                "pending.json must remain open after failed abort_rollback"
+            );
+            assert!(
+                crate::lifecycle::Lifecycle::load(&state_dir)
+                    .unwrap()
+                    .preferences()
+                    .paused,
+                "lifecycle.json must stay paused when recovery fails with pending.json still open"
+            );
+
+            // Now provide install.json and state.json so recovery finishes cleanly.
+            let digest_010 = release::sha256_file(&bin_010).unwrap();
+            let digest_011 = release::sha256_file(&bin_011).unwrap();
+            let install_json = json!({
+                "format_version": 1,
+                "install_root": root,
+                "version": "0.1.0",
+                "release_version": "0.1.0",
+                "release_seq": 1,
+                "previous_release": null,
+                "target": env!("POSTQUAY_TARGET"),
+                "channel": "stable",
+                "install_id": "test-install-c42",
+                "owned_files": [
+                    {"path": format!("releases/0.1.0/{BIN_NAME}"), "sha256": digest_010},
+                    {"path": format!("releases/0.1.1/{BIN_NAME}"), "sha256": digest_011}
+                ],
+                "trust_store": {
+                    "path": root.join("trust/keys.json"),
+                    "expires_at": "2030-01-01T00:00:00Z"
+                }
+            });
+            fs::write(
+                root.join(INSTALL_RECORD),
+                serde_json::to_vec(&install_json).unwrap(),
+            )
+            .unwrap();
+            let mut state = synthetic_state();
+            state.current_version = "0.1.0".to_owned();
+            state.current_seq = 1;
+            state.previous_version = None;
+            write_update_state(&root, &state).unwrap();
+
+            recover_pending_before_start_at(&root, &state_dir)
+                .expect("recovery succeeds once install record is readable");
+            assert!(
+                !holds_a_pause(&root).unwrap(),
+                "pending.json must reach terminal state"
+            );
+            assert!(
+                !crate::lifecycle::Lifecycle::load(&state_dir)
+                    .unwrap()
+                    .preferences()
+                    .paused,
+                "lifecycle.json must be unpaused once recovery finishes"
+            );
+        }
+
+        // 2. C42-OPS-002: empty recorded or observed fingerprint must fail
+        //    closed (never evaluate "" == "" as false), and journal_fingerprint
+        //    must return Err on an unreadable/corrupt journal file rather than
+        //    collapsing SQLite errors to 0/"".
+        {
+            let mut state = synthetic_state();
+            state.journal_fingerprint = Some(String::new());
+            assert!(
+                has_newer_writes(&state, 21, ""),
+                "Some(\"\") compared against \"\" must fail closed"
+            );
+            assert!(
+                has_newer_writes(&state, 20, ""),
+                "empty observed fingerprint must always fail closed"
+            );
+            state.journal_fingerprint = Some("abc".to_owned());
+            assert!(
+                has_newer_writes(&state, 20, ""),
+                "empty observed fingerprint must fail closed against non-empty recorded value"
+            );
+
+            let corrupt_dir = tempfile::tempdir().expect("corrupt dir");
+            fs::write(
+                corrupt_dir.path().join(crate::ipc::JOURNAL_FILE),
+                b"not a valid sqlite database",
+            )
+            .unwrap();
+            assert!(
+                journal_fingerprint(corrupt_dir.path()).is_err(),
+                "corrupt journal must fail journal_fingerprint instead of returning a hash"
+            );
+        }
     }
 }

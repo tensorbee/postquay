@@ -831,6 +831,11 @@ pub(crate) fn parse_rfc3339(value: &str) -> Option<i64> {
     {
         return None;
     }
+    for &idx in &[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18] {
+        if !bytes[idx].is_ascii_digit() {
+            return None;
+        }
+    }
     let year: i64 = value.get(0..4)?.parse().ok()?;
     let month: i64 = value.get(5..7)?.parse().ok()?;
     let day: i64 = value.get(8..10)?.parse().ok()?;
@@ -840,7 +845,7 @@ pub(crate) fn parse_rfc3339(value: &str) -> Option<i64> {
     if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
         return None;
     }
-    if hour > 23 || minute > 59 || second > 59 {
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
@@ -1014,5 +1019,20 @@ mod tests {
         .expect_err("malformed metadata must be refused");
         assert_eq!(error.code, "release_unverified");
         assert!(!error.retryable);
+    }
+
+    #[test]
+    fn cycle42_parse_rfc3339_rejects_signed_and_invalid_dates() {
+        for invalid in [
+            "2026-01-01T-9:-9:-9Z",
+            "2026-+1-+1T+0:+0:+0Z",
+            "2026-01-01T-1:00:00Z",
+            "+026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00+09:00",
+            "2026-02-31T00:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339(invalid), None, "{invalid}");
+        }
+        assert_eq!(parse_rfc3339("2026-01-01T00:00:00Z"), Some(1_767_225_600));
     }
 }

@@ -786,6 +786,12 @@ fn local_preview_inner(
         "SELECT payload FROM held_drafts WHERE channel_id = ?1",
         &mut facts.held_drafts,
     )?;
+    // Unsettled quarantined replies after a server regression also protect
+    // their local context thread until exported or discarded (LC42B-003).
+    collect_parent(
+        "SELECT payload FROM sync_quarantine WHERE channel_id = ?1",
+        &mut facts.held_drafts,
+    )?;
     collect(
         "SELECT message_id FROM message_attachments
          WHERE channel_id = ?1 AND spool_id IS NOT NULL",
@@ -3635,5 +3641,77 @@ mod tests {
             plan.join(" | ").contains("USING INDEX outbox_due"),
             "expected outbox_due index: {plan:?}"
         );
+    }
+
+    #[test]
+    fn cycle42_local_preview_protects_sync_quarantine_reply_parent() {
+        // LC42B-003: a thread referenced by a reply in sync_quarantine must be
+        // excluded from local retention eviction with reason "held_draft".
+        let (journal, ch, agent) = remote_journal();
+        let connection = journal.connection();
+        let root_msg = uuid::Uuid::new_v4().to_string();
+        let res_msg = uuid::Uuid::new_v4().to_string();
+        let ts = "2025-01-01T00:00:00Z";
+        for (seq, mid, parent, kind, req) in [
+            (1i64, &root_msg, None, "question", 1i64),
+            (2i64, &res_msg, Some(root_msg.as_str()), "resolution", 0i64),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, ?2, ?3, 'message_published', ?4, 1, ?5, ?6)",
+                    params![
+                        &ch,
+                        seq,
+                        uuid::Uuid::new_v4().to_string(),
+                        &agent,
+                        ts,
+                        serde_json::json!({"message_id": mid}).to_string()
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                      kind, requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 's', 'synthetic', ?8)",
+                    params![&ch, mid, &root_msg, parent, &agent, kind, req, ts],
+                )
+                .unwrap();
+        }
+        // Control: without sync_quarantine row, thread is eligible.
+        let before = local_preview(connection, &ch, "2026-01-01T00:00:00Z", false).unwrap();
+        assert_eq!(before.eligible_threads, vec![root_msg.clone()]);
+
+        // Insert a sync_quarantine reply referencing root_msg.
+        connection
+            .execute(
+                "INSERT INTO sync_quarantine
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, staged_files, source_state, original_reason,
+                  reason, may_have_arrived, quarantined_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'd', ?5, '[]', 'queued', '',
+                         'server_regression', 0, ?6)",
+                params![
+                    &ch,
+                    &agent,
+                    uuid::Uuid::new_v4().to_string(),
+                    uuid::Uuid::new_v4().to_string(),
+                    serde_json::json!({"kind": "answer", "reply_to": root_msg, "body": "hi"})
+                        .to_string(),
+                    ts,
+                ],
+            )
+            .unwrap();
+        let after = local_preview(connection, &ch, "2026-01-01T00:00:00Z", false).unwrap();
+        assert!(
+            after.eligible_threads.is_empty(),
+            "quarantined reply parent thread must not be eligible: {after:?}"
+        );
+        let reasons: BTreeMap<&str, i64> = after.reasons.into_iter().collect();
+        assert_eq!(reasons.get("held_draft").copied(), Some(1));
     }
 }

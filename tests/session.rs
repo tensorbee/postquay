@@ -280,27 +280,42 @@ struct SessionHandle {
 
 impl SessionHandle {
     fn launch(home: &Path, binding: &str, ttl_seconds: u64) -> Self {
+        struct LaunchGuard(Option<Child>);
+        impl Drop for LaunchGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take()
+                    && child.try_wait().ok().flatten().is_none()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
         let ttl = ttl_seconds.to_string();
-        let mut child = command(
-            home,
-            &[
-                "session",
-                "launch",
-                "--binding",
-                binding,
-                "--ttl",
-                &ttl,
-                "--",
-                "/bin/sh",
-                "-c",
-                &format!("{PRINT_HANDLE}; read line"),
-            ],
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("launch session");
+        let mut guard = LaunchGuard(Some(
+            command(
+                home,
+                &[
+                    "session",
+                    "launch",
+                    "--binding",
+                    binding,
+                    "--ttl",
+                    &ttl,
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    &format!("{PRINT_HANDLE}; read line"),
+                ],
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("launch session"),
+        ));
+        let child = guard.0.as_mut().expect("launched child");
 
         let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
         let mut handle = String::new();
@@ -318,7 +333,7 @@ impl SessionHandle {
         let session_id = value["session_id"].as_str().expect("session ID").to_owned();
 
         Self {
-            child,
+            child: guard.0.take().expect("launched child"),
             capability,
             session_id,
             info,

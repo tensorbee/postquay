@@ -961,19 +961,34 @@ fn inbox_and_wait_options_are_bounded_before_dispatch() {
 
 #[test]
 fn stdin_is_read_only_with_an_explicit_stdin_flag() {
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take()
+                && child.try_wait().ok().flatten().is_none()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
     // claim/renew/release take an optional body. Without --stdin the process
     // must answer without reading the open pipe.
     for operation in ["claim", "renew", "release"] {
         let id = Uuid::new_v4().to_string();
         let home = scratch::dir(format!("pq-cli-{}", Uuid::new_v4()));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
-            .args(["agent", operation, &id, "--json"])
-            .env("POSTQUAY_HOME", &home)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn the postquay binary");
+        let mut guard = ChildGuard(Some(
+            Command::new(env!("CARGO_BIN_EXE_postquay"))
+                .args(["agent", operation, &id, "--json"])
+                .env("POSTQUAY_HOME", &home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn the postquay binary"),
+        ));
+        let child = guard.0.as_mut().expect("child");
         // Keep the write end open: a CLI that reads stdin would block here.
         let _stdin = child.stdin.take().expect("stdin");
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -984,6 +999,7 @@ fn stdin_is_read_only_with_an_explicit_stdin_flag() {
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
+                let _ = child.wait();
                 panic!("{operation} read stdin without --stdin");
             }
             std::thread::sleep(Duration::from_millis(20));

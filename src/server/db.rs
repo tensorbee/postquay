@@ -627,6 +627,9 @@ impl Writer {
             .spawn(move || {
                 let _guard = WriterGuard(Arc::clone(&thread_up), thread_gone);
                 let mut connection = connection;
+                let mut last_data_version: i64 = connection
+                    .pragma_query_value(None, "data_version", |row| row.get(0))
+                    .unwrap_or(0);
                 thread_up.store(true, Ordering::SeqCst);
                 let _ = started_tx.send(());
                 while let Ok(request) = receiver.recv() {
@@ -1214,7 +1217,10 @@ impl Writer {
                                 clock.now(),
                                 &lifecycle,
                                 prepared,
-                                Some(thread_write_epoch.load(Ordering::Acquire)),
+                                Some(crate::server::retention::WriterEpochGuard {
+                                    epoch: &thread_write_epoch,
+                                    last_data_version: &mut last_data_version,
+                                }),
                             );
                             let _ = reply.send(result);
                         }
@@ -1245,7 +1251,10 @@ impl Writer {
                                 &lifecycle,
                                 hints.as_deref(),
                                 prepared,
-                                Some(thread_write_epoch.load(Ordering::Acquire)),
+                                Some(crate::server::retention::WriterEpochGuard {
+                                    epoch: &thread_write_epoch,
+                                    last_data_version: &mut last_data_version,
+                                }),
                             );
                             let _ = reply.send(result);
                         }
@@ -1400,7 +1409,10 @@ impl Writer {
                                 &lifecycle,
                                 hints.as_deref(),
                                 prepared,
-                                Some(thread_write_epoch.load(Ordering::Acquire)),
+                                Some(crate::server::retention::WriterEpochGuard {
+                                    epoch: &thread_write_epoch,
+                                    last_data_version: &mut last_data_version,
+                                }),
                             );
                             let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);

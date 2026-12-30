@@ -1392,12 +1392,21 @@ impl WorkerRegistry {
 
     /// Stop one profile's worker. The current network call, if any, finishes
     /// before the thread exits; the caller never blocks on it. Afterwards the
-    /// old threads leave the stored secret alone, so stop the worker before
-    /// storing or deleting one.
+    /// Stop a profile's worker AND advance `latest_sign_in` so in-flight
+    /// replies from the replaced sign-in can never overwrite the new sign-in,
+    /// unlock, or logout state (LC41D-001).
     pub fn stop(&mut self, profile_id: &str) {
         self.workers.remove(profile_id);
         self.latest_sign_in
             .insert(profile_id.to_owned(), SignIn::next_number());
+    }
+
+    /// Stop the current worker without superseding its sign-in generation, so
+    /// sibling HTTP/upload/hydration replies from the same sign-in (such as an
+    /// authoritative `device_revoked` racing a non-revocation `StreamAuth`)
+    /// remain eligible to escalate the profile to revoked (LC42-003 / LC42D-003).
+    pub fn stop_current(&mut self, profile_id: &str) {
+        self.workers.remove(profile_id);
     }
 
     pub fn stop_all(&mut self) {

@@ -568,7 +568,8 @@ pub fn clear_channel_cache_rows(
         .execute(
             "UPDATE sync_cursors
              SET last_seq = MAX(?2 - 1, 0), snapshot_head = NULL,
-                 snapshot_generation = NULL, state = 'snapshot', last_error = NULL,
+                 snapshot_generation = NULL, state = 'snapshot', drain_pending = 0,
+                 last_error = NULL,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?1",
             params![channel_id, visible_from_seq],

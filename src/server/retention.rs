@@ -900,20 +900,41 @@ impl ChannelStamp {
     }
 }
 
+/// Cross-process + in-process CAS guard for WAL-reader retention preparations
+/// (4SS41-001, 4SS42-001, CLI42-001).
+pub struct WriterEpochGuard<'a> {
+    pub epoch: &'a std::sync::atomic::AtomicU64,
+    pub last_data_version: &'a mut i64,
+}
+
 fn prepared_matches(
     transaction: &Transaction<'_>,
     channel_id: &str,
     now_text: &str,
     writer_epoch: Option<u64>,
-    current_writer_epoch: Option<u64>,
+    writer_guard: Option<WriterEpochGuard<'_>>,
     earliest_expiry: Option<&str>,
     stamp: Option<&ChannelStamp>,
 ) -> Result<bool, AuthError> {
     if earliest_expiry.is_some_and(|exp| now_text >= exp) {
         return Ok(false);
     }
-    if let (Some(prepared_epoch), Some(current_epoch)) = (writer_epoch, current_writer_epoch) {
-        return Ok(prepared_epoch == current_epoch);
+    if let (Some(prepared_epoch), Some(guard)) = (writer_epoch, writer_guard) {
+        // Check SQLite's O(1) cross-process PRAGMA data_version inside
+        // BEGIN IMMEDIATE so live `postquay server remove` / `server key revoke`
+        // commits in another process invalidate stale preparations (4SS42-001 / CLI42-001).
+        let data_version: i64 = transaction
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .map_err(|_| AuthError::Internal)?;
+        let external_changed = data_version != *guard.last_data_version;
+        *guard.last_data_version = data_version;
+        if external_changed {
+            guard
+                .epoch
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            return Ok(false);
+        }
+        return Ok(prepared_epoch == guard.epoch.load(std::sync::atomic::Ordering::Acquire));
     }
     let Some(expected) = stamp else {
         return Ok(false);
@@ -1138,7 +1159,7 @@ pub fn preview_with_prepared(
     now: SystemTime,
     settings: &LifecycleConfig,
     prepared: Option<PreparedPreview>,
-    current_writer_epoch: Option<u64>,
+    writer_guard: Option<WriterEpochGuard<'_>>,
 ) -> Result<Value, AuthError> {
     validate(input)?;
     let now_text = rfc3339_utc(now);
@@ -1176,7 +1197,7 @@ pub fn preview_with_prepared(
                 &channel.channel_id,
                 &now_text,
                 prepared.writer_epoch,
-                current_writer_epoch,
+                writer_guard,
                 prepared.earliest_expiry.as_deref(),
                 prepared.stamp.as_ref(),
             )? {
@@ -1947,7 +1968,7 @@ pub fn trim_request_with_prepared(
     settings: &LifecycleConfig,
     hints: Option<&StreamHub>,
     prepared: Option<PreparedTrim>,
-    current_writer_epoch: Option<u64>,
+    writer_guard: Option<WriterEpochGuard<'_>>,
 ) -> Result<TrimOutcome, AuthError> {
     validate_trim(input)?;
     let now_text = rfc3339_utc(now);
@@ -2020,7 +2041,7 @@ pub fn trim_request_with_prepared(
                 &channel.channel_id,
                 &now_text,
                 prepared.writer_epoch,
-                current_writer_epoch,
+                writer_guard,
                 prepared.earliest_expiry.as_deref(),
                 prepared.stamp.as_ref(),
             )? {
@@ -4880,7 +4901,7 @@ pub fn policy_run_with_prepared(
     settings: &LifecycleConfig,
     hints: Option<&StreamHub>,
     prepared: Option<PreparedPolicyRun>,
-    current_writer_epoch: Option<u64>,
+    writer_guard: Option<WriterEpochGuard<'_>>,
 ) -> Result<PolicyRunOutcome, AuthError> {
     if !is_uuid(channel_id) {
         return Ok(PolicyRunOutcome::Skipped);
@@ -5002,7 +5023,7 @@ pub fn policy_run_with_prepared(
                 channel_id,
                 &now_text,
                 prepared.writer_epoch,
-                current_writer_epoch,
+                writer_guard,
                 prepared.earliest_expiry.as_deref(),
                 prepared.stamp.as_ref(),
             )? {
@@ -8257,6 +8278,10 @@ mod tests {
         };
         let real_digest = epoch_prep.result.digest.clone();
         epoch_prep.result.digest = "e".repeat(64);
+        let epoch_atomic = std::sync::atomic::AtomicU64::new(10);
+        let mut last_dv: i64 = connection
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .unwrap();
         let fast = preview_with_prepared(
             &mut connection,
             &context,
@@ -8264,10 +8289,14 @@ mod tests {
             now,
             &settings,
             Some(epoch_prep.clone()),
-            Some(10),
+            Some(WriterEpochGuard {
+                epoch: &epoch_atomic,
+                last_data_version: &mut last_dv,
+            }),
         )
         .unwrap();
         assert_eq!(fast["digest"].as_str(), Some("e".repeat(64).as_str()));
+        epoch_atomic.store(11, std::sync::atomic::Ordering::Release);
         let recomputed = preview_with_prepared(
             &mut connection,
             &context,
@@ -8275,7 +8304,10 @@ mod tests {
             now,
             &settings,
             Some(epoch_prep),
-            Some(11),
+            Some(WriterEpochGuard {
+                epoch: &epoch_atomic,
+                last_data_version: &mut last_dv,
+            }),
         )
         .unwrap();
         assert_eq!(recomputed["digest"].as_str(), Some(real_digest.as_str()));
@@ -8338,6 +8370,232 @@ mod tests {
             after_update["digest"].as_str(),
             Some("d".repeat(64).as_str()),
             "same-second trim_jobs checkpoint update must invalidate direct ChannelStamp"
+        );
+    }
+
+    #[test]
+    fn cycle42_cross_process_data_version_invalidates_prepared() {
+        // 4SS42-001 / CLI42-001: an out-of-process SQLite commit (e.g.
+        // `postquay server remove` or `server key revoke`) changes PRAGMA
+        // data_version without touching postquay serve's in-process
+        // write_epoch; WriterEpochGuard must detect it inside BEGIN IMMEDIATE
+        // and invalidate stale WAL-reader preparations.
+        let (dir, db_path, mut writer) = temp_database();
+        let _keep = dir;
+        let channel_id = fixture_channel(&writer);
+        let org_id: String = writer
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .expect("org");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_760_000_000);
+        let now_text = rfc3339_utc(now);
+        let authenticated = rfc3339_utc(now - Duration::from_secs(60));
+        let old_time = rfc3339_utc(now - Duration::from_secs(10 * 86_400));
+        let exp = rfc3339_utc(now + Duration::from_secs(3600));
+        let settings = LifecycleConfig::default();
+
+        writer
+            .execute_batch(&format!(
+                "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES ('{ACCOUNT}', 'https://id.example.test', 'subject-admin', 'alex', '{now_text}', '{now_text}');
+                 INSERT INTO devices
+                 (device_id, account_id, hostname_label, platform, created_at, updated_at, last_seen_at)
+                 VALUES ('{DEVICE}', '{ACCOUNT}', 'host', 'linux', '{now_text}', '{now_text}', '{now_text}');
+                 INSERT INTO refresh_credentials
+                 (grant_id, device_id, account_id, org_id, refresh_hash, issued_at, expires_at, authenticated_at)
+                 VALUES ('{GRANT}', '{DEVICE}', '{ACCOUNT}', '{org_id}', zeroblob(32),
+                         '{now_text}', '{exp}', '{authenticated}');
+                 INSERT INTO org_memberships (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES ('{org_id}', '{ACCOUNT}', 'admin', 'human', 'active', '{now_text}', '{now_text}');
+                 INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES ('{AGENT}', '{channel_id}', '{ACCOUNT}', 'active', '{now_text}');
+                 INSERT INTO channel_memberships
+                 (channel_id, agent_id, account_id, device_id, role, visible_from_seq, state, joined_at)
+                 VALUES ('{channel_id}', '{AGENT}', '{ACCOUNT}', '{DEVICE}', 'admin', 1, 'active', '{now_text}');"
+            ))
+            .expect("fixture rows");
+        let context = AuthContext {
+            account_id: ACCOUNT.to_owned(),
+            device_id: DEVICE.to_owned(),
+            credential_id: GRANT.to_owned(),
+            token_hash: None,
+            expires_at: rfc3339_utc(now + Duration::from_secs(900)),
+            org: OrgContext {
+                org_id: org_id.clone(),
+                name: "Synthetic".to_owned(),
+                role: OrgRole::Admin,
+                kind: OrgKind::Human,
+            },
+        };
+        let session_id = Uuid::new_v4().to_string();
+        writer
+            .execute(
+                "INSERT INTO agent_sessions
+                 (session_id, org_id, channel_id, agent_id, account_id, device_id,
+                  hostname_label, started_at, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'host', ?7, ?7)",
+                params![
+                    &session_id,
+                    &org_id,
+                    &channel_id,
+                    AGENT,
+                    ACCOUNT,
+                    DEVICE,
+                    &now_text
+                ],
+            )
+            .unwrap();
+        let t1 = Uuid::new_v4().to_string();
+        let t2 = Uuid::new_v4().to_string();
+        for (seq, mid) in [(1i64, &t1), (2i64, &t2)] {
+            writer
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                      recipient_agent_id, kind, requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?2, NULL, ?3, NULL, 'status', 0, 's', 'b', ?4)",
+                    params![&channel_id, mid, AGENT, &old_time],
+                )
+                .unwrap();
+            writer
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, seq, event_id, kind, actor_account_id, actor_device_id,
+                      actor_agent_id, actor_session_id, actor_username, actor_hostname,
+                      actor_agent_name, payload, created_at)
+                     VALUES (?1, ?2, ?3, 'message_published', ?4, ?5, ?6, ?7, 'alex', 'host',
+                             'a1', ?8, ?9)",
+                    params![
+                        &channel_id,
+                        seq,
+                        Uuid::new_v4().to_string(),
+                        ACCOUNT,
+                        DEVICE,
+                        AGENT,
+                        &session_id,
+                        json!({"message_id": mid, "thread_id": mid, "kind": "status"}).to_string(),
+                        &old_time
+                    ],
+                )
+                .unwrap();
+            writer
+                .execute(
+                    "UPDATE channels SET head_seq = ?2 WHERE channel_id = ?1",
+                    params![&channel_id, seq],
+                )
+                .unwrap();
+        }
+        let lease_id = Uuid::new_v4().to_string();
+        writer
+            .execute(
+                "INSERT INTO claims
+                 (channel_id, message_id, lease_id, holder_agent_id, session_id,
+                  device_id, fencing, state, granted_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'active', ?7, ?8)",
+                params![
+                    &channel_id,
+                    &t2,
+                    &lease_id,
+                    AGENT,
+                    &session_id,
+                    DEVICE,
+                    &now_text,
+                    &exp
+                ],
+            )
+            .unwrap();
+
+        let reader = crate::server::db::open_reader(&db_path).unwrap();
+        let input = HistoryPreviewInput {
+            channel_id: channel_id.clone(),
+            scope: "server".to_owned(),
+            before: Some(rfc3339_utc(now - Duration::from_secs(86_400))),
+            older_than_seconds: None,
+        };
+        let ticket = preview(&mut writer, &context, &input, now, &settings).unwrap();
+        assert_eq!(ticket["reasons"]["active_claim"].as_i64(), Some(1));
+        let preview_id = ticket["preview_id"].as_str().unwrap().to_owned();
+        let phrase = ticket["phrase"].as_str().unwrap().to_owned();
+
+        let epoch_atomic = std::sync::atomic::AtomicU64::new(42);
+        let mut last_dv: i64 = writer
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .unwrap();
+
+        // Prepare both preview and trim with write_epoch = Some(42) before external CLI write.
+        let prep_preview =
+            match prepare_preview(&reader, &context, &input, now, &settings, Some(42)).unwrap() {
+                PreviewPreparation::Ready(p) => *p,
+                other => panic!("expected Ready, got {other:?}"),
+            };
+        let trim_in = TrimRequest {
+            channel_id: channel_id.clone(),
+            operation_id: Uuid::new_v4().to_string(),
+            preview_id,
+            confirm: phrase,
+        };
+        let prep_trim = prepare_trim_request(&reader, &context, &trim_in, now, &settings, Some(42))
+            .unwrap()
+            .expect("prepared trim");
+
+        // Simulate out-of-process `postquay server remove` / `server key revoke`
+        // committing directly on a separate SQLite connection without touching epoch_atomic.
+        let external = crate::server::db::open_writer(&db_path).unwrap();
+        external
+            .execute(
+                "UPDATE claims SET state = 'expired' WHERE lease_id = ?1",
+                params![&lease_id],
+            )
+            .unwrap();
+        drop(external);
+
+        // Trim must detect the external commit via PRAGMA data_version and reject StalePreview.
+        let err = trim_request_with_prepared(
+            &mut writer,
+            &context,
+            &trim_in,
+            now,
+            &settings,
+            None,
+            Some(prep_trim),
+            Some(WriterEpochGuard {
+                epoch: &epoch_atomic,
+                last_data_version: &mut last_dv,
+            }),
+        )
+        .expect_err("external claim revocation must invalidate prepared trim");
+        assert!(
+            matches!(
+                err,
+                AuthError::StalePreview {
+                    reason: "candidate_changed"
+                }
+            ),
+            "expected StalePreview(candidate_changed), got {err:?}"
+        );
+
+        // A second stale preparation captured at epoch 42 must ALSO be invalidated
+        // because WriterEpochGuard bumped epoch_atomic on external change.
+        let fresh_preview = preview_with_prepared(
+            &mut writer,
+            &context,
+            &input,
+            now,
+            &settings,
+            Some(prep_preview),
+            Some(WriterEpochGuard {
+                epoch: &epoch_atomic,
+                last_data_version: &mut last_dv,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            fresh_preview["reasons"]["active_claim"].as_i64(),
+            Some(0),
+            "second stale preparation from epoch 42 must also recompute"
         );
     }
 }

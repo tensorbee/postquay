@@ -157,22 +157,49 @@ fn session_run_stdin(home: &Path, cwd: &Path, binding: &str, args: &[&str], inpu
     child.wait_with_output().expect("wait for session")
 }
 
+struct SessionGuard(Option<Child>);
+
+impl SessionGuard {
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take()
+            && child.try_wait().ok().flatten().is_none()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 fn spawn_session_stdin(
     home: &Path,
     cwd: &Path,
     binding: &str,
     args: &[&str],
     input: &str,
-) -> Child {
-    let mut child = command(home)
-        .current_dir(cwd)
-        .args(session_args(binding, args))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn session");
-    child
+) -> SessionGuard {
+    let mut guard = SessionGuard(Some(
+        command(home)
+            .current_dir(cwd)
+            .args(session_args(binding, args))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn session"),
+    ));
+    guard
+        .0
+        .as_mut()
+        .expect("session child")
         .stdin
         .take()
         .expect("stdin")
@@ -183,7 +210,7 @@ fn spawn_session_stdin(
             _ => Err(error),
         })
         .expect("write stdin");
-    child
+    guard
 }
 
 fn admin_token(server: &TestServer) -> String {
@@ -511,8 +538,7 @@ fn run_flow() {
         receipt_count(&server, &operation_a) == 1
     });
     daemon.kill();
-    let _ = sender.kill();
-    let _ = sender.wait();
+    sender.kill_and_wait();
     daemon = start_daemon(home.path());
     let accepted_a = wait_receipt_state(
         home.path(),

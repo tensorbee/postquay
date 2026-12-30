@@ -1011,97 +1011,408 @@ fn revoke_all(
     }))
 }
 
-fn insert_inventory(
+#[derive(Clone, Copy)]
+enum InventoryPage {
+    Rowid {
+        kind: &'static str,
+        table: &'static str,
+        item_expr: &'static str,
+        size_expr: &'static str,
+    },
+    IntKey {
+        kind: &'static str,
+        table: &'static str,
+        key_col: &'static str,
+        item_expr: &'static str,
+    },
+    TextKey {
+        kind: &'static str,
+        table: &'static str,
+        key_col: &'static str,
+    },
+    PairTextInt {
+        kind: &'static str,
+        table: &'static str,
+        col_a: &'static str,
+        col_b: &'static str,
+        size_expr: &'static str,
+    },
+    PairTextText {
+        kind: &'static str,
+        table: &'static str,
+        col_a: &'static str,
+        col_b: &'static str,
+    },
+}
+
+const INVENTORY_TABLES: &[InventoryPage] = &[
+    InventoryPage::Rowid {
+        kind: "channel",
+        table: "channels",
+        item_expr: "channel_id",
+        size_expr: "0",
+    },
+    InventoryPage::Rowid {
+        kind: "agent",
+        table: "channel_agents",
+        item_expr: "agent_id",
+        size_expr: "0",
+    },
+    InventoryPage::Rowid {
+        kind: "membership",
+        table: "channel_memberships",
+        item_expr: "agent_id",
+        size_expr: "0",
+    },
+    InventoryPage::Rowid {
+        kind: "invitation",
+        table: "invitations",
+        item_expr: "invite_id",
+        size_expr: "0",
+    },
+    InventoryPage::IntKey {
+        kind: "event",
+        table: "events",
+        key_col: "seq",
+        item_expr: "event_id",
+    },
+    InventoryPage::TextKey {
+        kind: "message",
+        table: "messages",
+        key_col: "message_id",
+    },
+    InventoryPage::TextKey {
+        kind: "receipt",
+        table: "message_receipts",
+        key_col: "message_id",
+    },
+    InventoryPage::PairTextInt {
+        kind: "attachment",
+        table: "message_attachments",
+        col_a: "message_id",
+        col_b: "attachment_index",
+        size_expr: "size_bytes",
+    },
+    InventoryPage::Rowid {
+        kind: "blob",
+        table: "blobs",
+        item_expr: "blob_id",
+        size_expr: "size_bytes",
+    },
+    InventoryPage::Rowid {
+        kind: "upload",
+        table: "uploads",
+        item_expr: "upload_id",
+        size_expr: "size_bytes",
+    },
+    InventoryPage::Rowid {
+        kind: "lease",
+        table: "coordinator_leases",
+        item_expr: "lease_id",
+        size_expr: "0",
+    },
+    InventoryPage::PairTextText {
+        kind: "notice",
+        table: "notice_receipts",
+        col_a: "event_id",
+        col_b: "recipient_agent_id",
+    },
+    InventoryPage::Rowid {
+        kind: "coordinator",
+        table: "channel_coordinators",
+        item_expr: "channel_id",
+        size_expr: "0",
+    },
+    InventoryPage::Rowid {
+        kind: "duty",
+        table: "named_duties",
+        item_expr: "duty_id",
+        size_expr: "0",
+    },
+    InventoryPage::Rowid {
+        kind: "proposal",
+        table: "transfer_proposals",
+        item_expr: "proposal_id",
+        size_expr: "0",
+    },
+    InventoryPage::Rowid {
+        kind: "preview",
+        table: "transition_previews",
+        item_expr: "preview_id",
+        size_expr: "0",
+    },
+    InventoryPage::Rowid {
+        kind: "override",
+        table: "override_audit",
+        item_expr: "override_id",
+        size_expr: "0",
+    },
+    InventoryPage::Rowid {
+        kind: "ticket",
+        table: "lifecycle_tickets",
+        item_expr: "ticket_id",
+        size_expr: "0",
+    },
+];
+
+/// Populate `purge_inventory` in bounded `DELETE_BATCH` steps per writer
+/// transaction so purging a large channel never stalls the single writer
+/// (ARCH42-002). Returns `true` once every table is inventoried.
+fn insert_inventory_batch(
     transaction: &Transaction<'_>,
-    job_id: &str,
-    channel_id: &str,
+    job: &JobRow,
     now_text: &str,
-) -> Result<(), AuthError> {
-    let statements: &[(&str, &str)] = &[
-        (
-            "channel",
-            "SELECT channel_id AS item_id, 0 AS size_bytes FROM channels WHERE channel_id = ?2",
-        ),
-        (
-            "agent",
-            "SELECT agent_id AS item_id, 0 AS size_bytes FROM channel_agents WHERE channel_id = ?2",
-        ),
-        (
-            "membership",
-            "SELECT agent_id AS item_id, 0 AS size_bytes FROM channel_memberships WHERE channel_id = ?2",
-        ),
-        (
-            "invitation",
-            "SELECT invite_id AS item_id, 0 AS size_bytes FROM invitations WHERE channel_id = ?2",
-        ),
-        (
-            "event",
-            "SELECT event_id AS item_id, 0 AS size_bytes FROM events WHERE channel_id = ?2",
-        ),
-        (
-            "message",
-            "SELECT message_id AS item_id, 0 AS size_bytes FROM messages WHERE channel_id = ?2",
-        ),
-        (
-            "receipt",
-            "SELECT message_id AS item_id, 0 AS size_bytes FROM message_receipts WHERE channel_id = ?2",
-        ),
-        (
-            "attachment",
-            "SELECT message_id || ':' || attachment_index AS item_id, size_bytes FROM message_attachments WHERE channel_id = ?2",
-        ),
-        (
-            "blob",
-            "SELECT blob_id AS item_id, size_bytes FROM blobs WHERE channel_id = ?2",
-        ),
-        (
-            "upload",
-            "SELECT upload_id AS item_id, size_bytes FROM uploads WHERE channel_id = ?2",
-        ),
-        (
-            "lease",
-            "SELECT lease_id AS item_id, 0 AS size_bytes FROM coordinator_leases WHERE channel_id = ?2",
-        ),
-        (
-            "notice",
-            "SELECT event_id || ':' || recipient_agent_id AS item_id, 0 AS size_bytes FROM notice_receipts WHERE channel_id = ?2",
-        ),
-        (
-            "coordinator",
-            "SELECT channel_id AS item_id, 0 AS size_bytes FROM channel_coordinators WHERE channel_id = ?2",
-        ),
-        (
-            "duty",
-            "SELECT duty_id AS item_id, 0 AS size_bytes FROM named_duties WHERE channel_id = ?2",
-        ),
-        (
-            "proposal",
-            "SELECT proposal_id AS item_id, 0 AS size_bytes FROM transfer_proposals WHERE channel_id = ?2",
-        ),
-        (
-            "preview",
-            "SELECT preview_id AS item_id, 0 AS size_bytes FROM transition_previews WHERE channel_id = ?2",
-        ),
-        (
-            "override",
-            "SELECT override_id AS item_id, 0 AS size_bytes FROM override_audit WHERE channel_id = ?2",
-        ),
-        (
-            "ticket",
-            "SELECT ticket_id AS item_id, 0 AS size_bytes FROM lifecycle_tickets WHERE channel_id = ?2",
-        ),
-    ];
-    for (kind, select) in statements {
-        let sql = format!(
+) -> Result<bool, AuthError> {
+    let cp = checkpoint(&job.checkpoint_json);
+    let mut table_index = cp
+        .get("inventory_table")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let mut cursor_int = cp.get("inventory_int").and_then(Value::as_i64).unwrap_or(0);
+    let mut cursor_text = cp
+        .get("inventory_text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut cursor_text2 = cp
+        .get("inventory_text2")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut budget = DELETE_BATCH;
+
+    let mut insert = transaction
+        .prepare_cached(
             "INSERT OR IGNORE INTO purge_inventory
              (job_id, channel_id, item_kind, item_id, size_bytes, recorded_at)
-             SELECT ?1, ?2, '{kind}', item_id, size_bytes, ?3 FROM ({select})"
-        );
-        transaction
-            .execute(&sql, params![job_id, channel_id, now_text])
-            .map_err(|_| AuthError::Internal)?;
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .map_err(|_| AuthError::Internal)?;
+
+    while table_index < INVENTORY_TABLES.len() && budget > 0 {
+        let fetched = match INVENTORY_TABLES[table_index] {
+            InventoryPage::Rowid {
+                kind,
+                table,
+                item_expr,
+                size_expr,
+            } => {
+                let sql = format!(
+                    "SELECT rowid, {item_expr} AS item_id, {size_expr} AS size_bytes
+                     FROM {table}
+                     WHERE channel_id = ?1 AND rowid > ?2
+                     ORDER BY rowid
+                     LIMIT ?3"
+                );
+                let mut stmt = transaction.prepare(&sql).map_err(|_| AuthError::Internal)?;
+                let rows: Vec<(i64, String, i64)> = stmt
+                    .query_map(params![&job.channel_id, cursor_int, budget as i64], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .map_err(|_| AuthError::Internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| AuthError::Internal)?;
+                let count = rows.len();
+                for (rowid, item_id, size_bytes) in rows {
+                    insert
+                        .execute(params![
+                            &job.job_id,
+                            &job.channel_id,
+                            kind,
+                            item_id,
+                            size_bytes,
+                            now_text,
+                        ])
+                        .map_err(|_| AuthError::Internal)?;
+                    cursor_int = rowid;
+                }
+                count
+            }
+            InventoryPage::IntKey {
+                kind,
+                table,
+                key_col,
+                item_expr,
+            } => {
+                let sql = format!(
+                    "SELECT {key_col}, {item_expr} AS item_id
+                     FROM {table}
+                     WHERE channel_id = ?1 AND {key_col} > ?2
+                     ORDER BY {key_col}
+                     LIMIT ?3"
+                );
+                let mut stmt = transaction.prepare(&sql).map_err(|_| AuthError::Internal)?;
+                let rows: Vec<(i64, String)> = stmt
+                    .query_map(params![&job.channel_id, cursor_int, budget as i64], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .map_err(|_| AuthError::Internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| AuthError::Internal)?;
+                let count = rows.len();
+                for (key, item_id) in rows {
+                    insert
+                        .execute(params![
+                            &job.job_id,
+                            &job.channel_id,
+                            kind,
+                            item_id,
+                            0i64,
+                            now_text,
+                        ])
+                        .map_err(|_| AuthError::Internal)?;
+                    cursor_int = key;
+                }
+                count
+            }
+            InventoryPage::TextKey {
+                kind,
+                table,
+                key_col,
+            } => {
+                let sql = format!(
+                    "SELECT {key_col}
+                     FROM {table}
+                     WHERE channel_id = ?1 AND {key_col} > ?2
+                     ORDER BY {key_col}
+                     LIMIT ?3"
+                );
+                let mut stmt = transaction.prepare(&sql).map_err(|_| AuthError::Internal)?;
+                let rows: Vec<String> = stmt
+                    .query_map(
+                        params![&job.channel_id, &cursor_text, budget as i64],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| AuthError::Internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| AuthError::Internal)?;
+                let count = rows.len();
+                for item_id in rows {
+                    insert
+                        .execute(params![
+                            &job.job_id,
+                            &job.channel_id,
+                            kind,
+                            &item_id,
+                            0i64,
+                            now_text,
+                        ])
+                        .map_err(|_| AuthError::Internal)?;
+                    cursor_text = item_id;
+                }
+                count
+            }
+            InventoryPage::PairTextInt {
+                kind,
+                table,
+                col_a,
+                col_b,
+                size_expr,
+            } => {
+                let sql = format!(
+                    "SELECT {col_a}, {col_b}, {size_expr} AS size_bytes
+                     FROM {table}
+                     WHERE channel_id = ?1 AND ({col_a}, {col_b}) > (?2, ?3)
+                     ORDER BY {col_a}, {col_b}
+                     LIMIT ?4"
+                );
+                let mut stmt = transaction.prepare(&sql).map_err(|_| AuthError::Internal)?;
+                let rows: Vec<(String, i64, i64)> = stmt
+                    .query_map(
+                        params![&job.channel_id, &cursor_text, cursor_int, budget as i64],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(|_| AuthError::Internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| AuthError::Internal)?;
+                let count = rows.len();
+                for (a, b, size_bytes) in rows {
+                    let item_id = format!("{a}:{b}");
+                    insert
+                        .execute(params![
+                            &job.job_id,
+                            &job.channel_id,
+                            kind,
+                            item_id,
+                            size_bytes,
+                            now_text,
+                        ])
+                        .map_err(|_| AuthError::Internal)?;
+                    cursor_text = a;
+                    cursor_int = b;
+                }
+                count
+            }
+            InventoryPage::PairTextText {
+                kind,
+                table,
+                col_a,
+                col_b,
+            } => {
+                let sql = format!(
+                    "SELECT {col_a}, {col_b}
+                     FROM {table}
+                     WHERE channel_id = ?1 AND ({col_a}, {col_b}) > (?2, ?3)
+                     ORDER BY {col_a}, {col_b}
+                     LIMIT ?4"
+                );
+                let mut stmt = transaction.prepare(&sql).map_err(|_| AuthError::Internal)?;
+                let rows: Vec<(String, String)> = stmt
+                    .query_map(
+                        params![&job.channel_id, &cursor_text, &cursor_text2, budget as i64],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(|_| AuthError::Internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| AuthError::Internal)?;
+                let count = rows.len();
+                for (a, b) in rows {
+                    let item_id = format!("{a}:{b}");
+                    insert
+                        .execute(params![
+                            &job.job_id,
+                            &job.channel_id,
+                            kind,
+                            item_id,
+                            0i64,
+                            now_text,
+                        ])
+                        .map_err(|_| AuthError::Internal)?;
+                    cursor_text = a;
+                    cursor_text2 = b;
+                }
+                count
+            }
+        };
+        if fetched < budget {
+            budget -= fetched;
+            table_index += 1;
+            cursor_int = 0;
+            cursor_text.clear();
+            cursor_text2.clear();
+        } else {
+            budget = 0;
+        }
     }
-    Ok(())
+
+    if table_index < INVENTORY_TABLES.len() {
+        update_job(
+            transaction,
+            &job.job_id,
+            "inventory",
+            &json!({
+                "phase": "inventory",
+                "inventory_table": table_index,
+                "inventory_int": cursor_int,
+                "inventory_text": cursor_text,
+                "inventory_text2": cursor_text2,
+            }),
+            now_text,
+        )?;
+        Ok(false)
+    } else {
+        Ok(true)
+    }
 }
 
 fn delete_batch(
@@ -1342,41 +1653,63 @@ fn verify(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .unwrap_or_else(|| job.created_at.clone());
-    while delete_batch(transaction, RETIREMENTS, &job.channel_id)? > 0 {}
-    let audit_id = Uuid::new_v4().to_string();
-    transaction
-        .execute(
-            "INSERT INTO lifecycle_audit
-             (audit_id, channel_id, actor_account_id, action, ticket_id,
-              preview_revision, generation, detail_json, created_at)
-             VALUES (?1, ?2, ?3, 'purge_complete', NULL, 0, ?4, ?5, ?6)",
-            params![
-                audit_id,
-                &job.channel_id,
-                &job.actor_account_id,
-                job.generation,
-                json!({"job_id": job.job_id, "inventory_count": inventory.0}).to_string(),
-                now_text
-            ],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    transaction
-        .execute(
-            "INSERT OR REPLACE INTO channel_tombstones
-             (channel_id, org_id, generation, archived_at, purge_requested_at,
-              purged_at, outcome, audit_ref)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'removed', ?7)",
-            params![
-                &job.channel_id,
-                &job.org_id,
-                job.generation,
-                archived_at,
-                purge_requested_at,
-                now_text,
-                audit_id
-            ],
-        )
-        .map_err(|_| AuthError::Internal)?;
+    // Write the tombstone and purge_complete audit row once before chunked
+    // `message_retirements` cleanup so deletion-export continuity holds across
+    // every bounded `DELETE_BATCH` step (ARCH42-002).
+    let audit_id = match value.get("tombstone_audit_id").and_then(Value::as_str) {
+        Some(existing) => existing.to_owned(),
+        None => {
+            let audit_id = Uuid::new_v4().to_string();
+            transaction
+                .execute(
+                    "INSERT INTO lifecycle_audit
+                     (audit_id, channel_id, actor_account_id, action, ticket_id,
+                      preview_revision, generation, detail_json, created_at)
+                     VALUES (?1, ?2, ?3, 'purge_complete', NULL, 0, ?4, ?5, ?6)",
+                    params![
+                        audit_id,
+                        &job.channel_id,
+                        &job.actor_account_id,
+                        job.generation,
+                        json!({"job_id": job.job_id, "inventory_count": inventory.0}).to_string(),
+                        now_text
+                    ],
+                )
+                .map_err(|_| AuthError::Internal)?;
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO channel_tombstones
+                     (channel_id, org_id, generation, archived_at, purge_requested_at,
+                      purged_at, outcome, audit_ref)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'removed', ?7)",
+                    params![
+                        &job.channel_id,
+                        &job.org_id,
+                        job.generation,
+                        archived_at,
+                        purge_requested_at,
+                        now_text,
+                        audit_id
+                    ],
+                )
+                .map_err(|_| AuthError::Internal)?;
+            audit_id
+        }
+    };
+    let _ = delete_batch(transaction, RETIREMENTS, &job.channel_id)?;
+    if remaining(transaction, RETIREMENTS, &job.channel_id)? > 0 {
+        update_job(
+            transaction,
+            &job.job_id,
+            "verifying",
+            &json!({
+                "phase": "verifying",
+                "tombstone_audit_id": audit_id,
+            }),
+            now_text,
+        )?;
+        return Ok(PurgeStepAction::Continue);
+    }
     transaction
         .execute(
             "UPDATE purge_jobs
@@ -1480,18 +1813,19 @@ pub fn step(
             channel_id: job.channel_id.clone(),
         },
         "inventory" => {
-            insert_inventory(&transaction, job_id, &job.channel_id, &now_text)?;
-            update_job(
-                &transaction,
-                job_id,
-                "deleting",
-                &json!({
-                    "phase": "deleting",
-                    "table": DELETE_TABLES[0],
-                    "deleted": 0,
-                }),
-                &now_text,
-            )?;
+            if insert_inventory_batch(&transaction, &job, &now_text)? {
+                update_job(
+                    &transaction,
+                    job_id,
+                    "deleting",
+                    &json!({
+                        "phase": "deleting",
+                        "table": DELETE_TABLES[0],
+                        "deleted": 0,
+                    }),
+                    &now_text,
+                )?;
+            }
             PurgeStepAction::Continue
         }
         "deleting" => advance_deleting(&transaction, &job, &now_text)?,
@@ -2288,8 +2622,18 @@ pub fn delete_channel_rows(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     revoke_all(&transaction, channel_id, &now_text)?;
-    insert_inventory(&transaction, job_id, channel_id, &now_text)?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
+    loop {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AuthError::Internal)?;
+        let job = load_job(&transaction, job_id)?;
+        let done = insert_inventory_batch(&transaction, &job, &now_text)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        if done {
+            break;
+        }
+    }
     // Finish one table before starting the next so a child table is always
     // empty before its parent loses rows. One batch per transaction keeps the
     // writer bounded (S5-R3); `messages` deletes leaves first inside a batch.
@@ -5007,6 +5351,227 @@ mod scan_tests {
         assert!(
             !plan.contains("uploads_by_channel "),
             "must not scan uploads_by_channel: {plan}"
+        );
+    }
+
+    #[test]
+    fn cycle42_purge_inventory_and_retirements_are_chunked() {
+        // ARCH42-002: inventory population and message_retirements deletion in
+        // verifying must advance in bounded DELETE_BATCH steps per writer
+        // transaction, writing channel_tombstones on the first verifying step
+        // so deletion-export continuity holds across all intermediate steps.
+        let mut connection = migrated_connection();
+        let org_id = Uuid::new_v4().to_string();
+        let account_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let job_id = Uuid::new_v4().to_string();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_760_000_000);
+        let now_text = rfc3339_utc(now);
+
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at) VALUES (?1, 'org', ?2)",
+                params![&org_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES (?1, 'local', 'sub', 'alice', ?2, ?2)",
+                params![&account_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, org_id, name, display_name, visibility, history_policy,
+                  created_by, state, head_seq, generation, created_at)
+                 VALUES (?1, ?2, 'ops', 'Ops', 'private', 'full', ?3, 'archived', 0, 1, ?4)",
+                params![&channel_id, &org_id, &account_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_lifecycle
+                 (channel_id, phase, archived_at, purge_started_at, updated_at)
+                 VALUES (?1, 'purging', ?2, ?2, ?2)
+                 ON CONFLICT(channel_id) DO UPDATE SET
+                   phase = 'purging', archived_at = ?2, purge_started_at = ?2, updated_at = ?2",
+                params![&channel_id, &now_text],
+            )
+            .unwrap();
+        // Seed 650 events (> DELETE_BATCH = 500) so inventory requires >1 step.
+        {
+            let tx = connection.transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO events
+                     (channel_id, seq, event_id, kind, actor_account_id, actor_device_id,
+                      actor_agent_id, actor_session_id, actor_username, actor_hostname,
+                      actor_agent_name, payload, created_at)
+                     VALUES (?1, ?2, ?3, 'channel_archived', ?4, 'dev', 'ag', 'sess',
+                             'alice', 'host', 'a1', '{}', ?5)",
+                )
+                .unwrap();
+            let mut bump = tx
+                .prepare("UPDATE channels SET head_seq = ?2 WHERE channel_id = ?1")
+                .unwrap();
+            for seq in 1..=650i64 {
+                stmt.execute(params![
+                    &channel_id,
+                    seq,
+                    Uuid::new_v4().to_string(),
+                    &account_id,
+                    &now_text
+                ])
+                .unwrap();
+                bump.execute(params![&channel_id, seq]).unwrap();
+            }
+            drop(bump);
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO purge_jobs
+                 (job_id, channel_id, org_id, actor_account_id, generation, phase,
+                  checkpoint_json, report_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'inventory', '{\"phase\":\"inventory\"}', '{}', ?5, ?5)",
+                params![&job_id, &channel_id, &org_id, &account_id, &now_text],
+            )
+            .unwrap();
+
+        let action1 = step(&mut connection, &job_id, now, false).unwrap();
+        assert_eq!(action1, PurgeStepAction::Continue);
+        let (phase1, inv1): (String, i64) = connection
+            .query_row(
+                "SELECT pj.phase, (SELECT COUNT(*) FROM purge_inventory WHERE job_id = pj.job_id)
+                 FROM purge_jobs pj WHERE pj.job_id = ?1",
+                params![&job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            phase1, "inventory",
+            "must stay in inventory after 500-row cap"
+        );
+        assert_eq!(inv1, DELETE_BATCH as i64);
+
+        let action2 = step(&mut connection, &job_id, now, false).unwrap();
+        assert_eq!(action2, PurgeStepAction::Continue);
+        let (phase2, inv2): (String, i64) = connection
+            .query_row(
+                "SELECT pj.phase, (SELECT COUNT(*) FROM purge_inventory WHERE job_id = pj.job_id)
+                 FROM purge_jobs pj WHERE pj.job_id = ?1",
+                params![&job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(phase2, "deleting");
+        assert_eq!(inv2, 651, "1 channel + 650 events");
+
+        // Now test chunked RETIREMENTS deletion during verifying with 650 rows.
+        // First clear all live rows for the channel via deleting steps.
+        while matches!(
+            step(&mut connection, &job_id, now, false).unwrap(),
+            PurgeStepAction::Continue
+        ) {}
+        {
+            let tx = connection.transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO message_retirements
+                     (channel_id, org_id, message_id, thread_id, job_id, retention_revision, retired_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                )
+                .unwrap();
+            let trim_job = Uuid::new_v4().to_string();
+            for _ in 0..650 {
+                let mid = Uuid::new_v4().to_string();
+                stmt.execute(params![
+                    &channel_id,
+                    &org_id,
+                    &mid,
+                    &mid,
+                    &trim_job,
+                    &now_text
+                ])
+                .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        connection
+            .execute(
+                "UPDATE purge_jobs
+                 SET phase = 'verifying',
+                     checkpoint_json = ?2
+                 WHERE job_id = ?1",
+                params![
+                    &job_id,
+                    json!({
+                        "phase": "verifying",
+                        "archived_at": now_text,
+                        "purge_requested_at": now_text,
+                        "observed": {
+                            "staged_bytes": 0,
+                            "payload_files": 0,
+                            "open_file_handles": 0,
+                            "held_backups": 0,
+                            "wal_bytes": 0
+                        }
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+
+        let v1 = step(&mut connection, &job_id, now, false).unwrap();
+        assert_eq!(
+            v1,
+            PurgeStepAction::Continue,
+            "first verifying step must bound retirements deletion to DELETE_BATCH"
+        );
+        let rem1: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM message_retirements WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rem1, 150);
+        let tombstones: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM channel_tombstones WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            tombstones, 1,
+            "tombstone must already exist while retirements are being deleted in chunks"
+        );
+
+        let v2 = step(&mut connection, &job_id, now, false).unwrap();
+        assert_eq!(v2, PurgeStepAction::Completed);
+        let rem2: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM message_retirements WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rem2, 0);
+        let audits: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM lifecycle_audit WHERE channel_id = ?1 AND action = 'purge_complete'",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            audits, 1,
+            "purge_complete audit row must be written exactly once across chunked verifying steps"
         );
     }
 }

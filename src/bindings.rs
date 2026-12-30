@@ -296,6 +296,14 @@ pub fn set_resolved_state(
             |row| row.get(0),
         )
         .map_err(|_| journal_error())?;
+    if desired == "stopped" {
+        connection
+            .execute(
+                "UPDATE sync_cursors SET drain_pending = 0 WHERE channel_id = ?1",
+                params![&resolved.channel_id],
+            )
+            .map_err(|_| journal_error())?;
+    }
     Ok(json!({
         "channel_id": resolved.channel_id,
         "channel": resolved.name,
@@ -506,6 +514,12 @@ pub fn detach(
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?2",
             params![cache_cleared as i64, &resolved.channel_id],
+        )
+        .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "UPDATE sync_cursors SET drain_pending = 0 WHERE channel_id = ?1",
+            params![&resolved.channel_id],
         )
         .map_err(|_| journal_error())?;
     transaction.commit().map_err(|_| journal_error())?;
@@ -842,6 +856,12 @@ pub fn reattach(
             params![&resolved.channel_id],
         )
         .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "UPDATE sync_cursors SET drain_pending = 0 WHERE channel_id = ?1",
+            params![&resolved.channel_id],
+        )
+        .map_err(|_| journal_error())?;
     transaction.commit().map_err(|_| journal_error())?;
     Ok(json!({
         "reattached": true,
@@ -930,7 +950,7 @@ pub fn apply_purged(
         .execute(
             "UPDATE sync_cursors
              SET state = 'idle', snapshot_head = NULL, snapshot_generation = NULL,
-                 last_error = 'channel_purged',
+                 drain_pending = 0, last_error = 'channel_purged',
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?1",
             params![channel_id],
@@ -1831,6 +1851,9 @@ pub fn adopt_remote_channel(
         }
     };
     for (agent_id, agent_name) in agents {
+        if !valid_name(agent_name) {
+            return Err(invalid_name());
+        }
         transaction
             .execute(
                 "INSERT INTO agents (agent_id, display_name, created_at)
@@ -1839,18 +1862,20 @@ pub fn adopt_remote_channel(
                 params![agent_id, agent_name],
             )
             .map_err(|_| journal_error())?;
-        // A server that was restored from a backup may have given the name again.
-        if !crate::sync::is_member(&transaction, &channel_id, agent_id)? {
-            crate::sync::free_agent_name(&transaction, &channel_id, agent_id, agent_name)?;
-        }
+        // Free any conflicting peer/stale name before upserting and always
+        // refresh `display_name` from the authoritative server roster/redeem
+        // payload (LC42B-001).
+        crate::sync::free_agent_name(&transaction, &channel_id, agent_id, agent_name)?;
         transaction
             .execute(
                 "INSERT INTO memberships
                  (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
                  VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?4, 'remote_self')
                  ON CONFLICT(channel_id, agent_id) DO UPDATE
-                 SET origin = 'remote_self', visible_from_seq = excluded.visible_from_seq
-                 WHERE origin = 'remote_peer'",
+                 SET display_name = excluded.display_name,
+                     origin = 'remote_self',
+                     visible_from_seq = excluded.visible_from_seq
+                 WHERE origin IN ('remote_peer', 'remote_self')",
                 params![&channel_id, agent_id, agent_name, visible_from_seq],
             )
             .map_err(|_| journal_error())?;
@@ -2935,5 +2960,94 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(journal_err.code, "journal_error");
+    }
+
+    #[test]
+    fn cycle42_adopt_remote_channel_refreshes_renamed_display_name() {
+        // LC42B-001: adopting an existing remote agent whose short name was
+        // renamed on the server (including swapping names with a peer) updates
+        // memberships.display_name instead of ignoring the conflict.
+        let mut journal = Journal::open_in_memory().expect("journal");
+        let profile_id = Uuid::new_v4().to_string();
+        let remote_id = Uuid::new_v4().to_string();
+        let agent_a = Uuid::new_v4().to_string();
+        let agent_b = Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO profiles
+                 (profile_id, name, origin, account_id, device_id, desired_state,
+                  observed_state, created_at, updated_at)
+                 VALUES (?1, 'ops', 'https://example.test', 'acc-1', 'dev-1',
+                         'signed_in', 'connected', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![&profile_id],
+            )
+            .unwrap();
+        let channel_id = adopt_remote_channel(
+            journal.connection_mut(),
+            &profile_id,
+            &remote_id,
+            "eng",
+            1,
+            1,
+            &[
+                (agent_a.clone(), "owner".to_owned()),
+                (agent_b.clone(), "infra".to_owned()),
+            ],
+        )
+        .unwrap();
+
+        // Now server renamed agent_a -> "infra" (and freed old "infra" on agent_b -> "ops-agent").
+        adopt_remote_channel(
+            journal.connection_mut(),
+            &profile_id,
+            &remote_id,
+            "eng",
+            1,
+            1,
+            &[(agent_a.clone(), "infra".to_owned())],
+        )
+        .unwrap();
+
+        let a_name: String = journal
+            .connection()
+            .query_row(
+                "SELECT display_name FROM memberships WHERE channel_id = ?1 AND agent_id = ?2",
+                params![&channel_id, &agent_a],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            a_name, "infra",
+            "renamed remote_self agent must update display_name"
+        );
+        let b_name: String = journal
+            .connection()
+            .query_row(
+                "SELECT display_name FROM memberships WHERE channel_id = ?1 AND agent_id = ?2",
+                params![&channel_id, &agent_b],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_ne!(
+            b_name, "infra",
+            "displaced agent must have its old name freed"
+        );
+
+        // Invalid agent names are rejected cleanly.
+        assert_eq!(
+            adopt_remote_channel(
+                journal.connection_mut(),
+                &profile_id,
+                &remote_id,
+                "eng",
+                1,
+                1,
+                &[(agent_a, "BAD NAME!".to_owned())],
+            )
+            .unwrap_err()
+            .code,
+            "invalid_name"
+        );
     }
 }

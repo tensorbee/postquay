@@ -3609,9 +3609,11 @@ impl LiveState {
     /// off.
     fn awaits(&self, action: &OperatorAction) -> bool {
         let is_target = |target: &Option<(String, String, String)>, name: &str, owner: &str| {
-            target
-                .as_ref()
-                .is_some_and(|(_, channel, profile)| channel == name && profile == owner)
+            target.as_ref().is_some_and(|(id, channel, profile)| {
+                channel == name
+                    && profile == owner
+                    && (id.is_empty() || self.pinned_channel_error(id, channel).is_none())
+            })
         };
         match action {
             OperatorAction::JoinPreview {
@@ -3630,6 +3632,9 @@ impl LiveState {
                 self.view == LiveView::Lifecycle
                     && is_target(&self.lifecycle_target, channel, profile)
             }
+            // A local preview is requested by immutable channel ID; a server
+            // preview is also rejected if the pinned channel was renamed or
+            // disappeared before the response arrived (WT42-001).
             OperatorAction::HistoryPreview {
                 channel,
                 profile,
@@ -3637,7 +3642,18 @@ impl LiveState {
             } => {
                 self.view == LiveView::History
                     && self.history_scope == *scope
-                    && is_target(&self.history_target, channel, profile)
+                    && self
+                        .history_target
+                        .as_ref()
+                        .is_some_and(|(id, name, owner)| {
+                            if scope == "local" {
+                                id == channel && owner == profile
+                            } else {
+                                name == channel
+                                    && owner == profile
+                                    && self.pinned_channel_error(id, name).is_none()
+                            }
+                        })
             }
             OperatorAction::UpdateCheck | OperatorAction::RollbackPreview => {
                 self.view == LiveView::Updates
@@ -3667,10 +3683,21 @@ impl LiveState {
                         .pending_transfer
                         .as_ref()
                         .is_some_and(|pending| pending.body() == *body)
+                    && self.coord.as_ref().is_some_and(|coord| {
+                        coord.channel == *channel
+                            && coord.profile == *profile
+                            && self
+                                .pinned_channel_error(&coord.channel_id, &coord.channel)
+                                .is_none()
+                    })
                     && self
-                        .coord
+                        .pinned_coord_target()
                         .as_ref()
-                        .is_some_and(|coord| coord.channel == *channel && coord.profile == *profile)
+                        .is_none_or(|(id, name, owner)| {
+                            name == channel
+                                && owner == profile
+                                && self.pinned_channel_error(id, name).is_none()
+                        })
             }
             OperatorAction::LeavePreview {
                 channel,
@@ -3751,9 +3778,88 @@ impl LiveState {
             }
     }
 
+    fn pinned_channel_mismatch(&self, action: &OperatorAction, outcome: &ActionOutcome) -> bool {
+        let Some(actual) = outcome.channel_id.as_deref() else {
+            return false;
+        };
+        match action {
+            OperatorAction::HistoryPreview { .. } | OperatorAction::HistoryPolicyStatus { .. } => {
+                self.history_target
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| id != actual)
+            }
+            OperatorAction::LifecycleStatus { .. } | OperatorAction::LifecyclePreview { .. } => {
+                self.lifecycle_target
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| id != actual)
+            }
+            OperatorAction::CoordinationRead { .. } | OperatorAction::Receipt { .. } => self
+                .pinned_coord_target()
+                .as_ref()
+                .is_some_and(|(id, _, _)| id != actual),
+            OperatorAction::TransitionPreview { .. } => {
+                self.coord
+                    .as_ref()
+                    .is_some_and(|coord| coord.channel_id != actual)
+                    || self
+                        .pinned_coord_target()
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| id != actual)
+            }
+            OperatorAction::LeavePreview { .. } => self
+                .departure_target
+                .as_ref()
+                .is_some_and(|(id, _, _)| id != actual),
+            _ => false,
+        }
+    }
+
+    fn clear_pinned_read_flags(&mut self, action: &OperatorAction) {
+        match action {
+            OperatorAction::HistoryPreview { .. } => {
+                self.history_loading = false;
+                self.history_apply_after_preview = false;
+                self.history_trim_after_preview = false;
+            }
+            OperatorAction::HistoryPolicyStatus { .. } => {
+                self.history_policy_loading = false;
+            }
+            OperatorAction::LifecycleStatus { .. } | OperatorAction::LifecyclePreview { .. } => {
+                self.lifecycle_loading = false;
+            }
+            OperatorAction::CoordinationRead { .. }
+            | OperatorAction::TransitionPreview { .. }
+            | OperatorAction::LeavePreview { .. } => {
+                self.coord_loading = false;
+            }
+            _ => {}
+        }
+    }
+
     pub fn apply_action(&mut self, action: &OperatorAction, outcome: ActionOutcome) {
         if !self.awaits(action) {
+            if matches!(action, OperatorAction::HistoryPreview { .. })
+                && self
+                    .history_target
+                    .as_ref()
+                    .is_some_and(|(id, name, _)| self.pinned_channel_error(id, name).is_some())
+            {
+                self.clear_pinned_read_flags(action);
+            }
             self.action_uncertain &= self.change_told;
+            return;
+        }
+        // Even before a snapshot refresh arrives, reject a daemon read/preview
+        // response whose resolved channel_id does not match the pinned view
+        // target so a concurrent sibling rename can never auto-apply local
+        // eviction or populate a confirmation modal for the wrong channel
+        // (WT42-001).
+        if self.pinned_channel_mismatch(action, &outcome) {
+            self.clear_pinned_read_flags(action);
+            self.action_error = true;
+            self.action_uncertain = false;
+            self.action_notice =
+                Some("The selected channel changed; close and reopen this view.".to_owned());
             return;
         }
         // A read that ends right after a change does not hide what became of it.
@@ -4778,6 +4884,11 @@ impl LiveState {
                     .map(|selected| (selected.id.clone(), channel.clone(), profile.clone()));
                 // Read the local policy alongside the preview so G has a fresh
                 // row and the screen shows the schedule without an extra R.
+                let local_target = self
+                    .history_target
+                    .as_ref()
+                    .map(|(channel_id, _, _)| channel_id.clone())
+                    .unwrap_or_else(|| channel.clone());
                 if let Some((channel_id, _, _)) = self.history_target.clone() {
                     self.history_policy_loading = true;
                     self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
@@ -4789,7 +4900,7 @@ impl LiveState {
                 self.coord_form = None;
                 self.action_notice = None;
                 KeyAction::Submit(OperatorAction::HistoryPreview {
-                    channel,
+                    channel: local_target,
                     profile,
                     scope: "local".to_owned(),
                 })
@@ -5047,8 +5158,16 @@ impl LiveState {
             }
             KeyCode::Char('f') | KeyCode::Char('F') if self.view == LiveView::History => {
                 // It removes text as soon as the preview is there, so it must
-                // have been pressed where the view can be read.
+                // have been pressed where the view can be read and while the
+                // pinned channel is still intact (WT42-001).
                 if let Some(reason) = self.size_block() {
+                    self.set_action_notice(reason, true, false);
+                    return KeyAction::Continue;
+                }
+                if let Some((channel_id, channel, _)) = self.history_target.clone()
+                    && let Some(reason) = self.pinned_channel_error(&channel_id, &channel)
+                {
+                    self.history_apply_after_preview = false;
                     self.set_action_notice(reason, true, false);
                     return KeyAction::Continue;
                 }
@@ -5393,20 +5512,21 @@ impl LiveState {
         // prefill the policy form with the wrong row. Read it after the
         // preview; F and T replace this pending action with their apply step
         // and re-read the policy when that step settles.
+        let target_channel = if scope == "server" {
+            channel.clone()
+        } else {
+            channel_id.clone()
+        };
         if self.history_policy_is_stale() {
             self.history_policy_loading = true;
             self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
-                channel: if scope == "server" {
-                    channel.clone()
-                } else {
-                    channel_id
-                },
+                channel: target_channel.clone(),
                 profile: (scope == "server").then_some(profile.clone()),
                 scope: scope.to_owned(),
             });
         }
         KeyAction::Submit(OperatorAction::HistoryPreview {
-            channel,
+            channel: target_channel,
             profile,
             scope: scope.to_owned(),
         })
@@ -7164,7 +7284,9 @@ fn outcome_from_envelope(action: &OperatorAction, value: &Value) -> ActionOutcom
         let data = value.get("data");
         // A server has its own number for a channel, which nothing here knows.
         let key = match action {
-            OperatorAction::Join { .. } | OperatorAction::JoinPreview { .. } => "local_channel_id",
+            OperatorAction::Join { .. }
+            | OperatorAction::JoinPreview { .. }
+            | OperatorAction::CoordinationRead { .. } => "local_channel_id",
             _ => "channel_id",
         };
         let channel_id = data
@@ -7322,7 +7444,12 @@ fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
             }
         }
         OperatorAction::HistoryPreview { channel, scope, .. } => {
-            format!("{scope} retention preview ready for {channel}.")
+            let label = data
+                .and_then(|data| data.get("channel"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(channel);
+            format!("{scope} retention preview ready for {label}.")
         }
         OperatorAction::HistoryApply { .. } => {
             let state = data_str(data, "state");
@@ -10948,7 +11075,7 @@ mod tests {
         assert_eq!(
             state.handle_key(KeyCode::Char('z')),
             KeyAction::Submit(OperatorAction::HistoryPreview {
-                channel: "remote".into(),
+                channel: "c1".into(),
                 profile: "ops".into(),
                 scope: "local".into(),
             })
@@ -10957,7 +11084,7 @@ mod tests {
         assert!(state.history_loading);
         state.apply_action(
             &OperatorAction::HistoryPreview {
-                channel: "remote".into(),
+                channel: "c1".into(),
                 profile: "ops".into(),
                 scope: "local".into(),
             },
@@ -11061,7 +11188,7 @@ mod tests {
         let preview_id = "00000000-0000-4000-8000-0000000000f1".to_owned();
         state.apply_action(
             &OperatorAction::HistoryPreview {
-                channel: "remote".into(),
+                channel: "c1".into(),
                 profile: "ops".into(),
                 scope: "local".into(),
             },
@@ -12343,5 +12470,223 @@ mod tests {
                 "awaits(HistoryPolicyStatus) must reject renamed server target"
             );
         }
+    }
+
+    #[test]
+    fn cycle42_pinned_views_reject_renamed_and_mismatched_channel_ids() {
+        let ch_json = |id: &str, name: &str| {
+            serde_json::json!({
+                "channel_id": id,
+                "name": name,
+                "profile_id": "p1",
+                "profile": "p",
+                "remote_channel_id": format!("rc-{id}"),
+                "desired": "running",
+                "observed": "connected",
+                "generation": 1,
+                "bindings": [],
+                "threads": [],
+                "roster_count": 0,
+                "roster": [],
+                "queue": {"queued": 0, "uncertain": 0, "held": 0, "spool_bytes": 0, "quarantined": 0},
+                "held_drafts": [],
+                "detached": false,
+            })
+        };
+        let snap_initial = Snapshot::from_value(&serde_json::json!({
+            "ok": true,
+            "data": {
+                "channel_count": 1,
+                "service": {"paused": false},
+                "profiles": [{"profile_id": "p1", "name": "p", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [ch_json("c1", "ops")],
+                "bindings": [],
+            }
+        }))
+        .expect("initial");
+        let snap_renamed = Snapshot::from_value(&serde_json::json!({
+            "ok": true,
+            "data": {
+                "channel_count": 2,
+                "service": {"paused": false},
+                "profiles": [{"profile_id": "p1", "name": "p", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [ch_json("c1", "ops-old"), ch_json("c2", "ops")],
+                "bindings": [],
+            }
+        }))
+        .expect("renamed");
+
+        // 1. Local HistoryPreview uses immutable channel_id and rejects a
+        //    mismatched outcome.channel_id even before snapshot refresh.
+        let mut state = LiveState::default();
+        state.apply(snap_initial.clone());
+        let open = state.handle_key(KeyCode::Char('z'));
+        assert_eq!(
+            open,
+            KeyAction::Submit(OperatorAction::HistoryPreview {
+                channel: "c1".into(),
+                profile: "p".into(),
+                scope: "local".into(),
+            })
+        );
+        state.pending_action = None;
+        state.history_apply_after_preview = true;
+        let local_action = OperatorAction::HistoryPreview {
+            channel: "c1".into(),
+            profile: "p".into(),
+            scope: "local".into(),
+        };
+        state.apply_action(
+            &local_action,
+            ActionOutcome {
+                ok: true,
+                message: "local preview".into(),
+                channel_id: Some("c2".into()),
+                uncertain: false,
+                data: Some(serde_json::json!({
+                    "scope": "local",
+                    "channel": "ops",
+                    "cutoff": "2026-01-01T00:00:00Z",
+                    "counts": {"threads": 1, "messages": 2, "attachments": 0, "bytes": 128},
+                    "preview_id": "prev-wrong-channel",
+                })),
+            },
+        );
+        assert!(
+            state.pending_action.is_none(),
+            "mismatched channel_id must NEVER schedule HistoryApply"
+        );
+        assert!(state.history.is_none());
+        assert!(!state.history_loading);
+        assert!(!state.history_apply_after_preview);
+
+        // Positive control: matching channel_id DOES schedule HistoryApply.
+        state.history_loading = true;
+        state.history_apply_after_preview = true;
+        state.apply_action(
+            &local_action,
+            ActionOutcome {
+                ok: true,
+                message: "local preview".into(),
+                channel_id: Some("c1".into()),
+                uncertain: false,
+                data: Some(serde_json::json!({
+                    "scope": "local",
+                    "channel": "ops",
+                    "cutoff": "2026-01-01T00:00:00Z",
+                    "counts": {"threads": 1, "messages": 2, "attachments": 0, "bytes": 128},
+                    "preview_id": "prev-c1",
+                })),
+            },
+        );
+        assert!(matches!(
+            state.pending_action,
+            Some(OperatorAction::HistoryApply { ref preview_id }) if preview_id == "prev-c1"
+        ));
+
+        // 2. After concurrent rename c1 -> ops-old and c2 -> ops:
+        //    - Pressing F while history_loading is refused by pinned_channel_error.
+        //    - awaits() rejects server HistoryPreview, LifecycleStatus,
+        //      LifecyclePreview, CoordinationRead, and LeavePreview.
+        let mut renamed = LiveState::default();
+        renamed.apply(snap_initial.clone());
+        renamed.handle_key(KeyCode::Char('z'));
+        renamed.pending_action = None;
+        renamed.history_loading = true;
+        renamed.apply(snap_renamed.clone());
+        assert_eq!(renamed.handle_key(KeyCode::Char('f')), KeyAction::Continue);
+        assert!(
+            !renamed.history_apply_after_preview,
+            "F must not arm history_apply_after_preview after pinned channel rename"
+        );
+        assert!(renamed.action_error);
+
+        renamed.history_scope = "server".into();
+        let server_preview = OperatorAction::HistoryPreview {
+            channel: "ops".into(),
+            profile: "p".into(),
+            scope: "server".into(),
+        };
+        assert!(!renamed.awaits(&server_preview));
+        renamed.history_trim_after_preview = true;
+        renamed.apply_action(
+            &server_preview,
+            ActionOutcome {
+                ok: true,
+                message: "server preview".into(),
+                channel_id: Some("c2".into()),
+                uncertain: false,
+                data: Some(serde_json::json!({
+                    "scope": "server",
+                    "channel": "ops",
+                    "cutoff": "2026-01-01T00:00:00Z",
+                    "empty": false,
+                    "counts": {"threads": 1, "messages": 2, "attachments": 0, "bytes": 128},
+                    "preview_id": "prev-server-c2",
+                    "phrase": "TRIM ops c2 1",
+                })),
+            },
+        );
+        assert!(renamed.coord_form.is_none());
+        assert!(renamed.history.is_none());
+        assert!(!renamed.history_trim_after_preview);
+
+        // LifecycleStatus & LifecyclePreview on renamed channel
+        let mut life = LiveState::default();
+        life.apply(snap_initial.clone());
+        life.view = LiveView::Lifecycle;
+        life.lifecycle_target = Some(("c1".into(), "ops".into(), "p".into()));
+        let life_status = OperatorAction::LifecycleStatus {
+            channel: "ops".into(),
+            profile: "p".into(),
+        };
+        let life_preview = OperatorAction::LifecyclePreview {
+            channel: "ops".into(),
+            profile: "p".into(),
+            action: "archive".into(),
+        };
+        assert!(life.awaits(&life_status));
+        assert!(life.awaits(&life_preview));
+        life.apply(snap_renamed.clone());
+        assert!(!life.awaits(&life_status));
+        assert!(!life.awaits(&life_preview));
+
+        // CoordinationRead & LeavePreview on renamed channel
+        let mut dep = LiveState::default();
+        dep.apply(snap_initial);
+        dep.view = LiveView::Departure;
+        dep.departure_target = Some(("c1".into(), "ops".into(), "p".into()));
+        dep.coord_target = Some(("c1".into(), "ops".into(), "p".into()));
+        let coord_read = OperatorAction::CoordinationRead {
+            channel: "ops".into(),
+            profile: "p".into(),
+        };
+        let leave_preview = OperatorAction::LeavePreview {
+            channel: "ops".into(),
+            profile: "p".into(),
+            successor: None,
+        };
+        assert!(dep.awaits(&coord_read));
+        assert!(dep.awaits(&leave_preview));
+        dep.apply(snap_renamed);
+        assert!(!dep.awaits(&coord_read));
+        assert!(!dep.awaits(&leave_preview));
+
+        // CoordinationRead envelopes put the local UUID in `local_channel_id`
+        // while `channel_id` holds the remote server UUID; outcome_from_envelope
+        // must extract `local_channel_id` so pinned matching compares local IDs.
+        let coord_outcome = outcome_from_envelope(
+            &coord_read,
+            &serde_json::json!({
+                "ok": true,
+                "data": {
+                    "channel_id": "remote-uuid",
+                    "local_channel_id": "c1",
+                    "channel": "ops",
+                    "profile": "p"
+                }
+            }),
+        );
+        assert_eq!(coord_outcome.channel_id.as_deref(), Some("c1"));
     }
 }

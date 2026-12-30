@@ -185,6 +185,16 @@ pub fn session_run_stdin(
 pub struct SessionChild(Option<Child>);
 
 impl SessionChild {
+    #[allow(dead_code)]
+    pub fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    #[allow(dead_code)]
+    pub fn into_inner(mut self) -> Child {
+        self.0.take().expect("session child")
+    }
+
     pub fn wait_with_output(mut self) -> std::io::Result<Output> {
         self.0.take().expect("session child").wait_with_output()
     }

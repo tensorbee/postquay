@@ -1361,11 +1361,20 @@ fn now_seconds() -> i64 {
 /// Parse the documented `YYYY-MM-DDTHH:MM:SSZ` form used by the install record.
 fn parse_rfc3339(value: &str) -> Option<i64> {
     let bytes = value.as_bytes();
-    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
         return None;
     }
-    if bytes[13] != b':' || bytes[16] != b':' {
-        return None;
+    for &idx in &[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18] {
+        if !bytes[idx].is_ascii_digit() {
+            return None;
+        }
     }
     let year: i64 = value.get(0..4)?.parse().ok()?;
     let month: i64 = value.get(5..7)?.parse().ok()?;
@@ -1373,13 +1382,23 @@ fn parse_rfc3339(value: &str) -> Option<i64> {
     let hour: i64 = value.get(11..13)?.parse().ok()?;
     let minute: i64 = value.get(14..16)?.parse().ok()?;
     let second: i64 = value.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
         return None;
     }
-    if hour > 23 || minute > 59 || second > 60 {
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant).
@@ -1503,5 +1522,21 @@ mod tests {
             write_bundle(&directory.path().join("missing/child.json"), &json!({})),
             Err(DoctorError::InvalidPath)
         ));
+    }
+
+    #[test]
+    fn cycle42_parse_rfc3339_rejects_signed_and_invalid_dates() {
+        for invalid in [
+            "2026-01-01T-9:-9:-9Z",
+            "2026-+1-+1T+0:+0:+0Z",
+            "2026-02-31T-1:00:00+09:00",
+            "2026-01-01T00:00:00+09:00",
+            "2026-01-01T00:00:00Zjunk",
+            "2025-02-29T00:00:00Z",
+            "2026-02-31T00:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339(invalid), None, "{invalid}");
+        }
+        assert_eq!(parse_rfc3339("2024-02-29T12:34:56Z"), Some(1_709_210_096));
     }
 }

@@ -313,31 +313,32 @@ impl Drop for PollingSession {
 }
 
 /// Start `postquay session launch --binding BINDING -- PROGRAM` and return the
-/// child plus the session ID printed on stderr. The caller owns the child and
-/// must stop it.
+/// Drop-guarded child plus the session ID printed on stderr.
 fn spawn_program_session(
     home: &Path,
     cwd: &Path,
     binding: &str,
     program: &Path,
-) -> (Child, String) {
-    let mut child = agent::command(
-        home,
-        &[
-            "session",
-            "launch",
-            "--binding",
-            binding,
-            "--",
-            program.to_str().expect("program"),
-        ],
-    )
-    .current_dir(cwd)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .expect("spawn session");
+) -> (agent::SessionChild, String) {
+    let mut child = agent::SessionChild::new(
+        agent::command(
+            home,
+            &[
+                "session",
+                "launch",
+                "--binding",
+                binding,
+                "--",
+                program.to_str().expect("program"),
+            ],
+        )
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn session"),
+    );
     let stderr = child.stderr.take().expect("session stderr");
     let mut reader = BufReader::new(stderr);
     let mut line = String::new();
@@ -716,7 +717,7 @@ fn stop_revoke_and_disable_cancel_pending_wakes_and_prevent_a_launch() {
         &script,
     );
     let mut session = PollingSession {
-        child,
+        child: child.into_inner(),
         stop: stop.clone(),
     };
     sleep(Duration::from_millis(300));
@@ -892,7 +893,7 @@ fn a_channel_stop_and_a_session_revoke_kill_an_in_flight_launcher() {
         &script,
     );
     let mut session = PollingSession {
-        child: child_process,
+        child: child_process.into_inner(),
         stop: stop.clone(),
     };
     sleep(Duration::from_millis(300));
@@ -959,7 +960,7 @@ fn a_session_started_before_the_wake_never_marks_or_verifies_it() {
         &script,
     );
     let mut polling = PollingSession {
-        child,
+        child: child.into_inner(),
         stop: stop.clone(),
     };
     assert!(!session_id.is_empty());

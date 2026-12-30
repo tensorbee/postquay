@@ -35,7 +35,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -58,6 +58,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (18, include_str!("schema_018.sql")),
     (19, include_str!("schema_019.sql")),
     (20, include_str!("schema_020.sql")),
+    (21, include_str!("schema_021.sql")),
 ];
 
 #[derive(Debug)]
@@ -828,6 +829,13 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
                 missing.push(*trigger);
             }
         }
+    }
+    if version >= 21 {
+        missing.extend(missing_columns(
+            connection,
+            "sync_cursors",
+            &["drain_pending"],
+        )?);
     }
     if !missing.is_empty() {
         return Err(JournalError::IncompleteSchema { missing });
@@ -1658,19 +1666,19 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_twenty_one_journal() {
+    fn refuses_a_version_twenty_two_journal() {
         let path = temp_path();
         {
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 21).unwrap();
+            connection.pragma_update(None, "user_version", 22).unwrap();
         }
         let error = match Journal::open(&path) {
-            Ok(_) => panic!("schema 21 must be refused"),
+            Ok(_) => panic!("schema 22 must be refused"),
             Err(error) => error,
         };
         match error {
             JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 21);
+                assert_eq!(found, 22);
                 assert_eq!(supported, SCHEMA_VERSION);
             }
             other => panic!("unexpected error: {other}"),
@@ -2007,7 +2015,7 @@ mod tests {
             }
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 20);
+        assert_eq!(journal.schema_version().unwrap(), 21);
         let connection = journal.connection();
         let from_now: String = connection
             .query_row(

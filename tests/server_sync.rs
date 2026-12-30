@@ -225,12 +225,9 @@ fn events_page_is_exclusive_and_snapshot_pins_the_head() {
 /// Insert one synthetic message and its `message_published` event directly.
 /// Used only for a body whose escaped JSON exceeds the documented request cap.
 fn seed_escaped_message(server: &TestServer, channel_id: &str, agent_id: &str, body: &str) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
-    connection
-        .busy_timeout(std::time::Duration::from_secs(5))
-        .expect("busy timeout");
+    let mut connection = support::server::open_db(server.database());
     let transaction = connection
-        .unchecked_transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .expect("write transaction");
     let head: i64 = transaction
         .query_row(

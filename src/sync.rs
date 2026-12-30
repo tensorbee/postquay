@@ -280,6 +280,17 @@ impl StreamInfo {
 /// One operation whose post-revocation/logout S4-R3 hold failed transiently on
 /// SQLite and must be retried while kept in `being_sent` (LC40C-001, SC40-002,
 /// LC41C-002, LC41-003).
+/// One server-committed publish/reconcile acceptance whose local SQLite
+/// `mark_accepted` failed transiently and must be retried under `being_sent`
+/// before `expire_queued_excluding` or `queue_discard` can touch it
+/// (LC42-004 / LC42C-002 / LC42D-002 / SC42-002).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAccepted {
+    pub channel_id: String,
+    pub agent_id: String,
+    pub seq: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingRevokedHold {
     pub reason: &'static str,
@@ -343,6 +354,10 @@ pub struct SyncRuntime {
     /// `being_sent` so `expire_queued_excluding` cannot expire them before
     /// `may_have_arrived = 1` is recorded (LC41C-002).
     pub pending_uncertain: std::collections::HashSet<String>,
+    /// Server-committed sends whose local `mark_accepted` failed transiently on
+    /// SQLite; kept in `being_sent` and retried before expiry or discard
+    /// (LC42-004 / LC42C-002 / LC42D-002 / SC42-002).
+    pub pending_accepted: HashMap<String, PendingAccepted>,
     /// The highest hinted head per channel, coalescing repeated hints.
     pub hint_heads: HashMap<String, i64>,
     pub hint_generations: HashMap<String, i64>,
@@ -449,6 +464,7 @@ impl Default for SyncRuntime {
             pending_stream_auth: HashMap::new(),
             pending_revoked_holds: HashMap::new(),
             pending_uncertain: std::collections::HashSet::new(),
+            pending_accepted: HashMap::new(),
             hint_heads: HashMap::new(),
             hint_generations: HashMap::new(),
             poll_due: HashMap::new(),
@@ -2050,12 +2066,21 @@ pub fn ingest_events_notifying(
             }
         }
     }
+    let (known_generation, was_running): (i64, bool) = transaction
+        .query_row(
+            "SELECT generation, desired_state = 'running' FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| journal_error())?;
     let cursor_state = if page.has_more { "catching_up" } else { "idle" };
     transaction
         .execute(
             "UPDATE sync_cursors
              SET last_seq = ?3, snapshot_head = NULL, snapshot_generation = NULL,
-                 state = ?4, last_error = NULL, updated_at = ?5
+                 state = ?4,
+                 drain_pending = CASE WHEN ?4 = 'idle' THEN 0 ELSE drain_pending END,
+                 last_error = NULL, updated_at = ?5
              WHERE channel_id = ?1 AND device_id = ?2",
             params![
                 channel_id,
@@ -2082,17 +2107,22 @@ pub fn ingest_events_notifying(
             _ => {}
         }
     }
-    let known_generation: i64 = transaction
-        .query_row(
-            "SELECT generation FROM channels WHERE channel_id = ?1",
-            params![channel_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| journal_error())?;
     // Every page carries the newest generation, but the event that raised it
     // may be on a later page. Stop now, because by then it will not look new.
     if lifecycle.is_none() && page.has_more && page.generation > known_generation {
         lifecycle = Some("raised");
+    }
+    if lifecycle.is_some() && page.has_more && was_running {
+        // Record durable auto-drain continuation so remaining pages survive
+        // transient `blocked` states, 409/410/gap snapshot restarts, and daemon
+        // restarts without auto-syncing manually stopped channels (SC42-001).
+        transaction
+            .execute(
+                "UPDATE sync_cursors SET drain_pending = 1
+                 WHERE channel_id = ?1 AND device_id = ?2",
+                params![channel_id, device_id],
+            )
+            .map_err(|_| journal_error())?;
     }
     match lifecycle {
         Some("archived") => {
@@ -2258,6 +2288,13 @@ pub fn ingest_snapshot(
             record_answer(&transaction, channel_id, &own, message);
         }
     }
+    let was_running: bool = transaction
+        .query_row(
+            "SELECT desired_state = 'running' FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
     let (last_seq, snapshot_head, snapshot_generation, state) = if page.has_more {
         (
             page.next_after_seq.max(current.last_seq),
@@ -2345,12 +2382,13 @@ pub fn ingest_snapshot(
     // The final page carries the channel's lifecycle phase. A device that
     // rebuilt from a snapshot never saw the archive event, so the phase must
     // stop the channel and hold the older-generation work here (F-040).
+    let mut restored_stopped = 0usize;
     if !page.has_more {
         if page.phase != "archived" {
             // A channel restored while this device was offline: the snapshot
             // proves it reopened. Keep the binding stopped; only an explicit
             // `channel start` resumes it (F-040).
-            transaction
+            restored_stopped = transaction
                 .execute(
                     "UPDATE channels
                      SET desired_state = 'stopped',
@@ -2378,6 +2416,18 @@ pub fn ingest_snapshot(
             channel_id,
             page.generation,
         )?;
+    }
+    if was_running && (raised > 0 || page.phase == "archived" || restored_stopped > 0) {
+        // Keep auto-drain active across remaining snapshot pages AND the
+        // mandatory post-snapshot tail events replay (`state = 'idle'`), until
+        // `ingest_events_notifying` finishes with `has_more = false` (SC42-001).
+        transaction
+            .execute(
+                "UPDATE sync_cursors SET drain_pending = 1
+                 WHERE channel_id = ?1 AND device_id = ?2",
+                params![channel_id, device_id],
+            )
+            .map_err(|_| journal_error())?;
     }
     transaction
         .execute(
@@ -2954,7 +3004,9 @@ pub fn mark_state(
     connection
         .execute(
             "UPDATE sync_cursors
-             SET state = ?3, last_error = ?4, last_seq = ?5, updated_at = ?6
+             SET state = ?3,
+                 drain_pending = CASE WHEN ?3 = 'idle' THEN 0 ELSE drain_pending END,
+                 last_error = ?4, last_seq = ?5, updated_at = ?6
              WHERE channel_id = ?1 AND device_id = ?2",
             params![channel_id, device_id, state, error, last_seq, now_text()],
         )
@@ -3035,11 +3087,11 @@ pub fn target(connection: &Connection, channel_id: &str) -> Result<Option<SyncTa
     target_where(connection, channel_id, "c.desired_state = 'running'")
 }
 
-/// One remote channel that may continue draining an active multi-page sync or
-/// snapshot rebuild even after page 1 raised the generation and stopped it.
-/// Manually stopped idle channels and unstarted `state = 'snapshot'` channels
-/// (`snapshot_head IS NULL`, e.g. after `detach --remove-cache` + `reattach` or
-/// `sync repair` on a stopped channel) are excluded (LC41B-002 / SC41-004).
+/// One remote channel that may continue draining an active multi-page sync,
+/// snapshot rebuild, or post-snapshot tail replay even after page 1 raised the
+/// generation or saw `archived` and stopped it (SC42-001). Manually stopped
+/// channels (`drain_pending = 0`, including `detach --remove-cache` +
+/// `reattach` and `sync repair` on a stopped channel) are excluded.
 pub fn follow_up_target(
     connection: &Connection,
     channel_id: &str,
@@ -3051,19 +3103,17 @@ pub fn follow_up_target(
              SELECT 1 FROM sync_cursors sc
              WHERE sc.channel_id = c.channel_id
                AND sc.device_id = p.device_id
-               AND ((sc.state = 'snapshot' AND sc.snapshot_head IS NOT NULL)
-                    OR (sc.state = 'catching_up' AND sc.last_seq > 0))
+               AND sc.drain_pending = 1
          ))
          AND c.detached_at IS NULL
          AND c.observed_state NOT IN ('purged', 'membership_revoked', 'detached')",
     )
 }
 
-/// Remote channels whose cursor is mid-snapshot or mid-catch-up so a restart
-/// resumes draining even if page 1 already set `desired_state = 'stopped'`.
-/// Excludes unstarted `state = 'snapshot'` cursors (`snapshot_head IS NULL`)
-/// created by `detach --remove-cache` + `reattach` or `sync repair` on a
-/// stopped channel (LC41B-002 / SC41-004).
+/// Remote channels that must resume draining on daemon restart (either an
+/// auto-stopped channel with `drain_pending = 1`—even if transiently `blocked`,
+/// repairing with `snapshot_head = NULL`, or awaiting post-snapshot tail
+/// replay—or a running channel mid-snapshot) (SC42-001 / LC41B-002).
 pub fn snapshot_targets_in_progress(connection: &Connection) -> Result<Vec<String>, ErrorBody> {
     let mut statement = connection
         .prepare(
@@ -3071,8 +3121,10 @@ pub fn snapshot_targets_in_progress(connection: &Connection) -> Result<Vec<Strin
              FROM channels c
              JOIN profiles p ON p.profile_id = c.profile_id
              JOIN sync_cursors sc ON sc.channel_id = c.channel_id AND sc.device_id = p.device_id
-             WHERE ((sc.state = 'snapshot' AND sc.snapshot_head IS NOT NULL)
-                    OR (sc.state = 'catching_up' AND sc.last_seq > 0))
+             WHERE (sc.drain_pending = 1
+                    OR (c.desired_state = 'running'
+                        AND sc.state = 'snapshot'
+                        AND sc.snapshot_head IS NOT NULL))
                AND c.detached_at IS NULL
                AND c.observed_state NOT IN ('purged', 'membership_revoked', 'detached')
                AND c.remote_channel_id IS NOT NULL
@@ -3327,7 +3379,7 @@ pub fn repair(
         .execute(
             "UPDATE sync_cursors
              SET state = 'snapshot', snapshot_head = NULL,
-                 snapshot_generation = NULL, last_error = NULL,
+                 snapshot_generation = NULL, drain_pending = 0, last_error = NULL,
                  last_seq = ?4, updated_at = ?3
              WHERE channel_id = ?1 AND device_id = ?2",
             params![
@@ -4986,6 +5038,29 @@ mod tests {
                 own_agents: None,
             },
             true,
+        )
+        .unwrap();
+        // After the final snapshot page completes, `drain_pending = 1` keeps
+        // the auto-stopped channel eligible for its post-snapshot events tail
+        // (SC42-001), and clears once the tail fetch finishes (`has_more = false`).
+        assert!(
+            follow_up_target(journal.connection(), &channel_id)
+                .unwrap()
+                .is_some()
+        );
+        ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &EventsPage {
+                events: Vec::new(),
+                next_after_seq: 6,
+                head_seq: 6,
+                generation: 2,
+                visible_from_seq: 1,
+                has_more: false,
+                retention_revision: 0,
+            },
         )
         .unwrap();
         assert!(
@@ -6733,11 +6808,13 @@ mod tests {
             "follow_up_target must exclude unstarted stopped snapshot channel"
         );
 
-        // Once page 1 pins snapshot_head, a generation-stopped channel IS resumed.
+        // Once page 1 pins snapshot_head and sets drain_pending = 1, a
+        // generation-stopped channel IS resumed.
         journal
             .connection()
             .execute(
-                "UPDATE sync_cursors SET snapshot_head = 5 WHERE channel_id = ?1 AND device_id = ?2",
+                "UPDATE sync_cursors SET snapshot_head = 5, drain_pending = 1
+                 WHERE channel_id = ?1 AND device_id = ?2",
                 params![&channel_id, DEVICE],
             )
             .unwrap();
@@ -6808,6 +6885,127 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "purge_target must exclude already-purged channels"
+        );
+    }
+
+    #[test]
+    fn cycle42_drain_pending_survives_blocked_repair_and_snapshot_tail() {
+        // SC42-001: an auto-stopped channel with drain_pending = 1 keeps
+        // draining through blocked->require_snapshot and post-snapshot events
+        // tail until has_more == false, while a manually stopped channel
+        // (drain_pending = 0) never auto-drains.
+        let mut journal = crate::journal::Journal::open_in_memory().expect("journal");
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        ensure_cursor(journal.connection(), &channel_id, DEVICE, 1).unwrap();
+        let attr = || Attribution {
+            account_id: "acc-1".to_owned(),
+            device_id: "dev-1".to_owned(),
+            agent_id: "ag-1".to_owned(),
+            agent_name: "infra".to_owned(),
+            username: "alice".to_owned(),
+            hostname: "host".to_owned(),
+            session_id: "sess-1".to_owned(),
+        };
+        let page1 = EventsPage {
+            generation: 2,
+            visible_from_seq: 1,
+            head_seq: 4,
+            next_after_seq: 2,
+            has_more: true,
+            retention_revision: 0,
+            events: vec![
+                RemoteEvent {
+                    seq: 1,
+                    event_id: Uuid::new_v4().to_string(),
+                    kind: "channel_archived".to_owned(),
+                    attribution: attr(),
+                    payload: json!({"generation": 2}).to_string(),
+                    created_at: "2026-01-01T00:00:00Z".to_owned(),
+                    message: None,
+                },
+                RemoteEvent {
+                    seq: 2,
+                    event_id: Uuid::new_v4().to_string(),
+                    kind: "channel_restored".to_owned(),
+                    attribution: attr(),
+                    payload: json!({"generation": 2}).to_string(),
+                    created_at: "2026-01-01T00:00:01Z".to_owned(),
+                    message: None,
+                },
+            ],
+        };
+        ingest_events(journal.connection_mut(), &channel_id, DEVICE, &page1).unwrap();
+        // Channel was auto-stopped on generation advance with has_more == true.
+        let desired: String = journal
+            .connection()
+            .query_row(
+                "SELECT desired_state FROM channels WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(desired, "stopped");
+        let drain_pending: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT drain_pending FROM sync_cursors WHERE channel_id = ?1 AND device_id = ?2",
+                params![&channel_id, DEVICE],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            drain_pending, 1,
+            "auto-stop with has_more must set drain_pending = 1"
+        );
+        assert!(
+            follow_up_target(journal.connection(), &channel_id)
+                .unwrap()
+                .is_some(),
+            "auto-stopped channel with drain_pending = 1 must remain follow_up_target"
+        );
+        assert_eq!(
+            snapshot_targets_in_progress(journal.connection()).unwrap(),
+            vec![channel_id.to_owned()],
+            "auto-stopped channel with drain_pending = 1 must be resumed across restart/reconnect"
+        );
+
+        // Even if the next page triggers require_snapshot (snapshot_head = NULL),
+        // drain_pending = 1 keeps it eligible for recovery.
+        require_snapshot(journal.connection(), &channel_id, DEVICE, None).unwrap();
+        assert_eq!(
+            snapshot_targets_in_progress(journal.connection()).unwrap(),
+            vec![channel_id.to_owned()]
+        );
+
+        // Final page (has_more = false) clears drain_pending back to 0.
+        let page2 = EventsPage {
+            generation: 2,
+            visible_from_seq: 1,
+            head_seq: 2,
+            next_after_seq: 2,
+            has_more: false,
+            retention_revision: 0,
+            events: Vec::new(),
+        };
+        journal
+            .connection()
+            .execute(
+                "UPDATE sync_cursors SET state = 'catching_up', last_seq = 2
+                 WHERE channel_id = ?1 AND device_id = ?2",
+                params![&channel_id, DEVICE],
+            )
+            .unwrap();
+        ingest_events(journal.connection_mut(), &channel_id, DEVICE, &page2).unwrap();
+        assert!(
+            follow_up_target(journal.connection(), &channel_id)
+                .unwrap()
+                .is_none(),
+            "has_more = false must clear drain_pending = 0"
+        );
+        assert!(
+            snapshot_targets_in_progress(journal.connection())
+                .unwrap()
+                .is_empty()
         );
     }
 }

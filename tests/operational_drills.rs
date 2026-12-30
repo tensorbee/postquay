@@ -190,15 +190,23 @@ impl UploadLauncher {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         command.process_group(0);
-        let mut child = command.spawn().expect("spawn upload launcher");
-        child
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let mut launcher = Self {
+            child: command.spawn().expect("spawn upload launcher"),
+            output: Arc::clone(&output),
+            reader: None,
+        };
+        if let Err(error) = launcher
+            .child
             .stdin
             .take()
             .expect("launcher stdin")
             .write_all(input)
-            .expect("write launcher stdin");
-        let mut stdout = child.stdout.take().expect("launcher stdout");
-        let output = Arc::new(Mutex::new(Vec::new()));
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("write launcher stdin: {error}");
+        }
+        let mut stdout = launcher.child.stdout.take().expect("launcher stdout");
         let buffer = Arc::clone(&output);
         let reader = thread::spawn(move || {
             let mut chunk = [0u8; 4096];
@@ -214,11 +222,8 @@ impl UploadLauncher {
                 }
             }
         });
-        Self {
-            child,
-            output,
-            reader: Some(reader),
-        }
+        launcher.reader = Some(reader);
+        launcher
     }
 
     fn wait_json(&mut self, timeout: Duration) -> Value {
@@ -239,10 +244,12 @@ impl UploadLauncher {
 
 impl Drop for UploadLauncher {
     fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            unsafe {
-                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-            }
+        // Because `self.child` is never reaped prior to `Drop`, its PGID is
+        // still pinned; unconditionally signal the process group before
+        // `wait()` so a surviving `sleep 300` descendant cannot hang
+        // `reader.join()` after `session launch` exits (TESTA42-001).
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
         }
         let _ = self.child.wait();
         if let Some(reader) = self.reader.take() {

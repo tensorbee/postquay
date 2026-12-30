@@ -128,7 +128,7 @@ fn build_release_with_key_id(
         key,
         key_id,
         expires_at,
-        "20",
+        "21",
     );
 }
 
@@ -879,7 +879,7 @@ fn an_update_that_may_change_the_journal_copies_it_first() {
     ensure_journal(&directory);
     let expires = "2099-01-01T00:00:00Z";
     build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "21",
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "22",
     );
     let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -897,7 +897,7 @@ fn a_message_that_arrives_while_an_update_ends_is_not_lost_by_a_rollback() {
     let (key, _, mirror, binary) = prepare(&directory);
     let expires = "2099-01-01T00:00:00Z";
     build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "21",
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "22",
     );
     let guard = start_service(&directory);
     let lifecycle = state_dir(&directory).join("lifecycle.json");

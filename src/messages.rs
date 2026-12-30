@@ -1138,17 +1138,32 @@ pub fn mark_accepted(
         .execute_batch("SAVEPOINT mark_accepted_held")
         .map_err(|_| journal_error())?;
     let reconcile = (|| -> Result<(), ErrorBody> {
-        let held: Option<(i64, String, i64, String)> = connection
+        let held: Option<(Option<i64>, String, i64, String)> = connection
             .query_row(
                 "DELETE FROM held_drafts
                  WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
                  RETURNING rowid, message_id, generation, digest",
                 params![channel_id, agent_id, operation_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((Some(row.get(0)?), row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
             .map_err(|_| journal_error())?;
-        if let Some((place, message_id, generation, digest)) = held {
+        // Also reconcile rows concurrently moved to `sync_quarantine` by
+        // `quarantine_rows` (LC42-001).
+        let moved = match held {
+            Some(row) => Some(row),
+            None => connection
+                .query_row(
+                    "DELETE FROM sync_quarantine
+                     WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+                     RETURNING message_id, generation, digest",
+                    params![channel_id, agent_id, operation_id],
+                    |row| Ok((None, row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|_| journal_error())?,
+        };
+        if let Some((place, message_id, generation, digest)) = moved {
             let insert_sql = format!(
                 "INSERT INTO outbox
                  (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
@@ -1224,9 +1239,10 @@ pub fn mark_state(
         )
         .map_err(|_| journal_error())?;
     if updated == 0 && state == "uncertain" {
-        // Reconcile delivery doubt when a concurrent channel-scoped hold
-        // already moved the in-flight row to `held_drafts` (LC41D-004).
-        connection
+        // Reconcile delivery doubt when a concurrent channel-scoped hold or
+        // regression quarantine already moved the in-flight row (LC41D-004,
+        // LC42-001).
+        let held_updated = connection
             .execute(
                 "UPDATE held_drafts
                  SET may_have_arrived = 1
@@ -1234,6 +1250,16 @@ pub fn mark_state(
                 params![channel_id, agent_id, operation_id],
             )
             .map_err(|_| journal_error())?;
+        if held_updated == 0 {
+            connection
+                .execute(
+                    "UPDATE sync_quarantine
+                     SET may_have_arrived = 1
+                     WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+                    params![channel_id, agent_id, operation_id],
+                )
+                .map_err(|_| journal_error())?;
+        }
     }
     Ok(())
 }
@@ -1288,7 +1314,7 @@ pub fn mark_unanswered(
         )
         .map_err(|_| journal_error())?;
     if updated == 0 {
-        connection
+        let held_updated = connection
             .execute(
                 "UPDATE held_drafts
                  SET may_have_arrived = 1
@@ -1296,6 +1322,16 @@ pub fn mark_unanswered(
                 params![channel_id, agent_id, operation_id],
             )
             .map_err(|_| journal_error())?;
+        if held_updated == 0 {
+            connection
+                .execute(
+                    "UPDATE sync_quarantine
+                     SET may_have_arrived = 1
+                     WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+                    params![channel_id, agent_id, operation_id],
+                )
+                .map_err(|_| journal_error())?;
+        }
     }
     Ok(())
 }
@@ -1664,6 +1700,35 @@ pub fn waits_behind(
     }))
 }
 
+/// Resolve `(channel_id, sender_agent_id, message_id)` for an operation ID
+/// across `outbox`, `held_drafts`, and `sync_quarantine` so `QueueReconcile`
+/// can reconcile rows moved concurrently by a channel-scoped hold or
+/// regression quarantine (LC42-001 / LC42D-001 / SC42-003).
+pub fn operation_target(
+    connection: &Connection,
+    operation_id: &str,
+) -> Result<Option<(String, String, String)>, ErrorBody> {
+    for table in ["outbox", "held_drafts", "sync_quarantine"] {
+        let found: Option<(String, String, String)> = connection
+            .query_row(
+                &format!(
+                    "SELECT channel_id, sender_agent_id, message_id
+                     FROM {table}
+                     WHERE operation_id = ?1
+                     LIMIT 1"
+                ),
+                params![operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| journal_error())?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
 /// One stored queued or uncertain row by operation ID, or `None`.
 pub fn queue_entry(
     connection: &Connection,
@@ -1987,7 +2052,7 @@ pub fn doubt_operation(connection: &Connection, operation_id: &str) -> Result<()
         )
         .map_err(|_| journal_error())?;
     if updated == 0 {
-        connection
+        let held_updated = connection
             .execute(
                 "UPDATE held_drafts
                  SET may_have_arrived = 1
@@ -1995,6 +2060,16 @@ pub fn doubt_operation(connection: &Connection, operation_id: &str) -> Result<()
                 [operation_id],
             )
             .map_err(|_| journal_error())?;
+        if held_updated == 0 {
+            connection
+                .execute(
+                    "UPDATE sync_quarantine
+                     SET may_have_arrived = 1
+                     WHERE operation_id = ?1",
+                    [operation_id],
+                )
+                .map_err(|_| journal_error())?;
+        }
     }
     Ok(())
 }
@@ -2530,6 +2605,12 @@ fn mark_membership_revoked(
                  last_error = 'membership_revoked',
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?1 AND observed_state <> 'purged'",
+            params![channel_id],
+        )
+        .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "UPDATE sync_cursors SET drain_pending = 0 WHERE channel_id = ?1",
             params![channel_id],
         )
         .map_err(|_| journal_error())?;
@@ -8085,6 +8166,136 @@ mod tests {
             .connection()
             .query_row(
                 "SELECT may_have_arrived FROM held_drafts WHERE operation_id = ?1",
+                params![&op_doubt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mha3, 1);
+    }
+
+    #[test]
+    fn cycle42_reconciles_sync_quarantine_and_operation_target() {
+        // LC42-001 / LC42D-001 / SC42-003: mark_accepted, mark_state("uncertain"),
+        // mark_unanswered, doubt_operation, and operation_target cover
+        // sync_quarantine in addition to outbox and held_drafts.
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let insert_quarantined = |journal: &mut crate::journal::Journal, op: &str, msg: &str| {
+            let sql = format!(
+                "INSERT INTO outbox
+                 (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, staged_files, state, allow_queue, may_have_arrived,
+                  expires_at, queued_at, created_at, updated_at)
+                 VALUES ({NEXT_PLACE}, ?1, ?2, ?3, ?4, 1, 'd', '{{\"kind\":\"question\",\"body\":\"hi\"}}',
+                         '[]', 'queued', 1, 0, '2026-06-01T00:00:00Z',
+                         '2026-05-31T00:00:00Z', '2026-05-31T00:00:00Z', '2026-05-31T00:00:00Z')"
+            );
+            journal
+                .connection()
+                .execute(
+                    &sql,
+                    params![&context.channel_id, &context.agent_id, op, msg],
+                )
+                .unwrap();
+            crate::sync_quarantine::quarantine_regression(
+                journal.connection_mut(),
+                &context.channel_id,
+                "device-1",
+                0,
+                1,
+                "server_regression",
+            )
+            .unwrap();
+        };
+
+        let op_acc = Uuid::new_v4().to_string();
+        let msg_acc = Uuid::new_v4().to_string();
+        insert_quarantined(&mut journal, &op_acc, &msg_acc);
+        assert_eq!(
+            operation_target(journal.connection(), &op_acc).unwrap(),
+            Some((
+                context.channel_id.clone(),
+                context.agent_id.clone(),
+                msg_acc.clone(),
+            ))
+        );
+        mark_accepted(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &op_acc,
+            77,
+        )
+        .unwrap();
+        let receipt = receipt_for_owner(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &op_acc,
+        )
+        .expect("reconciled quarantined receipt must succeed");
+        assert_eq!(receipt["state"].as_str(), Some("accepted"));
+        assert_eq!(receipt["remote_seq"].as_i64(), Some(77));
+        let q_left: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM sync_quarantine WHERE operation_id = ?1",
+                params![&op_acc],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(q_left, 0);
+
+        let op_unc = Uuid::new_v4().to_string();
+        let msg_unc = Uuid::new_v4().to_string();
+        insert_quarantined(&mut journal, &op_unc, &msg_unc);
+        mark_state(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &op_unc,
+            "uncertain",
+            Some("uncertain_outcome"),
+        )
+        .unwrap();
+        let mha1: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT may_have_arrived FROM sync_quarantine WHERE operation_id = ?1",
+                params![&op_unc],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mha1, 1);
+
+        let op_unans = Uuid::new_v4().to_string();
+        let msg_unans = Uuid::new_v4().to_string();
+        insert_quarantined(&mut journal, &op_unans, &msg_unans);
+        mark_unanswered(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &op_unans,
+        )
+        .unwrap();
+        let mha2: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT may_have_arrived FROM sync_quarantine WHERE operation_id = ?1",
+                params![&op_unans],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mha2, 1);
+
+        let op_doubt = Uuid::new_v4().to_string();
+        let msg_doubt = Uuid::new_v4().to_string();
+        insert_quarantined(&mut journal, &op_doubt, &msg_doubt);
+        doubt_operation(journal.connection(), &op_doubt).unwrap();
+        let mha3: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT may_have_arrived FROM sync_quarantine WHERE operation_id = ?1",
                 params![&op_doubt],
                 |row| row.get(0),
             )
