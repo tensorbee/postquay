@@ -6,7 +6,7 @@ Add explicit task selection, attributed worktree progress and resume that checks
 
 ## Design
 
-Follow [Local task memory](../../docs/hld/18-task-memory-and-reviews.md#local-task-memory). Inspect bindings.rs, service.rs, CLI, TUI and Git context handling on the integration base before implementation.
+Follow [Local task memory](../../docs/hld/18-task-memory-and-reviews.md#local-task-memory). Extend the F-070 task journal through the existing service and CLI. Use the immutable binding ID as the progress stream identity. Record a full Git object ID and repository-relative references where supplied. Resolve the checkout from the approved binding. Run bounded, local Git reads outside the daemon accept loop, with explicit states for missing Git, moved HEAD, dirty worktrees and missing targets. Compare a check's recorded target before displaying it as current. Apply canonical brief edits against an expected revision and retain conflicting proposals with their author and operation receipt. Add a Tasks view under the selected project with a keyboard-accessible picker, latest saved time and selection pinned by task ID.
 
 ## Tests
 

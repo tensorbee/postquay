@@ -318,6 +318,7 @@ struct TerminalFlags {
 enum Route {
     Demo(TerminalFlags),
     Tui(TerminalFlags),
+    TaskTui,
     Help,
     AgentContext,
     AgentSend(Vec<String>),
@@ -339,6 +340,7 @@ enum Route {
     AgentReceipt(String),
     AgentMemoryWrite(&'static str),
     AgentMemoryResume(String, Option<i64>),
+    AgentMemoryList(Option<String>),
     AgentAttachment(String, i64),
     AgentClaim(String, bool),
     AgentRenew(String, bool),
@@ -500,6 +502,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
     match route(&args, inherited.is_some()) {
         Route::Demo(flags) => demo(flags),
         Route::Tui(flags) => tui(flags),
+        Route::TaskTui => task_tui(),
         Route::Help => {
             print!("{}{}", banner(), help());
             ExitCode::SUCCESS
@@ -530,15 +533,44 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 Err(error) => failure(error),
             }
         }
-        Route::AgentMemoryResume(task_id, before) => {
+        Route::AgentMemoryList(after) => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
             };
             service_result(service::task_memory(
+                "memory_list",
+                session,
+                serde_json::json!({"after": after}),
+            ))
+        }
+        Route::AgentMemoryResume(task_id, before) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            let result = service::task_memory(
                 "memory_resume",
                 session,
                 serde_json::json!({"task_id": task_id, "before": before}),
-            ))
+            )
+            .map(|mut envelope| {
+                if let Some(root) = envelope
+                    .pointer("/context/root")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let root = std::path::PathBuf::from(root);
+                    let binding = envelope
+                        .pointer("/context/binding")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    crate::task_checkout::annotate(
+                        &root,
+                        binding.as_deref(),
+                        &mut envelope["data"],
+                    );
+                }
+                envelope
+            });
+            service_result(result)
         }
         Route::AgentAttachment(message_id, file_id) => {
             agent_attachment(session.as_deref(), &message_id, file_id)
@@ -823,6 +855,7 @@ fn route(args: &[String], has_session: bool) -> Route {
             Route::CommandHelp(asked_for_help(args).unwrap_or_default())
         }
         [first, rest @ ..] if first == "demo" => route_terminal(rest, false),
+        [first, second] if first == "tui" && second == "tasks" => Route::TaskTui,
         [first, rest @ ..] if first == "tui" => route_terminal(rest, true),
         // Names and owners are the operator's to change, not an agent's.
         [first, verb, ..]
@@ -3469,6 +3502,17 @@ fn route_agent(args: &[String]) -> Route {
         "memory" if exact(args, &["memory", "append", "--stdin", "--json"]) => {
             Route::AgentMemoryWrite("memory_append")
         }
+        "memory" if exact(args, &["memory", "edit-brief", "--stdin", "--json"]) => {
+            Route::AgentMemoryWrite("memory_edit_brief")
+        }
+        "memory" if args.get(1).is_some_and(|verb| verb == "list") => {
+            match parse_command_args(&args[2..], &["after"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    Route::AgentMemoryList(values.remove("after"))
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
         "memory" if args.get(1).is_some_and(|verb| verb == "resume") => {
             match parse_command_args(&args[2..], &["task", "before"], &["json"]) {
                 Ok((positionals, mut values, _)) if positionals.is_empty() => {
@@ -5794,6 +5838,40 @@ fn demo(flags: TerminalFlags) -> ExitCode {
     }
 }
 
+fn task_tui() -> ExitCode {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return failure(ErrorBody::new(
+            "tui_required",
+            false,
+            "Open Tasks in an interactive terminal.",
+        ));
+    }
+    let folder = match std::env::current_dir().and_then(|path| path.canonicalize()) {
+        Ok(folder) => folder,
+        Err(_) => return failure(ErrorBody::invalid_payload()),
+    };
+    let Some(folder) = folder.to_str() else {
+        return failure(ErrorBody::invalid_payload());
+    };
+    let value = match service::folder_binding(folder) {
+        Ok(value) if value["ok"] == true => value,
+        Ok(value) => return print_service_value(&value),
+        Err(error) => return service_failure(error),
+    };
+    let binding = &value["data"]["binding"];
+    let (Some(id), Some(project)) = (binding["binding_id"].as_str(), binding["channel"].as_str())
+    else {
+        return failure(ErrorBody::invalid_payload());
+    };
+    match crate::task_tui::run(id.to_owned(), project.to_owned()) {
+        Ok(outcome) => ExitCode::from(outcome.exit_code()),
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn tui(flags: TerminalFlags) -> ExitCode {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return failure(ErrorBody::new(
@@ -5930,6 +6008,7 @@ All commands:
                                 Open the offline sandbox preview. --plain
                                 selects ASCII glyphs with no colour.
   postquay tui [--no-color] [--plain] [--no-alt-screen]
+  postquay tui tasks             Create or resume a task in the bound folder.
                                 Open the live local operator view and controls;
                                 C H T J V L open coordination, handover,
                                 transfer, join, departure and detach; Y opens
@@ -6497,7 +6576,9 @@ All commands:
   postquay agent receipt OPERATION_ID --json
   postquay agent memory create --stdin --json
   postquay agent memory append --stdin --json
+  postquay agent memory list [--after ID] --json
   postquay agent memory resume --task ID [--before SEQUENCE] --json
+  postquay agent memory edit-brief --stdin --json
                                 Read a caller-scoped operation receipt; a
                                 transfer receipt is readable by the target and
                                 the outgoing holder.

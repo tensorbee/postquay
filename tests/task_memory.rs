@@ -45,14 +45,14 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     let db = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
     db.busy_timeout(std::time::Duration::from_secs(5))
         .expect("busy timeout");
-    db.execute_batch("DROP TABLE task_events; DROP TABLE tasks; PRAGMA user_version = 22;")
+    db.execute_batch("DROP TABLE task_brief_edits; DROP TABLE task_events; DROP TABLE tasks; PRAGMA user_version = 22;")
         .expect("fixture retains the schema 22 project data");
     daemon = agent::start(&home);
     agent::wait_ready(&home);
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 23);
+    assert_eq!(version, 24);
 
     let create = json!({
         "operation_id": Uuid::new_v4().to_string(),
@@ -134,6 +134,17 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
         .kill()
         .expect("abrupt daemon stop after acknowledgement");
     daemon.wait().expect("reap daemon");
+    {
+        let conn = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        conn.execute_batch(
+            "DROP TABLE task_brief_edits;
+             ALTER TABLE task_events DROP COLUMN base_commit;
+             ALTER TABLE task_events DROP COLUMN checkout_dirty;
+             ALTER TABLE task_events DROP COLUMN path_references;
+             PRAGMA user_version = 23;",
+        )
+        .expect("restore pre-migration schema with existing task records");
+    }
     let _daemon = agent::start(&home);
     agent::wait_ready(&home);
     assert_eq!(ok(append_at(&root, &binding, &append)), append_receipt);
@@ -170,4 +181,136 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     ));
     assert_eq!(earlier["events"].as_array().expect("second page").len(), 2);
     assert!(earlier["next_before"].is_null());
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.name=Synthetic",
+            "-c",
+            "user.email=synthetic@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+        .expect("run Git in fixture");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout)
+        .expect("git output")
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn task_resume_distinguishes_worktrees_and_keeps_conflicting_briefs() {
+    let home = agent::home();
+    let _daemon = agent::start(&home);
+    agent::wait_ready(&home);
+    let (root, first) = project(&home, "parallel");
+    git(&root, &["init", "--quiet", "--template="]);
+    std::fs::write(root.join("reference"), "synthetic").expect("reference");
+    git(&root, &["add", "reference"]);
+    git(&root, &["commit", "--quiet", "-m", "Initial"]);
+    let base = git(&root, &["rev-parse", "HEAD"]);
+    let second_root = home.join("second");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            second_root.to_str().expect("worktree"),
+            &base,
+        ],
+    );
+    let second = agent::bind(&home, &second_root, "parallel", "reviewer");
+    let write = |cwd: &Path, binding: &str, verb: &str, payload: Value| {
+        agent::session_run_stdin(
+            &home,
+            cwd,
+            binding,
+            &["agent", "memory", verb, "--stdin", "--json"],
+            payload.to_string().as_bytes(),
+        )
+    };
+    let created = ok(write(
+        &root,
+        &first,
+        "create",
+        json!({
+            "operation_id": Uuid::new_v4().to_string(), "title": "Parallel task", "goal": "Check a reference",
+        }),
+    ));
+    let task = created["task_id"].as_str().expect("task");
+    let listed = ok(agent::session_run_in(
+        &home,
+        &root,
+        &first,
+        &["agent", "memory", "list", "--json"],
+    ));
+    assert_eq!(listed["tasks"][0]["task_id"], task);
+    let check = json!({
+        "operation_id": Uuid::new_v4().to_string(), "task_id": task, "kind": "check",
+        "text": "Checked the reference", "base_commit": base, "checkout_dirty": false,
+        "references": ["reference"],
+    });
+    ok(write(&root, &first, "append", check.clone()));
+    let mut other = check;
+    other["operation_id"] = json!(Uuid::new_v4().to_string());
+    other["text"] = json!("Independent progress");
+    ok(write(&second_root, &second, "append", other));
+    let resume = |cwd: &Path, binding: &str| {
+        ok(agent::session_run_in(
+            &home,
+            cwd,
+            binding,
+            &["agent", "memory", "resume", "--task", task, "--json"],
+        ))
+    };
+    git(
+        &root,
+        &["commit", "--quiet", "--allow-empty", "-m", "Advance"],
+    );
+    std::fs::remove_file(root.join("reference")).expect("remove synthetic reference");
+    let resumed = resume(&root, &first);
+    assert_eq!(resumed["checkout"]["state"], "dirty");
+    assert_eq!(resumed["latest_check"], "needs_rerun");
+    assert_eq!(
+        resumed["events"][0]["verification"]["revision"],
+        "other_worktree"
+    );
+    assert_eq!(resumed["events"][0]["author"]["binding_id"], second);
+    assert_eq!(resumed["events"][1]["verification"]["revision"], "moved");
+    assert_eq!(
+        resumed["events"][1]["verification"]["unavailable_references"],
+        json!(["reference"])
+    );
+    assert_eq!(
+        resume(&second_root, &second)["latest_check"],
+        "current_claim"
+    );
+
+    let mut edit = json!({
+        "operation_id": Uuid::new_v4().to_string(), "task_id": task,
+        "expected_revision": 1, "title": "Current brief", "goal": "Check the new revision",
+    });
+    assert_eq!(
+        ok(write(&root, &first, "edit-brief", edit.clone()))["revision"],
+        2
+    );
+    edit["operation_id"] = json!(Uuid::new_v4().to_string());
+    edit["title"] = json!("Competing proposal");
+    let rejected = write(&second_root, &second, "edit-brief", edit.clone());
+    let rejected_body = agent::envelope(&rejected);
+    error(rejected, "stale_revision");
+    let retry = agent::envelope(&write(&second_root, &second, "edit-brief", edit));
+    assert_eq!(retry["error"]["details"], rejected_body["error"]["details"]);
+    let resumed = resume(&root, &first);
+    assert_eq!(resumed["brief"]["title"], "Current brief");
+    assert_eq!(resumed["brief_proposals"][0]["title"], "Competing proposal");
+    assert_eq!(resumed["brief_proposals"][0]["binding_id"], second);
 }

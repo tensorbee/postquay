@@ -17,10 +17,10 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
 | F-070 | [plan](../../.claude/plans/F-070-design.md) | Durable local task journal | M | done | - | F-015, F-049 |
-| F-071 | [plan](../../.claude/plans/F-071-design.md) | Resume and parallel worktree progress | M | pending | - | F-070 |
+| F-071 | [plan](../../.claude/plans/F-071-design.md) | Resume and parallel worktree progress | M | done | - | F-070 |
 | F-072 | [plan](../../.claude/plans/F-072-design.md) | Incremental capture and Claude Code–Codex recovery | L | pending | - | F-071, F-050 |
 | F-073 | [plan](../../.claude/plans/F-073-design.md) | Local controls, private preferences and recovery runbook | M | pending | - | F-071, F-072 |
 
-Ready to start: F-071
+Ready to start: F-072
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.

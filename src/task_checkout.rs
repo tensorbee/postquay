@@ -1,0 +1,175 @@
+//! Local Git observations for a task resume. The CLI supplies the approved binding root.
+use serde_json::{Value, json};
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const READ_LIMIT: u64 = 4096;
+const TIMEOUT: Duration = Duration::from_secs(3);
+
+fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        stdout.take(READ_LIMIT).read_to_end(&mut output)?;
+        Ok::<Vec<u8>, std::io::Error>(output)
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let output = reader.join().ok()?.ok()?;
+    if status.success() { Some(output) } else { None }
+}
+
+pub fn observe(root: &Path) -> Value {
+    let Some(head) = git(root, &["rev-parse", "--verify", "HEAD"]).and_then(|bytes| {
+        let head = std::str::from_utf8(&bytes).ok()?.trim();
+        ((head.len() == 40 || head.len() == 64)
+            && head.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| head.to_owned())
+    }) else {
+        return json!({"state": "unavailable", "head": null, "dirty": null});
+    };
+    let dirty = git(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=normal",
+            "--",
+            ".",
+        ],
+    )
+    .map(|status| !status.is_empty());
+    let state = match dirty {
+        Some(true) => "dirty",
+        Some(false) => "clean",
+        None => "unverified",
+    };
+    json!({"state": state, "head": head, "dirty": dirty})
+}
+
+pub fn annotate(root: &Path, binding: Option<&str>, data: &mut Value) {
+    let checkout = observe(root);
+    let canonical = root.canonicalize().ok();
+    let mut latest_check = "unverified";
+    let mut found_check = false;
+    if let Some(events) = data["events"].as_array_mut() {
+        for event in events {
+            let local = binding.is_some() && event["author"]["binding_id"].as_str() == binding;
+            let head = event["base_commit"].as_str();
+            let observed_head = checkout["head"].as_str();
+            let revision = match (head, observed_head, local) {
+                (Some(saved), Some(current), true) if saved.eq_ignore_ascii_case(current) => {
+                    "matches"
+                }
+                (Some(_), Some(_), true) => "moved",
+                (_, _, false) => "other_worktree",
+                _ => "unverified",
+            };
+            let missing = event["references"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|reference| {
+                    local
+                        && !canonical.as_ref().is_some_and(|base| {
+                            base.join(reference)
+                                .canonicalize()
+                                .is_ok_and(|path| path.starts_with(base))
+                        })
+                })
+                .collect::<Vec<_>>();
+            if local && !found_check && event["kind"] == "check" {
+                found_check = true;
+                latest_check = match (
+                    revision,
+                    checkout["dirty"].as_bool(),
+                    event["checkout_dirty"].as_bool(),
+                    missing.is_empty(),
+                ) {
+                    ("matches", Some(false), Some(false), true) => "current_claim",
+                    ("moved", _, _, _)
+                    | (_, Some(true), _, _)
+                    | (_, _, Some(true), _)
+                    | (_, _, _, false) => "needs_rerun",
+                    _ => "unverified",
+                };
+            }
+            event["verification"] =
+                json!({"revision": revision, "unavailable_references": missing});
+        }
+    }
+    data["checkout"] = checkout;
+    data["latest_check"] = json!(latest_check);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_observation_tracks_commits_and_dirty_workspace() {
+        let root = tempfile::tempdir().expect("workspace");
+        assert_eq!(observe(root.path())["state"], "unavailable");
+        let setup = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(root.path())
+                .args([
+                    "-c",
+                    "user.name=Synthetic",
+                    "-c",
+                    "user.email=synthetic@example.invalid",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .expect("local Git");
+            assert!(output.status.success(), "{output:?}");
+        };
+        setup(&["init", "--quiet", "--template="]);
+        setup(&["commit", "--quiet", "--allow-empty", "-m", "initial"]);
+        let first = observe(root.path());
+        assert_eq!(first["state"], "clean");
+        std::fs::write(root.path().join("reference.txt"), "synthetic").expect("file");
+        let dirty = observe(root.path());
+        assert_eq!(dirty["state"], "dirty");
+        assert_eq!(dirty["head"], first["head"]);
+        setup(&["add", "reference.txt"]);
+        setup(&["commit", "--quiet", "-m", "reference"]);
+        let second = observe(root.path());
+        assert_eq!(second["state"], "clean");
+        assert_ne!(first["head"], second["head"]);
+    }
+}
