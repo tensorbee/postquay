@@ -1,0 +1,87 @@
+{
+  "summary": "Round 43 independent read-only audit of pass 1b-local-core-files at commit 6a1de57. All assigned modules (src/retention.rs, src/journal.rs, src/bindings.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, and src/ipc/{mod,unix,windows}.rs) and their downstream call paths in src/service.rs, src/sync.rs, src/messages.rs, src/attachments.rs, src/sync_quarantine.rs, src/threads.rs, src/snapshot.rs, src/legacy/adapter.rs, src/cli.rs, and src/server/retention.rs were audited end-to-end. All Cycle 42 and earlier fixed-pending-review findings in this area (LC42B-001, LC42B-002, LC42B-003, SC42-001, LC41B-002, LC40B-001, LC36C-01, LC35D-04, LC36D-03, ARCH37-005, ARCH38-002, LC-002, LC-007, LC-008, LC-009, LC-011, CONC-01) were independently verified in code with no regressions. One low-severity IPC input-validation parity defect (LC43B-001, P4) was confirmed: history_preview_command in src/service.rs omits the 1..=retention::MAX_OLDER_THAN_SECONDS bounds check on older_than_seconds, accepting 0 (cutoff = now) and values > MAX_OLDER_THAN_SECONDS on local-scope previews despite retention::parse_age_seconds and server::retention::validate refusing both. No release blockers were found.",
+  "findings": [
+    {
+      "id": "LC43B-001",
+      "title": "IPC history_preview omits older_than_seconds bounds check (1..=MAX_OLDER_THAN_SECONDS)",
+      "category": "functional_correctness_and_contracts",
+      "location": "src/service.rs:13040-13095 (history_preview_command)",
+      "evidence": "In src/service.rs:13040-13046, history_preview_command parses older_than_seconds solely via value.as_u64() without checking 1..=retention::MAX_OLDER_THAN_SECONDS. For scope == \"local\", lines 13085-13091 pass older_than_seconds directly into retention::cutoff_from_age(SystemTime::now(), older_than_seconds.unwrap_or_default()), where 0 produces cutoff = now and values > MAX_OLDER_THAN_SECONDS saturate to 1970-01-01T00:00:00Z (src/retention.rs:378-383). By contrast, retention::parse_age_seconds (src/retention.rs:386-409) documents and enforces `if seconds == 0 || seconds > MAX_OLDER_THAN_SECONDS { return None; }`, retention::local_policy_set (src/retention.rs:1203) enforces `86_400..=MAX_OLDER_THAN_SECONDS`, and server-side validation in src/server/retention.rs:58 enforces `seconds > 0 && seconds <= retention::MAX_OLDER_THAN_SECONDS` (returning invalid_payload).",
+      "reproduction": "1. Start the local daemon with a seeded remote channel containing a resolved thread committed 1 second ago.\n2. Send raw IPC JSON `{\"version\":1,\"request_id\":\"<uuid>\",\"command\":\"history_preview\",\"channel\":\"<channel>\",\"scope\":\"local\",\"older_than_seconds\":0}` (or `\"older_than_seconds\":18446744073709551615`) over the daemon socket.\n3. Observe `ok: true` with `cutoff` equal to current UTC time (or `1970-01-01T00:00:00Z`) and, for `0`, a valid live `preview_id` eligible for `history_apply`, instead of `ok: false` with `error.code == \"invalid_request\"`.",
+      "root_cause": "CLI validation (`src/cli.rs:2192`) parses `--older-than` through `retention::parse_age_seconds`, and server-scope previews are later validated by `src/server/retention.rs:58`, so the daemon IPC boundary in `history_preview_command` validated `before` with `retention::normalize_cutoff` but omitted the matching `1..=retention::MAX_OLDER_THAN_SECONDS` range check on `older_than_seconds`.",
+      "impact": "A direct IPC caller sending `older_than_seconds: 0` bypasses the documented non-zero relative-age guard and receives a valid local preview ticket whose cutoff is the current second (making all resolved/informational threads immediately eligible for `history_apply`), while values above `MAX_OLDER_THAN_SECONDS` silently saturate to UNIX epoch instead of failing closed with `invalid_request`. For `scope == \"server\"`, invalid `older_than_seconds` values also unnecessarily consume a worker request before the server rejects them. Impact is P4 because the CLI (`parse_age_seconds`) and TUI (preset day values) prevent accidental typos, and `history_apply` still enforces all active-thread/barrier exclusions and requires a second explicit apply call.",
+      "recommendation": "In `src/service.rs::history_preview_command`, immediately after parsing `older_than_seconds`, reject `Some(seconds)` when `seconds == 0 || seconds > retention::MAX_OLDER_THAN_SECONDS` with `Err(invalid_request())` before resolving the channel or branching on `scope` (matching `retention::parse_age_seconds` and `src/server/retention.rs::validate`).",
+      "tradeoffs": "No behavioral regression for valid CLI, TUI, or server-parity callers; aligns local IPC and server HTTP validation and avoids wasted worker RPCs on invalid server-scope ages.",
+      "verification": "Add unit tests in `src/service.rs` dispatching `history_preview` with `older_than_seconds: 0` and `older_than_seconds: retention::MAX_OLDER_THAN_SECONDS + 1` for both `scope: \"local\"` and `scope: \"server\"`, asserting `error.code == \"invalid_request\"`, plus boundary acceptance for `1` and `retention::MAX_OLDER_THAN_SECONDS`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Deterministic attachment cache deletions in bindings::detach, finish_local_trim, start_hydration, and PendingHydration::apply are consistently performed synchronously after SQLite commit (preventing async FilePool::remove races on re-hydration), while server_retirement paths permanently block re-hydration.",
+    "SC42-001 local schema 21 (sync_cursors.drain_pending) is wired cleanly across schema_021.sql, journal::validate, bindings (manual stop/detach/reattach/purge), messages::mark_membership_revoked, sync::repair, sync::ingest_events_notifying, sync::ingest_snapshot, follow_up_target, and snapshot_targets_in_progress.",
+    "FilePool copy path (RealFs::copy + open_source_regular) enforces O_NOFOLLOW | O_NONBLOCK, fstat regular-file and (dev, ino) identity checks before/after copy, bounded import concurrency via RAII ImportPlace, and clean temp-file release on every failure path across PendingAttach, PendingIngest, and PendingImport.",
+    "Unix IPC framing and fallback directory handling enforce whole-message IO_TIMEOUT (CONC-01), owner-only permissions with private runtime directory fallback when /tmp names are squatted (LC-011), peer UID verification via SO_PEERCRED/getpeereid, and clean wake-pipe shutdown.",
+    "Pure retention eligibility engine (src/retention.rs) shares threads::derive_state, fails closed on missing roots and unparseable timestamps, excludes legacy messages not confirmed on the share via messages_on_share, protects reply parents across outbox/held_drafts/sync_quarantine (LC42B-003), and pauses scheduled trims on purged or detached channels (LC42B-002).",
+    "Contract field allowlists in src/contract.rs match src/service.rs reject_fields lists across send, reply, resolve, claim, renew, release, effect_record, effect_resolve, inbox, transition_preview, and transition_apply."
+  ],
+  "coverage": [
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read lines 1-3717 in full. Verified pure evaluation precedence, LocalPreviewStore bounds/expiry, local_preview_inner, apply_local_rows/trim_thread, local_policy_set/status/due/record_run/pause, and legacy messages_on_share protection. Verified LC42B-003 (sync_quarantine reply-parent protection at lines 789-794 and test at lines 3651-3716), LC38B-001 (fail-closed SQLite reads in local_policy_status/set at lines 1221-1335), and ARCH38-002 (+channel_id hints at lines 777-783)."
+    },
+    {
+      "module": "src/journal.rs + src/schema_020.sql + src/schema_021.sql + tests/journal_schema.rs",
+      "depth": "full",
+      "note": "Read all production code in src/journal.rs (lines 1-1010, plus tests 1011-1600 and 3400-3943), src/schema_020.sql (1-174), src/schema_021.sql (1-8), and tests/journal_schema.rs (1-1132). Verified SC42-001 schema 21 migration and validate() coverage (src/journal.rs:38, 63, 838-844) and transactional per-version migration atomicity."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read lines 1-3053 in full. Verified LC42B-001 (adopt_remote_channel validates name, calls free_agent_name, updates display_name at lines 1787-1823, test at 2978-3052), LC-002 (cache files deleted only when cache_cleared at lines 619-626), LC-007/CLI-002/SYNC-012 (roster origin/binding_count mapping at lines 1934-1992), LC-009/SYNC-011 (discard_pending_rows and export_pending cover sync_quarantine at lines 647-668, 709-729), LC35D-04/LC36D-03 (set_observed_lifecycle preserves purged/detached/membership_revoked at lines 995-1029), LC36C-01 (synchronous unlink of deterministic cache paths at lines 612-625), ARCH37-005/LC39B-001 (+channel_id hints on outbox queries at lines 416-423, 661, 686), LC39B-002 (validate_session_context preserves journal_error), and SC42-001 (drain_pending = 0 on manual stop/detach/reattach/purge at lines 298-305, 594-599, 864-869, 956-966)."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read lines 1-1165 in full. Verified quota reservation, staging, release, startup sweep, and LC-009/SYNC-011 (unreferenced_staged checks sync_quarantine.staged_files at lines 256-288)."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read lines 1-1736 in full. Verified LC38B-002 (open_source_regular with O_NOFOLLOW | O_NONBLOCK and fstat identity verification before/after copy), bounded FilePool workers and ImportPlace RAII accounting, and atomic cache/spool finalize and quarantine paths."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read lines 1-1998 in full. Verified protocol constants, AGENT_OPERATIONS, SERVER_ERRORS, exit_code_for parity, and remote_pending read/write classification."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read lines 1-469 in full. Cross-checked all capability blocks, limits, and stdin field allowlists against src/service.rs reject_fields handlers."
+    },
+    {
+      "module": "src/ipc/mod.rs + src/ipc/unix.rs + src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read all three IPC modules in full (mod.rs 1-203, unix.rs 1-1067, windows.rs 1-966). Verified LC-011 (fallback_dirs and private_runtime_dir handling in unix.rs:424-482) and CONC-01 (whole-message IO_TIMEOUT enforcement in unix.rs:45-68, 127-130, 297-302)."
+    },
+    {
+      "module": "Downstream callers (src/service.rs, src/sync.rs, src/messages.rs, src/attachments.rs, src/sync_quarantine.rs, src/threads.rs, src/snapshot.rs, src/legacy/adapter.rs, src/cli.rs, src/server/retention.rs, docs/retention.md, docs/removal.md, tests/local_trim.rs)",
+      "depth": "partial",
+      "note": "Followed execution paths out of assigned modules. Verified LC42B-002 (src/service.rs:13792-13803, test at 42396-42437), LC-008 (DeferredKind::Roster local_channel_id at src/service.rs:16919-16927, 17497-17507), LC40B-001 (reset_channel on detach/reattach at src/service.rs:9029-9036, 9085-9088, 20185-20195 and src/sync.rs:699-725), LC41B-002/SC42-001 (src/sync.rs:2084-2122, 2345-2361, 2418-2428, 2862-2874, 2939-2999, 3349-3355; src/messages.rs:2607-2611; src/service.rs:21922-21931), LC36C-01 (synchronous cache unlinks at src/service.rs:4565, 6946-6949, 13419-13426), CONC-01 (bounded AcceptLoop reading attendants at src/service.rs:1686-1780), ARCH38-002 (src/snapshot.rs:490-544), and identified LC43B-001 at src/service.rs:13040-13095."
+    }
+  ],
+  "checks_run": [
+    "Read-only static audit and end-to-end code-path tracing of commit 6a1de57 in /tmp/pq-audit/neon (no builds, tests, or commands executed per isolation rules)."
+  ],
+  "limitations": [
+    "Strictly read-only audit: cargo test, clippy, runtime probes, and benchmarks were not executed.",
+    "Windows IPC (src/ipc/windows.rs) was read statically; Windows is documented as unsupported in this release and was not runtime-tested.",
+    "Downstream modules outside the assigned file list (notably src/service.rs and src/sync.rs) were read selectively along call paths originating from the assigned modules rather than exhaustively."
+  ],
+  "release_blockers": []
+}

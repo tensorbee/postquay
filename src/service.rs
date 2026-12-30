@@ -860,6 +860,7 @@ fn daemon_loop(
         // transiently on SQLite, then refresh `being_sent` before worker events
         // or uploads run (LC40-001, LC40C-002, SC40-002, LC40D-001).
         drain_pending_revoked_holds(journal, sync_runtime);
+        release_settled_uploads(journal, files, spool_dir);
         refresh_being_sent(sync_runtime, pending, &pending_uploads);
         // Hints and stream state changes are process-local; the service thread
         // remains the only journal writer and schedules the fetch here.
@@ -1440,6 +1441,7 @@ fn daemon_loop(
         }
     }
     drain_pending_revoked_holds(journal, sync_runtime);
+    release_settled_uploads(journal, files, spool_dir);
     for (request_id, connection, error) in calls_not_begun(connection_rx) {
         answers.push((request_id, Some(connection), error));
     }
@@ -3812,6 +3814,10 @@ enum DeferredKind {
     QueueReconcile {
         profile_id: String,
         operation_ids: Vec<String>,
+        /// In-memory `(channel_id, agent_id, message_id)` for each queued
+        /// operation so transient SQLite failures during reconciliation never
+        /// lose `Accepted` or `membership_revoked` targets (LC43D-002).
+        operation_targets: HashMap<String, (String, String, String)>,
         /// The revocation epoch when this pass began (LC39D-01 / SC39-001).
         revocation_epoch: u64,
     },
@@ -7215,6 +7221,7 @@ fn settle_unanswered(
         profile_id,
         operation_ids,
         revocation_epoch,
+        ..
     } = kind
     {
         let barrier = profile_barrier_reason(journal, sync_runtime, profile_id, *revocation_epoch);
@@ -7345,30 +7352,16 @@ fn refresh_being_sent(
     sync_runtime.being_sent = sent;
 }
 
-/// Apply a `PendingUpload`/`PendingHydration` sign-in loss immediately, or
-/// queue it into `sync_runtime.pending_stream_auth` (and bump
-/// `revocation_epoch` on revocation) if SQLite fails transiently (LC42C-004).
-fn apply_or_queue_sign_in_lost(
-    journal: &mut Journal,
-    profiles: &mut ProfileRuntime,
+/// Queue a `ReauthRequired` or `Locked` transition into
+/// `sync_runtime.pending_stream_auth` after a transient SQLite failure, bumping
+/// `revocation_epoch` on revocation and never allowing a non-revocation status
+/// to overwrite a queued revocation (LC42C-004 / LC43-001 / LC43C-001 /
+/// LC43D-001 / SC43-001 / SC43-002 / SC43-003).
+fn queue_pending_auth_loss(
     sync_runtime: &mut SyncRuntime,
     profile_id: &str,
     status: &WorkerStatus,
-    wake: &crate::wake::WakeSupervisor,
 ) {
-    if apply_worker_status_guarded(
-        journal,
-        profiles,
-        sync_runtime,
-        profile_id,
-        status,
-        None,
-        Some(wake),
-    )
-    .is_ok()
-    {
-        return;
-    }
     let error = match status {
         WorkerStatus::ReauthRequired { error } => error.clone(),
         WorkerStatus::Locked => "credential_store_unavailable".to_owned(),
@@ -7387,6 +7380,49 @@ fn apply_or_queue_sign_in_lost(
             .pending_stream_auth
             .insert(profile_id.to_owned(), error);
     }
+}
+
+/// Remove a queued `pending_stream_auth` entry once `status` has been durably
+/// applied, without letting a non-revocation status erase an unapplied
+/// revocation (LC43-001 / SC43-002).
+fn settle_pending_auth_loss(
+    sync_runtime: &mut SyncRuntime,
+    profile_id: &str,
+    status: &WorkerStatus,
+) {
+    let incoming_revoked = matches!(
+        status,
+        WorkerStatus::ReauthRequired { error } if profiles::is_revoked(Some(error))
+    );
+    let existing_revoked = sync_runtime
+        .pending_stream_auth
+        .get(profile_id)
+        .is_some_and(|existing| profiles::is_revoked(Some(existing.as_str())));
+    if incoming_revoked || !existing_revoked {
+        sync_runtime.pending_stream_auth.remove(profile_id);
+    }
+}
+
+/// Apply a `PendingUpload`/`PendingHydration` sign-in loss immediately, or
+/// queue it into `sync_runtime.pending_stream_auth` (and bump
+/// `revocation_epoch` on revocation) if SQLite fails transiently (LC42C-004).
+fn apply_or_queue_sign_in_lost(
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    sync_runtime: &mut SyncRuntime,
+    profile_id: &str,
+    status: &WorkerStatus,
+    wake: &crate::wake::WakeSupervisor,
+) {
+    let _ = apply_worker_status_guarded(
+        journal,
+        profiles,
+        sync_runtime,
+        profile_id,
+        status,
+        None,
+        Some(wake),
+    );
 }
 
 /// Retry committing server-accepted sends, delivery-doubt updates, and
@@ -7411,12 +7447,9 @@ fn drain_pending_revoked_holds(journal: &mut Journal, sync_runtime: &mut SyncRun
             )
             .is_ok()
             {
-                let _ = messages::clear_progress(
-                    journal.connection(),
-                    &acc.channel_id,
-                    &acc.agent_id,
-                    &operation_id,
-                );
+                // Leave `upload_progress` intact so `release_settled_uploads`
+                // deletes the staged spool copies and reclaims quota before
+                // clearing the progress rows (LC43-002 / LC43C-002 / LC43D-003).
                 sync_runtime.pending_accepted.remove(&operation_id);
                 sync_runtime.pending_uncertain.remove(&operation_id);
                 sync_runtime.pending_revoked_holds.remove(&operation_id);
@@ -9324,7 +9357,11 @@ fn dispatch_async(
                     .map_err(profile_error_body)?;
                 let was_revoked = previous
                     .as_ref()
-                    .is_some_and(|row| profiles::is_revoked(row.last_error.as_deref()));
+                    .is_some_and(|row| profiles::is_revoked(row.last_error.as_deref()))
+                    || sync_runtime
+                        .pending_stream_auth
+                        .get(&profile_id)
+                        .is_some_and(|error| profiles::is_revoked(Some(error.as_str())));
                 let was_logged_out = previous.as_ref().is_some_and(|row| {
                     row.observed_state == profiles::LOGGED_OUT
                         || row.desired_state == profiles::SIGNED_OUT
@@ -13056,6 +13093,11 @@ fn history_preview_command(
             .map(|value| value.as_u64().ok_or_else(invalid_request))
             .transpose()?;
         if before.is_some() == older_than_seconds.is_some() {
+            return Err(invalid_request());
+        }
+        if let Some(seconds) = older_than_seconds
+            && (seconds == 0 || seconds > retention::MAX_OLDER_THAN_SECONDS)
+        {
             return Err(invalid_request());
         }
         let attachments_only = optional_switch(value, "attachments_only")?;
@@ -17043,10 +17085,17 @@ fn apply_worker_status(
     }
     // Jobs that waited behind the one that found the store locked, or the
     // sign-in over, still report. Only the check of the store ends a lock,
-    // because it also lets the channels go on.
+    // and only a new sign-in ends `reauth_required`, because both also let
+    // the channels go on (LC43D-004).
     match (status, profiles.status(profile_id)) {
         (WorkerStatus::Connected, Some(profiles::LOCKED)) => {
             profiles.look_for_open_store();
+            return Ok(());
+        }
+        (WorkerStatus::Connected, Some(profiles::REAUTH_REQUIRED)) => {
+            return Ok(());
+        }
+        (WorkerStatus::Connected, None) if row.observed_state == profiles::REAUTH_REQUIRED => {
             return Ok(());
         }
         (WorkerStatus::Offline { .. }, Some(profiles::LOCKED | profiles::REAUTH_REQUIRED)) => {
@@ -17100,7 +17149,7 @@ fn apply_worker_status_guarded(
         // upgrade) rather than letting a late `Connected` report clear it.
         return Ok(());
     }
-    apply_worker_status(
+    let result = apply_worker_status(
         journal,
         profiles,
         sync_runtime,
@@ -17108,7 +17157,21 @@ fn apply_worker_status_guarded(
         status,
         last_sync,
         wake,
-    )
+    );
+    match &result {
+        Ok(()) => {
+            if matches!(
+                status,
+                WorkerStatus::ReauthRequired { .. } | WorkerStatus::Locked
+            ) {
+                settle_pending_auth_loss(sync_runtime, profile_id, status);
+            }
+        }
+        Err(_) => {
+            queue_pending_auth_loss(sync_runtime, profile_id, status);
+        }
+    }
+    result
 }
 
 /// The failure of a change whose answer cannot be looked up afterwards.
@@ -18310,6 +18373,7 @@ fn resolve_deferred(
         DeferredKind::QueueReconcile {
             profile_id,
             operation_ids,
+            operation_targets,
             revocation_epoch,
         } => {
             let (returned_profile, report) = reports.pop().expect("one worker reply");
@@ -18331,12 +18395,36 @@ fn resolve_deferred(
                     }
                     _ => (&[][..], None),
                 };
+                for outcome in outcomes {
+                    if let QueueOutcome::Held {
+                        operation_id,
+                        reason,
+                        ..
+                    } = outcome
+                        && reason == "membership_revoked"
+                        && let Some((channel_id, agent_id, _)) =
+                            operation_targets.get(operation_id).cloned().or_else(|| {
+                                messages::operation_target(journal.connection(), operation_id)
+                                    .ok()
+                                    .flatten()
+                            })
+                    {
+                        note_membership_revoked(
+                            journal,
+                            sync_runtime,
+                            &channel_id,
+                            &agent_id,
+                            wake,
+                        );
+                    }
+                }
                 note_queue_pass(sync_runtime, &profile_id, outcomes, after_a_fault(again));
                 preserve_failed_queue_outcomes(
                     journal,
                     sync_runtime,
                     &profile_id,
                     &operation_ids,
+                    &operation_targets,
                     revocation_epoch,
                     &report.outcome,
                 );
@@ -18345,9 +18433,10 @@ fn resolve_deferred(
             match report.outcome {
                 WorkerOutcome::QueueReconciled { outcomes, again } => {
                     // One agent was refused. Whether the person is still a
-                    // member is asked separately. Use `operation_target` so
-                    // concurrently held/quarantined rows are also noticed
-                    // (LC42D-001).
+                    // member is asked separately. Use the in-memory target map
+                    // first (falling back to `operation_target`) so transient
+                    // SQLite errors or concurrent holds never hide revocation
+                    // (LC42D-001 / LC43D-002).
                     let mut revoked_channels: Vec<(String, String)> = Vec::new();
                     for outcome in &outcomes {
                         if let QueueOutcome::Held {
@@ -18356,8 +18445,12 @@ fn resolve_deferred(
                             ..
                         } = outcome
                             && reason == "membership_revoked"
-                            && let Ok(Some((channel_id, agent_id, _))) =
-                                messages::operation_target(journal.connection(), operation_id)
+                            && let Some((channel_id, agent_id, _)) =
+                                operation_targets.get(operation_id).cloned().or_else(|| {
+                                    messages::operation_target(journal.connection(), operation_id)
+                                        .ok()
+                                        .flatten()
+                                })
                         {
                             revoked_channels.push((channel_id, agent_id));
                         }
@@ -18384,6 +18477,7 @@ fn resolve_deferred(
                             sync_runtime,
                             &profile_id,
                             &operation_ids,
+                            &operation_targets,
                             revocation_epoch,
                             &WorkerOutcome::QueueReconciled { outcomes, again },
                         );
@@ -22333,11 +22427,9 @@ fn drain_worker_events(
                 )
                 .is_err()
                 {
-                    sync_runtime
-                        .pending_stream_auth
-                        .insert(profile_id.clone(), error);
+                    queue_pending_auth_loss(sync_runtime, &profile_id, &status);
                 } else {
-                    sync_runtime.pending_stream_auth.remove(&profile_id);
+                    settle_pending_auth_loss(sync_runtime, &profile_id, &status);
                 }
                 sync_runtime.note_stream(
                     &profile_id,
@@ -23211,6 +23303,19 @@ fn background_queue_reconcile(
             }
         }
         checked.sort_by_key(|entry| unanswered.get(&entry.thread_id).copied());
+        let all_targets: HashMap<String, (String, String, String)> = checked
+            .iter()
+            .map(|entry| {
+                (
+                    entry.operation_id.clone(),
+                    (
+                        entry.channel_id.clone(),
+                        entry.sender_agent_id.clone(),
+                        entry.message_id.clone(),
+                    ),
+                )
+            })
+            .collect();
         let (prepared, again) = prepare_queue_entries(journal, checked, waiting);
         if again {
             // Or earlier: when the send ends that they stand behind.
@@ -23224,9 +23329,18 @@ fn background_queue_reconcile(
             sync_runtime.reconcile_soon(&profile_id);
             continue;
         }
-        let operation_ids = prepared
+        let operation_ids: Vec<String> = prepared
             .iter()
             .map(|entry| entry.operation_id.clone())
+            .collect();
+        let operation_targets: HashMap<String, (String, String, String)> = operation_ids
+            .iter()
+            .filter_map(|op| {
+                all_targets
+                    .get(op)
+                    .cloned()
+                    .map(|target| (op.clone(), target))
+            })
             .collect();
         let Some(receiver) = workers.submit(
             &profile_id,
@@ -23242,6 +23356,7 @@ fn background_queue_reconcile(
             kind: DeferredKind::QueueReconcile {
                 profile_id: profile_id.clone(),
                 operation_ids,
+                operation_targets,
                 revocation_epoch,
             },
             replies: vec![PendingReply {
@@ -23256,7 +23371,7 @@ fn background_queue_reconcile(
 
 /// Determine whether `profile_id` hit an S4-R3 barrier (`grant_revoked` or
 /// `profile_logged_out`) since `revocation_epoch`, either via in-memory epoch
-/// advance or persisted profile state.
+/// advance, queued `pending_stream_auth`, or persisted profile state.
 fn profile_barrier_reason(
     journal: &Journal,
     sync_runtime: &SyncRuntime,
@@ -23265,6 +23380,13 @@ fn profile_barrier_reason(
 ) -> Option<&'static str> {
     if revocation_epoch != sync_runtime.revocation_epoch(profile_id) {
         return Some(sync_runtime.revocation_reason(profile_id));
+    }
+    if sync_runtime
+        .pending_stream_auth
+        .get(profile_id)
+        .is_some_and(|error| profiles::is_revoked(Some(error.as_str())))
+    {
+        return Some("grant_revoked");
     }
     let row = profiles::find_by_id(journal.connection(), profile_id)
         .ok()
@@ -23280,15 +23402,17 @@ fn profile_barrier_reason(
     None
 }
 
-/// Preserve committed/in-doubt/membership-revoked `QueueReconcile` outcomes
-/// across transient SQLite write errors so committed or uncertain rows never
-/// expire as `queue_expired` or get held with `may_have_arrived = 0`
-/// (LC42-004 / LC42C-002 / LC42D-002 / SC42-002).
+/// Preserve committed/in-doubt/held `QueueReconcile` outcomes across transient
+/// SQLite write errors so committed or uncertain rows never expire as
+/// `queue_expired` or get held with `may_have_arrived = 0`, and static S4-R3
+/// holds survive SQLite read failures (LC42-004 / LC42C-002 / LC42D-002 /
+/// SC42-002 / LC43D-002).
 fn preserve_failed_queue_outcomes(
     journal: &mut Journal,
     sync_runtime: &mut SyncRuntime,
     profile_id: &str,
     operation_ids: &[String],
+    operation_targets: &HashMap<String, (String, String, String)>,
     revocation_epoch: u64,
     outcome: &WorkerOutcome,
 ) {
@@ -23308,8 +23432,12 @@ fn preserve_failed_queue_outcomes(
                         seq,
                         ..
                     } => {
-                        if let Ok(Some((channel_id, agent_id, stored_mid))) =
+                        let target = operation_targets.get(operation_id).cloned().or_else(|| {
                             messages::operation_target(journal.connection(), operation_id)
+                                .ok()
+                                .flatten()
+                        });
+                        if let Some((channel_id, agent_id, stored_mid)) = target
                             && stored_mid == *message_id
                         {
                             sync_runtime.pending_accepted.insert(
@@ -23331,17 +23459,22 @@ fn preserve_failed_queue_outcomes(
                         operation_id,
                         reason,
                         ..
-                    } if reason == "membership_revoked"
-                        && messages::queue_entry(journal.connection(), operation_id)
-                            .ok()
-                            .flatten()
-                            .is_some() =>
-                    {
-                        sync_runtime.queue_revoked_hold(
-                            operation_id.clone(),
-                            "membership_revoked",
-                            false,
-                        );
+                    } => {
+                        let static_reason = match reason.as_str() {
+                            "grant_revoked" => Some("grant_revoked"),
+                            "membership_revoked" => Some("membership_revoked"),
+                            "stale_generation" => Some("stale_generation"),
+                            "thread_retired" => Some("thread_retired"),
+                            "invalid_parent" => Some("invalid_parent"),
+                            _ => None,
+                        };
+                        if let Some(static_reason) = static_reason {
+                            sync_runtime.queue_revoked_hold(
+                                operation_id.clone(),
+                                static_reason,
+                                false,
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -23361,20 +23494,22 @@ fn preserve_failed_queue_outcomes(
         }
     }
 
+    let unaccepted_ops: Vec<String> = operation_ids
+        .iter()
+        .filter(|op| !sync_runtime.pending_accepted.contains_key(*op))
+        .cloned()
+        .collect();
     if hold_after_revocation(
         journal,
         sync_runtime,
         profile_id,
-        operation_ids,
+        &unaccepted_ops,
         revocation_epoch,
     )
     .is_err()
         && let Some(reason) = barrier
     {
-        for operation_id in operation_ids {
-            if sync_runtime.pending_accepted.contains_key(operation_id) {
-                continue;
-            }
+        for operation_id in &unaccepted_ops {
             sync_runtime.queue_revoked_hold(
                 operation_id.clone(),
                 reason,
@@ -27545,6 +27680,7 @@ mod tests {
         let mut replay = pending(DeferredKind::QueueReconcile {
             profile_id: "p".into(),
             operation_ids,
+            operation_targets: HashMap::new(),
             revocation_epoch: 0,
         });
         let (journal, ..) = queue_environment();
@@ -30564,6 +30700,7 @@ mod tests {
         let pass = DeferredKind::QueueReconcile {
             profile_id: "synthetic".to_owned(),
             operation_ids: vec![lost.clone()],
+            operation_targets: HashMap::new(),
             revocation_epoch: 0,
         };
         settle_unanswered(&mut harness.journal, &mut harness.sync_runtime, &pass, &[]);
@@ -34727,6 +34864,7 @@ mod tests {
                 DeferredKind::QueueReconcile {
                     profile_id: profile_id.clone(),
                     operation_ids: vec![operation_id],
+                    operation_targets: HashMap::new(),
                     revocation_epoch: 0,
                 },
                 &profile_id,
@@ -34753,6 +34891,7 @@ mod tests {
             DeferredKind::QueueReconcile {
                 profile_id: "nobody".into(),
                 operation_ids: Vec::new(),
+                operation_targets: HashMap::new(),
                 revocation_epoch: 0,
             },
             "nobody",
@@ -35911,6 +36050,7 @@ mod tests {
             let kind = DeferredKind::QueueReconcile {
                 profile_id: profile_id.clone(),
                 operation_ids: vec![operation_id.clone()],
+                operation_targets: HashMap::new(),
                 revocation_epoch: 0,
             };
             let report = WorkerReport {
@@ -40341,6 +40481,7 @@ mod tests {
                 DeferredKind::QueueReconcile {
                     profile_id: profile_id.clone(),
                     operation_ids: vec![op_id.clone()],
+                    operation_targets: HashMap::new(),
                     revocation_epoch: 0,
                 },
                 &profile_id,
@@ -41023,6 +41164,7 @@ mod tests {
                 &DeferredKind::QueueReconcile {
                     profile_id: profile_id.clone(),
                     operation_ids: vec![op_rec.clone()],
+                    operation_targets: HashMap::new(),
                     revocation_epoch: 0,
                 },
                 &[],
@@ -42133,6 +42275,7 @@ mod tests {
                 DeferredKind::QueueReconcile {
                     profile_id: profile_id.clone(),
                     operation_ids: vec![op_q_acc.clone(), op_q_unc.clone()],
+                    operation_targets: HashMap::new(),
                     revocation_epoch: harness.sync_runtime.revocation_epoch(&profile_id),
                 },
                 &profile_id,
@@ -42224,6 +42367,7 @@ mod tests {
                 DeferredKind::QueueReconcile {
                     profile_id: profile_id.clone(),
                     operation_ids: vec![op_held.clone(), op_rev.clone()],
+                    operation_targets: HashMap::new(),
                     revocation_epoch: harness.sync_runtime.revocation_epoch(&profile_id),
                 },
                 &profile_id,
@@ -42434,6 +42578,487 @@ mod tests {
                     .is_some_and(|d| d.contains("channel_unavailable")),
                 "detached channel must pause with channel_unavailable instead of trimming: {detail:?}"
             );
+        }
+    }
+
+    #[test]
+    fn cycle43_auth_loss_queue_spool_and_history_bounds() {
+        let remote_channel_in = |harness: &mut Harness, name: &str| -> (String, String, String) {
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE profiles SET name = ?1 WHERE profile_id = ?2",
+                    rusqlite::params![name, &profile_id],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE channels SET name = 'ops' WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                )
+                .unwrap();
+            harness.journal = journal;
+            harness.runtime = ProfileRuntime::restore(
+                harness.journal.connection_mut(),
+                harness.store.as_ref(),
+                SystemTime::now(),
+            )
+            .unwrap();
+            (profile_id, channel_id, agent_id)
+        };
+
+        // 1. LC43-001 / LC43C-001 / LC43D-001 / SC43-001..003:
+        //    (a) apply_worker_status_guarded failing transiently on SQLite with
+        //        device_revoked bumps revocation_epoch, queues pending_stream_auth,
+        //        and makes profile_barrier_reason return Some("grant_revoked").
+        //    (b) drain_worker_events StreamAuth with non-revocation error must
+        //        not overwrite or remove a queued revocation, and a revoked
+        //        StreamAuth failing on SQLite must bump revocation_epoch.
+        //    (c) login_complete seeing queued revocation in pending_stream_auth
+        //        must hold pre-revocation drafts as grant_revoked even if DB
+        //        last_error is still NULL.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) = remote_channel_in(&mut harness, "p-c43-auth");
+            let epoch0 = harness.sync_runtime.revocation_epoch(&profile_id);
+            let op_draft = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            harness
+                .journal
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER block_c43_auth BEFORE UPDATE ON profiles
+                     BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+                )
+                .unwrap();
+            let res = apply_worker_status_guarded(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.sync_runtime,
+                &profile_id,
+                &WorkerStatus::ReauthRequired {
+                    error: "device_revoked".to_owned(),
+                },
+                None,
+                None,
+            );
+            assert!(res.is_err(), "expected transient SQLite write failure");
+            assert_eq!(
+                harness
+                    .sync_runtime
+                    .pending_stream_auth
+                    .get(&profile_id)
+                    .map(String::as_str),
+                Some("device_revoked"),
+                "failed apply_worker_status_guarded must queue pending_stream_auth"
+            );
+            assert!(
+                harness.sync_runtime.revocation_epoch(&profile_id) > epoch0,
+                "failed revoked apply_worker_status_guarded must bump revocation_epoch"
+            );
+            assert_eq!(
+                profile_barrier_reason(
+                    &harness.journal,
+                    &harness.sync_runtime,
+                    &profile_id,
+                    harness.sync_runtime.revocation_epoch(&profile_id),
+                ),
+                Some("grant_revoked"),
+                "profile_barrier_reason must consult pending_stream_auth"
+            );
+
+            // Non-revocation StreamAuth while SQLite is still blocked must NOT
+            // overwrite queued device_revoked.
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(WorkerEvent::StreamAuth {
+                profile_id: profile_id.clone(),
+                sign_in: harness.sync_runtime.sign_in(&profile_id),
+                error: "token_expired".to_owned(),
+            })
+            .unwrap();
+            drain_worker_events(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &rx,
+                &mut harness.sync_runtime,
+                None,
+            );
+            assert_eq!(
+                harness
+                    .sync_runtime
+                    .pending_stream_auth
+                    .get(&profile_id)
+                    .map(String::as_str),
+                Some("device_revoked"),
+                "non-revocation StreamAuth must not overwrite queued device_revoked"
+            );
+            harness
+                .journal
+                .connection()
+                .execute_batch("DROP TRIGGER block_c43_auth;")
+                .unwrap();
+
+            // Now DB is writable, profiles.last_error is STILL NULL, and
+            // pending_stream_auth still holds device_revoked. Re-login via
+            // login_complete MUST treat the profile as revoked and hold the
+            // draft with grant_revoked!
+            let account_uuid = Uuid::new_v4().to_string();
+            let device_uuid = Uuid::new_v4().to_string();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "UPDATE profiles
+                     SET account_id = ?2, device_id = ?3,
+                         observed_state = 'reauth_required', last_error = 'token_expired'
+                     WHERE profile_id = ?1",
+                    rusqlite::params![&profile_id, &account_uuid, &device_uuid],
+                )
+                .unwrap();
+            let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+                .unwrap()
+                .unwrap();
+            assert!(
+                !profiles::is_revoked(row.last_error.as_deref()),
+                "DB row must not yet be marked revoked: {:?}",
+                row.last_error
+            );
+            let pre = harness.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "login_preflight",
+                "profile": row.name,
+                "origin": row.origin,
+            }));
+            assert_eq!(pre.error, None);
+            let done = harness.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "login_complete",
+                "profile": row.name,
+                "origin": row.origin,
+                "access_token": "pqa_synthetic_access_token_c43",
+                "refresh_secret": "pqr_synthetic_refresh_secret_c43",
+                "access_expires_at": "2027-01-01T00:00:00Z",
+                "account": {
+                    "account_id": account_uuid,
+                    "subject": "sub-c43",
+                },
+                "device": {
+                    "device_id": device_uuid,
+                    "hostname_label": "host-c43",
+                },
+            }));
+            assert_eq!(done.error, None, "login_complete must succeed: {done:?}");
+            let hold_reason: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                    rusqlite::params![&op_draft],
+                    |row| row.get(0),
+                )
+                .expect("pre-revocation draft must be held on login_complete");
+            assert_eq!(hold_reason, "grant_revoked");
+        }
+
+        // Revoked StreamAuth failing transiently on SQLite must bump revocation_epoch.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, _, _) = remote_channel_in(&mut harness, "p-c43-sa");
+            let epoch0 = harness.sync_runtime.revocation_epoch(&profile_id);
+            harness
+                .journal
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER block_c43_sa BEFORE UPDATE ON profiles
+                     BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+                )
+                .unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(WorkerEvent::StreamAuth {
+                profile_id: profile_id.clone(),
+                sign_in: harness.sync_runtime.sign_in(&profile_id),
+                error: "device_revoked".to_owned(),
+            })
+            .unwrap();
+            drain_worker_events(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &rx,
+                &mut harness.sync_runtime,
+                None,
+            );
+            assert!(
+                harness.sync_runtime.revocation_epoch(&profile_id) > epoch0,
+                "failed revoked StreamAuth must bump revocation_epoch"
+            );
+            assert_eq!(
+                harness
+                    .sync_runtime
+                    .pending_stream_auth
+                    .get(&profile_id)
+                    .map(String::as_str),
+                Some("device_revoked")
+            );
+            harness
+                .journal
+                .connection()
+                .execute_batch("DROP TRIGGER block_c43_sa;")
+                .unwrap();
+        }
+
+        // 2. LC43D-002: QueueReconcile with in-memory operation_targets must
+        //    preserve Accepted (into pending_accepted, NOT uncertain), preserve
+        //    membership_revoked + stale_generation holds, and still mark
+        //    note_membership_revoked even when SQLite fails both writes AND
+        //    reads during resolve_deferred.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) = remote_channel_in(&mut harness, "p-c43-qr");
+            let op_acc = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            let op_mrev = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            let op_stale = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            let mid_of = |op: &str| -> String {
+                harness
+                    .journal
+                    .connection()
+                    .query_row(
+                        "SELECT message_id FROM outbox WHERE operation_id = ?1",
+                        rusqlite::params![op],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            };
+            let mid_acc = mid_of(&op_acc);
+            let mid_mrev = mid_of(&op_mrev);
+            let mid_stale = mid_of(&op_stale);
+            let mut targets = HashMap::new();
+            targets.insert(
+                op_acc.clone(),
+                (channel_id.clone(), agent_id.clone(), mid_acc.clone()),
+            );
+            targets.insert(
+                op_mrev.clone(),
+                (channel_id.clone(), agent_id.clone(), mid_mrev),
+            );
+            targets.insert(
+                op_stale.clone(),
+                (channel_id.clone(), agent_id.clone(), mid_stale),
+            );
+
+            harness.sync_runtime.mark_purge_checked(&channel_id);
+            let ch_epoch0 = harness.sync_runtime.epoch(&channel_id);
+            // Simulate transient SQLite failure on BOTH profiles writes and
+            // outbox/held_drafts/sync_quarantine reads.
+            harness
+                .journal
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER block_c43_qr BEFORE UPDATE ON profiles
+                     BEGIN SELECT RAISE(ABORT, 'busy'); END;
+                     ALTER TABLE outbox RENAME TO outbox_bak;",
+                )
+                .unwrap();
+            let _ = harness.finish(
+                DeferredKind::QueueReconcile {
+                    profile_id: profile_id.clone(),
+                    operation_ids: vec![op_acc.clone(), op_mrev.clone(), op_stale.clone()],
+                    operation_targets: targets,
+                    revocation_epoch: harness.sync_runtime.revocation_epoch(&profile_id),
+                },
+                &profile_id,
+                WorkerReport {
+                    outcome: WorkerOutcome::QueueReconciled {
+                        outcomes: vec![
+                            QueueOutcome::Accepted {
+                                operation_id: op_acc.clone(),
+                                message_id: mid_acc,
+                                seq: 101,
+                                replayed: true,
+                            },
+                            QueueOutcome::Held {
+                                operation_id: op_mrev.clone(),
+                                channel_id: channel_id.clone(),
+                                reason: "membership_revoked".to_owned(),
+                                archived: false,
+                            },
+                            QueueOutcome::Held {
+                                operation_id: op_stale.clone(),
+                                channel_id: channel_id.clone(),
+                                reason: "stale_generation".to_owned(),
+                                archived: false,
+                            },
+                        ],
+                        again: None,
+                    },
+                    status: WorkerStatus::Connected,
+                    last_sync: Some("2026-01-01T00:00:00Z".to_owned()),
+                },
+                None,
+            );
+            harness
+                .journal
+                .connection()
+                .execute_batch(
+                    "DROP TRIGGER block_c43_qr;
+                     ALTER TABLE outbox_bak RENAME TO outbox;",
+                )
+                .unwrap();
+
+            assert!(
+                harness.sync_runtime.pending_accepted.contains_key(&op_acc),
+                "Accepted outcome must be preserved in pending_accepted even when SQLite reads fail"
+            );
+            assert!(
+                !harness.sync_runtime.pending_uncertain.contains(&op_acc),
+                "Accepted outcome must not be misclassified as uncertain"
+            );
+            assert_eq!(
+                harness
+                    .sync_runtime
+                    .pending_revoked_holds
+                    .get(&op_mrev)
+                    .map(|h| h.reason),
+                Some("membership_revoked"),
+                "membership_revoked hold must be preserved despite SQLite failure"
+            );
+            assert_eq!(
+                harness
+                    .sync_runtime
+                    .pending_revoked_holds
+                    .get(&op_stale)
+                    .map(|h| h.reason),
+                Some("stale_generation"),
+                "stale_generation hold must be preserved despite SQLite failure"
+            );
+            assert!(
+                !harness.sync_runtime.purge_checked(&channel_id)
+                    && harness.sync_runtime.epoch(&channel_id) > ch_epoch0,
+                "note_membership_revoked must still require purge check and bump channel epoch even when apply_worker_status_guarded fails"
+            );
+        }
+
+        // 3. LC43-002 / LC43C-002 / LC43D-003: drain_pending_revoked_holds must
+        //    not clear upload_progress before release_settled_uploads runs
+        //    spool::release, so staged spool files and quota are actually freed.
+        {
+            let mut fixture = UploadFixture::new(b"cycle43 synthetic spool bytes", 0, 0);
+            let op_id = fixture.operation_id.clone();
+            let channel_id = fixture.upload.channel_id.clone();
+            let agent_id = fixture.upload.agent_id.clone();
+            let files_before: i64 = fixture
+                .journal
+                .connection()
+                .query_row("SELECT COUNT(*) FROM spool_files", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(files_before, 1);
+            fixture.sync_runtime.pending_accepted.insert(
+                op_id.clone(),
+                sync::PendingAccepted {
+                    channel_id,
+                    agent_id,
+                    seq: 55,
+                },
+            );
+            drain_pending_revoked_holds(&mut fixture.journal, &mut fixture.sync_runtime);
+            release_settled_uploads(&fixture.journal, &fixture.files, &fixture.spool_dir);
+            let files_after: i64 = fixture
+                .journal
+                .connection()
+                .query_row("SELECT COUNT(*) FROM spool_files", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                files_after, 0,
+                "spool_files row and blob must be released by release_settled_uploads after drain_pending_revoked_holds"
+            );
+            let prog_left: i64 = fixture
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM upload_progress WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(prog_left, 0);
+        }
+
+        // 4. LC43D-004: trailing same-sign-in Connected must NOT clear an
+        //    HTTP-observed non-revoked REAUTH_REQUIRED pause or reopen channels.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, _) = remote_channel_in(&mut harness, "p-c43-reauth");
+            apply_worker_status(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.sync_runtime,
+                &profile_id,
+                &WorkerStatus::ReauthRequired {
+                    error: "token_expired".to_owned(),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                harness.runtime.status(&profile_id),
+                Some(profiles::REAUTH_REQUIRED)
+            );
+            apply_worker_status(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.sync_runtime,
+                &profile_id,
+                &WorkerStatus::Connected,
+                Some("2026-01-01T00:00:01Z"),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                harness.runtime.status(&profile_id),
+                Some(profiles::REAUTH_REQUIRED),
+                "Connected must not clear REAUTH_REQUIRED"
+            );
+            let ch_obs: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                ch_obs,
+                profiles::REAUTH_REQUIRED,
+                "paused channel must stay reauth_required"
+            );
+        }
+
+        // 5. LC43B-001: IPC history_preview must reject older_than_seconds == 0
+        //    and older_than_seconds > retention::MAX_OLDER_THAN_SECONDS.
+        {
+            let mut harness = Harness::new();
+            let (_, channel_id, _) = remote_channel_in(&mut harness, "p-c43-hist");
+            for bad in [0u64, retention::MAX_OLDER_THAN_SECONDS + 1] {
+                let reply = harness.dispatch(&json!({
+                    "version": PROTOCOL_VERSION,
+                    "request_id": Uuid::new_v4().to_string(),
+                    "command": "history_preview",
+                    "channel": channel_id,
+                    "scope": "local",
+                    "older_than_seconds": bad,
+                }));
+                assert_eq!(
+                    reply.error.as_ref().map(|e| e.code),
+                    Some("invalid_request"),
+                    "older_than_seconds={bad} must be rejected with invalid_request"
+                );
+            }
         }
     }
 }

@@ -10,6 +10,7 @@ import os
 import pathlib
 import platform
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,27 +32,49 @@ def run_on_terminal(command, env, answers):
 
     pid, fd = pty.fork()
     if pid == 0:
-        os.execvpe("sh", ["sh", "-c", command], env)
+        try:
+            os.execvpe("sh", ["sh", "-c", command], env)
+        except OSError:
+            os._exit(127)
     output = b""
     asked = 0
+    finished = False
+    status = 0
     deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if not select.select([fd], [], [], 0.1)[0]:
-            continue
+    try:
+        while time.monotonic() < deadline:
+            if not select.select([fd], [], [], 0.1)[0]:
+                continue
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                finished = True
+                break
+            if not data:
+                finished = True
+                break
+            output += data
+            while output.count(b"[y/N]") > asked and asked < len(answers):
+                os.write(fd, answers[asked].encode() + b"\n")
+                asked += 1
+    finally:
         try:
-            data = os.read(fd, 65536)
+            os.close(fd)
         except OSError:
-            break
-        if not data:
-            break
-        output += data
-        while output.count(b"[y/N]") > asked and asked < len(answers):
-            os.write(fd, answers[asked].encode() + b"\n")
-            asked += 1
-    else:
-        os.kill(pid, 9)
-    os.close(fd)
-    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), output.decode()
+            pass
+        if not finished:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        try:
+            _, status = os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+    return os.waitstatus_to_exitcode(status), output.decode(errors="replace")
 
 
 @unittest.skipUnless(platform.system() in SYSTEMS, "needs a supported Unix")

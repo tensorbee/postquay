@@ -1,0 +1,128 @@
+{
+  "summary": "Independent read-only Round 43 audit of pass 6-cli-agents against commit 6a1de57. Inspected the full CLI routing, onboarding, server-admin, skills installer, agent session/capability delivery, agent contract, IPC/service dispatch, wake configuration, bundled skills, prompts, and user/operator documentation. All prior fixed-pending-review CLI and agent findings (CLI-001 through CLI-012, CLI38-003, and CLI42-001) were verified directly against the current code and remain intact with no regressions. No new confirmed defects or release blockers were found.",
+  "findings": [],
+  "strengths": [
+    "Defense-in-depth agent session boundary: both the CLI router (src/cli.rs:766-813) and the daemon IPC dispatcher (src/service.rs:7546-7548) enforce operator_forbidden inside an approved session, covering all 28 top-level operator commands plus agent rename and agent assign.",
+    "Protected session capability delivery: capabilities use 256-bit OS randomness verified in constant time (src/session.rs), passed via Linux sealed memfd or macOS unlinked read-only POSIX shared memory on FD 3, with a peer-UID and process-ancestry verified Unix socket fallback (src/ipc/unix.rs:76-90, 344-368; src/session.rs:390-453) and race-free signal forwarding (mod signals).",
+    "Consistent CLI contract and terminal safety: unified exit-code mapping via domain::exit_code_for (src/cli.rs:5570-5572), single JSON sanitizer printable() plus shown() for terminal output and approval URLs (src/cli.rs:4045-4080, 5550-5566), order-independent flag parsing with duplicate and --flag value rejection (parse_command_args and flags_are_clear), and clean stdout separation for --json commands.",
+    "Resilient, fail-closed skills management (src/skills.rs): exclusive lockfile with retry, symlink rejection and O_NOFOLLOW 0600 atomic writes, manifest-first install for interrupted-run recovery, and default update/uninstall scoping strictly to manifest-managed roots.",
+    "Cross-process retention safety for out-of-process server admin commands (src/cli/server_admin.rs, src/server/db.rs, src/server/retention.rs): direct SQLite WAL writes from postquay server remove and server key revoke are detected in O(1) via PRAGMA data_version inside postquay serve's WriterEpochGuard."
+  ],
+  "coverage": [
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Lines 1-81 read in full. Verified SIGPIPE reset (CLI33-001) and fail-closed UTF-8 argument validation via cli::own_arguments/refuse_arguments."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Lines 1-8420 read in full. Verified CLI-001 (has_session guards device at :766-802 and agent rename|assign at :808-813, tested at :8150-8163), CLI-005 (self_update_command checks json || !may_ask() before eprintln! preview at :4418-4460), CLI-006 (service_exit_code delegates to domain::exit_code_for at :5570-5572, tested at :8175-8193), CLI-008 (job status at :2704-2736 and history status|cancel at :2447-2506 check !json before Uuid::parse_str), CLI-009 (parse_command_args rejects -- values and duplicates at :1611-1640; wants_json excludes run and uses own_words at :4024-4039), CLI-011 (read_masked_line tracks too_long past MAX_INVITATION at :4697-4747), CLI-012 (help() text), CLI38-003 (route_coordination duty create and override use parse_command_args and json_required at :1463-1539, tested at :8234-8323), and CLI39-001 (route_override_preview single-pass parser at :1395-1461). Also verified CLI37-002, CLI37-003, CLI38-001, CLI38-002, and SC35-001 approval_url sanitization."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Lines 1-1058 read in full. Verified CLI-007 (run_agent passes folder.to_str() to session_launch at :978-994), CLI-010 (connect --key-stdin defers free_profile until after exchange returns organisation_id at :274-331; checked_profiles polls only on auth revocation codes at :362-406), and CLI36-001 (web prints shown(&url) at :566)."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Lines 1-674 read in full. Verified CLI-012 (server approve strips ?/# and trailing / before rsplit('/') at :444-454) and CLI42-001 (out-of-process BEGIN IMMEDIATE writes in Server::write at :202-214 coordinate with postquay serve via PRAGMA data_version in src/server/db.rs and src/server/retention.rs)."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Lines 1-1496 read in full. Verified CLI-004 (managed_roots iterates only manifest entries for Selection::Default at :593-610, used by update :912, uninstall :1044, and preflight :1134) along with symlink rejection, 0600 permissions, lockfile retry, and content-free JSON reporting."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Lines 1-1301 read in full. Audited Linux memfd and macOS unlinked shm_open FD 3 handle creation/reading, POSTQUAY_SESSION_PID launcher socket fallback (ask_launcher :390-420, answer_commands :429-453), and Dekker-ordered signal forwarding (mod signals :750-820)."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Lines 1-469 read in full. Verified context capability payload, command list, size/rate limits, and reject_payload_fields parity with CLI and daemon handlers."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "partial",
+      "note": "Lines 1-800 read. Audited verify_peer (SO_PEERCRED/getpeereid), is_from_a_descendant (/proc stat and proc_pidinfo), bind_run/connect_run/remove_ended_runs, fallback socket paths, and bounded timeouts."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Inspected daemon startup, CLI IPC client request helpers and client_read_timeout (:1600-3600), and dispatch_async/remote_command handlers for CLI and agent commands (:6900-10300, :11200-12800, :13500-14300, :18000-18800, :24000-24800)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Lines 1-400 and 700-2400 read. Verified CLI-002 (roster SQL column 9 is m.origin and column 10 is binding_count, emitted accurately in JSON at :1945-1995) and local channel/folder binding paths used by onboard::run_here."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Lines 1-1600 read. Verified wake configure validation bounds, confirmation_required preview payload, process-group isolation, and stop_closed/cancellation logic."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Lines 1-489 read in full. Verified origin/profile/invitation validation, is_web_page hardening (CLI36-001), and ClientError mappings."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "partial",
+      "note": "Lines 1-800 read. Verified invite_preview, exchange, logout, parse_credentials, redirect-disabled agents, and proxy refusal handling."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "partial",
+      "note": "Lines 1-800 and 1400-1998 read. Verified ErrorBody definitions, AGENT_OPERATIONS, and exit_code_for parity (CLI-006)."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "partial",
+      "note": "Lines 1-1700 read. Verified CLI42-001 / 4SS42-001 WriterEpochGuard wiring into Writer::write_epoch and read_with_epoch (:647-649, :1216-1220, :1245-1248, :1350-1353)."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Lines 1-300 and 600-1600 read. Verified CLI42-001 / 4SS42-001 WriterEpochGuard PRAGMA data_version check inside BEGIN IMMEDIATE (:895-937)."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "full",
+      "note": "Lines 1-1493 read in full. Audited setup, add_person, find_people, find_person, create_invite, create_key, list_people, list_keys, and revoke_key backing src/cli/server_admin.rs."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "partial",
+      "note": "Lines 1-400 read. Audited approve/approve_in backing postquay server approve."
+    },
+    {
+      "module": "skills/postquay/SKILL.md, skills/postquay/agents/openai.yaml, skills/postquay-coordinator/SKILL.md, skills/postquay-coordinator/agents/openai.yaml, prompts/README.md",
+      "depth": "full",
+      "note": "All five files read in full. Verified CLI-003 (skills/postquay-coordinator/SKILL.md:23-35 uses transition-preview, transition, and postquay here with no rejected operation_id or nonexistent agent join-preview) and exact parity with src/cli.rs and src/contract.rs."
+    },
+    {
+      "module": "README.md, docs/agents.md, docs/guide/operator-reference.html, docs/guide/index.html",
+      "depth": "full",
+      "note": "README.md (:1-126), docs/agents.md (:1-217), docs/guide/operator-reference.html (:1-965), and all prose/command/troubleshooting/status sections of docs/guide/index.html read (skipping inline base64 image payloads). Verified CLI-012 and schema-23/journal-21 parity."
+    },
+    {
+      "module": "tests/cli.rs, tests/guide.rs, tests/onboard.rs, tests/skills.rs",
+      "depth": "full",
+      "note": "Inspected CLI, guide, onboarding, and skills integration test suites to verify coverage of prior fixes and documented invariants."
+    }
+  ],
+  "checks_run": [
+    "Read-only end-to-end static audit of CLI routing, flag parsing, exit-code mapping, JSON/terminal sanitization, onboarding flows, server admin CLI, skills installer, and session capability delivery on commit 6a1de57.",
+    "Direct code-level verification of every prior fixed-pending-review CLI/agent finding (CLI-001..CLI-012, CLI38-003, CLI42-001) and adjacent verified fixes (CLI36-01, CLI36-002, CLI37-001..CLI37-003, CLI38-001, CLI38-002, CLI39-001).",
+    "Cross-file parity audit between src/cli.rs, src/contract.rs, src/service.rs, skills/*/SKILL.md, prompts/README.md, docs/agents.md, README.md, and docs/guide/*.html."
+  ],
+  "limitations": [
+    "Strictly read-only static audit inside /tmp/pq-audit/neon; no cargo builds, unit/integration tests, live binaries, TTY/PTY interactions, or network checks were executed.",
+    "Live host integration runs (Codex, Claude Code, Antigravity, OpenCode, OMP) and native macOS/Windows runtime behaviors were not executed."
+  ],
+  "release_blockers": []
+}

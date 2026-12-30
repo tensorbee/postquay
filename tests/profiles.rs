@@ -295,9 +295,10 @@ fn snapshot(home: &Path) -> Value {
 }
 
 struct PtyRun {
-    master: File,
+    master: Option<File>,
     output: Arc<Mutex<Vec<u8>>>,
     child: Child,
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PtyRun {
@@ -347,11 +348,12 @@ impl PtyRun {
             });
         }
         let child = command.spawn().expect("spawn pty command");
+        drop(command);
         drop(slave);
         let output = Arc::new(Mutex::new(Vec::new()));
         let reader = Arc::clone(&output);
         let mut reader_fd = master.try_clone().expect("pty reader");
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let mut buffer = [0u8; 8192];
             loop {
                 match reader_fd.read(&mut buffer) {
@@ -366,9 +368,10 @@ impl PtyRun {
             }
         });
         Self {
-            master,
+            master: Some(master),
             output,
             child,
+            reader: Some(handle),
         }
     }
 
@@ -388,10 +391,9 @@ impl PtyRun {
     }
 
     fn send(&mut self, bytes: &str) {
-        self.master
-            .write_all(bytes.as_bytes())
-            .expect("write to pty");
-        self.master.flush().expect("flush pty");
+        let master = self.master.as_mut().expect("pty master");
+        master.write_all(bytes.as_bytes()).expect("write to pty");
+        master.flush().expect("flush pty");
     }
 
     fn text(&self) -> String {
@@ -399,7 +401,32 @@ impl PtyRun {
     }
 
     fn finish(mut self) -> (std::process::ExitStatus, String) {
-        let status = self.child.wait().expect("wait for pty command");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().expect("poll pty command") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                self.master.take();
+                if let Some(handle) = self.reader.take() {
+                    let _ = handle.join();
+                }
+                panic!(
+                    "pty command timed out after 60s; captured output: {}",
+                    self.text()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // Close the master write handle and wait for the reader thread to
+        // drain all trailing PTY bytes before inspecting captured output
+        // (TESTB43-001).
+        self.master.take();
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
         let text = String::from_utf8_lossy(&self.output.lock().expect("pty output")).into_owned();
         (status, text)
     }
@@ -410,6 +437,10 @@ impl Drop for PtyRun {
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+        self.master.take();
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
         }
     }
 }

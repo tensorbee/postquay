@@ -3169,13 +3169,27 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
     write_pending(&root, &pending)?;
     let switched = (|| {
         let mut snapshot_restored = false;
-        let lock_held;
+        let lock_held = stop_for_rollback(&state_dir, &prior_state)?;
+        if prior_state == "running" {
+            // Durably enforce `paused = true` while `lock_held` is owned so a
+            // failed `service::pause()` or concurrent `service resume` cannot
+            // allow the unverified rollback target to start unpaused
+            // (C43-OPS-001).
+            if crate::lifecycle::Lifecycle::load(&state_dir)
+                .and_then(|mut lifecycle| lifecycle.set_paused(true))
+                .is_err()
+            {
+                drop(lock_held);
+                let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
+                return Err(write_failed());
+            }
+        }
         if schema > state.previous_schema_max || schema < state.previous_schema_min {
-            let snapshot_id = state
-                .snapshot_id
-                .as_deref()
-                .ok_or_else(ErrorBody::rollback_unavailable)?;
-            lock_held = stop_for_rollback(&state_dir, &prior_state)?;
+            let Some(snapshot_id) = state.snapshot_id.as_deref() else {
+                drop(lock_held);
+                let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
+                return Err(ErrorBody::rollback_unavailable());
+            };
             // The service could still take messages after the first look. Now it is
             // gone and cannot come back, so this one counts.
             let restored = if journal_fingerprint(&state_dir)
@@ -3192,8 +3206,6 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
                 return Err(error);
             }
             snapshot_restored = true;
-        } else {
-            lock_held = stop_for_rollback(&state_dir, &prior_state)?;
         }
 
         // The verified previous release is already in `releases/<previous>/`;
@@ -3220,6 +3232,11 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
                 state.previous_schema_max,
             )?;
             if prior_state == "running" || prior_state == "paused" {
+                if prior_state == "running" {
+                    crate::lifecycle::Lifecycle::load(&state_dir)
+                        .and_then(|mut lifecycle| lifecycle.set_paused(true))
+                        .map_err(|_| write_failed())?;
+                }
                 spawn_daemon(&root.join("current").join(BIN_NAME))?;
                 wait_service_running()?;
             }

@@ -1,0 +1,85 @@
+{
+  "summary": "Independent read-only Round 43 security audit (`4-server-security`) of commit `6a1de57` covering server identity, tenancy, auth/tokens, web app/sessions/passwords/passkeys, HTTP routing, lifecycle/purge/retention, uploads/streaming, CLI server admin, backup/restore deletion reconciliation, and browser code. All Cycle 42 `fixed pending review` items in scope (`4SS42-001`/`CLI42-001`, `PQ-074`, `ARCH42-002` core chunking/indexes) and prior fixes (`4SS41-001`/`3SM41-001`/`ARCH41-001`, `ARCH40-001`, `ARCH40-002`, `WT-02`, `WT-06`, `WT-12`) were verified directly in source, and the `ARCH42-001` rejection was confirmed valid. One confirmed P2 defect (`4SS43-001`) was found in `reconcile_channel_purge`: because `advance_deleting` deletes `channels` while preserving `message_retirements` until `verify` (and `ARCH42-002` now commits `channel_tombstones` before finishing chunked deletion of `message_retirements`), a backup taken during that window restores with no `channels` row but leftover `message_retirements` rows; `reconcile_channel_purge` skips its `DELETE_TABLES` loop when `channels` is absent yet still enforces `remaining(table) == 0` across all `DELETE_TABLES`, permanently failing server startup with `deletions_invalid`.",
+  "findings": [
+    {
+      "id": "4SS43-001",
+      "title": "Restored server permanently fails startup with `deletions_invalid` when reconciling a channel purge whose `channels` row was already deleted while `message_retirements` rows remain",
+      "category": "recovery",
+      "location": "src/server/purge.rs:2131-2181 (interaction with src/server/purge.rs:881,1474-1479,1630-1695 and src/server/mod.rs:437-468,536-540)",
+      "evidence": "1. `message_retirements` has no foreign key to `channels` (`src/server/schema/014_retention_jobs.sql:92-101`), and `RETIREMENTS` (`\"message_retirements\"`) is listed in `DELETE_TABLES` (`src/server/purge.rs:850-887`, line 881).\n2. During a live purge, `advance_deleting` (`src/server/purge.rs:1463-1505`) deliberately skips `RETIREMENTS` (`let kept = table == RETIREMENTS;` at line 1474) and deletes `approvals`, `channel_lifecycle`, and `channels` before file removal, rescanning, and verification.\n3. Under Cycle 42's `ARCH42-002` change, `verify` (`src/server/purge.rs:1630-1695`) commits `channel_tombstones` in the first `verifying` transaction and then deletes `message_retirements` in `DELETE_BATCH = 500` chunks across multiple transactions (`if remaining(transaction, RETIREMENTS, &job.channel_id)? > 0 { ... return Ok(PurgeStepAction::Continue); }`).\n4. During startup of a restored server, `reconcile_pending_deletions` (`src/server/mod.rs:437-468`, called at `src/server/mod.rs:539` before `purge::worker` is spawned at line 567) invokes `purge::reconcile_deletion` -> `reconcile_channel_purge` (`src/server/purge.rs:2119-2197`).\n5. `reconcile_channel_purge` checks `let exists: bool = SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)` (`src/server/purge.rs:2131-2137`) and wraps the entire `for table in DELETE_TABLES { delete_batch(...) }` loop inside `if exists { ... }` (lines 2138-2167). When `channels` is already gone, `exists` is `false`, so `message_retirements` is never deleted. Immediately afterward, lines 2177-2181 unconditionally verify `for table in DELETE_TABLES { if remaining(&transaction, table, channel_id)? != 0 { return Err(AuthError::Internal); } }`. Because `RETIREMENTS` is in `DELETE_TABLES` and still has rows for `channel_id`, `reconcile_channel_purge` returns `Err(AuthError::Internal)`, which `reconcile_pending_deletions` maps to `BackupError::deletions_invalid()`.",
+      "reproduction": "Scenario A (self-contained backup, even with `--no-independent-deletions`, introduced by `ARCH42-002`): (1) Trim a channel so it has >500 rows in `message_retirements`. (2) Purge the channel and run `postquay backup create` between the first `verifying` transaction (which has already deleted `channels`, inserted `channel_tombstones`, and deleted only the first 500 `message_retirements` rows) and the final `verifying` transaction. Because `purge::step` only waits on maintenance leases during `draining`, the backup succeeds and its own `deletions.jsonl` contains `ChannelPurge(channel_id)`. (3) Restore the backup with `postquay backup restore` (either `--no-independent-deletions` or `--deletions`) and start `postquay serve`. `reconcile_pending_deletions` runs `reconcile_channel_purge(channel_id)`: `channels` has no row (`exists == false`), the `DELETE_TABLES` loop is skipped, `remaining(tx, \"message_retirements\", channel_id)` is >0, and startup aborts with `deletions_invalid`. Scenario B (even with 1 `message_retirements` row): take a backup during `deleting` (after `channels` is deleted), `rescanning`, or `verifying`, then restore with an independent deletion log exported after the purge completed.",
+      "root_cause": "`reconcile_channel_purge` assumes that the absence of a row in `channels` implies every table in `DELETE_TABLES` is already empty for `channel_id`, so it skips all table deletions when `exists == false` while still checking `remaining(table) == 0` for every table in `DELETE_TABLES`. That assumption is broken because `advance_deleting` deletes `channels` while intentionally keeping `message_retirements` until `verify` finishes (and `ARCH42-002` further splits `verify` across multiple transactions after writing `channel_tombstones`).",
+      "impact": "A valid backup taken while a previously-trimmed channel is in the post-`channels` stages of purge (deleting files, rescanning, or mid-`verifying`) restores cleanly via `postquay backup restore` but permanently refuses to start on `postquay serve` with `deletions_invalid` on every boot, because `pending-deletions.jsonl` is never renamed until reconciliation succeeds. Operators cannot recover the restored server without manually editing SQLite or the pending deletion log.",
+      "recommendation": "In `reconcile_channel_purge` (`src/server/purge.rs:2131-2181`), always drain remaining rows from `RETIREMENTS` (which has no foreign key to `channels` and no immutability delete trigger) even when `exists` is `false` — or, more defensively, outside `if exists` run `delete_batch(&transaction, RETIREMENTS, channel_id)` in bounded `BEGIN IMMEDIATE` loops until `deleted == 0` before the post-cleanup `remaining` verification loop. Note that any table guarded by an immutability trigger (`events`, `messages`, `message_attachments`, `blobs`) requires `channel_lifecycle` (which has a FK to `channels`), so keeping their deletion inside `if exists` while unconditionally draining `RETIREMENTS` (and any other non-FK table in `DELETE_TABLES` that can outlive `channels`) preserves trigger invariants and guarantees idempotent reconciliation.",
+      "tradeoffs": "Draining `RETIREMENTS` unconditionally in `reconcile_channel_purge` adds at most one indexed `DELETE ... LIMIT 500` query per `ChannelPurge` record during startup reconciliation (zero-row no-op when already empty) and has no runtime overhead while serving.",
+      "verification": "Add a unit/integration test in `src/server/purge.rs` (and/or `src/backup.rs`) that populates >`DELETE_BATCH` rows in `message_retirements` for a channel, advances `purge::step` through `deleting` and one `verifying` step (so `channels` is absent, `channel_tombstones` is present, and `message_retirements` still has leftover rows), runs `reconcile_deletion` with the `ChannelPurge` record, and asserts `Ok(())`, zero remaining `message_retirements` rows, and preserved `channel_tombstones`. Repeat for the pre-tombstone window (right after `advance_deleting` removes `channels`).",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Tenant and identity boundaries are enforced end-to-end: `AuthContext` has a mandatory `OrgContext` sourced solely from hashed bearer tokens or hashed web session cookies, body-supplied identity fields are rejected across routes, and cross-org lookups consistently fail closed with uniform 404s.",
+    "Browser authentication and CSRF protections are thorough: HttpOnly/SameSite=Strict/Secure-on-HTTPS session cookies, per-session constant-time CSRF header checks, strict `Origin` matching against `public_origin`, read-only (`strong=0`) isolation for `postquay web` sessions, 10-minute recent-sign-in re-verification for privilege-granting actions, and strict CSP (`script-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`) with zero `dangerouslySetInnerHTML` or unsafe sinks in React.",
+    "Password authentication uses Argon2id (19 MiB, 2 passes, zeroized secrets) behind a bounded concurrency semaphore (`Gate`) with constant-time dummy verification for unknown names, per-account and per-name rate limiting, and proper lockout/refund semantics that prevent timing or existence side channels.",
+    "Cycle 42's `WriterEpochGuard` (`PRAGMA data_version` inside `BEGIN IMMEDIATE` + atomic `write_epoch`) cleanly closes external-writer TOCTOU staleness for retention previews, trims, and policy runs without weakening same-process epoch invalidation.",
+    "Filesystem hardening (`prepare_data_dir`, `prepare_state_dir`, `DataDirLock` with `O_NOFOLLOW`/`flock`, 0700/0600 permissions, symlink/reparse-point refusal) and attachment download hardening (`X-Content-Type-Options: nosniff`, sanitized `Content-Disposition: attachment`, periodic `recheck_stream` every 16 MiB / 30 s for both bearer tokens and browser sessions) are cleanly implemented."
+  ],
+  "coverage": [
+    {
+      "module": "review-context/{findings,baseline,coverage,evidence}.md & changes.diff",
+      "depth": "full",
+      "note": "Reviewed all prior findings, Cycle 42 `fixed pending review` items, rejections/deferrals, and baseline invariants."
+    },
+    {
+      "module": "src/server/retention.rs & src/server/db.rs (verified 4SS42-001, CLI42-001, 4SS41-001, 3SM41-001, ARCH41-001, ARCH40-001, ARCH40-002)",
+      "depth": "full",
+      "note": "Verified `4SS42-001`/`CLI42-001` fixed: `db.rs:688-690,1265-1268,1291-1294,1388-1391,1503` wire `WriterEpochGuard` (`epoch` + `last_data_version`) into `preview_with_prepared`, `policy_run_with_prepared`, and `trim_request_with_prepared`; `retention.rs:888-928` checks `PRAGMA data_version` inside `BEGIN IMMEDIATE`, bumps `epoch`, and invalidates stale prepared inputs on external commits. Verified `4SS41-001`/`3SM41-001`/`ARCH41-001` fixed: `retention.rs:651-928,1140-1160` (`earliest_open_expiry`, lossless `ChannelStamp::load`, fresh `devices` count inside writer). Verified `ARCH40-001`/`ARCH40-002` fixed: `retention.rs:150-156,985-1080,1835-1934,4775-4865` and `routes/retention.rs:63-124,390-454`."
+    },
+    {
+      "module": "src/server/purge.rs, src/server/schema/023_purge_channel_indexes.sql, src/server/migrate.rs, src/backup.rs (verified ARCH42-002, found 4SS43-001)",
+      "depth": "full",
+      "note": "Verified `ARCH42-002` chunked `INVENTORY_TABLES` keyset pagination (`purge.rs:1039-1370`), chunked `verify` retirement deletion (`purge.rs:1630-1695`), schema 23 indexes (`023_purge_channel_indexes.sql:1-8`), and migration validation (`migrate.rs:765-776`). However, auditing the interaction between `ARCH42-002`, `advance_deleting` (`purge.rs:1474-1479`), `backup.rs:1954-2009`, and `reconcile_channel_purge` (`purge.rs:2131-2181`) uncovered confirmed P2 defect `4SS43-001`."
+    },
+    {
+      "module": "src/server/auth/{mod,config,extractor,tokens}.rs & src/server/schema/018_transfer_index.sql (verified ARCH42-001 rejection)",
+      "depth": "full",
+      "note": "Audited token issuance, SHA-256 hashing, rotation/reuse detection, grace window, expiry cleanup, and `AuthContext` extraction. Confirmed `ARCH42-001` rejection is valid: `access_tokens_by_expiry` and `refresh_used_by_expiry` exist in `018_transfer_index.sql:32-34`, are validated in `migrate.rs:733-744`, and are tested via `EXPLAIN QUERY PLAN` in `tokens.rs:1335-1349`."
+    },
+    {
+      "module": "src/server/web/{mod,api,sessions,passwords,passkeys}.rs (verified PQ-074, WT-02, WT-06)",
+      "depth": "full",
+      "note": "Audited Origin/CSRF/cookie middleware, CSP headers, `/join/{code}` shell script escaping (guarded by `people::is_code` and `client::validate_origin`), Argon2id `Gate`, passkey WebAuthn verification (sign count, flags, RP ID, origin, challenge single-use), and all `/api/*` handlers. Verified `PQ-074` fixed (`passwords.rs:612-637` deterministic mpsc channel synchronization), `WT-02` fixed (`web/api.rs:344-354` reads `runtime.public_origin().await`), and `WT-06` fixed (`db.rs:584-649`, `stream.rs:124-125,169-181`, `web/api.rs:1511-1610`)."
+    },
+    {
+      "module": "src/server/{people,tenancy,membership,invitations,approvals,limiter,http,error,config,lifecycle,context,fs,check,account_leave}.rs",
+      "depth": "full",
+      "note": "Audited member/admin/last-admin guards, invitation/join-link lifecycle and revocation, destructive action approvals and binding digests, rate limiter bounds, route table (72 routes), error sanitization, config parsing, filesystem locking/permissions, read-only `--check-config`, and channel account-leave."
+    },
+    {
+      "module": "src/server/routes/{mod,admin,org,retention,lifecycle,invitations,channels,uploads,sessions,messages,claims,coordination,transitions}.rs (verified WT-12)",
+      "depth": "full",
+      "note": "Audited all route handlers for auth extraction, payload validation, identity-field rejection, org isolation, and response headers. Verified `WT-12` fixed in `routes/uploads.rs:647-656` (`X-Content-Type-Options: nosniff` and sanitized `Content-Disposition: attachment`)."
+    },
+    {
+      "module": "src/server/{mod,stream,uploads,agents,roster,sync}.rs & src/cli/server_admin.rs & src/client/mod.rs",
+      "depth": "partial",
+      "note": "Traced execution paths out of the primary area: startup/reconciliation (`mod.rs`), WebSocket stream auth and per-account caps (`stream.rs`), upload quota/recheck/sweep (`uploads.rs`), agent reassignment (`agents.rs`), roster/sync visibility clamping (`roster.rs`, `sync.rs`), out-of-process operator CLI (`cli/server_admin.rs`), and origin validation (`client/mod.rs`)."
+    },
+    {
+      "module": "web/index.html, web/src/{main.tsx,lib/*,components/*,pages/*}, deny.toml, Cargo.toml, web/package.json, docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Audited browser sign-in, recent-reauth identity checking, open-redirect guards (`/^\\/[a-z0-9]/`), message text rendering (pure React text nodes, no unsafe HTML sinks), documented security rules/limits, and Rust/JS dependency hygiene."
+    }
+  ],
+  "checks_run": [
+    "Static adversarial code audit of commit `6a1de57` in `/tmp/pq-audit/neon` (strictly read-only; no build, test, or git commands executed)."
+  ],
+  "limitations": [
+    "Read-only static audit only: no test suite, `cargo clippy`, `cargo deny`, or frontend build/test commands were executed.",
+    "Non-server client modules (`src/service*`, `src/tui*`, `src/spool*`, `src/self_update*`) and deployment manifests (`deploy/*`) were outside the primary server-security scope and were not audited."
+  ],
+  "release_blockers": []
+}

@@ -3814,6 +3814,78 @@ impl LiveState {
         }
     }
 
+    fn pinned_error_for_dropped_read(&self, action: &OperatorAction) -> Option<&'static str> {
+        let check_target = |target: &Option<(String, String, String)>, name: &str, owner: &str| {
+            target.as_ref().and_then(|(id, channel, profile)| {
+                (channel == name && profile == owner && !id.is_empty())
+                    .then(|| self.pinned_channel_error(id, channel))
+                    .flatten()
+            })
+        };
+        match action {
+            OperatorAction::HistoryPreview {
+                channel,
+                profile,
+                scope,
+            } if self.view == LiveView::History
+                && self.history_scope == *scope
+                && scope == "server" =>
+            {
+                check_target(&self.history_target, channel, profile)
+            }
+            OperatorAction::HistoryPolicyStatus {
+                channel,
+                profile: Some(profile),
+                scope,
+            } if self.view == LiveView::History && self.history_scope == *scope => {
+                check_target(&self.history_target, channel, profile)
+            }
+            OperatorAction::LifecycleStatus { channel, profile }
+            | OperatorAction::LifecyclePreview {
+                channel, profile, ..
+            } if self.view == LiveView::Lifecycle => {
+                check_target(&self.lifecycle_target, channel, profile)
+            }
+            OperatorAction::CoordinationRead { channel, profile }
+                if matches!(
+                    self.view,
+                    LiveView::Coordinator
+                        | LiveView::Handover
+                        | LiveView::Transfer
+                        | LiveView::Departure
+                ) =>
+            {
+                check_target(&self.pinned_coord_target(), channel, profile)
+            }
+            OperatorAction::TransitionPreview {
+                channel,
+                profile,
+                body,
+            } if self.view == LiveView::Transfer
+                && self
+                    .pending_transfer
+                    .as_ref()
+                    .is_some_and(|pending| pending.body() == *body) =>
+            {
+                check_target(&self.pinned_coord_target(), channel, profile).or_else(|| {
+                    self.coord.as_ref().and_then(|coord| {
+                        (coord.channel == *channel && coord.profile == *profile)
+                            .then(|| self.pinned_channel_error(&coord.channel_id, &coord.channel))
+                            .flatten()
+                    })
+                })
+            }
+            OperatorAction::LeavePreview {
+                channel,
+                profile,
+                successor,
+            } if self.view == LiveView::Departure && self.departure_successor == *successor => {
+                check_target(&self.departure_target, channel, profile)
+            }
+            _ => None,
+        }
+    }
+
     fn clear_pinned_read_flags(&mut self, action: &OperatorAction) {
         match action {
             OperatorAction::HistoryPreview { .. } => {
@@ -3827,10 +3899,12 @@ impl LiveState {
             OperatorAction::LifecycleStatus { .. } | OperatorAction::LifecyclePreview { .. } => {
                 self.lifecycle_loading = false;
             }
-            OperatorAction::CoordinationRead { .. }
-            | OperatorAction::TransitionPreview { .. }
-            | OperatorAction::LeavePreview { .. } => {
+            OperatorAction::CoordinationRead { .. } | OperatorAction::LeavePreview { .. } => {
                 self.coord_loading = false;
+            }
+            OperatorAction::TransitionPreview { .. } => {
+                self.coord_loading = false;
+                self.pending_transfer = None;
             }
             _ => {}
         }
@@ -3838,13 +3912,13 @@ impl LiveState {
 
     pub fn apply_action(&mut self, action: &OperatorAction, outcome: ActionOutcome) {
         if !self.awaits(action) {
-            if matches!(action, OperatorAction::HistoryPreview { .. })
-                && self
-                    .history_target
-                    .as_ref()
-                    .is_some_and(|(id, name, _)| self.pinned_channel_error(id, name).is_some())
-            {
+            if let Some(reason) = self.pinned_error_for_dropped_read(action) {
                 self.clear_pinned_read_flags(action);
+                if matches!(action, OperatorAction::HistoryPolicyStatus { .. }) {
+                    self.policy_form_says(reason);
+                }
+                self.set_action_notice(reason, true, false);
+                return;
             }
             self.action_uncertain &= self.change_told;
             return;
@@ -12688,5 +12762,203 @@ mod tests {
             }),
         );
         assert_eq!(coord_outcome.channel_id.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn cycle43_dropped_pinned_reads_clear_loading_and_notify() {
+        // WT43-001: when a background snapshot renames or removes a pinned
+        // channel while CoordinationRead, TransitionPreview, LeavePreview,
+        // LifecycleStatus, LifecyclePreview, or HistoryPolicyStatus is in
+        // flight, apply_action must clear the loading flag (and
+        // pending_transfer / policy_form notice) and report the pinned-channel
+        // change — while an unrelated stale response from another closed
+        // channel must NOT clear a valid view's loading flag.
+        let ch_json = |id: &str, name: &str| {
+            serde_json::json!({
+                "channel_id": id,
+                "name": name,
+                "profile_id": "p1",
+                "profile": "p",
+                "remote_channel_id": format!("rc-{id}"),
+                "desired": "running",
+                "observed": "connected",
+                "generation": 1,
+                "bindings": [],
+                "threads": [],
+                "roster_count": 0,
+                "roster": [],
+                "queue": {"queued": 0, "uncertain": 0, "held": 0, "spool_bytes": 0, "quarantined": 0},
+                "held_drafts": [],
+                "detached": false,
+            })
+        };
+        let snap_initial = Snapshot::from_value(&serde_json::json!({
+            "ok": true,
+            "data": {
+                "channel_count": 2,
+                "service": {"paused": false},
+                "profiles": [{"profile_id": "p1", "name": "p", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [ch_json("c1", "ops"), ch_json("c2", "other")],
+                "bindings": [],
+            }
+        }))
+        .expect("initial");
+        let snap_renamed = Snapshot::from_value(&serde_json::json!({
+            "ok": true,
+            "data": {
+                "channel_count": 2,
+                "service": {"paused": false},
+                "profiles": [{"profile_id": "p1", "name": "p", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [ch_json("c1", "ops-old"), ch_json("c2", "ops")],
+                "bindings": [],
+            }
+        }))
+        .expect("renamed");
+        let ok_outcome = |msg: &str| ActionOutcome {
+            ok: true,
+            message: msg.into(),
+            channel_id: Some("c1".into()),
+            uncertain: false,
+            data: None,
+        };
+
+        // 1. LifecycleStatus & LifecyclePreview
+        for action in [
+            OperatorAction::LifecycleStatus {
+                channel: "ops".into(),
+                profile: "p".into(),
+            },
+            OperatorAction::LifecyclePreview {
+                channel: "ops".into(),
+                profile: "p".into(),
+                action: "archive".into(),
+            },
+        ] {
+            let mut st = LiveState::default();
+            st.apply(snap_initial.clone());
+            st.view = LiveView::Lifecycle;
+            st.lifecycle_target = Some(("c1".into(), "ops".into(), "p".into()));
+            st.lifecycle_loading = true;
+            st.apply(snap_renamed.clone());
+            st.apply_action(&action, ok_outcome("life"));
+            assert!(!st.lifecycle_loading, "lifecycle_loading must clear");
+            assert!(st.action_error);
+            assert!(st.action_notice.is_some());
+        }
+
+        // 2. CoordinationRead, LeavePreview, and TransitionPreview
+        {
+            let mut st = LiveState::default();
+            st.apply(snap_initial.clone());
+            st.view = LiveView::Coordinator;
+            st.coord_target = Some(("c1".into(), "ops".into(), "p".into()));
+            st.coord_loading = true;
+            st.apply(snap_renamed.clone());
+            let action = OperatorAction::CoordinationRead {
+                channel: "ops".into(),
+                profile: "p".into(),
+            };
+            st.apply_action(&action, ok_outcome("coord"));
+            assert!(
+                !st.coord_loading,
+                "coord_loading must clear on CoordinationRead"
+            );
+            assert!(st.action_error);
+            assert!(st.action_notice.is_some());
+        }
+        {
+            let mut st = LiveState::default();
+            st.apply(snap_initial.clone());
+            st.view = LiveView::Departure;
+            st.departure_target = Some(("c1".into(), "ops".into(), "p".into()));
+            st.coord_loading = true;
+            st.apply(snap_renamed.clone());
+            let action = OperatorAction::LeavePreview {
+                channel: "ops".into(),
+                profile: "p".into(),
+                successor: None,
+            };
+            st.apply_action(&action, ok_outcome("leave"));
+            assert!(
+                !st.coord_loading,
+                "coord_loading must clear on LeavePreview"
+            );
+            assert!(st.action_error);
+            assert!(st.action_notice.is_some());
+        }
+        {
+            let mut st = LiveState::default();
+            st.apply(snap_initial.clone());
+            st.view = LiveView::Transfer;
+            st.coord_target = Some(("c1".into(), "ops".into(), "p".into()));
+            st.coord_loading = true;
+            let pending = PendingTransfer {
+                target_agent_id: "agent-b".into(),
+                work_ids: vec!["w1".into()],
+                duty_ids: Vec::new(),
+                include_coordinator: false,
+            };
+            let body = pending.body();
+            st.pending_transfer = Some(pending);
+            st.apply(snap_renamed.clone());
+            let action = OperatorAction::TransitionPreview {
+                channel: "ops".into(),
+                profile: "p".into(),
+                body,
+            };
+            st.apply_action(&action, ok_outcome("transfer"));
+            assert!(
+                !st.coord_loading,
+                "coord_loading must clear on TransitionPreview"
+            );
+            assert!(
+                st.pending_transfer.is_none(),
+                "pending_transfer must clear on dropped TransitionPreview"
+            );
+            assert!(st.action_error);
+            assert!(st.action_notice.is_some());
+        }
+
+        // 3. Server HistoryPolicyStatus
+        {
+            let mut st = LiveState::default();
+            st.apply(snap_initial.clone());
+            st.view = LiveView::History;
+            st.history_scope = "server".into();
+            st.history_target = Some(("c1".into(), "ops".into(), "p".into()));
+            st.history_policy_loading = true;
+            st.apply(snap_renamed.clone());
+            let action = OperatorAction::HistoryPolicyStatus {
+                channel: "ops".into(),
+                profile: Some("p".into()),
+                scope: "server".into(),
+            };
+            st.apply_action(&action, ok_outcome("policy"));
+            assert!(
+                !st.history_policy_loading,
+                "history_policy_loading must clear on renamed channel"
+            );
+            assert!(st.action_error);
+            assert!(st.action_notice.is_some());
+        }
+
+        // 4. Stale response for a DIFFERENT closed channel ("other") must NOT
+        //    clear a newly opened valid view's loading flag!
+        {
+            let mut st = LiveState::default();
+            st.apply(snap_initial);
+            st.view = LiveView::Lifecycle;
+            st.lifecycle_target = Some(("c1".into(), "ops".into(), "p".into()));
+            st.lifecycle_loading = true;
+            let stale_other = OperatorAction::LifecycleStatus {
+                channel: "other".into(),
+                profile: "p".into(),
+            };
+            st.apply_action(&stale_other, ok_outcome("stale"));
+            assert!(
+                st.lifecycle_loading,
+                "stale response for another closed channel must not clear active view's loading flag"
+            );
+        }
     }
 }

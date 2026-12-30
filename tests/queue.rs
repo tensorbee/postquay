@@ -482,20 +482,34 @@ fn run_flow() {
     assert_eq!(status, 201, "invitation failed: {invitation}");
     let invite = invitation["invite"].as_str().expect("invite").to_owned();
     // `channel join` is an operator command.
-    let mut join_child = command(home.path())
-        .args(["channel", "join", "--profile", "ops", "--stdin", "--yes"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn join");
-    join_child
+    let mut join_guard = SessionGuard(Some(
+        command(home.path())
+            .args(["channel", "join", "--profile", "ops", "--stdin", "--yes"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn join"),
+    ));
+    join_guard
+        .0
+        .as_mut()
+        .expect("join child")
         .stdin
         .take()
         .expect("join stdin")
         .write_all(format!("{invite}\n").as_bytes())
+        .or_else(|error| match error.kind() {
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write invite");
-    let joined = join_child.wait_with_output().expect("join");
+    let joined = join_guard
+        .0
+        .take()
+        .expect("join child")
+        .wait_with_output()
+        .expect("join");
     let joined_value = envelope(&joined);
     assert!(
         joined.status.success(),

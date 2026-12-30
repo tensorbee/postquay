@@ -2785,18 +2785,20 @@ fn retire_batch(
             )
             .map_err(|_| AuthError::Internal)?;
     }
+    let checkpoint = trim_checkpoint(&job.checkpoint_json);
+    let cursor = checkpoint
+        .get("last_thread_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let pending: Vec<(String, i64)> = {
         let mut statement = transaction
-            .prepare(
-                "SELECT thread_id, size_bytes FROM trim_items
-                 WHERE job_id = ?1 AND state = 'pending'
-                 ORDER BY thread_id LIMIT ?2",
-            )
+            .prepare(RETIRE_BATCH_SQL)
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![&job.job_id, TRIM_BATCH_THREADS as i64], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
+            .query_map(
+                params![&job.job_id, cursor, TRIM_BATCH_THREADS as i64],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
             .map_err(|_| AuthError::Internal)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|_| AuthError::Internal)?
@@ -2825,7 +2827,6 @@ fn retire_batch(
     )?;
     let result = retention::evaluate(&retention_input);
     let eligible: BTreeSet<&str> = result.eligible_threads.iter().map(String::as_str).collect();
-    let checkpoint = trim_checkpoint(&job.checkpoint_json);
     let mut retired = checkpoint
         .get("retired")
         .and_then(Value::as_i64)
@@ -2861,14 +2862,20 @@ fn retire_batch(
         }
         last_thread_id = Some(thread_id.clone());
     }
-    let pending_left: i64 = transaction
-        .query_row(
-            "SELECT COUNT(*) FROM trim_items WHERE job_id = ?1 AND state = 'pending'",
-            params![&job.job_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| AuthError::Internal)?;
-    let (next_phase, phase) = if pending_left > 0 {
+    let has_more = pending.len() == TRIM_BATCH_THREADS && {
+        let next_cursor = last_thread_id.as_deref().unwrap_or("");
+        transaction
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM trim_items
+                     WHERE job_id = ?1 AND thread_id > ?2 AND state = 'pending'
+                 )",
+                params![&job.job_id, next_cursor],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|_| AuthError::Internal)?
+    };
+    let (next_phase, phase) = if has_more {
         ("retiring", "retiring")
     } else {
         ("reclaiming", "reclaiming")
@@ -2888,39 +2895,80 @@ fn retire_batch(
     Ok(TrimStepAction::Continue)
 }
 
+const RETIRE_BATCH_SQL: &str = "SELECT thread_id, size_bytes FROM trim_items
+     WHERE job_id = ?1 AND thread_id > ?2 AND state = 'pending'
+     ORDER BY thread_id LIMIT ?3";
+
+const RECLAIMABLE_BLOBS_SQL: &str = "SELECT b.blob_id, b.size_bytes
+     FROM uploads u INDEXED BY uploads_retired_pending
+     JOIN blobs b ON b.channel_id = u.channel_id AND b.blob_id = u.blob_id
+     JOIN message_retirements r ON r.channel_id = u.channel_id
+                               AND r.message_id = u.message_id
+     WHERE u.channel_id = ?1
+       AND u.state = 'complete'
+       AND u.retired_at IS NOT NULL
+       AND u.blob_id IS NOT NULL
+       AND NOT EXISTS (
+           SELECT 1 FROM message_attachments a
+           WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id
+       )
+     ORDER BY u.upload_id LIMIT ?2";
+
+const HAS_RECLAIMABLE_BLOBS_SQL: &str = "SELECT EXISTS(
+         SELECT 1
+         FROM uploads u INDEXED BY uploads_retired_pending
+         JOIN blobs b ON b.channel_id = u.channel_id AND b.blob_id = u.blob_id
+         JOIN message_retirements r ON r.channel_id = u.channel_id
+                                   AND r.message_id = u.message_id
+         WHERE u.channel_id = ?1
+           AND u.state = 'complete'
+           AND u.retired_at IS NOT NULL
+           AND u.blob_id IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM message_attachments a
+               WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id
+           )
+     )";
+
 /// The blobs a `reclaiming` job may hand to the file pool: one row per unique
 /// blob that belongs to a retired message through its completed upload and has
 /// no committed attachment reference any more. Driving from
-/// `uploads_retired_pending` avoids full-channel `blobs` scans (ARCH40-001).
+/// `uploads_retired_pending(channel_id, upload_id)` in `u.upload_id` order
+/// avoids full-channel scans and TEMP B-TREE sorts (ARCH40-001 / ARCH43-003).
 fn reclaimable_blobs(
     transaction: &Transaction<'_>,
     channel_id: &str,
     limit: usize,
 ) -> Result<Vec<(String, i64)>, AuthError> {
     let mut statement = transaction
-        .prepare(
-            "SELECT DISTINCT b.blob_id, b.size_bytes
-             FROM uploads u INDEXED BY uploads_retired_pending
-             JOIN blobs b ON b.channel_id = u.channel_id AND b.blob_id = u.blob_id
-             JOIN message_retirements r ON r.channel_id = u.channel_id
-                                       AND r.message_id = u.message_id
-             WHERE u.channel_id = ?1
-               AND u.state = 'complete'
-               AND u.retired_at IS NOT NULL
-               AND u.blob_id IS NOT NULL
-               AND NOT EXISTS (
-                   SELECT 1 FROM message_attachments a
-                   WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id
-               )
-             ORDER BY b.blob_id LIMIT ?2",
-        )
+        .prepare(RECLAIMABLE_BLOBS_SQL)
         .map_err(|_| AuthError::Internal)?;
     let rows = statement
         .query_map(params![channel_id, limit as i64], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })
         .map_err(|_| AuthError::Internal)?;
-    rows.collect::<Result<Vec<_>, _>>()
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let (blob_id, size_bytes) = row.map_err(|_| AuthError::Internal)?;
+        if seen.insert(blob_id.clone()) {
+            out.push((blob_id, size_bytes));
+        }
+    }
+    Ok(out)
+}
+
+/// Fast existence probe for `trim_files_done` without ORDER BY or DISTINCT
+/// (ARCH43-003).
+fn has_reclaimable_blobs(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+) -> Result<bool, AuthError> {
+    transaction
+        .query_row(HAS_RECLAIMABLE_BLOBS_SQL, params![channel_id], |row| {
+            row.get(0)
+        })
         .map_err(|_| AuthError::Internal)
 }
 
@@ -3289,11 +3337,10 @@ pub fn trim_files_done(
         // deferred lease and a completed batch both leave no candidate because
         // the owning uploads no longer name the blob. Only one probe row is
         // needed to decide the next phase (ARCH40-001).
-        let remaining = reclaimable_blobs(&transaction, &job.channel_id, 1)?;
-        let next = if remaining.is_empty() {
-            "verifying"
-        } else {
+        let next = if has_reclaimable_blobs(&transaction, &job.channel_id)? {
             "reclaiming"
+        } else {
+            "verifying"
         };
         update_trim_job(
             &transaction,
@@ -8597,5 +8644,267 @@ mod tests {
             Some(0),
             "second stale preparation from epoch 42 must also recompute"
         );
+    }
+
+    #[test]
+    fn cycle43_trim_query_plans_and_cursor_pagination() {
+        // ARCH43-003: verify retire_batch, reclaimable_blobs, and
+        // has_reclaimable_blobs avoid TEMP B-TREE sorts and full scans, and
+        // verify multi-batch retire_batch advances last_thread_id cleanly.
+        let (dir, _db_path, mut conn) = temp_database();
+        let _keep = dir;
+        let queries = [
+            ("retire_batch", RETIRE_BATCH_SQL),
+            ("reclaimable_blobs", RECLAIMABLE_BLOBS_SQL),
+            ("has_reclaimable_blobs", HAS_RECLAIMABLE_BLOBS_SQL),
+        ];
+        for (name, sql) in queries {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let count = stmt.parameter_count();
+            let plan: Vec<String> = stmt
+                .query_map(
+                    rusqlite::params_from_iter(std::iter::repeat_n("x", count)),
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let joined = plan.join(" | ");
+            assert!(
+                !joined.contains("TEMP B-TREE"),
+                "{name} must not use TEMP B-TREE: {joined}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|step| step.contains("SCAN ") && !step.contains("SCAN CONSTANT ROW")),
+                "{name} must not full-scan any table: {joined}"
+            );
+        }
+
+        // Functional multi-batch check: 60 pending threads (> TRIM_BATCH_THREADS = 50)
+        // retire cleanly across 2 steps using last_thread_id keyset pagination,
+        // and reclaimable_blobs / has_reclaimable_blobs return the retired blob.
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_000_000);
+        let now_text = rfc3339_utc(now);
+        let old_time = rfc3339_utc(now - Duration::from_secs(30 * 86_400));
+        let cutoff = rfc3339_utc(now - Duration::from_secs(86_400));
+        let org_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let session_id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO organisations (org_id, name, created_at) VALUES (?1, 'o43', ?2)",
+            params![&org_id, &old_time],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+             VALUES (?1, 'https://id.example.test', 'sub43', 'alice', ?2, ?2)",
+            params![ACCOUNT, &old_time],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO devices (device_id, account_id, hostname_label, platform, created_at, updated_at, last_seen_at)
+             VALUES (?1, ?2, 'host', 'linux', ?3, ?3, ?3)",
+            params![DEVICE, ACCOUNT, &old_time],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channels
+             (channel_id, org_id, name, display_name, visibility, history_policy,
+              created_by, state, head_seq, generation, created_at)
+             VALUES (?1, ?2, 'c43-trim', 'C43 Trim', 'private', 'full', ?3, 'open', 0, 1, ?4)",
+            params![&channel_id, &org_id, ACCOUNT, &old_time],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_lifecycle (channel_id, phase, updated_at)
+             VALUES (?1, 'open', ?2)
+             ON CONFLICT(channel_id) DO UPDATE SET phase = 'open', updated_at = ?2",
+            params![&channel_id, &old_time],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO org_memberships (org_id, account_id, role, kind, state, created_at, updated_at)
+             VALUES (?1, ?2, 'admin', 'human', 'active', ?3, ?3)",
+            params![&org_id, ACCOUNT, &old_time],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+             VALUES (?1, ?2, ?3, 'active', ?4)",
+            params![AGENT, &channel_id, ACCOUNT, &old_time],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_memberships
+             (channel_id, agent_id, account_id, device_id, role, visible_from_seq, state, joined_at)
+             VALUES (?1, ?2, ?3, ?4, 'admin', 1, 'active', ?5)",
+            params![&channel_id, AGENT, ACCOUNT, DEVICE, &old_time],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_sessions
+             (session_id, org_id, channel_id, agent_id, account_id, device_id,
+              hostname_label, started_at, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'host', ?7, ?7)",
+            params![
+                &session_id,
+                &org_id,
+                &channel_id,
+                AGENT,
+                ACCOUNT,
+                DEVICE,
+                &old_time
+            ],
+        )
+        .unwrap();
+        let job_id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO trim_jobs
+             (job_id, channel_id, org_id, actor_account_id, source, cutoff, generation,
+              retention_revision, high_water_seq, eligible_digest, phase,
+              checkpoint_json, counts_json, report_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'operator', ?5, 1, 1, 60, ?6, 'retiring',
+                     '{\"phase\":\"retiring\"}', '{}', '{}', ?7, ?7)",
+            params![
+                &job_id,
+                &channel_id,
+                &org_id,
+                ACCOUNT,
+                &cutoff,
+                "e".repeat(64),
+                &now_text
+            ],
+        )
+        .unwrap();
+        let mut first_msg = String::new();
+        {
+            let tx = conn.transaction().unwrap();
+            for seq in 1..=60i64 {
+                let mid = Uuid::new_v4().to_string();
+                if seq == 1 {
+                    first_msg = mid.clone();
+                }
+                tx.execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                      kind, requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?2, NULL, ?3, 'status', 0, 's', 'b', ?4)",
+                    params![&channel_id, &mid, AGENT, &old_time],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO events
+                     (channel_id, seq, event_id, kind, actor_account_id, actor_device_id,
+                      actor_agent_id, actor_session_id, actor_username, actor_hostname,
+                      actor_agent_name, payload, created_at)
+                     VALUES (?1, ?2, ?3, 'message_published', ?4, ?5, ?6, ?7,
+                             'alice', 'host', 'a1', ?8, ?9)",
+                    params![
+                        &channel_id,
+                        seq,
+                        Uuid::new_v4().to_string(),
+                        ACCOUNT,
+                        DEVICE,
+                        AGENT,
+                        &session_id,
+                        json!({"message_id": mid, "thread_id": mid, "kind": "status"}).to_string(),
+                        &old_time
+                    ],
+                )
+                .unwrap();
+                tx.execute(
+                    "UPDATE channels SET head_seq = ?2 WHERE channel_id = ?1",
+                    params![&channel_id, seq],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO trim_items (job_id, thread_id, state, size_bytes)
+                     VALUES (?1, ?2, 'pending', 10)",
+                    params![&job_id, &mid],
+                )
+                .unwrap();
+            }
+            // Attach a blob + completed upload to the first message so reclaiming sees it.
+            let blob_id = Uuid::new_v4().to_string();
+            let upload_id = Uuid::new_v4().to_string();
+            let op_id = Uuid::new_v4().to_string();
+            let sha = "c".repeat(64);
+            tx.execute(
+                "INSERT INTO blobs (channel_id, blob_id, sha256, size_bytes, created_at)
+                 VALUES (?1, ?2, ?3, 256, ?4)",
+                params![&channel_id, &blob_id, &sha, &old_time],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, blob_id, name, size_bytes, sha256, created_at)
+                 VALUES (?1, ?2, 1, ?3, 'f.bin', 256, ?4, ?5)",
+                params![&channel_id, &first_msg, &blob_id, &sha, &old_time],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO uploads
+                 (upload_id, channel_id, sender_agent_id, generation, operation_id,
+                  message_id, manifest_index, name, size_bytes, sha256, state, blob_id,
+                  created_at, expires_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'f.bin', 256, ?6, 'complete', ?7, ?8, ?8)",
+                params![
+                    &upload_id,
+                    &channel_id,
+                    AGENT,
+                    &op_id,
+                    &first_msg,
+                    &sha,
+                    &blob_id,
+                    &old_time
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        // Step 1 retires first 50 threads and stays retiring with last_thread_id set.
+        assert!(matches!(
+            trim_step(&mut conn, &job_id, now, false, None).unwrap(),
+            TrimStepAction::Continue
+        ));
+        let (phase1, cp1): (String, String) = conn
+            .query_row(
+                "SELECT phase, checkpoint_json FROM trim_jobs WHERE job_id = ?1",
+                params![&job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(phase1, "retiring");
+        let last_tid = serde_json::from_str::<Value>(&cp1).unwrap()["last_thread_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!last_tid.is_empty());
+
+        // Step 2 retires remaining 10 threads and advances to reclaiming.
+        assert!(matches!(
+            trim_step(&mut conn, &job_id, now, false, None).unwrap(),
+            TrimStepAction::Continue
+        ));
+        let (phase2, retired_count): (String, i64) = conn
+            .query_row(
+                "SELECT j.phase,
+                        (SELECT COUNT(*) FROM trim_items WHERE job_id = j.job_id AND state = 'retired')
+                 FROM trim_jobs j WHERE j.job_id = ?1",
+                params![&job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(phase2, "reclaiming");
+        assert_eq!(retired_count, 60);
+
+        // Verify reclaimable_blobs and has_reclaimable_blobs find the retired blob.
+        let tx = conn.transaction().unwrap();
+        assert!(has_reclaimable_blobs(&tx, &channel_id).unwrap());
+        let blobs = reclaimable_blobs(&tx, &channel_id, 100).unwrap();
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[0].1, 256);
     }
 }

@@ -3567,6 +3567,23 @@ pub fn accept_held(
         )
         .optional()
         .map_err(|_| journal_error())?;
+    // A concurrent channel purge or generation regression may have quarantined
+    // the held draft while the resubmit was in flight; remove the quarantine
+    // copy atomically so the accepted operation cannot remain quarantined too
+    // (LC43-003 / LC43D-005 / SC43-004).
+    if place.is_none() {
+        transaction
+            .execute(
+                "DELETE FROM sync_quarantine
+                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+                params![
+                    &source.channel_id,
+                    &source.sender_agent_id,
+                    &source.operation_id
+                ],
+            )
+            .map_err(|_| journal_error())?;
+    }
     let insert_sql = format!(
         "INSERT INTO outbox
          (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
@@ -8301,5 +8318,74 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mha3, 1);
+    }
+
+    #[test]
+    fn cycle43_accept_held_clears_sync_quarantine() {
+        // LC43-003 / LC43D-005 / SC43-004: when a held draft was quarantined
+        // while a resubmit was in flight, accept_held must delete the matching
+        // sync_quarantine row atomically when moving it into outbox as accepted.
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let op_id = Uuid::new_v4().to_string();
+        let msg_id = Uuid::new_v4().to_string();
+        let digest = "b".repeat(64);
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO sync_quarantine
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, staged_files, source_state, original_reason,
+                  reason, quarantined_at, may_have_arrived)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL, '[]', 'held', 'grant_revoked',
+                         'generation_regression', '2026-01-01T00:00:00Z', 0)",
+                params![
+                    &context.channel_id,
+                    &context.agent_id,
+                    &op_id,
+                    &msg_id,
+                    &digest
+                ],
+            )
+            .unwrap();
+        let source = ResubmitSource {
+            channel_id: context.channel_id.clone(),
+            remote_channel_id: "remote-ch".to_owned(),
+            profile_id: "prof-1".to_owned(),
+            sender_agent_id: context.agent_id.clone(),
+            operation_id: op_id.clone(),
+            message_id: msg_id.clone(),
+            generation: 1,
+            digest,
+            payload: String::new(),
+            staged_files: "[]".to_owned(),
+            allow_queue: true,
+            held: true,
+            state: "held".to_owned(),
+            expires_at: None,
+            reason: Some("grant_revoked".to_owned()),
+        };
+        accept_held(journal.connection_mut(), &source, 42).unwrap();
+        let state: String = journal
+            .connection()
+            .query_row(
+                "SELECT state FROM outbox WHERE operation_id = ?1",
+                params![&op_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "accepted");
+        let q_left: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM sync_quarantine WHERE operation_id = ?1",
+                params![&op_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            q_left, 0,
+            "accept_held must remove any matching sync_quarantine row"
+        );
     }
 }

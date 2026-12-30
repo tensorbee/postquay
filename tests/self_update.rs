@@ -1645,3 +1645,151 @@ fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
         .expect("set busy timeout");
     connection
 }
+
+/// C43-OPS-001: when `service::pause()` fails during `self rollback` (e.g.
+/// transient `service_busy`) so `lifecycle.json` still has `paused = false`
+/// after the old daemon stops, `rollback()` must durably enforce `paused = true`
+/// BEFORE spawning the unverified rollback target binary, and unpause it only
+/// after `doctor_check_bounds` succeeds.
+#[cfg(unix)]
+#[test]
+fn cycle43_rollback_enforces_paused_before_spawning_target() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    let guard = start_service(&directory);
+    promote_011(&mirror, &key, &binary);
+    let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let _ = run_installed(&directory, &["service", "stop"]);
+    stop_service(&directory, guard);
+
+    // Ensure lifecycle.json explicitly starts with paused: false.
+    let sdir = state_dir(&directory);
+    let lifecycle_path = sdir.join("lifecycle.json");
+    let mut lc = read_json(&lifecycle_path);
+    lc["paused"] = Value::Bool(false);
+    fs::write(&lifecycle_path, lc.to_string()).expect("write unpaused lifecycle");
+
+    // Wrap releases/0.1.0/postquay so that when spawned for `service start`, it
+    // captures lifecycle.json BEFORE execing the real binary, and update the
+    // recorded sha256 in install.json + updates/state.json.
+    let observed_lifecycle = directory.join("observed-lifecycle.json");
+    let bin_010 = install_root(&directory).join("releases/0.1.0/postquay");
+    let real_010 = directory.join("real-010-postquay");
+    fs::copy(&bin_010, &real_010).expect("copy real 0.1.0");
+    set_executable(&real_010);
+    let wrapper = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"service\" ] && [ \"$2\" = \"start\" ]; then\n  cp '{}' '{}'\nfi\nexec '{}' \"$@\"\n",
+        lifecycle_path.display(),
+        observed_lifecycle.display(),
+        real_010.display(),
+    );
+    fs::write(&bin_010, wrapper).expect("write 0.1.0 wrapper");
+    set_executable(&bin_010);
+    let new_digest = sha256_file(&bin_010);
+
+    let install_path = install_root(&directory).join("install.json");
+    let mut install = read_json(&install_path);
+    for entry in install["owned_files"].as_array_mut().expect("owned_files") {
+        if entry["path"].as_str() == Some("releases/0.1.0/postquay") {
+            entry["sha256"] = Value::String(new_digest.clone());
+        }
+    }
+    fs::write(&install_path, install.to_string()).expect("update install.json");
+
+    let state_path = install_root(&directory).join("updates/state.json");
+    let mut state = read_json(&state_path);
+    state["previous_sha256"] = Value::String(new_digest);
+    fs::write(&state_path, state.to_string()).expect("update state.json");
+
+    // Start a stub daemon holding `service.lock` and serving `service.sock`:
+    //   - `status` -> running
+    //   - `pause`  -> service_busy (so service::pause() returns without writing paused=true!)
+    //   - `stop`   -> ok, remove socket, drop lock and exit
+    let sock_path = sdir.join("service.sock");
+    let _ = fs::remove_file(&sock_path);
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(sdir.join("service.lock"))
+        .expect("open service.lock");
+    lock_file.try_lock().expect("lock service.lock");
+    let listener = UnixListener::bind(&sock_path).expect("bind stub service.sock");
+    let sock_for_thread = sock_path.clone();
+    let stub = std::thread::spawn(move || {
+        let _lock = lock_file;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut raw = Vec::new();
+            let _ = stream.read_to_end(&mut raw);
+            let req: Value = serde_json::from_slice(&raw).unwrap_or_default();
+            let req_id = req["request_id"].as_str().unwrap_or("0").to_owned();
+            let cmd = req["command"].as_str().unwrap_or("");
+            let resp = match cmd {
+                "status" => serde_json::json!({
+                    "version": 1,
+                    "request_id": req_id,
+                    "ok": true,
+                    "data": {"state": "running"}
+                }),
+                "pause" => serde_json::json!({
+                    "version": 1,
+                    "request_id": req_id,
+                    "ok": false,
+                    "error": {
+                        "code": "service_busy",
+                        "retryable": true,
+                        "message": "busy"
+                    }
+                }),
+                "stop" => {
+                    let reply = serde_json::json!({
+                        "version": 1,
+                        "request_id": req_id,
+                        "ok": true,
+                        "data": {"stopping": true}
+                    });
+                    let _ = stream.write_all(reply.to_string().as_bytes());
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    let _ = fs::remove_file(&sock_for_thread);
+                    break;
+                }
+                _ => serde_json::json!({
+                    "version": 1,
+                    "request_id": req_id,
+                    "ok": false,
+                    "error": {
+                        "code": "unsupported",
+                        "retryable": false,
+                        "message": "unsupported"
+                    }
+                }),
+            };
+            let _ = stream.write_all(resp.to_string().as_bytes());
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+
+    let rolled = run_installed(&directory, &["self", "rollback", "--yes", "--json"]);
+    let _ = stub.join();
+    let _ = run_installed(&directory, &["service", "stop"]);
+    assert_eq!(rolled.status.code(), Some(0), "rollback failed: {rolled:?}");
+
+    let captured = read_json(&observed_lifecycle);
+    assert_eq!(
+        captured["paused"],
+        Value::Bool(true),
+        "unverified rollback target must be spawned with lifecycle paused=true even when service::pause() failed"
+    );
+    let final_lc = read_json(&lifecycle_path);
+    assert_eq!(
+        final_lc["paused"],
+        Value::Bool(false),
+        "lifecycle must be unpaused again after rollback health check succeeds"
+    );
+}

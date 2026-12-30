@@ -1,0 +1,97 @@
+{
+  "summary": "Completed Round 43 independent read-only audit pass 7-web-tui against commit 6a1de57 in /tmp/pq-audit/neon, covering web/src/, web/dist/ bundle parity, src/server/web/, attachment downloads in src/server/routes/uploads.rs, src/tui.rs, src/ui.rs, and docs/guide/. Verified all 17 prior fixed-pending-review findings in this area (PQ-074, WT-01 through WT-13, WT35-01, WT41-001, and WT42-001) directly against source code. Found 1 confirmed P3 defect (WT43-001): an incomplete edge case in WT42-001/WT41-001 where LiveState::apply_action clears pinned loading flags only for HistoryPreview when !self.awaits(action) drops an in-flight read or preview after a snapshot renames or removes the pinned channel, leaving coord_loading, lifecycle_loading, or history_policy_loading permanently stuck true with no pinned-channel notice until the view is closed. No P0/P1/P2 defects or release blockers were found.",
+  "findings": [
+    {
+      "id": "WT43-001",
+      "title": "LiveState::apply_action leaves coord_loading, lifecycle_loading, and history_policy_loading stuck true (without notice) when an in-flight read or preview settles after a snapshot renames or removes the pinned channel",
+      "category": "ui-ux",
+      "location": "src/tui.rs:3841-3853 (LiveState::apply_action); related: src/tui.rs:3607-3758 (awaits), src/tui.rs:3819-3839 (clear_pinned_read_flags), src/tui.rs:5085-5126 (R refresh), src/ui.rs:711-713,1414-1416,1765-1767",
+      "evidence": "In src/tui.rs:3607-3758, LiveState::awaits rejects in-flight CoordinationRead, TransitionPreview, LeavePreview, LifecycleStatus, LifecyclePreview, server HistoryPreview, and server HistoryPolicyStatus whenever pinned_channel_error(id, name).is_some() (i.e., a background snapshot refresh renamed or removed the pinned channel). LiveState::clear_pinned_read_flags (src/tui.rs:3819-3839) handles all four flag groups (HistoryPreview, HistoryPolicyStatus, LifecycleStatus | LifecyclePreview, and CoordinationRead | TransitionPreview | LeavePreview). However, in LiveState::apply_action (src/tui.rs:3841-3853), the early return for !self.awaits(action) only calls clear_pinned_read_flags for OperatorAction::HistoryPreview: `if matches!(action, OperatorAction::HistoryPreview { .. }) && self.history_target.as_ref().is_some_and(|(id, name, _)| self.pinned_channel_error(id, name).is_some()) { self.clear_pinned_read_flags(action); }`. All other pinned reads/previews return early at line 3852 without clearing coord_loading, lifecycle_loading, history_policy_loading, or pending_transfer, without calling policy_form_says(reason) if the HistoryPolicy modal was awaiting a stale re-read (src/tui.rs:6492-6510), and without setting action_notice (unlike the sibling pinned_channel_mismatch branch at src/tui.rs:3859-3867; even HistoryPreview clears history_loading silently with no notice). Pressing R (src/tui.rs:5085-5126) or L/S (src/tui.rs:5499-5504) afterwards hits pinned_channel_error and returns early without resetting the stuck flag. Meanwhile src/ui.rs renders \"Reading coordination…\" (711-713), \"Reading lifecycle…\" (1414-1416), or \"Reading retention policy…\" (1765-1767) indefinitely until Esc closes the view.",
+      "reproduction": "1. Open a pinned remote channel view in the TUI (e.g., Lifecycle with X, History server scope with H then S, or Coordinator/Transfer/Departure with O/T/D), which sets lifecycle_loading, history_policy_loading, or coord_loading to true and submits the corresponding read/preview OperatorAction. 2. Before that IPC response returns, receive a background snapshot in LiveState::apply_snapshot where the pinned channel's name changed or the channel disappeared (so pinned_channel_error(id, name) returns Some(reason)). 3. Deliver the in-flight ActionOutcome via action_ended(&action) and apply_action(&action, outcome). 4. Observe that awaits(&action) returns false, apply_action returns early at src/tui.rs:3852 without calling clear_pinned_read_flags(&action) or setting action_notice, and the screen stays stuck displaying \"Reading lifecycle…\", \"Reading retention policy…\", or \"Reading coordination…\" even if the operator presses R.",
+      "root_cause": "The Cycle 42 hardening (WT42-001) extended awaits() to reject renamed/vanished pinned targets across coordination, lifecycle, and history views and introduced clear_pinned_read_flags() covering all four read/preview families, but apply_action()'s !self.awaits(action) branch only checked OperatorAction::HistoryPreview instead of handling every pinned read/preview action whose awaits() rejection was caused by pinned_channel_error.",
+      "impact": "No cross-channel mutation or wrong-channel confirmation can occur (awaits() and submit_coord_form()'s pinned_channel_error check still prevent wrong-target actions), so data integrity is preserved. However, the operator sees a permanently spinning \"Reading coordination…\", \"Reading lifecycle…\", or \"Reading retention policy…\" banner with no immediate explanation until they press another key or Esc to close the view, and an open HistoryPolicy modal waiting on a stale policy re-read keeps displaying \"Reading the policy again before it is changed…\" until Enter is pressed again.",
+      "recommendation": "In LiveState, add a helper (e.g., pinned_error_for_dropped_read(&self, action: &OperatorAction) -> Option<&'static str>) that checks whether the view is still on the corresponding screen and target (pinned_coord_target/departure_target for CoordinationRead/TransitionPreview/LeavePreview, lifecycle_target for LifecycleStatus/LifecyclePreview, history_target for server HistoryPreview/HistoryPolicyStatus) and returns pinned_channel_error(id, name). In apply_action()'s !self.awaits(action) branch, when that helper returns Some(reason), call self.clear_pinned_read_flags(action) (also clearing self.pending_transfer = None for TransitionPreview and calling self.policy_form_says(reason) for HistoryPolicyStatus) and set self.set_action_notice(reason, true, false) so the stuck loading indicator clears immediately and the operator is told to close and reopen the view.",
+      "tradeoffs": "Must check that the action still matches the active view and pinned target's (name, profile) before clearing flags, so an unrelated stale response from a previously closed channel cannot clear the loading indicator of a newly opened valid view.",
+      "verification": "Extend cycle42_pinned_views_reject_renamed_and_mismatched_channel_ids in src/tui.rs to drive CoordinationRead, TransitionPreview, LeavePreview, LifecycleStatus, LifecyclePreview, server HistoryPreview, and server HistoryPolicyStatus through apply_snapshot (renaming or removing the pinned channel) followed by apply_action, asserting coord_loading, lifecycle_loading, history_loading, and history_policy_loading all become false, pending_transfer is cleared, and action_error/action_notice report the pinned-channel change; also assert a stale response from a different closed channel does not clear a newly opened view's loading flag.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong browser session security posture in src/server/web/: per-response CSP nonces on /web/, strict Origin and X-Postquay-CSRF double-submit checks on state-changing requests, __Host- cookie prefix over HTTPS, sliding idle expiry with bounded absolute lifetime, session revocation on password/passkey/role/disable changes, and cross-tab identity guard in web/src/lib/session.ts.",
+    "Attachment download endpoint (src/server/routes/uploads.rs:625-683) consistently serves application/octet-stream with X-Content-Type-Options: nosniff, Cache-Control: no-store, bidi-stripped RFC 5987 Content-Disposition: attachment, and active browser session revalidation (DownloadState::recheck) on every chunk.",
+    "Server-Sent Events endpoint (/web/api/live in src/server/web/api.rs:1499-1615) caps concurrent streams per account, reuses pooled runtime connections, caches hidden channels, and cleanly drops stale client state across disconnects while web/src/lib/live.ts waits for onopen before reporting Live.",
+    "Immutable channel ID pinning across TUI modals, previews, and deferred daemon replies (pinned_channel_error, awaits, pinned_channel_mismatch in src/tui.rs and local channel_id propagation in src/service.rs) robustly prevents wrong-channel confirmations or local eviction under concurrent channel renames or row reordering.",
+    "Compiled web/dist/ bundle matches web/src/ verbatim (including WT35-01, WT38-01 Workload administrator terminology, scroll-to-top navigation, and keyed <Approve> route remounting), backed by thorough Vitest + axe-core accessibility tests (web/src/pages/pages.test.tsx) and comprehensive TUI regression tests in src/tui.rs."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-485. Verified CSP nonce injection, static asset serving, origin/CSRF enforcement, public_origin lookup via AuthRuntime::public_origin (WT-02 verified at src/server/mod.rs:116-123 and src/server/web/mod.rs:248-253)."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Read lines 1-1677. Verified /web/api/state public_origin handling (WT-02 at lines 240-279), missing thread root lookup via thread_id query param (WT-05 at lines 1330-1365), /web/api/live per-account stream cap, pooled DB reads, and hidden-channel caching (WT-06 at lines 1499-1615), plus approval/people/computer endpoints."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Read lines 1-1600 (all production code). Verified session creation, cookie flags, idle/absolute timeouts, revocation on security-sensitive changes, and recent sign-in enforcement."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Read lines 1-393. Verified WebAuthn challenge lifecycle, RP ID/origin validation (Site::new), and passkey registration/sign-in flows."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Read lines 1-652. Verified Argon2 password hashing, slow-work concurrency limiting, and deterministic channel-based test synchronization for PQ-074 (lines 607-639, hanging_up_does_not_start_more_slow_work_than_allowed)."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1200 focusing on attachment download path. Verified WT-12 at lines 625-683 (X-Content-Type-Options: nosniff, Cache-Control: no-store, Content-Type: application/octet-stream, Content-Disposition: attachment with bidi stripping and RFC 5987 filename*, and DownloadState::recheck revalidating browser web_session)."
+    },
+    {
+      "module": "web/src/ and web/dist/",
+      "depth": "full",
+      "note": "Read all web/src/ files (main.tsx, app.css, lib/*, pages/*, components/*, components/ui/*), package.json, index.html, vite.config.ts, unit/page tests (pages.test.tsx, session.test.ts, threads.test.ts, clipboard.test.ts), and checked web/dist/index.html + web/dist/app.js parity. Verified WT-05 (web/src/pages/channels.tsx:100-130, web/src/lib/threads.ts:50-85), WT-10 (web/src/pages/welcome.tsx:96-102, web/src/lib/api.ts:141-171, people.tsx:50-55, computers.tsx:37-115), WT-11 (web/src/lib/live.ts:11, channels.tsx:228-262,360, dialog.tsx:54), and WT35-01 (web/src/pages/people.tsx:66-79,134-142, pages.test.tsx:1079-1143,1185-1226)."
+    },
+    {
+      "module": "src/tui.rs and src/service.rs (operator deferred envelopes)",
+      "depth": "full",
+      "note": "Read all production code in src/tui.rs (lines 1-7640) plus Cycle 38-42 regression tests (lines 12000-12692), and inspected src/service.rs lines 19000-20200 to confirm deferred responses return local channel_id / local_channel_id. Verified WT-01 (src/tui.rs:584-621,3328-3344), WT-03 (3448-3479,7049-7063), WT-04 (4875-4902,5255-5315,5955-5975), WT-07 (6816-6831), WT-13 (6833-6836), WT41-001 (3730-3747,4211-4313,4477-4493,12450-12475), and WT42-001 core channel-ID mismatch/rename protections (3607-3758,3780-3867,4841-4864,5155-5186,5490-5530,7310-7325,12477-12691) with follow-up defect WT43-001 for stuck loading flags in apply_action (3841-3853)."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read lines 1-3447. Verified WT-04 Departure successor list rendering (1295-1349), WT-08 two-row sidebar pagination (2560-2625), WT-09 wrapped popup height measurement via Paragraph::line_count (424-455), WT-13 History footer and focus indicators (621-624,2056-2060), and loading indicator rendering referenced in WT43-001 (711-713,1414-1416,1765-1767)."
+    },
+    {
+      "module": "docs/guide/index.html and docs/guide/operator-reference.html",
+      "depth": "full",
+      "note": "Read operator-reference.html (lines 1-965) and all prose sections of index.html, plus tests/guide.rs (lines 1-200). Verified TUI keybindings, views, web app workflows, and schema version statements (operator-reference.html:958 accurately states server schema 23 and local journal 21; non-blocking observation: an illustrative SVG doctor screenshot in index.html:1759 still depicts schema 20)."
+    },
+    {
+      "module": "tests/web.rs, tests/tui_retention.rs, tests/tui_coordination.rs",
+      "depth": "partial",
+      "note": "Read tests/tui_retention.rs in full, tests/tui_coordination.rs (lines 1-800), and tests/web.rs (lines 1-400) to verify integration test coverage for web API and TUI flows."
+    }
+  ],
+  "checks_run": [
+    "Static read-only source audit of /tmp/pq-audit/neon at commit 6a1de57 (no builds, tests, git, or network commands executed)",
+    "Cross-checked all 17 prior fixed-pending-review findings in pass 7-web-tui (PQ-074, WT-01..WT-13, WT35-01, WT41-001, WT42-001) directly against source files",
+    "Verified compiled web/dist/index.html and web/dist/app.js bundle parity against web/src/"
+  ],
+  "limitations": [
+    "Strictly read-only static audit: did not execute cargo test, npm test, vite build, python3 scripts/verify.py, or axe-core runtime checks.",
+    "Did not run live browser sessions, visual layout/contrast inspections across viewports, or interactive PTY terminal sessions."
+  ],
+  "release_blockers": []
+}
