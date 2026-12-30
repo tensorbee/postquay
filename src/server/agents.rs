@@ -472,7 +472,7 @@ pub fn assign(
     coordination::end_leases_for_agent(&transaction, &channel.channel_id, agent_id)?;
     crate::server::claims::end_claims_of_closed_sessions(
         &transaction,
-        "s.channel_id = ?1 AND s.agent_id = ?2",
+        "s.channel_id = ?1 AND s.agent_id = ?2 AND c.channel_id = ?1 AND c.holder_agent_id = ?2",
         &[&channel.channel_id, agent_id],
         &now_text,
     )?;

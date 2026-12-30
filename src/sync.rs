@@ -302,6 +302,15 @@ pub struct PendingRevokedHold {
     pub archived: bool,
 }
 
+/// An explicit logout whose keychain secret was already deleted but whose
+/// local SQLite `set_observed_and_pause_channels` failed transiently
+/// (LC45D-002). Retried on every daemon tick and at shutdown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingLogout {
+    pub name: String,
+    pub preserved_error: String,
+}
+
 /// The daemon's in-memory sync state. It is never persisted: `head_seq`, `lag`
 /// and `last_sync` describe the last fetched page and are `null` until the
 /// first fetch after a restart.
@@ -344,7 +353,14 @@ pub struct SyncRuntime {
     pub revocation_epochs: HashMap<String, u64>,
     /// StreamAuth transitions whose SQLite write failed transiently and must be
     /// retried on subsequent `drain_worker_events` ticks (LC39D-03).
+    /// Transiently unpersisted stream auth loss (`profile_id -> error`), retried
+    /// on every daemon tick and at shutdown.
     pub pending_stream_auth: HashMap<String, String>,
+    /// Transiently unpersisted explicit logout (`profile_id -> PendingLogout`)
+    /// after `store.delete` succeeded, retried on every daemon tick and at
+    /// shutdown so the profile stays non-sendable and S4-R3 barriers hold
+    /// (LC45D-002).
+    pub pending_logout: HashMap<String, PendingLogout>,
     /// Most recent S4-R3 barrier reason per profile (`grant_revoked` vs
     /// `profile_logged_out`) paired with `revocation_epochs` (LC40D-003).
     pub revocation_reasons: HashMap<String, &'static str>,
@@ -465,6 +481,7 @@ impl Default for SyncRuntime {
             revocation_epochs: HashMap::new(),
             revocation_reasons: HashMap::new(),
             pending_stream_auth: HashMap::new(),
+            pending_logout: HashMap::new(),
             pending_revoked_holds: HashMap::new(),
             pending_uncertain: std::collections::HashSet::new(),
             pending_accepted: HashMap::new(),
@@ -552,8 +569,23 @@ impl SyncRuntime {
         self.pending_stream_auth.get(profile_id).map(String::as_str)
     }
 
+    pub fn has_pending_logout(&self, profile_id: &str) -> bool {
+        self.pending_logout.contains_key(profile_id)
+    }
+
+    pub fn pending_logout_reason(&self, profile_id: &str) -> Option<&'static str> {
+        self.pending_logout.get(profile_id).map(|pending| {
+            if crate::profiles::is_revoked(Some(pending.preserved_error.as_str())) {
+                "grant_revoked"
+            } else {
+                "profile_logged_out"
+            }
+        })
+    }
+
     pub fn has_pending_auth_loss(&self, profile_id: &str) -> bool {
         self.pending_stream_auth.contains_key(profile_id)
+            || self.pending_logout.contains_key(profile_id)
     }
 
     pub fn pending_revocation(&self, profile_id: &str) -> bool {

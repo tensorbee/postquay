@@ -2063,43 +2063,61 @@ pub fn coordination_view_with(
     }))
 }
 
+const EXPIRE_LEASE_FOR_SESSION_SQL: &str = "UPDATE coordinator_leases SET state = 'ended'
+ WHERE channel_id = ?1 AND session_id = ?2 AND state = 'active' AND expires_at <= ?3";
+
+const EXTEND_LEASE_FOR_SESSION_SQL: &str =
+    "UPDATE coordinator_leases SET expires_at = ?1, renewed_at = ?2
+ WHERE channel_id = ?3 AND session_id = ?4 AND state = 'active' AND expires_at > ?2";
+
+const END_LEASE_FOR_SESSION_SQL: &str = "UPDATE coordinator_leases SET state = 'ended'
+ WHERE channel_id = ?1 AND session_id = ?2 AND state = 'active'";
+
+const END_LEASES_FOR_AGENT_SQL: &str = "UPDATE coordinator_leases SET state = 'ended'
+ WHERE channel_id = ?1 AND state = 'active' AND session_id IN (
+     SELECT session_id FROM agent_sessions
+     WHERE channel_id = ?1 AND agent_id = ?2
+ )";
+
 /// Extend the live role lease of one session to `now + 300 s` after a
 /// heartbeat. It runs inside the heartbeat's `BEGIN IMMEDIATE` transaction.
 /// A lease already past `expires_at` is ended instead of revived: the holder
 /// must acquire a fresh lease through `POST .../coordination/lease`, which
 /// issues a new fencing number, so a lease the read view reported as gone
-/// never comes back without one.
+/// never comes back without one. Scoped by `channel_id` so SQLite hits
+/// `coordinator_leases_one_active(channel_id)` in O(1) (ARCH45-002).
 pub fn extend_lease_for_session(
     connection: &Connection,
+    channel_id: &str,
     session_id: &str,
     now_text: &str,
 ) -> Result<(), AuthError> {
     connection
         .execute(
-            "UPDATE coordinator_leases SET state = 'ended'
-             WHERE session_id = ?1 AND state = 'active' AND expires_at <= ?2",
-            params![session_id, now_text],
+            EXPIRE_LEASE_FOR_SESSION_SQL,
+            params![channel_id, session_id, now_text],
         )
         .map_err(|_| AuthError::Internal)?;
     let expires = lease_expiry(now_text)?;
     connection
         .execute(
-            "UPDATE coordinator_leases SET expires_at = ?1, renewed_at = ?2
-             WHERE session_id = ?3 AND state = 'active' AND expires_at > ?2",
-            params![expires, now_text, session_id],
+            EXTEND_LEASE_FOR_SESSION_SQL,
+            params![expires, now_text, channel_id, session_id],
         )
         .map_err(|_| AuthError::Internal)?;
     Ok(())
 }
 
-/// End the active role lease of one session when the session ends.
-pub fn end_lease_for_session(connection: &Connection, session_id: &str) -> Result<(), AuthError> {
+/// End the active role lease of one session when the session ends. Scoped by
+/// `channel_id` so SQLite hits `coordinator_leases_active(channel_id)` in O(1)
+/// (ARCH45-002).
+pub fn end_lease_for_session(
+    connection: &Connection,
+    channel_id: &str,
+    session_id: &str,
+) -> Result<(), AuthError> {
     connection
-        .execute(
-            "UPDATE coordinator_leases SET state = 'ended'
-             WHERE session_id = ?1 AND state = 'active'",
-            params![session_id],
-        )
+        .execute(END_LEASE_FOR_SESSION_SQL, params![channel_id, session_id])
         .map_err(|_| AuthError::Internal)?;
     Ok(())
 }
@@ -2152,14 +2170,7 @@ pub fn end_leases_for_agent(
     agent_id: &str,
 ) -> Result<(), AuthError> {
     connection
-        .execute(
-            "UPDATE coordinator_leases SET state = 'ended'
-             WHERE state = 'active' AND session_id IN (
-                 SELECT session_id FROM agent_sessions
-                 WHERE channel_id = ?1 AND agent_id = ?2
-             )",
-            params![channel_id, agent_id],
-        )
+        .execute(END_LEASES_FOR_AGENT_SQL, params![channel_id, agent_id])
         .map_err(|_| AuthError::Internal)?;
     Ok(())
 }
@@ -4158,5 +4169,64 @@ mod tests {
             "disabled org member must not appear in eligible_members: {eligible:?}"
         );
         assert_eq!(view["omitted"]["eligible_members"], 0);
+    }
+
+    #[test]
+    fn cycle45_lease_and_claim_session_queries_use_channel_indexes() {
+        let connection = migrated_connection();
+        let plan = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare plan");
+            stmt.query_map(rusqlite::params_from_iter(args.iter().copied()), |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("query plan")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+
+        let p_expire = plan(
+            EXPIRE_LEASE_FOR_SESSION_SQL,
+            &[&"ch-1", &"s-1", &"2026-01-01T00:00:00Z"],
+        );
+        let p_extend = plan(
+            EXTEND_LEASE_FOR_SESSION_SQL,
+            &[
+                &"2026-01-01T00:05:00Z",
+                &"2026-01-01T00:00:00Z",
+                &"ch-1",
+                &"s-1",
+            ],
+        );
+        let p_end = plan(END_LEASE_FOR_SESSION_SQL, &[&"ch-1", &"s-1"]);
+        let p_agent = plan(END_LEASES_FOR_AGENT_SQL, &[&"ch-1", &"a-1"]);
+        for (label, p) in [
+            ("EXPIRE_LEASE_FOR_SESSION_SQL", &p_expire),
+            ("EXTEND_LEASE_FOR_SESSION_SQL", &p_extend),
+            ("END_LEASE_FOR_SESSION_SQL", &p_end),
+            ("END_LEASES_FOR_AGENT_SQL", &p_agent),
+        ] {
+            assert!(
+                p.contains("coordinator_leases_one_active (channel_id=?)")
+                    || p.contains("coordinator_leases_by_channel (channel_id=? AND state=?)"),
+                "{label} must seek coordinator_leases by channel_id+active, got:\n{p}"
+            );
+        }
+
+        // Verify close_session's claim cleanup predicate uses claims_by_agent.
+        let close_claims_sql = "SELECT c.channel_id, c.lease_id FROM claims c
+             JOIN agent_sessions s ON s.session_id = c.session_id
+             WHERE c.state = 'active'
+               AND s.session_id = ?1 AND c.channel_id = ?2 AND c.holder_agent_id = ?3
+               AND (s.ended_at IS NOT NULL OR s.revoked_at IS NOT NULL)";
+        let p_claims = plan(close_claims_sql, &[&"s-1", &"ch-1", &"a-1"]);
+        assert!(
+            (p_claims.contains("claims_by_agent")
+                || p_claims.contains("claims_one_active (channel_id=?)"))
+                && !p_claims.contains("claims_by_expiry"),
+            "close_session claim cleanup must scope claims by channel/agent index, got:\n{p_claims}"
+        );
     }
 }

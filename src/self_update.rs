@@ -2625,11 +2625,19 @@ fn run_update(
     }
 
     if let Err(error) = activate_release(root, &manifest.version, &binary) {
-        if !already_active {
-            let _ = restore_current(root, &pending.from_version);
-        }
+        // Never clobber an unmanaged `<root>/current` on `install_conflict`,
+        // and never drop `service.lock` to unpause/spawn unless `<root>/current`
+        // is verified back on `pending.from_version` (C45-OPS-001).
+        let safe_to_restart = if already_active || error.code == "install_conflict" {
+            false
+        } else if active_release(root).as_deref() == Some(pending.from_version.as_str()) {
+            true
+        } else {
+            restore_current(root, &pending.from_version).is_ok()
+                && active_release(root).as_deref() == Some(pending.from_version.as_str())
+        };
         drop(held);
-        if !already_active {
+        if safe_to_restart {
             let _ = restart_prior_service(&prior, paused, spawn_service);
         }
         return Err(error);
@@ -3185,8 +3193,8 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
         updated_at: now,
     };
     write_pending(&root, &pending)?;
+    let mut snapshot_restored = false;
     let switched = (|| {
-        let mut snapshot_restored = false;
         let lock_held = stop_for_rollback(&state_dir, &prior_state)?;
         if prior_state == "running" {
             // Durably enforce `paused = true` while `lock_held` is owned so a
@@ -3229,14 +3237,29 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
         // The verified previous release is already in `releases/<previous>/`;
         // switch `current` directly without copying the binary over itself (C37-OPS-004).
         let activated = restore_current(&root, &previous);
-        drop(lock_held);
         if let Err(error) = activated {
-            let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
+            // Keep `lock_held` until verifying `<root>/current`. Never restart
+            // `state.current_version` against a reverted pre-migration snapshot
+            // or if `<root>/current` was left on the unverified rollback target
+            // or hit `install_conflict` (C45-OPS-001).
+            let safe_to_restart = if snapshot_restored || error.code == "install_conflict" {
+                false
+            } else if active_release(&root).as_deref() == Some(state.current_version.as_str()) {
+                true
+            } else {
+                restore_current(&root, &state.current_version).is_ok()
+                    && active_release(&root).as_deref() == Some(state.current_version.as_str())
+            };
+            drop(lock_held);
+            if safe_to_restart {
+                let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
+            }
             return Err(ErrorBody::rollback_failed().with_details(json!({
                 "reason": error.description,
                 "previous_release": previous,
             })));
         }
+        drop(lock_held);
 
         let health = (|| -> Result<(), ErrorBody> {
             // Verify the rollback target BEFORE mutating `updates/state.json`
@@ -3320,19 +3343,17 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
             let _ = service::resume();
         }
         write_update_state(&root, &next)?;
-        Ok(snapshot_restored)
+        Ok(())
     })();
-    let snapshot_restored = match switched {
-        Ok(restored) => restored,
-        Err(error) => {
-            if active_release(&root).as_deref() == Some(state.current_version.as_str())
-                && records_match_version(&root, &state.current_version)
-            {
-                end_pending(&root, &mut pending);
-            }
-            return Err(error);
+    if let Err(error) = switched {
+        if !snapshot_restored
+            && active_release(&root).as_deref() == Some(state.current_version.as_str())
+            && records_match_version(&root, &state.current_version)
+        {
+            end_pending(&root, &mut pending);
         }
-    };
+        return Err(error);
+    }
     pending.phase = PHASE_ROLLED_BACK.to_owned();
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
     write_pending(&root, &pending)?;
@@ -3644,7 +3665,10 @@ fn activate_release(root: &Path, version: &str, source: &Path) -> Result<(), Err
     let file = fs::File::open(&temp).map_err(|_| staging_failed())?;
     file.sync_all().map_err(|_| staging_failed())?;
     drop(file);
-    fs::rename(&temp, directory.join(BIN_NAME)).map_err(|_| staging_failed())?;
+    if fs::rename(&temp, directory.join(BIN_NAME)).is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(staging_failed());
+    }
     sync_directory(&directory)?;
 
     let current = root.join("current");
@@ -3655,7 +3679,10 @@ fn activate_release(root: &Path, version: &str, source: &Path) -> Result<(), Err
     }
     let temp_link = root.join(format!(".current.tmp-{}", Uuid::new_v4()));
     symlink(format!("releases/{version}"), &temp_link).map_err(|_| staging_failed())?;
-    fs::rename(&temp_link, &current).map_err(|_| staging_failed())?;
+    if fs::rename(&temp_link, &current).is_err() {
+        let _ = fs::remove_file(&temp_link);
+        return Err(staging_failed());
+    }
     sync_directory(root)?;
     Ok(())
 }
@@ -3687,9 +3714,17 @@ fn sync_directory(_path: &Path) -> Result<(), ErrorBody> {
 fn restore_current(root: &Path, version: &str) -> Result<(), ErrorBody> {
     use std::os::unix::fs::symlink;
     let current = root.join("current");
+    if let Ok(metadata) = fs::symlink_metadata(&current)
+        && !metadata.file_type().is_symlink()
+    {
+        return Err(ErrorBody::install_conflict());
+    }
     let temp_link = root.join(format!(".current.tmp-{}", Uuid::new_v4()));
     symlink(format!("releases/{version}"), &temp_link).map_err(|_| write_failed())?;
-    fs::rename(&temp_link, &current).map_err(|_| write_failed())?;
+    if fs::rename(&temp_link, &current).is_err() {
+        let _ = fs::remove_file(&temp_link);
+        return Err(write_failed());
+    }
     sync_directory(root)?;
     Ok(())
 }
@@ -5806,5 +5841,33 @@ mod tests {
                 "corrupt journal must fail journal_fingerprint instead of returning a hash"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cycle45_restore_current_refuses_non_symlink_install_conflict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("releases/0.1.0")).unwrap();
+        let current = root.join("current");
+        fs::write(&current, b"unmanaged-regular-file").unwrap();
+
+        let err = restore_current(root, "0.1.0")
+            .expect_err("restore_current must refuse non-symlink current");
+        assert_eq!(err.code, "install_conflict");
+        assert_eq!(
+            fs::read(&current).unwrap(),
+            b"unmanaged-regular-file",
+            "unmanaged current file must remain intact"
+        );
+        let leftovers: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".current.tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "restore_current must not leave temporary symlink files behind"
+        );
     }
 }

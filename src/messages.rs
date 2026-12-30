@@ -2666,25 +2666,25 @@ pub fn channel_queue_entries(
     Ok(entries)
 }
 
+const CHANNEL_PENDING_OPERATION_IDS_SQL: &str = "SELECT operation_id FROM outbox
+ WHERE +channel_id = ?1 AND state IN ('queued', 'uncertain')
+ UNION
+ SELECT operation_id FROM held_drafts
+ WHERE channel_id = ?1
+ UNION
+ SELECT operation_id FROM sync_quarantine
+ WHERE channel_id = ?1";
+
 /// Every pending operation ID for one channel across `outbox` (`queued`,
-/// `uploading`, `uncertain`), `held_drafts`, and `sync_quarantine` so
-/// `channel_detach` never discards an in-flight or `pending_accepted` operation
-/// that was concurrently moved out of `outbox` (LC44B-001).
+/// `uncertain`), `held_drafts`, and `sync_quarantine` so `channel_detach` never
+/// discards an in-flight or `pending_accepted` operation that was concurrently
+/// moved out of `outbox` (LC44B-001, LC45-001).
 pub fn channel_pending_operation_ids(
     connection: &Connection,
     channel_id: &str,
 ) -> Result<Vec<String>, ErrorBody> {
     let mut statement = connection
-        .prepare(
-            "SELECT operation_id FROM outbox
-             WHERE channel_id = ?1 AND state IN ('queued', 'uploading', 'uncertain')
-             UNION
-             SELECT operation_id FROM held_drafts
-             WHERE channel_id = ?1
-             UNION
-             SELECT operation_id FROM sync_quarantine
-             WHERE channel_id = ?1",
-        )
+        .prepare(CHANNEL_PENDING_OPERATION_IDS_SQL)
         .map_err(|_| journal_error())?;
     let rows = statement
         .query_map(params![channel_id], |row| row.get::<_, String>(0))
@@ -8413,6 +8413,32 @@ mod tests {
         assert_eq!(
             q_left, 0,
             "accept_held must remove any matching sync_quarantine row"
+        );
+    }
+
+    #[test]
+    fn cycle45_channel_pending_operation_ids_uses_outbox_due() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal =
+            crate::journal::Journal::open(dir.path().join("journal.sqlite")).expect("journal");
+        let plan_sql = format!("EXPLAIN QUERY PLAN {CHANNEL_PENDING_OPERATION_IDS_SQL}");
+        let mut stmt = journal
+            .connection()
+            .prepare(&plan_sql)
+            .expect("prepare plan");
+        let details: Vec<String> = stmt
+            .query_map(params!["ch-1"], |row| row.get::<_, String>(3))
+            .expect("query plan")
+            .map(|row| row.expect("plan row"))
+            .collect();
+        let joined = details.join("\n");
+        assert!(
+            joined.contains("outbox_due"),
+            "channel_pending_operation_ids must use outbox_due, got:\n{joined}"
+        );
+        assert!(
+            !joined.contains("sqlite_autoindex_outbox_1"),
+            "channel_pending_operation_ids must not scan sqlite_autoindex_outbox_1, got:\n{joined}"
         );
     }
 }

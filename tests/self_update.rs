@@ -1995,3 +1995,46 @@ fn cycle44_update_enforces_paused_before_dropping_lock() {
         "lifecycle must be unpaused again after update health check succeeds"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cycle45_update_refuses_non_symlink_current_without_clobber() {
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    promote_011(&mirror, &key, &binary);
+
+    // Replace `<root>/current` symlink with an unmanaged regular file.
+    let root = install_root(&directory);
+    let current = root.join("current");
+    fs::remove_file(&current).expect("remove current symlink");
+    fs::write(&current, b"unmanaged-current-contents").expect("write regular file");
+
+    // Invoke the installed binary directly from releases/0.1.0/postquay so
+    // `managed_install_root()` resolves `<root>` without needing `current`.
+    let installed_bin = root.join("releases/0.1.0/postquay");
+    let output = Command::new(&installed_bin)
+        .args(["self", "update", "--yes", "--json"])
+        .env("POSTQUAY_HOME", state_dir(&directory))
+        .env("HOME", &*directory)
+        .env_remove("XDG_CONFIG_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run self update");
+    assert_ne!(output.status.code(), Some(0), "expected install_conflict");
+    let body = envelope(&output);
+    assert_eq!(
+        body["error"]["code"], "install_conflict",
+        "unexpected envelope: {body}"
+    );
+    let meta = fs::symlink_metadata(&current).expect("current metadata");
+    assert!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "unmanaged regular file at current must not be replaced by a symlink"
+    );
+    assert_eq!(
+        fs::read(&current).expect("read current"),
+        b"unmanaged-current-contents"
+    );
+}

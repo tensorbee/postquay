@@ -1,0 +1,131 @@
+{
+  "summary": "Round 45 read-only operations and supply-chain audit of Postquay commit ac2ba3a (/tmp/pq-audit/neon). Audited self-update, release verification, backup/restore, doctor, supervisor/lifecycle/service control, legacy migration/cutover, server schema check/migration validation, installer, deployment scripts, CI workflows, Cargo/npm manifests and lockfiles, and release docs. All prior 'fixed pending review' operations findings in scope (including C44-OPS-001, C43-OPS-001, C38-OPS-001, C37-OPS-003, C37-OPS-004, OPS-01 through OPS-12, BUILD-01, TEST-01, TESTB33-001, and TESTB35-001) were verified directly against source code. One confirmed P2 defect (C45-OPS-001) remains in src/self_update.rs error-handling around activate_release() and restore_current() in run_update() and rollback(): restore_current() lacks an install_conflict symlink guard (allowing run_update() to clobber an unmanaged regular file at <root>/current immediately after activate_release() refuses it), and both run_update() and rollback() discard symlink-switch failure state, drop service.lock, and unconditionally call restart_prior_service(), which can unpause and spawn an unverified binary (or in rollback(), spawn the newer binary on a just-restored older snapshot).",
+  "findings": [
+    {
+      "id": "C45-OPS-001",
+      "title": "activate_release/restore_current error paths in run_update() and rollback() can clobber unmanaged current and unpause/spawn an unverified binary",
+      "category": "operations-self-update-atomicity",
+      "location": "src/self_update.rs:2627-2636, src/self_update.rs:3231-3240, src/self_update.rs:3628-3654, src/self_update.rs:3678-3686",
+      "evidence": "1) activate_release() (src/self_update.rs:3643-3648) checks fs::symlink_metadata(&current) and returns Err(ErrorBody::install_conflict()) when <root>/current exists and is not a symlink. However, when activate_release() returns Err, run_update() (src/self_update.rs:2627-2636) immediately runs `if !already_active { let _ = restore_current(root, &pending.from_version); } drop(held); if !already_active { let _ = restart_prior_service(&prior, paused, spawn_service); } return Err(error);`. restore_current() (src/self_update.rs:3678-3686) has no symlink check and executes symlink() + fs::rename(&temp_link, &current), which on POSIX atomically unlinks and replaces an unmanaged regular file at <root>/current. Invoking <root>/releases/<ver>/postquay reaches run_update() via root_above() (src/self_update.rs:164-185) without requiring <root>/current to be a symlink. 2) If activate_release() fails after fs::rename(&temp_link, &current) (at sync_directory(root) on line 3652) and restore_current() also fails (error discarded by `let _ =`), <root>/current still points to the unverified candidate releases/<manifest.version>, yet run_update() drops held (service.lock) and unconditionally calls restart_prior_service(), which calls service::resume() (line 3849) and spawn_daemon(&root.join(\"current\").join(BIN_NAME)) (line 3852). By contrast, lines 2641-2650 (C35-OPS-002) explicitly gate restart_prior_service() on restore_after_record_failure() succeeding. 3) In rollback() (src/self_update.rs:3231-3240), `let activated = restore_current(&root, &previous); drop(lock_held); if let Err(error) = activated { let _ = restart_prior_service(...); return Err(...); }` drops lock_held before checking activated, never restores <root>/current to state.current_version on post-rename sync_directory() failure, and unconditionally calls restart_prior_service() — either unpausing/spawning the unverified rollback target (if sync_directory failed after rename) or spawning state.current_version against the just-restored pre-migration snapshot (if snapshot_restored became true at line 3227 and restore_current failed before rename, after which lines 3325-3332 also clear pending.json). Additionally, neither activate_release() nor restore_current() removes temp_link (.current.tmp-<uuid>) if fs::rename() fails.",
+      "reproduction": "Case A (install_conflict clobber): In a managed install root with <root>/install.json and <root>/releases/<old>/postquay, replace the <root>/current symlink with an unmanaged regular file (e.g. a user binary or file), then invoke `<root>/releases/<old>/postquay update --source file://...`. activate_release() returns install_conflict at line 3647, run_update() calls restore_current(root, &pending.from_version) at line 2629, and the unmanaged file at <root>/current is overwritten with a symlink to releases/<old> while the command reports install_conflict. Case B (unverified binary restarted unpaused): With a running managed service, induce sync_directory(root) failure after fs::rename(&temp_link, &current) (e.g. EROFS/EIO/FUSE fsync error) during activate_release() in run_update() or restore_current(&root, &previous) in rollback(). Both paths drop service.lock and call restart_prior_service(), which calls service::resume() and spawns <root>/current/postquay (the unverified candidate or unverified rollback target) without running doctor/version checks or updating install.json/updates/state.json. Case C (rollback snapshot/binary mismatch): Trigger a schema-downgrade rollback where restore_snapshot() succeeds (line 3227) and restore_current(&root, &previous) then fails before rename (e.g. ENOSPC); rollback() drops lock_held, spawns state.current_version against the downgraded snapshot, and clears pending.json at line 3330.",
+      "root_cause": "restore_current() lacks the non-symlink install_conflict guard and temporary-link cleanup, and both run_update() (lines 2627-2636) and rollback() (lines 3231-3240) assume activate_release()/restore_current() failures leave <root>/current and journal state unchanged rather than verifying actual active_release() and snapshot state while still holding service.lock before deciding whether restart_prior_service() is safe.",
+      "impact": "An unmanaged regular file at <root>/current is silently destroyed despite an explicit install_conflict guard; on post-rename directory sync or filesystem errors during update or rollback, Postquay drops service.lock, unpauses the lifecycle, and spawns an unverified binary (or spawns the newer binary on a reverted pre-migration journal snapshot and clears pending recovery state), violating the self-update and rollback safety invariants established by C35-OPS-002, C38-OPS-001, C43-OPS-001, and C44-OPS-001.",
+      "recommendation": "1) Add the same `fs::symlink_metadata(&current)` non-symlink guard (returning ErrorBody::install_conflict()) to restore_current() and remove temp_link on rename error in both activate_release() and restore_current(). 2) In run_update() (lines 2627-2636), only attempt restore_current(root, &pending.from_version) when active_release(root).as_deref() != Some(pending.from_version.as_str()) and the error is not install_conflict; hold `held` until restoration is verified and only call restart_prior_service() if active_release(root).as_deref() == Some(pending.from_version.as_str()) (matching lines 2641-2650). 3) In rollback() (lines 3231-3240), keep lock_held until checking `activated`: if restore_current(&root, &previous) fails, attempt to restore <root>/current to state.current_version while holding lock_held if current moved, do NOT call restart_prior_service() if current still points to previous OR if snapshot_restored is true (journal was already reverted to the older schema), and do not clear pending.json at lines 3325-3332 when snapshot_restored is true.",
+      "tradeoffs": "If restoration fails under persistent filesystem errors (EIO/EROFS/ENOSPC), the daemon remains stopped/paused rather than automatically restarting, requiring operator intervention or next-start recovery; this is strictly safer than unpausing and spawning an unverified or schema-mismatched binary and matches C35-OPS-002/C37-OPS-003/C38-OPS-001 behavior.",
+      "verification": "Add integration tests in tests/self_update.rs covering: (1) invoking <root>/releases/<v1>/postquay update when <root>/current is a regular file returns install_conflict and preserves the file's contents unchanged; (2) injecting a post-rename failure in activate_release() with restore_current() failing leaves the daemon paused/not restarted; (3) rollback() failing after restore_snapshot() or after current rename leaves pending.json intact and never calls service::resume() or spawns an unverified or schema-mismatched binary.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong release supply-chain hygiene: GitHub Actions workflows (.github/workflows/release.yml and preview.yml) pin every action to full commit SHAs, pin manylinux containers by @sha256 digest, pin rustup-init 1.28.2 and cargo-deny 0.19.6 by SHA-256, set SOURCE_DATE_EPOCH, verify built artifacts against published manifests/checksums/signatures via scripts/release.py, and enforce preview checks before release.",
+    "Defense-in-depth cryptographic verification in src/release.rs and src/self_update.rs: Ed25519 signature verification over canonical JSON (with optional signed key rotation verified before applying), monotonic release_seq anti-rollback checks, strict target/version/path-traversal validation, HTTPS/file:// scheme enforcement, archive byte-count and SHA-256 re-verification from staged disk before extraction.",
+    "Robust SQLite backup/restore design in src/backup.rs: hot backup via rusqlite::backup::Backup using a read-only connection, bounded Busy/Locked retry loop (BUSY_LIMIT = 30s), throttled lease renewal (LEASE_RENEW_SECONDS = 60s), SHA-256 manifest verification, attachment copying with symlink rejection and hardlink/copy safety, and atomic restore with temporary backup rollback.",
+    "Well-structured crash recovery and operator diagnostics: pending.json phased state machine with lock-enforced pause invariants (C43-OPS-001, C44-OPS-001), doctor JSON envelope checking managed_install_root() and protocol/schema bounds, hardened systemd unit (deploy/postquay.service) and nftables firewall (deploy/firewall.nft), and strict non-destructive legacy import/cutover state machine."
+  ],
+  "coverage": [
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-4430) and checked unit tests. Verified C44-OPS-001 (lines 2595-2607 enforce lifecycle.set_paused(true) while service.lock is held), C43-OPS-001 (lines 3190-3204 enforce paused before dropping rollback lock), C38-OPS-001 & C39-OPS-001..003 (lines 2201-2320, 3242-3318 verify rollback target before mutating records and use PHASE_ROLLBACK_ABORTING without resuming unhealthy targets), C37-OPS-003 (lines 2905-2911 gate restart on went_back.is_ok()), C37-OPS-004 (line 3233 switches via restore_current), C35-OPS-002 (lines 2641-2650, 2678-2690), OPS-02 (lines 3897-3958 doctor_check_bounds parses data envelope), OPS-03 (lines 2040-2075 verify metadata before current early return), OPS-04 (lines 140-149 login_executable resolves current/postquay), OPS-07 (lines 2024, 3122 re-read InstallRecord after recovery), and OPS-10 default URL (line 1120). Identified new defect C45-OPS-001 at lines 2627-2636, 3231-3240, 3628-3654, and 3678-3686."
+    },
+    {
+      "module": "tests/self_update.rs",
+      "depth": "partial",
+      "note": "Read lines 1800-1997 verifying regression tests for C43-OPS-001 (cycle43_rollback_enforces_paused_before_spawning_target) and C44-OPS-001 (cycle44_update_enforces_paused_before_dropping_lock)."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read all 1,038 lines. Verified Ed25519 manifest and key-rotation verification, canonical JSON signing, release_seq monotonicity, archive SHA-256/size checks, and target/version validation."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2650). Verified OPS-08 (BUSY_LIMIT = 30s at line 69, bounded Busy/Locked loop at lines 923-945, throttled LEASE_RENEW_SECONDS = 60s at lines 638-649), hot SQLite backup, manifest digest verification, and restore rollback safety."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read all 1,542 lines. Verified OPS-01 (lines 314-319 read install.json and update records from crate::self_update::managed_install_root()), schema/protocol reporting, and content-free diagnostic checks."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read all 1,061 lines. Verified OPS-04 (lines 64, 142, 272 use self_update::login_executable), systemd user unit / launchd plist generation, quoting/escaping, and uninstall cleanup."
+    },
+    {
+      "module": "src/lifecycle.rs",
+      "depth": "full",
+      "note": "Read all 273 lines. Verified atomic preference persistence (paused, manual_stop, login_item) and file mode handling."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read service start/stop/pause/resume/run/run_foreground/run_daemon/daemon_loop/install_at_login/uninstall_at_login/change_lifecycle paths (lines 1-1200, 1200-2500, 3130-3800) relevant to supervisor/lifecycle/update lock handoff."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "full",
+      "note": "Read mod.rs, protocol.rs (590 lines), share.rs (353 lines), writer.rs (336 lines), inventory.rs (lines 1-800), import.rs (lines 1-1300), adapter.rs (lines 1-2900 covering all production code), and cutover.rs (lines 1-2400). Verified OPS-05 (adapter.rs:943-949 and cutover.rs:675-681 map OWNER<->INFRA accurately), atomic share writes, conflict non-overwrite, and cutover rollback bundle handling."
+    },
+    {
+      "module": "src/server/check.rs & src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Read src/server/check.rs in full (575 lines; verified OPS-09 line 116 uses SCHEMA_VERSION constant) and src/server/migrate.rs lines 600-800 (verified OPS-11 lines 720-764 validate events_work_transferred and all schema objects/indexes through schema 24)."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read all 1,400 lines. Verified OPS-06 (lines 650-677 check_release_order reads updates/state.json, lines 837-847 preserve_path_edit handles order-independent JSON, lines 1291-1293 reject quotes/backslashes/whitespace/control chars in BASE_URL) and OPS-10 default release URL (line 15)."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Read provision.sh (299 lines), pilot-check.sh (264 lines; verified OPS-09 lines 31, 52 default EXPECTED_SCHEMA=24), postquay.service, Caddyfile.template, firewall.nft, server.toml.template, and rollback.md."
+    },
+    {
+      "module": "github/workflows",
+      "depth": "full",
+      "note": "Read preview.yml (128 lines) and release.yml (215 lines). Verified OPS-10 and BUILD-01 (SHA-pinned actions, @sha256-pinned manylinux images, RUST_VERSION 1.98.1, SHA-256-pinned rustup-init 1.28.2 and cargo-deny 0.19.6, SOURCE_DATE_EPOCH, release gated on preview.yml)."
+    },
+    {
+      "module": "scripts/release.py & scripts/verify.py & tests/test_deploy.py & .gitattributes",
+      "depth": "full",
+      "note": "Read scripts/release.py (526 lines), scripts/verify.py (72 lines; verified TEST-01 lines 13-35 run npm test and web_changed_the_build()), tests/test_deploy.py (223 lines) and .gitattributes (verified TESTB33-001 and TESTB35-001: *.sh eol=lf at .gitattributes:5 and POSIX skip guards at tests/test_deploy.py:68-91)."
+    },
+    {
+      "module": "Cargo.toml, Cargo.lock, deny.toml, build.rs",
+      "depth": "full",
+      "note": "Read all files in full (Cargo.lock 3,723 lines). Verified OPS-12: single tungstenite 0.29.0 in Cargo.lock, Cargo.toml:40-46 uses keyring async-secret-service/crypto-rust/tokio, deny.toml pins allowed licenses and documents ignored zbus 4.4.0 advisories (RUSTSEC-2026-0370..0372, RUSTSEC-2026-0724)."
+    },
+    {
+      "module": "web/package.json & web/package-lock.json",
+      "depth": "partial",
+      "note": "Read web/package.json in full and top 300 lines of web/package-lock.json (lockfileVersion 3, pinned integrity hashes); remaining transitive lockfile entries were not read line-by-line."
+    },
+    {
+      "module": "docs/publishing.md, docs/release/, docs/system.md, review-context/",
+      "depth": "partial",
+      "note": "Read docs/publishing.md, docs/release/RELEASE_DECISION.md, docs/release/RELEASE_CANDIDATE.md, review-context/findings.md (Cycles 1-44), evidence.md, baseline.md, coverage.md, changes.diff (lines 1-800), and docs/system.md (first 46 KB)."
+    }
+  ],
+  "checks_run": [
+    "Static read-only line-by-line code review of Rust operations modules, packaging/deploy shell scripts, GitHub Actions workflows, Python release/verification scripts, Cargo/npm manifests and lockfiles, and release documentation in /tmp/pq-audit/neon (commit ac2ba3a).",
+    "Direct source-code verification of all 'fixed pending review' operations-area findings recorded in review-context/findings.md against /tmp/pq-audit/neon.",
+    "No shell commands, builds, unit/integration tests, cargo-audit/cargo-deny, npm audit, git commands, or network requests were executed (strictly read-only audit)."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no compilation, cargo test, pytest, shellcheck, cargo deny, cargo audit, or npm audit execution was performed.",
+    "Live GitHub Actions runner checks (macOS release signing/verification S11-O4, Windows CI path verification for TESTB33-001/TESTB35-001, live GH Pages host S11-O3, and live Droplet pilot S5-O1) cannot be verified statically.",
+    "web/package-lock.json was only read through line 300 (package.json and lockfile header/direct deps reviewed; full transitive dependency tree and live npm advisory database were not queried).",
+    "src/service.rs was read selectively on lifecycle/supervisor/daemon-loop/lock-handoff paths rather than all 43,632 lines of unrelated protocol/message handlers."
+  ],
+  "release_blockers": [
+    "External operator release gates documented in docs/release/RELEASE_DECISION.md remain open prior to public release: S11-O3 (production Ed25519 release key ceremony and real release host replacing preview default), S11-O4 (live macOS CI verification on GitHub Actions), and S5-O1 (live Droplet pilot validation).",
+    "No P0 or P1 code defects were identified in the operations and supply-chain surface; C45-OPS-001 (P2) is recommended to be fixed before enabling production self-update/rollback."
+  ]
+}

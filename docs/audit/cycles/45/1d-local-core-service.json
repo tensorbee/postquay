@@ -1,0 +1,130 @@
+{
+  "summary": "Round 45 read-only specialist audit of src/service.rs lines 13601..24476 (fn history_policy_command through #[cfg(test)] mod tests) and traced callees across src/sync.rs, src/profiles.rs, src/messages.rs, src/workers.rs, src/bindings.rs, src/attachments.rs, src/spool.rs, src/retention.rs, src/wake.rs, src/legacy/adapter.rs, and src/server/lifecycle.rs at commit ac2ba3a. Almost all prior Round 31-44 fixes in this range verified cleanly, including LC44D-002/SC44-003, SC44-002, LC44B-001, LC44C-001, LC44D-001, and SC44-001. Two confirmed defects remain: (1) LC45D-001 (P1): drain_worker_events handles WorkerEvent::StreamAuth by calling apply_worker_status directly instead of apply_worker_status_guarded, allowing a non-revocation StreamAuth event (invalid_token or credential_store_unavailable) to overwrite an unpersisted queued revocation in sync_runtime.pending_stream_auth in both SQLite and ProfileRuntime, reopening the LC44-001/LC43-001 S4-R3 revocation-precedence gap; (2) LC45D-002 (P2): DeferredKind::Logout deletes the refresh secret from the OS keychain before calling profiles::set_observed_and_pause_channels with no durable in-memory retry or runtime pause on transient SQLite failure, leaving a logged-out profile appearing connected with uncancelled wakes and allowing newly consented sends to stage under the already-bumped revocation_epoch and silently auto-replay on re-login.",
+  "findings": [
+    {
+      "id": "LC45D-001",
+      "title": "drain_worker_events bypasses apply_worker_status_guarded on WorkerEvent::StreamAuth, letting non-revocation auth loss overwrite queued pending_stream_auth revocations",
+      "category": "Messaging integrity and durability (Domain 2) / Reliability and recovery (Domain 5)",
+      "location": "src/service.rs:22577-22616 (drain_worker_events, WorkerEvent::StreamAuth arm)",
+      "evidence": "apply_worker_status_guarded (src/service.rs:17449-17471) explicitly guards an unpersisted queued revocation in sync_runtime.pending_auth_loss(profile_id): when profiles::is_revoked(Some(pending)) && !incoming_revoked, it returns Ok(()) without mutating SQLite or ProfileRuntime. By contrast, apply_worker_status (src/service.rs:17386-17443) only checks the persisted SQLite profiles row (row.observed_state == profiles::REAUTH_REQUIRED && profiles::is_revoked(row.last_error.as_deref()), lines 17401-17419) and never inspects sync_runtime.pending_stream_auth or ProfileRuntime. In drain_worker_events (src/service.rs:22585-22605), WorkerEvent::StreamAuth calls apply_worker_status directly instead of apply_worker_status_guarded, and only afterwards calls settle_pending_auth_loss (src/service.rs:7388-7403). Although settle_pending_auth_loss preserves the pending_stream_auth entry when the pending error is a revocation and the incoming status is non-revocation, apply_worker_status has already written observed_state='locked' / last_error='credential_store_unavailable' (or observed_state='reauth_required' / last_error='invalid_token') into SQLite and mutated ProfileRuntime via profiles.mark_locked / profiles.mark_reauth.",
+      "reproduction": "1. Start with a connected profile P in SQLite (observed_state='connected', last_error=NULL). 2. Deliver a revocation (e.g., HTTP WorkerReport with ReauthRequired { error: \"device_revoked\" } or an earlier WorkerEvent::StreamAuth { error: \"device_revoked\" }) while SQLite fails transiently; queue_pending_auth_loss records (P, \"device_revoked\") in sync_runtime.pending_stream_auth while SQLite remains observed_state='connected', last_error=NULL. 3. On a tick where drain_pending_stream_auth fails transiently and SQLite then recovers before the events.try_recv() loop completes, process a queued WorkerEvent::StreamAuth { profile_id: P, error: \"credential_store_unavailable\" } (or \"invalid_token\") from the same sign_in. 4. drain_worker_events invokes apply_worker_status directly. Because SQLite still shows observed_state='connected', apply_worker_status succeeds and writes observed_state='locked', last_error='credential_store_unavailable' (or observed_state='reauth_required', last_error='invalid_token') into SQLite and ProfileRuntime. 5. Immediately on the same tick, StoreCheck::run sees status==LOCKED and probes the keychain, and snapshot/profile_list report locked/credential_store_unavailable instead of reauth_required/device_revoked; if shutdown subsequently fails SQLite while draining pending_stream_auth, SQLite keeps the non-revocation error on disk and ProfileRuntime::restore (src/profiles.rs:116-127, ended_by_server=false for credential_store_unavailable/invalid_token) reopens the revoked profile without holding its pre-revocation drafts.",
+      "root_cause": "LC44-001 added apply_worker_status_guarded to enforce pending_stream_auth revocation precedence across all deferred worker report handlers, but drain_worker_events's WorkerEvent::StreamAuth arm was left calling the unguarded apply_worker_status directly alongside manual queue_pending_auth_loss/settle_pending_auth_loss calls.",
+      "impact": "Reopens the LC44-001 / LC43-001 / SC43-002 S4-R3 revocation-precedence defect for stream auth events: an unpersisted server revocation can be overwritten in both SQLite and ProfileRuntime by a non-revocation StreamAuth event, triggering keychain lock probes, misreporting profile state, and—if the daemon exits before a later drain_pending_stream_auth succeeds—persisting a non-revocation error that causes ProfileRuntime::restore to reopen the profile without holding drafts.",
+      "recommendation": "Replace the direct apply_worker_status + queue_pending_auth_loss/settle_pending_auth_loss block in drain_worker_events (src/service.rs:22585-22605) with `let _ = apply_worker_status_guarded(journal, profiles, sync_runtime, &profile_id, &status, None, wake);`, keeping the subsequent stream-state update, note_stream_paused, and workers.stop_current calls.",
+      "tradeoffs": "None; apply_worker_status_guarded already invokes apply_worker_status, queue_pending_auth_loss, and settle_pending_auth_loss with identical semantics except for honoring pending_stream_auth revocation precedence.",
+      "verification": "Add a unit/service test where pending_stream_auth holds (P, \"device_revoked\") while SQLite still shows connected/NULL, feed WorkerEvent::StreamAuth { profile_id: P, error: \"credential_store_unavailable\" } and { error: \"invalid_token\" } into drain_worker_events with a healthy SQLite connection, and assert that neither SQLite nor ProfileRuntime is downgraded from reauth_required/device_revoked and that StoreCheck does not mark the profile locked.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC45D-002",
+      "title": "DeferredKind::Logout leaves split keychain, SQLite, and runtime state without retry if set_observed_and_pause_channels fails after store.delete",
+      "category": "Reliability and recovery (Domain 5) / Messaging integrity and durability (Domain 2)",
+      "location": "src/service.rs:17946-18008 (resolve_deferred, DeferredKind::Logout WorkerOutcome::LoggedOut arm)",
+      "evidence": "In DeferredKind::Logout (src/service.rs:17929-18008), after WorkerOutcome::LoggedOut: (1) sync_runtime.bump_revocation_epoch_with_reason(&row.profile_id, logout_reason) runs at line 17946; (2) messages::hold_profile_drafts_with_reason runs at line 17950; (3) workers.stop(&row.profile_id) runs at line 17961; (4) store.delete(reference) irreversibly removes the OS keychain secret at lines 17962-17969; (5) profiles::set_observed_and_pause_channels runs at lines 17976-17987 and immediately returns failure(request_id, error) on Err. When step 5 fails transiently, lines 17988-18003 are skipped: SQLite profiles remains desired_state='signed_in', observed_state='connected', last_error=NULL; channels remain unpaused; ProfileRuntime retains status='connected', last_error=None; wake::cancel_profile and supervisor.cancel are never executed; sync_runtime.pending_stream_auth and stream_paused are not set; and no retry path exists in daemon_loop or shutdown. Downstream effects are directly verified in code: login_complete (src/service.rs:9424-9426) rejects immediate reconnect with profile_exists because row.is_connected() is still true; profile_sendable (src/service.rs:21122-21144) and worker_profile (src/service.rs:21094-21116) still treat the profile as sendable and spawn a new worker; deliver_staged (src/service.rs:21279) captures the already-bumped post-logout revocation_epoch; when the respawned worker hits CredentialError::NotFound (WorkerFailure::MissingSecret, WorkerStatus::ReauthRequired { error: \"credential_not_found\" }), apply_worker_status_guarded overwrites SQLite to desired_state='signed_in', observed_state='reauth_required', last_error='credential_not_found'; DeferredKind::Publish (src/service.rs:18257-18299) sees needs_a_sign_in(&MissingSecret)==true and hold_publish_after_revocation -> profile_barrier_reason (src/service.rs:23652-23691) returns None (epoch unchanged, no pending_auth_loss, desired_state!='signed_out', last_error!='device_revoked'/'grant_revoked'), leaving the draft queued; on later connect, login_complete (src/service.rs:9438-9456) computes was_revoked==false and was_logged_out==false and silently auto-replays the queued draft.",
+      "reproduction": "1. Sign in profile P (connected, active wakes, keychain secret stored). 2. Run profile logout; let the server revoke the token and store.delete(reference) succeed, then inject a transient SQLite failure on profiles::set_observed_and_pause_channels (src/service.rs:17976). 3. Logout returns a journal error while the keychain secret is already deleted, SQLite still shows desired_state='signed_in'/observed_state='connected', ProfileRuntime still shows connected, and pending wakes remain active. 4. Either (a) attempt immediate reconnect -> rejected with profile_exists (line 9424); or (b) issue a consented send (allow_queue: true) after SQLite recovers -> send stages with the already-bumped revocation_epoch, spawns a worker that fails with MissingSecret -> SQLite transitions to signed_in/reauth_required/credential_not_found -> draft stays queued (not held) -> subsequent postquay connect computes was_logged_out=false and silently auto-replays the queued draft (violating S4-R3 / LC40D-003); or (c) let background sync run -> profile permanently degrades to signed_in/reauth_required/credential_not_found instead of signed_out/logged_out.",
+      "root_cause": "Irreversible external side effects (remote token revocation and store.delete) precede the local SQLite state transition (profiles::set_observed_and_pause_channels), and there is no in-memory pending-logout barrier or background retry mechanism (unlike pending_stream_auth) to pause ProfileRuntime, cancel wakes, and finish committing SIGNED_OUT/LOGGED_OUT once SQLite recovers.",
+      "impact": "A transient SQLite error during logout completion leaves the daemon in a permanently split state where the credential is gone but the profile looks connected, wakes are not cancelled, immediate re-login is blocked by profile_exists, background workers corrupt the profile into signed_in/reauth_required/credential_not_found, and consented sends staged in the window bypass the S4-R3 post-logout hold barrier and silently auto-replay after reconnect.",
+      "recommendation": "Add a pending_logout map on SyncRuntime (analogous to pending_stream_auth) storing (profile_id -> preserved_error). If profiles::set_observed_and_pause_channels fails after store.delete in DeferredKind::Logout, record the profile in pending_logout, cancel its wakes (wake::cancel_profile + supervisor.cancel), pause its stream (note_stream_paused), mark/remove it in ProfileRuntime so it is immediately non-sendable, and retry set_observed_and_pause_channels on every drain_worker_events tick and at daemon shutdown. Consult pending_logout in profile_sendable, worker_profile, profile_access, profile_barrier_reason, and login_complete (treating a pending-logout profile as logged_out so reconnect is allowed and holds prior drafts).",
+      "tradeoffs": "Adds a small in-memory retry map mirroring pending_stream_auth; if the daemon crashes before SQLite recovers, the on-disk row would still show signed_in until restart/connect, so an even stronger alternative is to commit set_observed_and_pause_channels before store.delete and have logout retry delete any leftover credential_ref even for already-signed_out rows (though that requires ensuring a failed store.delete cannot leave a live secret silently ignored on non-retried paths).",
+      "verification": "Add a service test injecting a single-shot SQLite failure on profiles::set_observed_and_pause_channels during DeferredKind::Logout after store.delete succeeds, then verify: (1) wakes are cancelled and profile_sendable is false immediately; (2) the next tick retries and commits desired_state='signed_out', observed_state='logged_out', last_error='profile_logged_out'; (3) a consented send issued before retry is held/refused rather than queued and never auto-replays after connect; (4) immediate connect succeeds without profile_exists.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Consistent, disciplined S4-R3 revocation and logout barrier propagation across send, upload, queue reconcile, resubmit, unanswered shutdown settlement, and pending_revoked_holds (LC40D-001/003, LC44D-001/002, SC44-001/003), including atomic SAVEPOINT-protected spool release (SC44-002) and bounded Room/pending caps that reserve capacity for foreground operator/agent commands.",
+    "Every DeferredKind arm in resolve_deferred explicitly handles WorkerOutcome::Panicked without misclassifying panics as reauth_required (LC35D-05 / LC36D-05), and mutation commands preserve operation_id for receipt recovery.",
+    "Background purge tombstone probes (F-042 / S7-R8) and retirement checks (F-047) gate queue replay, use single-flight tracking and 30s backoff on parse/apply failure (SYNC-014), and run startup SQLite checks via at_start before clearing manual_stop or binding IPC (LC35-02 / LC37-03 / LC38-01).",
+    "DownloadProgress events match by local channel_id (SYNC-009), hydration uses deterministic cache paths verified on FilePool without blocking the service thread (SYNC-010), and channel_detach cancels in-flight uploads using channel_pending_operation_ids (LC44B-001)."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:13601-24476 (assigned range)",
+      "depth": "full",
+      "note": "Read every line from fn history_policy_command through #[cfg(test)] mod tests. Found LC45D-001 (line 22585) and LC45D-002 (lines 17961-18005). Verified prior fixes in this range: LC-008 (roster_remote_command:17284-17322, DeferredKind::Roster:17753-17805 use local_channel_id for binding_count); SYNC-009 (drain_worker_events DownloadProgress:22618-22633 matches local channel_id); SYNC-013 (DeferredKind::HistoryRetrieve:19686-19765); SYNC-014 (DeferredKind::Tombstone:20341-20396, DeferredKind::Retirements:20397-20461 schedule 30s retry on parse/apply error); LC31D-02 (DeferredKind::Publish:18352-18389 inserts reconcile_due on mark_refused error); LC35-02 (collect_purge_checks:23061-23092, mark_purge_checks:23102-23107 return Result); LC35D-05/LC36D-05 (all WorkerOutcome::Panicked arms across resolve_deferred:17521-20560 and operation_of:20565-20616); LC36-01/LC36D-01 (reopen_profile:20800-20846, set_profile_connected:20911-20955, collect_purge_checks/apply_purge_checks:23061-23100); LC36D-04 (stop_departed_channel:23111-23149, DeferredKind::AccountLeave:19535-19590, DeferredKind::TransitionApply:20137-20185); LC38D-01/LC39D-01/LC40-002/LC40C-001/LC40C-004/LC40D-001/LC40D-003/SC40-001/SC40-002 (profile_barrier_reason:23652-23691, preserve_failed_queue_outcomes:23714-23765, hold_after_revocation:23795-23840, hold_publish_after_revocation:23845-23867, DeferredKind::Publish/QueueReconcile/Logout); LC44-001/LC44C-001/LC44D-001/SC44-001 (verified in apply_worker_status_guarded:17449-17471, queue_resubmit_command:14989-15071, DeferredKind::Resubmit:18657-18785, reopen_profile:20800-20846, profile_sendable:21122-21144, background_purge/retirement/queue_reconcile/sync, EXCEPT remaining gap in drain_worker_events:22585 reported as LC45D-001); LC44D-002/SC44-003 (verified in DeferredKind::Publish:18089-18120, 18306-18345 and preserve_failed_queue_outcomes:23714-23730 preserving archived flag on failed hold_refused)."
+    },
+    {
+      "module": "src/service.rs:1-13600 (supporting context)",
+      "depth": "partial",
+      "note": "Read lines 1-2400, 2401-9600, 9600-13600 to trace callers, startup, shutdown, PendingAttach/PendingUpload/PendingHydration, and helper invariants. Verified: LC-005/SYNC-005 (keep_for_a_late_result:7171-7196, record_unanswered:7201-7214, settle_unanswered:7221-7290, give_up:1456-1482); LC-010 (resume_uploads:6050-6134); LC-012 (daemon_loop shutdown:1375-1444); SYNC-010 (start_hydration:6650-6870, settle_hydration:4775-4813); LC35-02 (run_daemon at_start(mark_purge_checks):384); LC44B-001 (channel_detach:9085-9100); SC44-002 (PendingUpload::commit_accepted:5720-5740, PendingUpload::fail:5976-5995, release_settled_uploads:6005-6034); LC44D-002/SC44-003 (drain_pending_revoked_holds:7484-7500); LC44-001 (queue_pending_auth_loss, drain_pending_stream_auth, settle_pending_auth_loss:7300-7420, login_complete:9424-9590)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2600 to trace SyncRuntime pending_stream_auth, revocation_epoch, PendingRevokedHold/queue_revoked_hold_with_archived (lines 647-668, verified LC44D-002/SC44-003), retirement_page_discarded, apply_retirements, ingest_events_notifying, ingest_snapshot, and follow_departure/assignment/owners."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 to trace is_revoked, ended_by_server, ProfileRuntime::restore (lines 116-127, used in LC45D-001 impact proof), upsert_signed_in, set_observed_and_pause_channels, set_observed_and_reopen_channels, and pause/reopen_profile_channels."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2800 to trace send_remote/reply_remote/resolve_remote, mark_accepted/mark_refused/mark_unanswered, expire_queued_excluding, doubt_operation, settled_upload_operations, hold_draft/hold_draft_archived/hold_profile_drafts_with_reason, mark_membership_revoked (lines 2531-2555, verified LC35D-04/LC36D-03), and channel_pending_operation_ids (lines 2595-2617, verified LC44B-001)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 801-3900 and 4501-5700 to trace WorkerStatus, WorkerFailure, WorkerRegistry::stop/stop_current/has_newer, call_with_token, merge_reconcile_status, reconcile, with_session_retry, download_attachment, held_reason, archived_refusal, read_thread (lines 5145-5176, verified SYNC-013), queue_pass (lines 5240-5390, verified SYNC-006), and logout."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 401-1200 to trace detach, reattach, apply_purged, and set_observed_lifecycle (lines 1004-1037, verified LC35D-04/LC36D-03)."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 to verify SC44-002 atomic SAVEPOINT in spool::release (lines 313-336), plus reserve, stage_rows, reclaim, and sweep."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Read lines 401-1600 to verify PQ-089 (record_claimed:672-679 returning without cancelling on channel_running Err), cancel_channel/cancel_profile/cancel_binding, apply_report, and WakeSupervisor::stop_closed (lines 1032-1074)."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 to trace cache_file, mark_hydrating/mark_verified/mark_corrupt/reset_hydration, and rule out retirement unlink race."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1200 to trace evaluate, local_preview_inner, HistoryPreviewStore, and local_policy_set."
+    },
+    {
+      "module": "src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 and 1601-2800 to trace share_in_use, messages_on_share (confirming local_policy excludes unpublished legacy rows), and apply_ingest."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "skimmed",
+      "note": "Read lines 1-250 to verify server archive/restore/purge generation bump and contract semantics against DeferredKind::LifecycleAction."
+    },
+    {
+      "module": "review-context/findings.md and review-context/changes.diff",
+      "depth": "partial",
+      "note": "Read findings.md in full (lines 1-1644) and skimmed changes.diff (lines 1-800) to enumerate and cross-check every prior fixed-pending-review finding in our scope."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code audit of /tmp/pq-audit/neon/src/service.rs:13601-24476 and traced callees (commit ac2ba3a); no builds, tests, git commands, file edits, or network operations were executed per read-only audit constraints."
+  ],
+  "limitations": [
+    "Strictly read-only static code inspection; cargo test, clippy, and runtime fault-injection tests were not executed.",
+    "Only src/service.rs:13601-24476 was read in full; supporting modules outside the assigned range were read selectively along execution paths entering or leaving the assigned range.",
+    "Unit tests in src/service.rs (lines 24477+) were outside the assigned non-test range and not audited."
+  ],
+  "release_blockers": [
+    "LC45D-001 (P1): Fix drain_worker_events WorkerEvent::StreamAuth (src/service.rs:22585) to route through apply_worker_status_guarded so non-revocation StreamAuth events cannot overwrite an unpersisted queued revocation in pending_stream_auth (S4-R3 / LC44-001 completeness)."
+  ]
+}

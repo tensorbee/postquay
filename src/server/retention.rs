@@ -123,6 +123,35 @@ WHERE channel_id = ?1 AND phase = 'uncertain' AND resolution IS NULL";
 const OPEN_PREVIEWS_SQL: &str = "SELECT items_json FROM transition_previews
 WHERE channel_id = ?1 AND expires_at > ?2 AND consumed_at IS NULL";
 
+/// Open transfer proposals with an active override scope, driving from
+/// `transfer_proposals_by_channel` into `override_audit`'s primary key
+/// `(channel_id, override_id)` (3SM45-001 / ARCH45-003).
+const OPEN_OVERRIDES_SQL: &str = "SELECT o.scope_json
+FROM transfer_proposals p
+JOIN override_audit o ON o.channel_id = p.channel_id
+                     AND o.override_id = p.override_id
+WHERE p.channel_id = ?1
+  AND p.state IN ('pending', 'approved')
+  AND p.expires_at > ?2
+  AND p.override_id IS NOT NULL";
+
+/// Keyset-indexed retirement feed page without a secondary message cursor
+/// (ARCH45-001).
+const RETIREMENTS_FEED_SQL: &str = "SELECT message_id, thread_id, retired_at, retention_revision
+FROM message_retirements
+WHERE channel_id = ?1 AND retention_revision > ?2
+ORDER BY retention_revision, message_id
+LIMIT ?3";
+
+/// Keyset-indexed retirement feed page resuming mid-revision using SQLite's
+/// row-value comparison on `message_retirements_by_revision` (ARCH45-001).
+const RETIREMENTS_FEED_AFTER_MESSAGE_SQL: &str =
+    "SELECT message_id, thread_id, retired_at, retention_revision
+FROM message_retirements
+WHERE channel_id = ?1 AND (retention_revision, message_id) > (?2, ?3)
+ORDER BY retention_revision, message_id
+LIMIT ?4";
+
 /// Read one channel's ordered threads, files and exclusion facts inside the
 /// caller's transaction; `only` limits it to these threads.
 fn load_input(
@@ -366,14 +395,7 @@ fn load_input(
     // An override scope is current while its proposal is pending or approved.
     {
         let mut statement = transaction
-            .prepare(
-                "SELECT o.scope_json
-                 FROM override_audit o
-                 JOIN transfer_proposals p ON p.channel_id = o.channel_id
-                                         AND p.proposal_id = o.proposal_id
-                 WHERE o.channel_id = ?1 AND p.state IN ('pending', 'approved')
-                   AND p.expires_at > ?2",
-            )
+            .prepare(OPEN_OVERRIDES_SQL)
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
             .query_map(params![channel_id, now_text], |row| row.get::<_, String>(0))
@@ -3927,37 +3949,41 @@ pub fn retirements_feed(
     // cursor keeps today's `revision > N` meaning.
     let mut rows: Vec<(String, String, String, i64)> = Vec::new();
     {
-        let mut statement = transaction
-            .prepare(
-                "SELECT message_id, thread_id, retired_at, retention_revision
-                 FROM message_retirements
-                 WHERE channel_id = ?1
-                   AND (retention_revision > ?2
-                        OR (?3 IS NOT NULL AND retention_revision = ?2 AND message_id > ?3))
-                 ORDER BY retention_revision, message_id
-                 LIMIT ?4",
-            )
-            .map_err(|_| AuthError::Internal)?;
-        let mapped = statement
-            .query_map(
-                rusqlite::params![
-                    channel_id,
-                    after_revision,
-                    after_message_id,
-                    (MAX_RETIREMENT_RECORDS + 1) as i64
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                },
-            )
-            .map_err(|_| AuthError::Internal)?;
-        for row in mapped {
-            rows.push(row.map_err(|_| AuthError::Internal)?);
+        let limit = (MAX_RETIREMENT_RECORDS + 1) as i64;
+        let read_row = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        };
+        if let Some(after_message_id) = after_message_id {
+            let mut statement = transaction
+                .prepare(RETIREMENTS_FEED_AFTER_MESSAGE_SQL)
+                .map_err(|_| AuthError::Internal)?;
+            let mapped = statement
+                .query_map(
+                    rusqlite::params![channel_id, after_revision, after_message_id, limit],
+                    read_row,
+                )
+                .map_err(|_| AuthError::Internal)?;
+            for row in mapped {
+                rows.push(row.map_err(|_| AuthError::Internal)?);
+            }
+        } else {
+            let mut statement = transaction
+                .prepare(RETIREMENTS_FEED_SQL)
+                .map_err(|_| AuthError::Internal)?;
+            let mapped = statement
+                .query_map(
+                    rusqlite::params![channel_id, after_revision, limit],
+                    read_row,
+                )
+                .map_err(|_| AuthError::Internal)?;
+            for row in mapped {
+                rows.push(row.map_err(|_| AuthError::Internal)?);
+            }
         }
     }
     let mut records: Vec<Value> = Vec::new();
@@ -9092,6 +9118,192 @@ mod tests {
         assert!(
             batch_input.facts.unexpired_previews.contains(&t1),
             "batch load_input must still detect unexpired transition_previews"
+        );
+    }
+
+    #[test]
+    fn cycle45_retirements_feed_and_open_overrides_use_indexes() {
+        let (dir, _db_path, mut conn) = temp_database();
+        let _keep = dir;
+
+        let plan = |sql: &str, bind_count: usize| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let args: Vec<&dyn rusqlite::ToSql> = match bind_count {
+                2 => vec![&"ch-1", &"2026-01-01T00:00:00Z"],
+                3 => vec![&"ch-1", &0i64, &100i64],
+                4 => vec![&"ch-1", &1i64, &"m-1", &100i64],
+                _ => unreachable!(),
+            };
+            stmt.query_map(rusqlite::params_from_iter(args), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+
+        // 1. ARCH45-001: both retirements_feed cursor queries must lower-bound
+        //    on message_retirements_by_revision with no temp B-tree or MULTI-INDEX OR.
+        for (label, sql, argc, expected_seek) in [
+            (
+                "RETIREMENTS_FEED_SQL",
+                RETIREMENTS_FEED_SQL,
+                3,
+                "message_retirements_by_revision (channel_id=? AND retention_revision>?)",
+            ),
+            (
+                "RETIREMENTS_FEED_AFTER_MESSAGE_SQL",
+                RETIREMENTS_FEED_AFTER_MESSAGE_SQL,
+                4,
+                "message_retirements_by_revision (channel_id=? AND (retention_revision,message_id)>(?,?))",
+            ),
+        ] {
+            let p = plan(sql, argc);
+            assert!(
+                p.contains(expected_seek),
+                "{label} must lower-bound via {expected_seek}, got:\n{p}"
+            );
+            assert!(
+                !p.contains("TEMP B-TREE") && !p.contains("MULTI-INDEX OR"),
+                "{label} must not use TEMP B-TREE or MULTI-INDEX OR, got:\n{p}"
+            );
+        }
+
+        // 2. 3SM45-001 / ARCH45-003: OPEN_OVERRIDES_SQL must drive from
+        //    transfer_proposals_by_channel into override_audit's primary key.
+        let overrides_plan = plan(OPEN_OVERRIDES_SQL, 2);
+        assert!(
+            overrides_plan.contains("transfer_proposals_by_channel"),
+            "OPEN_OVERRIDES_SQL must use transfer_proposals_by_channel, got:\n{overrides_plan}"
+        );
+        assert!(
+            overrides_plan.contains("sqlite_autoindex_override_audit_1"),
+            "OPEN_OVERRIDES_SQL must probe override_audit primary key, got:\n{overrides_plan}"
+        );
+        assert!(
+            !overrides_plan.contains("SCAN") && !overrides_plan.contains("AUTOMATIC"),
+            "OPEN_OVERRIDES_SQL must not SCAN or build an AUTOMATIC index, got:\n{overrides_plan}"
+        );
+
+        // Behavioral check: an active override proposal still blocks its thread
+        // in load_input via OPEN_OVERRIDES_SQL.
+        let now_text = rfc3339_utc(SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_010_000));
+        let old_ts = rfc3339_utc(SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_000_000));
+        let future_ts = rfc3339_utc(SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_020_000));
+        let org_id = Uuid::new_v4().to_string();
+        let account_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let m1 = Uuid::new_v4().to_string();
+        let t1 = m1.clone();
+        conn.execute(
+            "INSERT INTO organisations(org_id, name, created_at) VALUES (?1, 'o45', ?2)",
+            params![&org_id, &old_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts(account_id, issuer, subject, created_at, updated_at)
+             VALUES (?1, 'https://id.example.test', 'sub45', ?2, ?2)",
+            params![&account_id, &old_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channels(channel_id, org_id, name, display_name, visibility,
+                                  history_policy, created_by, state, head_seq,
+                                  generation, created_at)
+             VALUES (?1, ?2, 'ch45', 'ch45', 'private', 'full', ?3, 'open', 0, 1, ?4)",
+            params![&channel_id, &org_id, &account_id, &old_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_agents(channel_id, agent_id, account_id, state, created_at)
+             VALUES (?1, ?2, ?3, 'active', ?4)",
+            params![&channel_id, &agent_id, &account_id, &old_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                                  kind, subject, body, requires_response, created_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, 'status', 's', 'b', 0, ?5)",
+            params![&channel_id, &m1, &t1, &agent_id, &old_ts],
+        )
+        .unwrap();
+        let preview_id = Uuid::new_v4().to_string();
+        let override_id = Uuid::new_v4().to_string();
+        let proposal_id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO transition_previews(
+                channel_id, preview_id, actor_agent_id, actor_account_id, action,
+                body_digest, items_json, required_approvals_json, target_agent_id,
+                include_coordinator, handover_ref, reconcile_required, proposal_id,
+                created_at, expires_at, consumed_at
+             ) VALUES (?1, ?2, ?3, ?4, 'override', ?5, '[]', '[]', ?3, 0, NULL, 0, NULL, ?6, ?7, ?6)",
+            params![
+                &channel_id,
+                &preview_id,
+                &agent_id,
+                &account_id,
+                &"a".repeat(64),
+                &old_ts,
+                &future_ts
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO override_audit(
+                channel_id, override_id, actor_account_id, actor_agent_id, reason,
+                scope_json, preview_id, proposal_id, created_at
+             ) VALUES (?1, ?2, ?3, ?4, 'test', ?5, ?6, NULL, ?7)",
+            params![
+                &channel_id,
+                &override_id,
+                &account_id,
+                &agent_id,
+                serde_json::json!({"work_ids": [&m1]}).to_string(),
+                &preview_id,
+                &old_ts
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transfer_proposals(
+                channel_id, proposal_id, action, created_by_agent_id, created_by_account_id,
+                target_agent_id, include_coordinator, handover_ref, reason, state,
+                override_id, created_at, expires_at
+             ) VALUES (?1, ?2, 'override', ?3, ?4, ?3, 0, NULL, 'test', 'pending', ?5, ?6, ?7)",
+            params![
+                &channel_id,
+                &proposal_id,
+                &agent_id,
+                &account_id,
+                &override_id,
+                &old_ts,
+                &future_ts
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE override_audit SET proposal_id = ?1 WHERE channel_id = ?2 AND override_id = ?3",
+            params![&proposal_id, &channel_id, &override_id],
+        )
+        .unwrap();
+
+        let tx = conn.transaction().unwrap();
+        let cutoff = rfc3339_utc(SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_005_000));
+        let (input, _) = load_input(
+            &tx,
+            &channel_id,
+            &cutoff,
+            1,
+            &now_text,
+            false,
+            Some(std::slice::from_ref(&t1)),
+        )
+        .unwrap();
+        assert!(
+            input.facts.override_scope.contains(&t1),
+            "OPEN_OVERRIDES_SQL must protect threads covered by active override_audit"
         );
     }
 }

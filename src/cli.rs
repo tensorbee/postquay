@@ -2545,7 +2545,7 @@ fn route_wake(args: &[String]) -> Route {
             {
                 return Route::Failure(ErrorBody::invalid_request());
             }
-            if channel.is_some() && binding.is_some() {
+            if binding.is_some() && (channel.is_some() || profile.is_some()) {
                 return Route::Failure(ErrorBody::invalid_request());
             }
             Route::Wake(WakeCommand::Status {
@@ -8468,5 +8468,24 @@ mod tests {
             route_queue(&["resubmit".into(), "--json".into(), id.into()]),
             Route::QueueResubmit(ref op_id) if op_id == id
         ));
+    }
+
+    #[test]
+    fn cycle45_wake_status_rejects_binding_with_profile() {
+        let id = "00000000-0000-4000-8000-000000000099";
+        match route_wake(&[
+            "status".into(),
+            "--binding".into(),
+            id.into(),
+            "--profile".into(),
+            "eng".into(),
+            "--json".into(),
+        ]) {
+            Route::Failure(err) => assert_eq!(
+                err.code, "invalid_request",
+                "wake status --binding --profile must fail with invalid_request"
+            ),
+            _ => panic!("expected invalid_request"),
+        }
     }
 }

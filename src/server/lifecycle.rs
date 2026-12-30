@@ -752,7 +752,7 @@ pub fn archive(
         .map_err(|_| AuthError::Internal)?;
     crate::server::claims::end_claims_of_closed_sessions(
         &transaction,
-        "s.channel_id = ?1",
+        "s.channel_id = ?1 AND c.channel_id = ?1",
         &[&channel.channel_id],
         &now_text,
     )?;

@@ -3424,6 +3424,24 @@ fn reconcile(
         }
     }
 
+    // Stop immediately on auth loss or locked store even during a full list so
+    // a subsequent `list_channels` error cannot discard revocation status or
+    // completed replay outcomes (SC45-001).
+    if let Some(existing) = status.as_ref()
+        && matches!(
+            existing,
+            WorkerStatus::Locked | WorkerStatus::ReauthRequired { .. }
+        )
+    {
+        return Ok((
+            ReconcileOutcome {
+                replay: replay_outcomes,
+                channels: Vec::new(),
+            },
+            existing.clone(),
+        ));
+    }
+
     if !full {
         return Ok((
             ReconcileOutcome {
@@ -3434,35 +3452,68 @@ fn reconcile(
         ));
     }
 
-    let response = call_with_token(cache, identity, store, remote, |token| {
+    let finish_failure = |failure: WorkerFailure,
+                          status: Option<WorkerStatus>,
+                          replay_outcomes: Vec<ReplayOutcome>|
+     -> Result<(ReconcileOutcome, WorkerStatus), WorkerFailure> {
+        let merged = merge_reconcile_status(status, status_for(&failure));
+        if !replay_outcomes.is_empty() {
+            Ok((
+                ReconcileOutcome {
+                    replay: replay_outcomes,
+                    channels: Vec::new(),
+                },
+                merged,
+            ))
+        } else {
+            Err(failure)
+        }
+    };
+
+    let response = match call_with_token(cache, identity, store, remote, |token| {
         remote.list_channels(&identity.origin, token)
-    })?;
+    }) {
+        Ok(response) => response,
+        Err(failure) => return finish_failure(failure, status, replay_outcomes),
+    };
     if response.status != 200 {
-        return Err(remote_failure(&response));
+        return finish_failure(remote_failure(&response), status, replay_outcomes);
     }
     status = Some(merge_reconcile_status(status, WorkerStatus::Connected));
-    let channels = response
+    let channels = match response
         .body
         .get("channels")
         .and_then(Value::as_array)
         .cloned()
-        .ok_or(WorkerFailure::InvalidResponse)?;
+    {
+        Some(channels) => channels,
+        None => return finish_failure(WorkerFailure::InvalidResponse, status, replay_outcomes),
+    };
     let mut summaries = Vec::with_capacity(channels.len());
     for channel in &channels {
-        let remote_channel_id = body_string(channel, "channel_id")?;
-        let name = body_string(channel, "name")?;
+        let remote_channel_id = match body_string(channel, "channel_id") {
+            Ok(id) => id,
+            Err(failure) => return finish_failure(failure, status, replay_outcomes),
+        };
+        let name = match body_string(channel, "name") {
+            Ok(name) => name,
+            Err(failure) => return finish_failure(failure, status, replay_outcomes),
+        };
         let known = known_remote_ids.contains(&remote_channel_id);
         let agents = if known {
             Vec::new()
         } else {
-            let found = remote_agents(
+            let found = match remote_agents(
                 cache,
                 identity,
                 store,
                 remote,
                 &remote_channel_id,
                 identity.account_id.as_deref(),
-            )?;
+            ) {
+                Ok(found) => found,
+                Err(failure) => return finish_failure(failure, status, replay_outcomes),
+            };
             // Stored without its agent it could not be used. The next list
             // finds it again.
             let Some(found) = found else { continue };
@@ -3966,7 +4017,14 @@ fn remote_agents(
         Err(failure) => return Err(failure),
     };
     if response.status != 200 {
-        return Ok(None);
+        let failure = remote_failure(&response);
+        return match failure {
+            WorkerFailure::GrantRevoked
+            | WorkerFailure::ReauthRequired
+            | WorkerFailure::Locked
+            | WorkerFailure::MissingSecret => Err(failure),
+            _ => Ok(None),
+        };
     }
     let agents = response
         .body
@@ -10404,5 +10462,251 @@ mod tests {
         );
         assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
         assert_eq!(outcome.replay.len(), 1);
+    }
+
+    #[test]
+    fn cycle45_reconcile_full_and_remote_agents_preserve_revocation_and_replay() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. SC45-001a: reconcile(full=true) must return immediately after
+        //    replay hits device_revoked without calling list_channels.
+        struct RevokedReplayFullRemote {
+            list_calls: AtomicUsize,
+        }
+        impl RemoteApi for RevokedReplayFullRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: 403,
+                    body: serde_json::json!({
+                        "error": { "code": "device_revoked", "message": "revoked" }
+                    }),
+                    retry_after: None,
+                })
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+        }
+        {
+            let store = crate::client::credential::MemoryStore::new();
+            let identity = identity();
+            let (mut cache, _sessions) = cached_state();
+            let remote = RevokedReplayFullRemote {
+                list_calls: AtomicUsize::new(0),
+            };
+            let replay = vec![ReplayRequest {
+                channel_id: "ch-1".to_owned(),
+                body: serde_json::json!({"name": "one"}),
+            }];
+            let (outcome, status) =
+                reconcile(&mut cache, &identity, &store, &remote, true, &replay, &[])
+                    .expect("reconcile(full=true) must return revocation status, not Err");
+            assert_eq!(
+                status,
+                WorkerStatus::ReauthRequired {
+                    error: "device_revoked".to_owned()
+                }
+            );
+            assert_eq!(
+                remote.list_calls.load(Ordering::SeqCst),
+                0,
+                "list_channels must not run after replay hit device_revoked"
+            );
+            assert_eq!(outcome.replay.len(), 1);
+        }
+
+        // 2. SC45-001b: reconcile(full=true) preserves Created replay outcomes
+        //    when list_channels subsequently fails with Unavailable.
+        struct CreatedThenUnavailableRemote;
+        impl RemoteApi for CreatedThenUnavailableRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: 201,
+                    body: serde_json::json!({
+                        "channel_id": "00000000-0000-4000-8000-0000000000a1",
+                        "name": "one",
+                        "generation": 1,
+                        "visible_from_seq": 1,
+                        "agent_id": "00000000-0000-4000-8000-0000000000b1",
+                        "agent": "alice"
+                    }),
+                    retry_after: None,
+                })
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+        }
+        {
+            let store = crate::client::credential::MemoryStore::new();
+            let identity = identity();
+            let (mut cache, _sessions) = cached_state();
+            let replay = vec![ReplayRequest {
+                channel_id: "ch-1".to_owned(),
+                body: serde_json::json!({"name": "one"}),
+            }];
+            let (outcome, status) = reconcile(
+                &mut cache,
+                &identity,
+                &store,
+                &CreatedThenUnavailableRemote,
+                true,
+                &replay,
+                &[],
+            )
+            .expect("reconcile(full=true) must preserve Created replay outcomes");
+            assert_eq!(outcome.replay.len(), 1);
+            assert!(matches!(outcome.replay[0], ReplayOutcome::Created { .. }));
+            assert!(matches!(status, WorkerStatus::Offline { .. }));
+        }
+
+        // 3. SC45-001c: remote_agents must propagate HTTP 403 device_revoked
+        //    instead of returning Ok(None) and reporting Connected.
+        struct RevokedRosterRemote;
+        impl RemoteApi for RevokedRosterRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::json!({
+                        "channels": [{
+                            "channel_id": "00000000-0000-4000-8000-0000000000a2",
+                            "name": "ops",
+                            "generation": 1,
+                            "visible_from_seq": 1
+                        }]
+                    }),
+                    retry_after: None,
+                })
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: 403,
+                    body: serde_json::json!({
+                        "error": { "code": "device_revoked", "message": "revoked" }
+                    }),
+                    retry_after: None,
+                })
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+        }
+        {
+            let store = crate::client::credential::MemoryStore::new();
+            let mut identity = identity();
+            identity.account_id = Some("00000000-0000-4000-8000-0000000000c1".to_owned());
+            let (mut cache, _sessions) = cached_state();
+            let err = reconcile(
+                &mut cache,
+                &identity,
+                &store,
+                &RevokedRosterRemote,
+                true,
+                &[],
+                &[],
+            )
+            .expect_err("HTTP 403 device_revoked from channel_roster must propagate as Err");
+            assert_eq!(err, WorkerFailure::GrantRevoked);
+        }
     }
 }
