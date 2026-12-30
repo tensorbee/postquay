@@ -1,0 +1,97 @@
+{
+  "summary": "Round 51 adversarial read-only audit of Pass 1c (src/service.rs lines 4408..13913, from struct PendingHydration through fn history_policy_command, plus outgoing execution paths across src/service.rs, src/sync.rs, src/messages.rs, src/profiles.rs, src/bindings.rs, src/workers.rs, src/attachments.rs, and src/spool.rs) at commit e1d3acd found zero actionable defects. All Cycle 50 fixes in or adjacent to this area (LC50C-001, LC50D-001, SC50-001, SC50-002/LC50D-002) and prior Cycle 1 fixes touching this segment (LC-003/SYNC-001, LC-004/SYNC-008/CONC-02, LC-005/SYNC-005, LC-006/SYNC-010, LC-008, LC-010, LC-012, SYNC-009, SYNC-014, CONC-01) were verified directly against the source code and confirmed fixed.",
+  "findings": [],
+  "strengths": [
+    "PendingUpload (src/service.rs:5126-5780) and resume_uploads (src/service.rs:6176-6285) strictly enforce revocation barriers, pending auth-loss guards, REAUTH_REQUIRED/LOCKED checks, replay eligibility, channel running state, and concurrency caps (MAX_PENDING_ATTACHMENTS = 16, MAX_PROFILE_UPLOADS = 4), while releasing settled upload state safely via SAVEPOINT-backed spool::release (src/spool.rs:344-368).",
+    "Uncertain publish and queue-reconcile recovery (settle_unanswered at src/service.rs:7395-7470, drain_pending_revoked_holds at src/service.rs:7710-7752, PendingUncertain at src/sync.rs:285-290,871-891, and messages::mark_unanswered_by_operation at src/messages.rs:1975-2023) preserves the earliest revocation_epoch and mark_uncertain flag across transient SQLite failures, prevents re-queued replay after revocation+re-login, and keeps uncertain ops non-discardable.",
+    "Attachment hydration and verification (PendingHydration, settle_hydration, start_hydration, PendingChecksums at src/service.rs:4408-6960) validate capacity and cache directory preparation before marking rows hydrating or submitting worker jobs, offload SHA-256 verification to FilePool, and atomically guard final state transitions in BEGIN IMMEDIATE transactions against concurrent eviction or channel detach.",
+    "Auth-loss ranking and deferred draining (auth_loss_rank, queue_pending_auth_loss, drain_pending_logout, drain_pending_stream_auth, settle_pending_auth_loss, apply_or_queue_sign_in_lost at src/service.rs:7472-7752) prevent weaker transient errors from downgrading GrantRevoked/Locked/ReauthRequired barriers and keep profile/channel/worker state consistent across concurrent in-flight remote operations and shutdown.",
+    "Remote channel lifecycle, legacy import/cutover, and history preview/apply flows (src/service.rs:8200-13913) properly gate destructive transitions against active in-flight operations, stop departed channels cleanly, and isolate local trim/detach file removal behind committed database transactions."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs (lines 4408..13913)",
+      "depth": "full",
+      "note": "Read in full and traced end-to-end: PendingHydration, PendingWait, UnsettledHydrations, settle_hydration, UploadEntry/PendingUpload, release_settled_uploads, resume_uploads, PendingChecksums, start_hydration, handle_request, keep_for_a_late_result/record_unanswered/settle_unanswered, auth_loss_rank/pending auth-loss & logout & stream-auth & revoked-hold drains, dispatch_async, legacy ingest/import/cutover, remote_command, channel create/join/leave/lifecycle preview, history preview/apply, and finish_local_trim."
+    },
+    {
+      "module": "src/service.rs (lines 1..4407, 13914..25600, 47100..47742)",
+      "depth": "partial",
+      "note": "Traced all callers and callees outside the assigned line range: daemon_loop and shutdown, AcceptLoop, DeferredKind/PendingAttach, history_policy/retrieve/trim/cancel, profile_logout_command, queue_resubmit_command, coordination/leases/effects, apply_worker_status, resolve_deferred, deliver_staged, apply_regression/tombstone/retirements, background sync/purge/retirement/queue_reconcile, and the Cycle 50 regression test at lines 47100..47742."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1..1200 covering PendingAccepted, PendingRevokedHold, PendingLogout, PendingUncertain, SyncRuntime, queue_pending_uncertain, queue_revoked_hold_with_archived, purge_inflight/retirement_inflight epoch maps, allows_relogin, reset_channel, may_replay/want_replay, and note_stream."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 700..4800 covering outbox/upload_progress queries, mark_accepted/mark_refused/mark_unanswered/mark_unanswered_by_operation, doubt_queued/doubt_operation, record_membership_revoked, hold_draft/hold_profile_drafts_with_reason, discard, resubmit_source/resubmit_commit, and inbox/thread/publish/receipt."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 1..800 covering ProfileRow connection/revocation predicates, upsert_signed_in_replacing, observed status and channel pause/reopen transitions, and ProfileRuntime::restore."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 1..2400 covering resolve_channel/resolve_local_channel/resolve_legacy_channel/resolve_lifecycle_channel, detach/reattach/discard_pending_rows/export_pending, apply_purged, bind_resolved, session context validation, pending/complete/adopt remote channels, and roster."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 801..1600 and 2300..5550 covering WorkerReply/WorkerRegistry, run_worker/run_job, fetch_events/snapshot/tombstone/retirements, refresh/call_with_token/remote_failure, reconcile/publish/reconcile_publish, upload/download paths, held_reason/archived_refusal, queue_pass, and logout."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1..600 covering load_attachment, mark_hydrating, mark_verified, mark_corrupt, reconcile_hydrations, reset_hydration, parse_evidence, cache path helpers, orphan_cache_files, and clear_channel_cache_rows."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "partial",
+      "note": "Read lines 1..600 covering Spool, reserve, stage_rows, delete_rows, pending_ids, unreferenced_staged, SAVEPOINT-backed release, reclaim, sweep, and held-draft manifest merge helpers."
+    },
+    {
+      "module": "review-context/findings.md verification: LC50C-001",
+      "depth": "full",
+      "note": "Verified fixed at src/sync.rs:285-290,351,871-891 (PendingUncertain with min revocation_epoch and ORed mark_uncertain), src/messages.rs:1975-2023 (mark_unanswered_by_operation setting state='uncertain' and may_have_arrived=1 without overwriting accepted), src/service.rs:7395-7470 (settle_unanswered), src/service.rs:7710-7752 (drain_pending_revoked_holds checking mark_uncertain and profile_barrier_reason), src/service.rs:18525-18546,18626-18636,18786-18796,19263-19276,24340-24354, and regression test at src/service.rs:47106-47300."
+    },
+    {
+      "module": "review-context/findings.md verification: LC50D-001",
+      "depth": "full",
+      "note": "Verified fixed at src/sync.rs:413,424,897-905,990-998 (purge_inflight and retirement_inflight keyed by channel_id -> epoch with epoch-checked finish), src/service.rs:1414-1427 (give_up), src/service.rs:21023,21081 (Tombstone/Retirements finish_* with epoch), src/service.rs:22629-22634 (apply_regression bump_epoch), src/service.rs:23965-23967,24056-24058, and regression test at src/service.rs:47301-47500."
+    },
+    {
+      "module": "review-context/findings.md verification: SC50-001",
+      "depth": "full",
+      "note": "Verified fixed at src/service.rs:18497-18501 (happy-path DeferredKind::Logout calls sync_runtime.note_stream(&row.profile_id, StreamState::Polling.as_str(), 0)) and src/service.rs:15278-15282 (idempotent profile_logout_command calls the same reset)."
+    },
+    {
+      "module": "review-context/findings.md verification: SC50-002 / LC50D-002",
+      "depth": "full",
+      "note": "Verified fixed at src/messages.rs:2309-2321 (record_membership_revoked atomically checks has_another_agent, calls give_up_agent, and marks membership revoked) and called in non-consented DeferredKind::Publish (src/service.rs:18745-18762) and held DeferredKind::Resubmit (src/service.rs:19406-19432) before note_membership_revoked."
+    },
+    {
+      "module": "review-context/findings.md verification: prior Cycle 1 fixes in area (LC-003/SYNC-001, LC-004/SYNC-008/CONC-02, LC-005/SYNC-005, LC-006/SYNC-010, LC-008, LC-010, LC-012, SYNC-009, SYNC-014, CONC-01)",
+      "depth": "full",
+      "note": "Verified directly in code: LC-003/SYNC-001 at src/service.rs:5126-5195,5777-5780; LC-004/SYNC-008/CONC-02 at src/service.rs:6331-6664,10142-10153,10256-10275; LC-005/SYNC-005 at src/service.rs:1053-1074,1405-1431,7360-7470; LC-006/SYNC-010 at src/service.rs:4719-4755,6897-6922,7843-7848; LC-008 at src/service.rs:17449,18207; LC-010 at src/service.rs:6176-6205,6270-6277; LC-012 at src/service.rs:624-634,1299-1380; SYNC-009 at src/service.rs:6956,23354-23364; SYNC-014 at src/service.rs:21036-21044,21095-21116; CONC-01 at src/service.rs:1705-1710,1746-1780."
+    }
+  ],
+  "checks_run": [
+    "Static line-by-line code review of src/service.rs:4408..13913 and outgoing call graphs across src/service.rs, src/sync.rs, src/messages.rs, src/profiles.rs, src/bindings.rs, src/workers.rs, src/attachments.rs, and src/spool.rs (no builds, tests, or shell commands executed per read-only audit rules).",
+    "Adversarial state-machine trace of PendingUncertain + revocation_epoch + login_complete + drain_pending_revoked_holds + background_queue_reconcile for replay/lost-uncertain/starvation races.",
+    "Adversarial trace of PendingUpload + resume_uploads + release_settled_uploads + reset_expired/reset_publish_expired against revocation, queue expiration, may_have_arrived, and spool::release SAVEPOINT rollback.",
+    "Adversarial trace of PendingHydration + start_hydration + settle_hydration + PendingChecksums against eviction, channel detach, concurrent reads, and FilePool offload.",
+    "Adversarial trace of channel_detach pending_work guard, legacy_operator_refusal channel disambiguation, legacy_cutover_rollback_export scan/validate ordering, and workers::queue_pass status_rank conflict reachability.",
+    "Direct verification of all fixed-pending-review findings in review-context/findings.md affecting or interacting with src/service.rs:4408..13913."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no cargo build, cargo test, clippy, or runtime execution was performed.",
+    "Did not audit modules outside the execution paths reachable from src/service.rs:4408..13913 (e.g., TUI, CLI presentation, remote server implementation, platform-specific keychain/IPC backends).",
+    "As noted in review-context/evidence.md, live hosted Supabase/cloud server round-trips, macOS/Windows platform verification, and real OS keychain backends are not exercised in this static review."
+  ],
+  "release_blockers": []
+}

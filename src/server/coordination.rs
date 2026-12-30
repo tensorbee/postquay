@@ -1972,7 +1972,8 @@ pub fn coordination_view_with(
     {
         let mut statement = connection
             .prepare(&format!(
-                "SELECT work_id, holder_agent_id, revision FROM work_assignments
+                "SELECT work_id, holder_agent_id, revision, reconcile_required
+                 FROM work_assignments
                  WHERE channel_id = ?1
                  ORDER BY (holder_agent_id IN ({OWN_AGENTS})) IS TRUE DESC,
                           holder_agent_id IS NULL DESC, updated_at DESC, work_id"
@@ -1984,16 +1985,16 @@ pub fn coordination_view_with(
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)? == 1,
                 ))
             })
             .map_err(|_| AuthError::Internal)?;
         for row in rows {
-            let (work_id, holder_agent_id, revision) = row.map_err(|_| AuthError::Internal)?;
-            // Work that never moved has nothing to reconcile.
-            let reconcile_required = revision > crate::server::work::INITIAL_REVISION
-                && crate::server::transitions::reconcile_required_for_work(
-                    connection, channel_id, &work_id,
-                )?;
+            let (work_id, holder_agent_id, revision, reconcile_flag) =
+                row.map_err(|_| AuthError::Internal)?;
+            // Work that never moved has nothing to reconcile (ARCH51-002).
+            let reconcile_required =
+                revision > crate::server::work::INITIAL_REVISION && reconcile_flag;
             if !bounded_push(
                 &mut assignments,
                 json!({

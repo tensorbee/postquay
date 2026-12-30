@@ -956,6 +956,56 @@ fn status_for(failure: &WorkerFailure) -> WorkerStatus {
     }
 }
 
+/// Profile auth/connection status to attach when an ambiguous publish or
+/// mutation recovery must still report `WorkerFailure::Uncertain` (S4-R1)
+/// while propagating auth loss or device revocation for S4-R3 holding
+/// (SC51-001).
+fn uncertain_status(cause: &WorkerFailure) -> WorkerStatus {
+    match cause {
+        WorkerFailure::GrantRevoked
+        | WorkerFailure::ReauthRequired
+        | WorkerFailure::MissingSecret
+        | WorkerFailure::Locked => status_for(cause),
+        _ => WorkerStatus::Offline {
+            error: "remote_unavailable".to_owned(),
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReportedFailure {
+    failure: WorkerFailure,
+    status: WorkerStatus,
+}
+
+impl ReportedFailure {
+    fn from_failure(failure: WorkerFailure) -> Self {
+        let status = status_for(&failure);
+        Self { failure, status }
+    }
+
+    fn uncertain_from(cause: &WorkerFailure) -> Self {
+        Self {
+            failure: WorkerFailure::Uncertain,
+            status: uncertain_status(cause),
+        }
+    }
+
+    fn into_report(self) -> WorkerReport {
+        WorkerReport {
+            outcome: WorkerOutcome::Failed(self.failure),
+            status: self.status,
+            last_sync: None,
+        }
+    }
+}
+
+impl From<WorkerFailure> for ReportedFailure {
+    fn from(failure: WorkerFailure) -> Self {
+        Self::from_failure(failure)
+    }
+}
+
 struct TokenCache {
     access_token: Option<Zeroizing<String>>,
     /// The token this thread last saw refused, so it is not taken again.
@@ -1927,6 +1977,7 @@ fn run_job(
                     remote_body(cache, identity, store, remote, |token| {
                         remote.rename_agent(&identity.origin, token, &channel_id, &agent_id, &body)
                     })
+                    .map_err(ReportedFailure::from)
                 };
             match result {
                 Ok(value) => WorkerReport {
@@ -1934,7 +1985,7 @@ fn run_job(
                     status: WorkerStatus::Connected,
                     last_sync: Some(now_text()),
                 },
-                Err(failure) => WorkerReport::failed(failure),
+                Err(failure) => failure.into_report(),
             }
         }
         WorkerRequest::AssignAgent {
@@ -1951,6 +2002,7 @@ fn run_job(
                     remote_body(cache, identity, store, remote, |token| {
                         remote.assign_agent(&identity.origin, token, &channel_id, &agent_id, &body)
                     })
+                    .map_err(ReportedFailure::from)
                 };
             match result {
                 Ok(value) => WorkerReport {
@@ -1958,7 +2010,7 @@ fn run_job(
                     status: WorkerStatus::Connected,
                     last_sync: Some(now_text()),
                 },
-                Err(failure) => WorkerReport::failed(failure),
+                Err(failure) => failure.into_report(),
             }
         }
         WorkerRequest::PatchDevice { device_id, body } => {
@@ -2042,7 +2094,7 @@ fn run_job(
             }
         }
         WorkerRequest::PublishMessage { request } => {
-            match publish_message(cache, sessions, identity, store, remote, &request) {
+            match publish_message_reported(cache, sessions, identity, store, remote, &request) {
                 Ok((message_id, seq, replayed)) => WorkerReport {
                     outcome: WorkerOutcome::MessagePublished {
                         message_id,
@@ -2052,14 +2104,7 @@ fn run_job(
                     status: WorkerStatus::Connected,
                     last_sync: Some(now_text()),
                 },
-                Err(WorkerFailure::Uncertain) => WorkerReport {
-                    outcome: WorkerOutcome::Failed(WorkerFailure::Uncertain),
-                    status: WorkerStatus::Offline {
-                        error: "remote_unavailable".to_owned(),
-                    },
-                    last_sync: None,
-                },
-                Err(failure) => WorkerReport::failed(failure),
+                Err(failure) => failure.into_report(),
             }
         }
         WorkerRequest::QueueReconcile { entries } => {
@@ -2319,7 +2364,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::CoordinationRelease {
             channel_id,
@@ -2342,7 +2387,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::CoordinationAcknowledge {
             channel_id,
@@ -2366,7 +2411,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::CoordinationGrant {
             channel_id,
@@ -2389,7 +2434,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::CoordinationPolicy {
             channel_id,
@@ -2412,7 +2457,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::TransitionPreview {
             channel_id,
@@ -2433,7 +2478,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::TransitionApply {
             channel_id,
@@ -2456,7 +2501,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::AccountLeave {
             channel_id,
@@ -2476,7 +2521,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::LifecyclePreview { channel_id, action } => {
             let body = serde_json::json!({"action": action});
@@ -2515,7 +2560,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::HistoryCancel {
             job_id,
@@ -2529,7 +2574,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::HistoryPolicy {
             channel_id,
@@ -2543,7 +2588,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::HistoryPolicyStatus { channel_id } => {
             match remote_body(cache, identity, store, remote, |token| {
@@ -2615,7 +2660,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::PurgeApprove {
             channel_id,
@@ -2629,7 +2674,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::LifecycleStatus { channel_id } => {
             match remote_body(cache, identity, store, remote, |token| {
@@ -2667,7 +2712,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::CoordinatorOverride {
             channel_id,
@@ -2681,7 +2726,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::ReserveUpload {
             channel_id,
@@ -3640,15 +3685,16 @@ fn settle_mutation(
     store: &dyn CredentialStore,
     remote: &dyn RemoteApi,
     operation_id: &str,
-) -> Result<Value, WorkerFailure> {
+) -> Result<Value, ReportedFailure> {
     let response = match call_with_token(cache, identity, store, remote, |token| {
         remote.fetch_operation(&identity.origin, token, operation_id)
     }) {
         Ok(response) => response,
-        Err(_) => return Err(WorkerFailure::Uncertain),
+        Err(failure) => return Err(ReportedFailure::uncertain_from(&failure)),
     };
     if response.status != 200 {
-        return Err(WorkerFailure::Uncertain);
+        let failure = remote_failure(&response);
+        return Err(ReportedFailure::uncertain_from(&failure));
     }
     let Some(mut result) = response
         .body
@@ -3657,7 +3703,7 @@ fn settle_mutation(
         .cloned()
     else {
         // A message receipt cannot prove this mutation committed.
-        return Err(WorkerFailure::Uncertain);
+        return Err(ReportedFailure::from(WorkerFailure::Uncertain));
     };
     result["replayed"] = serde_json::json!(true);
     Ok(result)
@@ -3673,7 +3719,7 @@ fn mutation_with_recovery<F>(
     remote: &dyn RemoteApi,
     operation_id: &str,
     call: F,
-) -> Result<Value, WorkerFailure>
+) -> Result<Value, ReportedFailure>
 where
     F: FnMut(&str) -> Result<HttpResponse, ClientError>,
 {
@@ -3682,7 +3728,7 @@ where
         Err(WorkerFailure::Unavailable | WorkerFailure::Uncertain) => {
             settle_mutation(cache, identity, store, remote, operation_id)
         }
-        Err(failure) => Err(failure),
+        Err(failure) => Err(ReportedFailure::from(failure)),
     }
 }
 
@@ -3700,13 +3746,16 @@ fn with_session_retry<T>(
     remote: &dyn RemoteApi,
     channel_id: &str,
     agent_id: &str,
-    mut run: impl FnMut(&mut TokenCache, &str) -> Result<T, WorkerFailure>,
-) -> Result<T, WorkerFailure> {
+    mut run: impl FnMut(&mut TokenCache, &str) -> Result<T, ReportedFailure>,
+) -> Result<T, ReportedFailure> {
     let session_id = ensure_session(
         cache, sessions, identity, store, remote, channel_id, agent_id,
     )?;
     match run(cache, &session_id) {
-        Err(WorkerFailure::Remote(refusal)) if refusal == "session_closed" => {
+        Err(ReportedFailure {
+            failure: WorkerFailure::Remote(refusal),
+            ..
+        }) if refusal == "session_closed" => {
             let fresh = renew_session(
                 cache,
                 sessions,
@@ -3735,7 +3784,7 @@ fn coordination_transition(
     action: &str,
     operation_id: &str,
     event_id: Option<&str>,
-) -> Result<Value, WorkerFailure> {
+) -> Result<Value, ReportedFailure> {
     with_session_retry(
         cache,
         sessions,
@@ -3839,7 +3888,7 @@ fn coordination_transition(
                         "session_id": session_id,
                     })
                 }
-                _ => return Err(WorkerFailure::InvalidResponse),
+                _ => return Err(WorkerFailure::InvalidResponse.into()),
             };
             mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
                 remote.coordination_action(&identity.origin, token, channel_id, action, &body)
@@ -3873,7 +3922,7 @@ fn coordination_grant(
     agent_id: &str,
     target_agent_id: &str,
     operation_id: &str,
-) -> Result<Value, WorkerFailure> {
+) -> Result<Value, ReportedFailure> {
     with_session_retry(
         cache,
         sessions,
@@ -3913,12 +3962,13 @@ fn transition_preview(
     channel_id: &str,
     agent_id: &str,
     body: Value,
-) -> Result<Value, WorkerFailure> {
+) -> Result<Value, ReportedFailure> {
     // An override is the act of an administrator, not of an agent.
     if body["action"] == "override" {
         return remote_body(cache, identity, store, remote, |token| {
             remote.transition_preview(&identity.origin, token, channel_id, &body)
-        });
+        })
+        .map_err(ReportedFailure::from);
     }
     with_session_retry(
         cache,
@@ -3934,6 +3984,7 @@ fn transition_preview(
             remote_body(cache, identity, store, remote, |token| {
                 remote.transition_preview(&identity.origin, token, channel_id, &request_body)
             })
+            .map_err(ReportedFailure::from)
         },
     )
 }
@@ -3951,7 +4002,7 @@ fn transition_apply(
     agent_id: &str,
     body: Value,
     operation_id: &str,
-) -> Result<Value, WorkerFailure> {
+) -> Result<Value, ReportedFailure> {
     with_session_retry(
         cache,
         sessions,
@@ -3983,7 +4034,7 @@ fn account_leave(
     channel_id: &str,
     body: Value,
     operation_id: &str,
-) -> Result<Value, WorkerFailure> {
+) -> Result<Value, ReportedFailure> {
     mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
         remote.account_leave(&identity.origin, token, channel_id, &body)
     })
@@ -4345,6 +4396,7 @@ fn attempt_publish(
 /// most two identical re-posts with the same operation and message IDs. A
 /// session the server reports closed is replaced once and the identical body is
 /// re-posted with the same IDs.
+#[cfg(test)]
 fn publish_message(
     cache: &mut TokenCache,
     sessions: &mut SessionCache,
@@ -4353,6 +4405,18 @@ fn publish_message(
     remote: &dyn RemoteApi,
     request: &PublishRequest,
 ) -> Result<(String, i64, bool), WorkerFailure> {
+    publish_message_reported(cache, sessions, identity, store, remote, request)
+        .map_err(|reported| reported.failure)
+}
+
+fn publish_message_reported(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    request: &PublishRequest,
+) -> Result<(String, i64, bool), ReportedFailure> {
     let session_id = ensure_session(
         cache,
         sessions,
@@ -4370,7 +4434,9 @@ fn publish_message(
         &request.channel_id,
         &publish_body(request, &session_id),
     ) {
-        PublishAttempt::Published(response) => read_published(&response, &request.message_id),
+        PublishAttempt::Published(response) => {
+            read_published(&response, &request.message_id).map_err(ReportedFailure::from)
+        }
         PublishAttempt::Refused(WorkerFailure::Remote(code)) if code == "session_closed" => {
             let session_id = renew_session(
                 cache,
@@ -4391,9 +4457,9 @@ fn publish_message(
                 &publish_body(request, &session_id),
             ) {
                 PublishAttempt::Published(response) => {
-                    read_published(&response, &request.message_id)
+                    read_published(&response, &request.message_id).map_err(ReportedFailure::from)
                 }
-                PublishAttempt::Refused(failure) => Err(failure),
+                PublishAttempt::Refused(failure) => Err(ReportedFailure::from(failure)),
                 PublishAttempt::Ambiguous => reconcile_publish(
                     cache,
                     sessions,
@@ -4406,7 +4472,7 @@ fn publish_message(
                 ),
             }
         }
-        PublishAttempt::Refused(failure) => Err(failure),
+        PublishAttempt::Refused(failure) => Err(ReportedFailure::from(failure)),
         PublishAttempt::Ambiguous => reconcile_publish(
             cache,
             sessions,
@@ -4422,7 +4488,10 @@ fn publish_message(
 
 /// The in-command recovery for a publish that may have committed. Every
 /// non-definitive answer leaves the send uncertain; it is never reported as a
-/// clean failure once the request may have reached the server.
+/// clean failure once the request may have reached the server. Auth loss or
+/// device revocation encountered while reconciling is still propagated on
+/// `WorkerReport.status` so S4-R3 revocation holding triggers immediately
+/// (SC51-001).
 #[allow(clippy::too_many_arguments)] // The worker state is passed explicitly for testability.
 fn reconcile_publish(
     cache: &mut TokenCache,
@@ -4433,7 +4502,7 @@ fn reconcile_publish(
     request: &PublishRequest,
     session_id: &str,
     session_refreshed: bool,
-) -> Result<(String, i64, bool), WorkerFailure> {
+) -> Result<(String, i64, bool), ReportedFailure> {
     match fetch_operation(
         cache,
         identity,
@@ -4447,8 +4516,9 @@ fn reconcile_publish(
         Ok(Some((message_id, seq))) => return Ok((message_id, seq, true)),
         Ok(None) => {}
         // A 401 whose refresh failed, a locked store, a 5xx or an unparseable
-        // response cannot settle whether the POST committed.
-        Err(_) => return Err(WorkerFailure::Uncertain),
+        // response cannot settle whether the POST committed, but auth-loss
+        // status is preserved for profile state and S4-R3 holding (SC51-001).
+        Err(failure) => return Err(ReportedFailure::uncertain_from(&failure)),
     }
 
     let mut session_id = session_id.to_owned();
@@ -4467,7 +4537,8 @@ fn reconcile_publish(
             &publish_body(request, &session_id),
         ) {
             PublishAttempt::Published(response) => {
-                return read_published(&response, &request.message_id);
+                return read_published(&response, &request.message_id)
+                    .map_err(ReportedFailure::from);
             }
             PublishAttempt::Refused(WorkerFailure::Remote(code))
                 if code == "session_closed" && !session_refreshed =>
@@ -4486,7 +4557,7 @@ fn reconcile_publish(
                     Ok(session_id) => session_id,
                     // The first POST may still have committed; a failed session
                     // refresh cannot settle it.
-                    Err(_) => return Err(WorkerFailure::Uncertain),
+                    Err(failure) => return Err(ReportedFailure::uncertain_from(&failure)),
                 };
                 // The closed session refused this attempt before it could
                 // commit, so it does not use one of the two content re-posts.
@@ -4507,15 +4578,17 @@ fn reconcile_publish(
                     &request.operation_id,
                 ) {
                     Ok(Some((message_id, seq))) => Ok((message_id, seq, true)),
-                    Ok(None) => Err(WorkerFailure::Remote(code)),
-                    Err(_) => Err(WorkerFailure::Uncertain),
+                    Ok(None) => Err(ReportedFailure::from(WorkerFailure::Remote(code))),
+                    Err(failure) => Err(ReportedFailure::uncertain_from(&failure)),
                 };
             }
-            PublishAttempt::Refused(_) => return Err(WorkerFailure::Uncertain),
+            PublishAttempt::Refused(failure) => {
+                return Err(ReportedFailure::uncertain_from(&failure));
+            }
             PublishAttempt::Ambiguous => {}
         }
     }
-    Err(WorkerFailure::Uncertain)
+    Err(ReportedFailure::from(WorkerFailure::Uncertain))
 }
 
 #[allow(clippy::too_many_arguments)] // One manifest entry is explicit; grouping hides the wire fields.
@@ -5098,10 +5171,11 @@ fn claim_lease(
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                 }),
-                _ => Err(remote_failure(&response)),
+                _ => Err(remote_failure(&response).into()),
             }
         },
     )
+    .map_err(|reported| reported.failure)
 }
 
 /// The server has the message, and refused the answer for what it is.
@@ -7472,7 +7546,10 @@ mod tests {
             body,
             "00000000-0000-4000-8000-0000000000f1",
         );
-        assert_eq!(result, Err(WorkerFailure::Uncertain));
+        assert_eq!(
+            result.map_err(|reported| reported.failure),
+            Err(WorkerFailure::Uncertain)
+        );
         assert_eq!(remote.applies.load(Ordering::SeqCst), 1);
         assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
     }
@@ -7537,7 +7614,10 @@ mod tests {
             );
             let asked = remote.asked.lock().unwrap();
             let actions: Vec<&str> = asked.iter().map(|(action, _)| action.as_str()).collect();
-            assert_eq!(done.map(|_| actions), expected);
+            assert_eq!(
+                done.map(|_| actions).map_err(|reported| reported.failure),
+                expected
+            );
             if agent == "agent" {
                 let (lease, release) = (&asked[0].1, &asked[1].1);
                 assert_eq!(lease["revision"], 2);
@@ -7571,7 +7651,10 @@ mod tests {
             "00000000-0000-4000-8000-0000000000f1",
             None,
         );
-        assert_eq!(result, Err(WorkerFailure::Uncertain));
+        assert_eq!(
+            result.map_err(|reported| reported.failure),
+            Err(WorkerFailure::Uncertain)
+        );
         assert_eq!(remote.applies.load(Ordering::SeqCst), 1);
         assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
     }
@@ -11212,5 +11295,344 @@ mod tests {
             "queue_pass must emit Uncertain on mismatched 2xx message_id, got {:?}",
             outcomes[0]
         );
+    }
+
+    #[test]
+    fn cycle51_reconcile_publish_and_settle_mutation_preserve_auth_loss_status() {
+        // SC51-001: when an ambiguous publish or mutation recovery encounters
+        // device revocation, token auth loss, or a locked credential store
+        // during receipt lookup or repost, WorkerReport must keep
+        // WorkerFailure::Uncertain (S4-R1) while propagating the auth-loss
+        // WorkerStatus so S4-R3 revocation holding triggers immediately.
+        struct AmbiguousThenAuthLossRemote {
+            op_status: u16,
+            op_code: &'static str,
+            repost_revoked: bool,
+            publishes: std::sync::atomic::AtomicUsize,
+        }
+
+        impl RemoteApi for AmbiguousThenAuthLossRemote {
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+
+            fn create_session(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: 201,
+                    body: serde_json::json!({"session_id": "sess-1"}),
+                    retry_after: None,
+                })
+            }
+
+            fn publish_message(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                let n = self.publishes.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(ClientError::ServiceUnavailable)
+                } else if self.repost_revoked {
+                    Ok(HttpResponse {
+                        status: 403,
+                        body: serde_json::json!({"error": {"code": "device_revoked"}}),
+                        retry_after: None,
+                    })
+                } else {
+                    Err(ClientError::ServiceUnavailable)
+                }
+            }
+
+            fn fetch_operation(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                if self.repost_revoked {
+                    Ok(HttpResponse {
+                        status: 404,
+                        body: serde_json::json!({"error": {"code": "not_found"}}),
+                        retry_after: None,
+                    })
+                } else {
+                    Ok(HttpResponse {
+                        status: self.op_status,
+                        body: serde_json::json!({"error": {"code": self.op_code}}),
+                        retry_after: None,
+                    })
+                }
+            }
+
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: self.op_status,
+                    body: serde_json::json!({"error": {"code": self.op_code}}),
+                    retry_after: None,
+                })
+            }
+
+            fn history_trim(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+        }
+
+        let files =
+            crate::file_io::FilePool::start(1, 4, Arc::new(crate::file_io::RealFs)).unwrap();
+        let (event_tx, _event_rx) = mpsc::channel();
+        let request = PublishRequest {
+            channel_id: "ch-1".to_owned(),
+            agent_id: "ag-1".to_owned(),
+            operation_id: "11111111-1111-4111-8111-111111111151".to_owned(),
+            message_id: "22222222-2222-4222-8222-222222222251".to_owned(),
+            generation: 1,
+            kind: "question".to_owned(),
+            recipient: None,
+            reply_to: None,
+            subject: "Hi".to_owned(),
+            body: "Body".to_owned(),
+            attachments: Vec::new(),
+            evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
+        };
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let id = identity();
+
+        // 1. PublishMessage: POST #1 drops, fetch_operation returns 403 device_revoked.
+        {
+            let remote = AmbiguousThenAuthLossRemote {
+                op_status: 403,
+                op_code: "device_revoked",
+                repost_revoked: false,
+                publishes: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let (mut cache, mut sessions) = cached_state();
+            let report = run_job(
+                &mut cache,
+                &mut sessions,
+                &id,
+                &store,
+                &NoAuth,
+                &remote,
+                &files,
+                &event_tx,
+                WorkerRequest::PublishMessage {
+                    request: request.clone(),
+                },
+            );
+            assert_eq!(
+                report.outcome,
+                WorkerOutcome::Failed(WorkerFailure::Uncertain)
+            );
+            assert_eq!(
+                report.status,
+                WorkerStatus::ReauthRequired {
+                    error: "device_revoked".to_owned()
+                }
+            );
+        }
+
+        // 2. PublishMessage: POST #1 drops, fetch_operation returns 401 invalid_token
+        //    and refresh also returns 401 invalid_token.
+        {
+            let remote = AmbiguousThenAuthLossRemote {
+                op_status: 401,
+                op_code: "invalid_token",
+                repost_revoked: false,
+                publishes: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let (mut cache, mut sessions) = cached_state();
+            let report = run_job(
+                &mut cache,
+                &mut sessions,
+                &id,
+                &store,
+                &NoAuth,
+                &remote,
+                &files,
+                &event_tx,
+                WorkerRequest::PublishMessage {
+                    request: request.clone(),
+                },
+            );
+            assert_eq!(
+                report.outcome,
+                WorkerOutcome::Failed(WorkerFailure::Uncertain)
+            );
+            assert_eq!(
+                report.status,
+                WorkerStatus::ReauthRequired {
+                    error: "invalid_token".to_owned()
+                }
+            );
+        }
+
+        // 3. PublishMessage: POST #1 drops, fetch_operation 404, repost gets 403 device_revoked.
+        {
+            let remote = AmbiguousThenAuthLossRemote {
+                op_status: 404,
+                op_code: "not_found",
+                repost_revoked: true,
+                publishes: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let (mut cache, mut sessions) = cached_state();
+            let report = run_job(
+                &mut cache,
+                &mut sessions,
+                &id,
+                &store,
+                &NoAuth,
+                &remote,
+                &files,
+                &event_tx,
+                WorkerRequest::PublishMessage {
+                    request: request.clone(),
+                },
+            );
+            assert_eq!(
+                report.outcome,
+                WorkerOutcome::Failed(WorkerFailure::Uncertain)
+            );
+            assert_eq!(
+                report.status,
+                WorkerStatus::ReauthRequired {
+                    error: "device_revoked".to_owned()
+                }
+            );
+        }
+
+        // 4. mutation_with_recovery (HistoryTrim): mutation drops, settle_mutation
+        //    gets HTTP 403 device_revoked on GET /v1/operations/{id}.
+        {
+            let remote = AmbiguousThenAuthLossRemote {
+                op_status: 403,
+                op_code: "device_revoked",
+                repost_revoked: false,
+                publishes: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let (mut cache, mut sessions) = cached_state();
+            let report = run_job(
+                &mut cache,
+                &mut sessions,
+                &id,
+                &store,
+                &NoAuth,
+                &remote,
+                &files,
+                &event_tx,
+                WorkerRequest::HistoryTrim {
+                    channel_id: "ch-1".to_owned(),
+                    body: serde_json::json!({}),
+                    operation_id: "11111111-1111-4111-8111-111111111152".to_owned(),
+                },
+            );
+            assert_eq!(
+                report.outcome,
+                WorkerOutcome::Failed(WorkerFailure::Uncertain)
+            );
+            assert_eq!(
+                report.status,
+                WorkerStatus::ReauthRequired {
+                    error: "device_revoked".to_owned()
+                }
+            );
+        }
+
+        // 5. settle_mutation with Locked credential store on token refresh preserves Locked status.
+        {
+            struct LockedStore;
+            impl CredentialStore for LockedStore {
+                fn store(&self, _: &str, _: &str) -> Result<(), CredentialError> {
+                    Err(CredentialError::Unavailable)
+                }
+                fn load(&self, _: &str) -> Result<Zeroizing<String>, CredentialError> {
+                    Err(CredentialError::Unavailable)
+                }
+                fn delete(&self, _: &str) -> Result<(), CredentialError> {
+                    Err(CredentialError::Unavailable)
+                }
+                fn status(&self) -> crate::client::credential::StoreStatus {
+                    crate::client::credential::StoreStatus::Locked
+                }
+            }
+            let remote = AmbiguousThenAuthLossRemote {
+                op_status: 401,
+                op_code: "invalid_token",
+                repost_revoked: false,
+                publishes: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let (mut cache, mut sessions) = cached_state();
+            let report = run_job(
+                &mut cache,
+                &mut sessions,
+                &id,
+                &LockedStore,
+                &NoAuth,
+                &remote,
+                &files,
+                &event_tx,
+                WorkerRequest::HistoryTrim {
+                    channel_id: "ch-1".to_owned(),
+                    body: serde_json::json!({}),
+                    operation_id: "11111111-1111-4111-8111-111111111153".to_owned(),
+                },
+            );
+            assert_eq!(
+                report.outcome,
+                WorkerOutcome::Failed(WorkerFailure::Uncertain)
+            );
+            assert_eq!(report.status, WorkerStatus::Locked);
+        }
     }
 }

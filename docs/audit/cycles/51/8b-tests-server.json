@@ -1,0 +1,215 @@
+{
+  "summary": "Full read-only audit of all 42 server, exit-drill, backup, retention, purge, web, sync, support, and Vitest test files in pass 8b-tests-server at commit e1d3acd. All 16 tests/server*.rs suites, all 5 tests/exit_*.rs drills, all 6 standalone suites (web, sync, operational_drills, backup, purge_job, retention_policy), all 9 tests/support/*.rs modules, and all 6 web/src/**/*.test.* files were read in full. All pending-review fixes in this area—including Cycle 50 TESTA50-001 (RAII temp-home cleanup), ARCH50-001 (server schema 28 test parity and migration drop), ARCH50-003 (WAL-reader leave preview concurrency test), as well as earlier pending-review items TESTA36-02, TESTA36-03, TESTB37-003, TESTA38-001, TEST-01, and PQ-074—were verified directly in source with exact file/line evidence. Zero actionable defects were found in this pass.",
+  "findings": [],
+  "strengths": [
+    "Consistent real-binary end-to-end testing across server, client daemon, CLI, backup/restore, and PTY/TUI drills using disposable loopback listeners (127.0.0.1:0) with zero remaining free_port() bind-and-drop races.",
+    "Uniform 5-second SQLite busy_timeout discipline across tests/support/server.rs::open_db and every live-server/live-daemon SQLite open site, eliminating spurious SQLITE_BUSY test flakes under WAL contention.",
+    "Strong RAII resource and subprocess lifecycle cleanup: TestServer startup/shutdown guards, SessionChild, StepGuard, UploadLauncher process-group SIGKILL teardown, KillChildOnDrop + ResumeOnDrop in tests/exit_s11.rs, UnlockOnDrop for 0o500 directories in tests/server_purge.rs, and TempHome/Node Drop guards declared before ServiceGuard across all main-thread-runnable suites (TESTA50-001).",
+    "High-signal test oracles: explicit Barrier::new(2) synchronization on concurrent race tests, deterministic SIGSTOP and gated shell-wrapper synchronization for self-update kill points (tests/exit_s11.rs), WAL-reader vs blocked-writer proof in tests/server_leave.rs::cycle50_leave_preview_route_uses_wal_reader_while_writer_locked, independent secret-leak sweeps across logs/DBs/WALs, and strict NaN/undefined query-parameter guards plus contract-aligned API fixtures in web/src/pages/pages.test.tsx."
+  ],
+  "coverage": [
+    {
+      "module": "tests/support/server.rs",
+      "depth": "full",
+      "note": "Read lines 1-560. Verified TestServer RAII startup/drop guards (TESTA41-002), open_db 5s busy_timeout (TESTA39-001), pin_origin/pin_origin_as replacing existing public_origin with 5s busy_timeout and checked writes (TESTA38-001, TESTB37-003 lines 116-148), and schema_version == 28 parity assertion (ARCH50-001 line 251)."
+    },
+    {
+      "module": "tests/support/agent.rs",
+      "depth": "full",
+      "note": "Read lines 1-273. Verified ServiceGuard, SessionChild Drop guard (TESTA41-001 lines 163-224), wait_exit child.wait() after kill (lines 245-256), and BrokenPipe tolerance in run_stdin (lines 41-61)."
+    },
+    {
+      "module": "tests/support/proxy.rs",
+      "depth": "full",
+      "note": "Read lines 1-443. Verified DroppingProxy ephemeral TcpListener binding (TESTA36-03), deterministic response-drop and stall hooks, and Drop teardown."
+    },
+    {
+      "module": "tests/support/host.rs",
+      "depth": "full",
+      "note": "Read lines 1-216. Verified POSIX shell host driver with fixed argv (no message interpolation), StepGuard Drop reaping, and BrokenPipe tolerance (TESTA41-003)."
+    },
+    {
+      "module": "tests/support/terminal.rs",
+      "depth": "full",
+      "note": "Read lines 1-120. Verified PTY helper concurrent stdout/stderr/master draining, slave FD closure in parent, and timeout kill+wait reaping (TESTB40-002)."
+    },
+    {
+      "module": "tests/support/{mod,leak,skip,scratch}.rs",
+      "depth": "full",
+      "note": "Read all 4 helper modules in full. Verified WAL-inclusive secret scanning (leak.rs), CI secret-service skip gate (skip.rs), and thread-local scratch::dir (scratch.rs, now backed by explicit RAII TempHome/Node Drop guards in main-thread suites per TESTA50-001)."
+    },
+    {
+      "module": "tests/server.rs",
+      "depth": "full",
+      "note": "Read lines 1-954. Verified schema_version == 28 assertions (ARCH50-001 lines 106, 396), busy_timeout in journal_mode (TESTA40-001), and ChildGuard + bounded wait_timeout in a_signal_right_after_the_ready_line_still_exits_cleanly (TESTA40-002, TESTA41-002)."
+    },
+    {
+      "module": "tests/server_tenancy.rs",
+      "depth": "full",
+      "note": "Read lines 1-770. Verified tenant isolation, role/state checks, and Barrier::new(2) race synchronization (TESTA40-004)."
+    },
+    {
+      "module": "tests/server_membership.rs",
+      "depth": "full",
+      "note": "Read lines 1-986. Verified channel creation/invite/join/leave/rejoin contracts, Barrier::new(2) synchronization across concurrent race blocks (TESTA40-004), and open_db 5s busy_timeout usage."
+    },
+    {
+      "module": "tests/server_sync.rs",
+      "depth": "full",
+      "note": "Read lines 1-412. Verified events/snapshot pagination, cursor/gap handling, and TransactionBehavior::Immediate with open_db in seed_escaped_message (TESTA42-002)."
+    },
+    {
+      "module": "tests/server_stream.rs",
+      "depth": "full",
+      "note": "Read lines 1-494. Verified WebSocket ready/hint/close oracles, strict no-frame-after-revocation checks, and connection-cap coverage."
+    },
+    {
+      "module": "tests/server_messages.rs",
+      "depth": "full",
+      "note": "Read lines 1-1686. Verified zero free_port() usage (TESTA36-03), non-empty notice receipt assertions (TESTA36-05), idempotent replay, thread kind/parent rules, and attribution immutability."
+    },
+    {
+      "module": "tests/server_uploads.rs",
+      "depth": "full",
+      "note": "Read lines 1-1672. Verified chunked upload bounds/quotas, Content-Disposition/nosniff headers, exact 401 device_revoked assertions (TESTA36-06), and oversized/EOF chunk stage preservation."
+    },
+    {
+      "module": "tests/server_claims.rs",
+      "depth": "full",
+      "note": "Read lines 1-1034. Verified claim fencing, lease expiry, uncertain effect holds, reconciliation, and open_db usage."
+    },
+    {
+      "module": "tests/server_coordination.rs",
+      "depth": "full",
+      "note": "Read lines 1-1123. Verified coordinator grant/request/lease/release, stale-revision refusals, stand-down notices, and open_db usage."
+    },
+    {
+      "module": "tests/server_retention.rs",
+      "depth": "full",
+      "note": "Read lines 1-736. Verified retention preview/eligibility, browser exclusion from device lists, and open_db usage."
+    },
+    {
+      "module": "tests/server_trim.rs",
+      "depth": "full",
+      "note": "Read lines 1-988. Verified trim preview/apply/cancel, mid-flight role demotion checks, retirement feed assertions, and 5s busy_timeout on direct SQLite connections."
+    },
+    {
+      "module": "tests/server_account_leave.rs",
+      "depth": "full",
+      "note": "Read lines 1-964. Verified account-wide channel departure, multi-agent teardown, and schema_version == 28 assertion (ARCH50-001 line 951)."
+    },
+    {
+      "module": "tests/server_leave.rs",
+      "depth": "full",
+      "note": "Read lines 1-1736. Verified schema_version == 28 check (ARCH50-001 line 1649) and Cycle 50 ARCH50-003 integration test cycle50_leave_preview_route_uses_wal_reader_while_writer_locked (lines 1617-1736): holds external BEGIN IMMEDIATE, blocks single writer via POST /duties, proves stateless leave preview completes 200 on WAL reader while writer remains blocked, verifies stale preview rejection (409 stale_revision) after duty commits, and confirms fresh preview applies 200."
+    },
+    {
+      "module": "tests/server_lifecycle.rs",
+      "depth": "full",
+      "note": "Read lines 1-1807. Verified archive/restore freeze, ticket expiry/revision binding, role demotion between preview and apply, approval consumption, 5s busy_timeout in set_role (lines 423-427), and schema_version == 28 check (ARCH50-001 line 1780)."
+    },
+    {
+      "module": "tests/server_purge.rs",
+      "depth": "full",
+      "note": "Read lines 1-2108. Verified tombstone helper 5s busy_timeout + .optional().expect() (TESTA40-001 lines 595-611), live read-only 5s busy_timeout (lines 677-684, 803-805, 1115-1118), UnlockOnDrop restoring 0o700 on 0o500 directory (TESTA40-003 lines 1559-1575), Barrier::new(2) on restore-vs-purge race (lines 954-977), override FK cycle break, and deletion-log restore."
+    },
+    {
+      "module": "tests/server_transfers.rs",
+      "depth": "full",
+      "note": "Read lines 1-2805. Verified zero free_port() usage (TESTA36-03), DroppingProxy lost-response receipt recovery, Barrier::new(2) in two_simultaneous_accepts_commit_exactly_once (TESTA40-004 lines 2658-2680), uncertain/started effect holds, and schema_version == 28 assertion (ARCH50-001 line 2788)."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "full",
+      "note": "Read lines 1-1089. Verified TESTA50-001 TempHome Drop guard (lines 106-133) declared before ServiceGuard, zero free_port() usage (TESTA36-03), and 5s busy_timeout + error-checked origin pinning (TESTA38-001 lines 451-472)."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "full",
+      "note": "Read lines 1-1234. Verified TESTA50-001 TempHome Drop guard (lines 112-139) declared before ServiceGuard, zero free_port() usage (TESTA36-03), 5s busy_timeout + error-checked origin pinning (TESTA38-001 lines 716-737), and log/backup redaction assertions."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "full",
+      "note": "Read lines 1-1889. Verified TESTA50-001 TempHome Drop guard (lines 163-190) declared before ServiceGuard, zero free_port() usage (TESTA36-03), 5s busy_timeout on origin pinning (TESTA38-001 lines 738-750), and full secret-leak sweeps across captured outputs and SQLite+WAL files."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read lines 1-577. Verified TESTA50-001 Drop for Node (lines 195-200) stopping ServiceGuard before agent::cleanup(&self.home) and tempfile::TempDir root_dir (line 423), plus verify_bundle count/parity/millisecond-timestamp checks (TESTA37-02 lines 346-419)."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read lines 1-851. Verified TempHome Drop stopping services before directory removal (lines 38-60) and TESTA36-02 / TESTA37-01 / TESTA38-002 deterministic kill-point recovery using SIGSTOP + ResumeOnDrop for Kill Point 1 (verified) and gated wrapper with && [ -e '{hit}' ] + KillChildOnDrop for Kill Point 2 (replaced) with post-kill phase assertions (lines 582-772)."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read lines 1-1641. Verified web_approvals_attachments_and_setup_security_surfaces (TESTA38-003), admin-route authorization tests, 5s busy_timeout on BEGIN IMMEDIATE race harnesses (lines 736-740, 795-799), and browser-session revocation coverage."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "full",
+      "note": "Read lines 1-1478. Verified TESTA50-001 TempHome Drop guard (lines 19-46) declared before ServiceGuard across daemon sync tests, private_tempdir() usage in Linux acceptance tests, and zero free_port() usage (TESTB37-003)."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "Read lines 1-1355. Verified zero free_port() usage (TESTA36-03), 5s busy_timeout on origin pinning and upload state queries (TESTA38-001 lines 710-733, TESTA40-001), and UploadLauncher immediate Drop guard + BrokenPipe handling + unconditional kill(-pgid, SIGKILL) (TESTA42-001)."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "Read lines 1-1390. Verified ARCH50-001 schema_version == 28 checks (lines 451, 515, 1084, 1171) and DROP INDEX channel_agent_names_by_agent (line 783; work_assignments_by_holder auto-dropped with DROP TABLE work_assignments at line 840) in forward migration test, plus backup_target_not_empty coverage (TESTA35-01)."
+    },
+    {
+      "module": "tests/purge_job.rs",
+      "depth": "full",
+      "note": "Read lines 1-517. Verified TESTA50-001 TempHome Drop guard (lines 94-122) declared before ServiceGuard and TestServer::pin_origin usage (TESTB37-003, TESTA38-001 line 342)."
+    },
+    {
+      "module": "tests/retention_policy.rs",
+      "depth": "full",
+      "note": "Read lines 1-805. Verified server retention policy grant/pause/revoke, fresh-sign-in/phrase checks, and open_db 5s busy_timeout usage."
+    },
+    {
+      "module": "web/src/**/*.test.*",
+      "depth": "full",
+      "note": "Read all 6 Vitest files in full: approvals.test.ts (33 lines), clipboard.test.ts (17 lines), session.test.ts (156 lines), threads.test.ts (85 lines), utils.test.ts (15 lines), and pages.test.tsx (1542 lines). Verified afterEach cleanup (history reset, vi.unstubAllGlobals, vi.restoreAllMocks), NaN/undefined query guard (lines 71-73), <Frame> bidi-stripping test, and contract-aligned Channels/Keys mocks (TESTA48-001, TESTA49-001 lines 1349-1542)."
+    },
+    {
+      "module": "scripts/verify.py",
+      "depth": "full",
+      "note": "Read lines 1-75. Verified TEST-01 fix: runs npm test -- --run, npm run build, and git diff --exit-code -- web/dist parity check (lines 13-36, 68)."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "partial",
+      "note": "Read lines 500-650 to verify PQ-074 (fixed pending review): hanging_up_does_not_start_more_slow_work_than_allowed (lines 607-637) now deterministically gates completion via an mpsc::channel drop instead of wall-clock timing."
+    },
+    {
+      "module": "review-context/{findings,evidence,baseline,coverage}.md",
+      "depth": "full",
+      "note": "Read complete findings history (Cycles 1-50), verification evidence, baseline, and coverage ledger to cross-check all fixed-pending-review items in scope."
+    },
+    {
+      "module": "review-context/changes.diff",
+      "depth": "skimmed",
+      "note": "Inspected top diff headers/config/CI changes (lines 1-800); verified all test code changes directly in the full source files."
+    }
+  ],
+  "checks_run": [
+    "Static line-by-line code review of all 16 tests/server*.rs integration suites (20,275 lines).",
+    "Static line-by-line code review of all 5 tests/exit_*.rs exit drills (5,640 lines).",
+    "Static line-by-line code review of all 6 standalone suites: tests/web.rs, tests/sync.rs, tests/operational_drills.rs, tests/backup.rs, tests/purge_job.rs, tests/retention_policy.rs (7,186 lines).",
+    "Static line-by-line code review of all 9 tests/support/*.rs helper modules (1,672 lines).",
+    "Static line-by-line code review of all 6 Vitest files under web/src/**/*.test.* (1,848 lines) plus web/package.json, web/vite.config.ts, Cargo.toml, and scripts/verify.py.",
+    "Direct source-code verification of all fixed-pending-review findings in scope from review-context/findings.md (TESTA50-001, ARCH50-001 test parity, ARCH50-003 test coverage, TESTA36-02, TESTA36-03, TESTB37-003, TESTA38-001, TEST-01, PQ-074)."
+  ],
+  "limitations": [
+    "Strictly read-only audit environment with no shell execution, builds, cargo test, vitest, or network access; runtime pass/fail, timing sensitivity under CI load, and macOS/Windows execution could not be empirically executed and rely on static trace plus review-context/evidence.md.",
+    "Directory listing tool was unavailable; file discovery in tests/ and web/src/ was cross-checked against review-context/evidence.md (e.g., 90/90 Vitest tests across 6 files) and Cargo.toml/tests/support/mod.rs."
+  ],
+  "release_blockers": []
+}

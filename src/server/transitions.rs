@@ -1371,9 +1371,17 @@ fn commit_transfer(
         let updated = transaction
             .execute(
                 "UPDATE work_assignments
-                 SET holder_agent_id = ?1, revision = revision + 1, updated_at = ?2
-                 WHERE channel_id = ?3 AND work_id = ?4 AND revision = ?5",
-                params![target, now_text, channel_id, work_id, expected],
+                 SET holder_agent_id = ?1, revision = revision + 1,
+                     reconcile_required = ?2, updated_at = ?3
+                 WHERE channel_id = ?4 AND work_id = ?5 AND revision = ?6",
+                params![
+                    target,
+                    i64::from(reconcile_required),
+                    now_text,
+                    channel_id,
+                    work_id,
+                    expected
+                ],
             )
             .map_err(|_| AuthError::Internal)?;
         if updated != 1 {
@@ -2581,9 +2589,17 @@ fn commit_leave(
             let updated = transaction
                 .execute(
                     "UPDATE work_assignments
-                     SET holder_agent_id = ?1, revision = revision + 1, updated_at = ?2
-                     WHERE channel_id = ?3 AND work_id = ?4 AND revision = ?5",
-                    params![target, now_text, channel_id, work_id, expected],
+                     SET holder_agent_id = ?1, revision = revision + 1,
+                         reconcile_required = ?2, updated_at = ?3
+                     WHERE channel_id = ?4 AND work_id = ?5 AND revision = ?6",
+                    params![
+                        target,
+                        i64::from(reconcile_required),
+                        now_text,
+                        channel_id,
+                        work_id,
+                        expected
+                    ],
                 )
                 .map_err(|_| AuthError::Internal)?;
             if updated != 1 {
@@ -4091,30 +4107,26 @@ pub fn override_proposal(
 /// The bounded read additions for `GET .../coordination`. Returns the pending
 /// proposals, active duties, per-work `reconcile_required` and proposal
 /// permissions without any reason, handover body or free text.
-/// The latest synthetic or committed `work_transferred` event for one work item
-/// decides whether the successor must reconcile before acting (S6-R8). The
-/// lookup is exact per work item and bounded by the caller's assignment page,
-/// so an old transfer is never hidden by a fixed event window.
+/// Whether the successor must reconcile before acting on one work item
+/// (S6-R8), read in O(1) directly from `work_assignments.reconcile_required`
+/// without scanning append-only `work_transferred` event payloads (ARCH51-002).
+const RECONCILE_REQUIRED_SQL: &str = "SELECT reconcile_required FROM work_assignments
+     WHERE channel_id = ?1 AND work_id = ?2";
+
 pub(crate) fn reconcile_required_for_work(
     connection: &Connection,
     channel_id: &str,
     work_id: &str,
 ) -> Result<bool, AuthError> {
-    let payload: Option<String> = connection
+    let required: Option<i64> = connection
         .query_row(
-            "SELECT payload FROM events
-             WHERE channel_id = ?1 AND kind = 'work_transferred'
-               AND payload LIKE '%\"' || ?2 || '\"%'
-             ORDER BY seq DESC LIMIT 1",
+            RECONCILE_REQUIRED_SQL,
             params![channel_id, work_id],
             |row| row.get(0),
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    Ok(payload
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|payload| payload.get("reconcile_required").and_then(Value::as_bool))
-        .unwrap_or(false))
+    Ok(required == Some(1))
 }
 
 /// How long the coordination view lists a proposal after it ran out.
@@ -6399,9 +6411,12 @@ mod tests {
         )
         .expect("proposal");
         // A synthetic F-036 transfer event marks the work for reconciliation.
-        // A transfer always advances the revision.
+        // A transfer always advances the revision and persists reconcile_required.
         connection
-            .execute("UPDATE work_assignments SET revision = 2", [])
+            .execute(
+                "UPDATE work_assignments SET revision = 2, reconcile_required = 1",
+                [],
+            )
             .expect("revision");
         let event_connection = connection.transaction().expect("transaction");
         append_in_transaction(
@@ -6709,9 +6724,16 @@ mod tests {
             )
             .expect("transfer event");
         }
-        transaction
-            .execute("UPDATE work_assignments SET revision = 2", [])
-            .expect("revision");
+        for (id, reconcile) in &works {
+            transaction
+                .execute(
+                    "UPDATE work_assignments
+                     SET revision = 2, reconcile_required = ?1
+                     WHERE channel_id = ?2 AND work_id = ?3",
+                    params![i64::from(*reconcile), &fixture.channel_id, id],
+                )
+                .expect("revision");
+        }
         transaction.commit().expect("commit");
         duty(&mut connection, &fixture, &fixture.member_agent);
         let leave = preview_input(&fixture, ACTION_LEAVE, None, vec![], vec![], false, None);
@@ -7115,5 +7137,133 @@ mod tests {
         assert_eq!(preview_out.impact.work_count, 1);
         assert_eq!(preview_out.will_be_unassigned, Some(vec![work_id]));
         drop(write_lock);
+    }
+
+    #[test]
+    fn cycle51_reconcile_required_column_backfill_and_o1_lookup() {
+        // ARCH51-002:
+        // 1. reconcile_required_for_work reads work_assignments by PK in O(1)
+        //    with zero events table scans and zero LIKE matching.
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let work_reconcile = question(&mut connection, &fixture, Some(&fixture.member_agent));
+        let work_clean = question(&mut connection, &fixture, Some(&fixture.member_agent));
+
+        let plan: String = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {RECONCILE_REQUIRED_SQL}"))
+            .unwrap()
+            .query_map(params![&fixture.channel_id, &work_reconcile], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains(
+                "SEARCH work_assignments USING INDEX sqlite_autoindex_work_assignments_1"
+            ),
+            "reconcile_required_for_work must probe work_assignments PK: {plan}"
+        );
+        assert!(!plan.contains("events"), "must not touch events: {plan}");
+
+        // 2. Migration 029 backfills reconcile_required accurately from latest
+        //    work_transferred events on a schema-28 database (including
+        //    override-then-handover clearing reconcile_required back to 0).
+        {
+            let tx = connection.transaction().unwrap();
+            // Work A: transferred with reconcile_required = true (latest)
+            append_in_transaction(
+                &tx,
+                &fixture.channel_id,
+                events::WORK_TRANSFERRED,
+                &json!({
+                    "to_agent_id": fixture.member_agent,
+                    "items": [{"kind": ITEM_WORK, "id": work_reconcile, "revision": 2}],
+                    "reconcile_required": true,
+                })
+                .to_string(),
+                None,
+                "2026-01-01T00:01:00Z",
+            )
+            .unwrap();
+            // Work B: first transferred with reconcile_required = true, then
+            // transferred again with reconcile_required = false (latest wins).
+            append_in_transaction(
+                &tx,
+                &fixture.channel_id,
+                events::WORK_TRANSFERRED,
+                &json!({
+                    "to_agent_id": fixture.member_agent,
+                    "items": [{"kind": ITEM_WORK, "id": work_clean, "revision": 2}],
+                    "reconcile_required": true,
+                })
+                .to_string(),
+                None,
+                "2026-01-01T00:02:00Z",
+            )
+            .unwrap();
+            append_in_transaction(
+                &tx,
+                &fixture.channel_id,
+                events::WORK_TRANSFERRED,
+                &json!({
+                    "to_agent_id": fixture.member_agent,
+                    "items": [{"kind": ITEM_WORK, "id": work_clean, "revision": 3}],
+                    "reconcile_required": false,
+                })
+                .to_string(),
+                None,
+                "2026-01-01T00:03:00Z",
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE work_assignments SET revision = 2 WHERE work_id = ?1",
+                params![&work_reconcile],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE work_assignments SET revision = 3 WHERE work_id = ?1",
+                params![&work_clean],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        // Rewind to schema 28 and re-run migrate() to test 029 backfill directly.
+        connection
+            .execute_batch(
+                "ALTER TABLE work_assignments DROP COLUMN reconcile_required;
+                 PRAGMA user_version = 28;",
+            )
+            .expect("rewind to schema 28");
+        crate::server::migrate::run(&mut connection).expect("migrate 28 -> 29");
+        assert_eq!(
+            reconcile_required_for_work(&connection, &fixture.channel_id, &work_reconcile),
+            Ok(true),
+            "migration 029 must backfill reconcile_required = 1 when latest transfer requires it"
+        );
+        assert_eq!(
+            reconcile_required_for_work(&connection, &fixture.channel_id, &work_clean),
+            Ok(false),
+            "migration 029 must leave reconcile_required = 0 when latest transfer cleared it"
+        );
+
+        // 3. coordination_view reflects persisted reconcile_required directly.
+        let view = crate::server::coordination::coordination_view(
+            &connection,
+            &fixture.member,
+            &fixture.channel_id,
+            FixedClock::at(T0 + 40).now(),
+        )
+        .expect("coordination view");
+        let assignments = view["assignments"].as_array().unwrap();
+        let flag_for = |id: &str| {
+            assignments
+                .iter()
+                .find(|a| a["work_id"].as_str() == Some(id))
+                .and_then(|a| a["reconcile_required"].as_bool())
+        };
+        assert_eq!(flag_for(&work_reconcile), Some(true));
+        assert_eq!(flag_for(&work_clean), Some(false));
     }
 }

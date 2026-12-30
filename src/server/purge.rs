@@ -1883,8 +1883,17 @@ fn verify(
         .unwrap_or_else(|| job.created_at.clone());
     // Write the tombstone and purge_complete audit row once before chunked
     // `message_retirements` cleanup so deletion-export continuity holds across
-    // every bounded `DELETE_BATCH` step (ARCH42-002).
-    if existing_audit_id.is_none() {
+    // every bounded `DELETE_BATCH` step (ARCH42-002). If an authoritative
+    // tombstone already exists (e.g. from deletion-log reconciliation), do not
+    // overwrite it or append a duplicate `purge_complete` audit row (3SM51-001).
+    let existing_tombstone: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM channel_tombstones WHERE channel_id = ?1)",
+            params![&job.channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if existing_audit_id.is_none() && !existing_tombstone {
         let audit_id = Uuid::new_v4().to_string();
         transaction
             .execute(
@@ -1967,6 +1976,53 @@ pub fn step(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     let job = load_job(&transaction, job_id)?;
+    // Defense-in-depth (3SM51-001): if an authoritative tombstone already
+    // exists for this channel (e.g. reconciled from a deletion log after
+    // restoring a backup captured mid-purge) and this job did not create it in
+    // chunked `verifying`, settle the stale job immediately without overwriting
+    // `channel_tombstones`, inserting a duplicate audit row, or stalling on
+    // `legal_hold`.
+    if job.phase != "completed"
+        && checkpoint(&job.checkpoint_json)
+            .get("tombstone_audit_id")
+            .is_none()
+        && let Some(purged_at) = transaction
+            .query_row(
+                "SELECT purged_at FROM channel_tombstones WHERE channel_id = ?1",
+                params![&job.channel_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| AuthError::Internal)?
+    {
+        let reconciled_report = json!({
+            "live_rows": 0,
+            "staged_bytes": 0,
+            "payload_files": 0,
+            "open_file_handles": 0,
+            "snapshots": "unknown",
+            "off_host_backups": "unknown",
+            "reconciled": true,
+        })
+        .to_string();
+        transaction
+            .execute(
+                "UPDATE purge_jobs
+                 SET phase = 'completed', outcome = 'removed', error_class = NULL,
+                     report_json = ?2, completed_at = ?3, updated_at = ?3,
+                     checkpoint_json = ?4
+                 WHERE job_id = ?1",
+                params![
+                    job_id,
+                    reconciled_report,
+                    purged_at,
+                    json!({"phase": "completed", "reconciled": true}).to_string()
+                ],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(PurgeStepAction::Completed);
+    }
     // From `rescanning` on nothing is left that a hold could keep.
     let doing = match job.phase.as_str() {
         "failed" => checkpoint_phase(&job.checkpoint_json).unwrap_or_default(),
@@ -2447,6 +2503,38 @@ fn reconcile_channel_purge(
                 purge_requested_at,
                 purged_at,
                 audit_ref
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    // Settle any pre-backup non-completed `purge_jobs` rows for this channel so
+    // `purge::worker` does not resume them after restore and overwrite the
+    // authoritative tombstone or stall under `legal_hold` (3SM51-001).
+    let reconciled_report = json!({
+        "live_rows": 0,
+        "staged_bytes": 0,
+        "payload_files": 0,
+        "open_file_handles": 0,
+        "snapshots": "unknown",
+        "off_host_backups": "unknown",
+        "reconciled": true,
+    })
+    .to_string();
+    transaction
+        .execute(
+            "UPDATE purge_jobs
+             SET phase = 'completed',
+                 outcome = 'removed',
+                 error_class = NULL,
+                 report_json = ?2,
+                 completed_at = ?3,
+                 updated_at = ?3,
+                 checkpoint_json = ?4
+             WHERE channel_id = ?1 AND phase <> 'completed'",
+            params![
+                channel_id,
+                reconciled_report,
+                purged_at,
+                json!({"phase": "completed", "reconciled": true}).to_string()
             ],
         )
         .map_err(|_| AuthError::Internal)?;
@@ -6503,5 +6591,171 @@ mod scan_tests {
         assert_eq!(count_rows(&connection, "channels", &channel_id), 0);
         assert_eq!(count_rows(&connection, "channel_lifecycle", &channel_id), 0);
         assert_eq!(count_rows(&connection, "trim_jobs", &channel_id), 0);
+    }
+
+    #[test]
+    fn cycle51_reconcile_channel_purge_settles_pre_backup_purge_jobs() {
+        // 3SM51-001: restoring a backup taken while a purge job was draining or
+        // in-flight and reconciling the authoritative ChannelPurge deletion
+        // record must settle pre-backup non-completed purge_jobs so
+        // purge::worker never overwrites the restored tombstone's purged_at or
+        // audit_ref, never inserts a duplicate purge_complete audit row, and
+        // never stalls under legal_hold = true.
+        let mut connection = migrated_connection();
+        let data = tempfile::tempdir().expect("tempdir");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_775_000_000);
+        let archived_at = "2026-01-01T00:00:00Z";
+        let purge_requested_at = "2026-01-02T00:00:00Z";
+        let orig_purged_at = "2026-01-03T00:00:00Z";
+        let orig_audit_ref = Uuid::new_v4().to_string();
+        let org_id = Uuid::new_v4().to_string();
+        let admin_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO organisations(org_id, name, created_at) VALUES (?1, 'Acme', ?2)",
+                params![&org_id, archived_at],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', ?1, ?2, ?2)",
+                params![&admin_id, archived_at],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO org_memberships
+                 (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES (?1, ?2, 'admin', 'human', 'active', ?3, ?3)",
+                params![&org_id, &admin_id, archived_at],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channels(channel_id, org_id, name, state, head_seq, generation, created_at)
+                 VALUES (?1, ?2, 'pilot', 'archived', 1, 1, ?3)",
+                params![&channel_id, &org_id, archived_at],
+            )
+            .unwrap();
+
+        // Seed two non-completed pre-backup purge_jobs (draining and failed).
+        let draining_job = Uuid::new_v4().to_string();
+        let failed_job = Uuid::new_v4().to_string();
+        for (job_id, phase, ckpt) in [
+            (&draining_job, "draining", r#"{"phase":"draining"}"#),
+            (&failed_job, "failed", r#"{"phase":"rescanning"}"#),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO purge_jobs
+                     (job_id, channel_id, org_id, actor_account_id, generation,
+                      phase, checkpoint_json, report_json, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, '{}', ?7, ?7)",
+                    params![
+                        job_id,
+                        &channel_id,
+                        &org_id,
+                        &admin_id,
+                        phase,
+                        ckpt,
+                        purge_requested_at
+                    ],
+                )
+                .unwrap();
+        }
+
+        let record = crate::backup::DeletionRecord::ChannelPurge {
+            channel_id: channel_id.clone(),
+            org_id: org_id.clone(),
+            generation: 1,
+            archived_at: Some(archived_at.to_owned()),
+            purge_requested_at: purge_requested_at.to_owned(),
+            purged_at: orig_purged_at.to_owned(),
+            outcome: "removed".to_owned(),
+            audit_ref: orig_audit_ref.clone(),
+        };
+        reconcile_deletion(&mut connection, data.path(), &record).expect("reconcile channel purge");
+
+        // 1. Both pre-backup purge_jobs are settled; pending_jobs_on is empty.
+        assert!(
+            pending_jobs_on(&connection, true).unwrap().is_empty(),
+            "reconcile_channel_purge must leave zero non-completed purge_jobs"
+        );
+        let (purged_at, audit_ref): (String, String) = connection
+            .query_row(
+                "SELECT purged_at, audit_ref FROM channel_tombstones WHERE channel_id = ?1",
+                params![&channel_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(purged_at, orig_purged_at);
+        assert_eq!(audit_ref, orig_audit_ref);
+        let admin_ctx = crate::server::context::AuthContext {
+            org: crate::server::context::OrgContext {
+                org_id: org_id.clone(),
+                name: "Acme".to_owned(),
+                role: crate::server::context::OrgRole::Admin,
+                kind: crate::server::context::OrgKind::Human,
+            },
+            account_id: admin_id.clone(),
+            device_id: Uuid::new_v4().to_string(),
+            credential_id: Uuid::new_v4().to_string(),
+            token_hash: None,
+            expires_at: "2099-01-01T00:00:00Z".to_owned(),
+        };
+        let status = crate::server::lifecycle::status(&connection, &admin_ctx, &channel_id)
+            .expect("purged lifecycle status");
+        assert_eq!(status.phase, "purged");
+        assert_eq!(
+            status
+                .purge_job
+                .as_ref()
+                .and_then(|j| j["outcome"].as_str()),
+            Some("removed")
+        );
+
+        // 2. Defense-in-depth in purge::step under both legal_hold = true and
+        //    legal_hold = false: an unfinished purge_jobs row for an already-
+        //    tombstoned channel completes cleanly without overwriting the
+        //    tombstone or appending a duplicate purge_complete audit row.
+        for legal_hold in [true, false] {
+            let stale_job = Uuid::new_v4().to_string();
+            connection
+                .execute(
+                    "INSERT INTO purge_jobs
+                     (job_id, channel_id, org_id, actor_account_id, generation,
+                      phase, checkpoint_json, report_json, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'draining', '{\"phase\":\"draining\"}', '{}', ?5, ?5)",
+                    params![&stale_job, &channel_id, &org_id, &admin_id, purge_requested_at],
+                )
+                .unwrap();
+            let action = step(&mut connection, &stale_job, now, legal_hold)
+                .expect("step on tombstoned channel");
+            assert_eq!(
+                action,
+                PurgeStepAction::Completed,
+                "stale job for tombstoned channel must complete immediately (legal_hold={legal_hold})"
+            );
+            let (after_purged_at, after_audit_ref): (String, String) = connection
+                .query_row(
+                    "SELECT purged_at, audit_ref FROM channel_tombstones WHERE channel_id = ?1",
+                    params![&channel_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(after_purged_at, orig_purged_at);
+            assert_eq!(after_audit_ref, orig_audit_ref);
+            let dup_audits: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM lifecycle_audit
+                     WHERE channel_id = ?1 AND action = 'purge_complete'",
+                    params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(dup_audits, 0, "must not fabricate purge_complete audit row");
+        }
     }
 }

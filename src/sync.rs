@@ -1382,18 +1382,20 @@ pub fn apply_retirements(
         .collect();
     let now = now_text();
     let transaction = connection.transaction().map_err(|_| journal_error())?;
-    let detached: Option<bool> = transaction
+    let detached_or_purged: Option<bool> = transaction
         .query_row(
-            "SELECT detached_at IS NOT NULL FROM channels WHERE channel_id = ?1",
+            "SELECT detached_at IS NOT NULL OR observed_state = 'purged'
+             FROM channels WHERE channel_id = ?1",
             params![channel_id],
             |row| row.get(0),
         )
         .optional()
         .map_err(|_| journal_error())?;
-    match detached {
+    match detached_or_purged {
         None => return Err(journal_error()),
-        // A detach may have committed while the retirement feed was in flight
-        // (LC41B-001). Apply nothing to the detached channel.
+        // A detach or confirmed purge may have committed while the retirement
+        // feed was in flight (LC41B-001, LC51D-002). Apply nothing to the
+        // detached or purged channel so preserved local history/cache stay intact.
         Some(true) => return Ok(RetirementResult::default()),
         Some(false) => {}
     }
@@ -1986,6 +1988,34 @@ fn snapshot_regression(
     Ok(None)
 }
 
+/// Whether a snapshot page claims more pages remain without advancing past
+/// this device's current cursor (and is not a server/generation regression).
+/// Rejecting it before writing prevents a faulty server or intermediary from
+/// driving an infinite zero-backoff fetch and SQLite write loop (SC51-002).
+pub fn snapshot_non_advancing(
+    connection: &Connection,
+    channel_id: &str,
+    device_id: &str,
+    page: &SnapshotPage,
+) -> Result<bool, ErrorBody> {
+    if !page.has_more {
+        return Ok(false);
+    }
+    let current_last_seq = cursor(connection, channel_id, device_id)?
+        .map_or_else(|| page.visible_from_seq.saturating_sub(1), |c| c.last_seq);
+    if page.next_after_seq > current_last_seq {
+        return Ok(false);
+    }
+    Ok(snapshot_regression(
+        connection,
+        channel_id,
+        current_last_seq,
+        page.snapshot_head,
+        page.generation,
+    )?
+    .is_none())
+}
+
 /// One page in one transaction. The cursor moves only after every event and
 /// message row is inserted, and never past a gap.
 #[cfg(test)]
@@ -2367,7 +2397,9 @@ pub fn ingest_snapshot(
         return Ok(result);
     }
     let transaction = connection.transaction().map_err(|_| journal_error())?;
-    if bindings::channel_detached(&transaction, channel_id)? {
+    if bindings::channel_detached(&transaction, channel_id)?
+        || bindings::channel_purged(&transaction, channel_id)?
+    {
         return Ok(SnapshotResult::Detached);
     }
     let previous_own = own_agents(&transaction, channel_id)?;
@@ -7131,5 +7163,135 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cycle51_apply_retirements_skips_purged_and_snapshot_non_advancing_detected() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let msg_id = Uuid::new_v4().to_string();
+        let sender_id: String = journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE channel_id = ?1 AND origin = 'remote_self'",
+                params![&channel_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, 'question', 0, 'kept subject', 'kept body', '2026-01-01T00:00:00Z')",
+                params![&channel_id, &msg_id, &sender_id],
+            )
+            .unwrap();
+
+        // 1. SC51-002: snapshot_non_advancing rejects has_more with next_after_seq <= last_seq
+        //    while allowing advancing pages, final pages, and regressions.
+        ensure_cursor(journal.connection(), &channel_id, DEVICE, 1).unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE sync_cursors SET last_seq = 5, state = 'snapshot', snapshot_head = 10
+                 WHERE channel_id = ?1 AND device_id = ?2",
+                params![&channel_id, DEVICE],
+            )
+            .unwrap();
+        let page = |next_after_seq: i64, has_more: bool, snapshot_head: i64, generation: i64| {
+            SnapshotPage {
+                channel_id: channel_id.clone(),
+                phase: "open".to_owned(),
+                generation,
+                snapshot_head,
+                visible_from_seq: 1,
+                messages: Vec::new(),
+                next_after_seq,
+                has_more,
+                retention_revision: 0,
+                own_agents: None,
+            }
+        };
+        assert!(
+            snapshot_non_advancing(
+                journal.connection(),
+                &channel_id,
+                DEVICE,
+                &page(5, true, 10, 1)
+            )
+            .unwrap(),
+            "has_more=true with next_after_seq == last_seq must be rejected"
+        );
+        assert!(
+            snapshot_non_advancing(
+                journal.connection(),
+                &channel_id,
+                DEVICE,
+                &page(3, true, 10, 1)
+            )
+            .unwrap(),
+            "has_more=true with next_after_seq < last_seq must be rejected"
+        );
+        assert!(
+            !snapshot_non_advancing(
+                journal.connection(),
+                &channel_id,
+                DEVICE,
+                &page(6, true, 10, 1)
+            )
+            .unwrap(),
+            "advancing snapshot page must be accepted"
+        );
+        assert!(
+            !snapshot_non_advancing(
+                journal.connection(),
+                &channel_id,
+                DEVICE,
+                &page(5, false, 10, 1)
+            )
+            .unwrap(),
+            "final page (has_more=false) must be accepted"
+        );
+        assert!(
+            !snapshot_non_advancing(
+                journal.connection(),
+                &channel_id,
+                DEVICE,
+                &page(2, true, 3, 1)
+            )
+            .unwrap(),
+            "head regression must still be routed to SnapshotResult::Regression"
+        );
+
+        // 2. LC51D-002: apply_retirements must not evict preserved content on a purged channel.
+        bindings::apply_purged(journal.connection_mut(), &channel_id, 1).unwrap();
+        let feed = RetirementFeed {
+            channel_id: channel_id.clone(),
+            retention_revision: 2,
+            complete_through_revision: 2,
+            next_after_revision: 2,
+            next_after_message_id: None,
+            has_more: false,
+            records: vec![RetirementRecord {
+                thread_id: msg_id.clone(),
+                message_id: msg_id.clone(),
+                retired_at: "2026-01-02T00:00:00Z".to_owned(),
+            }],
+        };
+        let applied = apply_retirements(journal.connection_mut(), &channel_id, &feed).unwrap();
+        assert_eq!(applied.messages, 0);
+        let (subject, body, evicted): (String, String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT subject, body, evicted_at FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                params![&channel_id, &msg_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(subject, "kept subject");
+        assert_eq!(body, "kept body");
+        assert!(evicted.is_none());
     }
 }

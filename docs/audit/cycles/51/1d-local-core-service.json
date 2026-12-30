@@ -1,0 +1,116 @@
+{
+  "summary": "Audited Postquay local core service implementation in src/service.rs (lines 13914-25228, plus called paths across src/service.rs, src/sync.rs, src/messages.rs, src/bindings.rs, src/profiles.rs, src/workers.rs, src/retention.rs, src/claims.rs, src/attachments.rs, src/legacy/adapter.rs, and src/client/http.rs) at snapshot commit e1d3acd. Verified all Cycle 50 fixed-pending-review fixes in this area: LC50C-001, SC50-001, and SC50-002/LC50D-002 are complete and sound; LC50D-001 is sound on the resolve_deferred happy path but incomplete in give_up (timeout/capacity drop) and has a parallel epoch-fencing omission on confirmed channel purge in apply_tombstone. Found 2 confirmed defects (1 P2, 1 P3): LC51D-002 (P2) where apply_tombstone confirmed-purge (outcome == \"removed\") omits sync_runtime.bump_epoch(channel_id) while apply_retirements_page/sync::apply_retirements/apply_events_page/apply_snapshot_page check only channel_detached and not channel_purged, allowing concurrent in-flight Retirements and Sync jobs to evict preserved local history/cache files (violating S7-R7), overwrite purged sync_cursors, and re-enqueue the purged channel; and LC51D-001 (P3) where give_up unconditionally reschedules retries and re-inserts purge_due/retirement_due/more without checking epoch == sync_runtime.epoch(channel_id) (plus DeferredKind::Sync calling retry_fetch on apply_worker_status_guarded error before its epoch check).",
+  "findings": [
+    {
+      "id": "LC51D-002",
+      "title": "apply_tombstone confirmed-purge omits bump_epoch, letting concurrent in-flight Retirements and Sync jobs mutate purged history, cache files, and sync_cursors",
+      "category": "reliability-and-recovery",
+      "location": "src/service.rs:22800-22813 (apply_tombstone), src/service.rs:22699-22755 (apply_retirements_page), src/service.rs:22886-23045 (apply_events_page), src/service.rs:23077-23196 (apply_snapshot_page), src/sync.rs:1390-1495 (apply_retirements)",
+      "evidence": "In src/service.rs:22797-22813, apply_tombstone (HTTP 200 with outcome == \"removed\") calls bindings::apply_purged(journal.connection_mut(), channel_id, generation)? (which sets channels.observed_state = 'purged', channels.last_error = 'channel_purged', sync_cursors.state = 'idle', sync_cursors.last_error = 'channel_purged', while leaving channels.detached_at = NULL per src/bindings.rs:967-989) and then clears runtime maps (clear_purge, clear_retirement, stop_follow_up, clear_gap, clear_refusal) without calling sync_runtime.bump_epoch(channel_id). By contrast, apply_tombstone 404 (src/service.rs:22866), stop_departed_channel (src/service.rs:23893), apply_regression (src/service.rs:22676), sync_repair (src/service.rs:9480), and SyncRuntime::reset_channel (src/sync.rs:745) all bump the channel epoch. Because epoch is unchanged: (1) an in-flight DeferredKind::Retirements passes epoch != sync_runtime.epoch(&channel_id) at src/service.rs:21034, passes bindings::channel_detached at src/service.rs:22699 and detached_at IS NOT NULL in src/sync.rs:1390-1402, and on HTTP 200 evicts locally preserved messages (UPDATE messages SET subject='', body='', evicted_at=..., eviction_reason='server_retirement'), deletes message_attachments, calls files.remove(path) on local cache files, updates retention_revision/retirement_applied_revision, and calls mark_retirement_applied + continue_with; on HTTP 404/5xx or WorkerOutcome::Failed it calls schedule_retirement_retry(channel_id, 30s) (src/service.rs:22750, 21077), re-inserting the purged channel into retirement_due. (2) An in-flight DeferredKind::Sync passes epoch != sync_runtime.epoch(&channel_id) at src/service.rs:21104 and passes bindings::channel_detached at src/service.rs:22886 and 23077 (only ingest_events_notifying/ingest_snapshot on HTTP 200 check bindings::channel_purged at src/sync.rs:1994 and 2354); on HTTP 404 it calls sync_runtime.require_purge_check(channel_id) and mark_sync_blocked(..., \"not_found\"), overwriting sync_cursors.state from 'idle' to 'blocked' and sync_cursors.last_error from 'channel_purged' to 'not_found'; on HTTP 409/410 it calls sync::require_snapshot, overwriting sync_cursors.state to 'snapshot' and last_error to NULL and re-inserting into more; on HTTP 5xx/429 or WorkerOutcome::Failed it overwrites sync_cursors via mark_sync_blocked and calls retry_fetch.",
+      "reproduction": "1. Start a running remote channel C at epoch 0 with cached messages/attachments and both a DeferredKind::Sync (or DeferredKind::Retirements) job and a DeferredKind::Tombstone probe in flight at epoch 0. 2. Deliver the Tombstone 200 response with outcome = \"removed\" to resolve_deferred; apply_tombstone commits bindings::apply_purged (setting observed_state = 'purged', last_error = 'channel_purged', sync_cursors.state = 'idle', sync_cursors.last_error = 'channel_purged', detached_at = NULL) and leaves sync_runtime.epoch(C) == 0. 3. Deliver the in-flight Retirements (epoch 0) 200 page with retirement records (or 404) or Sync (epoch 0) 404/410/503 page to resolve_deferred. 4. Observe that resolve_deferred does not discard the stale-epoch reply: Retirements 200 evicts preserved messages and removes cache files on the purged channel (or 404 re-adds C to retirement_due), and Sync 404/410/503 clobbers sync_cursors.state/last_error away from 'idle'/'channel_purged' and re-adds C to purge_due or more.",
+      "root_cause": "apply_tombstone's confirmed-purge branch (outcome == \"removed\") clears per-channel SyncRuntime queues without bumping sync_runtime.epochs[channel_id], and the downstream detached-channel defense-in-depth guards in apply_retirements_page, sync::apply_retirements, apply_events_page, and apply_snapshot_page check only detached_at IS NOT NULL (channel_detached) rather than also checking channel_purged.",
+      "impact": "Violates the S7-R7 purge contract that a confirmed purge stops all sync/retirement mutation and preserves local history and cache files until operator removal, and violates SyncRuntime::clear_purge/clear_retirement's invariant that a confirmed purge never re-enters sync, purge, or retirement queues. Concurrent in-flight Retirements 200 pages can destroy preserved message content and cache files on a purged channel, while concurrent in-flight Sync 404/409/410/5xx or Retirements 404 responses overwrite durable sync_cursors error diagnostics ('channel_purged') and re-populate purge_due/retirement_due/more.",
+      "recommendation": "Call sync_runtime.bump_epoch(channel_id) in apply_tombstone's confirmed-purge branch (src/service.rs:22806-22813) right alongside clear_purge/clear_retirement/stop_follow_up. As defense-in-depth matching ingest_events_notifying and ingest_snapshot, also check bindings::channel_purged alongside bindings::channel_detached in apply_retirements_page (src/service.rs:22699), sync::apply_retirements (src/sync.rs:1388-1402), apply_events_page (src/service.rs:22886), and apply_snapshot_page (src/service.rs:23077), returning early without mutating cursors, messages, attachments, or retry queues when purged.",
+      "tradeoffs": "Bumping the epoch and checking channel_purged adds one O(1) map increment on confirmed purge and one indexed primary-key lookup on channels in retirement/page application; zero schema or protocol changes and no impact on live non-purged channels.",
+      "verification": "Add a unit test in src/service.rs that submits/constructs in-flight epoch-0 Sync (404 and 410) and Retirements (200 with a retirement record and 404) replies, runs apply_tombstone with 200 outcome=\"removed\", then resolves both epoch-0 replies and asserts: (1) sync_runtime.epoch(channel_id) advanced, (2) both replies return \"discarded\", (3) preserved message body/subject and message_attachments remain intact, (4) sync_cursors.state stays 'idle' and last_error stays 'channel_purged', and (5) channel_id is absent from purge_due, retirement_due, retirement_applied, and more. Also add a direct unit test on sync::apply_retirements for a purged channel.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC51D-001",
+      "title": "Incomplete LC50D-001/LC41B-001 epoch fencing: give_up unconditionally reschedules stale-epoch Tombstone, Retirements, and Sync retries (and DeferredKind::Sync retries before its epoch check)",
+      "category": "resource-lifecycle-and-concurrency",
+      "location": "src/service.rs:1506-1531 (give_up), src/service.rs:21099-21112 (resolve_deferred DeferredKind::Sync)",
+      "evidence": "changes_the_server (src/service.rs:7196-7199) returns false for DeferredKind::Tombstone, DeferredKind::Retirements, and DeferredKind::Sync, so keep_for_a_late_result (src/service.rs:7212-7215) returns None on WORKER_RESULT_TIMEOUT and daemon_loop (src/service.rs:1076-1079) calls give_up(journal, sync_runtime, &entry.deferred) (also called on pending capacity overflow at src/service.rs:1405). In give_up (src/service.rs:1506-1531): (1) DeferredKind::Tombstone { channel_id, epoch, .. } calls finish_purge_probe(channel_id, *epoch) and then unconditionally executes schedule_purge_retry(channel_id, 30s) and purge_due.insert(channel_id.clone()) without checking if *epoch == sync_runtime.epoch(channel_id); (2) DeferredKind::Retirements { channel_id, epoch, .. } calls finish_retirement_fetch(channel_id, *epoch) and then unconditionally executes schedule_retirement_retry(channel_id, 30s) without checking if *epoch == sync_runtime.epoch(channel_id); (3) DeferredKind::Sync { channel_id, .. } ignores epoch completely and unconditionally executes finish(channel_id) and retry_fetch(channel_id) (unlike resolve_deferred at src/service.rs:21104-21112). Additionally, in resolve_deferred for DeferredKind::Sync (src/service.rs:21090-21104), when apply_worker_status_guarded returns Err, line 21099 calls sync_runtime.retry_fetch(&channel_id) before checking if epoch != sync_runtime.epoch(&channel_id) at line 21104.",
+      "reproduction": "1. Start a Retirements fetch (or Tombstone probe or Sync fetch) for channel C at epoch 0. 2. While it is stalled, trigger an epoch bump: e.g., apply_regression (src/service.rs:22676, bumping epoch to 1, clearing retirement_inflight, and starting an epoch-1 Retirements fetch that receives page 1 with has_more=true and sets retirement_retry_at[C] = now + 0s, or completes and sets retirement_applied); OR stop_departed_channel / apply_tombstone 404 (setting purge_held and bumping epoch to 1); OR channel_detach (reset_channel bumping epoch to 1 and clearing purge_due/retirement_due/more). 3. Let the stale epoch-0 entry hit WORKER_RESULT_TIMEOUT so daemon_loop invokes give_up. 4. Observe: for Retirements, give_up overwrites retirement_retry_at[C] with now + 30s (stalling the active epoch-1 multi-page retirement feed, sync ingest, and queue replay for 30s) and re-inserts C into retirement_due even if epoch-1 already finished or C was detached; for Tombstone after departure, give_up re-inserts C into purge_due and 30s later background_purge_checks (src/service.rs:23915) matches observed_state='membership_revoked' via sync::purge_target (src/sync.rs:3267-3274) and fires a spurious network probe on the revoked channel (or for a detached channel, background_purge_checks gets Ok(None) and sets purge_checked=true on the detached channel); for Sync after detach, give_up (or an apply_worker_status_guarded error at line 21099) re-inserts C into more and increments failed_fetches.",
+      "root_cause": "LC50D-001 added epoch parameters to finish_purge_probe/finish_retirement_fetch and updated give_up to pass *epoch, but omitted the matching `if *epoch == sync_runtime.epoch(channel_id)` guard around the subsequent retry-scheduling and due-set insertions in give_up (and around retry_fetch in DeferredKind::Sync's early error return).",
+      "impact": "A timed-out stale-epoch Retirements fetch stalls an active post-regression multi-page retirement feed (and therefore blocks channel sync ingest and queue replay) for 30 seconds or triggers redundant fetches after completion; a timed-out stale-epoch Tombstone probe triggers spurious probes against already-revoked channels, marks detached channels purge_checked, or delays a newer epoch's immediate probe by 30 seconds; a timed-out stale-epoch Sync fetch pollutes failed_fetches and re-queues detached/stopped channels in more.",
+      "recommendation": "In give_up (src/service.rs:1506-1531), gate rescheduling on `*epoch == sync_runtime.epoch(channel_id)`: for Tombstone, call finish_purge_probe(channel_id, *epoch) and only call schedule_purge_retry + purge_due.insert when `*epoch == sync_runtime.epoch(channel_id)`; for Retirements, call finish_retirement_fetch(channel_id, *epoch) and only call schedule_retirement_retry when `*epoch == sync_runtime.epoch(channel_id)`; for Sync, bind `epoch`, call finish(channel_id), and only call retry_fetch(channel_id) when `*epoch == sync_runtime.epoch(channel_id)` (and similarly guard `sync_runtime.retry_fetch(&channel_id)` at src/service.rs:21099 with `if epoch == sync_runtime.epoch(&channel_id)`).",
+      "tradeoffs": "Pure in-memory epoch comparison in give_up and resolve_deferred; preserves existing retry behavior for all current-epoch timeouts while eliminating stale-epoch interference.",
+      "verification": "Extend cycle50_uncertain_recovery_regression_epoch_logout_stream_and_revoked_agent_demotion in src/service.rs to call give_up directly with stale-epoch Tombstone, Retirements, and Sync DeferredRemote entries after apply_regression, stop_departed_channel, and reset_channel, asserting that purge_due, purge_retry_at, retirement_due, retirement_retry_at, more, and failed_fetches are untouched for stale epochs while current-epoch give_up still schedules retries as before.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Cycle 50 LC50C-001 fix cleanly upgrades SyncRuntime::pending_uncertain to a HashMap<String, PendingUncertain> carrying (profile_id, revocation_epoch, mark_uncertain) and pairs it with messages::mark_unanswered_by_operation so transient SQLite failures during Publish/QueueReconcile recovery never lose state='uncertain', may_have_arrived=1, or post-revocation S4-R3 holds across concurrent re-login.",
+    "Cycle 50 SC50-001 and SC50-002/LC50D-002 fixes are complete and consistent across happy-path logout, idempotent logout retry, pending_logout drain, non-consented Publish refusals, and held Resubmit refusals, atomically demoting memberships.origin via messages::record_membership_revoked and resetting stream telemetry to Polling/0.",
+    "Monotonic auth-state ranking (logged_out > revoked > reauth_required > locked) and durable in-memory PendingLogout / pending_stream_auth barriers consistently protect against transient SQLite/keychain failures across resolve_deferred, drain_worker_events, reopen_profile, StoreCheck, profile_sendable, and all background worker spawners.",
+    "Local retention scheduling (run_local_policy_due_at) safely enforces import_in_progress, channel_purged, channel_detached, history_membership_revoked, only_copy_here, and local_only_history (excluding unpublished legacy share messages via messages_on_share), with bounded per-thread transactions and synchronous cache unlinking.",
+    "DeferredKind::HistoryRetrieve revalidates history_channel_refusal, channel_detached, and retention_revision >= local_retirement_applied_revision before rehydrating threads, preventing resurrected server-retired content."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:13914-25228 (assigned range: history_policy_command through end of production code before #[cfg(test)] mod tests)",
+      "depth": "full",
+      "note": "Read 100% line-by-line across all command handlers, resolve_deferred arms, StoreCheck/reopen_profile, auth-status/worker helpers, sync/tombstone/retirement/queue schedulers, background lease/effect/heartbeat helpers, attachment/upload/hydration/wait state machines, and Cycle 50 regression test (lines 47100-47742). Verified fixed-pending-review IDs: LC50C-001 (src/service.rs:7282-7288, 7345-7348, 7736-7765, 18648-18668, 18733-18740, 18946-18953, 19190-19197, 24395-24425), LC50D-001 (resolve_deferred + apply_regression verified at src/service.rs:20971-20975, 21029-21036, 22676, 23960-23965, 24049-24056; incomplete in give_up at 1506-1531 -> LC51D-001 and confirmed-purge omission in apply_tombstone at 22806-22813 -> LC51D-002), SC50-001 (src/service.rs:7546-7550, 15197-15201, 18480-18484, 18548-18553), SC50-002/LC50D-002 (src/service.rs:18967-18983, 19459-19483), plus earlier fixed-pending-review chains LC38C-01, LC38D-01, LC39C-01, LC39D-01, SC39-001, LC40-002, LC40B-001, LC40C-001, LC40C-004, LC40D-001, LC40D-003, SC40-001, SC40-002 (all confirmed intact in current code)."
+    },
+    {
+      "module": "src/service.rs:1-13913 (daemon_loop, give_up, settle_unanswered, drain_pending_*, channel_start/stop/detach/reattach, sync_repair, history_apply_command)",
+      "depth": "full",
+      "note": "Read end-to-end (excluding only Attendants helper lines 1600-1699) to trace all callers and callees of the assigned range, identifying LC51D-001 in give_up (lines 1506-1531) and verifying daemon_loop timeout/shutdown, refresh_being_sent, drain_pending_logout, drain_pending_stream_auth, and drain_pending_revoked_holds."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3900 (all production code of SyncRuntime, PendingUncertain/PendingLogout/PendingRevokedHold/PendingAccepted, epoch-keyed purge_inflight/retirement_inflight, reset_channel, apply_retirements, ingest_events_notifying, ingest_snapshot, rehydrate_thread, running_targets, follow_up_target, snapshot_targets_in_progress, purge_target, plan, status, repair). Verified LC50C-001 (lines 343-348, 419-424, 868-888), LC50D-001 (lines 477-492, 891-900, 991-1002), and confirmed apply_retirements lacks a channel_purged check (lines 1390-1402 -> LC51D-002)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1200-3900 (mark_state, mark_refused, mark_unanswered, waiting_upload, reconciliation_entries, waits_behind, operation_target, queue_entry, replay_fields, expire_queued_excluding, mark_unanswered_by_operation, doubt_operation, barrier_for, hold_draft, record_membership_revoked, hold_agent_drafts, hold_draft_archived, hold_channel_drafts, hold_older_generation, move_to_held, hold_profile_drafts_with_reason, resubmit_source, resubmit_commit, accept_held). Verified LC50C-001 (lines 2063-2120) and SC50-002/LC50D-002 (lines 2330-2342)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 800-2400 (reattach, channel_purged, apply_purged, set_observed_lifecycle, bind_resolved, validate_session_context, adopt_remote_channel, channel_list, roster, remote_session_target, running_remote_targets). Confirmed apply_purged leaves detached_at NULL and sets sync_cursors.state='idle', last_error='channel_purged' (lines 930-1010 -> LC51D-002)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 and 1700-6500 (WorkerRegistry, WorkerReply/sign_in, run_job, fetch_events, fetch_snapshot, fetch_tombstone, fetch_retirements, reconcile, publish_message, read_published, queue_pass, logout, held_reason, archived_refusal, status_rank)."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1600 (evaluate, local_preview_inner, HistoryPreviewStore, start_local_trim_triggered, local_policy_set, local_policy_status, local_policy_due, local_policy_record_run, local_policy_pause, apply_local_rows)."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 (ProfileRow, upsert_signed_in_replacing, set_observed_and_pause_channels, set_observed_and_reopen_channels, ProfileRuntime::restore, profile_values)."
+    },
+    {
+      "module": "src/claims.rs",
+      "depth": "full",
+      "note": "Read lines 1-600 (all production code: record_grant, find_lease, active_leases, set_state, end_lapsed, renew, record_effect, forget_effect, held_by_active_lease, drop_uncertain_effect, find_effect, set_effect_phase, resolve_effect, uncertain_effect, mark_interrupted_uncertain)."
+    },
+    {
+      "module": "src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Read lines 1-700 and 1600-2500 to verify share_in_use, messages_on_share, and local_only_history interaction with run_local_policy_due_at."
+    },
+    {
+      "module": "src/attachments.rs and src/client/http.rs",
+      "depth": "skimmed",
+      "note": "Read src/attachments.rs:1-400 and src/client/http.rs:1-600 to verify cache/quarantine helpers and proxy non-JSON error body normalization (from_a_proxy -> Value::Null)."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code-path audit of all functions and resolve_deferred arms in src/service.rs:13914-25228 against domain 1 (functional correctness & contracts), domain 2 (messaging integrity & durability / S4-R1..R3), domain 5 (reliability & recovery / S7-R6..R8, S8-R2..R11), and domain 9 (resource lifecycle & concurrency).",
+    "Direct line-by-line verification of all Cycle 50 fixed-pending-review findings in this area (LC50C-001, LC50D-001, SC50-001, SC50-002/LC50D-002) and earlier fixed-pending-review chains against snapshot e1d3acd.",
+    "Cross-module state-machine trace of channel-epoch fencing across SyncRuntime (src/sync.rs), daemon_loop/give_up/resolve_deferred/apply_tombstone/apply_retirements_page/apply_events_page/apply_snapshot_page/apply_regression (src/service.rs), and bindings::apply_purged (src/bindings.rs).",
+    "Cross-module verification of S4-R3 revocation/logout barriers, pending_uncertain/pending_revoked_holds/pending_accepted/pending_logout/pending_stream_auth recovery loops, and local retention policy scheduling (src/retention.rs, src/legacy/adapter.rs)."
+  ],
+  "limitations": [
+    "Strictly read-only static audit per Round 51 sandbox rules: no builds, cargo tests, runtime execution, network calls, or git commands were run.",
+    "Verification of test suites in tests/ and server-side implementations in src/server/ was outside this pass's assigned scope."
+  ],
+  "release_blockers": []
+}

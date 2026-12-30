@@ -522,6 +522,27 @@ pub fn abandoned_effect(now: &str) -> String {
 /// otherwise it covers that single message. It is the safety net for rows
 /// written before the lease-end rule or for a lease that ended without a
 /// promotion.
+fn promote_abandoned_effects_sql(whole_thread: bool) -> String {
+    if whole_thread {
+        format!(
+            "UPDATE claim_effects SET phase = 'uncertain', updated_at = ?1
+             WHERE channel_id = ?2
+               AND message_id IN (
+                   SELECT m.message_id FROM messages m INDEXED BY messages_by_thread
+                   WHERE m.channel_id = ?2 AND m.thread_id = ?3
+               )
+               AND {}",
+            abandoned_effect("?1")
+        )
+    } else {
+        format!(
+            "UPDATE claim_effects SET phase = 'uncertain', updated_at = ?1
+             WHERE channel_id = ?2 AND message_id = ?3 AND {}",
+            abandoned_effect("?1")
+        )
+    }
+}
+
 fn promote_abandoned_effects(
     connection: &Connection,
     channel_id: &str,
@@ -529,25 +550,13 @@ fn promote_abandoned_effects(
     whole_thread: bool,
     now_text: &str,
 ) -> Result<(), AuthError> {
+    // Split `whole_thread` so SQLite probes `messages_by_thread(channel_id,
+    // thread_id)` (or direct `message_id`) and `claim_effects` by `message_id`
+    // rather than scanning all channel-wide open effects (ARCH51-001).
     connection
         .execute(
-            &format!(
-                "UPDATE claim_effects SET phase = 'uncertain', updated_at = ?1
-                 WHERE channel_id = ?2 AND {}
-                   AND EXISTS (
-                       SELECT 1 FROM messages m
-                       WHERE m.channel_id = claim_effects.channel_id
-                         AND m.message_id = claim_effects.message_id
-                         AND (claim_effects.message_id = ?3 OR (?4 <> 0 AND m.thread_id = ?3))
-                   )",
-                abandoned_effect("?1")
-            ),
-            params![
-                now_text,
-                channel_id,
-                root_message_id,
-                i64::from(whole_thread)
-            ],
+            &promote_abandoned_effects_sql(whole_thread),
+            params![now_text, channel_id, root_message_id],
         )
         .map_err(|_| AuthError::Internal)?;
     Ok(())
@@ -573,6 +582,14 @@ pub fn promote_abandoned_effects_for_work(
 /// superseded holder can never commit a reply after the work moved. Fencing
 /// counters are untouched, so the next grant increments the durable number.
 /// Returns the superseded lease IDs in grant order.
+const SUPERSEDE_CLAIMS_FOR_WORK_SQL: &str =
+    "SELECT c.lease_id FROM messages m INDEXED BY messages_by_thread
+     CROSS JOIN claims c
+       ON c.channel_id = m.channel_id AND c.message_id = m.message_id
+     WHERE m.channel_id = ?1 AND m.thread_id = ?2
+       AND c.state = 'active'
+     ORDER BY c.granted_at, c.lease_id";
+
 pub fn supersede_claims_for_work(
     connection: &Connection,
     channel_id: &str,
@@ -581,14 +598,7 @@ pub fn supersede_claims_for_work(
 ) -> Result<Vec<String>, AuthError> {
     let leases: Vec<String> = {
         let mut statement = connection
-            .prepare(
-                "SELECT c.lease_id FROM claims c
-                 JOIN messages m
-                   ON m.channel_id = c.channel_id AND m.message_id = c.message_id
-                 WHERE c.channel_id = ?1 AND c.state = 'active'
-                   AND (c.message_id = ?2 OR m.thread_id = ?2)
-                 ORDER BY c.granted_at, c.lease_id",
-            )
+            .prepare(SUPERSEDE_CLAIMS_FOR_WORK_SQL)
             .map_err(|_| AuthError::Internal)?;
         statement
             .query_map(params![channel_id, work_id], |row| row.get(0))
@@ -727,6 +737,15 @@ pub fn unreconciled_effect_of_agent(
 /// live claim or has no claim row at all, and in both cases an external action
 /// may be in flight. The whole bundle is refused (F-036); the caller reports the
 /// effect ID and opaque reference, never the phase text or a body.
+const UNRECONCILED_EFFECT_FOR_WORK_SQL: &str =
+    "SELECT e.effect_id, e.effect_ref FROM messages m INDEXED BY messages_by_thread
+     CROSS JOIN claim_effects e
+       ON e.channel_id = m.channel_id AND e.message_id = m.message_id
+     WHERE m.channel_id = ?1 AND m.thread_id = ?2
+       AND ((e.phase = 'uncertain' AND e.resolution IS NULL)
+            OR e.phase IN ('intent','started'))
+     ORDER BY e.created_at, e.effect_id LIMIT 1";
+
 pub fn unreconciled_effect_for_work(
     connection: &Connection,
     channel_id: &str,
@@ -734,14 +753,7 @@ pub fn unreconciled_effect_for_work(
 ) -> Result<Option<(String, String)>, AuthError> {
     connection
         .query_row(
-            "SELECT e.effect_id, e.effect_ref FROM claim_effects e
-             JOIN messages m
-               ON m.channel_id = e.channel_id AND m.message_id = e.message_id
-             WHERE e.channel_id = ?1
-               AND (e.message_id = ?2 OR m.thread_id = ?2)
-               AND ((e.phase = 'uncertain' AND e.resolution IS NULL)
-                    OR e.phase IN ('intent','started'))
-             ORDER BY e.created_at, e.effect_id LIMIT 1",
+            UNRECONCILED_EFFECT_FOR_WORK_SQL,
             params![channel_id, work_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -3589,5 +3601,139 @@ mod tests {
         assert_eq!(refused.err(), Some(AuthError::ChannelNotOpen));
         let state = lease_state(&connection, &fixture.channel_id, &granted.lease_id);
         assert_eq!(state, "active");
+    }
+
+    #[test]
+    fn cycle51_work_claim_and_effect_queries_use_messages_by_thread() {
+        // ARCH51-001: supersede_claims_for_work, unreconciled_effect_for_work,
+        // and promote_abandoned_effects must drive from messages_by_thread (or
+        // direct message_id) and probe claims/claim_effects by (channel_id,
+        // message_id) rather than scanning all channel-wide active claims or
+        // open effects.
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let work_id = question(&mut connection, &fixture, Some("sam"));
+        let now_text = "2026-01-01T00:05:00Z";
+        let explain = |conn: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare explain");
+            stmt.query_map(params, |r| r.get::<_, String>(3))
+                .expect("explain rows")
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        let supersede_plan = explain(
+            &connection,
+            SUPERSEDE_CLAIMS_FOR_WORK_SQL,
+            &[&fixture.channel_id, &work_id],
+        );
+        assert!(
+            supersede_plan.contains("messages_by_thread"),
+            "supersede_claims_for_work must drive from messages_by_thread: {supersede_plan}"
+        );
+        assert!(
+            supersede_plan.contains("claims_one_active")
+                || supersede_plan.contains("claims_by_message"),
+            "supersede_claims_for_work must probe claims by (channel_id, message_id): {supersede_plan}"
+        );
+
+        let unreconciled_plan = explain(
+            &connection,
+            UNRECONCILED_EFFECT_FOR_WORK_SQL,
+            &[&fixture.channel_id, &work_id],
+        );
+        assert!(
+            unreconciled_plan.contains("messages_by_thread"),
+            "unreconciled_effect_for_work must drive from messages_by_thread: {unreconciled_plan}"
+        );
+        assert!(
+            unreconciled_plan.contains("claim_effects_by_message"),
+            "unreconciled_effect_for_work must probe claim_effects_by_message: {unreconciled_plan}"
+        );
+
+        let promote_thread_plan = explain(
+            &connection,
+            &promote_abandoned_effects_sql(true),
+            &[&now_text, &fixture.channel_id, &work_id],
+        );
+        assert!(
+            promote_thread_plan.contains("messages_by_thread"),
+            "promote_abandoned_effects(whole_thread=true) must use messages_by_thread: {promote_thread_plan}"
+        );
+        assert!(
+            promote_thread_plan.contains("message_id=?"),
+            "promote_abandoned_effects(whole_thread=true) must probe claim_effects by message_id: {promote_thread_plan}"
+        );
+
+        let promote_single_plan = explain(
+            &connection,
+            &promote_abandoned_effects_sql(false),
+            &[&now_text, &fixture.channel_id, &work_id],
+        );
+        assert!(
+            promote_single_plan.contains("message_id=?"),
+            "promote_abandoned_effects(whole_thread=false) must probe claim_effects by message_id: {promote_single_plan}"
+        );
+
+        // Functional check across two threads: superseding and promoting thread A
+        // touches both root/reply in thread A and leaves thread B untouched.
+        let other_work = question(&mut connection, &fixture, Some("sam"));
+        let lease_a = claim(
+            &mut connection,
+            &fixture.member,
+            &claim_input(&fixture, &work_id, &fixture.member_session.session_id),
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("claim A");
+        let lease_b = claim(
+            &mut connection,
+            &fixture.member,
+            &claim_input(&fixture, &other_work, &fixture.member_session.session_id),
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("claim B");
+        let effect_a = Uuid::new_v4().to_string();
+        record_phases(
+            &mut connection,
+            &fixture,
+            &lease_a,
+            &effect_a,
+            &[PHASE_INTENT],
+            T0 + 11,
+        );
+        let found = unreconciled_effect_for_work(&connection, &fixture.channel_id, &work_id)
+            .expect("unreconciled A");
+        assert_eq!(
+            found.as_ref().map(|(id, _)| id.as_str()),
+            Some(effect_a.as_str())
+        );
+        assert!(
+            unreconciled_effect_for_work(&connection, &fixture.channel_id, &other_work)
+                .expect("unreconciled B")
+                .is_none()
+        );
+        let superseded = supersede_claims_for_work(
+            &connection,
+            &fixture.channel_id,
+            &work_id,
+            &rfc3339_utc(FixedClock::at(T0 + 20).now()),
+        )
+        .expect("supersede A");
+        assert_eq!(superseded, vec![lease_a.lease_id.clone()]);
+        assert_eq!(
+            lease_state(&connection, &fixture.channel_id, &lease_a.lease_id),
+            "superseded"
+        );
+        assert_eq!(
+            lease_state(&connection, &fixture.channel_id, &lease_b.lease_id),
+            "active"
+        );
+        assert_eq!(
+            effect_state(&connection, &fixture.channel_id, &effect_a).0,
+            PHASE_UNCERTAIN
+        );
     }
 }

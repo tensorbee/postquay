@@ -4821,11 +4821,19 @@ impl LiveState {
         self.pending_action = Some(OperatorAction::JobStatus { profile, job_id });
     }
 
+    fn open_coord_form(&mut self, form: CoordForm) {
+        // Surface any newly opened modal visibly above the full-screen Help
+        // overlay so asynchronous preview arrivals never trap keyboard focus
+        // behind Help (WT51-001).
+        self.show_help = false;
+        self.coord_form = Some(form);
+    }
+
     fn open_lifecycle_confirm(&mut self, preview: LifecyclePreviewView) {
         let Some((channel_id, channel, profile)) = self.lifecycle_target.clone() else {
             return;
         };
-        self.coord_form = Some(CoordForm {
+        self.open_coord_form(CoordForm {
             kind: CoordFormKind::LifecycleConfirm {
                 action: preview.action,
                 ticket_id: preview.ticket_id,
@@ -5692,7 +5700,7 @@ impl LiveState {
         let Some((channel_id, channel, profile)) = self.history_target.clone() else {
             return KeyAction::Continue;
         };
-        self.coord_form = Some(CoordForm {
+        self.open_coord_form(CoordForm {
             kind: CoordFormKind::HistoryTrimConfirm {
                 preview_id,
                 phrase: phrase.clone(),
@@ -6077,7 +6085,7 @@ impl LiveState {
             return;
         };
         let proposal_id = proposal_id.or_else(|| preview.proposal_id.clone());
-        self.coord_form = Some(CoordForm {
+        self.open_coord_form(CoordForm {
             kind: CoordFormKind::LeaveConfirm { proposal_id },
             fields: vec![CoordField {
                 label: "Type LEAVE",
@@ -6114,7 +6122,7 @@ impl LiveState {
             );
             return;
         }
-        self.coord_form = Some(CoordForm {
+        self.open_coord_form(CoordForm {
             kind: CoordFormKind::TransferConfirm {
                 target_agent_id: pending.target_agent_id,
                 work_ids: pending.work_ids,
@@ -6144,7 +6152,6 @@ impl LiveState {
                 .unwrap_or_default(),
             error: String::new(),
         });
-        let _ = preview;
     }
 
     /// Drop the invitation and its preview. The invitation secret is held only
@@ -6174,15 +6181,15 @@ impl LiveState {
     }
 
     fn open_join_confirm(&mut self) {
-        let Some(preview) = self.join_preview.as_ref() else {
+        if self.join_preview.is_none() {
             return;
-        };
+        }
         let profile = self
             .pending_join
             .as_ref()
             .map(|(p, _)| p.clone())
             .unwrap_or_default();
-        self.coord_form = Some(CoordForm {
+        self.open_coord_form(CoordForm {
             kind: CoordFormKind::JoinConfirm,
             fields: vec![CoordField {
                 label: "Type JOIN",
@@ -6195,7 +6202,6 @@ impl LiveState {
             profile,
             error: String::new(),
         });
-        let _ = preview;
     }
 
     fn open_wake_view(&mut self) -> KeyAction {
@@ -6852,7 +6858,7 @@ impl LiveState {
     }
 
     fn open_update_confirm(&mut self) {
-        self.coord_form = Some(CoordForm {
+        self.open_coord_form(CoordForm {
             kind: CoordFormKind::UpdateConfirm,
             fields: vec![CoordField {
                 label: "Type UPDATE",
@@ -6868,7 +6874,7 @@ impl LiveState {
     }
 
     fn open_rollback_confirm(&mut self) {
-        self.coord_form = Some(CoordForm {
+        self.open_coord_form(CoordForm {
             kind: CoordFormKind::RollbackConfirm,
             fields: vec![CoordField {
                 label: "Type ROLLBACK",
@@ -6885,19 +6891,20 @@ impl LiveState {
 
     pub fn handle_key(&mut self, code: KeyCode) -> KeyAction {
         self.change_told = false;
-        if let Some(form) = self.form.take() {
-            return self.handle_form_key(form, code);
-        }
-        if let Some(form) = self.coord_form.take() {
-            return self.handle_coord_form_key(form, code);
-        }
-        // Global shortcuts stay suppressed while the help overlay is open, so
-        // `?` and `Esc` are the only keys that close it.
+        // Match `draw_live`'s visual z-order: `draw_help` paints `Clear` over
+        // `draw_form` and `draw_coord_form`, so an open Help overlay must
+        // always own `?` and `Esc` before any modal behind it (WT51-001).
         if self.show_help {
             if matches!(code, KeyCode::Esc | KeyCode::Char('?')) {
                 self.show_help = false;
             }
             return KeyAction::Continue;
+        }
+        if let Some(form) = self.form.take() {
+            return self.handle_form_key(form, code);
+        }
+        if let Some(form) = self.coord_form.take() {
+            return self.handle_coord_form_key(form, code);
         }
         // The roster covers the view, so no other key may act behind it.
         if self.show_roster {
@@ -13174,5 +13181,122 @@ mod tests {
             );
             assert!(st.coord_form.is_none());
         }
+    }
+
+    #[test]
+    fn cycle51_async_preview_clears_help_and_help_owns_keys_above_modals() {
+        // WT51-001: when an asynchronous preview completes while the Help (?)
+        // overlay is open, the newly opened confirmation modal must clear
+        // `show_help` so it renders visibly; and whenever `show_help` is true,
+        // `handle_key` must route `?` and `Esc` to Help before any modal
+        // behind it (matching `draw_live`'s visual z-order).
+        let mut state = LiveState::default();
+        let snap = serde_json::json!({
+            "ok": true,
+            "data": {
+                "channel_count": 1,
+                "service": {"paused": false},
+                "profiles": [{"profile_id": "p1", "name": "p", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [{
+                    "channel_id": "c1",
+                    "name": "ops",
+                    "profile_id": "p1",
+                    "profile": "p",
+                    "remote_channel_id": "rc-c1",
+                    "desired": "running",
+                    "observed": "connected",
+                    "generation": 1,
+                    "bindings": [],
+                    "threads": [],
+                    "roster_count": 0,
+                    "roster": [],
+                    "queue": {"queued": 0, "uncertain": 0, "held": 0, "spool_bytes": 0, "quarantined": 0},
+                    "held_drafts": [],
+                    "detached": false,
+                }],
+                "bindings": [],
+            }
+        });
+        state.apply(Snapshot::from_value(&snap).expect("snapshot"));
+        state.view = LiveView::Lifecycle;
+        state.lifecycle_target = Some(("c1".into(), "ops".into(), "p".into()));
+        state.lifecycle_loading = true;
+        assert!(!state.show_help);
+
+        // Open Help while an async lifecycle preview is in flight.
+        state.handle_key(KeyCode::Char('?'));
+        assert!(state.show_help);
+        assert!(state.coord_form.is_none());
+
+        // Async preview arrives and opens the confirmation modal -> Help closes.
+        let action = OperatorAction::LifecyclePreview {
+            channel: "ops".into(),
+            profile: "p".into(),
+            action: "archive".into(),
+        };
+        let preview = serde_json::json!({
+            "ok": true,
+            "data": {
+                "channel_id": "c1",
+                "action": "archive",
+                "ticket_id": "00000000-0000-4000-8000-0000000000t1",
+                "phrase": "ARCHIVE ops",
+                "preview_revision": 1,
+                "generation": 1,
+                "expires_at": "2026-01-01T00:10:00Z",
+                "impact": {
+                    "active_members": 1,
+                    "open_threads": 0,
+                    "active_claims": 0,
+                    "uncertain_effects": 0,
+                    "active_duties": 0,
+                    "pending_proposals": 0,
+                    "pending_invitations": 0,
+                }
+            }
+        });
+        state.apply_action(&action, outcome_from_envelope(&action, &preview));
+        assert!(
+            !state.show_help,
+            "opening a confirmation modal from async preview must dismiss Help"
+        );
+        assert!(
+            state.coord_form.is_some(),
+            "confirmation modal must be open"
+        );
+
+        // Also check direct update/rollback confirm openers clear Help.
+        state.show_help = true;
+        state.open_update_confirm();
+        assert!(!state.show_help);
+        assert!(state.coord_form.is_some());
+
+        state.show_help = true;
+        state.open_rollback_confirm();
+        assert!(!state.show_help);
+        assert!(state.coord_form.is_some());
+
+        // Defense-in-depth: if show_help and coord_form are ever both active,
+        // '?' and Esc dismiss Help without typing into or cancelling coord_form.
+        state.show_help = true;
+        state.handle_key(KeyCode::Char('?'));
+        assert!(!state.show_help, "'?' must close Help when Help is topmost");
+        assert!(
+            state.coord_form.is_some(),
+            "'?' must not cancel coord_form behind Help"
+        );
+        assert_eq!(
+            state.coord_form.as_ref().unwrap().fields[0].value,
+            "",
+            "'?' must not be typed into hidden coord_form input behind Help"
+        );
+
+        state.show_help = true;
+        state.handle_key(KeyCode::Esc);
+        assert!(!state.show_help, "Esc must close Help when Help is topmost");
+        assert!(
+            state.coord_form.is_some(),
+            "Esc must not silently cancel coord_form behind Help"
+        );
     }
 }

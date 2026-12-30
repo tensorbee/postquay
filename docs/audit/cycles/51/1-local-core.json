@@ -1,0 +1,76 @@
+{
+  "summary": "Round 51 specialist audit (1-local-core) of commit e1d3acd covering all non-test code in src/messages.rs (lines 1-4978) and src/service.rs (lines 1-4407), plus end-to-end execution paths traced into src/service.rs (lines 4408-25200), src/sync.rs, src/workers.rs, and local journal schemas 20-21. All Cycle 50 fixes in this area (LC50C-001, LC50D-001, SC50-001, SC50-002/LC50D-002) and earlier fixed-pending-review items (LC-003..LC-012, LC38C-01, LC38D-01, LC39C-01, LC39D-01, LC40-002, LC40B-001, LC40C-001, LC40D-001, LC40D-003, ARCH37-005/ARCH38-002) were directly verified against the code. One confirmed P3 defect (LC51-001) was found: an epoch bump on a still-running channel (note_membership_revoked when another remote_self agent remains active, or sync_repair) causes resolve_deferred to discard an in-flight Tombstone or Retirements check without re-arming purge_due/retirement_due, stalling retirement application and discarded-page catch-up while the WebSocket stream stays connected. No P0/P1/P2 defects or release blockers were found.",
+  "findings": [
+    {
+      "id": "LC51-001",
+      "title": "Epoch bumps on a still-running channel discard in-flight Tombstone and Retirements checks without rescheduling, stalling retirement application and discarded-page catch-up",
+      "category": "Messaging integrity and durability",
+      "location": "src/service.rs:20961-20965, src/service.rs:21010-21014, src/service.rs:23846-23874, src/service.rs:9534-9536 (resolve_deferred, note_membership_revoked, dispatch_async::sync_repair)",
+      "evidence": "In resolve_deferred, DeferredKind::Sync checks `if sync::target(journal.connection(), &channel_id).ok().flatten().is_some() { sync_runtime.continue_with(&channel_id); }` when discarding a stale-epoch page (src/service.rs:21069-21077). By contrast, DeferredKind::Tombstone (src/service.rs:20961-20965) and DeferredKind::Retirements (src/service.rs:21010-21014) unconditionally return `discarded` when `epoch != sync_runtime.epoch(&channel_id)` after background_purge_checks (src/service.rs:23915) / background_retirement_checks (src/service.rs:24014) already removed the channel from `purge_due` / `retirement_due`. Meanwhile, `note_membership_revoked` (src/service.rs:23873) unconditionally calls `sync_runtime.bump_epoch(channel_id)` even on the `has_other == true` branch where the channel stays running for another local `remote_self` agent, and `sync_repair` (src/service.rs:9535) also calls `sync_runtime.bump_epoch(id)` on a running channel.",
+      "reproduction": "1. Run a remote channel C with two local `remote_self` agents (Agent A and Agent B) and an active connected WebSocket stream (`stream_connected == true`), `retirement_applied_revision == 0`. 2. Server retires a thread (`retention_revision = 1`) and sends a hint; `apply_events_page` receives the page with `retention_revision > 0` and calls `sync_runtime.retirement_page_discarded(C)` (src/sync.rs:948-956), which calls `stop_follow_up(C)` (clearing `more`) and inserts C into `retirement_due` (and `purge_due` if `!purge_checked`). 3. `background_retirement_checks` (or `background_purge_checks`) removes C from `retirement_due` (or `purge_due`) and submits `DeferredKind::Retirements { channel_id: C, epoch: 0 }` (or `Tombstone { epoch: 0 }`). 4. While that request is in flight, Agent A (removed on the server while Agent B stays active) has a send/resubmit/upload refused with `membership_revoked`; `note_membership_revoked` takes the `else` (`has_other == true`) branch and calls `sync_runtime.bump_epoch(C)` (epoch becomes 1) without re-inserting C into `retirement_due` or `purge_due` or calling `continue_with(C)`. 5. The in-flight epoch-0 `Retirements` (or `Tombstone`) finishes; `resolve_deferred` calls `finish_retirement_fetch(C, 0)` (or `finish_purge_probe(C, 0)`), sees `0 != 1`, and returns `discarded` without rescheduling. 6. Channel C now has `retirement_applied(C) == false`, `retirement_due(C) == false` (or `purge_checked(C) == false`, `purge_due(C) == false` blocking `background_retirement_checks` at src/service.rs:23966), `more(C) == false`, and `poll_sync` skips C while `stream_connected == true` (src/service.rs:23410). If no queued outbox rows remain, neither the retirement feed nor the discarded events page is fetched until another message arrives on C, the stream disconnects, or the daemon restarts.",
+      "root_cause": "LC41B-001 added stale-epoch discard guards to `DeferredKind::Tombstone` and `DeferredKind::Retirements` assuming every `bump_epoch` meant a channel detach/reattach or stop, whereas `note_membership_revoked` (with `has_other == true`) and `sync_repair` bump the epoch on channels that remain running and non-detached.",
+      "impact": "Server-retired message bodies and cached attachments remain on disk locally in violation of F-047 prompt retirement application, and unread messages in an events/snapshot page discarded by `retirement_page_discarded` are stranded until a new hint arrives, the WebSocket reconnects, or the service restarts. No data corruption occurs and queued outbox rows eventually recover via `want_replay`, but an idle connected channel stalls.",
+      "recommendation": "In `resolve_deferred` for `DeferredKind::Tombstone` (src/service.rs:20961-20965) and `DeferredKind::Retirements` (src/service.rs:21010-21014), mirror `DeferredKind::Sync`'s running-channel guard before returning `discarded`: if `sync::target(journal.connection(), &channel_id).ok().flatten().is_some() && !sync_runtime.purge_held(&channel_id)`, re-insert `channel_id` into `sync_runtime.purge_due` (when `!sync_runtime.purge_checked(&channel_id)` for Tombstone) or `sync_runtime.retirement_due` (when `!sync_runtime.retirement_applied(&channel_id)` for Retirements). Detached, reattached-stopped, purged, and last-agent-departed channels return `None` from `sync::target`, preserving LC41B-001 isolation.",
+      "tradeoffs": "Adds one indexed primary-key lookup (`sync::target`) only on the rare stale-epoch discard path of `Tombstone`/`Retirements`; zero overhead on normal ticks and no risk of rescheduling detached or stopped channels.",
+      "verification": "Add a unit regression test in `src/service.rs` covering both cases: (1) a running two-agent channel where `retirement_page_discarded` schedules `Retirements` (and `Tombstone`), `note_membership_revoked` bumps the epoch with `has_other == true` while the fetch is in flight, and resolving the stale-epoch report re-arms `retirement_due` (and `purge_due`) so the next tick fetches at the new epoch and calls `continue_with`; (2) a detached/reattached channel verifying that stale-epoch `Tombstone`/`Retirements` still discard without re-arming `purge_due`/`retirement_due` (LC41B-001).",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer journal architecture on the daemon thread with offloaded IPC reading/answering (Attendants + Seat FD cap at MAX_CALLS=128), FilePool hashing/copying, and dedicated profile/upload/download/history worker threads keeps local commands responsive under slow clients and large transfers.",
+    "Transactional message/event/outbox/attachment commits in src/messages.rs with schema-20 triggers (message_after_its_event, event_after_its_message, event_leaves_its_message), outbox_by_operation index, and +channel_id planner hints on outbox_due keep inbox, thread, send, and queue operations indexed and atomic.",
+    "S4-R1/S4-R3 delivery-doubt and revocation/logout barriers are consistently enforced across PendingAttach, PendingUpload, DeferredKind::Publish, DeferredKind::QueueReconcile, DeferredKind::Logout, settle_unanswered, and drain_pending_revoked_holds, including transient SQLite recovery via pending_accepted, pending_uncertain (PendingUncertain), pending_revoked_holds, pending_logout, and pending_stream_auth.",
+    "Startup recovery in run_daemon executes all fallible SQLite checks and crash-recovery steps (hydrate reconciliation, orphan cache removal, interrupted trims/imports/cutovers, doubt_queued, active leases/effects) before clearing manual_stop, binding IPC, or printing ready."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs",
+      "depth": "full",
+      "note": "Read all non-test code (lines 1-4978). Verified LC50C-001 (`mark_unanswered_by_operation` at lines 2005-2056), SC50-002/LC50D-002 (`record_membership_revoked` at lines 2306-2319), ARCH37-005/ARCH38-002 (`+channel_id = ?1` planner hints in `WAITING_OF_CHANNEL` line 2665, `CHANNEL_PENDING_OPERATION_IDS_SQL` line 2708, `count_may_have_arrived` line 3194), LC38-02 (`expire_queued_with_timestamps_excluding` lines 1919-1989), LC41D-004/LC42-001/LC43-003 (`mark_accepted` lines 1219-1290, `mark_state` lines 1297-1340, `mark_unanswered` lines 1372-1409, `doubt_operation` lines 2060-2094, `operation_target` lines 1698-1719, `accept_held` lines 3648-3719), PQ-005/PQ-007/PQ-075/PQ-076."
+    },
+    {
+      "module": "src/service.rs (lines 1-4407)",
+      "depth": "full",
+      "note": "Read entire assigned slice (lines 1-4407): startup/lock/update recovery (`run_foreground`, `run_daemon`), `Room` capacity accounting, `daemon_loop` scheduling and shutdown, `give_up`, `Attendants`/`Seat`/`AcceptLoop`, client IPC wrappers, `change_lifecycle`, `client_read_timeout`, `request_at_with`, `validate_response`, `DeferredRemote`/`DeferredKind`, and `PendingAttach`. Verified LC-004 (PendingChecksums at lines 1344-1370), LC-005 (keep_for_a_late_result/give_up at lines 1165-1182), LC-006 (capacity flags at lines 1337-1340), LC-008 (`DeferredKind::Roster::local_channel_id` at line 3655), LC-012 (graceful shutdown drain & client answers at lines 584-596 and 1456-1546), LC38-01/LC38-03/LC39-01/LC40-001/LC41D-003 (`PendingAttach::poll` lines 3972-4399), LC50D-001 (`give_up` epoch-tagged finish calls at lines 1563-1575)."
+    },
+    {
+      "module": "src/service.rs (lines 4408-25200, traced paths)",
+      "depth": "partial",
+      "note": "Followed all execution paths out of lines 1-4407 and src/messages.rs: `PendingHydration`, `PendingWait`, `PendingUpload`, `resume_uploads`, `PendingChecksums`, `start_hydration`, `needs_a_remote_slot`, `keep_for_a_late_result`, `settle_unanswered`, `operations_being_sent`, `refresh_being_sent`, `queue_pending_auth_loss`, `drain_pending_logout`, `drain_pending_stream_auth`, `drain_pending_revoked_holds`, `dispatch_async`, `profile_logout_command`, `queue_resubmit_command`, `apply_worker_status`, `apply_worker_status_guarded`, `stop_auth_lost_worker`, `resolve_deferred`, `reopen_profile`, `deliver_staged`, `apply_regression`, `apply_retirements_page`, `apply_tombstone`, `apply_events_page`, `apply_snapshot_page`, `drain_worker_events`, `poll_sync`, `follow_up_sync`, `note_membership_revoked`, `background_purge_checks`, `background_retirement_checks`, `background_queue_reconcile`, `profile_barrier_reason`, `preserve_failed_queue_outcomes`, `hold_after_revocation`, `hold_publish_after_revocation`, `apply_queue_outcomes`. Verified LC-003, LC-010, LC38C-01, LC38D-01, LC39C-01, LC39D-01, LC40-002, LC40B-001, LC40C-001, LC40D-001, LC40D-003, LC50C-001 (lines 7311-7392, 7718-7760, 18625-19270, 24352-24372), LC50D-001 (line 22673, 20961-21014 — with parallel gap reported as LC51-001), SC50-001 (lines 15195-15210, 18518-18530), SC50-002/LC50D-002 (lines 18928-18944, 19461-19467). Did not read unit test code past line 25200."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1600 covering `SyncRuntime`, `PendingAccepted`, `PendingRevokedHold`, `PendingLogout`, `PendingUncertain` (LC50C-001, lines 344-349, 861-879), `reset_channel` (LC40B-001, lines 752-775), epoch-tagged `purge_inflight`/`retirement_inflight` (LC50D-001, lines 536-548, 885-895, 976-986), `retirement_page_discarded` (lines 948-956), and `apply_retirements` (lines 1425-1545)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 800-2400, 3001-3800, 4201-5520 covering `WorkerRegistry`, `WorkerReply`, `run_worker`, `run_job`, `fetch_tombstone`, `fetch_retirements`, `call_with_token`, `reconcile`, `read_published` (LC49C-001), `publish_message`, `reconcile_publish`, `download_attachment`, and `queue_pass`."
+    },
+    {
+      "module": "src/schema_020.sql, src/schema_021.sql",
+      "depth": "full",
+      "note": "Read both schema migrations in full to verify `events_by_message`, `messages_by_recipient`, `outbox_by_operation`, `event_sequence` triggers, `may_have_arrived`, and `sync_cursors.drain_pending`."
+    },
+    {
+      "module": "review-context/findings.md",
+      "depth": "partial",
+      "note": "Read Cycle 1-6, Cycle 18-26, and Cycle 37-50 findings tables to collect and verify every `fixed pending review` finding in this pass's area."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code path audit of src/messages.rs (lines 1-4978) and src/service.rs (lines 1-4407)",
+    "Cross-module call-graph and state-machine trace across src/service.rs (lines 4408-25200), src/sync.rs, src/workers.rs, src/schema_020.sql, and src/schema_021.sql",
+    "Direct code verification of Cycle 50 and earlier `fixed pending review` findings in the local-core area against /tmp/pq-audit/neon"
+  ],
+  "limitations": [
+    "Read-only audit environment: no builds (`cargo check`/`cargo build`), unit/integration tests (`cargo test`), clippy, or runtime benchmarks were executed.",
+    "Non-assigned modules outside traced local-core paths (such as server routes, web frontend, TUI, CLI argument parsing, and packaging scripts) were not audited in this pass."
+  ],
+  "release_blockers": []
+}
