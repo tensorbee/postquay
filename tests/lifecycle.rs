@@ -967,14 +967,15 @@ fn lifecycle_admin_commands_refuse_a_local_channel() {
 #[cfg(unix)]
 #[test]
 fn a_launcher_outlives_its_program() {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
 
-    /// Keeps the launcher and its launched shell in one process group so a test
-    /// failure or abnormal launcher exit cannot leave the trap shell behind.
+    /// Clean both process groups if an assertion fails during the launch.
     struct GroupGuard {
         child: Child,
         pgid: i32,
+        agent_group: Option<i32>,
         reaped: bool,
     }
 
@@ -983,17 +984,23 @@ fn a_launcher_outlives_its_program() {
             // Wait without reaping so `pgid` cannot be recycled before any
             // stray descendant in the group is killed.
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let rc = unsafe {
                     libc::waitid(
                         libc::P_PID,
                         self.pgid as libc::id_t,
                         &mut info,
-                        libc::WEXITED | libc::WNOWAIT,
+                        libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
                     )
                 };
-                if rc == 0 {
+                if rc == 0 && info.si_code != 0 {
                     break;
+                }
+                if rc == 0 {
+                    assert!(Instant::now() < deadline, "launcher did not exit");
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
                 }
                 let error = std::io::Error::last_os_error();
                 assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
@@ -1011,6 +1018,9 @@ fn a_launcher_outlives_its_program() {
         fn drop(&mut self) {
             if !self.reaped {
                 unsafe {
+                    if let Some(agent_group) = self.agent_group {
+                        libc::kill(-agent_group, libc::SIGKILL);
+                    }
                     libc::kill(-self.pgid, libc::SIGKILL);
                 }
                 let _ = self.child.wait();
@@ -1030,7 +1040,7 @@ fn a_launcher_outlives_its_program() {
     );
     assert!(created.status.success(), "{created:?}");
     let binding = bind(&base, &workspace, "synthetic", "infra");
-    let script = "trap 'echo caught' INT; trap 'exit 7' TERM; echo ready; \
+    let script = "trap 'echo caught' INT; trap 'exit 7' TERM; echo $$; \
                   while :; do sleep 0.05; done";
     let mut launcher = command(
         &base,
@@ -1054,16 +1064,112 @@ fn a_launcher_outlives_its_program() {
     let mut launcher = GroupGuard {
         child,
         pgid,
+        agent_group: None,
         reaped: false,
     };
-    let mut shown = BufReader::new(launcher.child.stdout.take().expect("stdout")).lines();
-    assert_eq!(shown.next().expect("a line").expect("text"), "ready");
+    let stdout = launcher.child.stdout.take().expect("stdout");
+    let (shown, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if shown.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let receive = || {
+        lines
+            .recv_timeout(Duration::from_secs(10))
+            .expect("agent output")
+    };
+    let agent: i32 = receive().parse().expect("agent PID");
+    launcher.agent_group = Some(agent);
+    assert_eq!(unsafe { libc::getpgid(agent) }, agent);
     let signal = |signal| unsafe { libc::kill(pgid, signal) };
     assert_eq!(signal(libc::SIGINT), 0);
-    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(receive(), "caught");
+    assert!(launcher.child.try_wait().expect("launcher state").is_none());
     assert_eq!(signal(libc::SIGTERM), 0);
     let status = launcher.wait_and_clean();
     assert_eq!(status.code(), Some(7), "{status:?}");
+
+    let mut master = -1;
+    let mut slave = -1;
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        },
+        0
+    );
+    let mut master = unsafe { fs::File::from_raw_fd(master) };
+    let slave = unsafe { fs::File::from_raw_fd(slave) };
+    let mut interactive = command(
+        &base,
+        &[
+            "session",
+            "launch",
+            "--binding",
+            &binding,
+            "--",
+            "sh",
+            "-c",
+            "count=0; trap 'count=$((count+1)); echo caught' INT; echo agent-pid:$$; \
+         while [ \"$count\" -eq 0 ]; do sleep 0.05; done; sleep 0.2; exit \"$count\"",
+        ],
+    );
+    interactive
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    unsafe {
+        interactive.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = interactive.spawn().expect("interactive launch");
+    let mut interactive = GroupGuard {
+        pgid: child.id() as i32,
+        child,
+        agent_group: None,
+        reaped: false,
+    };
+    let output = master.try_clone().expect("PTY output");
+    let (shown, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if shown.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = Vec::new();
+    let agent = loop {
+        let line = lines
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|error| panic!("interactive agent did not start: {error}; {seen:?}"));
+        if let Some(pid) = line.strip_prefix("agent-pid:") {
+            break pid.parse().expect("interactive agent PID");
+        }
+        seen.push(line);
+    };
+    interactive.agent_group = Some(agent);
+    master.write_all(b"\x03").expect("Ctrl+C");
+    let status = interactive.wait_and_clean();
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "Ctrl+C should run the trap once: {status:?}"
+    );
+
     let _ = run(&base, &["service", "stop"]);
     wait_exit(&mut service.child);
     cleanup(&base);

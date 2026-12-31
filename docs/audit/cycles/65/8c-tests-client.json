@@ -1,0 +1,122 @@
+{
+  "summary": "Independent read-only client test audit of 847bd7c. S13–16 has meaningful automated coverage for local crash recovery, remote replay, retirement, MCP scope and revision-linked review. Five findings concern reproducibility or regressions the existing suites can miss.",
+  "findings": [
+    {
+      "id": "TESTB65-001",
+      "title": "Task and review Git fixtures inherit the developer's Git configuration",
+      "category": "test isolation",
+      "location": "tests/task_memory.rs:201–214 git, used at 228–244 and 760–779; tests/onboard.rs:1485–1524 Git fixture; src/task_checkout.rs:183–200 git_observation_tracks_commits_and_dirty_workspace",
+      "evidence": "The fixture commands override the author and hook path and use an empty init template. They inherit Git configuration and repository-selection variables. A global commit.gpgSign=true applies to fixture commits and may invoke the developer's signer or make the test fail. An inherited GIT_DIR also overrides current_dir in fixture setup. tests/service.rs:113–129 already isolates these inputs for other worktree tests.",
+      "reproduction": "Static comparison of the Git command builders. A proposed confirmation uses a synthetic Git config with commit.gpgSign=true and a dummy signer, then runs the affected tests in a disposable environment.",
+      "root_cause": "S13–16 added three separate Git builders that define the commit author but inherit the calling environment.",
+      "impact": "The same changes can pass clean CI and fail on developer machines with signed commits, or exercise an unintended Git repository during setup.",
+      "recommendation": "Apply the established fixture Git isolation to all three builders, including system/global config and repository redirects. Keep the normal production observation path under test.",
+      "tradeoffs": "A shared integration helper removes duplication. The in-module test may need its own small setup or a test-only helper available to both test targets.",
+      "verification": "Run the local task-worktree, local review, onboard shared review and observation tests with a temporary hostile-to-fixtures Git config and confirm no dummy signer invocation.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB65-002",
+      "title": "The keyring re-exec can report success when an onboard scenario never runs",
+      "category": "test harness",
+      "location": "tests/onboard.rs:26–62 inside_disposable_keyring, 843–851 and 1359–1368; tests/support/skip.rs:8–15; .github/workflows/preview.yml:43–47",
+      "evidence": "The outer test supplies a manually repeated name to a child libtest invocation with --exact. It checks only the process exit status. Libtest returns success for a valid filter with zero matches. The Linux CI flag checks that tools exist, so it does not detect an empty test selection after a rename or naming mistake. The current S14 and S16 names match.",
+      "reproduction": "Static trace of the outer and inner paths. In a disposable copy, give the inner invocation a nonexistent test name and observe that the outer test can report success without entering the marked branch.",
+      "root_cause": "The wrapper equates successful process exit with completion of the one required scenario.",
+      "impact": "A routine scenario rename can silently remove mandatory two-home shared-memory or review acceptance coverage from Linux CI.",
+      "recommendation": "Require an explicit completion marker from the inner scenario, or enforce a positive result for exactly one selected test before trusting the child exit status.",
+      "tradeoffs": "A marker needs a small amount of harness plumbing. Parsing libtest's summary is smaller but depends on its output format.",
+      "verification": "Check that a mismatched name fails the wrapper and that each current onboard scenario still reports one completed inner test.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB65-003",
+      "title": "The two-home fixture leaves the client shared-brief conflict path untested",
+      "category": "test coverage",
+      "location": "tests/onboard.rs:1061–1137 two_computers_see_the_same_explicit_shared_task; tests/server_messages.rs:1869–1948 shared_updates_keep_conflicting_briefs_and_reject_a_replaced_anchor; src/shared_task_local.rs:390–445 acknowledge and own_updates",
+      "evidence": "The two-home scenario exercises one queued progress update and its successful replay, plus a held update after server restore. It never submits competing shared brief edits through the two clients. The raw HTTP suite covers server conflicts and resolution, and the local-task suite covers local brief proposals, but neither drives the client conversion of a stale remote receipt into a held outbox item or its presentation alongside the current shared brief.",
+      "reproduction": "Compare the submitted update kinds and receipt assertions in the two-home test with the outcome branches in acknowledge. The stale_revision receipt branch has no end-to-end assertion in that scenario.",
+      "root_cause": "Server conflict coverage and client reconnect coverage use different fixtures and stop on opposite sides of the client acknowledgement boundary.",
+      "impact": "The ordinary client path could misreport a brief conflict as synced, keep retrying it, or omit it from recovery details while the raw HTTP acceptance tests still pass.",
+      "recommendation": "Queue different edits against one observed revision from both homes. Release the requests in a controlled order and check the accepted brief, held proposal and settled explicit follow-up on both homes.",
+      "tradeoffs": "The test adds two daemon operations and a small synchronization boundary. Fixture-controlled release makes the winning edit deterministic.",
+      "verification": "Check both local outbox receipts, the converged brief and proposal through the CLI. Confirm the test catches a change that marks a stale receipt as synced.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB65-004",
+      "title": "The compact revision-review terminal queue has no automated keyboard regression test",
+      "category": "test coverage",
+      "location": "src/cli.rs:6209 review_tui entry; src/review_tui.rs:42–66, 68–147 and 151–179; tests/task_memory.rs:1081–1105; tests/onboard.rs:1578–1588; .claude/reviews/F-082-working-pass-1.md",
+      "evidence": "The local and two-home integrations assert agent review list and CLI export. A browser component test covers refresh, and the recorded compact terminal walkthrough checked keyboard use. None drives the production terminal review panel in checked-in Rust tests. Opening the selected pass, preserving selection on refresh, scroll and exit use panel-specific code outside the CLI and web paths.",
+      "reproduction": "Static coverage comparison of terminal entry, key dispatch and draw code with tests/tui*.rs, the local and remote review scenarios, and the browser refresh test.",
+      "root_cause": "The S16 terminal acceptance was recorded as a walkthrough without a durable keyboard-path fixture.",
+      "impact": "A keyboard or layout regression can hide the selected target, prevent access to pass details, or reset the operator's selection while CLI and web assertions stay green.",
+      "recommendation": "Use the existing PTY harness at 64 × 20 to open the production Reviews panel for a disposable binding, select and open a pass, confirm the exact head in the detail, then refresh and exit by keyboard.",
+      "tradeoffs": "A PTY check costs more than a render-only unit test. Match stable panel text and wait for observable screen state to limit timing and layout fragility.",
+      "verification": "Run the focused PTY test and show that it fails if Enter stops opening the selected pass or detail loses its exact head.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB65-005",
+      "title": "Focused task-memory runs leave disposable homes behind",
+      "category": "test cleanup",
+      "location": "tests/task_memory.rs:37, 224, 335, 450, 562, 641, 751 and 756; tests/support/agent.rs:20–23; tests/support/scratch.rs:8–29",
+      "evidence": "Five test bodies allocate six homes that lack an explicit cleanup guard, including the restored home in the local controls test. agent::home returns a PathBuf and schedules cleanup in a thread-local destructor. On libtest's serial path, which can run on the main thread, that destructor is not a reliable cleanup mechanism at process exit. The MCP case explicitly cleans its normal path but still relies on the thread-local on assertion failure. The same serial-path issue was previously fixed in other suites.",
+      "reproduction": "Trace the PathBuf lifetimes and compare the historical serial cleanup fixes in docs/audit/findings.md. To confirm dynamically, run a focused task-memory case with --exact --test-threads=1 and an isolated TMPDIR, then inspect the directory after exit.",
+      "root_cause": "The new integration target relies on worker-thread scratch cleanup instead of owning its home directories with scope-bound guards.",
+      "impact": "Focused runs can retain SQLite databases, logs, fixture Git repositories and snapshots in TMPDIR. Repeated runs accumulate disk use and add noise when diagnosing test artifacts.",
+      "recommendation": "Own homes with RAII directory guards and declare them before daemon guards so failed assertions and serial runs clean up after the daemon stops.",
+      "tradeoffs": "Guarded paths require minor call-site changes. Existing daemon lifetime and restart logic can stay in place.",
+      "verification": "Run each case with an isolated TMPDIR in both serial and parallel modes, then verify no fixture directories or daemon processes remain.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "The task-memory integration suite checks transaction rollback with an injected SQLite trigger and verifies the original receipt and history after an abrupt daemon stop and migration.",
+    "The two-home suites use disposable homes, a loopback server, scoped credentials and independent journal/server assertions to check replay, restore fencing and revision history.",
+    "Local review tests check the older verdict survives a new pass, late verdicts remain historical, checkout changes stale a local target, and unresolved findings block clean. Web coverage includes participant scoping and stable queue row identity after refresh.",
+    "The controlled host reviews distinguish installed harness execution with a synthetic model from provider traffic. scripts/host_pilot.py is the older F-052 five-host tooling, and its stub-only tests verify the limited operator recording contract."
+  ],
+  "coverage": [
+    {"module":"tests/task_memory.rs and src/task_checkout.rs","depth":"full","note":"Traced local journal fixture, worktree and capture scenarios, local controls, MCP, revision review, and Git observation."},
+    {"module":"tests/onboard.rs","depth":"partial","note":"Read shared-task and revision-review scenarios and their command, temporary home, and Secret Service helpers. Earlier onboarding scenarios were sampled."},
+    {"module":"tests/support/agent.rs, scratch.rs, skip.rs, proxy.rs and terminal.rs","depth":"partial","note":"Reviewed fixture ownership, re-execution prerequisites, Git isolation precedent, selective fault injection and PTY availability."},
+    {"module":"tests/server_messages.rs and tests/backup.rs","depth":"partial","note":"Cross-checked server-side shared-task conflict, history and retirement coverage to distinguish client gaps."},
+    {"module":"src/review_tui.rs, src/review/queue.rs, src/shared_task_local.rs, tests/tui*.rs, tests/web.rs and web/src/pages/pages.test.tsx","depth":"partial","note":"Traced terminal panel interactions, client acknowledgement branches and relevant browser, terminal and CLI oracles."},
+    {"module":"tests/skills.rs, tests/journal_schema.rs, tests/guide.rs, scripts/host_pilot.py and scripts/test_host_pilot.py","depth":"partial","note":"Sampled host discovery and installer fixtures, journal version tests, and HTML and legacy operator harness checks."},
+    {"module":"scripts/verify.py, .github/workflows/preview.yml and .github/workflows/release.yml","depth":"partial","note":"Checked local gates, OS and credential prerequisites, CI test commands and release reuse of the preview workflow."},
+    {"module":"S13–16 sprint and feature review records","depth":"partial","note":"Compared acceptance claims with checked-in suites and the stated limits of recorded host, terminal and browser walkthroughs."}
+  ],
+  "checks_run": [
+    "python3 scripts/sprint_workflow.py status printed S16 with four completed stories and no ready items.",
+    "Read-only source inspection with rg and line-numbered excerpts, including cross-checks against server and browser coverage and published feature review records.",
+    "Parsed and validated the report fields, required properties, additional-property rules, and enum values against the provided schema using Python standard-library assertions."
+  ],
+  "limitations": [
+    "No Rust builds, product or loopback execution, mutations, benchmark measurements, PTY/browser runs, CI jobs or real host runs were performed for this audit.",
+    "No Linux runtime behavior was independently rerun. Native macOS and Windows behavior and external Postquay servers, keyrings and model providers were outside this static pass.",
+    "Historical acceptance records were reviewed as written. Their recorded runtime evidence was not independently reproduced."
+  ],
+  "release_blockers": []
+}

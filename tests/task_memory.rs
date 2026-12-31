@@ -793,6 +793,26 @@ fn review_requests_pin_targets_and_replay_one_notice() {
         "reviewer": "reviewer",
         "target": {"repository": "synthetic", "base":base, "head":head, "scope":"Read the change."},
     });
+    let db = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    db.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("busy timeout");
+    db.execute_batch(
+        "CREATE TRIGGER refuse_review_notice BEFORE INSERT ON messages
+         WHEN NEW.subject LIKE 'Review requested %'
+         BEGIN SELECT RAISE(ABORT, 'injected notice failure'); END;",
+    )
+    .expect("install write failure");
+    error(request(&input), "journal_error");
+    for table in ["review_threads", "review_passes", "review_receipts"] {
+        let count: i64 = db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .expect("check rollback");
+        assert_eq!(count, 0, "{table}");
+    }
+    db.execute_batch("DROP TRIGGER refuse_review_notice")
+        .expect("restore notice writes");
     let receipt = ok(request(&input));
     let replay = ok(request(&input));
     assert_eq!(receipt["review_id"], replay["review_id"]);
@@ -870,9 +890,27 @@ fn review_requests_pin_targets_and_replay_one_notice() {
         dirty["review_id"].as_str().unwrap(),
         "--json",
     ];
-    assert_eq!(
-        ok(agent::session_run_in(&home, &reviewer_root, &second, &args))["target_state"],
-        "available"
+    let dirty_view = ok(agent::session_run_in(&home, &reviewer_root, &second, &args));
+    assert_eq!(dirty_view["target_state"], "available");
+    let dirty_export = agent::run_in(
+        &home,
+        &reviewer_root,
+        &[
+            "review",
+            "export",
+            "--id",
+            dirty["review_id"].as_str().unwrap(),
+            "--pass",
+            "1",
+        ],
+    );
+    assert!(dirty_export.status.success(), "{dirty_export:?}");
+    let fingerprint = dirty_view["target"]["fingerprint"]
+        .as_str()
+        .expect("working-tree fingerprint");
+    assert!(
+        String::from_utf8_lossy(&dirty_export.stdout)
+            .contains(&format!("Local working-tree diff `{fingerprint}`"))
     );
     std::fs::write(root.join("draft.txt"), "changed").expect("changed untracked file");
     assert_eq!(
@@ -990,7 +1028,7 @@ fn review_requests_pin_targets_and_replay_one_notice() {
             id,
             2,
             json!({
-                "finding_id": finding_id, "state":"verified", "evidence":"Checked the final message at the selected head.",
+                "finding_id": finding_id.to_ascii_uppercase(), "state":"verified", "evidence":"Checked the final message at the selected head.",
             }),
         ),
     ));
@@ -1004,6 +1042,10 @@ fn review_requests_pin_targets_and_replay_one_notice() {
     assert_eq!(active["verdict"]["head"], fixed);
     assert_eq!(active["verdict"]["result"], "clean");
     assert_eq!(active["findings"][0]["state"], "verified");
+    assert_eq!(
+        active["findings"][0]["assessment"]["author"]["name"],
+        "reviewer"
+    );
     let historical = ok(agent::session_run_in(
         &home,
         &reviewer_root,
@@ -1102,5 +1144,7 @@ fn review_requests_pin_targets_and_replay_one_notice() {
     let markdown = String::from_utf8(export.stdout).expect("Markdown export");
     assert!(markdown.contains(&format!("Head `{head}`")));
     assert!(markdown.contains("Changes requested"));
+    assert!(markdown.contains(&format!("Finding `{finding_id}` by reviewer (pass 1)")));
+    assert!(markdown.contains("Location change.txt head line 1"));
     assert!(!markdown.contains(&fixed));
 }

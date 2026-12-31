@@ -2168,6 +2168,7 @@ fn run_job(
             agent_id,
             action,
         } => {
+            let mut used_session = None;
             let result = (|| {
                 let capabilities = remote_body(cache, identity, store, remote, |token| {
                     remote.task_memory_capabilities(&identity.origin, token)
@@ -2194,6 +2195,7 @@ fn run_job(
                     &channel_id,
                     &agent_id,
                 )?;
+                used_session = Some(session_id.clone());
                 if uuid::Uuid::parse_str(&channel_id).is_err()
                     || uuid::Uuid::parse_str(&session_id).is_err()
                 {
@@ -2388,6 +2390,18 @@ fn run_job(
                     }
                 }
             })();
+            if matches!(&result, Err(WorkerFailure::Remote(code)) if code == "session_closed")
+                && let Some(id) = used_session
+            {
+                let key = session_key(&channel_id, &agent_id);
+                let mut known = sessions.known();
+                if known
+                    .get(&key)
+                    .is_some_and(|cached| cached.session_id == id)
+                {
+                    known.remove(&key);
+                }
+            }
             match result {
                 Ok(value) => WorkerReport {
                     outcome: WorkerOutcome::TaskMemory(TaskMemoryResponse(value)),

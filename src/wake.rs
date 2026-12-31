@@ -1356,7 +1356,9 @@ fn spawn(request: &LaunchRequest) -> std::io::Result<Child> {
         use std::os::unix::process::CommandExt;
         // One process group per wake so a launcher's children are killed with
         // it at the maximum runtime (S9-R5).
-        command.process_group(0);
+        command
+            .process_group(0)
+            .env(crate::session::WAKE_PROCESS_GROUP, "1");
     }
     command.spawn()
 }

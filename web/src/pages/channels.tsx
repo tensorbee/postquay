@@ -437,12 +437,20 @@ function ChannelView({
                 Refresh reviews
               </button>
             </div>
-            <ul className="mt-2 grid gap-2 text-sm">
+            <ul aria-live="polite" className="mt-2 grid gap-2 text-sm">
               {detail.data.reviews.map((review) => (
                 <li key={review.review_id} className="grid gap-1 py-1">
                   <span className="font-medium">{reviewStatus[review.status]} · Pass {review.pass}</span>
                   <span className="break-words text-quiet">{stripBidi(review.repository)}</span>
+                  <span className="break-all font-mono text-xs">Base {review.base}</span>
                   <span className="break-all font-mono text-xs">Head {review.head}</span>
+                  {review.status === 'blocked' && (
+                    <span className="break-words">
+                      {review.blocked_reason
+                        ? stripBidi(review.blocked_reason)
+                        : 'Check that both commits are available in the reviewer’s checkout.'}
+                    </span>
+                  )}
                 </li>
               ))}
             </ul>

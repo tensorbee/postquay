@@ -89,6 +89,48 @@ fn replay(
     }
 }
 
+pub fn replay_request(
+    db: &Connection,
+    actor: &Actor<'_>,
+    input: &Request,
+) -> Result<Option<Value>, Error> {
+    let operation = Uuid::parse_str(&input.operation_id).map_err(|_| Error::Invalid)?;
+    replay(db, actor, &operation.to_string(), &digest(input)?)
+}
+
+pub fn record_notice(
+    db: &Connection,
+    actor: &Actor<'_>,
+    receipt: &mut Value,
+    thread: &str,
+) -> Result<(), Error> {
+    let id = receipt["review_id"].as_str().ok_or(Error::Store)?;
+    let pass = receipt["pass"].as_i64().ok_or(Error::Store)?;
+    let operation = receipt["operation_id"]
+        .as_str()
+        .ok_or(Error::Store)?
+        .to_owned();
+    let updated = db.execute(
+        "UPDATE review_passes SET thread_id = ?4
+         WHERE channel_id = ?1 AND review_id = ?2 AND pass = ?3",
+        params![actor.channel, id, pass, thread],
+    )?;
+    if updated != 1 {
+        return Err(Error::Store);
+    }
+    receipt["thread_id"] = json!(thread);
+    let mut stored = receipt.clone();
+    stored["replayed"] = json!(false);
+    let updated = db.execute(
+        "UPDATE review_receipts SET receipt_json = ?3 WHERE channel_id = ?1 AND operation_id = ?2",
+        params![actor.channel, operation, encode(stored)?],
+    )?;
+    if updated != 1 {
+        return Err(Error::Store);
+    }
+    Ok(())
+}
+
 pub fn request(
     db: &Connection,
     actor: &Actor<'_>,
@@ -203,15 +245,23 @@ pub fn show(
     let target = decode(&target)?;
     let verdict = verdict.as_deref().map(decode).transpose()?;
     let findings = mutations::findings(db, actor, &id, pass, active)?;
-    let blocked: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM review_events WHERE channel_id = ?1 AND review_id = ?2
-                        AND pass = ?3 AND event_kind = 'target_blocked')",
-        params![actor.channel, id, pass],
-        |row| row.get(0),
-    )?;
-    let status = queue::status(pass, verdict.as_ref(), blocked && verdict.is_none());
+    let blocked: Option<String> = db
+        .query_row(
+            "SELECT event_json FROM review_events WHERE channel_id = ?1 AND review_id = ?2
+          AND pass = ?3 AND event_kind = 'target_blocked' ORDER BY event_order DESC LIMIT 1",
+            params![actor.channel, id, pass],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let blocked = blocked.as_deref().map(decode).transpose()?;
+    let status = queue::status(
+        pass,
+        verdict.as_ref(),
+        blocked.is_some() && verdict.is_none(),
+    );
+    let blocked_reason = blocked.as_ref().and_then(|event| event["reason"].as_str());
     Ok(json!({
         "review_id":id,"requester_id":requester,"reviewer_id":reviewer,"pass":pass,
-        "active_pass":active,"target":target,"verdict":verdict,"findings":findings,"thread_id":thread,"task_id":task,"status":status,
+        "active_pass":active,"target":target,"verdict":verdict,"findings":findings,"thread_id":thread,"task_id":task,"status":status,"blocked_reason":blocked_reason,
     }))
 }

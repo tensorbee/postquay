@@ -1,0 +1,176 @@
+{
+  "summary": "Independent source review of Postquay revision 847bd7c for round 65, pass 6-cli-agents. The review followed the S13\u2013S16 CLI, launch, checkpoint, MCP, and revision review paths, with targeted inspection of onboarding, skill installation, operator documentation and existing test source. Six defects are confirmed by source inspection.",
+  "findings": [
+    {
+      "id": "CLI65-001",
+      "title": "Remote work saturation refuses local review operations",
+      "category": "CLI availability and project isolation",
+      "location": "src/service.rs:7483 needs_a_remote_slot; src/service.rs:8279 dispatch; src/service.rs:10295 local review routes; src/service.rs:10490 local operator review routes",
+      "evidence": "The saturation guard runs before local and remote dispatch. Only review_request and review_show use the session-to-channel test. review_mutate, review_list, review_operator_list and review_operator_show all receive the deferred timeout but fall through to true in needs_a_remote_slot. The last two carry binding instead of session. The real local handlers run without a profile worker.",
+      "reproduction": "When the daemon has reached its remote work limit, use an approved local-only channel to list reviews or record a finding, or export a pass from its bound operator terminal. The guard returns service_busy before it reaches the local handler.",
+      "root_cause": "Remote slot admission uses the response timeout class and omits local routing for four review commands.",
+      "impact": "Remote activity can stall local review, evidence export and the operator queue on the same machine. Review writes refused at this guard leave the local record unchanged.",
+      "recommendation": "Classify all review commands by the same local or remote binding that their dispatch uses, including operator commands. Keep the remote limit for commands routed to profile workers.",
+      "tradeoffs": "The guard needs to resolve an operator binding as well as an agent session. Reuse the dispatch distinction to limit drift.",
+      "verification": "Hold synthetic remote work at the limit and check that local review list, write and export still complete while equivalent remote requests receive service_busy.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "CLI65-002",
+      "title": "Markdown export omits the working-tree revision and finding attribution",
+      "category": "Review evidence export",
+      "location": "src/cli.rs:6218 review_export; src/review/queue.rs:104 markdown; src/review/mutations.rs:335 findings; src/review.rs:134 request; docs/hld/18-task-memory-and-reviews.md:47",
+      "evidence": "The selected pass contains target.working_tree under target.revision, the declared untracked paths and a fingerprint, and finding and assessment authors. The Markdown renderer prints base, head and scope, then finding summary, state, optional path and line, and assessment evidence. It omits the working-tree marker and fingerprint, finding and assessment attribution, and finding side. The operator guide describes this as an export of the exact target. The same formatter also supplies the terminal detail view.",
+      "reproduction": "Export a local working-tree pass with a base-side finding and an assessment. Compare the Markdown to an authorized JSON show for the same pass. Two working-tree passes with different fingerprints at the same head have indistinguishable revision details in the export.",
+      "root_cause": "The formatter projects only the commit identifiers and a subset of finding fields.",
+      "impact": "An exported evidence record cannot identify which uncommitted diff was reviewed, distinguish a base-side location from a head-side location, or establish who recorded a finding or retest.",
+      "recommendation": "Render the working-tree marker and fingerprint, declared paths if appropriate for the selected export, the finding side, and the recorded finding and assessment authors. Keep these details attached to the selected pass.",
+      "tradeoffs": "The export and terminal detail grow somewhat. Binding IDs and absolute paths are unnecessary for identifying an exported diff.",
+      "verification": "Export two passes at the same head with different working-tree snapshots, a base-side finding, and a carried assessment. Assert that each export identifies the selected snapshot and attributes the evidence.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "CLI65-003",
+      "title": "A committed review request cannot replay after the reviewer is renamed",
+      "category": "Review retry and identity",
+      "location": "src/server/reviews.rs:109 request; src/review.rs:102 request replay; src/server/reviews.rs:145 notice publication; docs/agents.md:281",
+      "evidence": "Remote request first resolves reviewer by an active name and checks the optional linked task. Only after those checks does review::request look up the operation receipt. Since rename retires the old name, identical input to an already committed request is rejected before receipt lookup. This persists even if the original inbox notice was published successfully.",
+      "reproduction": "In a disposable two-agent channel, drop the reply to a successful review request after the notice commits. Rename the reviewer through the operator command, then replay the original payload and operation UUID as the same active requester. The current-name query cannot resolve the saved label.",
+      "root_cause": "The wrapper treats mutable name resolution as a prerequisite to replaying an immutable operation.",
+      "impact": "The documented same-input retry cannot settle a request that already exists. A requester may create a second review under a different operation UUID while the reviewer already has the first.",
+      "recommendation": "After current caller and channel authorization, check for a matching receipt before resolving current reviewer names for new work. Use the stored reviewer identity and any stored notice receipt to settle previously accepted operations.",
+      "tradeoffs": "Recovery of a partially delivered notice needs a current delivery check against the originally selected reviewer. Keep that check distinct from replay of an already published notice.",
+      "verification": "After a valid accepted request and a reviewer rename, discard the first reply and retry with the unchanged payload. Verify the same review ID and one inbox notice. Verify separately that a revoked caller still cannot replay.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "CLI65-004",
+      "title": "Review readers discard the authorized reviewer's block reason",
+      "category": "Review status and recovery",
+      "location": "src/review/mutations.rs:225 block action and :284 event insert; src/review.rs:206 show; src/review/queue.rs:6 page and :104 markdown; docs/hld/18-task-memory-and-reviews.md:45",
+      "evidence": "The block action validates a reason and writes the serialized action to review_events. Both the show and list queries only ask whether a target_blocked event exists. The result contains status but never returns the reason. The client overlay computes local Git availability without recovering the persisted reason, and the export renders only the status.",
+      "reproduction": "As the assigned reviewer, block a pass whose target is missing and enter a concrete recovery request. Read it from the requester's approved session and export the pass. The status is Blocked, and the submitted reason is absent.",
+      "root_cause": "The views reduce a durable block event to a Boolean.",
+      "impact": "The requester cannot learn why a teammate is blocked or what to provide through the review record, even if their own checkout has both commits.",
+      "recommendation": "Project the latest applicable block report for the selected pass with its reason and author after the normal visibility checks. Use it in review detail and selected-pass export, with concise queue text where appropriate.",
+      "tradeoffs": "A report is tied to a pass and reviewer observation. Preserve that scope when Git availability differs between devices.",
+      "verification": "Block a shared pass with an explicit reason and read it as requester, reviewer and an unrelated member. Confirm the reason appears only for authorized readers and remains attached to its original pass after re-review.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "CLI65-005",
+      "title": "Stop hook reports success when the launcher cannot supply its session",
+      "category": "Agent checkpoint reliability",
+      "location": "src/session.rs:417 inherited and :430 ask_launcher; src/cli.rs:518 run, :5417 no_session and :5878 agent_memory_stop; docs/guide/operator-reference.html:819 Pi callback",
+      "evidence": "When a descriptor is absent and the live launcher connection or its reply fails, inherited can return a known unanswered launch with capability None. run passes only the optional capability to capture-stop. A valid Stop event with that None returns success before calling the daemon. Other agent routes use no_session to distinguish an unanswered launcher from a genuinely missing session. The documented Pi callback treats zero as success.",
+      "reproduction": "Stage a checkpoint in a capture-enabled synthetic session. Run a Stop hook through the supported launcher fallback with the inherited descriptor missing, and fault-inject one timeout in the launcher's reply. The hook exits zero and sends no memory_stop request. Capture status still reports a pending summary after the launcher responds again.",
+      "root_cause": "The Stop path uses one success branch for both no applicable event and an unresolved approved launch.",
+      "impact": "The host can report a successful checkpoint when none was committed. A subsequent exit or crash can lose the staged progress.",
+      "recommendation": "Preserve the known unanswered launch state in the Stop route. Return the existing checkpoint recovery diagnostic and a failure status for a Stop associated with an unanswered launcher. Keep harmless behavior for unrelated events and launches without capture.",
+      "tradeoffs": "A transient launcher failure becomes visible to the host. Staging should remain available for retry or manual save.",
+      "verification": "Inject the missing launcher reply with a staged summary, assert a nonzero hook result and no event, restore the reply and assert a repeat saves one checkpoint. Keep the non-Stop and capture-disabled checks.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "CLI65-006",
+      "title": "Task and review transport failures lose operation IDs and retry context",
+      "category": "CLI and MCP error contract",
+      "location": "src/service.rs:2975 task_memory and :3615 request_at_with; src/cli.rs:6025 service_error_body; src/domain.rs:935 remote_pending; src/memory_mcp.rs:87 call",
+      "evidence": "Task and review commands send operation_id under input. request_at_with captures it only from the top level, so a timeout or EOF after dispatch loses the operation ID at the CLI. remote_pending also omits these newer reads from its read set, so a timed-out read reports that a change may still happen. MCP collapses all transport errors to a bare service_unavailable result and drops write uncertainty entirely.",
+      "reproduction": "With a disposable daemon or IPC stand-in, drop the response after receiving a memory append or review request. Its CLI error has no operation ID although the client sent one. Drop an equivalent MCP append response and compare the result. Drop a memory resume or review show response and observe the misleading write-uncertainty metadata.",
+      "root_cause": "The shared timeout plumbing assumes the older flat payload shape, and MCP bypasses the CLI's uncertainty mapping.",
+      "impact": "Agent automation loses the machine-readable retry correlation the contract already provides for ordinary writes. Read failures produce misleading recovery guidance.",
+      "recommendation": "Carry the validated nested operation ID through transport failures for the typed memory and review commands. Mark read operations as reads. Reuse the structured retry and uncertainty mapping in MCP while retaining MCP's own error envelope.",
+      "tradeoffs": "Only report an operation ID from recognized operation-bearing commands. Keep the input out of errors and logs.",
+      "verification": "Drop post-dispatch IPC replies for CLI and MCP reads and writes. Assert that writes carry retryable uncertainty and the original operation ID, reads contain no mutation warning, and same-input replay settles exactly one record.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Launch parses program arguments separately from Postquay flags and passes them as an argument vector. Scoped session authorization is repeated on daemon task and review calls.",
+    "Capture is expressly selected for one task and one launch. The Stop handler bounds and discards host input, and the daemon retains an unsaved summary when its append fails.",
+    "Review target inputs use typed strict decoding. Reads and mutations enforce participant and pass scope, and selected-pass export requires an explicit pass number."
+  ],
+  "coverage": [
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Read dispatch and output handling."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "partial",
+      "note": "Read routes and execution for S13\u2013S16 task memory, capture, MCP, reviews and export, plus launch, help, stdout and service error paths. Older command handlers sampled."
+    },
+    {
+      "module": "src/cli/onboard.rs, src/cli/server_admin.rs",
+      "depth": "partial",
+      "note": "Traced bound run, service and folder lookups and inspected onboarding and admin entry points. Did not exhaust older admin subcommands."
+    },
+    {
+      "module": "src/skills.rs, skills/, prompts/",
+      "depth": "partial",
+      "note": "Read host root mapping and task and review skill guidance. Did not exercise installer transaction recovery or host discovery."
+    },
+    {
+      "module": "src/session.rs, src/task_capture.rs, src/memory_mcp.rs, src/task_checkout.rs",
+      "depth": "partial",
+      "note": "Traced descriptor fallback, subprocess wait, checkpoint stage and Stop, MCP negotiation and tool dispatch, and checkout observation. OS-specific paths were sampled."
+    },
+    {
+      "module": "src/service.rs, src/domain.rs, src/workers.rs",
+      "depth": "partial",
+      "note": "Traced IPC wrapper, admission, task and review dispatch, remote worker actions, checkout response and error handling."
+    },
+    {
+      "module": "src/review.rs, src/review_local.rs, src/review_target.rs, src/review/mutations.rs, src/review/queue.rs, src/server/reviews.rs",
+      "depth": "partial",
+      "note": "Read request, show, mutation, export, notice and replay paths. Did not audit all remote retention and web interactions."
+    },
+    {
+      "module": "README.md, docs/agents.md, docs/host-pilot.md, docs/guide/, docs/hld/18-task-memory-and-reviews.md",
+      "depth": "partial",
+      "note": "Compared CLI setup, recovery, MCP, review and export examples and evidence against source."
+    },
+    {
+      "module": "tests/task_memory.rs, tests/cli.rs, tests/onboard.rs, tests/agent_contract.rs, tests/agent_wait.rs, tests/cli_lifecycle.rs",
+      "depth": "partial",
+      "note": "Read relevant test cases and assertions, including normal replay, capture, MCP, target availability and export. Did not execute."
+    }
+  ],
+  "checks_run": [
+    "Read-only source inspection using rg, sed and line-numbered file reads against the provided Git archive.",
+    "Checked proposed findings against the relevant routing, authorization, retry and rendering guards and existing test source.",
+    "Validated the report against all constraints in docs/audit/briefs/schema.json using a stand-alone standard-library check."
+  ],
+  "limitations": [
+    "No build, product run, sandbox fault injection, measurements, browser exercise, terminal rendering, harness invocation or loopback test in this pass. Findings are source-confirmed only.",
+    "Linux and macOS runtime behavior, native harnesses and live services were not exercised. Windows is outside this release's supported platforms.",
+    "Domain 4 and domain 11 emphasized, with domain 14 limited to CLI, operator documentation and the review detail formatter. Other audit domains received incidental coverage."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,109 @@
+{
+  "summary": "Round 65 independent local core storage review of revision 847bd7c. Four findings cover device retirement accounting, offline replay fairness, local review notice durability and journal schema diagnosis.",
+  "findings": [
+    {
+      "id": "LC65B-001",
+      "title": "One agent can complete device-level retirement while another local copy remains",
+      "category": "Data retention and recovery",
+      "location": "src/shared_task_local.rs:585 apply_retirement; src/shared_task_local.rs:786 cleanup_pending; src/service.rs:25999 background_shared_updates; src/server/shared_task_retention.rs:83 manage and :228 cleanup_status",
+      "evidence": "The journal keys shared task cursors and received records by channel, agent and task in schema_027.sql. Applying retirement deletes only the active binding agent's cursor and scrubs or holds only that agent's outbox rows. The cleanup scheduler can immediately submit the resulting acknowledgement using that binding. The server records confirmation by channel, task and device, then displays it for all memberships of that device. The other agent's cache and synced payloads remain. The operator guide at line 881 describes confirmation per device.",
+      "reproduction": "In a disposable setup with two authorised agents under one profile and device in the same channel, cache one shared task through both bindings. Retire it and reopen the task online through the first binding only. Observe confirmation for that device while the second binding's cursor and received records remain in the journal.",
+      "root_cause": "The cleanup transaction and server acknowledgement use different scopes.",
+      "impact": "The administrator sees a device as cleaned while its active journal still holds retired shared data for a second agent. That agent's last-confirmed cache is also eligible for offline display until its own retirement is applied. This concerns product-managed copies, distinct from draft and backup exceptions documented for operators.",
+      "recommendation": "Apply the authoritative retirement to all local cache scopes belonging to the acknowledged device before sending confirmation. Preserve unsent drafts under the documented policy, retain the necessary ordering markers and prevent delayed feed responses from repopulating a cleaned scope.",
+      "tradeoffs": "An acknowledgement scoped to membership would require protocol and status changes. Device-wide cleanup needs a stable mapping from cached scopes to device identity while preserving per-agent visibility in UI responses.",
+      "verification": "Cache the same synthetic shared task through two agents on one device and through an agent on a second offline device. Read retirement through one binding on the first device and assert both of its cached scopes are cleared or blocked before acknowledgement. Confirm the second device remains unconfirmed and held unsent drafts remain intact.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "LC65B-002",
+      "title": "A stopped or offline destination can starve other shared task replays",
+      "category": "Replay fairness and liveness",
+      "location": "src/task_publication.rs:310 pending; src/shared_task_local.rs:331 pending; src/service.rs:25975 background_shared_updates, especially :26090 and :26174",
+      "evidence": "The publication query returns the first 16 due pending rows globally. The update query returns the first 32 due heads, one per scoped task. The service then skips stopped or offline destinations without changing their eligibility or rotating the scan. Each subsequent service iteration selects the same rows. Cleanup acknowledgement uses a similar bounded selection before binding and profile checks at shared_task_local.rs:786 and service.rs:25999.",
+      "reproduction": "Prepare 16 older pending publications for a stopped or disconnected destination and a later pending publication for a healthy destination. Run multiple replay ticks with the latter online and past its replay barriers. Each tick selects the same older publications and leaves the healthy destination's row unsent. The shared update path has the same condition with 32 older heads for distinct scoped tasks.",
+      "root_cause": "A bounded global SQL prefix is treated as the available work set before liveness and authority are evaluated.",
+      "impact": "Durable updates or publications for an unrelated channel or profile may remain pending indefinitely. Restarting the daemon keeps the same queue ordering and does not clear the obstruction.",
+      "recommendation": "Choose due work fairly across eligible destinations, with bounded scans and per-task head ordering. Ensure rows that cannot be submitted cannot occupy every selection slot on successive ticks.",
+      "tradeoffs": "A cursor or per-destination budget adds scheduler state. Persisting backoff for skipped rows is simpler but requires promptly reconsidering their work when connectivity or channel state changes.",
+      "verification": "Exercise both queue limits using a stopped or disconnected destination and a later online one. Assert the later work commits while the blocked work stays durable, then restore the blocked destination and verify ordered, idempotent replay. Cover an already in-flight prefix and unavailable cleanup bindings.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "LC65B-003",
+      "title": "A crash can commit a local review pass without its inbox notice",
+      "category": "Review delivery and atomicity",
+      "location": "src/review_local.rs:131 request and :269 mutate; src/messages.rs:4505 publish; src/schema_029.sql:22 review_passes",
+      "evidence": "Both local request paths commit the review mutation and its receipt before publishing the ordinary inbox notice. The message commits in its own transaction, and the pass's thread link is updated in a third write. No daemon startup path reconciles a committed local pass with a missing notice or thread link. Retrying the identical operation can repair this. The existing test at tests/task_memory.rs:755 exercises retry after a successful request.",
+      "reproduction": "In a disposable local project, inject an interruption immediately after committing a review request or re-review pass and before its notice publish. Restart the daemon and inspect the review queue and assigned reviewer's inbox without retrying the original operation. The pass survives and the notice is absent.",
+      "root_cause": "A split commit has no durable notice intent or restart recovery. Message-level idempotency only helps after the caller submits the operation again.",
+      "impact": "The reviewer may never discover a committed request through the intended inbox workflow. A later interruption can leave a delivered notice with a missing pass-to-thread link.",
+      "recommendation": "Commit the review, notice and thread link in one journal transaction, or store an idempotent notice intent with the review commit and reconcile it durably on startup and during normal processing.",
+      "tradeoffs": "A single transaction requires a transaction-aware local message publish helper. Durable intent permits a short delivery delay and adds a small recovery state machine.",
+      "verification": "Inject failures after each write boundary for request and re-review, restart with no caller retry, and assert exactly one notice is visible and the pass links to its actual thread. Retain successful exact-retry and changed-input conflict cases.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "LC65B-004",
+      "title": "Current journal diagnosis accepts missing review projection columns",
+      "category": "Schema validation and diagnostics",
+      "location": "src/journal.rs:924 validate, :130 Journal::open and :190 diagnose; src/review.rs:139 request",
+      "evidence": "Version 29 validation checks the review table and index names. It never checks required review columns. A synthetic schema with review_passes.target_json removed still has every named object and returns ok from SQLite quick_check, while the review projection query fails. Journal::open and diagnose use the same incomplete structural check. Version 23 through 28 task table checks likewise cover only selected columns.",
+      "reproduction": "Apply the journal migrations in memory, drop the non-indexed review_passes.target_json column and keep user_version at 29. All eight review names expected by validation remain and quick_check is ok. A projection read selecting target_json fails. The product startup and diagnosis result follows from source inspection.",
+      "root_cause": "The per-version structural verification for current review tables checks object existence without the columns the runtime queries require.",
+      "impact": "An incomplete journal can be accepted and diagnosed complete, then fail only when users open or write reviews. Operators lose the early diagnostic and clear recovery boundary intended by journal validation.",
+      "recommendation": "Validate required review columns and complete the equivalent field lists for current task storage. Return an incomplete-schema diagnostic that identifies the affected table and field.",
+      "tradeoffs": "Additional SQLite metadata queries add modest startup work. Keep checks version-aware so valid old journals still migrate.",
+      "verification": "Create an incomplete version 29 fixture with every expected table and index still present. Assert startup refuses it and diagnosis names the missing field. Exercise fresh creation and upgrades from versions 23 through 28 with intact data.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Journal migrations transactionally advance user_version along with schema changes. All 29 migration SQL files loaded from an empty in-memory SQLite database.",
+    "Unix IPC uses peer UID checks, owner-only endpoints, whole-request timeout logic and bounded message reads.",
+    "Spool staging reserves bounded quota before copying and commits staged metadata under channel, profile and size guards. Startup distinguishes referenced staged files from interrupted or orphaned work.",
+    "Local trim re-evaluates eligibility before mutation, uses savepoints for whole threads and checks failed filesystem removal after row commits."
+  ],
+  "coverage": [
+    {"module": "src/retention.rs", "depth": "partial", "note": "Read local preview barriers and attachment selection, policy dispatch and trim mutation, cleanup and interruption bookkeeping. Selected tests and shared eligibility paths reviewed. No full test audit."},
+    {"module": "src/journal.rs and src/schema.sql through src/schema_029.sql", "depth": "partial", "note": "Read open, diagnosis and migration configuration, late-version validation and relevant S13 through S16 DDL. Executed all migration SQL in memory. Read selected test locations and cases."},
+    {"module": "src/bindings.rs", "depth": "partial", "note": "Traced detach, pending count and export, reattach, purge marker and binding context call sites. Remaining lifecycle and provisioning paths and the test module were sampled."},
+    {"module": "src/spool.rs", "depth": "partial", "note": "Read reservation, staged state, manifest references, release and startup sweep. Sampled tests and did not run the file pool."},
+    {"module": "src/file_io.rs", "depth": "partial", "note": "Read source inspection and open, bounded reads, copy, verification, cleanup and file pool dispatch and shutdown. Sampled tests and platform-specific branches."},
+    {"module": "src/domain.rs", "depth": "partial", "note": "Read error and request definitions, envelope, exit code translation and selected shared task and review error call sites. Did not trace every server error."},
+    {"module": "src/contract.rs", "depth": "full", "note": "Read advertised operations, feature gates, limits, request field allowlists and contract tests. Tests were inspected only."},
+    {"module": "src/ipc/mod.rs and src/ipc/unix.rs", "depth": "partial", "note": "Read limits, timeouts, Unix framing, connection ownership, listener lifecycle, endpoint fallback and state lock paths. Sampled Unix test and platform-specific credential helpers. No socket runtime check."},
+    {"module": "src/ipc/windows.rs", "depth": "skimmed", "note": "Read named-pipe framing, cancellation and peer SID excerpts. Windows is outside the release support described in the review brief and was not run."},
+    {"module": "S13 through S16 callers and storage consumers", "depth": "partial", "note": "Traced src/service.rs task replay and deferred handling, src/shared_task_local.rs, src/task_publication.rs, src/task_lifecycle.rs, src/review_local.rs, review projections and receipts, local message publish, server shared-task page and retirement acknowledgement, and parts of tests/task_memory.rs. Other service and server flows are outside this pass."},
+    {"module": "Audit domains 1, 2, 5 and 9", "depth": "partial", "note": "Prioritised durability, retention, task replay and contract edges. Reviewed source and SQL fixtures. No full send-through-display exercise, fault injection or resource measurements."}
+  ],
+  "checks_run": [
+    "Read-only source and documentation inspection at 847bd7c, with local cross-reference searches.",
+    "Applied 29 migration SQL files in Python SQLite 3.45.1 in memory with foreign keys enabled, then verified a missing review projection column remained undetected by object-name checks and SQLite quick_check.",
+    "Validated this report against the required keys, types, additional-property restrictions and enums in the snapshot audit JSON schema."
+  ],
+  "limitations": [
+    "Source review and isolated SQLite diagnostics only. The Postquay program, Rust suite and scripts/verify.py were not run for this pass.",
+    "No daemon, loopback server, real account, live channel, platform integration, crash injection, backup restore, browser or terminal workflows were exercised. No timing or throughput measurements were taken.",
+    "No native macOS or Windows execution was performed."
+  ],
+  "release_blockers": [
+    "Resolve LC65B-001 before treating the displayed device confirmation as proof that the device has cleared its shared task cache."
+  ]
+}

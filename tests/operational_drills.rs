@@ -186,6 +186,9 @@ impl UploadLauncher {
         command
             .args(&launcher)
             .current_dir(cwd)
+            // Like the wake supervisor, this fixture owns hard cleanup of
+            // the entire group, including the sleeping agent.
+            .env("POSTQUAY_WAKE_PROCESS_GROUP", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

@@ -30,3 +30,5 @@ The [Cycle 62 implementer checks](cycles/62/implementer.md) cover a nested S13 b
 The [Cycle 63 implementer checks](cycles/63/implementer.md) cover delayed membership decisions, failed cache and spool cleanup, and the networkless reboot test. The reboot test uses two guest boots and checks the saved manual stop and channel states. The Linux walkthrough, Chromium checks and Windows GNU cross-Clippy passed on the Cycle 63 build.
 
 The [Cycle 64 implementer checks](cycles/64/implementer.md) exercise interrupted skill updates and the two bounded performance paths. The skill checks cover both a real write refusal and a concurrent edit in disposable projects. The offline operator guide describes how to finish the interrupted update.
+
+The [Cycle 65 specialist reports](cycles/65) all describe their coverage of the same `847bd7c` snapshot. The [implementer record](cycles/65/implementer.md) records Linux launcher PID and pseudo-terminal interrupt tests and the product changes made after export. All thirteen reports are present. The recorded findings prevent a clean-round credit.

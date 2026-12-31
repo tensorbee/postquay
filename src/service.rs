@@ -7494,8 +7494,13 @@ fn needs_a_remote_slot(
             value.get("scope").and_then(Value::as_str) == Some("server")
         }
         "history_policy_status" => value.get("profile").is_some_and(Value::is_string),
+        "review_operator_list" | "review_operator_show" => value
+            .get("binding")
+            .and_then(Value::as_str)
+            .and_then(|binding| bindings::binding_context(connection, binding).ok())
+            .is_none_or(|binding| binding.remote_channel_id.is_some()),
         "send" | "reply" | "resolve" | "receipt" | "attachment" | "review_request"
-        | "review_show" => {
+        | "review_show" | "review_mutate" | "review_list" => {
             let channel_id = value
                 .get("session")
                 .and_then(Value::as_str)
@@ -19505,7 +19510,14 @@ fn resolve_deferred(
                 }
                 WorkerOutcome::Failed(cause) => {
                     let error = remote_failure_body(&cause, RemoteFailureClass::Command);
-                    let body = if matches!(cause, WorkerFailure::Remote(_)) {
+                    let body = if matches!(&cause, WorkerFailure::Remote(code) if code == "session_closed")
+                    {
+                        crate::task_publication::delay(journal.connection(), &operation_id);
+                        error.with_operation_id(&operation_id)
+                    } else if matches!(
+                        cause,
+                        WorkerFailure::Remote(_) | WorkerFailure::GrantRevoked
+                    ) {
                         let _ = crate::task_publication::hold(
                             journal.connection(),
                             &operation_id,
@@ -25984,9 +25996,6 @@ fn background_shared_updates(
         return Vec::new();
     }
     let now = crate::server::sessions::epoch_seconds(std::time::SystemTime::now());
-    let Ok(rows) = crate::shared_task_local::pending(journal.connection(), now) else {
-        return Vec::new();
-    };
     let active: HashSet<&str> = in_flight
         .iter()
         .filter_map(|entry| match &entry.deferred.kind {
@@ -26001,6 +26010,16 @@ fn background_shared_updates(
             if room.is_full() {
                 break;
             }
+            if crate::shared_task_local::defer_cleanup(
+                journal.connection(),
+                &binding_id,
+                &task,
+                now,
+            )
+            .is_err()
+            {
+                continue;
+            }
             let Ok(binding) = bindings::binding_context(journal.connection(), &binding_id) else {
                 continue;
             };
@@ -26012,16 +26031,6 @@ fn background_shared_updates(
                     .by_id(&profile)
                     .is_none_or(|entry| entry.connection() != "online")
                 || runtime.has_pending_auth_loss(&profile)
-            {
-                continue;
-            }
-            if crate::shared_task_local::defer_cleanup(
-                journal.connection(),
-                &binding_id,
-                &task,
-                now,
-            )
-            .is_err()
             {
                 continue;
             }
@@ -26052,11 +26061,21 @@ fn background_shared_updates(
             });
         }
     }
-    if let Ok(shares) = crate::task_publication::pending(journal.connection(), now) {
+    let publication_after = runtime
+        .shared_publication_after
+        .as_ref()
+        .map(|(created, operation)| (created.as_str(), operation.as_str()));
+    if let Ok(shares) =
+        crate::task_publication::pending(journal.connection(), now, publication_after)
+    {
+        if shares.is_empty() {
+            runtime.shared_publication_after = None;
+        }
         for share in shares {
             if room.is_full() {
                 break;
             }
+            runtime.shared_publication_after = Some((share.created_at, share.operation.clone()));
             if !room.has(&share.profile) || active.contains(share.operation.as_str()) {
                 continue;
             }
@@ -26125,10 +26144,19 @@ fn background_shared_updates(
             });
         }
     }
+    let Ok(rows) =
+        crate::shared_task_local::pending(journal.connection(), now, runtime.shared_update_after)
+    else {
+        return jobs;
+    };
+    if rows.is_empty() {
+        runtime.shared_update_after = 0;
+    }
     for row in rows {
         if room.is_full() {
             break;
         }
+        runtime.shared_update_after = row.sequence;
         if active.contains(row.operation.as_str()) {
             continue;
         }

@@ -97,6 +97,11 @@ pub fn request(
         .and_then(|_| input.target.fingerprint(root));
     let now = crate::server::events::rfc3339_utc(SystemTime::now());
     let tx = db.transaction().map_err(storage)?;
+    if let Some(receipt) = review::replay_request(&tx, &actor, &input).map_err(error)?
+        && receipt["thread_id"].is_string()
+    {
+        return Ok(receipt);
+    }
     let reviewer: String = tx
         .query_row(
             "SELECT agent_id FROM memberships WHERE channel_id = ?1 AND display_name = ?2",
@@ -129,9 +134,6 @@ pub fn request(
         fingerprint: fingerprint.as_deref(),
     };
     let mut receipt = review::request(&tx, &actor, &input, &resolved).map_err(error)?;
-    tx.commit().map_err(storage)?;
-    // The ordinary inbox has a durable idempotent operation of its own. A
-    // retry after either commit converges on the same review and notice.
     let review_id = receipt["review_id"].as_str().expect("local review receipt");
     let fields = json!({
         "kind": "question",
@@ -140,8 +142,8 @@ pub fn request(
         "subject": format!("Review requested {review_id}"),
         "body": format!("Review {review_id}, pass 1. Use postquay agent review show --id {review_id} --json."),
     });
-    let sent = messages::send(
-        db,
+    let sent = messages::send_in_transaction(
+        &tx,
         context,
         &attribution(grant),
         fields.as_object().expect("notice fields"),
@@ -150,11 +152,8 @@ pub fn request(
         .as_str()
         .or_else(|| sent["message_id"].as_str())
         .ok_or_else(|| error(review::Error::Store))?;
-    db.execute(
-        "UPDATE review_passes SET thread_id = ?3 WHERE channel_id = ?1 AND review_id = ?2 AND pass = 1",
-        params![actor.channel, review_id, thread],
-    ).map_err(storage)?;
-    receipt["thread_id"] = json!(thread);
+    review::record_notice(&tx, &actor, &mut receipt, thread).map_err(error)?;
+    tx.commit().map_err(storage)?;
     Ok(receipt)
 }
 
@@ -269,26 +268,22 @@ pub fn mutate(
     let tx = db.transaction().map_err(storage)?;
     let mut receipt =
         review::mutations::mutate(&tx, &actor, &input, &observation).map_err(error)?;
-    tx.commit().map_err(storage)?;
-    if matches!(input.action, Action::Rerequest { .. }) {
+    if matches!(input.action, Action::Rerequest { .. }) && receipt["thread_id"].is_null() {
         let notice = receipt["notice_id"]
             .as_str()
             .ok_or_else(|| error(review::Error::Store))?;
         let pass = receipt["pass"]
             .as_i64()
             .ok_or_else(|| error(review::Error::Store))?;
-        let thread = rereview_notice(db, context, grant, &view, id, pass, notice)?;
-        db.execute(
-            "UPDATE review_passes SET thread_id = ?4 WHERE channel_id = ?1 AND review_id = ?2 AND pass = ?3",
-            params![actor.channel, id.to_string(), pass, thread],
-        ).map_err(storage)?;
-        receipt["thread_id"] = json!(thread);
+        let thread = rereview_notice(&tx, context, grant, &view, id, pass, notice)?;
+        review::record_notice(&tx, &actor, &mut receipt, &thread).map_err(error)?;
     }
+    tx.commit().map_err(storage)?;
     Ok(receipt)
 }
 
 fn rereview_notice(
-    db: &mut Connection,
+    db: &rusqlite::Transaction<'_>,
     context: &Context,
     grant: &Grant,
     view: &Value,
@@ -316,7 +311,7 @@ fn rereview_notice(
         let fields = json!({
             "kind": "clarification", "operation_id": notice, "parent_id": parent, "body": body,
         });
-        match messages::reply(
+        match messages::reply_in_transaction(
             db,
             context,
             &attribution,
@@ -340,7 +335,7 @@ fn rereview_notice(
         "kind": "question", "operation_id": notice, "to": recipient,
         "subject": format!("Re-review requested {id}"), "body": body,
     });
-    let sent = messages::send(
+    let sent = messages::send_in_transaction(
         db,
         context,
         &attribution,

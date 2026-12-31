@@ -1,0 +1,159 @@
+{
+  "summary": "Static operations and recovery review of the provided 847bd7c snapshot. Five confirmed material defects were traced in S16 review recovery, deletion history, rollback ingress and provisioning. The review assumes Postquay has no existing deployments and makes no claim that a historical installed client needs support.",
+  "findings": [
+    {
+      "id": "C65-OPS-001",
+      "title": "A restored review can accept a stale assessment against a replacement revision",
+      "category": "Recovery and review integrity",
+      "location": "src/review/mutations.rs:11,108,155,254 (Mutation, mutate); src/workers.rs:2235 (MutateReview); src/server/reviews.rs:253,265,284 (mutate); src/review.rs:194 (show)",
+      "evidence": "Pass numbers are allocated as active pass plus one. A restore preserves the saved review ID, active pass and channel generation. A later re-request can reallocate the rolled-back pass number to another full target. Finding input names only the review and numeric pass. Assess also identifies a finding, but has no expected pass identity. The remote worker fetches the current pass and derives observed_head from that fetched target. The server compares that observation to the same current target, so this checks checkout availability and cannot tell which revision the original evidence concerned. The existing verdict-head comparison guards verdict writes themselves, but a clean verdict uses finding states already written for the pass.",
+      "reproduction": "Static trace: a backup contains pass 1 and an open finding. The requester opens pass 2 at B, and the reviewer saves or submits an assessment for the carried finding. Restore the backup, then open pass 2 at C. Retry the assessment with its original operation UUID in a fresh authorised session, with C available in the checkout. The rolled-back database has no assessment receipt, the original finding still exists, and the new pass matches the supplied number. The assessment applies to C. A saved Finding action has the same pass identity gap.",
+      "root_cause": "The mutable timeline position doubles as the stable identity of an immutable target, while the retry contract does not require the caller to supply the target identity it originally observed.",
+      "impact": "Evidence about B can verify a finding against C. This can remove a required check from the clean-verdict gate and attach stale file locations to the wrong revision after normal backup recovery.",
+      "recommendation": "Expose a stable pass identity, such as its request operation UUID, with pass details. Bind findings, assessments, block reports, and re-requests to an expected pass identity and check it before any new side effect. Keep the explicit verdict target check and exact-input receipt replay.",
+      "tradeoffs": "Requires coordinated client, validation and operator-example updates. The existing request operation ID is already stored and can serve as a durable identity.",
+      "verification": "Use synthetic revisions A, B and C in a two-home restore drill. Verify stale finding and assessment input for B refuses when pass 2 has been recreated at C, the carried finding stays awaiting verification, and an assessment explicitly targeting C still succeeds.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "C65-OPS-002",
+      "title": "Concurrent deletion exports can publish incomplete or older recovery evidence",
+      "category": "Backup and recovery reliability",
+      "location": "src/backup.rs:2149,2164,2175 (run_deletions); src/backup.rs:2578,2633 (write_file, write_atomic); docs/guide/operator-reference.html:260,882",
+      "evidence": "The same output path is reused by the operator examples. Each export takes a SQLite snapshot, drops it, then writes without a per-output lock. write_atomic opens the same fixed <name>.tmp with create and truncate on every invocation. If two writers hold that inode, the first rename can publish while the other writer is still using its open descriptor. Even with distinct temporary files, an exporter reading before a retirement can finish after an exporter reading after it and replace the newer evidence.",
+      "reproduction": "Static trace: a scheduled deletion export and an export after a synthetic shared-task retirement overlap on the configured output. The export that read the older state can finish last, or both can write through the same temporary inode. The final file need not match the records counted by the successful command.",
+      "root_cause": "The export only protects SQLite read consistency. It has no serialization covering both snapshot selection and file publication, and the shared temporary path defeats the assumed publish-by-rename isolation.",
+      "impact": "Off-host replication can preserve stale or invalid deletion evidence. Invalid evidence blocks restore. Valid but older evidence can allow a previously retired record to return from a pre-retirement backup.",
+      "recommendation": "Acquire a stable per-output lock before opening the read snapshot, publish through a unique exclusive temporary sibling, and keep the lock until rename and parent synchronization complete. Return an explicit busy result if serialization is nonblocking.",
+      "tradeoffs": "A scheduled and manual export of the same path may briefly contend. Exports to different paths remain independent.",
+      "verification": "Pause one export before or during publication using a synthetic fixture and overlap a second export around a task retirement. Verify the final log cannot regress or change after publication, and that configured retry preserves the retirement.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C65-OPS-003",
+      "title": "Readiness reports deletion evidence as verified after the operator override",
+      "category": "Recovery status and observability",
+      "location": "src/backup.rs:1277,1531,1559 (restore_into); src/server/mod.rs:451,559,635 (reconcile_pending_deletions, serve_async); tests/backup.rs:1391",
+      "evidence": "The explicit override makes deletions_independent false in the restore report. The restored tree stores only the versioned deletion records. Startup applies the records but cannot recover their provenance. The readiness JSON prints deletions_unverified:false unconditionally, including after an override or restart.",
+      "reproduction": "Static trace: take a valid synthetic backup, restore using the explicit no-independent-log option, then start the restored server. The restore correctly warns and reports false for independent evidence. The startup result still says deletions_unverified:false.",
+      "root_cause": "The restore command computes provenance but does not persist it. Startup claims more than its pending record replay can establish.",
+      "impact": "Operators or automation relying on readiness can mistake an acknowledged deletion-history gap for a verified restore and put service back into use while post-backup retirements or purges may be missing.",
+      "recommendation": "Persist a small provenance record with the restore tree and report it through startup diagnostics after reconciliation and subsequent restarts. Distinguish an independently supplied log from a completeness guarantee. Consider removing the misleading field if the product does not intend to support it.",
+      "tradeoffs": "Older or manually assembled directories may need an unknown-provenance state. Readiness to serve can stay separate from the authority of the deletion history.",
+      "verification": "Extend the existing override restoration test to start and restart the replacement server and assert the unverified status. Assert the independently supplied case and an ordinary fresh server separately.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C65-OPS-004",
+      "title": "The rollback runbook starts the public backend before restored access records are corrected",
+      "category": "Operator restore and access recovery",
+      "location": "deploy/rollback.md:26,56,66 (Rollback sequence); docs/guide/operator-reference.html:272,292; deploy/Caddyfile.template:27,35; src/cli/server_admin.rs:165,527,573",
+      "evidence": "The rollback procedure stops Postquay only, then instructs the operator to remove access changes since the backup after starting it. The shipped Caddy configuration continuously proxies the public domain to the loopback Postquay listener. The runbook says to keep people away during correction but does not establish an ingress control or direct the cleanup to an offline step. The backup stores revocations known at snapshot time and restore invalidates browser sessions and outstanding links, but neither captures a post-snapshot removal nor prevents an account using its restored password or other older credential via the still-running proxy.",
+      "reproduction": "Static trace: on a future deployment with the shipped proxy, roll back in place to a backup made before an access change. Follow the enumerated stop and start sequence. Once Postquay is ready, Caddy routes the public hostname to the restored service before the operator can complete the specified access reconciliation.",
+      "root_cause": "The in-place procedure couples backend readiness with public reachability, yet schedules credential and membership corrections after readiness.",
+      "impact": "There is an avoidable access window during a disaster recovery operation. The same ordering can allow normal clients to create writes while the operator is still validating the restored data and access state.",
+      "recommendation": "Make ingress isolation explicit before restart and verify it from outside. Keep it fenced while reconciling accounts, devices and keys and performing synthetic checks, and explicitly reopen traffic after acceptance. Document which administrative commands can be used before startup.",
+      "tradeoffs": "The procedure intentionally extends public maintenance through validation. Replacement environments already isolated from public ingress can use the same validation gate.",
+      "verification": "In an isolated two-listener drill, use a synthetic access change after the snapshot and verify the public side cannot reach the restored service until the access correction is in place and the operator releases ingress.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C65-OPS-005",
+      "title": "Provisioning can report completion while the backend is failing to start",
+      "category": "Deployment readiness and failure recovery",
+      "location": "deploy/provision.sh:235,270,282; deploy/postquay.service:15,29; src/server/check.rs:111,144; src/server/mod.rs:518,538,556",
+      "evidence": "The read-only config check inspects configuration, state paths, database header, and headroom but does not bind or migrate. The unit uses Type=simple with Restart=on-failure. After systemctl enables and restarts it, provision.sh prints completion without a bounded check of the actual application readiness. A failed migration or occupied backend port can occur after systemd has accepted startup.",
+      "reproduction": "Static trace: on a disposable first host, let the valid candidate and rendered configuration pass --check-config while the configured loopback port is occupied. The real server must fail bind, but a Type=simple unit can report successful activation to the script before that application check.",
+      "root_cause": "The script treats supervisor acceptance of a process start as application readiness.",
+      "impact": "An operator or deployment automation can move to DNS, setup or pilot steps while Postquay is restarting or unavailable. The failure is diagnosed at a later and less useful point.",
+      "recommendation": "Add bounded local /readyz verification tied to the started unit and fail with a journal hint if readiness is not reached. Prefer checking a unit-owned readiness signal as well so an unrelated listener cannot satisfy the check.",
+      "tradeoffs": "Provisioning may wait through legitimate migrations, so the readiness deadline needs a clear timeout and recovery message.",
+      "verification": "Exercise a successful synthetic start, an occupied port, and an application startup failure after static checks on a disposable systemd host. Require a nonzero provisioning result when the new unit does not serve its own readiness.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Server restore verifies a staged copy, refuses a nonempty target, and reconciles pending deletion records before serving requests.",
+    "The S14 append path binds replay to the identity of the source event as well as its ordinal. The existing restoration fixture also asserts retired task payload and replay are unavailable after startup.",
+    "Local snapshots use an owner-only file, a pinned SQLite read transaction and file synchronization. Local rollback fingerprints table contents, including new task and review tables, to guard later writes.",
+    "The release workflow pins action revisions and Linux container digests, compares embedded web output with a clean build, and gates release on disposable install rehearsal."
+  ],
+  "coverage": [
+    {
+      "module": "src/backup.rs; tests/backup.rs; tests/server_deletions.rs; tests/server_purge.rs",
+      "depth": "partial",
+      "note": "Traced create lease entry, restore validation and staging, tombstone reads and independent export, revocation scope and readiness edge. Read restoration, override and shared-task-retirement assertions. Did not exhaust backup storage and encryption adapters or every existing fixture."
+    },
+    {
+      "module": "src/server/mod.rs; src/server/check.rs; src/server/purge.rs; src/server/shared_task_retention.rs; src/server/shared_task_updates.rs; src/server/schema/032_task_memory.sql and 034_shared_task_retention.sql",
+      "depth": "partial",
+      "note": "Read startup lock, config check database/header handling, delete reconciliation, readiness and workers. Traced restored task retirement and shared append source-event anchor. Full server migrations and purge worker phases were outside this pass."
+    },
+    {
+      "module": "src/review.rs; src/review/mutations.rs; src/review_local.rs; src/server/reviews.rs; src/server/schema/035_revision_reviews.sql; src/service.rs; src/workers.rs; tests/task_memory.rs",
+      "depth": "partial",
+      "note": "Traced review pass lookup and ID allocation, receipt replay, finding and assessment checks, target-availability observation, remote dispatch and startup, and sampled task snapshot and S16 acceptance assertions. Did not audit the entire 54k-line service or full review UI and authorization matrix."
+    },
+    {
+      "module": "src/self_update.rs; src/doctor.rs; src/supervisor.rs; src/snapshot.rs",
+      "depth": "partial",
+      "note": "Read local snapshot creation and bounded SQLite copy, local rollback digest and schema guard, sampled doctor sections and platform registration implementation. Update replacement, rollback phase recovery and launchd test matrix were not exhaustively traced."
+    },
+    {
+      "module": "src/legacy/{adapter,cutover,import,inventory,protocol,share,writer}.rs",
+      "depth": "skimmed",
+      "note": "Mapped module boundaries, startup reconciliation, role lock, scan, publication, cutover and rollback entry points. Did not audit each path or exercise a share."
+    },
+    {
+      "module": "deploy/{Caddyfile.template,postquay.service,server.toml.template,provision.sh,pilot-check.sh,README.md,rollback.md}; src/cli/server_admin.rs; tests/{deploy.rs,test_deploy.py}",
+      "depth": "partial",
+      "note": "Read proxy and unit templates, touched paths and service activation in provisioning, readiness and restore checks in the pilot script, rollback and recovery ordering, administrative DB open and remove paths, and targeted static test assertions. Firewall rules were referenced by the runbooks but not reviewed line by line."
+    },
+    {
+      "module": ".github/workflows/{release,preview}.yml; build.rs; Cargo.toml; Cargo.lock; web/package-lock.json; packaging/install.sh; scripts/{release,verify,sprint_workflow}.py",
+      "depth": "partial",
+      "note": "Traced release build, sign, rehearse, publish and web CI gates. Read build metadata and Cargo manifest, sampled lockfile package/engine metadata, and followed installer verification and replacement entry points. Did not audit each dependency, updater shell helper or other scripts."
+    },
+    {
+      "module": "docs/guide/{index,operator-reference}.html; docs/{publishing,digitalocean,installation,retention,removal}.md; docs/hld/18-task-memory-and-reviews.md; docs/release/{RELEASE_CANDIDATE,RELEASE_DECISION}.md; docs/sprints/as-built/S14 and S16; .claude/reviews/F-083-working-pass-1.md",
+      "depth": "partial",
+      "note": "Read operator recovery, task, review and installation sections, HLD review and storage contracts, release conditions and targeted acceptance evidence. No rendered browser or native terminal check."
+    }
+  ],
+  "checks_run": [
+    "python3 -B scripts/sprint_workflow.py status reported all four S16 stories done and an empty ready queue.",
+    "bash -n deploy/provision.sh, bash -n deploy/pilot-check.sh and sh -n packaging/install.sh all exited 0.",
+    "Parsed web/package-lock.json to inspect the recorded Node engines for Vite, Vitest, jsdom, @vitejs/plugin-react and TypeScript. Node 24 meets those recorded constraints.",
+    "Static source traces and read-only inspection of test assertions. No product tests were executed and no performance measurements were made."
+  ],
+  "limitations": [
+    "Provided snapshot has no .git directory. The review used the supplied revision label and did not independently query Git metadata.",
+    "No build, test suite, service, application, app-store or release workflow was run. No local Postquay state, credentials, legacy share, live host, browser, terminal UI, or platform keychain was used.",
+    "No dependency advisory database or full licence audit was run. Linux arm64, Intel macOS, Apple Silicon and live Linux deployment were not verified by this pass. Windows is outside the documented release support."
+  ],
+  "release_blockers": [
+    "The repository decision remains conditional. Its recorded production key ceremony, stable HTTPS URL and DNS verification, native macOS evidence, live deployment and coding-host pilot, real legacy inventory and shipping-artefact acceptance are pending outside this pass.",
+    "Before relying on an independently exported deletion log operationally, verify that concurrent exports preserve the latest authoritative records and that the override cannot be presented as verified closure.",
+    "Before accepting S16 exact-revision verification after restore, reject saved assessments for a superseded target even when the numeric pass has been reused."
+  ]
+}

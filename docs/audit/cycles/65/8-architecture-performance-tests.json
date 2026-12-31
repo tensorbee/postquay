@@ -1,0 +1,185 @@
+{
+  "summary": "Independent architecture, performance and tests pass on snapshot 847bd7c, concentrating on S13–S16. Six source-confirmed findings cover daemon and terminal blocking, selected-task and review query scaling, and the browser review queue. Query access paths were checked in host SQLite. This pass produced no product benchmark or runtime verification.",
+  "findings": [
+    {
+      "id": "ARCH65-001",
+      "title": "Review Git and file reads stall the daemon’s request loop",
+      "category": "architecture / responsiveness",
+      "location": "src/service.rs:1351–1389 (dispatch), 10295–10338 (local review commands), 10490–10514 (operator review commands), 19546–19564 (remote review completion). src/review_local.rs:82–99, 161–218, 238–271, 355–386. src/review_target.rs:66–133. src/task_checkout.rs:15–56.",
+      "evidence": "The daemon calls the local review functions inline. Show checks two commits and, for a working-tree target, fingerprints staged, unstaged and declared untracked changes. Local list calls scoped_show for every row on the page, including already-verdict rows, and eagerly computes both the full findings view and target state. A valid 16-row page of working-tree reviews can invoke up to 336 Git subprocesses, plus file reads. Each subprocess has its own three-second wait budget. Remote show obtains the server response on a profile worker, then checks Git inline in the daemon’s completion path. Byte and row caps limit each job’s data size. No worker handoff or shared observation budget protects the daemon.",
+      "reproduction": "Create a disposable bound workspace with several working-tree reviews. Delay one legitimate Git observation with a controlled test seam, then run review list or show concurrently with an ordinary status or inbox request. Repeat for a remote show whose server response has already returned.",
+      "root_cause": "The S16 implementation put target observation inside data projection and synchronous local dispatch. List reuses the complete selected-pass path to derive one status field.",
+      "impact": "A review read or mutation can delay unrelated IPC, worker completion and daemon maintenance across local bindings. A slow local Git checkout can make an otherwise healthy daemon appear unresponsive.",
+      "recommendation": "Keep queue SQL and review state updates on the daemon. Schedule filesystem and Git observations on a bounded worker with a per-operation budget. Give list a minimal status path and avoid recomputing unavailable/stale state for verdict rows whose displayed status cannot change. Recheck authority and the expected pass or target before accepting mutations after deferred work.",
+      "tradeoffs": "A deferred path needs cancellation and stale-result fencing. The change should preserve on-demand availability checks and receipt replay semantics.",
+      "verification": "Use a barrier-controlled Git probe and prove independent IPC remains responsive, a queue page avoids full finding reconstruction, and a concurrent pass or binding change cannot apply an obsolete observation.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "ARCH65-002",
+      "title": "The review TUI stops handling keys while it waits for IPC",
+      "category": "UI architecture / responsiveness",
+      "location": "src/review_tui.rs:24–65 (request, refresh, open), 123–177 (key, run). src/service.rs:2971–2973, 3535–3543 (review timeouts). src/ipc/mod.rs:20–25.",
+      "evidence": "The initial list fetch runs before the terminal starts. Enter, refresh, next page and first page synchronously call task_operator from the terminal’s key handler. While it waits, the loop cannot draw, read Escape or q, process resize, or observe a terminal signal. Both operator commands use the 80-second deferred read budget, including shared queries which can incur HTTP timeouts. The 200 ms poll interval only applies between those synchronous calls.",
+      "reproduction": "Open the reviews TUI against a disposable daemon or loopback server and hold an operator list or show reply. Exercise keyboard exit and resize while the response is pending.",
+      "root_cause": "The terminal directly owns the request/reply wait and starts with no loading state. A slow or unavailable service blocks the same thread that handles input.",
+      "impact": "Users can see a blank launch or a frozen review panel and cannot immediately dismiss it from the keyboard. This occurs independently of daemon responsiveness when a remote profile is slow.",
+      "recommendation": "Move queue and detail requests to an asynchronous bounded path with a visible loading state. Keep the event loop responsive and discard replies for superseded selections. Start with one request in flight or coalesce refreshes.",
+      "tradeoffs": "The panel will need to track the pending request identity, its selection and its cursor. Keep the old rows available while refreshing.",
+      "verification": "Add a terminal harness test with a held fake IPC reply. Verify the panel is rendered, q and Escape are handled, a resize is visible, and a stale reply cannot open the wrong pass.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "ARCH65-003",
+      "title": "A selected shared-task page scans unrelated task history",
+      "category": "database / scalability",
+      "location": "src/server/shared_tasks.rs:315–358, 395–435 (page). src/server/schema/032_task_memory.sql:23–24 (channel and task feed indexes). src/client/http.rs:1290–1314 (selected task and cursor URL).",
+      "evidence": "Selected-task reads share an optional predicate with the channel-wide feed. The clause (?4 IS NULL OR task_id = ?4) leaves task_id outside the index search. EXPLAIN QUERY PLAN with the snapshot migrations and a non-null task selected shared_task_feed using channel_id and the event_order lower bound. SQLite still filters all intervening events from other tasks. The 16-row and byte caps apply to emitted records. The early visible-task query only proves there is at least one visible event in the specified task.",
+      "reproduction": "In a disposable channel, give one task an early visible record, append many updates to other tasks, and fetch the selected task just after its last record. Compare the plan and VM work as unrelated history grows.",
+      "root_cause": "One cached statement is used for both the multiplexed channel feed and the single-task feed even though they have different usable index prefixes.",
+      "impact": "Reading or refreshing a quiet task becomes slower as other tasks accumulate in the channel. Slow reads can occupy the server’s blocking reader work with small or empty responses.",
+      "recommendation": "Use separate statements for task-specific and channel-wide reads. The task variant can constrain channel_id, task_id and event_order with shared_task_visible_history while preserving visibility, conflict, retirement and byte-budget behavior.",
+      "tradeoffs": "Two statements must keep the same projection and filtering rules. No new index should be necessary.",
+      "verification": "Verify the selected-task plan constrains all three index keys and compare first, next and empty-tail pages amid unrelated updates. Assert visibility boundaries, retirement markers and conflicts remain unchanged.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH65-004",
+      "title": "Review mutations rebuild assessment history on the single server writer",
+      "category": "database / scalability",
+      "location": "src/review/mutations.rs:95–108, 183–215, 296–353 (mutate and findings). src/review.rs:176–206 (show). src/server/reviews.rs:232–266, 284–296 (mutate). src/server/db.rs:1022–1036 (writer). src/schema_029.sql:56 and src/server/schema/035_revision_reviews.sql:56.",
+      "evidence": "Every view loads the findings, then issues one query per finding for its latest assessment. Each query filters json_extract(event_json, '$.finding_id') and sorts by event_order across pass <= requested pass. The current index supports the pass range. Host SQLite reports a temporary ORDER BY B-tree and no finding-key lookup. Server mutation builds a full view inside BEGIN IMMEDIATE before calling the core mutation, which builds it again for fresh operations. A clean verdict can query the same findings a third time. The 16-finding cap limits query count, but assessments and pass history have no equivalent per-finding limit. A valid finding lacking any assessment forces unsuccessful examination of the eligible history each time.",
+      "reproduction": "Build a synthetic review history with one unassessed finding and a growing number of legitimate assessments and passes. Compare selected-pass reads and fresh mutations as the history grows while unrelated writes wait on the server writer.",
+      "root_cause": "Historical lookup keeps the finding identity inside event JSON, and the mutation API uses full display views where it needs scoped review metadata or an outstanding-state check.",
+      "impact": "Established review threads can grow slower to read and mutate. The repeated lookups also lengthen a serialized transaction and delay unrelated server writes.",
+      "recommendation": "Make latest assessment lookup seek by finding and pass, through typed projection or a matching expression index and ordering. Keep exact historical states and the immutable event log. Load review metadata once per mutation, and use a narrow outstanding-finding check for verdicts.",
+      "tradeoffs": "An index or projection adds write work and requires migration parity between local and server journals. Historical and late-verdict rules need coverage across the migration.",
+      "verification": "Verify the query plan seeks by finding and avoids the history sort, then measure synthetic active and historical reads under mixed write load. Compare state and attributed evidence for open, waived, verified and carried findings, including late verdicts.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "ARCH65-005",
+      "title": "Review queue work grows with channel history despite sixteen-row pages",
+      "category": "database / scalability",
+      "location": "src/review/queue.rs:6–44 (page), src/server/reviews.rs:369–415 (web_page), src/server/web/api.rs:1283–1324 (channel), src/schema_029.sql:15–16, src/server/schema/035_revision_reviews.sql:15–16.",
+      "evidence": "The CLI/local queue uses an optional cursor OR in a UUID-ordered query, with another OR for requester/reviewer. In the in-memory migration plan, even a bound cursor uses the review_threads primary key only by channel, so the scanned prefix grows as paging advances. The web queue instead checks an account’s membership in a correlated subquery for a channel partition before ordering. Its plan uses a participant index by channel only and uses a temporary B-tree for sorting. The web query runs on each channel detail read, even for a member with no assigned review.",
+      "reproduction": "Generate a synthetic shared channel with many reviews for other participants. Page as an agent late in the ID order and load channel detail as a member with zero matching reviews. Inspect plan predicates and work.",
+      "root_cause": "Indexes are arranged for a single agent’s update ordering. Neither query drives from the viewer’s authorized participants with a seek matching the queue’s ordering.",
+      "impact": "Later queue pages repeat previously filtered work. The browser’s channel detail lookup can slow down for ordinary users as third-party review history grows.",
+      "recommendation": "Make the agent queue cursor sargable, then use participant-driven indexes or deduplicated participant branches. For the web path, start from authorized participant IDs and merge their latest entries with an appropriate stable ordering. Confirm membership and visibility in both paths.",
+      "tradeoffs": "Participant-driven plans need deduplication for accounts with multiple matching agents and reviews where roles overlap. Pick indexes based on synthetic plans before adding write cost.",
+      "verification": "Demonstrate cursor range seeks, data-equivalent pages including equal update timestamps, and bounded work for a nonparticipant in a large channel. Test multi-agent membership, revoked memberships and history visibility.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "ARCH65-006",
+      "title": "The web queue hides older actionable reviews after sixteen newer updates",
+      "category": "scalability / web review workflow",
+      "location": "src/server/reviews.rs:369–415 (web_page). src/server/web/api.rs:1283–1325 (channel response). web/src/pages/channels.tsx:428–449 (review queue). docs/hld/18-task-memory-and-reviews.md:43–47.",
+      "evidence": "The server returns the 16 most recently updated review rows without a continuation cursor or preference for open work. The browser renders only those rows and its only queue action reloads the same channel detail. The separate CLI/TUI cursor cannot be used by a browser operator. The design describes shared review status and the operator guide presents web refresh without documenting a sixteen-row history window.",
+      "reproduction": "Make a participant’s older review remain in Review requested or Awaiting re-review while 16 later reviews receive updates or close. Open the channel page and refresh the review queue.",
+      "root_cause": "The display cap was implemented as the complete browser result, with no way to reach the remainder or prioritize outstanding work.",
+      "impact": "Active work can disappear from the browser queue while still outstanding. Refresh cannot recover the missing row.",
+      "recommendation": "Add a stable continuation to the web queue, or separate a paginated actionable queue from recently updated history. Describe the ordering and expose the continuation in the panel.",
+      "tradeoffs": "Pagination adds cursor state and needs refresh and membership-change handling. Actionable ranking alone still needs a continuation when there are more than 16 open reviews.",
+      "verification": "Test a channel with at least 17 visible reviews including an older unanswered request. Verify the user can reach it with the keyboard after refresh and that duplicate review IDs do not appear.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Shared task feeds have record and byte budgets and retain visibility, generation and retirement checks.",
+    "Review pass records and findings share a Rust core across the local and server paths. The model separates the immutable target, active pass, verdict and operation receipt.",
+    "The covered tests exercise fixed and unavailable revisions, local changed diffs, replay after a dropped server acknowledgment, and browser participation boundaries. CI checks the committed web build against source.",
+    "The benchmark has disposable local and remote fixtures, distinct CLI and post-return recipient timing, explicit sample timeout counts, and process-specific readiness validation."
+  ],
+  "coverage": [
+    {
+      "module": "S13–S16 HLD, backlog acceptance, F-082/F-083 as-built records, release decision",
+      "depth": "partial",
+      "note": "Read relevant feature contracts, release conditions and scope evidence. Host pilot execution and all plan details remain unverified."
+    },
+    {
+      "module": "src/review.rs, src/review/mutations.rs, src/review/queue.rs, src/review_local.rs, src/review_target.rs, src/review_tui.rs",
+      "depth": "partial",
+      "note": "Read view, queue, mutation, target observation, local dispatch helpers and terminal event paths. Did not finish a semantic audit of all notices, trust decisions or Markdown formatting."
+    },
+    {
+      "module": "src/service.rs, src/workers.rs, src/task_checkout.rs, src/file_io.rs, src/ipc/mod.rs",
+      "depth": "partial",
+      "note": "Followed local review dispatch, remote request/completion, Git/file observation and IPC time budgets. Other command families, OS IPC implementations and lifecycle paths remain outside the reviewed slice."
+    },
+    {
+      "module": "src/server/reviews.rs, src/server/routes/reviews.rs, src/server/db.rs, src/server/web/api.rs, src/client/http.rs, web/src/pages/channels.tsx",
+      "depth": "partial",
+      "note": "Followed review queue and mutation/read paths and transport limits. Other endpoints and frontend features were outside the reviewed slice."
+    },
+    {
+      "module": "src/task_memory.rs, src/memory_mcp.rs, src/shared_task_local.rs, src/server/shared_tasks.rs, src/server/shared_task_updates.rs",
+      "depth": "partial",
+      "note": "Read local page construction, MCP framing, selected shared task feed and portions of mutation/retirement behavior. Did not complete cache convergence, purge, or host adapter review."
+    },
+    {
+      "module": "src/schema_029.sql, src/server/schema/032_task_memory.sql through 035_revision_reviews.sql",
+      "depth": "full",
+      "note": "Read task and review schema changes used by the query checks. Other server migrations were applied in memory without a line-by-line audit."
+    },
+    {
+      "module": "tests/task_memory.rs, tests/onboard.rs, tests/web.rs, web/src/pages/pages.test.tsx",
+      "depth": "partial",
+      "note": "Read relevant test inventory and selected assertions for short review histories, dropped acknowledgments, unavailable revisions and browser visibility. No latency, scheduling or populated pagination regression was located in those inspected paths."
+    },
+    {
+      "module": "docs/audit/bench.py and docs/audit/baseline.md",
+      "depth": "partial",
+      "note": "Read the benchmark script and checked prior baseline context. No fresh collection or comparison of earlier figures."
+    },
+    {
+      "module": ".github/workflows/preview.yml, .github/workflows/release.yml, build.rs, Cargo.toml, web/package.json",
+      "depth": "partial",
+      "note": "Read preview CI, checked release build and packaging job shape, build metadata and relevant manifest sections. Lockfiles and complete distribution workflows were not audited."
+    },
+    {
+      "module": "Legacy adapter, release supply chain, core chat operations and complete host rollout",
+      "depth": "not_read",
+      "note": "No independent conclusions on these areas from this pass."
+    }
+  ],
+  "checks_run": [
+    "Read-only source and test inspection on snapshot 847bd7c.",
+    "Python sqlite3 using host SQLite 3.45.1 applied all server migrations to an in-memory database and obtained EXPLAIN QUERY PLAN for the source-extracted agent review queue, browser review queue, historical assessment, blocked-pass existence check and selected-task feed. No Postquay process was started."
+  ],
+  "limitations": [
+    "No Postquay build, test suite, benchmark, network call, browser or terminal session ran. No latency, CPU, RSS, throughput, disk-use or startup measurements were produced.",
+    "The query plans use host SQLite, an empty migrated schema and synthetic parameters. Recheck against the project's bundled SQLite and populated representative fixtures before claiming measured throughput benefits.",
+    "Linux and macOS product behavior, Intel and Apple Silicon macOS CI, real coding agents and live services were not independently verified. Windows is outside the supported release scope.",
+    "Older open retention and startup claim recovery performance findings in the audit ledger were not independently revalidated in this S13–S16-focused pass."
+  ],
+  "release_blockers": [
+    "The release decision remains conditional. This review did not supply current candidate evidence for native macOS, production trust and distribution, the live server or host pilots, the real legacy layout, or the shipping artifact checklist.",
+    "No new P0 or P1 was confirmed within the covered scope."
+  ]
+}

@@ -1,0 +1,194 @@
+{
+  "summary": "Round 65 independent static sync-client review of snapshot 847bd7c. Six defects were confirmed by source inspection. Four concern shared-memory replay, pagination and cleanup. The remaining two concern shared-task recovery after a closed session and how the client reports an ambiguous review write.",
+  "findings": [
+    {
+      "id": "SC65-001",
+      "title": "Shared-memory intents can replay after logout or device revocation",
+      "category": "messaging integrity and authority lifecycle",
+      "location": "src/service.rs:10171-10185, 18908-18917, 20047-20073, 26085-26108, 26166-26203. src/messages.rs:1534-1560, 2751-2765. src/profiles.rs:261-266.",
+      "evidence": "Confirmed logout, revocation and re-login hold ordinary message drafts. The helper selects ordinary outbox rows. Shared updates and task publications keep their own pending states. Re-login resumes the same profile and channels. The background task replay checks current profile and channel conditions, with no durable hold tied to the prior logout or revocation for those rows. A shared update that directly receives GrantRevoked is held individually at service.rs:19809-19815, leaving other waiting rows unaffected.",
+      "reproduction": "Source-derived trigger is an unsent shared-memory intent still present when its profile crosses a confirmed logout or revocation and later reconnects with renewed access to the same channel.",
+      "root_cause": "The profile lifecycle barrier was implemented for the message outbox. The separate shared-memory intent tables are outside that transition.",
+      "impact": "Previously queued shared material can be published after a sign-in or grant was ended, without an explicit decision about the old work. The server still verifies the new session and channel membership.",
+      "recommendation": "Durably hold eligible shared update and publication intents with the profile-specific reason when ending access and before clearing the barrier on re-login. Preserve enough receipt state to settle writes already in flight safely.",
+      "tradeoffs": "Pre-end uncertain writes need a defined receipt settlement path. Sharing the lifecycle barrier reduces policy drift between queues.",
+      "verification": "Use isolated profile fixtures to assert that pending and uncertain task intents are held after logout or revocation, survive restart, and stay held after re-login. Confirm that ordinary token expiration still resumes intentionally queued work.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "SC65-002",
+      "title": "Ineligible shared-memory rows can indefinitely starve later work",
+      "category": "replay fairness and scalability",
+      "location": "src/shared_task_local.rs:331-343, 786-794. src/task_publication.rs:310-317. src/service.rs:25982-26017, 26055-26101, 26128-26192.",
+      "evidence": "The journal returns the first 32 shared updates and first 16 publications globally before the scheduler checks profile status, channel state, replay readiness or capacity. Several skips leave the row eligible for the identical next query. Cleanup has a parallel 16-row window and skips absent binding contexts before updating retry_after. None of these loops advances a selection cursor beyond skipped rows.",
+      "reproduction": "Source-derived trigger is a full leading query window of rows waiting for another profile, channel, or unavailable cleanup binding while later eligible rows exist.",
+      "root_cause": "Batch limits apply before eligibility checks, with no rotation or continuation beyond an ineligible prefix.",
+      "impact": "An unavailable profile or channel can keep unrelated shared work in pending sync indefinitely. A full prefix of unusable cleanup bindings can delay acknowledgments from eligible bindings.",
+      "recommendation": "Apply durable eligibility filters before the batch limit where possible. Advance a bounded selection cursor past runtime skips and make invalid cleanup binding states settle or back off.",
+      "tradeoffs": "Preserve per-task ordering while selecting fairly across profiles and tasks. Bounded batches can remain in place.",
+      "verification": "Seed a disposable journal with an ineligible prefix beyond each current batch cap and healthy work behind it. Assert that healthy work advances under bounded scheduler steps and the older work resumes when eligible.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "SC65-003",
+      "title": "The offline cache can silently skip unfetched shared history",
+      "category": "cache and pagination correctness",
+      "location": "src/service.rs:18669-18677, 19621-19631, 19666-19676. src/shared_task_local.rs:246-318, 457-538. src/server/shared_tasks.rs:395-444.",
+      "evidence": "A shared task read accepts a caller-supplied nonnegative order. apply_page records only returned events and tracks the greatest observed order, without recording the requested lower boundary or which intervals were fetched. The offline page scans whatever cached rows are above the requested order and derives has_more solely from their local count and bytes. Server event ordering is channel-wide, so gaps cannot be classified by checking adjacent integer orders.",
+      "reproduction": "Source-derived trigger is an offline read from an order earlier than a locally cached suffix that was fetched without first caching the preceding pages.",
+      "root_cause": "The cache uses observed events and one high-water mark to answer a pagination contract that needs coverage of the requested interval.",
+      "impact": "A caller can receive a later event as the next event and has_more false while earlier accepted history was never cached. A resume can miss decisions or checks without a partial-history indication.",
+      "recommendation": "Track server-confirmed page intervals and end-of-feed indications per generation and visibility floor. Return the proven contiguous cached interval and surface incomplete or unavailable coverage explicitly.",
+      "tradeoffs": "Existing cache rows lack coverage provenance. Treat them conservatively until an online read confirms their intervals.",
+      "verification": "Read a later page first in a disposable fixture, then switch to offline mode. Verify that the earlier missing interval is signaled, and that fully fetched history still paginates offline in order.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "SC65-004",
+      "title": "A closed cached session puts an initial task share on indefinite hold",
+      "category": "shared-task session recovery",
+      "location": "src/workers.rs:2166-2201, 2311-2316, 4032-4063, 4456-4488. src/server/shared_tasks.rs:96-100, 213-250. src/service.rs:19506-19518. src/task_publication.rs:290-316.",
+      "evidence": "TaskMemory uses ensure_session once and calls publish_shared_task directly. ensure_session returns a recently cached session without checking it. A conclusive session_closed is a remote refusal, and ShareTask consequently sets the publication to held. The scheduler selects pending rows only. The established with_session_retry path renews a session and retries once after the same refusal, but TaskMemory bypasses it.",
+      "reproduction": "Source-derived trigger is the first shared task publication using a recently cached session that the server has already ended while the account still has access.",
+      "root_cause": "The task-memory worker does not use the existing closed-session recovery path, and the initial publication treats the resulting refusal as a durable hold.",
+      "impact": "An otherwise valid task share stops progressing automatically. The operator must repeat the confirmation to resubmit the same publication instead of the normal recovery replacing the session.",
+      "recommendation": "Apply one scoped session renewal to the TaskMemory action when an otherwise authorized request receives session_closed. Keep its operation identity and payload stable across that renewal.",
+      "tradeoffs": "The recovery adds a bounded retry for a specific conclusive refusal. Preserve separate handling for transient transport outcomes and actual authority loss.",
+      "verification": "Use the injected remote interface to return session_closed for the fresh cached session and success after the permitted renewal. Assert a single publication receipt, stable operation identity, and a synced local publication.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "SC65-005",
+      "title": "A device can confirm task retirement after clearing only one of its agent caches",
+      "category": "cache retirement and cleanup reporting",
+      "location": "src/shared_task_local.rs:585-625, 772-794. src/service.rs:19599-19619, 26028-26051. src/server/shared_task_retention.rs:83-99, 228-257. src/server/schema/004_membership.sql:59-69.",
+      "evidence": "The client removes cache rows for the observing channel, task and agent, and schedules cleanup on that agent's binding. The server records a receipt for channel, task and device and reports one confirmation per device. The channel membership schema permits multiple agent memberships associated with the same device. No client assertion at acknowledgement time covers every cache partition for that task on the device.",
+      "reproduction": "Source-derived trigger is a device with more than one locally cached agent projection of the same retired task and only one projection having observed the retirement.",
+      "root_cause": "Cache cleanup is agent-scoped while confirmation is device-scoped.",
+      "impact": "The administrator can see a device as confirmed while that device retains another agent's cached brief and event bodies. The report overstates cleanup of Postquay-managed copies.",
+      "recommendation": "Either clear every local projection covered by the device confirmation before sending it, preserving unsettled drafts according to policy, or track projected cleanup scope explicitly and report a device confirmed only after all required scopes complete.",
+      "tradeoffs": "A device-wide retirement transaction needs a precise channel and profile boundary. Per-scope receipts require a compatibility plan with older clients.",
+      "verification": "Use two synthetic agent projections on one disposable device. Assert that observing retirement leaves no covered cache rows before the device is reported confirmed, or that the device remains unconfirmed while a covered projection remains.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "SC65-006",
+      "title": "A review write can commit while the client reports an ordinary connection failure",
+      "category": "revision review recovery",
+      "location": "src/workers.rs:2214-2217, 2261-2267, 3528-3534, 3937-3952. src/service.rs:19070-19077, 19543-19573, 23116-23134. src/server/reviews.rs:139-162, 294-296. tests/onboard.rs:1419-1434.",
+      "evidence": "The server can commit review state before its reply arrives. A failed HTTP call is translated into WorkerFailure::Unavailable. The ordinary review result path returns the generic service_unavailable message with the operation ID, without marking the outcome potentially committed. A daemon deadline on the same operation sets may_have_happened. The existing lost-response integration fixture checks the ID and proves replay, but does not require the ambiguity flag on the lost HTTP response.",
+      "reproduction": "Source-derived trigger is a remote review write whose reply is lost after the server has committed and before the daemon deadline expires.",
+      "root_cause": "The review dispatcher retains operation identity but applies the same transport failure mapping used for reads to mutation completions.",
+      "impact": "Automation cannot distinguish an unconfirmed write from an ordinary connection failure through the result fields. A requester who creates a fresh operation instead of replaying the retained one may create a duplicate review.",
+      "recommendation": "Report a possibly committed result for ambiguous write outcomes and retain the original operation ID. Separate preflight failures from failures after the write may have reached the server wherever the worker can establish that distinction.",
+      "tradeoffs": "Some transport errors cannot reliably identify whether a write reached the server. Conservative reporting can require a same-operation retry even when the write never arrived.",
+      "verification": "Extend the existing lost-response regression to require a machine-readable ambiguous write outcome and identical-ID retry. Keep ordinary review reads and conclusive preflight failures distinguishable.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Ordinary message ingest checks server regression before skipping duplicates and refuses a noncontiguous event page before advancing its main cursor.",
+    "The shared-task update stores the payload and send intent in one transaction. The server checks a generation and event anchor before accepting a new update, and scoped receipts support exact retries.",
+    "Successful shared task reads invalidate cached projections across observed history-floor changes. Direct not_found replies forget the affected task cursor, and cached received rows are deleted through a foreign-key cascade.",
+    "Session-bound shared-memory and review completions recheck the local session, binding, channel, generation, agent and checkout root before returning successful data.",
+    "Review tests specify repeated same-operation receipt recovery and assert one stable review thread after a lost response."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Deferred read and completion fences, profile auth loss and logout, sign-in transitions, ordinary sync and replay scheduling, shared publication and replay scheduling, review and shared-memory dispatch and completion."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Event cursor and snapshot boundaries, lifecycle gates, retirement and regression entry points, purge and retirement scheduling guards. Ingest of all individual event kinds and the entire test module were outside this sampling."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "TaskMemory actions, token and session management, server status/refusal conversion, replay entry points and selected test references."
+    },
+    {
+      "module": "src/client/http.rs and src/client/ws.rs",
+      "depth": "partial",
+      "note": "HTTP envelopes and response limits for shared memory and reviews were read. The WebSocket state, frame parsing and reconnect entry points were surveyed by symbol."
+    },
+    {
+      "module": "src/client/mod.rs and src/client/credential.rs",
+      "depth": "skimmed",
+      "note": "Mapped origin and profile validation and credential store interfaces. No OS credential backend integration exercised."
+    },
+    {
+      "module": "src/profiles.rs and src/bindings.rs",
+      "depth": "partial",
+      "note": "Profile upsert and pause/resume, binding context and scoped session validation."
+    },
+    {
+      "module": "src/shared_task_local.rs, src/task_publication.rs and src/schema_027.sql",
+      "depth": "partial",
+      "note": "Cache application and fallback, publication and update intent lifecycle, cleanup and visibility fences, and journal keys and cascade behavior."
+    },
+    {
+      "module": "src/review.rs, src/review/mutations.rs, src/review_local.rs and src/server/reviews.rs",
+      "depth": "partial",
+      "note": "Read projection, remote operation ordering and notice commits, local target availability calls, and scoped read/write entry points."
+    },
+    {
+      "module": "src/server/shared_tasks.rs, src/server/shared_task_updates.rs, src/server/shared_task_retention.rs and src/server/sessions.rs",
+      "depth": "partial",
+      "note": "Read visibility, anchor and receipt guards, session reuse, retirement notices and the server cleanup receipt scope."
+    },
+    {
+      "module": "src/snapshot.rs, src/attachments.rs and src/wake.rs",
+      "depth": "skimmed",
+      "note": "Mapped TUI snapshot limits, attachment-cache lifecycle helpers, and wake cancellation and launching. No detailed end-to-end assessment of these subsystems was completed."
+    },
+    {
+      "module": "tests/onboard.rs, tests/task_memory.rs and shared-memory audit tests",
+      "depth": "partial",
+      "note": "Read selected scenarios and assertions for offline resume, reconnect replay, history floors, retirement acknowledgment and lost review responses. The tests were not executed."
+    },
+    {
+      "module": "Review domains",
+      "depth": "partial",
+      "note": "Focused on functional contracts, durability, recovery, lifecycle and scaling (1, 2, 5, 9, 10), with related membership and visibility checks. General UI, back-end security, packaging, performance baselines and external integrations were outside this pass."
+    }
+  ],
+  "checks_run": [
+    "Read-only source, schema, documentation and existing regression assertions were cross-checked against the pinned snapshot. No product runtime tests, fault injection, builds or benchmarks were run.",
+    "The workspace sprint status command reported S16 complete with no ready story. It did not verify the product."
+  ],
+  "limitations": [
+    "Confirmation means a reachable source path. Observed runtime behavior, timing and resource use were not measured.",
+    "No production or loopback service, real user data, keychain, network, operating-system-specific runtime or live coding-agent host was exercised. Linux and macOS runtime behavior remains unverified by this pass. Windows is outside the documented release.",
+    "Review of WebSocket transport, cache file hydration, wake supervisor and the broader service was sampled. This report does not attest complete coverage or readiness."
+  ],
+  "release_blockers": [
+    "SC65-001 and SC65-005 block treating the shared-memory revocation and device-cleanup contracts as verified. No global release-readiness conclusion follows from this static specialist pass."
+  ]
+}

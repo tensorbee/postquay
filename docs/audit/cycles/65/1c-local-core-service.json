@@ -1,0 +1,146 @@
+{
+  "summary": "Round 65 static review of revision 847bd7c. The pass sampled the middle of src/service.rs and followed S13–S16 service entry points, with the deepest coverage on revision-linked reviews. Five findings concern daemon responsiveness, local review availability, delivery accounting, notice durability and finding limits.",
+  "findings": [
+    {
+      "id": "LC65C-001",
+      "title": "Synchronous review Git checks block unrelated daemon requests",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "category": "Reliability and concurrency",
+      "location": "src/service.rs:10312–10337 dispatch_async, 10502–10513 operator review dispatch, 19547–19561 resolve_deferred; src/review_local.rs:161–185 target_state and 355–387 list; src/task_checkout.rs:15–56 run_git",
+      "evidence": "Local dispatch runs scoped_show and working-tree fingerprinting inline. The local queue loops over as many as 16 rows and calls scoped_show for each, checking commits and potentially reading staged, unstaged and explicitly included untracked content. run_git waits for each child with a per-child three-second deadline and joins its reader. Shared show also calls target_state after the worker result is back on the daemon. These entry points run on the same service loop that answers other IPC clients.",
+      "reproduction": "Source-derived trigger. A supported review queue page in a slow approved checkout does serial Git work before the service can answer an unrelated request. No timing was measured.",
+      "root_cause": "Checkout observation crosses into synchronous service dispatch and completion. The child deadline bounds one subprocess wait and the page limit bounds the row count. Neither supplies an overall deadline or allows the daemon to keep answering.",
+      "impact": "A routine review refresh or show can delay unrelated status, messaging and session requests, including other channels. A slow filesystem amplifies the delay, and a client can time out while the service continues working.",
+      "recommendation": "Move Git and file observation to bounded background work with a single request deadline. Recheck the binding, selected pass and live session at completion before using an observation to authorise a verdict. Build queue status from lightweight metadata and avoid repeat observations within a page.",
+      "tradeoffs": "A deferred response needs bookkeeping and a policy for presenting a queue item while checkout status is pending.",
+      "verification": "In a disposable service harness, delay a test-only checkout observer behind a barrier and assert an independent status request completes before release. Cover approved binding or pass changes while the observer is pending.",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "LC65C-002",
+      "title": "Remote saturation rejects local review list, mutations and operator reads",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "category": "Functional availability",
+      "location": "src/service.rs:7483–7516 needs_a_remote_slot, 8277–8284 dispatch_async, 10295–10345 agent local review dispatch and 10490–10517 operator local review dispatch",
+      "evidence": "client_read_timeout at 3535–3540 gives all six review commands a deferred read budget. The early slot predicate recognises a local session only for review_request and review_show, and its fallback returns true for review_list, review_mutate, review_operator_list and review_operator_show. The remote handlers at 18490 and 18591–18594 fall through for a local-only binding, so these four commands can run without scheduling a remote worker.",
+      "reproduction": "Source-derived trigger. With the remote pending queue full, submit a valid review list, review mutation or operator review read against a local-only binding. The service returns service_busy before reaching the local handler.",
+      "root_cause": "The admission check uses timeout classification as a proxy for scheduling and leaves four review commands out of its binding-aware cases.",
+      "impact": "An unrelated server outage or backlog can interrupt a serverless review, including recording a finding or verdict, opening the terminal queue and exporting a selected pass.",
+      "recommendation": "Determine slot use from the same immutable binding and remote-channel facts as the review handlers, including both session- and operator-scoped commands.",
+      "tradeoffs": "The binding lookup adds a journal read to saturated dispatch. Reuse the routing decision where practical and preserve validation errors.",
+      "verification": "Extend a_hung_server_does_not_stop_a_local_channel in the local service harness to cover all six review commands with local and remote scopes.",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC65C-003",
+      "title": "Local review notices skip delivery records and configured wakes",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "category": "Messaging integration",
+      "location": "src/service.rs:10295–10345 review dispatch, 11349–11355 post-dispatch delivery hook and 13145–13185 wake_after_delivery; src/review_local.rs:133–158 request and 290–352 rereview_notice",
+      "evidence": "Initial local review notices call messages::send and re-review notices call messages::reply or messages::send directly. The service records delivery stages and considers configured wakes only for successful send, reply and resolve dispatch. Review returns the review receipt, discarding the underlying delivery receipt needed by wake_after_delivery. The wake policy in docs/agents.md:217–221 covers addressed inbox items.",
+      "reproduction": "Source-derived trigger. When an approved reviewer is idle with wake configured, another local agent can create an addressed review notice. The notice enters the inbox without delivery stages or a wake decision through the ordinary local hook.",
+      "root_cause": "The post-commit hook is attached to IPC verb names. Internal producers of ordinary inbox messages do not call it or return committed-delivery metadata.",
+      "impact": "Local requests and re-requests can await a manual inbox check despite opt-in wake. Wake status also omits the addressed delivery. The durable inbox entry is still present.",
+      "recommendation": "Surface committed notice metadata separately from the public review receipt and use the existing post-commit delivery and wake hook for new notices, respecting pause, running state, opt-in, coalescing and replay.",
+      "tradeoffs": "Keep review receipts stable and avoid scheduling another launch when the existing notice is replayed.",
+      "verification": "Under synthetic configured and default bindings, compare wake_records for a local question, initial review notice and re-review notice. Verify normal delivery stages and no duplicate wake on replay.",
+      "effort": "small",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "LC65C-004",
+      "title": "A committed local review pass can be left without its inbox notice",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "category": "Messaging durability and recovery",
+      "location": "src/service.rs:10325–10338 local review writes; src/review_local.rs:131–158 request and 269–286 mutate",
+      "evidence": "The initial request and re-request commit the pass, projection, event and operation receipt first. Notice publication uses a later transaction, and linking thread_id happens in another write. The downstream calls propagate failure without undoing the earlier commit. Recovery in this path depends on submitting the same request again. In the initial-request path the optional linked task is checked before reaching review::request receipt replay, so removing that task can also prevent recovery through this path.",
+      "reproduction": "Source-derived trigger. An interruption or journal write failure after the first commit leaves a visible pass without its addressed inbox notice. Retrying the same input can repair ordinary lost responses, provided the caller retries and earlier mutable lookups still succeed.",
+      "root_cause": "Two durable actions are coordinated by synchronous follow-up code without atomic publication or a durable pending-delivery record at the pass commit.",
+      "impact": "The requester can get an error while the review already exists or its active pass has advanced. A reviewer who relies on the inbox may never receive that request, even though the queue has moved forward.",
+      "recommendation": "Commit the local notice and its pass link in the same transaction where feasible, or create a durable delivery intent atomically with the pass and recover it on restart. Preserve the existing stable operation IDs and ordinary inbox deduplication.",
+      "tradeoffs": "An atomic implementation requires a transaction-aware message writer and care with the resolved-thread fallback. A durable intent instead requires retry lifecycle and operator visibility.",
+      "verification": "Use synthetic fault injection at the pass, notice and link boundaries. Reopen the service and assert there is either no published pass or exactly one durable notice tied to it, including a linked task removed after pass creation.",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "LC65C-005",
+      "title": "Resolved findings continue to consume the allowance on later passes",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "category": "Review workflow correctness",
+      "location": "src/service.rs:10325–10331 local review mutation; src/review/mutations.rs:118–151 Finding and 265–273 Rerequest",
+      "evidence": "Finding checks COUNT(*) for opened_pass <= the current pass and returns Invalid at 16. It counts all states, including verified and waived. Rerequest correctly retains old rows and changes only open or awaiting-verification rows. This turns the apparent output bound into a lifetime limit on findings for the entire review. The HLD at docs/hld/18-task-memory-and-reviews.md:41 calls for stable findings across passes and carry-over of unresolved findings.",
+      "reproduction": "Source-derived trigger. Accumulate sixteen findings across passes, resolve them on a later pass, and try to record a new issue on that target. The new finding is refused as invalid_payload even with no outstanding findings.",
+      "root_cause": "The write quota uses all retained historical rows in the same review because the read projection currently includes those rows.",
+      "impact": "An established review can permanently lose the ability to record additional findings. Opening a different review loses the original thread continuity for the new issue.",
+      "recommendation": "Keep a bounded current-pass view of findings and carried unresolved work. Expose older resolved findings through the relevant historical pass or bounded pagination. Return an explicit capacity error if the current active view is full.",
+      "tradeoffs": "Changing the view may need an additive cursor, and warning counts must keep using all applicable outstanding findings for verdict checks.",
+      "verification": "Record, carry and resolve findings over several passes, then add a new one after the lifetime count reaches sixteen. Assert prior findings and evidence remain available on historical passes and unresolved findings still block clean.",
+      "effort": "medium",
+      "regression_risk": "medium"
+    }
+  ],
+  "strengths": [
+    "Local review actions select approved binding and review read/write session actions before entering the journal. Agent-scoped deferred review replies also recheck the captured session and binding.",
+    "Pass, event and receipt share a transaction. Stable operation IDs and the ordinary inbox deduplication provide convergence on an ordinary same-operation retry.",
+    "An explicit reset and retry path now covers refused hydration submission. The attachment and legacy service paths use worker polling for long copies and downloads."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:4000–7482",
+      "depth": "skimmed",
+      "note": "Sampled deferred worker polling, attachment and hydration settlement, upload gates and resume paths; did not exhaust upload states."
+    },
+    {
+      "module": "src/service.rs:7483–11360",
+      "depth": "partial",
+      "note": "Traced admission control, session launch/capture, agent/operator task and review dispatch, and local messaging hooks. Skimmed other operator verbs and background auth handling."
+    },
+    {
+      "module": "src/service.rs:11361–12900",
+      "depth": "skimmed",
+      "note": "Sampled legacy checks, adapter ingest and import lifecycle."
+    },
+    {
+      "module": "src/service.rs outside the assigned range",
+      "depth": "partial",
+      "note": "Followed the polling loop, command timeouts, wake hook, remote review routing and completion, and selected service tests."
+    },
+    {
+      "module": "src/review_local.rs, src/review_target.rs, src/review.rs, src/review/{queue,mutations}.rs, src/task_checkout.rs",
+      "depth": "partial",
+      "note": "Followed local review setup, mutation, durable notices, queue, checkout observation and historical projection. Shared server review internals were outside scope."
+    },
+    {
+      "module": "src/session.rs, src/task_capture.rs, src/task_lifecycle.rs, src/task_memory.rs, src/shared_task_local.rs, src/task_publication.rs",
+      "depth": "skimmed",
+      "note": "Reviewed capture/cleanup call sites and sampled task lifecycle, action routing and shared task entry points. Did not complete shared sync or retirement tracing."
+    },
+    {
+      "module": "src/messages.rs, src/wake.rs, src/review_tui.rs, tests/task_memory.rs, tests/onboard.rs",
+      "depth": "partial",
+      "note": "Followed source supporting inbox receipts, wake records, queue callers and feature coverage. Read tests only."
+    }
+  ],
+  "checks_run": [
+    "Read-only cross-references and source tracing with rg, sed and nl against the supplied snapshot.",
+    "Validated the report against the required JSON schema keywords using Python's standard library."
+  ],
+  "limitations": [
+    "Static review only. No build, Rust test, IPC fixture, Git checkout timing, browser, real agent, loopback, live channel or remote service check ran. No timings were measured.",
+    "Linux, macOS and Windows runtime behavior remain unverified by this pass. Scope sampled the service outside the targeted review paths."
+  ],
+  "release_blockers": []
+}

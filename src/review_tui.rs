@@ -40,13 +40,22 @@ impl Panel {
     }
 
     fn refresh(&mut self) {
-        let previous = self
-            .reviews
-            .get(self.picked)
-            .map(|review| review["review_id"].clone());
-        let Some(page) = self.request("review_operator_list", json!({"after":self.after})) else {
+        self.load_page(self.after.clone());
+    }
+
+    fn load_page(&mut self, after: Option<String>) {
+        let Some(page) = self.request("review_operator_list", json!({"after":after})) else {
             return;
         };
+        let previous = if self.after == after {
+            self.reviews
+                .get(self.picked)
+                .map(|row| row["review_id"].clone())
+        } else {
+            self.picked = 0;
+            None
+        };
+        self.after = after;
         self.reviews = page["reviews"].as_array().cloned().unwrap_or_default();
         self.next = page["next_after"].as_str().map(str::to_owned);
         self.picked = previous
@@ -112,7 +121,7 @@ impl Panel {
         let commands = if self.detail.is_some() {
             "↑↓ Scroll · Esc Back · q Quit"
         } else {
-            "↑↓ Select · Enter Open · r Refresh · n Next · q Quit"
+            "↑↓ Select · Enter Open · r Refresh · n Next · Home First · q Quit"
         };
         frame.render_widget(
             Paragraph::new(format!("{commands}\n{}", self.notice)).wrap(Wrap { trim: false }),
@@ -132,16 +141,8 @@ impl Panel {
             }
             (false, KeyCode::Enter) => self.open(),
             (false, KeyCode::Char('r')) => self.refresh(),
-            (false, KeyCode::Char('n')) if self.next.is_some() => {
-                self.after = self.next.take();
-                self.picked = 0;
-                self.refresh();
-            }
-            (false, KeyCode::Home) => {
-                self.after = None;
-                self.picked = 0;
-                self.refresh();
-            }
+            (false, KeyCode::Char('n')) if self.next.is_some() => self.load_page(self.next.clone()),
+            (false, KeyCode::Home) => self.load_page(None),
             _ => {}
         }
         true

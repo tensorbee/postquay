@@ -1,0 +1,122 @@
+{
+  "summary": "Static review of archived revision 847bd7c found two daemon scheduling defects in revision-linked review, an inbox cursor that can silently skip items after server sequence reuse, and a review lost-acknowledgement diagnostic gap. No product code was changed or run.",
+  "findings": [
+    {
+      "id": "LC65-001",
+      "title": "Review availability checks block the daemon's journal and IPC loop",
+      "category": "Reliability and concurrency",
+      "location": "src/service.rs:1351-1374 daemon_loop, :10295-10345 local review dispatch, :19523-19562 resolve_deferred; src/review_local.rs:161-184 target_state, :355-386 list; src/review_target.rs:66-134; src/task_checkout.rs:15-56 run_git",
+      "evidence": "The daemon invokes local review handlers and resolves completed remote replies on its request and journal thread. Local list synchronously runs scoped_show per entry, up to 16 entries per page. A commit-only availability probe launches up to two Git subprocesses per entry. A working-tree probe can additionally check HEAD, run two diffs, and inspect each explicitly named untracked path. Remote show also runs the commit probes synchronously after its worker response. run_git waits for each subprocess, with a three-second timeout per invocation, and the list has no shared time budget. Independent IPC intake can still read a request, but journal operations and response dispatch remain on the loop.",
+      "reproduction": "Open a populated local review page whose valid targets live in slow checkouts while a separate local client asks for channel status or sends a message. Those commands wait behind the Git checks. A single local list can outlast the ordinary 10-second IPC answer timeout even though each individual Git process obeys its timeout.",
+      "root_cause": "Presentation and review observations perform sequential repository I/O inside the journal owner instead of using deferred work with an end-to-end deadline.",
+      "impact": "Opening the queue can delay unrelated local work, pending waits, remote result settlement and service stop processing. Unrelated callers can time out while their queued requests are still eligible to run. No measured latency or data loss was established.",
+      "recommendation": "Collect selected review targets on the journal thread, run bounded Git and checkout observations outside it, and apply the result after checking the review pass and binding are still current. Restrict list to lightweight observations and reserve worktree fingerprint verification for exact-target operations.",
+      "tradeoffs": "Deferral requires an explicit observation failure state and freshness checks before a verdict commit. Avoid using a stale cached fingerprint as evidence for a clean verdict.",
+      "verification": "Use a deterministic slow-observer test double. While a full review page is pending, assert an unrelated local command completes and verify that changing the binding or review pass discards the old observation.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "LC65-002",
+      "title": "Remote work saturation rejects local review mutations and lists",
+      "category": "Functional correctness and concurrency",
+      "location": "src/service.rs:3534-3540 client_read_timeout, :7477-7516 needs_a_remote_slot, :8277-8284 dispatch_async, :10295-10345 local review dispatch",
+      "evidence": "The four session review commands have the deferred client budget and therefore satisfy may_be_deferred. The remote-slot classifier checks the binding's channel only for review_request and review_show. review_mutate and review_list fall into its unconditional true branch. The full-queue gate runs before routing, even though remote_review_command returns None for a local binding and the local handlers would use SQLite without a profile worker.",
+      "reproduction": "With the daemon's remote pending capacity full, use a valid session for a separate local-only channel to list its reviews or record a finding. Both requests return service_busy. A local review show or request under the same condition can reach its local handler.",
+      "root_cause": "The slot gate has an incomplete list of review commands that support both local and remote execution.",
+      "impact": "An unrelated remote backlog can temporarily prevent progress on serverless reviews. The rejection happens before dispatch, so it does not create a partially recorded mutation.",
+      "recommendation": "Classify all session review commands using the same binding-based remote-slot check. Keep operator and remote-only commands governed by their own routing requirements.",
+      "tradeoffs": "The local classifier must continue to defer to authorization for invalid or stale sessions and must preserve the remote cap for shared reviews.",
+      "verification": "With remote_full set, assert that local review list and a local mutation reach their handlers, and that the equivalent shared-channel calls still return service_busy before handing work to a profile worker.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC65-003",
+      "title": "A restored server can reuse an inbox cursor position and silently skip new items",
+      "category": "Messaging integrity and recovery",
+      "location": "src/messages.rs:3881-3915 encode_cursor and cursor_sequence, :3934-3952 inbox, :4072-4084 next_cursor; src/sync_quarantine.rs:51-77 quarantine_regression; src/schema_020.sql:60-75 event triggers",
+      "evidence": "An inbox cursor contains only channel ID, agent ID and a sequence. It expires only while that sequence exceeds the current addressed head. Regression recovery removes later events, and subsequent sync can use those sequence numbers for different messages. If the addressed head has reached the old number again by the next inbox call, the check accepts the old cursor and the query starts at event_sequence > old_position. Neither the cursor nor the query identifies the event history or the message that produced the cursor. The existing lost-position test at src/messages.rs:5523-5528 covers only a number still above the current head.",
+      "reproduction": "Save an inbox continuation from before a server backup restore. Let the client process the regression and then catch up until it has fresh addressed messages at or below the old continuation and its addressed head has reached that position again. Continuing from the saved cursor omits those fresh addressed messages without cursor_expired.",
+      "root_cause": "Cursor validity is inferred from the current high-water mark even though the recovery path permits sequence reuse.",
+      "impact": "A consumer following next_cursor can miss addressed work after backup restore. Re-reading from the start recovers the omitted entries while they are still retained. This is a paging omission rather than deletion.",
+      "recommendation": "Version cursor positions with a persisted channel history incarnation that changes on authoritative regression or rebuild. Bind positions to their read scope, and reject older tokens when continuity cannot be established.",
+      "tradeoffs": "A version transition may require consumers with older cursors to restart once. Recovery must update the incarnation atomically with the history reset.",
+      "verification": "Extend the local journal restore fixture to issue a real first-page cursor, remove the corresponding event tail, ingest a different addressed event at the reused sequence, and assert the old cursor expires after the head catches up. Verify a fresh walk includes the replacement message.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "LC65-004",
+      "title": "The review IPC failure response loses the mutation's operation ID",
+      "category": "Recovery and CLI contract",
+      "location": "src/service.rs:2975-2977 task_memory, :3608-3645 request_at_with, :18496-18534 remote_review_command; src/cli.rs:559-586, :6025-6037 service_error_body; src/domain.rs:935-998 remote_pending",
+      "evidence": "The review request and mutation CLI put caller input under input, and the daemon extracts the operation ID from that nested object. The client IPC helper captures only a top-level operation_id for ClientTimeout and Ended. service_error_body can report only that captured value, so a timed-out or disconnected IPC client receives a generic may_have_happened response without its review operation ID. The daemon's own DeferredKind::Review timeout does add the ID through operation_of, but that envelope cannot repair loss of the IPC reply.",
+      "reproduction": "Submit a valid review request or mutation through the agent CLI and lose the IPC response after the daemon has accepted the call. The client error reports that a change may have happened but omits the operation ID supplied in its JSON input.",
+      "root_cause": "The common client recovery metadata extractor assumes mutating commands use a flat request payload.",
+      "impact": "Clients that log structured error envelopes without retaining stdin lose the retry key for an ambiguous review write. A caller that retained the original payload can still retry with the same ID.",
+      "recommendation": "Pass the operation ID from structured review client requests to the IPC error path without modifying the wire shape. Classify review list and show as reads and give review writes guidance consistent with their same-ID retry path.",
+      "tradeoffs": "Limit nested extraction to known mutation commands so unrelated user payloads do not acquire misleading retry metadata.",
+      "verification": "Add a synthetic service client case for EOF or timeout after reading a nested review request and assert the response carries the exact operation ID and may_have_happened. Keep a separate read case with no mutation metadata.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Local publication commits the message, event, sender-scoped outbox operation and attachment metadata together.",
+    "Remote publication persists its payload and attachment upload progress before attempting network transfer, and retries preserve the original queue consent.",
+    "The service has separate acceptance, bounded deferred work and answer paths. Remote review replies are rechecked against the current session and binding before reaching the caller."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Traced local and remote creation and replay, acceptance and expiry, inbox and thread ordering, cursor validation, and selected nearby test cases. The queue hold/resubmit, attachment and receipt branches were sampled."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Inspected selected startup, run loop, acceptance, deferred capacity, client transport and shutdown sections in the first 4,000 lines. Followed the associated local and remote review dispatch, outcomes and timeout handling beyond that range. Did not review the remainder of the daemon or its test module exhaustively."
+    },
+    {
+      "module": "src/review_local.rs, src/review/queue.rs, src/review_target.rs, src/task_checkout.rs, src/workers.rs, src/server/reviews.rs, src/cli.rs, src/domain.rs",
+      "depth": "partial",
+      "note": "Read only the related review queue, target observation, remote read routing and CLI failure paths."
+    },
+    {
+      "module": "src/sync.rs, src/sync_quarantine.rs, src/schema_020.sql",
+      "depth": "partial",
+      "note": "Followed only the sequence regression and event projection path relevant to cursor validity."
+    },
+    {
+      "module": "Other local-core brief areas",
+      "depth": "not_read",
+      "note": "No systematic review of journal, bindings, IPC implementations, retention, spool, file I/O or migrated fixtures in this pass."
+    }
+  ],
+  "checks_run": [
+    "Read the archived source and selected existing test assertions. The four findings are confirmed by control flow and SQL inspection.",
+    "Ran python3 scripts/sprint_workflow.py status in the workspace. S16 reported four done stories and an empty ready queue. This is process context rather than product verification.",
+    "No build, product tests, benchmarks, network calls or failure-injection tests ran."
+  ],
+  "limitations": [
+    "Coverage focuses on domains 1, 2, 5 and 9 and the narrowed source assignment. No full local-core or release sign-off is implied.",
+    "No native platform, live channel, remote deployment, browser, external Git process or restart was exercised. The latency consequence is inferred from serial work and the configured timeout.",
+    "The report uses static confirmation and proposes synthetic checks for remediation."
+  ],
+  "release_blockers": [
+    "Resolve or explicitly triage LC65-001 and LC65-003 before crediting this as a clean source review. No P0 or P1 finding was identified in the covered paths."
+  ]
+}

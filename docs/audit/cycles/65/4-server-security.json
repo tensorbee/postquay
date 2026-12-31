@@ -1,0 +1,79 @@
+{
+  "summary": "Round 65 defensive source review of snapshot 847bd7c. Shared task and revision-review routes were traced from authentication to their session, membership and visibility checks. One confirmed workflow defect allows assignment to a workload-owned reviewer that cannot use the review API. No product code or integration tests were run.",
+  "findings": [
+    {
+      "id": "4SS65-01",
+      "title": "A review can be assigned to a reviewer that cannot open it",
+      "category": "Authorization consistency and workflow reliability",
+      "location": "src/server/reviews.rs:109 request reviewer lookup, :267 mutate re-review recipient lookup, :200 show, :245 mutate, :429 list, and src/server/membership.rs:1466 require_human_member",
+      "evidence": "The initial assignment resolves an active channel agent and channel membership by name. Re-review resolves the same stable reviewer ID through another active channel lookup. Neither requires that the reviewer's active organisation membership be human. An active workload account can have an ordinary bound agent session because sessions::create_session checks active membership and ownership at src/server/sessions.rs:232–264. Ordinary directed questions permit workload recipients through membership::can_take_work at src/server/messages.rs:511 and src/server/membership.rs:1781–1797. The assigned account is then refused with OperatorForbidden by the human-account check used by revision-review list, show and mutations.",
+      "reproduction": "Source trace of the normal assignment workflow in a shared channel with a human requester and a bound workload-owned agent. The requester can select the active agent and commit a review with an ordinary inbox notice. The assigned participant's standard review actions are refused by the route policy.",
+      "root_cause": "The assignment and notice paths use the ordinary channel membership rules for recipient eligibility, while the review action paths require an active human organisation membership.",
+      "impact": "A review can appear requested and deliver a question even though its only assigned reviewer cannot inspect its target in the agent API, attach findings or enter a verdict. The existing re-review action keeps that assignment.",
+      "recommendation": "Match reviewer eligibility to the current review action policy. Check the active human organisation membership of the agent's owning account during initial assignment and re-review recipient resolution, before recording the pass. Return an actionable response if the reviewer is ineligible.",
+      "tradeoffs": "Organisation eligibility can still change after a review is accepted. Membership changes must continue to take effect on later reads and writes. Existing reviews assigned to ineligible accounts may need a fresh request.",
+      "verification": "After the change, verify the reviewer-eligibility decision for active human and workload members with a disposable policy fixture. Verify that the accepted human-reviewer path still records the selected reviewer and one notice. The evidence for this report is static.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Task and review HTTP routes all use the tenant bearer-session guard. The shared storage checks tie the caller to the tenant, channel, account, device and an active agent membership.",
+    "Review detail and queue reads enforce participant identity and the membership history boundary. The browser summary checks the owning account's active participant membership and omits scope and findings. Review writes apply the current generation, session liveness and requester or reviewer role as appropriate.",
+    "Task feed and receipt reads apply the caller's history boundary. Task writes check generation and bind committed attribution to the authenticated session. The task lifecycle path separately checks human administrator authority for management actions."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/auth/{mod,extractor,tokens}.rs, src/server/http.rs, src/server/context.rs",
+      "depth": "partial",
+      "note": "Traced access-token lookup, tenant-context construction, expiry and revocation checks, and registration and dispatch of task and review routes."
+    },
+    {
+      "module": "src/server/routes/{reviews,shared_tasks}.rs and src/server/reviews.rs",
+      "depth": "full",
+      "note": "Read all targeted route handlers and review server functions, including browser projection and writer dispatch for mutations."
+    },
+    {
+      "module": "src/server/{shared_tasks,shared_task_updates,shared_task_retention}.rs and src/server/db.rs",
+      "depth": "partial",
+      "note": "Read session resolution, data scope, feed filters, receipt order, append anchors and task lifecycle authority. Sampled writer dispatch and lifecycle operations."
+    },
+    {
+      "module": "src/server/{membership,sessions,messages,tenancy}.rs",
+      "depth": "partial",
+      "note": "Traced active membership, device and session checks, channel lookup, human and admin gates, and directed-question recipient eligibility. Sampled workload membership and agent creation paths."
+    },
+    {
+      "module": "src/review.rs, src/review/{mutations,queue}.rs and src/review_target.rs",
+      "depth": "partial",
+      "note": "Read review receipt scope, participant checks, pass selectors, mutation roles, queue filtering and shared-target validation. Local Git target resolution was outside the pass."
+    },
+    {
+      "module": "src/server/web/{mod,api,sessions}.rs",
+      "depth": "partial",
+      "note": "Traced browser cookie session lookup, current membership and grant checks, origin and CSRF layers, and channel-to-review summary dispatch."
+    },
+    {
+      "module": "tests/{onboard,task_memory,web,auth,server_tenancy,server_membership}.rs and S16 review design records",
+      "depth": "partial",
+      "note": "Read relevant existing assertions and indexed neighboring cases for ordinary reviewer and nonparticipant access, replay, withdrawal, device revocation, and two-computer task and review workflows. Test sources and sprint records describe earlier evidence."
+    },
+    {
+      "module": "Server invitations, approvals, limiter, configuration, lifecycle, purge and retention outside the task path, and browser rendering",
+      "depth": "not_read",
+      "note": "Outside the targeted defensive source pass."
+    }
+  ],
+  "checks_run": [
+    "Read-only source paths and test-source assertions checked against the S16 design and as-built records.",
+    "Validated the report against the repository schema's types, required fields, permitted keys and enums."
+  ],
+  "limitations": [
+    "Static review of the supplied snapshot. No binaries, automated product tests, network services, live accounts, browser, Linux runtime, macOS runtime or Windows runtime were exercised in this pass.",
+    "The review covered ordinary authorization and session paths for tasks and revision reviews. Exploit development, vulnerability reproduction, attack simulation, dependency vulnerability scans and cryptanalysis were excluded."
+  ],
+  "release_blockers": []
+}

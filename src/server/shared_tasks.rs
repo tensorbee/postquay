@@ -392,13 +392,20 @@ pub fn page(
     } else {
         None
     };
-    let mut stmt = tx.prepare_cached(
+    // A selected task uses the channel/task/order index. A nullable OR
+    // would instead walk the channel feed and filter unrelated tasks.
+    let task_scope = if task.is_some() {
+        "INDEXED BY shared_task_visible_history WHERE task_id = ?4"
+    } else {
+        "INDEXED BY shared_task_feed WHERE ?4 IS NULL"
+    };
+    let mut stmt = tx.prepare_cached(&format!(
         "SELECT event_order, task_id, generation, record_json, author_json, recorded_at, brief_applied, brief_revision
-             FROM shared_task_events WHERE channel_id = ?1 AND event_order > ?2 AND visibility_seq >= ?3
-               AND (?4 IS NULL OR task_id = ?4) AND (?5 OR brief_applied IS NULL OR brief_applied = 1)
-               AND record_json <> '{}'
-             ORDER BY event_order LIMIT ?6",
-    ).map_err(db_error)?;
+         FROM shared_task_events {task_scope}
+         AND channel_id = ?1 AND event_order > ?2 AND visibility_seq >= ?3
+         AND (?5 OR brief_applied IS NULL OR brief_applied = 1) AND record_json <> '{{}}'
+         ORDER BY event_order LIMIT ?6",
+    )).map_err(db_error)?;
     let mut rows = stmt
         .query(params![
             channel.channel_id,

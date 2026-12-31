@@ -95,6 +95,16 @@ pub fn send(
     publish(connection, context, attribution, &prepared, &[])
 }
 
+pub(crate) fn send_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    context: &Context,
+    attribution: &MessageAttribution,
+    fields: &Map<String, Value>,
+) -> Result<Value, ErrorBody> {
+    let prepared = prepare_send(transaction, context, fields)?;
+    publish_in_transaction(transaction, context, attribution, &prepared, &[])
+}
+
 /// Publish a local message with already-copied spool files. The caller reserved
 /// and staged them; this one transaction moves the rows to `staged`, writes the
 /// message, event, outbox and local attachment rows, and commits.
@@ -209,6 +219,16 @@ pub fn reply(
 ) -> Result<Value, ErrorBody> {
     let prepared = prepare_reply(connection, context, attribution, fields)?;
     publish(connection, context, attribution, &prepared, &[])
+}
+
+pub(crate) fn reply_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    context: &Context,
+    attribution: &MessageAttribution,
+    fields: &Map<String, Value>,
+) -> Result<Value, ErrorBody> {
+    let prepared = prepare_reply(transaction, context, attribution, fields)?;
+    publish_in_transaction(transaction, context, attribution, &prepared, &[])
 }
 
 pub fn reply_with_attachments(
@@ -2762,6 +2782,7 @@ pub fn hold_profile_drafts_with_reason(
             move_to_held(&transaction, entry, reason)?;
         }
     }
+    crate::shared_task_local::hold_profile(&transaction, profile_id, reason)?;
     transaction.commit().map_err(|_| journal_error())
 }
 
@@ -4329,6 +4350,19 @@ fn publish(
     message: &Prepared,
     staged: &[ManifestEntry],
 ) -> Result<Value, ErrorBody> {
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    let receipt = publish_in_transaction(&transaction, context, attribution, message, staged)?;
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(receipt)
+}
+
+fn publish_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    context: &Context,
+    attribution: &MessageAttribution,
+    message: &Prepared,
+    staged: &[ManifestEntry],
+) -> Result<Value, ErrorBody> {
     let digest = attachments::outbox_digest(&message.digest, staged);
     let manifest_digest = if staged.is_empty() {
         None
@@ -4336,7 +4370,6 @@ fn publish(
         Some(attachments::manifest_digest(staged))
     };
     let staged_files = attachments::staged_files(staged);
-    let transaction = connection.transaction().map_err(|_| journal_error())?;
     let existing: Option<(String, String, i64)> = transaction
         .query_row(
             "SELECT message_id, digest, generation FROM outbox
@@ -4354,15 +4387,14 @@ fn publish(
         if stored_digest != digest {
             return Err(operation_conflict());
         }
-        transaction.commit().map_err(|_| journal_error())?;
-        let mut receipt = receipt_for_operation(connection, context, &message.operation_id)?;
+        let mut receipt = receipt_for_operation(transaction, context, &message.operation_id)?;
         receipt["replayed"] = json!(true);
         return Ok(receipt);
     }
 
     // Commands such as resubmit and discard name a send by this ID alone, and so
     // does the queue. It may therefore stand for one send on this computer.
-    if operation_in_use(&transaction, &message.operation_id)? {
+    if operation_in_use(transaction, &message.operation_id)? {
         return Err(operation_conflict());
     }
 
@@ -4397,7 +4429,7 @@ fn publish(
 
     if !staged.is_empty() {
         spool::stage_rows(
-            &transaction,
+            transaction,
             staged,
             &context.channel_id,
             context.profile_id.as_deref(),
@@ -4502,10 +4534,8 @@ fn publish(
     // this same transaction. With no attachment it is a no-op; an unmapped
     // recipient is refused before the message commits, so the local and share
     // views cannot diverge.
-    crate::legacy::adapter::enqueue_publication(&transaction, &context.channel_id, &message_id)?;
-    transaction.commit().map_err(|_| journal_error())?;
-
-    receipt_for_operation(connection, context, &message.operation_id)
+    crate::legacy::adapter::enqueue_publication(transaction, &context.channel_id, &message_id)?;
+    receipt_for_operation(transaction, context, &message.operation_id)
 }
 
 fn receipt_for_operation(

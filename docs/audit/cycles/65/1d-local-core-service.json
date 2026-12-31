@@ -1,0 +1,102 @@
+{
+  "summary": "Round 65 follow-on review of Postquay revision 847bd7c. This bounded pass traced remote task and review service dispatch, completion, and background work. Three findings concern shared task retirement acknowledgement, archived task writes, and timeout reporting.",
+  "findings": [
+    {
+      "id": "LC65D-001",
+      "title": "Repeated retirement reads cannot repair an obsolete cleanup binding or generation",
+      "category": "Shared task retention and recovery",
+      "location": "src/shared_task_local.rs:585–625 apply_retirement and 786–807 cleanup_pending/defer_cleanup, src/service.rs:19600–19619 retired read completion and 25999–26036 background_shared_updates, src/bindings.rs:1231–1259 bind_resolved and 1385–1406 binding_context",
+      "evidence": "The marker is keyed by channel, agent and task. Its conflict update changes only retired_at and keeps its first binding_id and generation. The scheduler requires the marker generation to match the current channel and resolves only the recorded binding, including its original checkout path. Successful reads through a replacement binding or after a generation change still use the same conflict update. Archive and restore each advance the channel generation in src/server/lifecycle.rs:814–820 and 984–989.",
+      "reproduction": "Source trace and in-memory SQLite check. Apply a synthetic retirement marker through one binding. Before an acknowledgement is sent, replace the checkout path and bind the same channel and agent in the new location. Read the retirement again. The marker still names the original binding. A second case advances the channel generation before the next retirement read. Even a valid current-generation observation leaves the row excluded from cleanup_pending.",
+      "root_cause": "Retirement evidence and the routing information for a pending device acknowledgement are stored together. The durable upsert refreshes the timestamp but never refreshes the routing information.",
+      "impact": "A device can have cleared its cached payload and remain indefinitely unconfirmed on the server after moving its checkout or restoring its channel. A new successful read of the retirement does not repair the receipt path.",
+      "recommendation": "When processing a validated retirement observation for an unconfirmed row, refresh the acknowledgement binding and generation together and make it eligible for a bounded retry. Preserve evidence for already confirmed cleanup.",
+      "tradeoffs": "Retirement markers still need to fence old cached content. Updating routing must keep the channel, agent and task scope invariant and preserve idempotence for acknowledgements already accepted by the server.",
+      "verification": "Extend the disposable retirement fixture to interrupt acknowledgement, repeat the retirement read from a new binding and after a channel generation change, and assert one accepted confirmation for the device.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "LC65D-002",
+      "title": "The agent can queue a new shared update after confirming that the task is archived",
+      "category": "Shared task lifecycle",
+      "location": "src/service.rs:10369–10387 memory_shared_append, 19723–19729 archive observation and 19804–19807 shared update refusal, src/shared_task_local.rs:151–197 enqueue and 302–315 apply_page, src/server/shared_task_updates.rs:145–160 update, .claude/plans/F-076-design.md:13",
+      "evidence": "A selected task read records the server's archived flag in shared_task_cursors. The write path queries the same cursor for generation and replay anchor and omits its archived flag. The daemon commits a pending row and reports success. The server refuses a new update for an archived task, and the daemon moves that operation to held with the server refusal code. The replay selector only returns pending and uncertain rows.",
+      "reproduction": "Source-derived. Archive a shared task in an open channel, then read the task online through the same agent that will issue a fresh memory shared append. After the archived state is locally confirmed, submit a valid new progress update. The client saves it pending before the background attempt fails. Reopen the task and inspect the old operation's held state.",
+      "root_cause": "The shared memory write path treats the confirmed task record as a replay anchor and never checks its local read-only state.",
+      "impact": "An agent can see a successful save on a known read-only task, only to discover that its update was held. Reopening the task does not resend that operation automatically.",
+      "recommendation": "Reject fresh writes when their current-generation cursor confirms the task is archived. Keep a replay of an existing operation idempotent and let the server adjudicate archive changes that were never observed locally.",
+      "tradeoffs": "A cached archive may have been reopened remotely. Direct the agent to refresh the task state and keep existing pending drafts intact.",
+      "verification": "Exercise the public agent append path after a selected read confirms archival. Assert a clear read-only refusal and no new outbox row. Reopen and refresh the task, then assert that a fresh operation saves and syncs.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC65D-003",
+      "title": "A shared task status or preview timeout reports an uncertain server change",
+      "category": "IPC timeout contract",
+      "location": "src/service.rs:7520–7554 changes_the_server, 7574–7601 keep_for_a_late_result, 18372–18427 manage_shared_task and 23116–23135 remote_timeout_body, src/server/shared_task_retention.rs:144–149 status and 207–219 preview/retire",
+      "evidence": "The same SharedTaskManage deferred variant carries read-only status and preview, archive and retire, and eviction. changes_the_server unconditionally classifies the variant as mutating even though the action and eviction input are present. A status or preview timeout therefore sets may_have_happened=true, advises checking whether a change completed, and keeps occupying a pending slot for the late-result interval. The server status and preview branches make no task lifecycle mutation.",
+      "reproduction": "Source-derived. Delay a valid shared task status or retirement preview reply beyond the daemon deadline. The IPC error warns of a pending change and includes may_have_happened=true even though the requested server operation was a read.",
+      "root_cause": "Timeout classification uses the deferred variant name without examining the requested action.",
+      "impact": "Operators and scripts can interpret a stalled refresh or preview as an uncertain archive or retirement. Hung reads also hold pending slots beyond the ordinary read deadline.",
+      "recommendation": "Classify status, retirement preview and eviction preview as reads. Retain late-result handling for server lifecycle changes and give a confirmed local eviction its own timeout semantics.",
+      "tradeoffs": "Discarding a late status response may defer useful local cache observations until the next refresh. A late confirmed eviction needs explicit local-outcome wording.",
+      "verification": "Use delayed fake worker replies to compare status, retirement preview, eviction preview, archive, retire and confirmed eviction. Verify the documented outcome details and pending slot lifetime for each.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Agent-scoped deferred task and review calls recheck the session, binding, checkout root and generation before returning a worker result.",
+    "Shared updates persist the request and pending state together, retain an original operation identifier for receipt matching, and preserve replay order within each task.",
+    "The retirement acknowledgement endpoint records receipts idempotently per device and task."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:12900–18299",
+      "depth": "skimmed",
+      "note": "Mapped remote command dispatch and sampled lifecycle, profile and coordination paths to establish how task and review operations enter the worker."
+    },
+    {
+      "module": "src/service.rs:18309–18721, 19467–19819, 25975–26222",
+      "depth": "partial",
+      "note": "Traced task publication, reads, management, retirement acknowledgement, outbox replay, and the agent and operator review paths. Followed relevant session and timeout helpers outside the range."
+    },
+    {
+      "module": "src/service.rs:18722–19466, 19820–25974, 26223–27403",
+      "depth": "skimmed",
+      "note": "Sampled common worker status and timeout helpers. Messaging, transfer, retention, account and coordination branches were surveyed by symbol."
+    },
+    {
+      "module": "src/shared_task_local.rs, src/task_publication.rs, src/workers.rs, src/bindings.rs, src/schema_028.sql, src/server/{shared_tasks,shared_task_updates,shared_task_retention,lifecycle,reviews}.rs",
+      "depth": "partial",
+      "note": "Followed shared-task cursor, archive and retirement behavior, binding recovery, capabilities, server read and write contracts, and receipt routing."
+    },
+    {
+      "module": "tests/onboard.rs, tests/task_memory.rs, src/service.rs mod tests, docs/hld/18-task-memory-and-reviews.md, .claude/plans/F-075-design.md, .claude/plans/F-076-design.md",
+      "depth": "skimmed",
+      "note": "Read selected fixtures and design evidence. Existing test code was reviewed without executing the fixtures."
+    }
+  ],
+  "checks_run": [
+    "Read-only source trace on the pinned Round 65 snapshot and comparison with overlapping specialist reports.",
+    "Executed the snapshot retirement-marker upsert and pending selector with Python SQLite and synthetic in-memory rows. A repeat observation preserved obsolete routing, and a newer channel generation excluded the marker.",
+    "Workspace sprint status reported S16 complete with no ready entries. This was a workflow check."
+  ],
+  "limitations": [
+    "This was a bounded functional source review. The Rust build, product, integration tests and full verification suite were outside the pass.",
+    "No live systems, network access, platform-specific runtime checks, or performance measurements were used. Linux and macOS product behavior was not exercised. Windows was outside release scope.",
+    "A finding marked confirmed reflects source tracing or the stated SQLite check. Product-level reproduction remains pending."
+  ],
+  "release_blockers": []
+}

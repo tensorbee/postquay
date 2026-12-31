@@ -17,6 +17,9 @@ use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+#[cfg(unix)]
+pub(crate) const WAKE_PROCESS_GROUP: &str = "POSTQUAY_WAKE_PROCESS_GROUP";
+
 pub const DEFAULT_TTL_SECONDS: u64 = 8 * 60 * 60;
 pub const MIN_TTL_SECONDS: u64 = 1;
 pub const MAX_TTL_SECONDS: u64 = 24 * 60 * 60;
@@ -588,11 +591,12 @@ fn read_handle() -> Option<String> {
 
 /// Spawn a program with the capability on an inherited sealed memfd.
 #[cfg(target_os = "linux")]
-pub fn spawn(
+fn spawn(
     program: &str,
     args: &[String],
     capability: &str,
     root: &str,
+    group: &signals::ProcessGroup,
 ) -> Result<std::process::Child, HandleError> {
     use std::io::{Seek, SeekFrom, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -622,6 +626,7 @@ pub fn spawn(
         .args(args)
         .current_dir(root)
         .env(LAUNCHER, std::process::id().to_string());
+    group.configure(&mut command);
     unsafe {
         command.pre_exec(move || {
             if raw == HANDLE_FD {
@@ -744,11 +749,12 @@ fn create_shared_handle(capability: &str) -> Result<std::os::fd::OwnedFd, Handle
 /// the capability cannot be extended or rewritten. Each agent command maps the
 /// object again, so any number of commands can read it from offset 0.
 #[cfg(target_os = "macos")]
-pub fn spawn(
+fn spawn(
     program: &str,
     args: &[String],
     capability: &str,
     root: &str,
+    group: &signals::ProcessGroup,
 ) -> Result<std::process::Child, HandleError> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -761,6 +767,7 @@ pub fn spawn(
         .args(args)
         .current_dir(root)
         .env(LAUNCHER, std::process::id().to_string());
+    group.configure(&mut command);
     unsafe {
         command.pre_exec(move || {
             if raw == HANDLE_FD {
@@ -779,7 +786,7 @@ pub fn spawn(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn spawn(
+fn spawn(
     _program: &str,
     _args: &[String],
     _capability: &str,
@@ -793,18 +800,163 @@ pub fn spawn(
 /// the session is closed only then. A request to end is passed on to it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod signals {
-    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, ExitStatus};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
     const BIT_TERM: u32 = 1 << 0;
     const BIT_HUP: u32 = 1 << 1;
+    const BIT_INT: u32 = 1 << 2;
+    const BIT_QUIT: u32 = 1 << 3;
 
     static CHILD: AtomicI32 = AtomicI32::new(0);
     static PENDING: AtomicU32 = AtomicU32::new(0);
+    static OWN_GROUP: AtomicBool = AtomicBool::new(false);
+
+    pub(super) struct ProcessGroup {
+        isolated: bool,
+        terminal: Option<File>,
+        launcher_group: i32,
+    }
+
+    impl ProcessGroup {
+        pub(super) fn new() -> Self {
+            let launcher_group = unsafe { libc::getpgrp() };
+            // An unattended wake has a supervisor that hard-stops its entire
+            // group. Keep all descendants inside that supervised group.
+            let isolated = std::env::var_os(super::WAKE_PROCESS_GROUP).as_deref()
+                != Some(std::ffi::OsStr::new("1"));
+            let terminal = if isolated {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/tty")
+                    .ok()
+            } else {
+                None
+            };
+            Self {
+                isolated,
+                terminal,
+                launcher_group,
+            }
+        }
+
+        pub(super) fn configure(&self, command: &mut Command) {
+            if !self.isolated {
+                return;
+            }
+            command.process_group(0);
+            if let Some(terminal) = &self.terminal {
+                let fd = terminal.as_raw_fd();
+                let launcher_group = self.launcher_group;
+                // Runs before the handle setup, which can replace descriptor 3.
+                // The child has already entered its own process group.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::tcgetpgrp(fd) == launcher_group {
+                            set_foreground(fd, libc::getpgrp())?;
+                        }
+                        Ok(())
+                    });
+                }
+            }
+        }
+
+        fn restore_terminal(&self, child: i32) {
+            if let Some(terminal) = &self.terminal
+                && unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) } == child
+            {
+                let _ = set_foreground(terminal.as_raw_fd(), self.launcher_group);
+            }
+        }
+
+        pub(super) fn failed_spawn(&self) {
+            if let Some(terminal) = &self.terminal {
+                let fd = terminal.as_raw_fd();
+                let group = unsafe { libc::tcgetpgrp(fd) };
+                if group > 0
+                    && unsafe { libc::kill(-group, 0) } < 0
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    let _ = set_foreground(fd, self.launcher_group);
+                }
+            }
+        }
+
+        pub(super) fn wait(&self, child: &mut Child) -> io::Result<ExitStatus> {
+            let pid = child.id() as i32;
+            if !self.isolated {
+                return child.wait();
+            }
+            loop {
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let options = libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT;
+                if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) } < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    self.restore_terminal(pid);
+                    watch(0);
+                    return Err(error);
+                }
+                if info.si_code != libc::CLD_STOPPED {
+                    self.restore_terminal(pid);
+                    // Stop forwarding before we reap the group leader.
+                    watch(0);
+                    return child.wait();
+                }
+                // Consume the stop report without reaping an intervening exit.
+                let options = libc::WSTOPPED | libc::WNOHANG;
+                info = unsafe { std::mem::zeroed() };
+                let status =
+                    unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) };
+                if status < 0 || info.si_code != libc::CLD_STOPPED {
+                    continue;
+                }
+                self.restore_terminal(pid);
+                // The user's shell waits on the launcher, not on its child.
+                unsafe { libc::raise(libc::SIGSTOP) };
+                if let Some(terminal) = &self.terminal
+                    && unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) } == self.launcher_group
+                {
+                    let _ = set_foreground(terminal.as_raw_fd(), pid);
+                }
+                unsafe { libc::kill(-pid, libc::SIGCONT) };
+            }
+        }
+    }
+
+    fn set_foreground(fd: RawFd, group: i32) -> io::Result<()> {
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            let mut previous: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTTOU);
+            let code = libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut previous);
+            if code != 0 {
+                return Err(io::Error::from_raw_os_error(code));
+            }
+            let result = if libc::tcsetpgrp(fd, group) == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            };
+            libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+            result
+        }
+    }
 
     fn bit_for(signal: i32) -> u32 {
         match signal {
             libc::SIGTERM => BIT_TERM,
             libc::SIGHUP => BIT_HUP,
+            libc::SIGINT => BIT_INT,
+            libc::SIGQUIT => BIT_QUIT,
             _ => 0,
         }
     }
@@ -817,11 +969,22 @@ mod signals {
         if bits & BIT_HUP != 0 {
             send(child, libc::SIGHUP);
         }
+        if bits & BIT_INT != 0 {
+            send(child, libc::SIGINT);
+        }
+        if bits & BIT_QUIT != 0 {
+            send(child, libc::SIGQUIT);
+        }
     }
 
     fn kill_child(child: i32, signal: i32) {
         unsafe {
-            libc::kill(child, signal);
+            let target = if OWN_GROUP.load(Ordering::SeqCst) {
+                -child
+            } else {
+                child
+            };
+            libc::kill(target, signal);
         }
     }
 
@@ -843,10 +1006,16 @@ mod signals {
 
     /// Before the program starts. Its own handling goes back to the default when
     /// it starts, and what the caller chose to ignore stays ignored.
-    pub fn prepare() {
+    pub(super) fn prepare(group: &ProcessGroup) {
+        OWN_GROUP.store(group.isolated, Ordering::SeqCst);
+        let interrupt: extern "C" fn(i32) = if group.isolated {
+            pass_on
+        } else {
+            from_the_keyboard
+        };
         for (signal, handler) in [
-            (libc::SIGINT, from_the_keyboard as extern "C" fn(i32)),
-            (libc::SIGQUIT, from_the_keyboard),
+            (libc::SIGINT, interrupt),
+            (libc::SIGQUIT, interrupt),
             (libc::SIGTERM, pass_on),
             (libc::SIGHUP, pass_on),
         ] {
@@ -888,13 +1057,19 @@ pub fn run_to_end(
     root: &str,
 ) -> Result<io::Result<std::process::ExitStatus>, HandleError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    signals::prepare();
+    let group = signals::ProcessGroup::new();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    signals::prepare(&group);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let place = answer_commands(capability);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let child = spawn(program, args, capability, root, &group);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let child = spawn(program, args, capability, root);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let child = child.inspect_err(|_| {
         signals::watch(0);
+        group.failed_spawn();
         if let Some(place) = &place {
             let _ = std::fs::remove_file(place);
         }
@@ -902,6 +1077,9 @@ pub fn run_to_end(
     let mut child = child?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     signals::watch(child.id() as i32);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let status = group.wait(&mut child);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let status = child.wait();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     signals::watch(0);

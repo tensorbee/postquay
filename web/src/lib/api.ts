@@ -109,15 +109,18 @@ export function useData<T>(path: string) {
   const [refused, setRefused] = useState(false)
   const current = useRef(path)
   current.current = path
+  const request = useRef(0)
   const reload = useCallback(async () => {
+    const id = ++request.current
     try {
       const value = await api<T>('GET', path)
-      if (current.current === path) {
+      if (current.current === path && request.current === id) {
         setData(value)
         setError(undefined)
+        setRefused(false)
       }
     } catch (cause) {
-      if (current.current !== path) return
+      if (current.current !== path || request.current !== id) return
       setError(messageOf(cause))
       setRefused(isWithdrawn(cause))
       if (isWithdrawn(cause)) setData(undefined)
@@ -129,8 +132,10 @@ export function useData<T>(path: string) {
   }, [reload])
   /** Show what an action answered, so that it does not depend on another request. */
   const replace = useCallback((value: T) => {
+    ++request.current
     setData(value)
     setError(undefined)
+    setRefused(false)
   }, [])
   return { data, error, refused, reload, replace }
 }
@@ -222,6 +227,7 @@ export interface ReviewQueueEntry {
   pass: number
   base: string
   head: string
+  blocked_reason?: string | null
   status: 'review_requested' | 'changes_requested' | 'awaiting_re_review' | 'blocked' | 'clean'
 }
 

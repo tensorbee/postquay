@@ -1068,6 +1068,8 @@ fn two_computers_see_the_same_explicit_shared_task() {
     assert_eq!(saved["operation_id"], operation);
     let cached = owner.agent(&["memory", "shared", "--task", task], "");
     assert_eq!(cached["sync_state"], "last_confirmed");
+    assert_eq!(cached["history_coverage"], "cached_only");
+    assert_eq!(cached["online_restart_after"], 0);
     assert_eq!(cached["local_updates"][0]["sync_state"], "pending_sync");
     let still_absent = peer.agent(&["memory", "shared", "--task", task], "");
     assert!(!still_absent.to_string().contains("disconnected device"));
@@ -1420,6 +1422,31 @@ fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
         "operation_id":Uuid::new_v4().to_string(), "reviewer": "reviewer",
         "target":{"repository":"synthetic","base":"a".repeat(40),"head":"b".repeat(40),"scope":"Review the specified change"},
     });
+    let db = support::server::open_db(
+        server
+            .directory
+            .as_ref()
+            .unwrap()
+            .path()
+            .join("server.sqlite3"),
+    );
+    db.execute_batch(
+        "CREATE TRIGGER refuse_review_notice BEFORE INSERT ON messages
+         WHEN NEW.subject LIKE 'Review requested %'
+         BEGIN SELECT RAISE(ABORT, 'injected notice failure'); END;",
+    )
+    .expect("install notice write failure");
+    assert!(!send(&input).status.success());
+    for table in ["review_threads", "review_passes", "review_receipts"] {
+        let count: i64 = db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .expect("check rollback");
+        assert_eq!(count, 0, "{table}");
+    }
+    db.execute_batch("DROP TRIGGER refuse_review_notice")
+        .expect("restore notice writes");
     proxy.drop_next_review_response();
     let lost = send(&input);
     assert!(!lost.status.success(), "{lost:?}");

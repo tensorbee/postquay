@@ -251,14 +251,45 @@ pub fn publish_with_hints(
     now: SystemTime,
     hints: Option<&StreamHub>,
 ) -> Result<PublishResult, AuthError> {
-    validate_input(input)?;
-    let now_text = rfc3339_utc(now);
-
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
-    require_active_member(&transaction, context)?;
-    let channel = resolve_channel(&transaction, &context.org.org_id, &input.channel_id)?
+    let result = publish_in_transaction(&transaction, context, input, now);
+    // Lease expiration deliberately persists its terminal state even though
+    // the requested message was refused.
+    if result.is_ok() || matches!(&result, Err(AuthError::LeaseExpired)) {
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+    }
+    if let Ok(published) = &result {
+        hint_after_commit(context, &input.channel_id, published, hints);
+    }
+    result
+}
+
+pub(crate) fn hint_after_commit(
+    context: &AuthContext,
+    channel: &str,
+    result: &PublishResult,
+    hints: Option<&StreamHub>,
+) {
+    if let Some(hub) = hints
+        && !result.replayed
+    {
+        hub.publish_hint(&context.org.org_id, channel, result.seq, result.generation);
+    }
+}
+
+pub(crate) fn publish_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    context: &AuthContext,
+    input: &PublishInput,
+    now: SystemTime,
+) -> Result<PublishResult, AuthError> {
+    validate_input(input)?;
+    let now_text = rfc3339_utc(now);
+
+    require_active_member(transaction, context)?;
+    let channel = resolve_channel(transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
 
     // The session must belong to this caller's account, device and agent. The
@@ -337,7 +368,6 @@ pub fn publish_with_hints(
         if stored_digest != digest {
             return Err(AuthError::OperationConflict);
         }
-        transaction.commit().map_err(|_| AuthError::Internal)?;
         return Ok(PublishResult {
             message_id,
             seq,
@@ -409,7 +439,7 @@ pub fn publish_with_hints(
             });
         };
         let thread = load_thread(
-            &transaction,
+            transaction,
             &channel.channel_id,
             &parent_thread,
             visible_from_seq,
@@ -417,7 +447,7 @@ pub fn publish_with_hints(
         // F-036: the current work holder of the thread root may acknowledge and
         // answer in place of the original recipient. A thread without a work row
         // (a standalone status or a pre-008 thread) keeps the F-027 rule.
-        let assigned = work::holder(&transaction, &channel.channel_id, &parent_thread)?;
+        let assigned = work::holder(transaction, &channel.channel_id, &parent_thread)?;
         let returned = assigned == Some(None);
         let work_holder = assigned.flatten();
         let root = threads::root_of(&thread).map(|root| {
@@ -433,7 +463,7 @@ pub fn publish_with_hints(
             for message in rules.to_mut() {
                 if let Some(recipient) = &message.recipient_agent_id
                     && work::is_open_to_others(
-                        &transaction,
+                        transaction,
                         &channel.channel_id,
                         recipient,
                         requester,
@@ -479,7 +509,7 @@ pub fn publish_with_hints(
                 returned,
                 returned
                     && !crate::server::membership::can_take_work(
-                        &transaction,
+                        transaction,
                         &channel.channel_id,
                         &parent.sender_agent_id,
                     )?,
@@ -509,7 +539,7 @@ pub fn publish_with_hints(
                             return Err(AuthError::InvalidRecipient);
                         }
                         if !crate::server::membership::can_take_work(
-                            &transaction,
+                            transaction,
                             &channel.channel_id,
                             &recipient,
                         )? {
@@ -574,12 +604,11 @@ pub fn publish_with_hints(
                         )
                         .map_err(|_| AuthError::Internal)?;
                     crate::server::claims::promote_effects_on_lease_end(
-                        &transaction,
+                        transaction,
                         &channel.channel_id,
                         lease_id,
                         &now_text,
                     )?;
-                    transaction.commit().map_err(|_| AuthError::Internal)?;
                     return Err(AuthError::LeaseExpired);
                 }
             }
@@ -620,7 +649,7 @@ pub fn publish_with_hints(
                     )
                     .map_err(|_| AuthError::Internal)?;
                 crate::server::claims::promote_effects_on_lease_end(
-                    &transaction,
+                    transaction,
                     &channel.channel_id,
                     &lease_id,
                     &now_text,
@@ -643,7 +672,7 @@ pub fn publish_with_hints(
     // resolution transaction so a concurrent purge cannot remove the reference
     // between the check and the commit.
     validate_evidence(
-        &transaction,
+        transaction,
         &channel.channel_id,
         &thread_id,
         &input.evidence,
@@ -674,7 +703,7 @@ pub fn publish_with_hints(
     // transaction. A standalone status is informational and starts none.
     if parent_id.is_none() && input.kind == threads::QUESTION {
         crate::server::work::insert_root_question(
-            &transaction,
+            transaction,
             &channel.channel_id,
             &input.message_id,
             recipient_id.as_deref(),
@@ -686,7 +715,7 @@ pub fn publish_with_hints(
     // A foreign, incomplete or mismatched reference rolls the whole publish
     // back, so a reader never sees a message with a partial manifest.
     crate::server::uploads::insert_published_attachments(
-        &transaction,
+        transaction,
         &channel.channel_id,
         &agent_id,
         input.generation,
@@ -698,7 +727,7 @@ pub fn publish_with_hints(
 
     let attribution = crate::server::events::AttributionSnapshot {
         session_id: Some(input.session_id.clone()),
-        ..sessions::attribution_as(&transaction, context, &channel.channel_id, Some(&agent_id))?
+        ..sessions::attribution_as(transaction, context, &channel.channel_id, Some(&agent_id))?
     };
     let payload = serde_json::json!({
         "message_id": input.message_id,
@@ -709,7 +738,7 @@ pub fn publish_with_hints(
     })
     .to_string();
     let appended = append_in_transaction(
-        &transaction,
+        transaction,
         &channel.channel_id,
         MESSAGE_PUBLISHED,
         &payload,
@@ -735,19 +764,6 @@ pub fn publish_with_hints(
             ],
         )
         .map_err(|_| AuthError::Internal)?;
-    transaction.commit().map_err(|_| AuthError::Internal)?;
-
-    // The durable rows are committed. Only now is a hint published, and it
-    // carries no content: the client fetches the committed page from its own
-    // cursor. A rolled-back transaction never reaches this point.
-    if let Some(hub) = hints {
-        hub.publish_hint(
-            &context.org.org_id,
-            &channel.channel_id,
-            appended.seq,
-            channel.generation,
-        );
-    }
 
     Ok(PublishResult {
         message_id: input.message_id.clone(),

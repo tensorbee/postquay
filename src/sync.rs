@@ -361,6 +361,9 @@ pub struct SyncRuntime {
     pub epochs: HashMap<String, u64>,
     /// Round-robin position across running channels.
     pub rotation: usize,
+    /// Continue past temporarily ineligible shared-memory destinations.
+    pub shared_update_after: i64,
+    pub shared_publication_after: Option<(String, String)>,
     /// Consecutive server refusals (409/410) per channel. A refusal is retried
     /// after a capped backoff, and only a bounded number of times in a row.
     pub refusals: HashMap<String, u32>,
@@ -512,6 +515,8 @@ impl Default for SyncRuntime {
             gap_attempts: HashMap::new(),
             epochs: HashMap::new(),
             rotation: 0,
+            shared_update_after: 0,
+            shared_publication_after: None,
             refusals: HashMap::new(),
             retry_at: HashMap::new(),
             streams: HashMap::new(),

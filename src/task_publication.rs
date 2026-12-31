@@ -298,6 +298,7 @@ pub fn hold(db: &Connection, operation: &str, reason: &str) -> Result<(), ErrorB
 }
 
 pub struct PendingShare {
+    pub created_at: String,
     pub task: String,
     pub operation: String,
     pub destination: String,
@@ -307,17 +308,23 @@ pub struct PendingShare {
     pub body: Value,
 }
 
-pub fn pending(db: &Connection, now: i64) -> Result<Vec<PendingShare>, ErrorBody> {
+pub fn pending(
+    db: &Connection,
+    now: i64,
+    after: Option<(&str, &str)>,
+) -> Result<Vec<PendingShare>, ErrorBody> {
+    let (created, operation) = after.unzip();
     let mut stmt = db
         .prepare(
             "SELECT task_id, operation_id, destination_binding_id, profile_id, remote_channel_id,
-                generation, payload_json
+                generation, payload_json, created_at
          FROM task_publications WHERE state = 'pending' AND retry_after <= ?1
+           AND (?2 IS NULL OR (created_at, operation_id) > (?2, ?3))
          ORDER BY created_at, operation_id LIMIT 16",
         )
         .map_err(journal_error)?;
     let rows = stmt
-        .query_map([now], |row| {
+        .query_map(params![now, created, operation], |row| {
             let body: String = row.get(6)?;
             let body = serde_json::from_str(&body).map_err(|error| {
                 rusqlite::Error::FromSqlConversionFailure(
@@ -327,6 +334,7 @@ pub fn pending(db: &Connection, now: i64) -> Result<Vec<PendingShare>, ErrorBody
                 )
             })?;
             Ok(PendingShare {
+                created_at: row.get(7)?,
                 task: row.get(0)?,
                 operation: row.get(1)?,
                 destination: row.get(2)?,

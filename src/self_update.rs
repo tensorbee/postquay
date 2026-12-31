@@ -921,16 +921,18 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
     // The updater's own notes are about an install that is gone, and would keep
     // the installer from using this folder again.
     let _ = cleanup_staging(&root);
-    if cfg!(windows) {
-        // An open file cannot be deleted there.
-        update_lock = None;
-    }
-    for name in [UPDATE_LOCK, UPDATE_STATE, UPDATE_PENDING] {
+    for name in [UPDATE_STATE, UPDATE_PENDING] {
         let _ = fs::remove_file(root.join(name));
     }
     remove_unfinished_writes(&root);
     remove_empty_directories(&root);
     fs::remove_file(root.join(INSTALL_RECORD)).map_err(|_| ErrorBody::uninstall_conflict())?;
+    // Until the record is gone, another updater must see the same lock file.
+    if cfg!(windows) {
+        // An open file cannot be deleted there.
+        update_lock = None;
+    }
+    let _ = fs::remove_file(root.join(UPDATE_LOCK));
     remove_empty_directories(&root);
     drop(update_lock);
 

@@ -321,8 +321,7 @@ test('the keyboard stays on the channel link that was used', async () => {
 
 test('refreshing the review queue updates the pass in the same row', async () => {
   answers['GET /channels'] = () => ({ channels: [channel] })
-  let pass = 1
-  answers['GET /channels/c1'] = () => ({
+  const detail = (pass: number) => ({
     ...channel,
     head_seq: 0,
     agents: [],
@@ -333,20 +332,35 @@ test('refreshing the review queue updates the pass in the same row', async () =>
       base: 'a'.repeat(40),
       head: (pass === 1 ? 'b' : 'c').repeat(40),
       pass,
-      status: pass === 1 ? 'changes_requested' : 'clean',
+      status: pass === 1 ? 'changes_requested' : pass === 2 ? 'clean' : 'blocked',
+      blocked_reason: pass === 3 ? 'The base commit is unavailable.' : null,
     }],
   })
+  answers['GET /channels/c1'] = () => detail(1)
   answers['GET /channels/c1/messages'] = () => ({
     messages: [], next_after_seq: 0, visible_from_seq: 1,
     head_seq: 0, retention_revision: 0, has_more: false,
   })
   render(<Channels channelId="c1" />)
   await screen.findByText('Changes requested · Pass 1')
-  pass = 2
-  fireEvent.click(screen.getByRole('button', { name: 'Refresh reviews' }))
+  const refresh = screen.getByRole('button', { name: 'Refresh reviews' })
+  let finishEarlier!: (value: ReturnType<typeof detail>) => void
+  const earlier = new Promise<ReturnType<typeof detail>>((resolve) => {
+    finishEarlier = resolve
+  })
+  answers['GET /channels/c1'] = () => earlier
+  fireEvent.click(refresh)
+  answers['GET /channels/c1'] = () => detail(2)
+  fireEvent.click(refresh)
   await screen.findByText('Clean · Pass 2')
+  await act(async () => finishEarlier(detail(1)))
   expect(screen.getAllByText('Synthetic repository')).toHaveLength(1)
   expect(screen.queryByText('Changes requested · Pass 1')).toBeNull()
+  expect(screen.getByText(`Base ${'a'.repeat(40)}`)).toBeTruthy()
+  answers['GET /channels/c1'] = () => detail(3)
+  fireEvent.click(refresh)
+  await screen.findByText('Blocked · Pass 3')
+  expect(screen.getByText('The base commit is unavailable.')).toBeTruthy()
 })
 
 test('a message keeps the name its agent had when it wrote', async () => {

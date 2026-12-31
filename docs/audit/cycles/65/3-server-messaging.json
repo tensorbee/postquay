@@ -1,0 +1,173 @@
+{
+  "summary": "Independent static review of server messaging and S14/S16 task and review state at 847bd7c. Six confirmed defects concern retry reconciliation, re-review routing, cleanup accounting, historical assessment attribution and purge batching.",
+  "findings": [
+    {
+      "id": "3SM65-001",
+      "title": "Review-request retry can lose a committed receipt after a rename",
+      "category": "Messaging integrity and reliability",
+      "location": "src/server/reviews.rs:93 request, src/server/reviews.rs:109 request, src/review.rs:64 replay",
+      "evidence": "The server requires the current generation, resolves an active reviewer by the originally submitted name, and checks current task visibility before invoking review::request. The receipt lookup happens inside review::request. A committed receipt therefore cannot answer a retry if any of these mutable prerequisites has changed. Ordinary message publication already looks up the receipt before resolving mutable recipient and thread state at src/server/messages.rs:321.",
+      "reproduction": "Source trace of an accepted request whose response is lost. An administrator renames its reviewer, preserving the agent ID and retiring the old name. The unchanged retry now receives NotFound. Retiring a linked task between the first commit and retry has the same result.",
+      "root_cause": "The retry path shares mutable prerequisite checks with the new-write path and has no independent way to return a completed result.",
+      "impact": "A requester cannot reconcile an ambiguous response using the documented operation ID. A new operation may create a second review and inbox thread. A failure between the review commit and notice publication can also leave a pass without its notice.",
+      "recommendation": "After checking current caller authorisation and the receipt history boundary, check the committed operation identity and digest before validation required only for a new request. Persist the stable notice destination and completion state so a pending notice can recover under explicit current authorisation rules.",
+      "tradeoffs": "Existing receipts need compatible completion semantics. Returning a completed receipt must retain membership and history fencing, and recovering an unfinished notice needs a policy when the recipient is unavailable.",
+      "verification": "Use a disposable integration test that drops the successful response, renames the reviewer or retires the linked task, and confirms that a retry recovers the same review and thread with no duplicate rows. Inject failure between the review and notice writes and check recovery separately.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "3SM65-002",
+      "title": "Re-review retry can replace the recorded conversation after message trim",
+      "category": "Retention and idempotency",
+      "location": "src/server/reviews.rs:297 mutate, src/server/reviews.rs:320 mutate, src/server/reviews.rs:359 mutate, src/server/retention.rs:2765",
+      "evidence": "A re-review of a resolved conversation falls back to a new question and stores its notice ID as the new pass thread. On replay, the receipt lookup selects COALESCE(m.thread_id, prior pass thread, receipt message ID). History trim deletes the message row while preserving the receipt and writing a message_retirements row with the actual thread ID. Replay ignores that row and the existing pass link, then overwrites the link with the previous pass thread.",
+      "reproduction": "Source trace of a normal re-review whose original conversation was resolved. Resolve and retire the new fallback conversation while keeping review state. A retry of the re-review operation uses the previous pass thread even though the saved link identifies the fallback conversation.",
+      "root_cause": "Replay reconstructs committed routing from a message table whose payload rows are removable. The fallback uses mutable previous-pass state in place of durable routing evidence.",
+      "impact": "An identical retry changes the returned thread and the authoritative pass link. The queue can point to an unrelated earlier conversation and subsequent passes can inherit the wrong parent.",
+      "recommendation": "Return an already linked pass thread unchanged on replay. If recovering an interrupted link update, recover the original thread from the live notice or its retirement record.",
+      "tradeoffs": "Repair needs to distinguish a missing link from a saved link. Already overwritten links may require recovery using content-free notice retirement records.",
+      "verification": "Exercise reply and new-question variants with retired messages and with a fault between notice commit and pass-link update. Assert the same returned and stored thread across all retries.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "3SM65-003",
+      "title": "Re-review notices follow the conversation work holder instead of the assigned reviewer",
+      "category": "Message routing and review state",
+      "location": "src/server/reviews.rs:267 mutate, src/server/reviews.rs:301 mutate, src/server/messages.rs:417 publish_with_hints, src/threads.rs:392 reply_recipient",
+      "evidence": "The review writer resolves the assigned reviewer but uses that address only when publishing a fallback question. A successful clarification takes its recipient from ordinary reply rules. A root review question creates normal work state at src/server/messages.rs:673. Reply routing sends the clarification to the current work holder, while review eligibility and visibility still name the original reviewer.",
+      "reproduction": "Source trace of an open review conversation whose work has been transferred through ordinary channel coordination. The requester submits the next review pass without resolving the conversation. The notice goes to the replacement holder while the original reviewer remains the person who can submit the review verdict.",
+      "root_cause": "Review assignment and ordinary work assignment are separate state machines. The re-review path assumes their destinations still match.",
+      "impact": "The assigned reviewer can miss a requested pass. The current holder receives a notice for a review they cannot open or act on. Re-review state can advance with nobody receiving a usable inbox notice.",
+      "recommendation": "Resolve the durable conversation recipient before publishing a re-review notice. If it differs from the assigned reviewer, send a new directed question or use an explicit review-notice routing path bound to the reviewer ID.",
+      "tradeoffs": "Starting a new conversation changes grouping where assignments diverge. Dedicated notice routing should preserve existing ordinary work-transfer rules.",
+      "verification": "Transfer an unresolved review question in a disposable channel, request the next pass, and verify that the assigned reviewer receives exactly one notice tied to their visible pass.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "3SM65-004",
+      "title": "Task retirement status omits secondary devices that could have cached the task",
+      "category": "Retention and cross-device recovery",
+      "location": "src/server/shared_task_retention.rs:228 cleanup_status, src/server/sessions.rs:239 create_session, src/server/schema/004_membership.sql:59",
+      "evidence": "The cleanup census takes device IDs from channel_memberships. Each agent has one membership row. The session path permits the same account and agent to open a session on each device with a current organisation grant. Task reads authorise against the session device at src/server/shared_tasks.rs:72, and acknowledgement records context.device_id at src/server/shared_task_retention.rs:93. An acknowledgement from a second device can therefore be saved while the cleanup report excludes that device entirely.",
+      "reproduction": "Source trace of an account that reads a shared task on the membership device and on a second enrolled device under the same agent. Retire the task and have only the first device acknowledge cleanup. The cleanup report lists the first device as confirmed and omits the offline second device.",
+      "root_cause": "The cleanup report treats the device recorded at membership creation as the full audience and uses it as the left side of the receipt join.",
+      "impact": "An administrator can see zero unconfirmed devices while a known device still holds a copy. This undermines the documented distinction between retirement and confirmed cleanup.",
+      "recommendation": "Track a content-free per-task device audience when task content can reach a device, or build a conservative census of eligible historical session devices. Keep confirmed receipts visible and mark incomplete audience data explicitly.",
+      "tradeoffs": "Audience tracking adds durable metadata. A conservative historical census may include devices that never cached the task, and older data will need an explicit unknown-audience state.",
+      "verification": "Use two devices under one account and agent, read on both, and retire while the second is offline. Verify both appear and the second becomes confirmed only after its own acknowledgement.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "3SM65-005",
+      "title": "Alternate accepted finding ID forms disappear from historical assessment output",
+      "category": "Review event consistency",
+      "location": "src/review/mutations.rs:169 mutate, src/review/mutations.rs:284 mutate, src/review/mutations.rs:321 findings",
+      "evidence": "The assessment validates and canonicalises the UUID before updating the finding row but serialises the original action into the event. The historical lookup compares the JSON finding ID to the canonical finding ID using exact text equality. An accepted uppercase UUID updates the current finding state while its assessment event fails to join.",
+      "reproduction": "Source trace of an assessment submitted with an uppercase form of its ordinary finding UUID, followed by a re-review. The current stored finding state reflects the assessment, but the old pass does not recover its evidence and can display the finding as open.",
+      "root_cause": "The same event identity is normalised for the projection and left in wire form for the history lookup.",
+      "impact": "Historical review show and evidence export can omit an assessment and contradict the corresponding active-pass view or recorded verdict.",
+      "recommendation": "Write a canonical finding ID in the assessment event and make historical reads handle already persisted accepted UUID representations.",
+      "tradeoffs": "Canonicalising stored event content should preserve duplicate-operation digest semantics. Historical compatibility may require normalisation at read time or an explicit repair.",
+      "verification": "Assess using canonical and alternate accepted UUID forms, open a new pass, and verify that historical show and export agree on state, author and evidence.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "3SM65-006",
+      "title": "Channel purge deletes review history in a single unbounded cascade",
+      "category": "Purge lifecycle and writer availability",
+      "location": "src/server/purge.rs:861 DELETE_TABLES, src/server/purge.rs:1621 delete_batch, src/server/lifecycle.rs:350 purge_inventory_estimate, src/server/schema/035_revision_reviews.sql:2",
+      "evidence": "Review tables are absent from the purge preview estimate, inventory descriptors and deletion schedule. The channel row references review_threads through ON DELETE CASCADE, and review passes, findings, events and receipts cascade further. Foreign keys are enabled by the writer. The LIMIT in delete_batch bounds top-level channel rows and imposes no limit on the number of review rows deleted by that one channel delete.",
+      "reproduction": "Source trace of the normal purge of a channel with accumulated review history. The review rows are outside inventory counts and are all removed when the deletion checkpoint reaches the channel row.",
+      "root_cause": "The new review schema uses cascading ownership without registering its rows in the older resumable purge inventory and deletion schedule.",
+      "impact": "Purge can understate its scope. A large review history can occupy the single server writer for the duration of one uncheckpointed cascade, delaying work in other channels. The review data is removed by the cascade.",
+      "recommendation": "Include content-free review counts in the preview and relevant inventory. Schedule checkpointed child-first deletion for review rows before deleting the channel and verify no review rows remain.",
+      "tradeoffs": "Expanding the inventory and deletion table order needs compatibility coverage for existing purge jobs and restored snapshots.",
+      "verification": "Use a disposable fixture with review rows larger than one deletion batch. Verify preview counts, interruption and resume, bounded progress and absence of review data at completion.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    }
+  ],
+  "strengths": [
+    "Initial sharing and task updates commit the server order, visibility marker and receipt in one immediate transaction. The task feed remains separate from ordinary message events.",
+    "Ordinary message publication commits the message, event and receipt together and emits its stream hint only after commit.",
+    "Review state records the immutable pass target, event and receipt in one transaction, with requester or reviewer identity enforced on reads and mutations.",
+    "Task retirement has independent deletion evidence and a server restore path that reapplies retirement before serving the restored copy."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/reviews.rs and src/server/routes/reviews.rs",
+      "depth": "partial",
+      "note": "Read production review writer, selected-pass and queue read paths. Located the route-to-writer dispatch."
+    },
+    {
+      "module": "src/review.rs, src/review/mutations.rs and src/review/queue.rs",
+      "depth": "partial",
+      "note": "Read shared review persistence, receipt replay, pass transitions, history projection and queue queries."
+    },
+    {
+      "module": "src/server/shared_tasks.rs, src/server/shared_task_updates.rs and src/server/shared_task_retention.rs",
+      "depth": "full",
+      "note": "Read task writer, visibility fence, ordered pagination, brief conflict handling, lifecycle, retirement restore and cleanup census."
+    },
+    {
+      "module": "src/server/messages.rs, src/server/sessions.rs, src/server/membership.rs and src/threads.rs",
+      "depth": "partial",
+      "note": "Followed the publisher receipt scope, thread work routing and session/device eligibility."
+    },
+    {
+      "module": "src/server/purge.rs, src/server/retention.rs, src/server/lifecycle.rs and src/backup.rs",
+      "depth": "partial",
+      "note": "Followed relevant content-free retirements, review and task inventory scope, and the channel delete checkpoint."
+    },
+    {
+      "module": "src/server/db.rs, src/server/migrate.rs and src/server/schema",
+      "depth": "partial",
+      "note": "Checked relevant writer dispatch, schema 32 to 35 ownership and indexes, receipt retention and enabled foreign keys."
+    },
+    {
+      "module": "src/server/events.rs, src/server/sync.rs and src/server/stream.rs",
+      "depth": "skimmed",
+      "note": "Located event and snapshot ordering, visibility, and slow-consumer controls. Did not trace every ordinary sync path."
+    },
+    {
+      "module": "src/server/agents.rs, src/server/work.rs, src/server/claims.rs, src/server/coordination.rs, src/server/transitions.rs, src/server/duties.rs, src/server/uploads.rs and src/server/roster.rs",
+      "depth": "partial",
+      "note": "Followed agent rename and work holder integration where used by findings. Other coordination and upload paths were outside the detailed pass."
+    },
+    {
+      "module": "src/workers.rs, src/client/http.rs, tests/task_memory.rs and tests/backup.rs",
+      "depth": "partial",
+      "note": "Checked client task response budgets, relevant remote dispatch and nearby happy-path, retention and historical review assertions."
+    }
+  ],
+  "checks_run": [
+    "Static source and SQL inspection of the pinned snapshot. Traced transaction, authorisation, replay, event ordering, deletion and restore paths and read relevant test assertions. No product build, test or measurement was run."
+  ],
+  "limitations": [
+    "Read-only specialist pass with no network, services, browser, OS matrix execution, performance measurement, production data, exploit work or runtime fault injection. The evidence is source-based."
+  ],
+  "release_blockers": []
+}

@@ -196,18 +196,53 @@ pub fn end_lapsed(connection: &Connection, now: std::time::SystemTime) -> Result
     let now = now
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as i64);
-    for lease in active_leases(connection)? {
-        let alive = lease.renewed_at.as_ref().unwrap_or(&lease.created_at);
-        if [&lease.expires_at, alive]
-            .into_iter()
-            .filter_map(|time| crate::release::parse_rfc3339(time))
-            .max()
-            .is_some_and(|end| end + LAPSED_AFTER_SECONDS < now)
-        {
-            set_state(connection, &lease.lease_id, EXPIRED)?;
+    const PAGE: i64 = 128;
+    let mut first = connection
+        .prepare(
+            "SELECT created_at, lease_id, expires_at, renewed_at FROM claim_leases
+         WHERE state = 'active' ORDER BY created_at, lease_id LIMIT ?3",
+        )
+        .map_err(|_| journal_error())?;
+    let mut later = connection
+        .prepare(
+            "SELECT created_at, lease_id, expires_at, renewed_at FROM claim_leases
+         WHERE state = 'active' AND (created_at, lease_id) > (?1, ?2)
+         ORDER BY created_at, lease_id LIMIT ?3",
+        )
+        .map_err(|_| journal_error())?;
+    let mut after: Option<(String, String)> = None;
+    loop {
+        let (statement, created, id) = match &after {
+            Some((created, id)) => (&mut later, Some(created), Some(id)),
+            None => (&mut first, None, None),
+        };
+        let page = statement
+            .query_map(params![created, id, PAGE], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|_| journal_error())?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for (created, id, expires, renewed) in page {
+            let alive = renewed.as_deref().unwrap_or(&created);
+            if [expires.as_str(), alive]
+                .into_iter()
+                .filter_map(crate::release::parse_rfc3339)
+                .max()
+                .is_some_and(|end| end + LAPSED_AFTER_SECONDS < now)
+            {
+                set_state(connection, &id, EXPIRED)?;
+            }
+            after = Some((created, id));
         }
     }
-    Ok(())
 }
 
 /// Record a successful renewal. Only an active lease is extended.

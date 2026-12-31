@@ -1235,7 +1235,7 @@ fallback_uninstall() {
     rmdir "$INSTALL_ROOT/releases" 2>/dev/null || true
   fi
   # The updater's own notes, as `postquay uninstall` does it.
-  for name in .unfinished-install updates/update.lock updates/state.json updates/pending.json; do
+  for name in .unfinished-install updates/state.json updates/pending.json; do
     rm -f "${INSTALL_ROOT:?}/${name:?}"
   done
   # What a write that was cut off left.
@@ -1248,10 +1248,12 @@ fallback_uninstall() {
   for dir in "${INSTALL_ROOT:?}"/updates/staging-*; do
     if [ -d "$dir" ]; then rm -rf "${dir:?}"; fi
   done
-  for dir in trust updates; do
-    rmdir "$INSTALL_ROOT/$dir" 2>/dev/null || true
-  done
+  rmdir "$INSTALL_ROOT/trust" 2>/dev/null || true
   rm -f "$record" || fail uninstall_conflict 6 "could not remove the install record"
+  # Keep the held lock reachable until the install record is gone. Unlinking
+  # it earlier would let an updater create and lock a different file.
+  rm -f "$INSTALL_ROOT/updates/update.lock"
+  rmdir "$INSTALL_ROOT/updates" 2>/dev/null || true
   rmdir "$INSTALL_ROOT" 2>/dev/null || true
   if [ "$PURGE_DATA" -eq 1 ]; then
     state=$(state_dir)
@@ -1403,7 +1405,7 @@ do_uninstall() {
     fi
   fi
   if [ -n "$candidate" ]; then
-    # The program takes the lock itself, but one from before it did does not.
+    # The supported installed program acquires and holds the lock itself.
     refuse_during_update
     set -- uninstall
     if [ "$YES" -eq 1 ]; then set -- "$@" --yes; fi

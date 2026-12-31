@@ -1,0 +1,122 @@
+{
+  "summary": "Round 65 pass 8b reviewed exact snapshot 847bd7c. S14 has strong two-home replay and stale-restore evidence in source, with a shared-task-specific channel-purge coverage gap. S16 exercises fixed targets, pass history, replay and membership withdrawal. The browser queue and selected-pass Markdown omit details required by F-082. Two browser HTTP tests lack a deterministic ordering oracle.",
+  "findings": [
+    {
+      "id": "TESTA65-001",
+      "title": "The browser review queue omits part of the exact target and gives no reason or next action",
+      "category": "S16 acceptance and web regression coverage",
+      "location": "web/src/pages/channels.tsx:428–449 ChannelView; src/server/reviews.rs:369–416 web_page; web/src/pages/pages.test.tsx:322–350",
+      "evidence": "F-082 requires the status, reason and exact target and the HLD also calls for accessible status announcements. The server supplies the full base and head, but only renders repository, head, status and pass through the browser component. The status rows have no reason, next action or live status announcement. The existing jsdom test mocks the base and checks two status labels and row count, so it can pass with those details omitted.",
+      "reproduction": "Inspect a synthetic blocked review and a review moved to a new pass on the channel page. Compare the rendered row and keyboard-triggered refresh with the authorized response and F-082 expectations.",
+      "root_cause": "The component renders a subset of its response and the response reduces a recorded block to an existence flag. The test asserts only status labels and deduplication.",
+      "impact": "Browser reviewers cannot see the full comparison range or tell what to do next from a blocked row. A keyboard or screen-reader user may receive no indication of the result after refresh.",
+      "recommendation": "Display the full base and head and a status-specific next action, with a scoped accessible announcement for refresh. Include the existing block reason only if appropriate for the same authorized browser audience.",
+      "tradeoffs": "Full revisions need wrapping in the narrow layout. A status-specific next action can avoid replicating private review details in browser summaries.",
+      "verification": "Use component fixtures for all five states and verify the visible base, head and next action. In a real narrow browser activate refresh with the keyboard, assert focus and the updated announcement, and assert there is still one row per review.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA65-002",
+      "title": "Selected-pass Markdown drops recorded finding attribution and unavailable task references",
+      "category": "S16 acceptance and export regression coverage",
+      "location": "src/review/queue.rs:104–173 markdown; src/review/mutations.rs:343–352; src/review_local.rs:222–233; src/server/reviews.rs:212–219; tests/task_memory.rs:1096–1105; tests/onboard.rs:1585–1588",
+      "evidence": "The detail view attaches an author to findings and assessments. Local and server reads also emit task_reference=unavailable after clearing a linked task ID. The export renders a finding's summary, state, location and assessment evidence and the verdict author. It never renders finding or assessment authors, the linked task or the unavailable marker. The local and loopback export assertions cover the head and verdict, with no task-link or actor assertions.",
+      "reproduction": "Trace a selected pass with a recorded finding and a task whose reference has become unavailable from review detail through the normal review export entry point. The Markdown cannot convey either the finding attribution or the redacted reference state given to its formatter.",
+      "root_cause": "The formatter selects an incomplete set of fields from the already authorized and redacted detail view.",
+      "impact": "A handoff or audit based on export loses the authorship of findings and cannot distinguish a pass with missing linked evidence from one created without that link.",
+      "recommendation": "Render attribution from the recorded finding and assessment authors. Emit an unavailable label when the authorized detail carries that marker and use only references returned by the detail path.",
+      "tradeoffs": "Adding actors lengthens the Markdown. Rendering through the existing authorized view keeps data access and redaction in one place.",
+      "verification": "Set up a local and shared selected-pass export with distinct actors and a retired or otherwise unavailable linked task. Assert attribution, an unavailable label, absence of retired content and ID, and the exact historical pass.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA65-003",
+      "title": "Delayed browser-session tests can pass without exercising delayed authorization",
+      "category": "Deterministic test oracle",
+      "location": "tests/web.rs:745–773 a_sign_in_that_ended_while_a_request_waited_gives_nothing and 803–822 a_change_that_waited_behind_the_sign_out_is_not_made; src/server/web/api.rs:113–121 in_transaction",
+      "evidence": "Both tests acquire an SQLite writer lock, spawn a request and wait 700 ms before making the side change and committing. There is no observable signal that the server authenticated the browser request and entered, or tried to enter, its writer transaction. The same error oracle holds if processing starts only after the side change.",
+      "reproduction": "Read the test sequence with the request thread or HTTP handling delayed until after the held transaction commits. The request can see the changed session during its initial checks and fulfill the expected error without reaching the intended delayed-writer branch.",
+      "root_cause": "A fixed delay substitutes for synchronization with the server-side precondition.",
+      "impact": "A passing test is not proof of the intended interleaving and may miss a regression in the queued request path. The unused sleep time also accumulates over the route tables.",
+      "recommendation": "Add a bounded test latch at the authenticated writer boundary or exercise the transaction work with a unit fixture controlling its already-resolved session and the database change. Retain a loopback smoke check.",
+      "tradeoffs": "A test seam needs care to keep it out of the production interface. A fixture can isolate the guarantee without simulating request dispatch.",
+      "verification": "Require acknowledgement that the authenticated operation reached the intended boundary before the fixture changes the session. Check the mutation outcome and assert business rows did not change.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA65-004",
+      "title": "S14 purge and stale-restore tests never seed shared tasks in the channel purge fixture",
+      "category": "S14 retention acceptance coverage",
+      "location": "tests/backup.rs:1436–1540 restored_shared_task_retirement_blocks_old_content_and_replay; tests/server_purge.rs:1875–1981 a_restored_pre_purge_backup_with_an_override_applies_its_deletion_log; src/server/purge.rs:893–905",
+      "evidence": "F-076 requires both retirement and purge. The shared-task backup test retires one task in a surviving channel and proves its fence blocks replay. The channel purge restore fixture creates transfer data and asserts removal of those rows, yet seeds no shared task, shared-task event or receipt. The purge implementation adds all three tables to its sweep, a change the existing fixtures cannot distinguish from an empty-table sweep.",
+      "reproduction": "Follow each of the existing F-076 backup and channel purge fixtures and inspect where the shared rows are created. There is no combined case starting from real shared task rows and exercising the channel purge and stale restore.",
+      "root_cause": "Retirement and general channel purge are covered by separate fixtures without testing their new shared-memory overlap.",
+      "impact": "A regression in channel-wide removal, its replay behavior, or stale-set reconciliation of shared-memory rows can evade the current acceptance tests.",
+      "recommendation": "Extend the pre-purge restore integration fixture with a published task, its receipt and additional event. Assert their removal on the original and restored host alongside the existing channel deletion evidence.",
+      "tradeoffs": "Extending the existing fixture keeps the operational flow in one case but adds setup and database assertions.",
+      "verification": "Run the fixture against temp loopback hosts, compare scoped pre-purge and post-purge counts and verify unavailable channel access after reconciliation. Preserve documented content-free deletion evidence.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "The S14 two-home test observes the server commit in SQLite before killing the daemon, proves the peer reads while the origin is offline, waits for the exact outbox row to settle after restart, and checks one remote event remains.",
+    "The S14 retirement restore test uses separate backup and deletion-log artifacts, validates the reopened server and confirms stored retired body bytes are replaced by an empty record envelope.",
+    "The S16 loopback test uses real local Git commits for the successful A-to-B path and checks an independently queried verdict-event history against the expected two revisions. Its deliberately lost request reply is followed by a replay receipt and a one-row check.",
+    "Server sync tests assert exclusive event cursors, stable snapshot heads, serialized response limits, unique message identity across pages, and a separate restart/rebuild path in the client tests.",
+    "Linux CI requires disposable Secret Service sign-in tests and the web CI job checks both source tests and committed asset build parity."
+  ],
+  "coverage": [
+    {
+      "module": "S14 and S16 acceptance evidence",
+      "depth": "partial",
+      "note": "Read acceptance entries, as-built records, F-074/F-076/F-082/F-083 review records, and relevant shared-memory and review design sections. Prior runs were treated as recorded evidence only."
+    },
+    {
+      "module": "Rust server, sync and fixtures",
+      "depth": "partial",
+      "note": "Traced S14 server-message fixtures, reviewed cursor and page-size tests in tests/server_sync.rs, mapped client restart and repair tests in tests/sync.rs, and sampled production purge, auth, and browser detail paths. Other server domains were inventory only."
+    },
+    {
+      "module": "Rust onboarding, task memory and backup",
+      "depth": "partial",
+      "note": "Reviewed both S14/S16 two-home scenarios and fault-proxy semantics, selected local review checks, shared retirement backup, and the pre-purge restore fixture. Older backup variants and other onboarding flows were sampled."
+    },
+    {
+      "module": "Rust web tests and browser source",
+      "depth": "partial",
+      "note": "Reviewed queue HTTP acceptance, browser request-ordering tests, production queue projection and React rows, and corresponding component refresh fixture. Other web pages and browser API branches were sampled or inventoried."
+    },
+    {
+      "module": "Guide, CI and executable checks",
+      "depth": "skimmed",
+      "note": "Inspected guide test entry points, local verification script, and Rust/Node CI job definitions. Did not independently navigate guides or run gate jobs."
+    }
+  ],
+  "checks_run": [
+    "python3 -B scripts/sprint_workflow.py status reported all S16 stories done and an empty queue.",
+    "Read-only source, fixture and evidence inspection using rg, sed and nl.",
+    "Report checked against docs/audit/briefs/schema.json."
+  ],
+  "limitations": [
+    "No Rust, npm, browser, daemon, credential-store, restore drill, or CI execution was permitted in this audit pass.",
+    "No network, live channels, native harness execution, timing measurement or independent macOS/Windows validation was attempted. Ordering risk was established by source inspection and no flaky run was observed.",
+    "Recorded browser keyboard and axe checks and historical mixed-version checks were not independently repeated."
+  ],
+  "release_blockers": []
+}

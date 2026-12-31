@@ -106,14 +106,25 @@ pub fn request(
         label: author.agent_name.as_deref().ok_or(AuthError::NotFound)?,
         visible_from: member.visible_from_seq,
     };
+    if let Some(receipt) = review::replay_request(&tx, &actor, &input.review).map_err(error)?
+        && receipt["thread_id"].is_string()
+    {
+        return Ok(receipt);
+    }
     let (reviewer, reviewer_boundary): (String, i64) = tx
         .query_row(
             "SELECT a.agent_id, m.visible_from_seq FROM channel_agents a
          JOIN channel_memberships m USING (channel_id, agent_id)
          JOIN channel_agent_names n USING (channel_id, agent_id)
+         JOIN org_memberships o ON o.account_id = a.account_id AND o.org_id = ?3
          WHERE a.channel_id = ?1 AND n.name = ?2 AND n.retired_at IS NULL
-           AND a.state = 'active' AND m.state = 'active'",
-            params![channel.channel_id, input.review.reviewer],
+           AND a.state = 'active' AND m.state = 'active'
+           AND o.state = 'active' AND o.kind = 'human'",
+            params![
+                channel.channel_id,
+                input.review.reviewer,
+                context.org.org_id
+            ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -131,13 +142,12 @@ pub fn request(
     }
     let resolved = ResolvedRequest {
         reviewer_id: &reviewer,
-        visibility: channel.head_seq,
+        visibility: channel.head_seq.checked_add(1).ok_or(AuthError::Internal)?,
         now: &rfc3339_utc(now),
         origin_binding: None,
         fingerprint: None,
     };
     let mut receipt = review::request(&tx, &actor, &input.review, &resolved).map_err(error)?;
-    tx.commit().map_err(store)?;
     let id = receipt["review_id"]
         .as_str()
         .ok_or(AuthError::Internal)?
@@ -159,15 +169,13 @@ pub fn request(
         lease_id: None,
         fencing: None,
     };
-    let notice = messages::publish_with_hints(db, context, &publish, now, hints)?;
+    let notice = messages::publish_in_transaction(&tx, context, &publish, now)?;
     if notice.message_id != id {
         return Err(AuthError::OperationConflict);
     }
-    db.execute(
-        "UPDATE review_passes SET thread_id = ?2 WHERE channel_id = ?1 AND review_id = ?2 AND pass = 1",
-        params![channel.channel_id, id],
-    ).map_err(store)?;
-    receipt["thread_id"] = json!(id);
+    review::record_notice(&tx, &actor, &mut receipt, &id).map_err(error)?;
+    tx.commit().map_err(store)?;
+    messages::hint_after_commit(context, &channel.channel_id, &notice, hints);
     Ok(receipt)
 }
 
@@ -263,6 +271,13 @@ pub fn mutate(
         visible_from: member.visible_from_seq,
     };
     let id = Uuid::parse_str(&input.mutation.review_id).map_err(|_| AuthError::InvalidPayload)?;
+    if let Some(receipt) =
+        review::mutations::replay_mutation(&tx, &actor, &input.mutation).map_err(error)?
+        && (!matches!(input.mutation.action, Action::Rerequest { .. })
+            || receipt["thread_id"].is_string())
+    {
+        return Ok(receipt);
+    }
     let view = review::show(&tx, &actor, id, Some(input.mutation.pass)).map_err(error)?;
     let recipient = if matches!(input.mutation.action, Action::Rerequest { .. }) {
         if view["requester_id"].as_str() != Some(&member.agent_id) {
@@ -273,9 +288,11 @@ pub fn mutate(
              JOIN channel_agents a USING (channel_id, agent_id)
              JOIN channel_memberships m USING (channel_id, agent_id)
              JOIN review_threads t ON t.channel_id = n.channel_id AND t.reviewer_id = n.agent_id
+             JOIN org_memberships o ON o.account_id = a.account_id AND o.org_id = ?3
              WHERE t.channel_id = ?1 AND t.review_id = ?2 AND n.retired_at IS NULL
-              AND a.state = 'active' AND m.state = 'active' AND m.visible_from_seq <= t.visibility_seq",
-            params![channel.channel_id, id.to_string()],
+              AND a.state = 'active' AND m.state = 'active' AND m.visible_from_seq <= t.visibility_seq
+              AND o.state = 'active' AND o.kind = 'human'",
+            params![channel.channel_id, id.to_string(), context.org.org_id],
             |row| row.get::<_, String>(0),
         ).optional().map_err(store)?.ok_or(AuthError::NotFound)?)
     } else {
@@ -293,9 +310,15 @@ pub fn mutate(
     };
     let mut receipt =
         review::mutations::mutate(&tx, &actor, &input.mutation, &observation).map_err(error)?;
-    tx.commit().map_err(store)?;
+    let mut notice_result = None;
     if matches!(input.mutation.action, Action::Rerequest { .. }) {
-        let parent = view["thread_id"].as_str();
+        let mut parent = view["thread_id"].as_str();
+        if let Some(thread) = parent
+            && crate::server::work::holder(&tx, &channel.channel_id, thread)?
+                != Some(view["reviewer_id"].as_str().map(str::to_owned))
+        {
+            parent = None;
+        }
         let notice = receipt["notice_id"].as_str().ok_or(AuthError::Internal)?;
         let pass = receipt["pass"].as_i64().ok_or(AuthError::Internal)?;
         let mut publish = messages::PublishInput {
@@ -317,7 +340,7 @@ pub fn mutate(
             lease_id: None,
             fencing: None,
         };
-        let thread: Option<String> = db
+        let thread: Option<String> = tx
             .query_row(
                 "SELECT COALESCE(m.thread_id, ?4, r.message_id) FROM message_receipts r
              LEFT JOIN messages m ON m.channel_id = r.channel_id AND m.message_id = r.message_id
@@ -331,8 +354,11 @@ pub fn mutate(
             Some(thread) => thread,
             None => {
                 let needs_question = if parent.is_some() {
-                    match messages::publish_with_hints(db, context, &publish, now, hints) {
-                        Ok(_) => false,
+                    match messages::publish_in_transaction(&tx, context, &publish, now) {
+                        Ok(published) => {
+                            notice_result = Some(published);
+                            false
+                        }
                         Err(
                             AuthError::ThreadResolved
                             | AuthError::ThreadRetired
@@ -349,18 +375,20 @@ pub fn mutate(
                     publish.subject = format!("Re-review requested {id}");
                     publish.recipient = recipient;
                     publish.requires_response = Some(true);
-                    messages::publish_with_hints(db, context, &publish, now, hints)?;
+                    notice_result = Some(messages::publish_in_transaction(
+                        &tx, context, &publish, now,
+                    )?);
                     notice.to_owned()
                 } else {
                     parent.ok_or(AuthError::Internal)?.to_owned()
                 }
             }
         };
-        db.execute(
-            "UPDATE review_passes SET thread_id = ?4 WHERE channel_id = ?1 AND review_id = ?2 AND pass = ?3",
-            params![channel.channel_id, id.to_string(), pass, thread],
-        ).map_err(store)?;
-        receipt["thread_id"] = json!(thread);
+        review::record_notice(&tx, &actor, &mut receipt, &thread).map_err(error)?;
+    }
+    tx.commit().map_err(store)?;
+    if let Some(notice) = notice_result {
+        messages::hint_after_commit(context, &channel.channel_id, &notice, hints);
     }
     Ok(receipt)
 }
@@ -373,8 +401,10 @@ pub(crate) fn web_page(
 ) -> Result<Vec<Value>, AuthError> {
     let mut stmt = db.prepare(
         "SELECT t.review_id, p.pass, p.target_json, p.verdict_json, p.thread_id,
-            EXISTS(SELECT 1 FROM review_events e WHERE e.channel_id = t.channel_id
-                AND e.review_id = t.review_id AND e.pass = p.pass AND e.event_kind = 'target_blocked')
+            (SELECT json_extract(e.event_json, '$.reason') FROM review_events e
+              WHERE e.channel_id = t.channel_id AND e.review_id = t.review_id
+                AND e.pass = p.pass AND e.event_kind = 'target_blocked'
+              ORDER BY e.event_order DESC LIMIT 1)
          FROM review_threads t JOIN review_passes p USING (channel_id, review_id)
          WHERE t.channel_id = ?1 AND p.pass = t.active_pass
            AND EXISTS (
@@ -393,12 +423,12 @@ pub(crate) fn web_page(
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
-                row.get::<_, bool>(5)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })
         .map_err(store)?;
     rows.map(|row| {
-        let (id, pass, target, verdict, thread, blocked) = row.map_err(store)?;
+        let (id, pass, target, verdict, thread, blocked_reason) = row.map_err(store)?;
         let target: Value = serde_json::from_str(&target).map_err(|_| AuthError::Internal)?;
         let verdict: Option<Value> = verdict
             .as_deref()
@@ -409,7 +439,8 @@ pub(crate) fn web_page(
             "review_id":id,"pass":pass,"thread_id":thread,
             "repository":target["revision"]["repository"],
             "base":target["revision"]["base"],"head":target["revision"]["head"],
-            "status":review::queue::status(pass, verdict.as_ref(), blocked && verdict.is_none()),
+            "status":review::queue::status(pass, verdict.as_ref(), blocked_reason.is_some() && verdict.is_none()),
+            "blocked_reason":blocked_reason.filter(|_| verdict.is_none()),
         }))
     })
     .collect()

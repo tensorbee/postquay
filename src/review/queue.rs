@@ -107,15 +107,30 @@ pub fn markdown(view: &Value) -> String {
     let target = &view["target"]["revision"];
     let _ = writeln!(
         result,
-        "# Review {} · pass {}\n\n- Repository {}\n- Base `{}`\n- Head `{}`\n- Status {}\n\n## Scope\n\n{}",
+        "# Review {} · pass {}\n\n- Repository {}\n- Base `{}`\n- Head `{}`\n- Status {}",
         text(&view["review_id"]),
         view["pass"],
         text(&target["repository"]),
         text(&target["base"]),
         text(&target["head"]),
         label(view["status"].as_str().unwrap_or_default()),
-        text(&target["scope"]),
     );
+    if let Some(fingerprint) = view["target"]["fingerprint"].as_str() {
+        let _ = writeln!(
+            result,
+            "- Local working-tree diff `{}`",
+            markdown_text(fingerprint)
+        );
+    }
+    if view["status"] == "blocked"
+        && let Some(reason) = view["blocked_reason"].as_str()
+    {
+        let _ = writeln!(result, "- Blocked reason {}", markdown_text(reason));
+    }
+    if view["task_reference"] == "unavailable" {
+        let _ = writeln!(result, "- Linked task unavailable");
+    }
+    let _ = writeln!(result, "\n## Scope\n\n{}", text(&target["scope"]));
     if let Some(checks) = target["checks"].as_array()
         && !checks.is_empty()
     {
@@ -137,11 +152,19 @@ pub fn markdown(view: &Value) -> String {
             text(&finding["details"]["summary"]),
             text(&finding["state"])
         );
+        let _ = writeln!(
+            result,
+            "  - Finding `{}` by {} (pass {})",
+            text(&finding["finding_id"]),
+            text(&finding["author"]["name"]),
+            finding["opened_pass"]
+        );
         if let Some(path) = finding["details"]["path"].as_str() {
             let _ = writeln!(
                 result,
-                "  - Location {} {}",
+                "  - Location {} {} {}",
                 markdown_text(path),
+                text(&finding["details"]["side"]),
                 finding["details"]["line"]
                     .as_u64()
                     .map(|line| format!("line {line}"))
@@ -151,7 +174,9 @@ pub fn markdown(view: &Value) -> String {
         if !finding["assessment"].is_null() {
             let _ = writeln!(
                 result,
-                "  - Evidence {}",
+                "  - Assessment by {} (pass {}) · {}",
+                text(&finding["assessment"]["author"]["name"]),
+                finding["assessment"]["pass"],
                 text(&finding["assessment"]["evidence"])
             );
         }

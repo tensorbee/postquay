@@ -150,7 +150,7 @@ pub fn enqueue(
     }
     let cursor = tx
         .query_row(
-            "SELECT observed_generation, last_order, last_event_id FROM shared_task_cursors
+            "SELECT observed_generation, last_order, last_event_id, archived FROM shared_task_cursors
          WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
             params![context.channel_id, context.agent_id, task],
             |row| {
@@ -158,14 +158,22 @@ pub fn enqueue(
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             },
         )
         .optional()
         .map_err(journal_error)?;
-    let (generation, order, source_event) = cursor.ok_or_else(defer)?;
+    let (generation, order, source_event, archived) = cursor.ok_or_else(defer)?;
     if generation != context.generation {
         return Err(stale());
+    }
+    if archived {
+        return Err(ErrorBody::new(
+            "task_archived",
+            false,
+            "This shared task is archived. Restore it before saving an update.",
+        ));
     }
     let request = json!({
         "operation_id": operation, "generation": generation, "record": record,
@@ -235,6 +243,12 @@ pub fn apply_page(
     if newer {
         return Err(regression());
     }
+    let requested_task = page["task_id"].as_str().map(task_memory::id).transpose()?;
+    if let Some(task) = &requested_task
+        && retired_on_device(&tx, channel, task)?
+    {
+        return Err(retired_error());
+    }
     // A successful page confirms the current history boundary even when it
     // contains no events. The queued writes keep their original replay anchor.
     tx.execute(
@@ -255,8 +269,8 @@ pub fn apply_page(
             .as_str()
             .ok_or_else(bad_remote)
             .and_then(task_memory::id)?;
-        if local_retired(&tx, channel, agent, &task)?.is_some() {
-            return Err(retired_error());
+        if retired_on_device(&tx, channel, &task)? {
+            continue;
         }
         let id = event["record"]["source_event_id"]
             .as_str()
@@ -299,8 +313,7 @@ pub fn apply_page(
             params![channel, agent, task, last, event, confirmed],
         ).map_err(journal_error)?;
     }
-    if let Some(task) = page["task_id"].as_str() {
-        let task = task_memory::id(task)?;
+    if let Some(task) = requested_task {
         tx.execute(
             "UPDATE shared_task_cursors SET brief_json = ?4, last_confirmed_at = ?5, archived = ?6
              WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
@@ -319,6 +332,7 @@ pub fn apply_page(
 }
 
 pub struct Pending {
+    pub sequence: i64,
     pub channel: String,
     pub agent: String,
     pub binding: String,
@@ -328,11 +342,11 @@ pub struct Pending {
     pub request: Value,
 }
 
-pub fn pending(db: &Connection, now: i64) -> Result<Vec<Pending>, ErrorBody> {
+pub fn pending(db: &Connection, now: i64, after: i64) -> Result<Vec<Pending>, ErrorBody> {
     let mut stmt = db.prepare(
-        "SELECT q.channel_id, q.agent_id, q.binding_id, q.task_id, q.operation_id, q.generation, q.request_json
+        "SELECT q.channel_id, q.agent_id, q.binding_id, q.task_id, q.operation_id, q.generation, q.request_json, q.sequence
          FROM shared_task_outbox q
-         WHERE q.state IN ('pending', 'uncertain') AND q.retry_after <= ?1
+         WHERE q.sequence > ?2 AND q.state IN ('pending', 'uncertain') AND q.retry_after <= ?1
            AND NOT EXISTS (
               SELECT 1 FROM shared_task_outbox earlier
               WHERE earlier.channel_id = q.channel_id AND earlier.agent_id = q.agent_id
@@ -342,7 +356,7 @@ pub fn pending(db: &Connection, now: i64) -> Result<Vec<Pending>, ErrorBody> {
          ORDER BY q.sequence LIMIT 32",
     ).map_err(journal_error)?;
     let rows = stmt
-        .query_map([now], |row| {
+        .query_map(params![now, after], |row| {
             let request: String = row.get(6)?;
             let request = serde_json::from_str(&request).map_err(|error| {
                 rusqlite::Error::FromSqlConversionFailure(
@@ -352,6 +366,7 @@ pub fn pending(db: &Connection, now: i64) -> Result<Vec<Pending>, ErrorBody> {
                 )
             })?;
             Ok(Pending {
+                sequence: row.get(7)?,
                 channel: row.get(0)?,
                 agent: row.get(1)?,
                 binding: row.get(2)?,
@@ -372,6 +387,28 @@ pub fn hold(db: &Connection, operation: &str, reason: &str) -> Result<(), ErrorB
         "UPDATE shared_task_outbox SET state = 'held', reason = ?2
          WHERE operation_id = ?1 AND state IN ('pending', 'uncertain')",
         params![operation, reason],
+    )
+    .map_err(journal_error)?;
+    Ok(())
+}
+
+/// Settle pending intents under the same sign-in barrier as ordinary drafts.
+pub(crate) fn hold_profile(
+    tx: &rusqlite::Transaction<'_>,
+    profile: &str,
+    reason: &str,
+) -> Result<(), ErrorBody> {
+    tx.execute(
+        "UPDATE task_publications SET state = 'held', reason = ?2
+         WHERE profile_id = ?1 AND state = 'pending'",
+        params![profile, reason],
+    )
+    .map_err(journal_error)?;
+    tx.execute(
+        "UPDATE shared_task_outbox SET state = 'held', reason = ?2
+         WHERE channel_id IN (SELECT channel_id FROM channels WHERE profile_id = ?1)
+           AND state IN ('pending', 'uncertain')",
+        params![profile, reason],
     )
     .map_err(journal_error)?;
     Ok(())
@@ -534,7 +571,8 @@ pub fn cached(
     Ok(Some(json!({
         "version": 1, "events": events, "next_after": next_after, "has_more": has_more,
         "confirmed_at": confirmed_at, "last_confirmed_order": last_order,
-        "sync_state": "last_confirmed", "local_updates": updates, "brief": brief,
+        "sync_state": "last_confirmed", "history_coverage": "cached_only",
+        "online_restart_after": 0, "local_updates": updates, "brief": brief,
     })))
 }
 
@@ -597,8 +635,12 @@ pub fn apply_retirement(
         "INSERT INTO shared_task_retirement_local
            (channel_id, agent_id, task_id, binding_id, generation, retired_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(channel_id, agent_id, task_id) DO UPDATE
-           SET retired_at = excluded.retired_at",
+         ON CONFLICT(channel_id, agent_id, task_id) DO UPDATE SET
+           confirmed = CASE WHEN generation = excluded.generation THEN confirmed ELSE 0 END,
+           retry_after = CASE WHEN binding_id = excluded.binding_id AND generation = excluded.generation
+                              THEN retry_after ELSE 0 END,
+           binding_id = excluded.binding_id, generation = excluded.generation,
+           retired_at = excluded.retired_at",
         params![
             binding.channel_id,
             binding.agent_id,
@@ -609,9 +651,11 @@ pub fn apply_retirement(
         ],
     )
     .map_err(journal_error)?;
+    // The server receives one confirmation for the device. Clear every
+    // projection in this channel before the acknowledging job can run.
     tx.execute(
-        "DELETE FROM shared_task_cursors WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
-        params![binding.channel_id, binding.agent_id, task],
+        "DELETE FROM shared_task_cursors WHERE channel_id = ?1 AND task_id = ?2",
+        params![binding.channel_id, task],
     )
     .map_err(journal_error)?;
     tx.execute(
@@ -619,14 +663,22 @@ pub fn apply_retirement(
          SET request_json = CASE WHEN state = 'synced' OR reason = 'stale_revision' THEN '{}' ELSE request_json END,
              state = CASE WHEN state IN ('pending', 'uncertain') THEN 'held' ELSE state END,
              reason = CASE WHEN state IN ('pending', 'uncertain') THEN 'task_retired' ELSE reason END
-         WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
-        params![binding.channel_id, binding.agent_id, task],
+         WHERE channel_id = ?1 AND task_id = ?2",
+        params![binding.channel_id, task],
     ).map_err(journal_error)?;
     tx.commit().map_err(journal_error)
 }
 
 fn retired_error() -> ErrorBody {
     ErrorBody::new("task_retired", false, "This shared task was retired.")
+}
+
+fn retired_on_device(db: &Connection, channel: &str, task: &str) -> Result<bool, ErrorBody> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM shared_task_retirement_local WHERE channel_id = ?1 AND task_id = ?2)",
+        params![channel, task],
+        |row| row.get(0),
+    ).map_err(journal_error)
 }
 
 fn local_retired(
@@ -864,5 +916,91 @@ mod audit_tests {
         };
         assert_eq!(agents("shared_task_cursors"), ["second"]);
         assert_eq!(agents("shared_task_received"), ["second"]);
+    }
+
+    #[test]
+    fn device_retirement_clears_both_agents_and_refuses_a_delayed_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut journal =
+            crate::journal::Journal::open(folder.path().join("journal.sqlite")).unwrap();
+        let db = journal.connection_mut();
+        let channel = uuid::Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO channels (channel_id, name, created_at, updated_at)
+                    VALUES (?1, 'fixture', 'time', 'time')",
+            [&channel],
+        )
+        .unwrap();
+        let task = uuid::Uuid::new_v4().to_string();
+        let event = uuid::Uuid::new_v4().to_string();
+        let page = json!({"generation":1,"visible_from_seq":1,"confirmed_at":"time",
+            "task_id":task,"events":[{"order":1,"task_id":task,
+                "record":{"source_event_id":event,"text":"Synthetic shared record"}}]});
+        for agent in ["first", "second"] {
+            apply_page(db, &channel, agent, 1, &page).unwrap();
+        }
+        let binding = bindings::Context {
+            channel_id: channel.clone(),
+            channel: "fixture".into(),
+            generation: 1,
+            agent_id: "first".into(),
+            agent: "first".into(),
+            binding: "binding".into(),
+            desired: "running".into(),
+            root: String::new(),
+            profile: None,
+            profile_id: None,
+            remote_channel_id: None,
+            organisation_id: None,
+            connection: None,
+        };
+        apply_retirement(db, &binding, &task, "time").unwrap();
+        assert_eq!(
+            apply_page(db, &channel, "second", 1, &page)
+                .unwrap_err()
+                .code,
+            "task_retired"
+        );
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM shared_task_received", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+        assert!(
+            local_retired(db, &channel, "second", &task)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_next_due_window_skips_the_examined_prefix_and_respects_task_order() {
+        let folder = tempfile::tempdir().unwrap();
+        let journal = crate::journal::Journal::open(folder.path().join("journal.sqlite")).unwrap();
+        let db = journal.connection();
+        let channel = uuid::Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO channels (channel_id, name, created_at, updated_at)
+                    VALUES (?1, 'fixture', 'time', 'time')",
+            [&channel],
+        )
+        .unwrap();
+        for slot in 0..34 {
+            let task = slot.min(32).to_string();
+            db.execute(
+                "INSERT INTO shared_task_outbox
+                (channel_id, agent_id, binding_id, task_id, operation_id, payload_digest,
+                 generation, request_json, state, saved_at)
+                VALUES (?3, 'agent', 'binding', ?1, ?2, '', 1, '{}', 'pending', 'time')",
+                params![task, slot.to_string(), channel],
+            )
+            .unwrap();
+        }
+        let first = pending(db, 0, 0).unwrap();
+        assert_eq!(first.len(), 32);
+        let next = pending(db, 0, first.last().unwrap().sequence).unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].operation, "32");
     }
 }

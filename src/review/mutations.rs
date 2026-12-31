@@ -92,6 +92,19 @@ fn target(view: &Value) -> Result<Target, Error> {
     serde_json::from_value(view["target"]["revision"].clone()).map_err(|_| Error::Store)
 }
 
+pub fn replay_mutation(
+    db: &Connection,
+    actor: &Actor<'_>,
+    input: &Mutation,
+) -> Result<Option<Value>, Error> {
+    replay(
+        db,
+        actor,
+        &uuid(&input.operation_id)?.to_string(),
+        &digest(input)?,
+    )
+}
+
 pub fn mutate(
     db: &Connection,
     actor: &Actor<'_>,
@@ -114,6 +127,7 @@ pub fn mutate(
         "review_id":review_id, "pass": input.pass, "operation_id":operation, "replayed":false,
     });
     let mut event_pass = input.pass;
+    let mut event_payload = serde_json::to_value(&input.action).map_err(|_| Error::Store)?;
     let event = match &input.action {
         Action::Finding {
             summary,
@@ -178,6 +192,7 @@ pub fn mutate(
             )? != 1 {
                 return Err(Error::Unavailable);
             }
+            event_payload["finding_id"] = json!(finding_id);
             "assessment"
         }
         Action::Verdict {
@@ -283,7 +298,7 @@ pub fn mutate(
     db.execute(
         "INSERT INTO review_events (channel_id, review_id, pass, operation_id, actor_json, event_kind, event_json, recorded_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![actor.channel, review_id, event_pass, operation, encode(author(actor))?, event, encode(&input.action)?, observation.now],
+        params![actor.channel, review_id, event_pass, operation, encode(author(actor))?, event, encode(event_payload)?, observation.now],
     )?;
     db.execute(
         "INSERT INTO review_receipts (channel_id, review_id, operation_id, actor_id, device_id, request_digest, receipt_json)

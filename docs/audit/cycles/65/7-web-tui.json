@@ -1,0 +1,123 @@
+{
+  "summary": "Independent static review of the web and terminal interfaces at 847bd7cb95daa238314af274c45e01d48f6a4160. Found five reproducible-by-inspection defects in review paging, exact-target evidence, blocked-status guidance, finding attribution and browser refresh ordering. Compared the S12 browser and S16 review entry points with both offline guides. No product runtime or live service was exercised.",
+  "findings": [
+    {
+      "id": "WT65-001",
+      "title": "The review queue changes its page cursor before a failed read",
+      "category": "TUI navigation and retry correctness",
+      "location": "src/review_tui.rs:42 Panel::refresh and src/review_tui.rs:135 Panel::key",
+      "evidence": "The Next handler consumes next and changes after and picked before calling refresh. Home changes after and picked too. A refused or failed list request returns without updating reviews, while Next has already cleared the last successful continuation. Enter still opens a retained row and r retries the new cursor. Remote review operator reads can return profile_offline or worker errors (src/service.rs:18578 and src/service.rs:19543).",
+      "reproduction": "With 17 or more reviews visible to a bound operator, open the first page and make the next shared-list read fail transiently. Press n. The first page remains on screen, the selection changes to its first row, and n can no longer retry that page transition. Restore the connection and press r to observe that the cursor had already moved.",
+      "root_cause": "The cursor, continuation and displayed rows commit at different times.",
+      "impact": "A failed page change leaves the current page and available controls ambiguous and prevents retrying with the same key. There is no write or data loss.",
+      "recommendation": "Fetch using a proposed cursor and apply the cursor, continuation, rows and selection together after success. Keep the last successful navigation state on failure.",
+      "tradeoffs": "The retry notice should name the key that retries the attempted movement. Existing same-page refresh can preserve selection by review ID.",
+      "verification": "With a deterministic list stub, fail Next and Home once each. Check that the old page, selection and continuation stay intact, then repeat the same key successfully.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT65-002",
+      "title": "Review evidence omits the identity of a working-tree target",
+      "category": "Revision evidence and operator correctness",
+      "location": "src/review/queue.rs:104 queue::markdown, src/review_tui.rs:61 Panel::open, src/cli.rs:6228 review_export",
+      "evidence": "A local working-tree target persists the revision's working_tree declaration and target.fingerprint (src/review.rs:134). The latter distinguishes diff revisions that share both commit IDs and is checked by src/review_local.rs:174-184. The terminal queue receives a working_tree flag (src/review/queue.rs:39) but renders only status, abbreviated head and pass (src/review_tui.rs:90-98). The terminal selected pass and Markdown export use the same formatter, which prints repository, base and head and omits the working-tree marker and fingerprint. The operator guide describes the export as containing the exact target (docs/guide/operator-reference.html:1112).",
+      "reproduction": "Record a local working-tree review and then open a new pass after changing the declared working-tree diff without committing or changing the base. Inspect both explicitly selected exported passes. Their target descriptions show the same base and head with no recorded distinction between the two diff targets.",
+      "root_cause": "The operator projection assumes base and head fully describe every supported target kind.",
+      "impact": "An exported verdict for uncommitted code can be mistaken for a verdict on the committed head, and archived exports cannot distinguish revisions of that working tree. The review service still validates the fingerprint internally.",
+      "recommendation": "Identify working-tree targets in the queue, selected pass and export. Include the pinned diff fingerprint in selected-pass evidence as well as the full base and head.",
+      "tradeoffs": "An opaque fingerprint identifies the recorded diff but cannot reproduce it. Preserve the documented origin-device and Git availability limits.",
+      "verification": "Extend the existing local working-tree fixture with two same-commit diff targets and compare explicitly exported passes. Verify an unchanged commit-only fixture still reports its full IDs.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT65-003",
+      "title": "Blocked review screens discard the reason an operator needs to act",
+      "category": "Operator recovery and status semantics",
+      "location": "src/review.rs:206 review::show, src/server/reviews.rs:374 web_page, src/review/queue.rs:104 queue::markdown, web/src/pages/channels.tsx:441 ChannelView",
+      "evidence": "The assigned reviewer submits a required block reason, and the action is recorded as target_blocked (src/review/mutations.rs:225-235 and :283-286). The server's channel response and selected-pass read only test event existence and discard the reason. Local review reads also distinguish target_unavailable and target_stale (src/review_local.rs:161-184 and :214-220), and remote selected-pass reads assess the checkout (src/service.rs:19548-19561). The shared formatter ignores target_state, while the browser displays only a generic Blocked status, pass, repository and head. F-082 requires the reason and exact target in terminal and browser (docs/hld/16-development-backlog.md:587-591).",
+      "reproduction": "Report a missing commit for a shared review with an explanatory reason and refresh the participant's channel page. It shows Blocked without the submitted reason or Git next step. In a local working-tree review, change the diff and open the pass. The terminal uses the same Blocked label as a missing commit even though the service distinguishes them.",
+      "root_cause": "The review projections retain only a Boolean for the reported block and the terminal presentation ignores its separate checkout state.",
+      "impact": "Operators cannot tell whether to make commits available or ask the requester to create a new pass. The reason recorded by the reviewer is unavailable through these views.",
+      "recommendation": "Return the latest applicable block reason for the authorised pass and render either the reported reason or an actionable checkout message in the corresponding surface.",
+      "tradeoffs": "Keep reason visibility within the existing participant and history checks. Preserve the distinction between a shared report and an observation on the current checkout.",
+      "verification": "Cover a missing commit, a changed working-tree diff, a participant reading a shared block and an unrelated account receiving no reason. Assert the distinct recovery messages in operator views.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "WT65-004",
+      "title": "Review export drops finding attribution and the side of its location",
+      "category": "Evidence export fidelity",
+      "location": "src/review/queue.rs:127 queue::markdown, src/review/mutations.rs:343 findings",
+      "evidence": "The selected-pass view includes each finding's stable ID, author and details and the assessment's author and pass. The shared terminal and Markdown formatter prints only the summary, projected state, path and line, and optional assessment evidence. It omits finding ID, author, base or head side, assessment author and assessment pass. The design specifies attributed findings (docs/hld/18-task-memory-and-reviews.md:41 and :47).",
+      "reproduction": "Record a finding against the base side of a changed line. Carry it forward, assess it and export the later pass. Read the Findings block to see that the side, stable finding ID and authors of the original finding and assessment are absent.",
+      "root_cause": "The presentation reduces structured evidence to summary text without carrying its provenance.",
+      "impact": "A recipient of the export may look up the wrong version of a changed line and cannot trace a carried or assessed finding to the original actor and pass from the evidence file.",
+      "recommendation": "Render each finding's stable ID, originating pass, author and location side when available. Attribute assessment evidence to its actor and pass.",
+      "tradeoffs": "Evidence reports become more verbose. Put metadata on separate lines to keep the summary readable in compact terminals.",
+      "verification": "Export a historical pass and a re-review with a base-side finding and later assessment. Assert the exact author, side and pass of each record and the omission of metadata that is genuinely absent.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT65-005",
+      "title": "An older channel read can overwrite a newer browser review pass",
+      "category": "Browser refresh ordering",
+      "location": "web/src/lib/api.ts:105 useData and web/src/pages/channels.tsx:355 ChannelView",
+      "evidence": "The channel detail has independent manual-refresh and live-stream callers (web/src/pages/channels.tsx:355-363 and :432-438). Live hints coalesce among themselves, but there is no common ordering or in-flight guard with the manual button. useData commits every successful same-path response without checking its request sequence. The existing browser component test completes the first read before refreshing (web/src/pages/pages.test.tsx:322-350).",
+      "reproduction": "In a synthetic browser fixture, delay one review detail response after it has read an older pass. Issue another refresh after a re-review starts and deliver its newer pass first. Return the delayed first response and observe the UI go back to the older pass. The same race occurs with overlapping button clicks.",
+      "root_cause": "The loading hook guards path changes but does not order same-path completions.",
+      "impact": "The review list can regress to an older head or show a historical Clean result as the current pass until a later refresh.",
+      "recommendation": "Apply only the latest relevant result, or queue/coalesce all channel-detail refresh sources. Guard stale failures as well as stale data.",
+      "tradeoffs": "A shared-hook fix affects all its consumers and should cover action replacement and path changes. A channel-specific fix is narrower but leaves other same-path readers with existing behavior.",
+      "verification": "Resolve synthetic channel detail promises out of order and assert the displayed pass never moves backward. Verify a late error cannot clear a newer successful read and channel switching still remounts correctly.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "medium"
+    }
+  ],
+  "strengths": [
+    "The selected pass travels explicitly from the terminal row or export arguments to the service. Full commit IDs appear in selected-pass evidence.",
+    "The signed-in web review query requires active participating channel membership and observes the member's history floor. Existing test source checks participant visibility and withdrawn browsers.",
+    "The browser live stream sends change hints and rechecks the session before returning visible channel hints. Browser message reads do not mark notices as delivered.",
+    "The reviewed guide HTML includes named, keyboard-focusable command examples and remains self-contained at the markup level."
+  ],
+  "coverage": [
+    {"module": "src/review_tui.rs and src/review/queue.rs", "depth": "full", "note": "Read complete production modules for selected-pass display, paging, keyboard controls and Markdown evidence."},
+    {"module": "src/review.rs, src/review/mutations.rs, src/review_local.rs, src/review_target.rs, src/server/reviews.rs, src/cli.rs, src/bindings.rs, src/service.rs", "depth": "partial", "note": "Traced review target identity, selected-pass reads, list and export binding, remote deferred read completion, stored block events, findings and web projections. Full mutation, persistence and Git implementation audits were outside this pass."},
+    {"module": "src/tui.rs, src/ui.rs, src/task_tui.rs", "depth": "partial", "note": "Mapped legacy live views and previous selection and resize fixes, and traced the terminal text helper used by review detail. Did not exhaustively audit live event dispatch, task/share views or rendering of every screen."},
+    {"module": "web/src/pages/channels.tsx, web/src/lib/api.ts, web/src/lib/live.ts, web/src/lib/threads.ts", "depth": "full", "note": "Read production sources for channel selection, browser review state and refresh ordering, live reconnect and read-only messages."},
+    {"module": "web/src/main.tsx, web/src/lib/session.ts, web/src/pages/{welcome,approve,computers,settings,people}.tsx, web/src/components", "depth": "partial", "note": "Traced account/session routing, setup and join, sign-in and reauthentication, the approval page and selected settings and computer states. Did not walk all people, settings and workload actions or all primitives."},
+    {"module": "src/server/web/{api,mod,sessions,passwords,passkeys}.rs", "depth": "partial", "note": "Read browser route guards, review and message read APIs, approval proofs and stream lifecycle. Did not comprehensively review credential internals."},
+    {"module": "docs/guide/{index,operator-reference}.html, docs/agents.md, S12 and S16 acceptance and evidence", "depth": "partial", "note": "Checked HTML markup for local paths and HTML fragments, then cross-checked review, export, local recovery and selected onboarding instructions against source. Did not inspect embedded screenshots or manually run examples."},
+    {"module": "tests/{task_memory,onboard,web,guide}.rs and web/src/pages/pages.test.tsx", "depth": "partial", "note": "Inspected relevant review, guide and browser test cases or harnesses. Did not execute them."},
+    {"module": "web/dist and web/package.json", "depth": "skimmed", "note": "Read package scripts and dependency declarations. Did not inspect or rebuild the bundled assets."}
+  ],
+  "checks_run": [
+    "Ran python3 scripts/sprint_workflow.py status in the snapshot. S16 had four done stories and no ready items.",
+    "Ran a Python stdlib HTMLParser check across both HTML guides. Parsed 52 hyperlinks and found no missing local file targets, missing HTML cross-guide fragments, duplicate IDs, script tags or non-data src/srcset attributes. Markdown fragment resolution and CSS or renderer behavior were outside that check.",
+    "Statically traced the named entry points through their source guards. No product tests, benchmarks, browser runs or terminal runs were conducted."
+  ],
+  "limitations": [
+    "The specialist brief required static review and prohibited building or running the product. No synthetic runtime replay, browser accessibility measurement, terminal screenshots, zoom or platform validation, deployment or live integration was attempted.",
+    "No security scanners, dependency vulnerability checks or built asset comparison were run. This report does not establish security, WCAG or OS conformance.",
+    "The snapshot is a supplied directory without Git metadata. The SHA identifies the pinned input provided for the review."
+  ],
+  "release_blockers": []
+}
