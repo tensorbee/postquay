@@ -391,6 +391,7 @@ mod tests {
                 "receipt",
                 "wait",
                 "attachment",
+                "review",
                 "memory",
             ]
         );
@@ -415,6 +416,7 @@ mod tests {
             "coordination",
             "transition",
             "transition-preview",
+            "review",
         ] {
             assert!(
                 names.contains(&expected),

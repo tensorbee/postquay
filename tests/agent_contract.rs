@@ -372,6 +372,7 @@ fn context_publishes_the_documented_capability_block() {
             "receipt",
             "wait",
             "attachment",
+            "review",
             "memory",
         ])
     );

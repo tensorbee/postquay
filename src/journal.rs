@@ -933,6 +933,15 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
                 missing.push(table);
             }
         }
+        for index in [
+            "review_threads_requester",
+            "review_threads_reviewer",
+            "review_events_by_pass",
+        ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(index);
+            }
+        }
     }
     if version >= 28 {
         missing.extend(missing_columns(

@@ -905,6 +905,15 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
                 missing.push(format!("table {table}"));
             }
         }
+        for index in [
+            "review_threads_requester",
+            "review_threads_reviewer",
+            "review_events_by_pass",
+        ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
     }
     if version >= 34 {
         for column in ["archived", "lifecycle_revision"] {
