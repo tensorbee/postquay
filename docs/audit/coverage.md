@@ -26,3 +26,5 @@ Cycle 60 follow-up started from S16 tag `s16` at `0a7b4f5`. [Implementer checks]
 The [Cycle 61 implementer checks](cycles/61/implementer.md) exercise shared task history after a visibility change, a delayed membership probe, the used-link recovery page and benchmark startup. Windows GNU cross-Clippy and Linux Chromium accessibility checks passed on the Cycle 61 tree. Shared review and offline guide browser checks used synthetic loopback data.
 
 The [Cycle 62 implementer checks](cycles/62/implementer.md) cover a nested S13 binding, failed attachment-reset recovery, CLI and terminal invitation confirmation, and the installer’s lock on hosts without standalone flock. The native installer run used synthetic releases on Linux x86-64. Native macOS evidence for the Perl fallback is outstanding.
+
+The [Cycle 63 implementer checks](cycles/63/implementer.md) cover delayed membership decisions, failed cache and spool cleanup, and the networkless reboot test. The reboot test uses two guest boots and checks the saved manual stop and channel states. The Linux walkthrough, Chromium checks and Windows GNU cross-Clippy passed on the Cycle 63 build.

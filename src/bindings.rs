@@ -413,7 +413,7 @@ fn pending_counts(connection: &Connection, channel_id: &str) -> Result<PendingCo
 /// Detach one remote channel locally. One short `BEGIN IMMEDIATE` transaction
 /// settles pending work, deletes every binding and marks the channel detached;
 /// no worker request and no network call are made. Cache row deletion shares
-/// the transaction; file deletion runs afterwards on the file pool.
+/// the transaction. Explicit cache removal checks file deletion afterwards.
 #[allow(clippy::too_many_arguments)]
 pub fn detach(
     connection: &mut Connection,
@@ -492,9 +492,10 @@ pub fn detach(
     if options.discard_pending {
         may_have_arrived =
             crate::messages::count_may_have_arrived(&transaction, &resolved.channel_id)?;
-        spool_ids = discard_pending_rows(&transaction, &resolved.channel_id)?;
+        spool_ids =
+            discard_pending_rows(&transaction, &resolved.channel_id, !options.remove_cache)?;
     }
-    let cache_cleared = if options.remove_cache {
+    if options.remove_cache {
         let after = pending_counts(&transaction, &resolved.channel_id)?;
         if after.total() > 0 {
             return Err(ErrorBody::pending_work(after.json()));
@@ -502,11 +503,8 @@ pub fn detach(
         let rows =
             crate::attachments::clear_channel_cache_rows(&transaction, &resolved.channel_id)?;
         cache_files = rows.cache_files;
-        spool_ids.extend(rows.spool_ids);
-        true
-    } else {
-        false
-    };
+        spool_ids = rows.spool_ids;
+    }
     transaction
         .execute(
             "DELETE FROM bindings WHERE channel_id = ?1",
@@ -520,9 +518,7 @@ pub fn detach(
                  observed_state = CASE WHEN observed_state = 'purged'
                      THEN 'purged' ELSE 'detached' END,
                  detached_at = COALESCE(detached_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-                 cache_cleared_at = CASE WHEN ?1 = 1
-                     THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                     ELSE cache_cleared_at END,
+                 cache_cleared_at = CASE WHEN ?1 = 1 THEN NULL ELSE cache_cleared_at END,
                  -- A revoked server membership and a purge are durable and
                  -- cannot be rediscovered offline, so keep them across a detach.
                  -- The same goes for an archive: its event is behind the cursor
@@ -538,7 +534,7 @@ pub fn detach(
                  END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?2",
-            params![cache_cleared as i64, &resolved.channel_id],
+            params![options.remove_cache, &resolved.channel_id],
         )
         .map_err(|_| journal_error())?;
     transaction
@@ -552,28 +548,37 @@ pub fn detach(
     // Files are removed only after the rows commit, so a failed transaction
     // never leaves a row pointing at a deleted file (S5-R3).
     let mut removed = HashSet::new();
-    for spool_id in spool_ids {
-        for path in [spool.file_path(&spool_id), spool.temp_path(&spool_id)] {
-            if removed.insert(path.clone()) {
-                files.remove(&path);
+    let cache_cleared = if options.remove_cache {
+        let (found, mut complete) =
+            crate::attachments::channel_cache_files(state_dir, &resolved.channel_id);
+        complete &= crate::spool::remove_orphaned(connection, spool, &spool_ids)?;
+        cache_files.extend(found);
+        // Unlink synchronously so reattachment cannot hydrate the same paths
+        // before this removal finishes.
+        for path in cache_files {
+            if removed.insert(path.clone())
+                && let Err(error) = std::fs::remove_file(&path)
+            {
+                complete &= error.kind() == std::io::ErrorKind::NotFound;
             }
         }
-    }
-    for path in cache_files {
-        if removed.insert(path.clone()) {
-            // Deterministic attachment cache paths are unlinked synchronously so
-            // an async FilePool removal cannot race a reattach + hydration.
-            let _ = std::fs::remove_file(&path);
+        if complete {
+            connection
+                .execute(
+                    "UPDATE channels SET cache_cleared_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     WHERE channel_id = ?1",
+                    params![&resolved.channel_id],
+                )
+                .map_err(|_| journal_error())?;
         }
-    }
-    // Without `--remove-cache` the verified files stay, as their rows do.
-    if cache_cleared {
-        for path in crate::attachments::channel_cache_files(state_dir, &resolved.channel_id) {
-            if removed.insert(path.clone()) {
-                let _ = std::fs::remove_file(&path);
-            }
+        complete
+    } else {
+        for id in spool_ids {
+            files.remove(&spool.file_path(&id));
+            files.remove(&spool.temp_path(&id));
         }
-    }
+        false
+    };
 
     let (detached_at, cache_cleared_at): (Option<String>, Option<String>) = connection
         .query_row(
@@ -592,6 +597,7 @@ pub fn detach(
         "detached": true,
         "detached_at": detached_at,
         "cache_cleared": cache_cleared,
+        "cache_cleanup_incomplete": options.remove_cache && !cache_cleared,
         "cache_cleared_at": cache_cleared_at,
         "queued": pending.queued,
         "uncertain": pending.uncertain,
@@ -602,11 +608,13 @@ pub fn detach(
 }
 
 /// Delete every pending outbox row, held draft and quarantined send for one
-/// channel in the caller's transaction, plus their upload progress and spool rows. Returns the
-/// spool IDs whose files must be removed after the commit.
+/// channel in the caller's transaction, along with their upload progress.
+/// Returns the spool IDs whose files must be removed after the commit. A cache
+/// removal keeps the spool rows until it has checked deletion.
 fn discard_pending_rows(
     transaction: &rusqlite::Transaction<'_>,
     channel_id: &str,
+    remove_spool: bool,
 ) -> Result<Vec<String>, ErrorBody> {
     let spool_ids: Vec<String> = {
         let mut statement = transaction
@@ -623,11 +631,13 @@ fn discard_pending_rows(
         "DELETE FROM held_drafts WHERE channel_id = ?1",
         "DELETE FROM sync_quarantine WHERE channel_id = ?1",
         "DELETE FROM upload_progress WHERE channel_id = ?1",
-        "DELETE FROM spool_files WHERE channel_id = ?1",
     ] {
         transaction
             .execute(statement, params![channel_id])
             .map_err(|_| journal_error())?;
+    }
+    if remove_spool {
+        crate::spool::delete_rows(transaction, &spool_ids).map_err(|_| journal_error())?;
     }
     Ok(spool_ids)
 }
@@ -2960,7 +2970,7 @@ mod tests {
             assert_eq!(mode(&folder.path().join("new/one"), None), 0o700);
         }
         let transaction = journal.connection_mut().transaction().unwrap();
-        discard_pending_rows(&transaction, &channel_id).unwrap();
+        discard_pending_rows(&transaction, &channel_id, true).unwrap();
         transaction.commit().unwrap();
         assert_eq!(
             pending_counts(journal.connection(), &channel_id)

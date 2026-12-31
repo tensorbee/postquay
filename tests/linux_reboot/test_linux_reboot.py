@@ -110,7 +110,13 @@ def _build_initramfs(root: Path, binary: Path, probe: Path, initramfs: Path):
     shutil.copy2(BUSYBOX, root / "bin" / "busybox")
     for applet in APPLETS:
         (root / "bin" / applet).symlink_to("busybox")
-    shutil.copy2(binary, root / "bin" / "postquay")
+    # Debug sections add hundreds of megabytes to the guest's initramfs.
+    # Strip only the temporary guest copy and keep the executable code intact.
+    guest_binary = root / "bin" / "postquay"
+    shutil.copy2(binary, guest_binary)
+    stripped = _run(["strip", "--strip-debug", str(guest_binary)])
+    if stripped.returncode != 0:
+        raise AssertionError(f"could not strip the guest binary:\n{stripped.stdout}")
     shutil.copy2(probe, root / "bin" / "snapshot")
     shutil.copy2(HERE / "guest" / "init", root / "init")
     (root / "init").chmod(0o755)
@@ -237,7 +243,7 @@ class LinuxRebootSmoke(unittest.TestCase):
     def test_manual_stop_survives_a_guest_reboot(self):
         for path in [QEMU_BIN, QEMU_BIOS, QEMU_KERNEL, BUSYBOX]:
             self.assertTrue(path.is_file(), f"missing prerequisite: {path}")
-        for tool in ["gcc", "cpio", "gzip", "mke2fs"]:
+        for tool in ["gcc", "strip", "cpio", "gzip", "mke2fs"]:
             self.assertIsNotNone(shutil.which(tool), f"missing prerequisite: {tool}")
 
         binary = _binary()

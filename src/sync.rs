@@ -309,6 +309,9 @@ pub struct PendingRevokedHold {
     /// Only the draft is set aside then; what the refusal says about the
     /// channel and the membership may be out of date (LC58-001).
     pub superseded: bool,
+    /// Worker that supplied this observation, if it came from a worker reply.
+    /// Independent profile barriers have no such restriction.
+    pub sign_in: Option<u64>,
 }
 
 /// An explicit logout whose server revocation already succeeded but whose
@@ -596,6 +599,7 @@ impl SyncRuntime {
                 uncertain,
                 archived,
                 superseded: false,
+                sign_in: None,
             },
         );
     }
@@ -609,8 +613,14 @@ impl SyncRuntime {
             .entry(operation_id)
             .and_modify(|existing| {
                 existing.uncertain |= hold.uncertain;
-                if existing.superseded && !hold.superseded {
+                let different_sign_in = existing.sign_in.zip(hold.sign_in);
+                let comes_from_newer_worker =
+                    different_sign_in.is_some_and(|(first, second)| second > first);
+                let comes_from_older_worker =
+                    different_sign_in.is_some_and(|(first, second)| second < first);
+                if !hold.superseded && (existing.superseded || comes_from_newer_worker) {
                     existing.superseded = false;
+                    existing.sign_in = hold.sign_in;
                     existing.archived = hold.archived;
                     if existing.reason != "grant_revoked" {
                         existing.reason = hold.reason;
@@ -620,8 +630,12 @@ impl SyncRuntime {
                 if hold.reason == "grant_revoked" {
                     existing.reason = "grant_revoked";
                 }
-                if existing.superseded == hold.superseded {
-                    existing.archived |= hold.archived;
+                if existing.superseded == hold.superseded
+                    && !comes_from_older_worker
+                    && hold.archived
+                {
+                    existing.archived = true;
+                    existing.sign_in = hold.sign_in;
                 }
             })
             .or_insert(hold);
@@ -8219,6 +8233,7 @@ mod tests {
             uncertain: false,
             archived,
             superseded,
+            sign_in: None,
         };
         let old = hold("membership_revoked", false, true);
         let combined = |first, second| {
@@ -8239,5 +8254,23 @@ mod tests {
         assert!(combined(logout, unsure).uncertain);
         let revoked = hold("grant_revoked", false, true);
         assert_eq!(combined(revoked, logout).reason, "grant_revoked");
+
+        let archived_before_replacement = PendingRevokedHold {
+            sign_in: Some(1),
+            ..archive
+        };
+        let current_membership = PendingRevokedHold {
+            sign_in: Some(2),
+            superseded: false,
+            ..old
+        };
+        assert_eq!(
+            combined(archived_before_replacement, current_membership),
+            current_membership
+        );
+        assert_eq!(
+            combined(current_membership, archived_before_replacement),
+            current_membership
+        );
     }
 }

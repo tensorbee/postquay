@@ -17,14 +17,15 @@ supervisor invokes, not a full desktop login. It proves:
 
 ## Prerequisites
 
-- Linux x86_64 host with `gcc`, `cpio`, `gzip`, `mke2fs`, `timeout` and a static
+- Linux x86_64 host with `gcc`, `strip`, `cpio`, `gzip`, `mke2fs`, `timeout` and a static
   `/usr/bin/busybox`.
 - The extracted QEMU assets under
   `.claude/scratch/linux-reboot/tools` (or point the environment variables below
   at an equivalent tree). The kernel must have `CONFIG_VIRTIO_BLK=y`,
   `CONFIG_EXT4_FS=y` and `CONFIG_DEVTMPFS=y`.
 - A built `postquay` binary, or `POSTQUAY_BIN` pointing at one. The harness
-  builds `target/debug/postquay` with `cargo build --locked` otherwise.
+  builds `target/debug/postquay` with `cargo build --locked` otherwise. The guest
+  receives a temporary copy with debug sections removed.
 
 ## Run
 

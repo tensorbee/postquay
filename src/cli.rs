@@ -5276,6 +5276,13 @@ fn channel_detach(
             value["data"]["may_have_arrived"]
         );
     }
+    if let Ok(value) = &answer
+        && value["data"]["cache_cleanup_incomplete"] == true
+    {
+        eprintln!(
+            "The channel is detached. Some cache files could not be removed. Check local storage permissions."
+        );
+    }
     service_result(answer)
 }
 

@@ -343,6 +343,34 @@ pub fn release(
     Ok(())
 }
 
+/// Complete an explicitly requested cache removal. Keep the durable orphan
+/// row for any file whose removal fails so a later detach or startup can retry.
+pub fn remove_orphaned(
+    connection: &Connection,
+    spool: &Spool,
+    ids: &[String],
+) -> Result<bool, ErrorBody> {
+    let mut complete = true;
+    for id in ids {
+        let mut removed = true;
+        for path in [spool.file_path(id), spool.temp_path(id)] {
+            if let Err(error) = std::fs::remove_file(path) {
+                removed &= error.kind() == std::io::ErrorKind::NotFound;
+            }
+        }
+        if removed {
+            connection
+                .execute(
+                    "DELETE FROM spool_files WHERE spool_id = ?1 AND state = 'orphaned'",
+                    params![id],
+                )
+                .map_err(|_| journal_error())?;
+        }
+        complete &= removed;
+    }
+    Ok(complete)
+}
+
 /// Delete every unreferenced staged row and its file, on the file pool.
 pub fn reclaim(connection: &Connection, pool: &FilePool, spool: &Spool) -> Vec<String> {
     let Ok(ids) = unreferenced_staged(connection) else {
@@ -364,7 +392,8 @@ pub struct SweepReport {
 
 /// Remove interrupted staging on service start. Temp files are always
 /// discarded, pending rows are removed with their files, and
-/// staged rows with no live reference are removed with their files.
+/// staged rows with no live reference are removed with their files. Explicit
+/// cache removal retries orphaned rows and keeps any whose files remain.
 pub fn sweep(
     connection: &Connection,
     pool: &FilePool,
@@ -389,6 +418,18 @@ pub fn sweep(
     if !unreferenced.is_empty() && release(connection, pool, spool, &unreferenced).is_ok() {
         report.unreferenced_staged = unreferenced.len();
     }
+
+    let orphaned = {
+        let mut statement = connection
+            .prepare("SELECT spool_id FROM spool_files WHERE state = 'orphaned'")
+            .map_err(|_| journal_error())?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| journal_error())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| journal_error())?
+    };
+    remove_orphaned(connection, spool, &orphaned)?;
 
     let known: std::collections::HashSet<String> = {
         let mut statement = connection

@@ -432,6 +432,8 @@ postquay channel join --profile engineering --stdin --yes</pre>
 
 <p>The first form reads the invitation masked from a terminal; the second reads one bounded line from standard input and skips the interactive confirmation. A wrong account, a mismatched origin or an expired invite is refused without consuming it. See <a href="../experience.md">the experience guide</a> for the invitation preview and membership rules.</p>
 
+<p>If <code>postquay channel detach --remove-cache</code> reports incomplete cache cleanup, the channel is already detached. Fix the local storage problem and rerun the same command to finish removing the cache.</p>
+
 <h3>5.3 Bind a workspace</h3>
 
 <p>A binding ties a canonical workspace directory to one channel and one agent. The binding UUID is the only stable handle a coding-agent session can use.</p>

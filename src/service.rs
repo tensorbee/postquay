@@ -858,7 +858,7 @@ fn daemon_loop(
         // Drain any operations whose S4-R3 post-revocation/logout hold failed
         // transiently on SQLite, then refresh `being_sent` before worker events
         // or uploads run (LC40-001, LC40C-002, SC40-002, LC40D-001).
-        drain_pending_revoked_holds(journal, sync_runtime);
+        drain_pending_revoked_holds(journal, sync_runtime, workers);
         release_settled_uploads(journal, files, spool_dir);
         refresh_being_sent(sync_runtime, pending, &pending_uploads);
         // Hints and stream state changes are process-local; the service thread
@@ -1509,10 +1509,10 @@ fn daemon_loop(
             )
             || upload.revocation_barrier(journal, sync_runtime).is_some()
         {
-            upload.stop_on_shutdown(journal, sync_runtime, files, spool_dir);
+            upload.stop_on_shutdown(journal, sync_runtime, workers, files, spool_dir);
         }
     }
-    drain_pending_revoked_holds(journal, sync_runtime);
+    drain_pending_revoked_holds(journal, sync_runtime, workers);
     release_settled_uploads(journal, files, spool_dir);
     for (request_id, connection, error) in calls_not_begun(connection_rx) {
         answers.push((request_id, Some(connection), error));
@@ -5123,6 +5123,7 @@ enum UploadPhase {
         reason: &'static str,
         archived: bool,
         superseded: bool,
+        sign_in: Option<u64>,
     },
     Done,
 }
@@ -5358,9 +5359,12 @@ impl PendingUpload {
             reason,
             archived,
             superseded,
+            sign_in,
         } = self.phase
         {
-            return self.hold_with_superseded(journal, reason, archived, superseded);
+            let superseded = superseded
+                || sign_in.is_some_and(|number| workers.has_newer(&self.profile_id, number));
+            return self.hold_with_superseded(journal, reason, archived, superseded, sign_in);
         }
         if lifecycle.preferences().paused {
             // Drop any buffered chunk so a long pause does not pin 1 MiB in RAM.
@@ -5886,6 +5890,7 @@ impl PendingUpload {
                 files,
                 spool_dir,
                 superseded,
+                Some(sign_in),
                 failure,
             ),
             WorkerOutcome::Panicked => {
@@ -5916,9 +5921,18 @@ impl PendingUpload {
         spool_dir: &Spool,
         failure: WorkerFailure,
     ) -> bool {
-        self.handle_failure_with_superseded(journal, sync_runtime, files, spool_dir, false, failure)
+        self.handle_failure_with_superseded(
+            journal,
+            sync_runtime,
+            files,
+            spool_dir,
+            false,
+            None,
+            failure,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)] // Keep the worker identity for a deferred journal retry.
     fn handle_failure_with_superseded(
         &mut self,
         journal: &mut Journal,
@@ -5926,6 +5940,7 @@ impl PendingUpload {
         files: &FilePool,
         spool_dir: &Spool,
         superseded: bool,
+        sign_in: Option<u64>,
         failure: WorkerFailure,
     ) -> bool {
         // S4-R3: if the profile was revoked or logged out (even if re-logged
@@ -5971,7 +5986,7 @@ impl PendingUpload {
             // An archive refusal also records the channel's archived phase, so
             // the rest of its queue is held without more requests (F-040).
             let archived = crate::workers::archived_refusal(&failure);
-            return self.hold_with_superseded(journal, reason, archived, superseded);
+            return self.hold_with_superseded(journal, reason, archived, superseded, sign_in);
         }
         if let Some(reason) = self.revocation_barrier(journal, sync_runtime) {
             return self.hold(journal, reason, false);
@@ -6143,6 +6158,7 @@ impl PendingUpload {
         &mut self,
         journal: &mut Journal,
         sync_runtime: &SyncRuntime,
+        workers: &WorkerRegistry,
         files: &FilePool,
         spool_dir: &Spool,
     ) {
@@ -6152,9 +6168,12 @@ impl PendingUpload {
             reason,
             archived,
             superseded,
+            sign_in,
         } = self.phase
         {
-            let _ = self.hold_with_superseded(journal, reason, archived, superseded);
+            let superseded = superseded
+                || sign_in.is_some_and(|number| workers.has_newer(&self.profile_id, number));
+            let _ = self.hold_with_superseded(journal, reason, archived, superseded, sign_in);
         } else if matches!(
             self.phase,
             UploadPhase::Publish | UploadPhase::MarkUncertain
@@ -6331,7 +6350,7 @@ impl PendingUpload {
     /// `revocation_epoch` and `being_sent` protection) and retry on
     /// `WORKER_RETRY_BACKOFF` instead of dropping the upload (LC40C-001).
     fn hold(&mut self, journal: &mut Journal, reason: &'static str, archived: bool) -> bool {
-        self.hold_with_superseded(journal, reason, archived, false)
+        self.hold_with_superseded(journal, reason, archived, false, None)
     }
 
     fn hold_with_superseded(
@@ -6340,12 +6359,14 @@ impl PendingUpload {
         reason: &'static str,
         archived: bool,
         superseded: bool,
+        sign_in: Option<u64>,
     ) -> bool {
         let Ok(entry) = messages::queue_entry(journal.connection(), &self.operation_id) else {
             self.phase = UploadPhase::MarkHeld {
                 reason,
                 archived,
                 superseded,
+                sign_in,
             };
             self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
             return false;
@@ -6365,6 +6386,7 @@ impl PendingUpload {
                     reason,
                     archived,
                     superseded,
+                    sign_in,
                 };
                 self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
                 return false;
@@ -8070,7 +8092,11 @@ fn apply_or_queue_sign_in_lost(
 /// remain protected in `pending_accepted` / `pending_revoked_holds` /
 /// `pending_uncertain` (and `being_sent`) until durably committed (SC40-002,
 /// LC40D-001, LC41C-002, LC41-003, LC42-004, LC42C-002, LC42D-002, SC42-002).
-fn drain_pending_revoked_holds(journal: &mut Journal, sync_runtime: &mut SyncRuntime) {
+fn drain_pending_revoked_holds(
+    journal: &mut Journal,
+    sync_runtime: &mut SyncRuntime,
+    workers: &WorkerRegistry,
+) {
     if !sync_runtime.pending_accepted.is_empty() {
         let accepted_ops: Vec<(String, sync::PendingAccepted)> = sync_runtime
             .pending_accepted
@@ -8160,7 +8186,11 @@ fn drain_pending_revoked_holds(journal: &mut Journal, sync_runtime: &mut SyncRun
                 let mut marked_archived = false;
                 let held = if !(entry.allow_queue || waits_for_files) {
                     true
-                } else if hold.superseded {
+                } else if hold.superseded
+                    || hold
+                        .sign_in
+                        .is_some_and(|sign_in| workers.has_newer(&entry.profile_id, sign_in))
+                {
                     messages::hold_draft_local(journal.connection_mut(), &entry, hold.reason)
                         .is_ok()
                 } else if hold.archived {
@@ -14622,7 +14652,7 @@ fn history_apply_command(
             preview.high_water_seq,
             &counts_json,
         )?;
-        let rows = match retention::apply_local_rows(
+        let mut rows = match retention::apply_local_rows(
             journal.connection_mut(),
             &preview.channel_id,
             &recomputed.eligible_threads,
@@ -14641,7 +14671,7 @@ fn history_apply_command(
                 return Err(error);
             }
         };
-        let done_counts = finish_local_trim(journal, files, &trim_id, &rows)?;
+        let done_counts = finish_local_trim(journal, files, &trim_id, &mut rows)?;
         if let Some(error) = rows.stopped {
             return Err(error);
         }
@@ -14684,41 +14714,74 @@ fn finish_local_trim(
     journal: &Journal,
     _files: &FilePool,
     trim_id: &str,
-    rows: &crate::retention::LocalTrimRows,
+    rows: &mut crate::retention::LocalTrimRows,
 ) -> Result<Value, ErrorBody> {
+    let initial = json!({
+        "threads": rows.threads,
+        "messages": rows.messages,
+        "attachments": rows.attachments,
+        "files": 0,
+        "bytes": 0,
+    });
+    let recorded = if rows.stopped.is_none() {
+        crate::retention::set_local_trim_state(
+            journal.connection(),
+            trim_id,
+            "rows_done",
+            &initial.to_string(),
+            None,
+        )
+    } else {
+        Ok(())
+    };
+    // The row updates have committed. Remove each unreferenced file
+    // synchronously before another hydration can reuse its path.
+    let mut removed = 0;
+    let mut bytes = 0u64;
+    let mut incomplete = false;
+    for path in &rows.cache_files {
+        let size = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|file| file.is_file())
+            .map_or(0, |file| file.len());
+        match std::fs::remove_file(path) {
+            Ok(()) => {
+                removed += 1;
+                bytes = bytes.saturating_add(size);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => incomplete = true,
+        }
+    }
     let counts = json!({
         "threads": rows.threads,
         "messages": rows.messages,
         "attachments": rows.attachments,
-        "files": rows.cache_files.len(),
-        "bytes": rows.bytes,
+        "files": removed,
+        "bytes": bytes,
     });
-    let record = |state: &str, class: Option<&str>| {
-        let connection = journal.connection();
-        crate::retention::set_local_trim_state(
-            connection,
-            trim_id,
-            state,
-            &counts.to_string(),
-            class,
-        )
-    };
-    let recorded = match &rows.stopped {
-        None => record("rows_done", None),
-        Some(_) => Ok(()),
-    };
-    // No row names these files any more, so unlink them synchronously to avoid
-    // an async removal racing a later re-hydration at the same cache path.
-    for path in &rows.cache_files {
-        let _ = std::fs::remove_file(path);
+    if incomplete && rows.stopped.is_none() {
+        rows.stopped = Some(
+            ErrorBody::new(
+                "cache_cleanup_incomplete",
+                true,
+                "The journal trim committed. Some cache files could not be removed.",
+            )
+            .with_details(json!({"counts": counts})),
+        );
     }
     recorded?;
-    match &rows.stopped {
-        None => record("completed", None)?,
-        Some(error) => {
-            let _ = record("failed", Some(error.code));
-        }
-    }
+    let (state, class) = match &rows.stopped {
+        None => ("completed", None),
+        Some(error) => ("failed", Some(error.code)),
+    };
+    crate::retention::set_local_trim_state(
+        journal.connection(),
+        trim_id,
+        state,
+        &counts.to_string(),
+        class,
+    )?;
     Ok(counts)
 }
 
@@ -15168,7 +15231,7 @@ fn run_local_policy_due_at(
             &counts_json,
             "schedule",
         )?;
-        let rows = match crate::retention::apply_local_rows(
+        let mut rows = match crate::retention::apply_local_rows(
             journal.connection_mut(),
             &channel_id,
             &preview.eligible_threads,
@@ -15202,7 +15265,7 @@ fn run_local_policy_due_at(
                 continue;
             }
         };
-        let done_counts = finish_local_trim(journal, files, &trim_id, &rows)?;
+        let done_counts = finish_local_trim(journal, files, &trim_id, &mut rows)?;
         if let Some(error) = rows.stopped {
             let mut report = done_counts;
             report["outcome"] = json!("failed");
@@ -19151,6 +19214,11 @@ fn resolve_deferred(
             });
         }
     }
+    // Publish and queue reconciliation each have one originating worker.
+    let first_sign_in = deferred
+        .replies
+        .first()
+        .map(|reply| reply.receiver.sign_in());
     let mut superseded = Vec::with_capacity(deferred.replies.len());
     let mut reports: Vec<(String, WorkerReport)> = deferred
         .replies
@@ -20470,6 +20538,7 @@ fn resolve_deferred(
                                         uncertain: false,
                                         archived: archived && !is_superseded,
                                         superseded: is_superseded,
+                                        sign_in: first_sign_in,
                                     },
                                 );
                                 if barrier != "grant_revoked" && barrier != "profile_logged_out" {
@@ -20819,6 +20888,7 @@ fn resolve_deferred(
                     &operation_targets,
                     revocation_epoch,
                     is_superseded,
+                    first_sign_in,
                     &report.outcome,
                 );
                 return failure(request_id, error);
@@ -20901,6 +20971,7 @@ fn resolve_deferred(
                             &operation_targets,
                             revocation_epoch,
                             is_superseded,
+                            first_sign_in,
                             &WorkerOutcome::QueueReconciled { outcomes, again },
                         );
                         return failure(request_id, error);
@@ -26373,6 +26444,7 @@ fn preserve_failed_queue_outcomes(
     operation_targets: &HashMap<String, (String, String, String)>,
     revocation_epoch: u64,
     is_superseded: bool,
+    sign_in: Option<u64>,
     outcome: &WorkerOutcome,
 ) {
     let mut uncertain_ops: HashMap<String, bool> = HashMap::new();
@@ -26437,6 +26509,7 @@ fn preserve_failed_queue_outcomes(
                                     uncertain: false,
                                     archived: *archived && !is_superseded,
                                     superseded: is_superseded,
+                                    sign_in,
                                 },
                             );
                         }
@@ -32701,6 +32774,72 @@ mod tests {
         assert_eq!(fixture.upload.end, UploadEnd::Settled);
         assert_eq!(harness_count(&fixture.journal, "outbox"), 0);
         assert_eq!(harness_count(&fixture.journal, "held_drafts"), 1);
+    }
+
+    #[test]
+    fn a_failed_upload_hold_rechecks_its_worker_before_retry_or_shutdown() {
+        for shutdown in [false, true] {
+            let mut fixture = UploadFixture::new(b"synthetic evidence", 0, 0);
+            let profile_id = fixture.upload.profile_id.clone();
+            fixture.workers.stop(&profile_id);
+            let sign_in = fixture
+                .workers
+                .current_sign_in(&profile_id)
+                .expect("worker sign-in");
+            fixture
+                .journal
+                .connection()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER refuse_hold BEFORE INSERT ON held_drafts
+                 BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
+                )
+                .unwrap();
+            assert!(!fixture.upload.handle_report(
+                &mut fixture.journal,
+                &fixture.sync_runtime,
+                &fixture.files,
+                &fixture.spool_dir,
+                sign_in,
+                WorkerReport {
+                    outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
+                        "membership_revoked".into()
+                    )),
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+            ));
+            assert!(matches!(fixture.upload.phase, UploadPhase::MarkHeld { .. }));
+            fixture.workers.stop(&profile_id);
+            fixture
+                .journal
+                .connection()
+                .execute_batch("DROP TRIGGER refuse_hold")
+                .unwrap();
+            if shutdown {
+                fixture.upload.stop_on_shutdown(
+                    &mut fixture.journal,
+                    &fixture.sync_runtime,
+                    &fixture.workers,
+                    &fixture.files,
+                    &fixture.spool_dir,
+                );
+            } else {
+                fixture.upload.next_attempt = Instant::now();
+                assert!(fixture.poll());
+            }
+            assert_eq!(harness_count(&fixture.journal, "held_drafts"), 1);
+            assert!(fixture.spool_exists());
+            let origin: String = fixture
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT origin FROM memberships WHERE channel_id = ?1 AND agent_id = ?2",
+                    rusqlite::params![fixture.upload.channel_id, fixture.upload.agent_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(origin, "remote_self", "shutdown {shutdown}");
+        }
     }
 
     #[test]
@@ -40512,6 +40651,119 @@ mod tests {
     }
 
     #[test]
+    fn detach_reports_incomplete_cache_cleanup_until_a_later_retry_finishes() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel, _) = harness.remote_agent();
+        let state_dir = harness.spool_dir.state_dir().to_path_buf();
+        let blocked = state_dir
+            .join(attachments::CACHE_DIR)
+            .join(attachments::ATTACHMENTS_DIR)
+            .join(&channel);
+        std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        std::fs::write(&blocked, "synthetic obstruction").unwrap();
+        let spool_id = Uuid::new_v4().to_string();
+        let spool_path = harness.spool_dir.file_path(&spool_id);
+        std::fs::create_dir(&spool_path).unwrap();
+        harness.journal.connection().execute(
+            "INSERT INTO spool_files (spool_id, channel_id, name, size_bytes, sha256, state, created_at)
+             VALUES (?1, ?2, 'synthetic', 1, ?3, 'staged', 'now')",
+            rusqlite::params![spool_id, channel, "a".repeat(64)],
+        ).unwrap();
+        let detach = |harness: &mut Harness| {
+            bindings::detach(
+                harness.journal.connection_mut(),
+                &state_dir,
+                &harness.files,
+                &harness.spool_dir,
+                "remote",
+                "engineering",
+                &bindings::DetachOptions {
+                    remove_cache: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let incomplete = detach(&mut harness);
+        assert_eq!(incomplete["detached"], true);
+        assert_eq!(incomplete["cache_cleared"], false);
+        assert_eq!(incomplete["cache_cleanup_incomplete"], true);
+        assert!(incomplete["cache_cleared_at"].is_null());
+        assert!(blocked.is_file());
+        std::fs::remove_file(blocked).unwrap();
+        let blocked_spool = detach(&mut harness);
+        assert_eq!(blocked_spool["cache_cleanup_incomplete"], true);
+        let state: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT state FROM spool_files WHERE spool_id = ?1",
+                [&spool_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "orphaned");
+        spool::sweep(
+            harness.journal.connection(),
+            &harness.files,
+            &RealFs,
+            &harness.spool_dir,
+        )
+        .unwrap();
+        assert_eq!(harness_count(&harness.journal, "spool_files"), 1);
+        std::fs::remove_dir(spool_path).unwrap();
+        let completed = detach(&mut harness);
+        assert_eq!(harness_count(&harness.journal, "spool_files"), 0);
+        assert_eq!(completed["cache_cleared"], true);
+        assert_eq!(completed["cache_cleanup_incomplete"], false);
+        assert!(completed["cache_cleared_at"].is_string());
+    }
+
+    #[test]
+    fn local_trim_records_only_files_removed_when_a_cache_unlink_fails() {
+        let (journal, _, channel, _) = queue_environment();
+        let directory = tempfile::tempdir().expect("synthetic cache");
+        let removed = directory.path().join("removed");
+        let blocked = directory.path().join("blocked");
+        let missing = directory.path().join("missing");
+        let bytes = b"synthetic attachment";
+        std::fs::write(&removed, bytes).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        let trim = crate::retention::start_local_trim(
+            journal.connection(),
+            &channel,
+            "2026-01-01T00:00:00Z",
+            1,
+            "{}",
+        )
+        .unwrap();
+        let mut rows = crate::retention::LocalTrimRows {
+            threads: 1,
+            messages: 1,
+            attachments: 3,
+            bytes: 100,
+            cache_files: vec![removed.clone(), blocked.clone(), missing],
+            ..Default::default()
+        };
+        let report = finish_local_trim(&journal, &test_files(), &trim, &mut rows).unwrap();
+        assert_eq!(report["files"], 1);
+        assert_eq!(report["bytes"], bytes.len());
+        assert!(blocked.is_dir());
+        assert!(!removed.exists());
+        let result: (String, String) = journal
+            .connection()
+            .query_row(
+                "SELECT state, error_class FROM local_trims WHERE trim_id = ?1",
+                [&trim],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(result, ("failed".into(), "cache_cleanup_incomplete".into()));
+    }
+
+    #[test]
     fn channel_detach_refuses_keep_held_with_discard_pending_before_any_work() {
         let workspace = tempfile::tempdir().expect("workspace");
         let mut harness = Harness::new();
@@ -41757,6 +42009,7 @@ mod tests {
         }));
         assert!(preview.error.is_none(), "{preview:?}");
         let preview_data = preview.data.as_ref().expect("preview data");
+        assert_eq!(preview_data["counts"]["bytes"].as_u64(), Some(100));
         let preview_id = preview_data["preview_id"]
             .as_str()
             .expect("preview id")
@@ -41774,7 +42027,9 @@ mod tests {
         assert_eq!(counts["messages"].as_i64(), Some(1));
         assert_eq!(counts["attachments"].as_i64(), Some(1));
         assert_eq!(counts["files"].as_i64(), Some(1));
-        assert_eq!(counts["bytes"].as_u64(), Some(100));
+        // The recorded estimate is 100 bytes. The cache file we actually
+        // unlinked contained the six bytes in b"cached".
+        assert_eq!(counts["bytes"].as_u64(), Some(6));
         assert_eq!(applied_data["state"].as_str(), Some("completed"));
         assert_eq!(applied_data["cache_bytes_remaining"].as_u64(), Some(0));
         let connection = harness.journal.connection();
@@ -44454,7 +44709,11 @@ mod tests {
                 .connection()
                 .execute_batch("DROP TRIGGER block_hold")
                 .unwrap();
-            drain_pending_revoked_holds(&mut harness.journal, &mut harness.sync_runtime);
+            drain_pending_revoked_holds(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &harness.workers,
+            );
             assert!(
                 !harness
                     .sync_runtime
@@ -44821,7 +45080,11 @@ mod tests {
                 .connection()
                 .execute_batch("DROP TRIGGER block_ref41;")
                 .unwrap();
-            drain_pending_revoked_holds(&mut harness.journal, &mut harness.sync_runtime);
+            drain_pending_revoked_holds(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &harness.workers,
+            );
             assert!(
                 !harness
                     .sync_runtime
@@ -44897,6 +45160,7 @@ mod tests {
             fixture3.upload.stop_on_shutdown(
                 &mut fixture3.journal,
                 &fixture3.sync_runtime,
+                &fixture3.workers,
                 &fixture3.files,
                 &fixture3.spool_dir,
             );
@@ -44954,7 +45218,11 @@ mod tests {
                 .connection()
                 .execute_batch("DROP TRIGGER block_upd41;")
                 .unwrap();
-            drain_pending_revoked_holds(&mut harness.journal, &mut harness.sync_runtime);
+            drain_pending_revoked_holds(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &harness.workers,
+            );
             let mha: i64 = harness
                 .journal
                 .connection()
@@ -45471,7 +45739,11 @@ mod tests {
                 .connection()
                 .execute_batch("DROP TRIGGER block_acc42;")
                 .unwrap();
-            drain_pending_revoked_holds(&mut harness.journal, &mut harness.sync_runtime);
+            drain_pending_revoked_holds(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &harness.workers,
+            );
             assert!(!harness.sync_runtime.pending_accepted.contains_key(&op_pub));
             let (state, seq): (String, Option<i64>) = harness
                 .journal
@@ -45552,7 +45824,11 @@ mod tests {
                 .connection()
                 .execute_batch("DROP TRIGGER block_q42;")
                 .unwrap();
-            drain_pending_revoked_holds(&mut harness.journal, &mut harness.sync_runtime);
+            drain_pending_revoked_holds(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &harness.workers,
+            );
             let q_acc_state: String = harness
                 .journal
                 .connection()
@@ -46207,7 +46483,11 @@ mod tests {
                     seq: 55,
                 },
             );
-            drain_pending_revoked_holds(&mut fixture.journal, &mut fixture.sync_runtime);
+            drain_pending_revoked_holds(
+                &mut fixture.journal,
+                &mut fixture.sync_runtime,
+                &fixture.workers,
+            );
             release_settled_uploads(&fixture.journal, &fixture.files, &fixture.spool_dir);
             let files_after: i64 = fixture
                 .journal
@@ -46607,7 +46887,11 @@ mod tests {
                 .connection()
                 .execute("DROP TRIGGER block_c44_pub_profiles", [])
                 .unwrap();
-            drain_pending_revoked_holds(&mut harness.journal, &mut harness.sync_runtime);
+            drain_pending_revoked_holds(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &harness.workers,
+            );
             assert!(
                 !harness
                     .sync_runtime
@@ -49422,7 +49706,11 @@ mod tests {
                 .sync_runtime
                 .bump_revocation_epoch_with_reason(&profile_id, "grant_revoked");
 
-            drain_pending_revoked_holds(&mut harness.journal, &mut harness.sync_runtime);
+            drain_pending_revoked_holds(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &harness.workers,
+            );
             assert!(!harness.sync_runtime.pending_uncertain.contains_key(&op_id));
 
             let in_outbox: i64 = harness
@@ -49511,7 +49799,11 @@ mod tests {
                 .execute_batch("DROP TRIGGER fail_c50_outbox_b;")
                 .unwrap();
 
-            drain_pending_revoked_holds(&mut harness.journal, &mut harness.sync_runtime);
+            drain_pending_revoked_holds(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &harness.workers,
+            );
             let (state, result, uncertain_since, may_have_arrived): (
                 String,
                 Option<String>,
@@ -53288,7 +53580,11 @@ mod tests {
             true,
         );
         let ep = harness.sync_runtime.epoch(&channel_id);
-        drain_pending_revoked_holds(&mut harness.journal, &mut harness.sync_runtime);
+        drain_pending_revoked_holds(
+            &mut harness.journal,
+            &mut harness.sync_runtime,
+            &harness.workers,
+        );
         assert!(
             harness.sync_runtime.epoch(&channel_id) > ep,
             "drain_pending_revoked_holds(archived=true) must bump epoch"
@@ -53545,8 +53841,12 @@ mod tests {
         const BLOCK: &str = "CREATE TRIGGER no_holds BEFORE INSERT ON held_drafts
                              BEGIN SELECT RAISE(ABORT, 'synthetic'); END;";
         for by_queue_pass in [false, true] {
-            for superseded in [true, false] {
-                let label = format!("queue pass {by_queue_pass}, superseded {superseded}");
+            for (superseded, replace_while_pending) in
+                [(true, false), (false, false), (false, true)]
+            {
+                let label = format!(
+                    "queue pass {by_queue_pass}, superseded {superseded}, replace before retry {replace_while_pending}"
+                );
                 let mut replaced = Replaced::new();
                 let sent = replaced.queue();
                 let (kind, outcome) = if by_queue_pass {
@@ -53574,16 +53874,29 @@ mod tests {
                 let sign_in = if superseded { 1 } else { replaced.current() };
                 let _ = replaced.answer(sign_in, kind, outcome);
                 assert_eq!(replaced.held(&sent.0), None, "{label}");
+                if replace_while_pending {
+                    replaced.harness.workers.stop(&replaced.profile_id);
+                    assert!(
+                        replaced
+                            .harness
+                            .workers
+                            .has_newer(&replaced.profile_id, sign_in)
+                    );
+                }
                 replaced.sql("DROP TRIGGER no_holds;");
                 let harness = &mut replaced.harness;
-                drain_pending_revoked_holds(&mut harness.journal, &mut harness.sync_runtime);
+                drain_pending_revoked_holds(
+                    &mut harness.journal,
+                    &mut harness.sync_runtime,
+                    &harness.workers,
+                );
                 assert!(harness.sync_runtime.pending_revoked_holds.is_empty());
                 assert_eq!(
                     replaced.held(&sent.0).as_deref(),
                     Some("membership_revoked"),
                     "{label}"
                 );
-                if superseded {
+                if superseded || replace_while_pending {
                     replaced.assert_untouched(&label);
                 } else {
                     let (_, observed, origin, waits) = replaced.channel();

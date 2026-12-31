@@ -1917,3 +1917,7 @@ The [implementer record](cycles/61/implementer.md) covers the fixes for LC59-003
 ## Cycle 62 implementer follow-up on `9e615e5`
 
 The [implementer record](cycles/62/implementer.md) covers LC59B-002, CLI59-004, WT59-002 and LC62-001, the clean checkout reported for a binding beneath a dirty repository root. C59-OPS-001 was narrowed to delegation to older executables that perform their own uninstall without an update lock.
+
+## Cycle 63 implementer follow-up on `c8143fd`
+
+The [implementer record](cycles/63/implementer.md) covers LC59-001, LC59B-001 and ARCH63-001. The corrections recheck worker authority before retrying holds, report incomplete file cleanup and keep a failed spool removal eligible for retry, and let the Linux reboot harness fit the current executable in the guest.

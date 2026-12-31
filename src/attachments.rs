@@ -439,18 +439,19 @@ pub fn cache_temp_files(state_dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Every file still present under one channel's cache roots (F-039 cache
-/// removal). The caller submits these paths to the file pool; the walk itself
-/// reads directory entries only, never file content.
-pub fn channel_cache_files(state_dir: &Path, channel_id: &str) -> Vec<PathBuf> {
+/// Files found under the channel's cache roots and whether every directory was
+/// read successfully. The caller can remove the files already found if a walk
+/// is incomplete.
+pub fn channel_cache_files(state_dir: &Path, channel_id: &str) -> (Vec<PathBuf>, bool) {
     let mut files = Vec::new();
+    let mut complete = true;
     for root in [ATTACHMENTS_DIR, QUARANTINE_DIR, CACHE_TMP_DIR] {
-        collect_files(
+        complete &= collect_files(
             &state_dir.join(CACHE_DIR).join(root).join(channel_id),
             &mut files,
         );
     }
-    files
+    (files, complete)
 }
 
 /// The startup cache sweep (F-045). A cache or quarantine file whose row is
@@ -481,7 +482,7 @@ pub fn orphan_cache_files(
     }
     let mut files = Vec::new();
     for root in [ATTACHMENTS_DIR, QUARANTINE_DIR] {
-        collect_files(&state_dir.join(CACHE_DIR).join(root), &mut files);
+        let _ = collect_files(&state_dir.join(CACHE_DIR).join(root), &mut files);
     }
     Ok(files
         .into_iter()
@@ -489,23 +490,33 @@ pub fn orphan_cache_files(
         .collect())
 }
 
-fn collect_files(directory: &Path, files: &mut Vec<PathBuf>) {
+fn collect_files(directory: &Path, files: &mut Vec<PathBuf>) -> bool {
+    match std::fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+        _ => return false,
+    }
     let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
+        return false;
     };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, files);
-        } else {
-            files.push(path);
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => complete &= collect_files(&entry.path(), files),
+            Ok(_) => files.push(entry.path()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => complete = false,
         }
     }
+    complete
 }
 
-/// The local cache rows and file paths a detach removes inside the caller's
-/// transaction (F-039). The caller deletes the returned files after the
-/// transaction commits, on the file pool; this function never touches the disk.
+/// Cache files and orphaned spool rows that remain after the caller clears
+/// channel references. The caller handles physical deletion after committing.
 pub struct ChannelCacheRows {
     pub cache_files: Vec<PathBuf>,
     pub spool_ids: Vec<String>,
@@ -558,7 +569,7 @@ pub fn clear_channel_cache_rows(
         "DELETE FROM message_attachments WHERE channel_id = ?1",
         "DELETE FROM messages WHERE channel_id = ?1",
         "DELETE FROM events WHERE channel_id = ?1",
-        "DELETE FROM spool_files WHERE channel_id = ?1",
+        "UPDATE spool_files SET state = 'orphaned' WHERE channel_id = ?1",
     ] {
         transaction
             .execute(statement, params![channel_id])
