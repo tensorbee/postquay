@@ -142,6 +142,40 @@ fn candidate_root_strings(
     Ok(out)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn install_root_from_executable(exe: &str) -> Option<&std::path::Path> {
+    let path = std::path::Path::new(exe);
+    let parent = path.parent()?;
+    if parent.file_name().and_then(|name| name.to_str()) == Some("current") {
+        return parent.parent();
+    }
+    let grandparent = parent.parent()?;
+    if grandparent.file_name().and_then(|name| name.to_str()) == Some("releases") {
+        return grandparent.parent();
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn executable_belongs_to_roots(exe: &str, roots: &[String]) -> bool {
+    let Some(recorded_root) = install_root_from_executable(exe) else {
+        return false;
+    };
+    if recorded_root
+        .to_str()
+        .is_some_and(|text| roots.iter().any(|root| root == text))
+    {
+        return true;
+    }
+    if let Ok(real_recorded) = std::fs::canonicalize(recorded_root)
+        && let Some(real_text) = real_recorded.to_str()
+        && roots.iter().any(|root| root == real_text)
+    {
+        return true;
+    }
+    false
+}
+
 #[cfg(target_os = "linux")]
 pub fn is_installed() -> Result<bool, SupervisorError> {
     linux::is_installed()
@@ -290,11 +324,9 @@ mod macos {
         let roots = super::candidate_root_strings(install_roots)?;
         // The program it starts, not merely a path that begins alike.
         let text = String::from_utf8_lossy(&content);
-        if !roots.iter().any(|root| {
-            ["current", "releases"]
-                .iter()
-                .any(|place| text.contains(&format!("<string>{}/{place}/", xml_escape(root))))
-        }) {
+        if !program_argument_executable(&text)
+            .is_some_and(|exe| super::executable_belongs_to_roots(&exe, &roots))
+        {
             return Ok(None);
         }
         fs::remove_file(&plist)?;
@@ -444,6 +476,42 @@ mod macos {
         ))
     }
 
+    fn program_argument_executable(text: &str) -> Option<String> {
+        let after_key = text.split_once("<key>ProgramArguments</key>")?.1;
+        let after_array = after_key.split_once("<array>")?.1;
+        let array_body = after_array.split_once("</array>")?.0;
+        let after_string = array_body.split_once("<string>")?.1;
+        let raw_exe = after_string.split_once("</string>")?.0;
+        Some(xml_unescape(raw_exe))
+    }
+
+    fn xml_unescape(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        let mut rest = value;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("&amp;") {
+                out.push('&');
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("&lt;") {
+                out.push('<');
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("&gt;") {
+                out.push('>');
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("&quot;") {
+                out.push('"');
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("&apos;") {
+                out.push('\'');
+                rest = after;
+            } else if let Some(ch) = rest.chars().next() {
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        out
+    }
+
     fn xml_escape(value: &str) -> String {
         let mut out = String::new();
         for ch in value.chars() {
@@ -545,6 +613,23 @@ mod macos {
             install_at(home.path(), &exe_real, &state).expect("install canonical");
             let removed = uninstall_for_install_at(home.path(), &[lexical_root.as_path()])
                 .expect("remove canonical via lexical");
+            assert!(removed.is_some_and(|r| r.changed));
+
+            // Registered via one symlink alias, uninstalled via a second symlink alias.
+            let other_link_parent = home.path().join("link-b");
+            std::os::unix::fs::symlink(&real_parent, &other_link_parent).expect("second symlink");
+            let other_lexical_root = other_link_parent.join("postquay");
+            let exe_release = lexical_root.join("releases/0.1.0/postquay");
+            install_at(home.path(), &exe_release, &state).expect("install via first alias");
+            let unrelated_root = home.path().join("other-install");
+            fs::create_dir_all(&unrelated_root).expect("unrelated root");
+            assert!(
+                uninstall_for_install_at(home.path(), &[unrelated_root.as_path()])
+                    .expect("unrelated")
+                    .is_none()
+            );
+            let removed = uninstall_for_install_at(home.path(), &[other_lexical_root.as_path()])
+                .expect("remove first alias via second alias");
             assert!(removed.is_some_and(|r| r.changed));
         }
     }
@@ -706,11 +791,13 @@ mod linux {
         let roots = super::candidate_root_strings(install_roots)?;
         // The program it starts, not merely a path that begins alike.
         let text = String::from_utf8_lossy(&content);
-        if !roots.iter().any(|root| {
+        let matches = roots.iter().any(|root| {
             let quoted = quote(root);
             let start = format!("\nExecStart={}/", quoted.trim_end_matches('"'));
             text.contains(&start)
-        }) {
+        }) || exec_start_executable(&text)
+            .is_some_and(|exe| super::executable_belongs_to_roots(&exe, &roots));
+        if !matches {
             return Ok(None);
         }
         let mut changed = false;
@@ -919,6 +1006,34 @@ mod linux {
         ))
     }
 
+    fn exec_start_executable(text: &str) -> Option<String> {
+        let rest = text.split_once("\nExecStart=\"")?.1;
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return Some(out),
+                '\\' => out.push(chars.next()?),
+                '%' => {
+                    if chars.next()? == '%' {
+                        out.push('%');
+                    } else {
+                        return None;
+                    }
+                }
+                '$' => {
+                    if chars.next()? == '$' {
+                        out.push('$');
+                    } else {
+                        return None;
+                    }
+                }
+                _ => out.push(ch),
+            }
+        }
+        None
+    }
+
     /// ExecStart expands `$` variables, so literal dollars are doubled there.
     fn quote(value: &str) -> String {
         let mut out = String::from("\"");
@@ -1060,6 +1175,23 @@ mod linux {
             install_at(home.path(), &exe_real, &state).expect("install canonical");
             let removed = uninstall_for_install_at(home.path(), &[lexical_root.as_path()])
                 .expect("remove canonical via lexical");
+            assert!(removed.is_some_and(|r| r.changed));
+
+            // Registered via one symlink alias, uninstalled via a second symlink alias.
+            let other_link_parent = home.path().join("link-b");
+            std::os::unix::fs::symlink(&real_parent, &other_link_parent).expect("second symlink");
+            let other_lexical_root = other_link_parent.join("postquay");
+            let exe_release = lexical_root.join("releases/0.1.0/postquay");
+            install_at(home.path(), &exe_release, &state).expect("install via first alias");
+            let unrelated_root = home.path().join("other-install");
+            fs::create_dir_all(&unrelated_root).expect("unrelated root");
+            assert!(
+                uninstall_for_install_at(home.path(), &[unrelated_root.as_path()])
+                    .expect("unrelated")
+                    .is_none()
+            );
+            let removed = uninstall_for_install_at(home.path(), &[other_lexical_root.as_path()])
+                .expect("remove first alias via second alias");
             assert!(removed.is_some_and(|r| r.changed));
         }
 

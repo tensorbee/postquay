@@ -49606,6 +49606,7 @@ mod tests {
                 )
                 .unwrap();
             let ws_dir = tempfile::tempdir().unwrap();
+            let ws = std::fs::canonicalize(ws_dir.path()).unwrap();
             let binding_id = Uuid::new_v4().to_string();
             let now = "2026-01-01T00:00:00Z";
             harness
@@ -49618,11 +49619,16 @@ mod tests {
                         &binding_id,
                         &channel_id,
                         &agent_id,
-                        ws_dir.path().to_str().unwrap(),
+                        ws.to_str().unwrap(),
                         now
                     ],
                 )
                 .unwrap();
+            let true_bin = if Path::new("/usr/bin/true").is_file() {
+                "/usr/bin/true"
+            } else {
+                "/bin/true"
+            };
             crate::wake::configure(
                 harness.journal.connection(),
                 &crate::wake::ConfigureRequest {
@@ -49630,7 +49636,7 @@ mod tests {
                     enable: true,
                     disable: false,
                     host: Some("codex"),
-                    launcher: Some("/bin/true"),
+                    launcher: Some(true_bin),
                     launcher_args: &[],
                     coalesce_seconds: None,
                     rate_limit_per_hour: None,
@@ -50547,7 +50553,7 @@ mod tests {
             let (profile_id, channel_id, agent_id) =
                 setup_remote(&mut harness, "p-c48-ctx-overlay");
             let ws_dir = tempfile::tempdir().unwrap();
-            let ws = ws_dir.path();
+            let ws = std::fs::canonicalize(ws_dir.path()).unwrap();
             let binding_id = Uuid::new_v4().to_string();
             let now = "2026-01-01T00:00:00Z";
             harness
