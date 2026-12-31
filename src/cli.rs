@@ -345,6 +345,10 @@ enum Route {
     AgentMemoryList(Option<String>),
     AgentMemoryStop,
     AgentMemoryCaptureStatus,
+    AgentSharedMemory {
+        task: Option<String>,
+        after: i64,
+    },
     AgentAttachment(String, i64),
     AgentClaim(String, bool),
     AgentRenew(String, bool),
@@ -540,6 +544,18 @@ pub fn run(args: Vec<String>) -> ExitCode {
             }
         }
         Route::AgentMemoryStop => agent_memory_stop(session.as_deref()),
+        Route::AgentSharedMemory { task, after } => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            service_result(service::task_memory(
+                "memory_shared",
+                session,
+                serde_json::json!({
+                    "task_id": task, "after": after,
+                }),
+            ))
+        }
         Route::AgentMemoryCaptureStatus => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -3553,6 +3569,25 @@ fn route_agent(args: &[String]) -> Route {
         }
         "memory" if exact(args, &["memory", "append", "--stdin", "--json"]) => {
             Route::AgentMemoryWrite("memory_append")
+        }
+        "memory" if args.get(1).is_some_and(|verb| verb == "shared") => {
+            match parse_command_args(&args[2..], &["task", "after"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let after = values
+                        .remove("after")
+                        .as_deref()
+                        .unwrap_or("0")
+                        .parse::<i64>();
+                    let Ok(after) = after else {
+                        return Route::Failure(ErrorBody::invalid_payload());
+                    };
+                    Route::AgentSharedMemory {
+                        task: values.remove("task"),
+                        after,
+                    }
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
         }
         "memory" if exact(args, &["memory", "stage", "--stdin", "--json"]) => {
             Route::AgentMemoryWrite("memory_stage")
@@ -6687,6 +6722,7 @@ All commands:
   postquay agent memory resume --task ID [--before SEQUENCE] --json
   postquay agent memory edit-brief --stdin --json
   postquay agent memory stage --stdin --json
+  postquay agent memory shared [--task ID] [--after ORDER] --json
   postquay agent memory capture-status --json
   postquay agent memory capture-stop --stdin
                                 Read a caller-scoped operation receipt; a

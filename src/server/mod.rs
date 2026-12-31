@@ -35,6 +35,7 @@ pub mod retention;
 pub mod roster;
 pub mod routes;
 pub mod sessions;
+pub mod shared_tasks;
 pub mod shutdown;
 pub mod stream;
 pub mod sync;

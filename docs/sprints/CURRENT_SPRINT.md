@@ -16,10 +16,10 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-074 | [plan](../../.claude/plans/F-074-design.md) | Authorised task publication and remote event storage | L | pending | - | F-070, F-073, F-066 |
+| F-074 | [plan](../../.claude/plans/F-074-design.md) | Authorised task publication and remote event storage | L | done | - | F-070, F-073, F-066 |
 | F-075 | [plan](../../.claude/plans/F-075-design.md) | Offline replay, sync state and concurrent edits | L | pending | - | F-074, F-071 |
 | F-076 | [plan](../../.claude/plans/F-076-design.md) | Retention, deletion and backup for shared memory | L | pending | - | F-074, F-075, F-047 |
 
-Ready to start: F-074
+Ready to start: F-075
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.

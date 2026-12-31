@@ -893,6 +893,9 @@ const DELETE_TABLES: &[&str] = &[
     RETIREMENTS,
     // A question to an administrator quotes the channel's name.
     "approvals",
+    "shared_task_receipts",
+    "shared_task_events",
+    "shared_tasks",
     // `channel_lifecycle` cascades from `channels` (011_lifecycle.sql:29), so
     // deleting `channels` first keeps `phase = 'purging'` intact for delete
     // triggers across any retry until `channels` itself deletes cleanly, while

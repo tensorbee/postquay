@@ -128,7 +128,7 @@ fn build_release_with_key_id(
         key,
         key_id,
         expires_at,
-        "25",
+        "26",
     );
 }
 
@@ -920,7 +920,7 @@ fn an_update_that_may_change_the_journal_copies_it_first() {
     ensure_journal(&directory);
     let expires = "2099-01-01T00:00:00Z";
     build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "26",
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "27",
     );
     let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -938,7 +938,7 @@ fn a_message_that_arrives_while_an_update_ends_is_not_lost_by_a_rollback() {
     let (key, _, mirror, binary) = prepare(&directory);
     let expires = "2099-01-01T00:00:00Z";
     build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "26",
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "27",
     );
     let guard = start_service(&directory);
     let lifecycle = state_dir(&directory).join("lifecycle.json");
@@ -2087,10 +2087,10 @@ fn cycle46_rollback_health_abort_after_snapshot_restore_ends_pending() {
     let (key, _, mirror, binary) = prepare(&directory);
     ensure_journal(&directory);
     let expires = "2099-01-01T00:00:00Z";
-    // Build 0.1.1 declaring local_schema_max=26 so update creates a real
+    // Build 0.1.1 declaring local_schema_max=27 so update creates a real
     // pre-migration snapshot recorded in updates/state.json.
     build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "26",
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "27",
     );
     let updated = run_installed(&directory, &["self", "update", "--yes", "--json"]);
     assert_eq!(updated.status.code(), Some(0), "{updated:?}");
@@ -2120,7 +2120,7 @@ fn cycle46_rollback_health_abort_after_snapshot_restore_ends_pending() {
     }
     fs::write(&install_path, install.to_string()).expect("update install.json");
 
-    // Set previous_schema_max below the current journal schema (25) so rollback
+    // Set previous_schema_max below the current journal schema (26) so rollback
     // restores the snapshot (`snapshot_restored = true`) before running health.
     let state_path = root.join("updates/state.json");
     let mut state = read_json(&state_path);
@@ -2159,7 +2159,7 @@ fn cycle56_self_update_without_yes_recovers_pending_rollback_and_late_crash() {
     ensure_journal(&directory);
     let expires = "2099-01-01T00:00:00Z";
     build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "25",
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "26",
     );
     let root = install_root(&directory);
 

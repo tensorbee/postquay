@@ -1,0 +1,11 @@
+# F-074 working review, pass 1
+
+Reviewed the integrated working diff on S14 base `af298d8`. The operator selects a remote binding and the specific saved records to include. The daemon pins the source brief revision, destination binding, generation and selected payload in the preview. Confirmation persists the exact intent before dispatching it through the authenticated profile worker. A stale preview leaves it unsent. The local journal keeps the same task ID and records the server receipt.
+
+Server schema 32 keeps task versions in a dedicated advertised feed. The writer derives the actor, assigns order and commits the first batch and receipt atomically. Membership, device and bound session gate the read. The channel history anchor uses the same head that changes when an agent joins. The contract test exercised two authorised sessions, another account's session, a non-member, a member who joined after publication, collision and identical replay, and existing ordinary message events.
+
+The two-home loopback test recorded the same task ID and attributed versions on both clients. It verified that preview did not publish, a changed brief invalidated the preview, and an unselected local draft and personal preference were absent. A keyboard walkthrough at 64 × 20 cancelled, reopened and confirmed the share preview, then read back two selected records. A pre-sharing schema-25 client sent an ordinary message to the schema-26 client after the publication on the same loopback server. Both HTML guide sections passed offline keyboard and axe checks at 390 and 1,280 CSS pixels.
+
+The all-target Linux x86-64 run executed 78 Rust targets. Four assertions in the router and older-schema fixtures needed updating for the new routes and tables. The corrected full unit and backup targets passed all 1,751 and seven tests respectively. The other Rust targets passed in the original run, including all 33 updater tests. Formatting, Clippy, build, workflow, skill and Python checks passed, with four Python skips for missing ShellCheck and Caddy. The separate web gate passed all 91 tests and generated build parity. Automated replay, conflict resolution and authoritative retirement remain part of the next two stories.
+
+Verdict: clean

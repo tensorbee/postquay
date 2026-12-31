@@ -7233,6 +7233,9 @@ mod tests {
         connection
             .execute_batch(
                 "ALTER TABLE work_assignments DROP COLUMN reconcile_required;
+                 DROP TABLE shared_task_receipts;
+                 DROP TABLE shared_task_events;
+                 DROP TABLE shared_tasks;
                  PRAGMA user_version = 28;",
             )
             .expect("rewind to schema 28");

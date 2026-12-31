@@ -264,3 +264,9 @@ Pause from an operator shell with `postquay session pause-capture SESSION_ID` us
 Linux test coverage at these hook boundaries is Claude Code 2.1.358 and Codex CLI 0.179.0, using synthetic providers on loopback. Verify the hook with a short summary after any host upgrade. [Claude Code Stop](https://code.claude.com/docs/en/hooks#stop) · [Codex Stop and hook trust](https://learn.chatgpt.com/docs/hooks#stop).
 
 Open `postquay tui preferences` from an operator terminal to inspect or change preferences for the local user. Agent task resume and diagnostic bundles carry no preferences. Archived tasks are readable. In Tasks, archive before previewing removal and type `REMOVE` only for the displayed revision. A task removed from the live journal can still be present in a snapshot taken earlier. Follow the [local recovery walkthrough](guide/operator-reference.html#local-task-memory).
+
+### Read a shared task
+
+Sharing starts from the Tasks view. The operator chooses an approved remote destination, selects the saved updates to include, checks the preview and types `SHARE`. The task keeps its ID. The receiving agent launches in an approved binding for that remote channel and uses `postquay agent memory shared --task ID --json`. Omit `--task` to page through visible shared records. Pass `next_after` as `--after ORDER` when `has_more` is true. The server derives the authenticated sharing actor. An included record's originating local agent label is provenance. A person who joins under a restricted history policy sees only records published within their visible range.
+
+Existing messaging clients continue to use the same event feed. A server with task memory exposes `task_memory_v1` on the authenticated session capability list. On an older server, use the local task and ordinary messaging commands.

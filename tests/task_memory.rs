@@ -45,14 +45,14 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     let db = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
     db.busy_timeout(std::time::Duration::from_secs(5))
         .expect("busy timeout");
-    db.execute_batch("DROP TABLE personal_preferences; DROP TABLE removed_task_operations; DROP TABLE task_removals; DROP TABLE task_brief_edits; DROP TABLE task_events; DROP TABLE tasks; PRAGMA user_version = 22;")
+    db.execute_batch("DROP TABLE task_publications; DROP TABLE personal_preferences; DROP TABLE removed_task_operations; DROP TABLE task_removals; DROP TABLE task_brief_edits; DROP TABLE task_events; DROP TABLE tasks; PRAGMA user_version = 22;")
         .expect("fixture retains the schema 22 project data");
     daemon = agent::start(&home);
     agent::wait_ready(&home);
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 25);
+    assert_eq!(version, 26);
 
     let create = json!({
         "operation_id": Uuid::new_v4().to_string(),
@@ -137,7 +137,7 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     {
         let conn = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
         conn.execute_batch(
-            "DROP TABLE personal_preferences;
+            "DROP TABLE task_publications; DROP TABLE personal_preferences;
              DROP TABLE removed_task_operations;
              DROP TABLE task_removals;
              ALTER TABLE tasks DROP COLUMN archived;
@@ -433,27 +433,6 @@ printf '%s' '{"hook_event_name":"Stop"}' | "$bin" agent memory capture-stop --st
     assert!(!resumed.to_string().contains("Excluded host text"));
 }
 
-fn local_operator(home: &Path, command: &str, binding: Option<&str>, input: Value) -> Value {
-    use std::io::{Read, Write};
-    use std::net::Shutdown;
-    use std::os::unix::net::UnixStream;
-
-    let mut request = json!({
-        "version": 1, "request_id": Uuid::new_v4().to_string(), "command": command, "input": input,
-    });
-    if let Some(binding) = binding {
-        request["binding"] = json!(binding);
-    }
-    let mut socket = UnixStream::connect(home.join("service.sock")).expect("operator socket");
-    socket
-        .write_all(request.to_string().as_bytes())
-        .expect("request");
-    socket.shutdown(Shutdown::Write).expect("close write side");
-    let mut response = Vec::new();
-    socket.read_to_end(&mut response).expect("response");
-    serde_json::from_slice(&response).expect("operator response envelope")
-}
-
 #[test]
 fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
     use std::io::Read;
@@ -482,8 +461,8 @@ fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
         .expect("task ID")
         .to_owned();
     let resume = ["agent", "memory", "resume", "--task", &task, "--json"];
-    let control = |command, input| local_operator(&home, command, Some(&binding), input);
-    let preference = |command, input| local_operator(&home, command, None, input);
+    let control = |command, input| agent::local_operator(&home, command, Some(&binding), input);
+    let preference = |command, input| agent::local_operator(&home, command, None, input);
     let archive = |archived, revision| {
         control(
             "task_operator_archive",
@@ -579,8 +558,8 @@ fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
     let _restored = agent::start(&restored_home);
     agent::wait_ready(&restored_home);
     assert_eq!(
-        local_operator(&restored_home, "personal_preferences_list", None, json!({}))["data"]["preferences"]
-            [0]["value"],
+        agent::local_operator(&restored_home, "personal_preferences_list", None, json!({}))["data"]
+            ["preferences"][0]["value"],
         "Redaction Edited Fixture"
     );
     assert_eq!(

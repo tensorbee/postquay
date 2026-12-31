@@ -1684,3 +1684,124 @@ mod proxy_acceptance {
         let _ = server.stop_gracefully();
     }
 }
+
+#[test]
+fn shared_tasks_respect_distinct_sessions_and_from_join_history() {
+    let server = start();
+    let owner = access(&exchange(&server, "subject-a", "author-device"));
+    add_member(&server, &owner, "subject-b");
+    add_member(&server, &owner, "subject-c");
+    let peer = access(&exchange(&server, "subject-b", "peer-device"));
+    let newcomer = access(&exchange(&server, "subject-c", "later-device"));
+    let capabilities = get(server.address, "/v1/session", Some(&owner)).1;
+    assert_eq!(capabilities["capabilities"][0], "task_memory_v1");
+    let (status, channel) = post(
+        server.address,
+        "/v1/channels",
+        &json!({"name": "task-memory", "agent": "builder", "visibility": "team_open",
+                "history_policy": "from_join"}),
+        Some(&owner),
+    );
+    assert_eq!(status, 201, "{channel}");
+    let channel_id = channel["channel_id"].as_str().expect("channel");
+    let owner_session = create_session(
+        &server,
+        &owner,
+        channel_id,
+        channel["agent_id"].as_str().expect("agent"),
+    );
+    let join = |name: &str, token: &str| {
+        let (status, reply) = post(
+            server.address,
+            &format!("/v1/channels/{channel_id}/join"),
+            &json!({"agent_name": name}),
+            Some(token),
+        );
+        assert_eq!(status, 201, "{reply}");
+        create_session(
+            &server,
+            token,
+            channel_id,
+            reply["agent_id"].as_str().expect("joined agent"),
+        )
+    };
+    let peer_session = join("peer", &peer);
+    let endpoint = format!("/v1/channels/{channel_id}/task-memory");
+    let operation = uuid::Uuid::new_v4();
+    let task = uuid::Uuid::new_v4();
+    let payload = json!({
+        "operation_id": operation.to_string(), "session_id": owner_session["session_id"], "generation": 1, "task_id": task.to_string(),
+        "records": [
+            {"source_event_id": uuid::Uuid::new_v4().to_string(), "kind": "brief", "title": "Synthetic shared task", "text": "Follow the decision"},
+            {"source_event_id": uuid::Uuid::new_v4().to_string(), "kind": "decision", "text": "Share this synthetic decision"}
+        ],
+    });
+    let (status, receipt) = post(server.address, &endpoint, &payload, Some(&owner));
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["task_id"], task.to_string());
+    assert_eq!(
+        post(server.address, &endpoint, &payload, Some(&owner)),
+        (200, receipt.clone())
+    );
+    assert_eq!(count(&server, "shared_task_events", channel_id), 2);
+    assert_eq!(count(&server, "shared_task_receipts", channel_id), 1);
+    let mut different = payload.clone();
+    different["records"][0]["text"] = json!("Different shared body");
+    assert_eq!(
+        post(server.address, &endpoint, &different, Some(&owner)).0,
+        409
+    );
+    let mut claimed = payload.clone();
+    claimed["records"][0]["author_agent_id"] = json!("synthetic-forgery");
+    assert_eq!(
+        post(server.address, &endpoint, &claimed, Some(&owner)).0,
+        400
+    );
+    let feed = |token: &str, session: &Value, id: Option<uuid::Uuid>| {
+        let session_id = session["session_id"].as_str().expect("remote session");
+        let path = format!(
+            "{endpoint}?session_id={session_id}{}",
+            id.map_or_else(String::new, |task| format!("&task_id={task}"))
+        );
+        get(server.address, &path, Some(token))
+    };
+    let (status, page) = feed(&peer, &peer_session, Some(task));
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["events"][0]["author"]["agent_id"], channel["agent_id"]);
+    assert_eq!(
+        page["events"][1]["record"]["text"],
+        "Share this synthetic decision"
+    );
+    assert_eq!(feed(&peer, &owner_session, Some(task)).0, 404);
+    assert_eq!(feed(&newcomer, &owner_session, Some(task)).0, 404);
+    let newer_session = join("new", &newcomer);
+    assert_eq!(feed(&newcomer, &newer_session, Some(task)).0, 404);
+    let (status, new_feed) = feed(&newcomer, &newer_session, None);
+    assert_eq!(status, 200, "{new_feed}");
+    assert_eq!(new_feed["events"], json!([]));
+
+    // The ordinary event feed still receives normal messages, and never sees
+    // task payloads even when they were published between two channel events.
+    let (status, sent) = publish(
+        &server,
+        &owner,
+        channel_id,
+        &question(
+            &uuid::Uuid::new_v4().to_string(),
+            &uuid::Uuid::new_v4().to_string(),
+            1,
+            owner_session["session_id"].as_str().expect("session"),
+            "peer",
+        ),
+    );
+    assert_eq!(status, 201, "{sent}");
+    let (status, ordinary) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/events?after_seq=0"),
+        Some(&peer),
+    );
+    assert_eq!(status, 200, "{ordinary}");
+    let ordinary = ordinary.to_string();
+    assert!(ordinary.contains("deploy"));
+    assert!(!ordinary.contains("Synthetic shared task"));
+}

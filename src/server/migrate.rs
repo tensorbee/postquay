@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 32;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -60,6 +60,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         31,
         include_str!("schema/031_claims_and_effects_indexes.sql"),
     ),
+    (32, include_str!("schema/032_task_memory.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -859,6 +860,18 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             "claims_active_by_holder",
             "claims_active_by_session",
         ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
+    if version >= 32 {
+        for table in ["shared_tasks", "shared_task_events", "shared_task_receipts"] {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in ["shared_task_feed", "shared_task_visible_history"] {
             if !object_exists(connection, "index", index)? {
                 missing.push(format!("index {index}"));
             }

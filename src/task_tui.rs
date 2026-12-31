@@ -11,6 +11,7 @@ use uuid::Uuid;
 enum View {
     Tasks,
     Task,
+    Share(crate::task_share_tui::SharePanel),
     Preferences(crate::preferences_tui::Preferences),
     Remove {
         preview: Value,
@@ -183,12 +184,25 @@ impl Panel {
                     self.refresh();
                 }
                 KeyCode::Char('a') => self.change_archive(),
+                KeyCode::Char('s')
+                    if self.detail["archived"] != true && self.detail["publication"].is_null() =>
+                {
+                    self.view = View::Share(crate::task_share_tui::SharePanel::open(
+                        &self.binding,
+                        &self.detail,
+                    ));
+                }
                 KeyCode::Char('d') if self.detail["archived"] == true => self.preview_removal(),
                 KeyCode::Char('p') => self.open_preferences(),
                 KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
                 KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
                 _ => {}
             },
+            View::Share(panel) => {
+                if !panel.key(key) {
+                    self.open_selected();
+                }
+            }
             View::Preferences(panel) => {
                 if !panel.key(key) {
                     if self.binding.is_empty() {
@@ -380,6 +394,13 @@ PgUp/PgDn Pages  r Refresh  Esc Exit",
                         "Open"
                     }
                     .to_owned(),
+                    match self.detail["sync_state"].as_str() {
+                        Some("synced") => "Synced · Server confirmed this task",
+                        Some("pending") => "Saved here · Pending sync",
+                        Some("held") => "Held · Check the share status",
+                        _ => "Local only",
+                    }
+                    .to_owned(),
                     format!("Checkout · {}", text(&self.detail["checkout"], "state")),
                 ];
                 lines.push(
@@ -431,11 +452,14 @@ PgUp/PgDn Pages  r Refresh  Esc Exit",
                 }
                 let controls = if self.detail["archived"] == true {
                     "↑/↓ Scroll  a Reopen  d Remove  Esc Tasks"
+                } else if self.detail["publication"].is_null() {
+                    "↑/↓ Scroll  s Share  a Archive  p Preferences  Esc Tasks"
                 } else {
                     "↑/↓ Scroll  a Archive  p Preferences  Esc Tasks"
                 };
                 (lines.join("\n"), controls, self.scroll)
             }
+            View::Share(panel) => panel.body(rows[1].height.saturating_sub(2)),
             View::Preferences(panel) => {
                 let (body, controls) = panel.body(rows[1].height.saturating_sub(2));
                 (body, controls, 0)
@@ -483,6 +507,7 @@ PgUp/PgDn Pages  r Refresh  Esc Exit",
         frame.render_widget(content, rows[1]);
         let notice = match &self.view {
             View::Preferences(panel) => &panel.notice,
+            View::Share(panel) => &panel.notice,
             _ => &self.notice,
         };
         let footer = if notice.is_empty() {
@@ -509,6 +534,9 @@ pub fn run(
         loop {
             if let Some(signal) = terminal::take_signal() {
                 return Ok(terminal::RunOutcome::Signal(signal));
+            }
+            if let View::Share(share) = &mut panel.view {
+                share.poll();
             }
             screen.draw(|frame| panel.draw(frame))?;
             if event::poll(Duration::from_millis(200))?

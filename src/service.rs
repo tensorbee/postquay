@@ -1050,6 +1050,30 @@ fn daemon_loop(
         while index < pending.len() {
             if pending[index].deferred.poll() {
                 let entry = pending.remove(index);
+                let scope_error = match &entry.deferred.kind {
+                    DeferredKind::SharedMemory {
+                        session_id,
+                        binding,
+                        ..
+                    } => sessions
+                        .check(session_id)
+                        .and_then(|_| {
+                            let current =
+                                bindings::binding_context(journal.connection(), &binding.binding)?;
+                            if current.channel_id != binding.channel_id
+                                || current.generation != binding.generation
+                                || current.agent_id != binding.agent_id
+                                || current.desired != "running"
+                                || current.root != binding.root
+                            {
+                                return Err(ErrorBody::stale_generation());
+                            }
+                            Ok(())
+                        })
+                        .err(),
+                    _ => None,
+                };
+                let request_id = entry.deferred.request_id.clone();
                 let envelope = resolve_deferred(
                     entry.deferred,
                     journal,
@@ -1063,7 +1087,8 @@ fn daemon_loop(
                     Some(wake),
                 );
                 if let Some(connection) = entry.connection {
-                    answer(connection, limit_response(envelope));
+                    let visible = scope_error.map_or(envelope, |error| failure(request_id, error));
+                    answer(connection, limit_response(visible));
                 }
                 refresh_being_sent(sync_runtime, pending, &pending_uploads);
             } else if Instant::now() >= pending[index].deadline
@@ -3479,7 +3504,9 @@ fn client_read_timeout(command: &str) -> Duration {
         | "coordination_duty_create"
         | "coordination_override"
         | "coordination_override_preview"
-        | "queue_resubmit" => ipc::DEFERRED_READ_TIMEOUT,
+        | "queue_resubmit"
+        | "memory_shared"
+        | "task_operator_share_confirm" => ipc::DEFERRED_READ_TIMEOUT,
         "legacy_import"
         | "legacy_cutover_plan"
         | "legacy_cutover_activate"
@@ -3735,6 +3762,16 @@ enum DeferredKind {
         row: ProfileRow,
     },
     WebLink,
+    ShareTask {
+        operation_id: String,
+        task_id: String,
+        generation: i64,
+    },
+    SharedMemory {
+        session_id: String,
+        binding: bindings::Context,
+        context: Value,
+    },
     Roster {
         row: ProfileRow,
         channel_id: String,
@@ -7424,10 +7461,12 @@ fn changes_the_server(kind: &DeferredKind) -> bool {
         | DeferredKind::DutyCreate { .. }
         | DeferredKind::CoordinatorOverride { .. }
         | DeferredKind::QueueReconcile { .. }
+        | DeferredKind::ShareTask { .. }
         | DeferredKind::Resubmit { .. } => true,
         DeferredKind::JoinPreview
         | DeferredKind::ChannelList
         | DeferredKind::WebLink
+        | DeferredKind::SharedMemory { .. }
         | DeferredKind::Roster { .. }
         | DeferredKind::Receipt { .. }
         | DeferredKind::Coordination { .. }
@@ -8161,6 +8200,7 @@ fn dispatch_async(
             | "memory_stage"
             | "memory_stop"
             | "memory_capture_status"
+            | "memory_shared"
             | "context"
             | "send"
             | "reply"
@@ -10288,6 +10328,38 @@ fn dispatch_async(
                         )
                     }
                 }
+            })();
+            (command_result(request_id, result), false)
+        }
+        "task_operator_share_destinations" | "task_operator_share_preview" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "binding", "input"],
+                )?;
+                let source =
+                    bindings::binding_context(journal.connection(), field(value, "binding")?)?;
+                let input = value.get("input").ok_or_else(invalid_payload)?;
+                if command == "task_operator_share_destinations" {
+                    reject_fields(input, &[])?;
+                    return crate::task_publication::destinations(journal.connection());
+                }
+                let choice: crate::task_publication::Choice =
+                    serde_json::from_value(input.clone()).map_err(|_| invalid_payload())?;
+                let destination =
+                    bindings::binding_context(journal.connection(), &choice.destination_binding)?;
+                let preview = crate::task_publication::preview(
+                    journal.connection(),
+                    &source,
+                    &destination,
+                    choice,
+                )?;
+                Ok(json!({
+                    "task_id": preview.task_id, "operation_id": preview.operation_id,
+                    "digest": preview.digest, "records": preview.body["records"],
+                    "channel": destination.channel, "profile": destination.profile,
+                    "generation": preview.generation,
+                }))
             })();
             (command_result(request_id, result), false)
         }
@@ -12944,6 +13016,18 @@ fn remote_command(
     wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Option<DispatchResult> {
     match command {
+        "task_operator_share_confirm" => Some(confirm_task_share(
+            value, request_id, journal, profiles, workers,
+        )),
+        "memory_shared" => Some(read_shared_memory(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
         "receipt" if session_token.is_empty() => Some(receipt_operator_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -17966,6 +18050,137 @@ fn web_link_command(
     }
 }
 
+fn confirm_task_share(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "binding", "input"],
+        )?;
+        let input = value.get("input").ok_or_else(invalid_payload)?;
+        reject_fields(input, &["choice", "digest", "confirm"])?;
+        let choice: crate::task_publication::Choice =
+            serde_json::from_value(input.get("choice").cloned().ok_or_else(invalid_payload)?)
+                .map_err(|_| invalid_payload())?;
+        let source = bindings::binding_context(journal.connection(), field(value, "binding")?)?;
+        let destination =
+            bindings::binding_context(journal.connection(), &choice.destination_binding)?;
+        let profile = destination
+            .profile
+            .as_deref()
+            .ok_or_else(ErrorBody::unsupported_remote)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let preview = crate::task_publication::confirm(
+            journal.connection_mut(),
+            &source,
+            &destination,
+            choice,
+            field(input, "digest")?,
+            field(input, "confirm")?,
+        )?;
+        let reply = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::TaskMemory {
+                    channel_id: preview.remote_channel,
+                    agent_id: destination.agent_id,
+                    action: crate::workers::TaskMemoryAction::Publish(preview.body),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::ShareTask {
+                operation_id: preview.operation_id,
+                task_id: preview.task_id,
+                generation: preview.generation,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver: reply,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn read_shared_memory(
+    value: &Value,
+    request_id: &str,
+    journal: &Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "session", "input"],
+        )?;
+        let input = value.get("input").ok_or_else(invalid_payload)?;
+        let (binding, grant) = authorize_session(sessions, session_token, journal, "memory_read")?;
+        let task = optional_text(input, "task_id", 36)?
+            .map(|id| crate::task_memory::id(&id))
+            .transpose()?;
+        let after = input
+            .get("after")
+            .and_then(Value::as_i64)
+            .filter(|n| *n >= 0)
+            .ok_or_else(invalid_payload)?;
+        reject_fields(input, &["task_id", "after"])?;
+        let profile = binding
+            .profile
+            .as_deref()
+            .ok_or_else(ErrorBody::unsupported_remote)?;
+        let channel_id = binding
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_remote)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::TaskMemory {
+                    channel_id,
+                    agent_id: grant.agent_id.clone(),
+                    action: crate::workers::TaskMemoryAction::Read {
+                        task_id: task,
+                        after,
+                    },
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let context = context_with_session(&binding, &grant, journal, profiles);
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::SharedMemory {
+                session_id: grant.session_id,
+                binding,
+                context,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
 fn roster_remote_command(
     value: &Value,
     request_id: &str,
@@ -18703,6 +18918,90 @@ fn resolve_deferred(
                 Ok(_) if ambiguous => failure(request_id, ErrorBody::ambiguous_remote_channel()),
                 Ok(data) => success(request_id, data),
                 Err(error) => failure(request_id, error),
+            }
+        }
+        DeferredKind::ShareTask {
+            operation_id,
+            task_id,
+            generation,
+        } => {
+            let was_superseded = superseded.first() == Some(&true);
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                workers,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+                wake,
+            ) {
+                return failure(request_id, error);
+            }
+            let uncertain = || ErrorBody::uncertain_outcome().with_operation_id(&operation_id);
+            if was_superseded {
+                return failure(request_id, uncertain());
+            }
+            match report.outcome {
+                WorkerOutcome::TaskMemory(value) => {
+                    match crate::task_publication::accept_receipt(
+                        journal.connection(),
+                        &operation_id,
+                        &task_id,
+                        generation,
+                        &value.0,
+                    ) {
+                        Ok(()) => success(request_id, value.0),
+                        Err(error) => failure(request_id, error),
+                    }
+                }
+                WorkerOutcome::Failed(cause) => {
+                    let error = remote_failure_body(&cause, RemoteFailureClass::Command);
+                    let body = if matches!(cause, WorkerFailure::Remote(_)) {
+                        let _ = crate::task_publication::hold(
+                            journal.connection(),
+                            &operation_id,
+                            error.code,
+                        );
+                        error
+                    } else {
+                        uncertain()
+                    };
+                    failure(request_id, body)
+                }
+                _ => failure(request_id, uncertain()),
+            }
+        }
+        DeferredKind::SharedMemory { context, .. } => {
+            let was_superseded = superseded.first() == Some(&true);
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                workers,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+                wake,
+            ) {
+                return failure(request_id, error);
+            }
+            if was_superseded
+                || profiles
+                    .by_id(&profile_id)
+                    .is_none_or(|profile| profile.connection() != "online")
+            {
+                return failure(request_id, ErrorBody::profile_offline());
+            }
+            match report.outcome {
+                WorkerOutcome::TaskMemory(value) => Envelope::success(request_id, context, value.0),
+                WorkerOutcome::Failed(cause) => failure(
+                    request_id,
+                    remote_failure_body(&cause, RemoteFailureClass::Command),
+                ),
+                _ => failure(request_id, invalid_remote_response()),
             }
         }
         DeferredKind::WebLink => {
@@ -21935,7 +22234,8 @@ fn operation_of(kind: &DeferredKind) -> Option<&str> {
         | DeferredKind::LifecycleAction { operation_id, .. }
         | DeferredKind::PurgeApprove { operation_id, .. }
         | DeferredKind::DutyCreate { operation_id, .. }
-        | DeferredKind::CoordinatorOverride { operation_id, .. } => Some(operation_id),
+        | DeferredKind::CoordinatorOverride { operation_id, .. }
+        | DeferredKind::ShareTask { operation_id, .. } => Some(operation_id),
         DeferredKind::Resubmit { source, .. } => Some(&source.operation_id),
         // These have no receipt.
         DeferredKind::Create { .. }
@@ -21947,6 +22247,7 @@ fn operation_of(kind: &DeferredKind) -> Option<&str> {
         | DeferredKind::JoinPreview
         | DeferredKind::ChannelList
         | DeferredKind::WebLink
+        | DeferredKind::SharedMemory { .. }
         | DeferredKind::Roster { .. }
         | DeferredKind::Receipt { .. }
         | DeferredKind::Coordination { .. }

@@ -50,6 +50,7 @@ pub async fn session(
             "kind": context.org.kind.as_str(),
         },
         "expires_at": context.expires_at,
+        "capabilities": [crate::server::shared_tasks::CAPABILITY],
     }))
     .into_response()
 }

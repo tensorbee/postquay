@@ -794,6 +794,11 @@ postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- codex</
 <pre class="cmd" tabindex="0" aria-label="Pause a checkpoint session">postquay session pause-capture SESSION_ID</pre>
 <p>Run pause from an operator terminal using the session ID printed at launch. Pausing clears a waiting summary. Manual save and resume remain available. To enable checkpointing again, launch a new scoped session. If your host skips the hook or the session expires, use explicit save and resume. The tested Linux hook versions are Claude Code 2.1.358 and Codex CLI 0.179.0.</p>
 
+<h4>Share a local task</h4>
+<p>From task details, press <span class="kbd">s</span>, choose an approved remote binding and select the saved updates to include. The preview shows the destination and everything Postquay will send. Type <code>SHARE</code> to confirm. The confirmation records the share locally and the server replies with the same task ID. Select the same channel in the receiving agent's approved workspace to read the resulting task.</p>
+<pre class="cmd" tabindex="0" aria-label="Read a shared task in an approved session">postquay agent memory shared --task TASK_ID --json</pre>
+<p>Use <code>--after ORDER</code> for the next page when the response reports more. A later member sees only task records inside their channel history permissions.</p>
+
 <h4>Private preferences and task removal</h4>
 <p>Use <code>postquay tui preferences</code>, or press <span class="kbd">p</span> in Tasks. Press <span class="kbd">n</span> for a new preference, <span class="kbd">Enter</span> to view and edit, <span class="kbd">p</span> to toggle a pin, or <span class="kbd">d</span> to preview removal. Preferences are separate local-user data. Repository instructions and the active user's direction take precedence over saved text.</p>
 <p>In a task detail, <span class="kbd">a</span> archives an open task or reopens an archived one. A waiting turn checkpoint must be saved or paused before archive. On an archived task, <span class="kbd">d</span> opens a removal preview. Press <span class="kbd">Esc</span> to cancel, or type <code>REMOVE</code> and press <span class="kbd">Enter</span> for the displayed revision. Refresh and preview again if the task changed.</p>
@@ -1000,7 +1005,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
 
 <p>Linux x86-64 is passed by local tests. Linux arm64 and macOS are pending CI or cross-build evidence. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
 
-<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 31 and local journal 25) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
+<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 32 and local journal 26) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
 </section>
 
 </main>

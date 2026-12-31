@@ -809,3 +809,218 @@ fn two_folders_with_one_name_are_two_agents() {
         "{settled}"
     );
 }
+
+#[test]
+fn two_computers_see_the_same_explicit_shared_task() {
+    use serde_json::json;
+    use support::agent::local_operator;
+    use uuid::Uuid;
+
+    if !inside_disposable_keyring("two_computers_see_the_same_explicit_shared_task") {
+        return;
+    }
+    unlock_keyring();
+    let (_server, origin) = start_server();
+    let owner = Computer::new();
+    let peer = Computer::new();
+    text(&owner.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&owner.run(&[
+        "here",
+        "--channel",
+        "shared-memory",
+        "--agent",
+        "builder",
+        "--yes",
+    ]));
+    text(&peer.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    text(&peer.run(&[
+        "here",
+        "--channel",
+        "shared-memory",
+        "--agent",
+        "peer",
+        "--yes",
+    ]));
+
+    let local = private_tempdir();
+    text(&owner.run_in(
+        local.path(),
+        &[
+            "here",
+            "--local",
+            "--channel",
+            "private-work",
+            "--agent",
+            "author",
+            "--yes",
+        ],
+        "",
+    ));
+    let local_agent = |args: &[&str], input: Value| {
+        let mut command = vec!["run", env!("CARGO_BIN_EXE_postquay"), "agent"];
+        command.extend(args);
+        command.push("--json");
+        serde_json::from_str::<Value>(&text(&owner.run_in(
+            local.path(),
+            &command,
+            &input.to_string(),
+        )))
+        .expect("agent reply")["data"]
+            .clone()
+    };
+    let local_context_output = text(&owner.run_in(
+        local.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "context",
+            "--json",
+        ],
+        "",
+    ));
+    let local_context: Value = serde_json::from_str(&local_context_output).expect("local context");
+    let source = local_context["context"]["binding"]
+        .as_str()
+        .expect("source binding");
+    let remote_context: Value = serde_json::from_str(&text(&owner.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "context",
+        "--json",
+    ])))
+    .expect("remote context");
+    let destination = remote_context["context"]["binding"]
+        .as_str()
+        .expect("remote binding");
+    let operator = |command, input| local_operator(owner.home.path(), command, Some(source), input);
+    assert!(
+        operator("task_operator_share_destinations", json!({}))["data"]["destinations"]
+            .as_array()
+            .expect("destinations")
+            .iter()
+            .any(|entry| entry["binding_id"] == destination)
+    );
+    let created = local_agent(
+        &["memory", "create", "--stdin"],
+        json!({
+            "operation_id": Uuid::new_v4().to_string(), "title": "Original brief", "goal": "Only publish selected work",
+        }),
+    );
+    let task = created["task_id"].as_str().expect("task id");
+    let append = |body| {
+        local_agent(
+            &["memory", "append", "--stdin"],
+            json!({
+                "operation_id": Uuid::new_v4().to_string(), "task_id": task, "kind": "decision", "text": body,
+            }),
+        )
+    };
+    let shareable = append("Approved decision for the other device");
+    append("Local draft outside the share");
+    let private = local_operator(
+        owner.home.path(),
+        "personal_preferences_save",
+        None,
+        json!({
+            "name": "Private note", "value": "Private preference outside task memory",
+            "pinned": false, "expected_revision": 0,
+        }),
+    );
+    assert_eq!(private["ok"], true);
+
+    let choice = json!({
+        "operation_id": Uuid::new_v4().to_string(), "task_id": task,
+        "destination_binding": destination, "event_ids": [shareable["event_id"]],
+    });
+    let preview = |choice: &Value| operator("task_operator_share_preview", choice.clone());
+    let confirm = |choice: &Value, preview: &Value| {
+        operator(
+            "task_operator_share_confirm",
+            json!({
+                "choice": choice, "digest": preview["data"]["digest"], "confirm": "SHARE",
+            }),
+        )
+    };
+    let initial = preview(&choice);
+    assert_eq!(initial["ok"], true, "{initial}");
+    assert_eq!(
+        initial["data"]["records"]
+            .as_array()
+            .expect("preview records")
+            .len(),
+        2
+    );
+    let unavailable = peer.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "memory",
+        "shared",
+        "--task",
+        task,
+        "--json",
+    ]);
+    assert_eq!(error_code(&unavailable), "not_found");
+    local_agent(
+        &["memory", "edit-brief", "--stdin"],
+        json!({
+            "operation_id": Uuid::new_v4().to_string(), "task_id": task, "expected_revision": 1,
+            "title": "Confirmed brief", "goal": "Only publish selected work",
+        }),
+    );
+    assert_eq!(confirm(&choice, &initial)["error"]["code"], "stale_preview");
+    let current = preview(&choice);
+    let committed = confirm(&choice, &current);
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_eq!(committed["data"]["task_id"], task);
+    assert_eq!(confirm(&choice, &current)["data"], committed["data"]);
+
+    let remote_on_peer = peer.agent(&["memory", "shared", "--task", task], "");
+    let remote_on_owner = owner.agent(&["memory", "shared", "--task", task], "");
+    assert_eq!(remote_on_owner["events"], remote_on_peer["events"]);
+    let events = remote_on_peer["events"]
+        .as_array()
+        .expect("published versions");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["record"]["title"], "Confirmed brief");
+    assert_eq!(events[1]["record"]["source_agent"], "author");
+    assert_eq!(events[1]["author"]["agent"], "builder");
+    assert_eq!(
+        events[1]["record"]["text"],
+        "Approved decision for the other device"
+    );
+    assert!(!remote_on_peer.to_string().contains("outside the share"));
+    assert!(!remote_on_peer.to_string().contains("outside task memory"));
+
+    let other = private_tempdir();
+    text(&peer.run_in(
+        other.path(),
+        &[
+            "here",
+            "--local",
+            "--channel",
+            "unrelated",
+            "--agent",
+            "local",
+            "--yes",
+        ],
+        "",
+    ));
+    let refused = peer.run_in(
+        other.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "memory",
+            "shared",
+            "--task",
+            task,
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(error_code(&refused), "unsupported");
+}

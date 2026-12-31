@@ -343,10 +343,15 @@ pub fn resume(
     let next_before = (events.len() > PAGE_SIZE).then(|| events[PAGE_SIZE - 1]["sequence"].clone());
     events.truncate(PAGE_SIZE);
     let proposals = recent_proposals(db, channel_id, &task_id)?;
+    let publication = crate::task_publication::state(db, channel_id, &task_id)?;
+    let sync_state = publication
+        .as_ref()
+        .and_then(|value| value["state"].as_str())
+        .unwrap_or("local_only");
     Ok(json!({
         "task_id": task_id, "brief": {"title": title, "goal": goal, "revision": revision},
         "archived": archived, "archive_revision": archive_revision,
-        "events": events, "next_before": next_before, "brief_proposals": proposals, "sync_state": "local_only",
+        "events": events, "next_before": next_before, "brief_proposals": proposals, "sync_state": sync_state, "publication": publication,
     }))
 }
 

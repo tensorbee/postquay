@@ -163,6 +163,12 @@ pub enum WriteRequest {
         input: PublishInput,
         reply: oneshot::Sender<Result<PublishResult, AuthError>>,
     },
+    PublishSharedTask {
+        context: AuthContext,
+        channel_id: String,
+        input: crate::server::shared_tasks::Publish,
+        reply: oneshot::Sender<Result<serde_json::Value, AuthError>>,
+    },
     ReserveUpload {
         context: AuthContext,
         channel_id: String,
@@ -933,6 +939,21 @@ impl Writer {
                                 &input,
                                 clock.now(),
                                 hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PublishSharedTask {
+                            context,
+                            channel_id,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::shared_tasks::publish(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                input,
+                                clock.now(),
                             );
                             let _ = reply.send(result);
                         }
@@ -2054,6 +2075,28 @@ impl WriterClient {
             &self.sender,
             WriteRequest::PublishMessage {
                 context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_publish_shared_task(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        input: crate::server::shared_tasks::Publish,
+    ) -> Result<oneshot::Receiver<Result<serde_json::Value, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PublishSharedTask {
+                context,
+                channel_id,
                 input,
                 reply,
             },

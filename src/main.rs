@@ -60,6 +60,8 @@ mod task_capture;
 mod task_checkout;
 mod task_lifecycle;
 mod task_memory;
+mod task_publication;
+mod task_share_tui;
 mod task_tui;
 mod terminal;
 mod threads;

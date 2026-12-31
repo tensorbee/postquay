@@ -271,3 +271,25 @@ pub fn wait_exit(child: &mut Child) {
 pub fn cleanup(home: &Path) {
     let _ = fs::remove_dir_all(home);
 }
+
+#[cfg(unix)]
+pub fn local_operator(home: &Path, command: &str, binding: Option<&str>, input: Value) -> Value {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    let mut request = serde_json::json!({
+        "version": 1, "request_id": Uuid::new_v4().to_string(), "command": command, "input": input,
+    });
+    if let Some(binding) = binding {
+        request["binding"] = serde_json::json!(binding);
+    }
+    let mut socket = UnixStream::connect(home.join("service.sock")).expect("operator socket");
+    socket
+        .write_all(request.to_string().as_bytes())
+        .expect("request");
+    socket.shutdown(Shutdown::Write).expect("close write side");
+    let mut response = Vec::new();
+    socket.read_to_end(&mut response).expect("response");
+    serde_json::from_slice(&response).expect("operator response envelope")
+}
