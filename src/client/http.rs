@@ -537,6 +537,14 @@ pub trait RemoteApi: Send + Sync {
     fn web_link(&self, _origin: &str, _access_token: &str) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    fn fleet(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn join_preview(
         &self,
         origin: &str,
@@ -1408,6 +1416,15 @@ impl RemoteApi for UreqRemoteApi {
             access_token,
             &json!({}),
         )
+    }
+
+    fn fleet(
+        &self,
+        origin: &str,
+        access_token: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post_page(&format!("{origin}/v1/projects/fleet"), access_token, body)
     }
 
     fn join_preview(

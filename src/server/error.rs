@@ -65,6 +65,8 @@ pub enum AuthError {
     InvalidName,
     /// A channel with that name already exists in the organisation.
     ChannelExists,
+    ProjectExists,
+    RoleHeld,
     /// The agent name is already used in the channel, including retired names.
     AgentNameTaken,
     /// Another pending invitation already reserves that name.
@@ -268,6 +270,8 @@ impl AuthError {
             Self::LastAdmin | Self::LastChannelAdmin => "last_admin",
             Self::InvalidName => "invalid_name",
             Self::ChannelExists => "channel_exists",
+            Self::ProjectExists => "project_exists",
+            Self::RoleHeld => "role_held",
             Self::AgentNameTaken => "agent_name_taken",
             Self::InviteExists => "invite_exists",
             Self::ChannelNotOpen => "channel_not_open",
@@ -392,6 +396,8 @@ impl AuthError {
             | Self::NotOrgMember
             | Self::OrgLimit
             | Self::ChannelFull
+            | Self::ProjectExists
+            | Self::RoleHeld
             | Self::OperationConflict
             | Self::ReviewPassFull
             | Self::StaleGeneration
@@ -497,6 +503,8 @@ impl AuthError {
             Self::InvalidName => {
                 "Channel and agent names must be lowercase names up to 32 characters, starting with a letter."
             }
+            Self::ProjectExists => "A fleet project already uses that name.",
+            Self::RoleHeld => "The role lease belongs to another device.",
             Self::ChannelExists => "A channel with that name already exists in this organisation.",
             Self::AgentNameTaken => "That agent name is already used in this channel.",
             Self::InviteExists => "Another pending invitation already reserves that agent name.",

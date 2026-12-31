@@ -179,7 +179,7 @@ fn ask_yes(question: &str) -> bool {
 }
 
 /// Turn a service reply into its data, or into the error to print.
-fn data(result: Result<Value, service::ServiceError>) -> Result<Value, ExitCode> {
+pub(super) fn data(result: Result<Value, service::ServiceError>) -> Result<Value, ExitCode> {
     let value = result.map_err(service_failure)?;
     if value.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(value.get("data").cloned().unwrap_or(Value::Null))
@@ -216,7 +216,7 @@ fn service_answers() -> bool {
 
 /// Make sure the local service is running, starting it in the background if
 /// needed. A person at a terminal is also offered to start it at every login.
-fn ensure_service(interactive: bool) -> Result<(), ExitCode> {
+pub(super) fn ensure_service(interactive: bool) -> Result<(), ExitCode> {
     if service_answers() {
         return Ok(());
     }
@@ -540,7 +540,7 @@ fn offered_profile() -> Result<Option<String>, ExitCode> {
 /// The named server, or the only connected one. `None` means this computer was
 /// never connected, or its person signed out. One that the server disconnected
 /// is an error: carrying on without it would quietly work only on this computer.
-fn choose_profile(named: Option<String>) -> Result<Option<String>, ExitCode> {
+pub(super) fn choose_profile(named: Option<String>) -> Result<Option<String>, ExitCode> {
     let (mut connected, others): (Vec<_>, Vec<_>) = saved_profiles()?
         .into_iter()
         .filter(|profile| named.as_ref().is_none_or(|name| *name == profile.name))
@@ -634,6 +634,16 @@ struct FolderBinding {
 
 fn binding_for(folder: &Path) -> Result<Option<FolderBinding>, ExitCode> {
     data(service::folder_binding(&folder.to_string_lossy())).map(|found| read_binding(&found))
+}
+
+pub(super) fn current_fleet() -> Result<Option<(String, String)>, ExitCode> {
+    let Some(binding) = binding_for(&current_folder()?)? else {
+        return Ok(None);
+    };
+    Ok(binding.profile.zip(workspace_setup::fleet_project(
+        &binding.folder,
+        &binding.binding_id,
+    )))
 }
 
 fn read_binding(found: &Value) -> Option<FolderBinding> {
@@ -863,6 +873,45 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
             false,
             "Connect this computer to a server first, or pass --local for a workspace on this device.",
         )));
+    }
+
+    if let (Some((project, role)), Some(profile), Some(host)) =
+        (&options.project_role, profile.as_deref(), host)
+    {
+        if options.channel.as_deref() != Some(project) {
+            return Err(failure(ErrorBody::invalid_request()));
+        }
+        let agent = options.agent.as_deref().unwrap_or(role);
+        let attached = data(service::fleet(
+            profile,
+            json!({
+                "action": "attach", "project": project, "agent": agent,
+            }),
+        ))?;
+        let agent = attached["agent"]
+            .as_str()
+            .ok_or_else(|| failure(ErrorBody::invalid_payload()))?;
+        data(service::fleet(
+            profile,
+            workspace_setup::fleet_registration(&folder, host, project, role),
+        ))?;
+        let bound = data(service::set_folder(
+            &folder.to_string_lossy(),
+            project,
+            agent,
+            Some(profile),
+        ))?;
+        data(service::start_folder_channel(project, Some(profile)))?;
+        let binding = bound["binding_id"]
+            .as_str()
+            .ok_or_else(|| failure(ErrorBody::invalid_payload()))?;
+        workspace_setup::install(&folder, host, binding, Some((project, role))).map_err(failure)?;
+        println!(
+            "Ready to work as role {role} in project {project} with {}.",
+            host.name
+        );
+        println!("Launch locally with {}", host.launch());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let (known_channel, known_agent) = current

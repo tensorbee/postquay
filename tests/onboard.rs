@@ -448,6 +448,7 @@ fn a_new_person_needs_one_link_and_two_commands() {
     let place = text(&sam.run_in(&inner, &["run", "pwd"], ""));
     assert!(place.trim().ends_with("/inner"), "{place}");
 
+    text(&sam.run(&["project", "create", "fixture-fleet", "--agent", "web"]));
     let fleet = private_tempdir();
     let fleet_ready = text(&sam.run_in(
         fleet.path(),
@@ -463,7 +464,7 @@ fn a_new_person_needs_one_link_and_two_commands() {
         ],
         "",
     ));
-    assert!(fleet_ready.contains("agent builder in channel fixture-fleet"));
+    assert!(fleet_ready.contains("role builder in project fixture-fleet"));
     let context = text(&sam.run_in(
         fleet.path(),
         &[
@@ -2073,4 +2074,151 @@ exec "$3" agent review show --id "$4" --json"#,
     ]);
     assert!(!withdrawn.status.success(), "{withdrawn:?}");
     assert!(!String::from_utf8_lossy(&withdrawn.stdout).contains("Reviewed revision B."));
+}
+
+#[test]
+fn fleet_projects_isolate_overlapping_roles_and_survive_restarts() {
+    if !inside_disposable_keyring("fleet_projects_isolate_overlapping_roles_and_survive_restarts") {
+        return;
+    }
+    unlock_keyring();
+    let (server, _) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    let origin = server.pin_origin(&config);
+    let admin = Computer::new();
+    let member = Computer::new();
+    text(&admin.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&member.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+
+    let teams = private_tempdir();
+    for (project, branch) in [
+        ("app-fleet", "synthetic-app"),
+        ("infra-fleet", "synthetic-infra"),
+    ] {
+        text(&admin.run(&["project", "create", project, "--agent", "operator"]));
+        assert_eq!(
+            error_code(&member.run(&["fleet", "--project", project, "--json"])),
+            "not_found",
+        );
+        for (role, harness) in [("infra", "codex"), ("build", "claude-code")] {
+            let repo = teams.path().join(format!("{project}-{role}"));
+            fs::create_dir(&repo).unwrap();
+            let git = Command::new("git")
+                .args(["init", "--initial-branch", branch, "--quiet"])
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(git.success());
+            text(&admin.run_in(
+                &repo,
+                &[
+                    "here",
+                    "--project",
+                    project,
+                    "--role",
+                    role,
+                    "--harness",
+                    harness,
+                    "--yes",
+                ],
+                "",
+            ));
+        }
+    }
+
+    let read = |computer: &Computer, cwd: &Path, args: &[&str]| -> Value {
+        serde_json::from_str::<Value>(&text(&computer.run_in(cwd, args, ""))).unwrap()["data"]
+            .clone()
+    };
+    let alpha_repo = teams.path().join("app-fleet-infra");
+    let before = read(&admin, &alpha_repo, &["fleet", "--json"]);
+    let beta = read(
+        &admin,
+        admin.folder.path(),
+        &["fleet", "--project", "infra-fleet", "--json"],
+    );
+    assert_ne!(before["project_id"], beta["project_id"]);
+    assert_eq!(before["roles"].as_array().unwrap().len(), 2);
+    assert_eq!(beta["roles"].as_array().unwrap().len(), 2);
+    for (index, role, harness, program) in [
+        (0, "build", "claude-code", "claude"),
+        (1, "infra", "codex", "codex"),
+    ] {
+        let item = &before["roles"][index];
+        assert_eq!(item["role"], role);
+        assert_eq!(item["harness"], harness);
+        assert_eq!(item["repo"], format!("app-fleet-{role}"));
+        assert_eq!(item["branch"], "synthetic-app");
+        assert_eq!(item["resume_command"], format!("postquay run {program}"));
+        assert!(
+            item["machine_name"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
+        );
+        assert_eq!(beta["roles"][index]["role"], role);
+        assert_eq!(beta["roles"][index]["branch"], "synthetic-infra");
+    }
+
+    let member_id: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    text(&admin.run(&["project", "grant", "app-fleet", &member_id]));
+    assert_eq!(
+        read(
+            &member,
+            member.folder.path(),
+            &["fleet", "--project", "app-fleet", "--json"]
+        )["roles"],
+        before["roles"]
+    );
+    assert_eq!(
+        error_code(&member.run(&[
+            "here",
+            "--project",
+            "infra-fleet",
+            "--role",
+            "infra",
+            "--harness",
+            "codex",
+            "--yes"
+        ])),
+        "not_found"
+    );
+    assert_eq!(
+        error_code(&member.run(&[
+            "here",
+            "--project",
+            "app-fleet",
+            "--role",
+            "infra",
+            "--harness",
+            "codex",
+            "--yes"
+        ])),
+        "role_held"
+    );
+
+    let server = server.restart();
+    text(&admin.run(&["service", "stop"]));
+    let refreshed = read(&admin, &alpha_repo, &["fleet", "--json"]);
+    assert_eq!(refreshed["stale"], false);
+    assert_eq!(refreshed["roles"], before["roles"]);
+
+    let (status, _, _data) = server.stop_keep_directory();
+    assert!(status.is_some_and(|status| status.success()));
+    text(&admin.run(&["service", "stop"]));
+    let cached = read(&admin, &alpha_repo, &["fleet", "--json"]);
+    assert_eq!(cached["stale"], true);
+    assert_eq!(cached["checked_at"], refreshed["checked_at"]);
+    assert_eq!(cached["roles"], refreshed["roles"]);
 }

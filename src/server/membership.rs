@@ -448,6 +448,21 @@ fn insert_channel(
     input: &CreateChannelInput,
     now: SystemTime,
 ) -> Result<ChannelMembershipResult, AuthError> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+    let result = insert_project_channel(&transaction, context, input, None, now)?;
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    Ok(result)
+}
+
+pub(crate) fn insert_project_channel(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+    input: &CreateChannelInput,
+    project_id: Option<&str>,
+    now: SystemTime,
+) -> Result<ChannelMembershipResult, AuthError> {
     validate_create_input(input)?;
     let now_text = rfc3339_utc(now);
     let display_name = input
@@ -455,11 +470,7 @@ fn insert_channel(
         .clone()
         .unwrap_or_else(|| input.name.clone());
     let digest = input.operation_id.as_ref().map(|_| operation_digest(input));
-
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| AuthError::Internal)?;
-    require_active_member(&transaction, context)?;
+    require_active_member(transaction, context)?;
 
     if let (Some(operation_id), Some(digest)) = (&input.operation_id, &digest) {
         let existing: Option<(String, String)> = transaction
@@ -475,10 +486,9 @@ fn insert_channel(
             if stored_digest != *digest {
                 return Err(AuthError::OperationConflict);
             }
-            let channel = load_channel_access(&transaction, &channel_id, &context.account_id)?;
+            let channel = load_channel_access(transaction, &channel_id, &context.account_id)?;
             let (agent_id, agent_name) =
-                membership_agent(&transaction, &channel_id, &context.account_id)?;
-            transaction.commit().map_err(|_| AuthError::Internal)?;
+                membership_agent(transaction, &channel_id, &context.account_id)?;
             return Ok(ChannelMembershipResult {
                 channel,
                 agent_id,
@@ -489,14 +499,20 @@ fn insert_channel(
     }
 
     // Before the limit: a full organisation can still be asked for this one.
-    let exists: bool = transaction
+    let existing: Option<String> = transaction
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM channels WHERE org_id = ?1 AND name = ?2)",
+            "SELECT channel_id FROM channels WHERE org_id = ?1 AND name = ?2",
             params![context.org.org_id, input.name],
             |row| row.get(0),
         )
+        .optional()
         .map_err(|_| AuthError::Internal)?;
-    if exists {
+    if let Some(existing) = existing {
+        crate::server::fleet::require_project_channel_access(
+            transaction,
+            &existing,
+            &context.account_id,
+        )?;
         return Err(AuthError::ChannelExists);
     }
     let channels: i64 = transaction
@@ -515,8 +531,8 @@ fn insert_channel(
         .execute(
             "INSERT INTO channels (
                 channel_id, org_id, head_seq, generation, created_at, name, display_name,
-                visibility, history_policy, created_by, state, operation_id, operation_digest
-             ) VALUES (?1, ?2, 0, 1, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?10)",
+                visibility, history_policy, created_by, state, operation_id, operation_digest, project_id
+             ) VALUES (?1, ?2, 0, 1, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?10, ?11)",
             params![
                 channel_id,
                 context.org.org_id,
@@ -527,7 +543,8 @@ fn insert_channel(
                 input.history_policy.as_str(),
                 context.account_id,
                 input.operation_id,
-                digest
+                digest,
+                project_id
             ],
         )
         .map_err(|error| {
@@ -551,7 +568,7 @@ fn insert_channel(
         .map_err(|_| AuthError::Internal)?;
 
     let agent_id = insert_agent(
-        &transaction,
+        transaction,
         &channel_id,
         &context.account_id,
         &input.agent_name,
@@ -586,7 +603,7 @@ fn insert_channel(
         .map_err(|_| AuthError::Internal)?;
 
     let attribution = attribution(
-        &transaction,
+        transaction,
         context,
         &channel_id,
         Some(&agent_id),
@@ -603,7 +620,7 @@ fn insert_channel(
     })
     .to_string();
     append_in_transaction(
-        &transaction,
+        transaction,
         &channel_id,
         CHANNEL_CREATED,
         &payload,
@@ -611,7 +628,6 @@ fn insert_channel(
         &now_text,
     )
     .map_err(append_error)?;
-    transaction.commit().map_err(|_| AuthError::Internal)?;
 
     Ok(ChannelMembershipResult {
         channel: ChannelAccess {
@@ -685,6 +701,16 @@ pub fn create_invitation(
     if member_state.as_deref() != Some("active") {
         return Err(AuthError::NotOrgMember);
     }
+
+    crate::server::fleet::require_project_channel_access(
+        &transaction,
+        &channel.channel_id,
+        &input.intended_account_id,
+    )
+    .map_err(|error| match error {
+        AuthError::NotFound => AuthError::NotOrgMember,
+        other => other,
+    })?;
 
     if agent_name_taken(&transaction, &channel.channel_id, &input.agent_name)? {
         return Err(AuthError::AgentNameTaken);
@@ -892,6 +918,16 @@ pub fn redeem(
         .map_err(|_| AuthError::Internal)?;
     let target = target.ok_or(AuthError::InviteNotFound)?;
 
+    crate::server::fleet::require_project_channel_access(
+        &transaction,
+        &target.channel_id,
+        &context.account_id,
+    )
+    .map_err(|error| match error {
+        AuthError::NotFound => AuthError::InviteNotFound,
+        other => other,
+    })?;
+
     let presented = invitations::hash_secret(secret);
     if !invitations::hash_matches(&target.secret_hash, &presented) {
         return Err(AuthError::InviteNotFound);
@@ -1087,6 +1123,11 @@ pub fn join_channel(
     require_active_member(&transaction, context)?;
     let channel = resolve_channel(&transaction, &context.org.org_id, channel_id)?
         .ok_or(AuthError::NotFound)?;
+    crate::server::fleet::require_project_channel_access(
+        &transaction,
+        &channel.channel_id,
+        &context.account_id,
+    )?;
     if channel.state != ChannelState::Open || channel.visibility != ChannelVisibility::TeamOpen {
         return Err(AuthError::ChannelNotOpen);
     }

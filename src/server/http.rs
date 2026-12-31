@@ -64,6 +64,7 @@ pub enum Handler {
     Exchange,
     InviteView,
     WebLink,
+    Fleet,
     Refresh,
     Logout,
     Session,
@@ -188,6 +189,12 @@ pub const ROUTES: &[RouteSpec] = &[
         path: "/v1/auth/web-link",
         auth: AuthClass::Tenant,
         handler: Handler::WebLink,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/projects/fleet",
+        auth: AuthClass::Tenant,
+        handler: Handler::Fleet,
     },
     RouteSpec {
         method: Method::POST,
@@ -756,6 +763,7 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::Exchange) => post(exchange),
         (Method::POST, Handler::InviteView) => post(invite_view),
         (Method::POST, Handler::WebLink) => post(web_link),
+        (Method::POST, Handler::Fleet) => post(crate::server::fleet::command),
         (Method::POST, Handler::Refresh) => post(refresh),
         (Method::POST, Handler::Logout) => post(logout),
         (Method::GET, Handler::Session) => get(routes::org::session),
@@ -1489,7 +1497,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 79);
+        assert_eq!(ROUTES.len(), 80);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -1500,6 +1508,7 @@ mod tests {
                 "/v1/session"
                 | "/v1/events"
                 | "/v1/org"
+                | "/v1/projects/fleet"
                 | "/v1/admin/members"
                 | "/v1/admin/members/{account_id}"
                 | "/v1/admin/devices/{device_id}/revoke"

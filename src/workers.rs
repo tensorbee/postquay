@@ -132,6 +132,7 @@ pub enum WorkerRequest {
         channel_id: String,
     },
     WebLink,
+    Fleet(Value),
     RenameAgent {
         channel_id: String,
         agent_id: String,
@@ -736,6 +737,7 @@ pub enum WorkerOutcome {
     Reconciled(ReconcileOutcome),
     Roster(Value),
     WebLink(String),
+    Fleet(Value),
     Renamed(Value),
     Assigned(Value),
     DevicePatched(Value),
@@ -2025,6 +2027,24 @@ fn run_job(
                 Err(failure) => WorkerReport::failed(failure),
             }
         }
+        WorkerRequest::Fleet(body) => match remote_body(cache, identity, store, remote, |token| {
+            remote.fleet(&identity.origin, token, &body)
+        }) {
+            Ok(value) if body["action"] == "attach" => match parse_membership(&value) {
+                Ok(membership) => WorkerReport {
+                    outcome: WorkerOutcome::Joined(membership),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            },
+            Ok(value) => WorkerReport {
+                outcome: WorkerOutcome::Fleet(value),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
         WorkerRequest::WebLink => match remote_body(cache, identity, store, remote, |token| {
             remote.web_link(&identity.origin, token)
         }) {
@@ -3751,14 +3771,18 @@ fn join(
     if response.status != 200 {
         return Err(remote_failure(&response));
     }
+    parse_membership(&response.body)
+}
+
+fn parse_membership(body: &Value) -> Result<RemoteMembership, WorkerFailure> {
     Ok(RemoteMembership {
-        channel_id: body_string(&response.body, "channel_id")?,
-        name: body_string(&response.body, "name")?,
-        agent_id: body_string(&response.body, "agent_id")?,
-        agent_name: body_string(&response.body, "agent")?,
-        generation: body_i64(&response.body, "generation").unwrap_or(1),
-        visible_from_seq: body_i64(&response.body, "visible_from_seq").unwrap_or(1),
-        history_policy: optional_string(&response.body, "history_policy"),
+        channel_id: body_string(body, "channel_id")?,
+        name: body_string(body, "name")?,
+        agent_id: body_string(body, "agent_id")?,
+        agent_name: body_string(body, "agent")?,
+        generation: body_i64(body, "generation").unwrap_or(1),
+        visible_from_seq: body_i64(body, "visible_from_seq").unwrap_or(1),
+        history_policy: optional_string(body, "history_policy"),
     })
 }
 

@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 mod antigravity_acp;
 mod console;
+mod fleet;
 mod onboard;
 mod operator_coordination;
 mod operator_memory;
@@ -429,6 +430,7 @@ enum Route {
     Connect(onboard::ConnectOptions),
     Here(onboard::HereOptions),
     Web(onboard::WebOptions),
+    Fleet(fleet::Options),
     Run {
         program: String,
         args: Vec<String>,
@@ -752,6 +754,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::Connect(options) => onboard::connect(options),
         Route::Here(options) => onboard::here(options),
         Route::Web(options) => onboard::web(options),
+        Route::Fleet(options) => fleet::run(options),
         Route::Run { program, args } => onboard::run_agent(program, args),
         Route::Server(options) => server_admin::server(options),
         Route::ProfileLogout(profile) => profile_logout(profile),
@@ -983,6 +986,8 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "session" => route_session(rest),
         [first, rest @ ..] if first == "connect" => onboard::route_connect(rest),
         [first, rest @ ..] if first == "web" => onboard::route_web(rest),
+        [first, rest @ ..] if first == "fleet" => fleet::route(rest, false),
+        [first, rest @ ..] if first == "project" => fleet::route(rest, true),
         [first, rest @ ..] if first == "here" => onboard::route_here(rest),
         [first] if first == "run" => Route::Failure(ErrorBody::missing_command()),
         [first, program, args @ ..] if first == "run" => Route::Run {
@@ -6089,6 +6094,9 @@ Start here:
   postquay run PROGRAM [ARGS]   Start an agent in this folder, for example
                                 postquay run claude.
   postquay web [--profile NAME] [--print]
+  postquay project create NAME --agent NAME [--profile NAME] [--json]
+  postquay project grant NAME ACCOUNT_ID [--profile NAME] [--json]
+  postquay fleet [--project NAME] [--profile NAME] [--json]
                                 Open your team's web page in the browser; --print
                                 shows the link instead.
 

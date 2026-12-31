@@ -153,24 +153,56 @@ pub(super) fn install(
         let _lock = skills::lock_manifest(&state_dir)?;
         let path = state_dir.join("fleet-binding.json");
         ipc::refuse_reparse(&path, "project role binding").map_err(|_| invalid_config())?;
-        let repo = git(root, &["rev-parse", "--show-toplevel"]);
-        let repo = repo
-            .as_deref()
-            .and_then(|path| Path::new(path).file_name())
-            .and_then(|name| name.to_str());
-        let data = json!({
-            "version": 1, "binding_id": binding_id, "project": project, "role": role,
-            "harness": host.name, "repo": repo, "worktree_path": root,
-            "branch": git(root, &["symbolic-ref", "--short", "-q", "HEAD"]),
-            "head_sha": git(root, &["rev-parse", "--verify", "HEAD"]),
-            "resume_command": host.launch(),
-        });
+        let mut data = fleet_registration(root, host, project, role);
+        let fields = data.as_object_mut().expect("fleet registration object");
+        fields.remove("action");
+        fields.insert("binding_id".into(), json!(binding_id));
+        fields.insert("version".into(), json!(1));
         let text = serde_json::to_vec_pretty(&data).map_err(|_| invalid_config())?;
         if skills::read_target(&path)?.as_deref() != Some(text.as_slice()) {
             skills::atomic_write(&path, &text)?;
         }
     }
     Ok(())
+}
+
+pub(super) fn fleet_registration(root: &Path, host: Harness, project: &str, role: &str) -> Value {
+    let common = git(root, &["rev-parse", "--git-common-dir"]).map(|path| root.join(path));
+    let repository = common
+        .as_deref()
+        .and_then(|path| path.canonicalize().ok())
+        .and_then(|path| {
+            if path.file_name()?.to_str()? == ".git" {
+                path.parent()?.file_name()?.to_str().map(str::to_owned)
+            } else {
+                path.file_name()?.to_str().map(str::to_owned)
+            }
+        })
+        .or_else(|| {
+            root.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "workspace".to_owned());
+    json!({
+        "action": "register", "project": project, "role": role,
+        "harness": host.name, "repo": repository, "worktree_path": root,
+        "branch": git(root, &["symbolic-ref", "--short", "-q", "HEAD"]),
+        "head_sha": git(root, &["rev-parse", "--verify", "HEAD"]),
+        "resume_command": host.launch(),
+    })
+}
+
+pub(super) fn fleet_project(root: &Path, binding_id: &str) -> Option<String> {
+    let file = root.join(".postquay").join("fleet-binding.json");
+    ipc::refuse_reparse(&file, "project role binding").ok()?;
+    if std::fs::symlink_metadata(&file).ok()?.len() > MAX_CONFIG_BYTES {
+        return None;
+    }
+    let payload: Value = serde_json::from_slice(&skills::read_target(&file).ok()??).ok()?;
+    let name = payload["project"].as_str()?;
+    (payload["binding_id"] == binding_id && crate::names::is_valid_short_name(name))
+        .then(|| name.to_owned())
 }
 
 pub(super) fn mcp_executable() -> std::io::Result<PathBuf> {

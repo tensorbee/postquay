@@ -113,6 +113,16 @@ const SERVER_ERRORS: &[(&str, bool, &str)] = &[
     ("invite_not_found", false, "The invitation was not found."),
     ("not_found", false, "The requested resource was not found."),
     (
+        "project_exists",
+        false,
+        "A fleet project already uses that name.",
+    ),
+    (
+        "role_held",
+        false,
+        "The role lease belongs to another device.",
+    ),
+    (
         "invalid_token",
         false,
         "This computer is no longer signed in. Ask for a new link, then run postquay connect LINK.",
@@ -1632,7 +1642,9 @@ pub fn exit_code_for(code: &str) -> u8 {
         | "send_held"
         | "upload_offset_mismatch"
         | "server_regression" => 6,
-        "claim_held"
+        "role_held"
+        | "project_exists"
+        | "claim_held"
         | "lease_superseded"
         | "lease_expired"
         | "effect_uncertain"

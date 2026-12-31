@@ -3195,6 +3195,10 @@ pub fn web_link(profile: &str) -> Result<Value, ServiceError> {
     request_with("web_link", json!({"profile": profile}), false)
 }
 
+pub fn fleet(profile: &str, input: Value) -> Result<Value, ServiceError> {
+    request_with("fleet", json!({"profile": profile, "input": input}), false)
+}
+
 /// Bind a folder to one channel only: any other channel it had is let go.
 /// Without a profile this means the channel that exists only here, even when a
 /// server has one with the same name.
@@ -3838,6 +3842,7 @@ fn client_read_timeout(command: &str) -> Duration {
         | "profile_logout"
         | "roster_remote"
         | "web_link"
+        | "fleet"
         | "agent_rename"
         | "agent_assign"
         | "device_set_label"
@@ -4165,6 +4170,12 @@ enum DeferredKind {
         row: ProfileRow,
     },
     WebLink,
+    Fleet {
+        row: ProfileRow,
+        project: String,
+        view: bool,
+        attach: bool,
+    },
     ShareTask {
         operation_id: String,
         task_id: String,
@@ -8111,6 +8122,7 @@ fn needs_a_remote_slot(
 fn changes_the_server(kind: &DeferredKind) -> bool {
     // Without a default, so that a new kind has to be decided.
     match kind {
+        DeferredKind::Fleet { view, .. } => !view,
         DeferredKind::Review { operation_id, .. } => operation_id.is_some(),
         DeferredKind::SharedTaskManage { action, .. } => {
             matches!(
@@ -14103,6 +14115,7 @@ fn remote_command(
         "agent_assign" => Some(agent_assign_command(
             value, request_id, journal, profiles, workers,
         )),
+        "fleet" => Some(fleet_command(value, request_id, journal, profiles, workers)),
         "web_link" => Some(web_link_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -19393,6 +19406,135 @@ fn agent_assign_command(
     }
 }
 
+fn fleet_command(
+    value: &Value,
+    request_id: &str,
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "profile", "input"],
+        )?;
+        let input = value.get("input").ok_or_else(ErrorBody::invalid_payload)?;
+        let project = field(input, "project")?;
+        if !crate::names::is_valid_short_name(project) {
+            return Err(invalid_name());
+        }
+        let action = field(input, "action")?;
+        if !matches!(action, "view" | "create" | "grant" | "attach" | "register") {
+            return Err(invalid_request());
+        }
+        let row = profile_access(journal, profiles, workers, field(value, "profile")?)?;
+        let receiver = workers
+            .submit(&row.profile_id, WorkerRequest::Fleet(input.clone()))
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            replies: vec![PendingReply {
+                profile_id: row.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+            kind: DeferredKind::Fleet {
+                row,
+                project: project.to_owned(),
+                view: action == "view",
+                attach: action == "attach",
+            },
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Cache only views authorized by the current local sign-in. A stale view
+/// answers a transport failure with the last successful view of this project.
+fn settle_fleet(
+    journal: &mut Journal,
+    row: &ProfileRow,
+    project: &str,
+    view: bool,
+    attach: bool,
+    outcome: WorkerOutcome,
+) -> Result<Value, ErrorBody> {
+    if let WorkerOutcome::Failed(cause) = &outcome
+        && !matches!(cause, WorkerFailure::Unavailable | WorkerFailure::Remote(_))
+    {
+        return Err(remote_failure_body(cause, RemoteFailureClass::Command));
+    }
+    let current = profiles::find_by_id(journal.connection(), &row.profile_id)
+        .map_err(profile_error_body)?
+        .filter(|entry| entry.is_connected() && entry.credential_ref == row.credential_ref)
+        .ok_or_else(ErrorBody::reauth_required)?;
+    let sign_in = current
+        .credential_ref
+        .as_deref()
+        .ok_or_else(ErrorBody::reauth_required)?;
+    let db = journal.connection();
+    match outcome {
+        WorkerOutcome::Joined(membership) if attach && membership.name == project => {
+            complete_join(journal, row, &membership)?;
+            Ok(json!({"channel": membership.name, "agent": membership.agent_name}))
+        }
+        WorkerOutcome::Fleet(mut snapshot)
+            if !attach
+                && snapshot["project"] == project
+                && snapshot["roles"].is_array()
+                && snapshot["project_id"]
+                    .as_str()
+                    .is_some_and(crate::server::is_uuid) =>
+        {
+            let checked = now_text();
+            snapshot["checked_at"] = json!(checked);
+            db.execute(
+                "INSERT INTO fleet_snapshots VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (profile_id, project_name) DO UPDATE SET
+                    sign_in = excluded.sign_in, checked_at = excluded.checked_at, snapshot = excluded.snapshot",
+                rusqlite::params![row.profile_id, sign_in, project, checked, snapshot.to_string()],
+            ).map_err(|_| bindings::journal_error())?;
+            Ok(snapshot)
+        }
+        WorkerOutcome::Failed(WorkerFailure::Unavailable) if view => {
+            let cached: Option<String> = db.query_row(
+                "SELECT snapshot FROM fleet_snapshots WHERE profile_id = ?1 AND sign_in = ?2 AND project_name = ?3",
+                rusqlite::params![row.profile_id, sign_in, project],
+                |record| record.get(0),
+            ).optional().map_err(|_| bindings::journal_error())?;
+            match cached {
+                Some(cached) => {
+                    let mut snapshot: Value =
+                        serde_json::from_str(&cached).map_err(|_| bindings::journal_error())?;
+                    snapshot["stale"] = json!(true);
+                    Ok(snapshot)
+                }
+                None => Err(remote_failure_body(
+                    &WorkerFailure::Unavailable,
+                    RemoteFailureClass::Command,
+                )),
+            }
+        }
+        WorkerOutcome::Failed(cause) => {
+            if matches!(&cause, WorkerFailure::Remote(code) if matches!(code.as_str(), "not_found" | "forbidden"))
+                && view
+            {
+                db.execute(
+                    "DELETE FROM fleet_snapshots WHERE profile_id = ?1 AND project_name = ?2",
+                    rusqlite::params![row.profile_id, project],
+                )
+                .map_err(|_| bindings::journal_error())?;
+            }
+            Err(remote_failure_body(&cause, RemoteFailureClass::Command))
+        }
+        WorkerOutcome::Panicked => Err(ErrorBody::reauth_required()),
+        _ => Err(invalid_remote_response()),
+    }
+}
+
 /// Ask the server for a one-use link to its web app.
 fn web_link_command(
     value: &Value,
@@ -21029,6 +21171,29 @@ fn resolve_deferred(
                 }
             })();
             command_result(request_id, result.map(|()| json!({})))
+        }
+        DeferredKind::Fleet {
+            row,
+            project,
+            view,
+            attach,
+        } => {
+            if superseded[0] || sync_runtime.pending_logout.contains_key(&row.profile_id) {
+                return failure(request_id, ErrorBody::reauth_required());
+            }
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            let result = apply_worker_status_guarded(
+                journal,
+                profiles,
+                workers,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+                wake,
+            )
+            .and_then(|()| settle_fleet(journal, &row, &project, view, attach, report.outcome));
+            command_result(request_id, result)
         }
         DeferredKind::WebLink => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
@@ -24282,6 +24447,7 @@ fn operation_of(kind: &DeferredKind) -> Option<&str> {
         | DeferredKind::JoinPreview
         | DeferredKind::ChannelList
         | DeferredKind::WebLink
+        | DeferredKind::Fleet { .. }
         | DeferredKind::SharedMemory { .. }
         | DeferredKind::Roster { .. }
         | DeferredKind::Receipt { .. }

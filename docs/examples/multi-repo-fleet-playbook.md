@@ -50,12 +50,10 @@ postquay server invite "Operator-Mac2" --config /etc/postquay/server.toml
 ### Target streamlined server setup **[S17–S20 target]**
 
 - **Single container or binary (`F-085`):** `docker compose up -d` (or `postquay serve --init`) with one mounted volume and zero external database.
-- **Create the multi-repo Project (`F-086`):**
+- A connected organisation administrator creates the multi-repo project and chooses their channel agent name (`F-086`). Grant each additional participant access using their account ID from the organisation's member list. Checkouts register their repositories during onboarding.
   ```console
-  postquay project create clinical-imaging \
-    --repos acme-app,acme-infra,acme-validator,acme-proto,acme-docs \
-    --coordinator infra \
-    --deputies int
+  postquay project create clinical-imaging --agent operator
+  postquay project grant clinical-imaging ACCOUNT_ID
   ```
 - **Enable Pre-Send Secret & PHI Guardrails (`F-089`):** Configured at Organisation level and synced to every client so AWS account IDs, ARNs, private keys, tokens, internal IPs and PHI patterns are refused before leaving any workstation.
 - **Enable Outbound GitHub PR/CI Polling (`F-099`, optional — no public IP or Tailscale required):** Supply a read-only fine-grained GitHub token in `server.toml` pointing at the 5 repos. `postquay serve` polls `api.github.com` outbound with `ETag` every 30–60 s and posts PR open / CI green / CI red / PR merged events straight into `#releases`, waking `infra` without a 30-minute watchdog cron.
@@ -96,6 +94,8 @@ cd /work/acme-infra    && postquay here --project clinical-imaging --role build 
 cd /work/acme-docs     && postquay here --project clinical-imaging --role docs      --harness claude-code --yes
 cd /work/acme-val      && postquay here --project clinical-imaging --role validator --harness codex       --yes
 ```
+
+Inside a bound checkout, `postquay fleet --json` selects the current project and profile. From another directory, use `postquay fleet --project clinical-imaging` and add `--profile` when connected to multiple servers. The server records each role's device, harness, repository, branch and local launch command. The workstation reports the last successful view with `stale: true` and its `checked_at` timestamp during a transport outage. A second device needs a handover before it can take a held role.
 
 ---
 

@@ -21,6 +21,7 @@ pub mod db;
 pub mod duties;
 pub mod error;
 pub mod events;
+mod fleet;
 pub mod fs;
 pub mod http;
 pub(crate) mod init;

@@ -38,7 +38,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 32;
+pub const SCHEMA_VERSION: i64 = 33;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -73,6 +73,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (30, include_str!("schema_030.sql")),
     (31, include_str!("schema_031.sql")),
     (32, include_str!("schema_032.sql")),
+    (33, include_str!("schema_033.sql")),
 ];
 
 #[derive(Debug)]
@@ -964,6 +965,14 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             }
         }
     }
+    if version >= 33 {
+        if !object_exists(connection, "table", "fleet_snapshots")? {
+            missing.push("fleet_snapshots");
+        }
+        if !object_exists(connection, "trigger", "fleet_snapshot_sign_in_changed")? {
+            missing.push("fleet_snapshot_sign_in_changed");
+        }
+    }
     if version >= 32 {
         missing.extend(missing_columns(
             connection,
@@ -1276,12 +1285,12 @@ mod tests {
                     .unwrap(),
                 1
             );
-            assert_eq!(table_count(journal.connection()), 45);
+            assert_eq!(table_count(journal.connection()), 46);
         }
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen migrated database");
             assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-            assert_eq!(table_count(journal.connection()), 45);
+            assert_eq!(table_count(journal.connection()), 46);
         }
         cleanup(&path);
     }
@@ -1693,7 +1702,7 @@ mod tests {
         }
         let journal = Journal::open(&path).expect("upgrade");
         assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(table_count(journal.connection()), 45);
+        assert_eq!(table_count(journal.connection()), 46);
         assert_eq!(count(journal.connection(), "profiles"), 0);
         assert!(object_exists(journal.connection(), "table", "profiles").unwrap());
         assert!(object_exists(journal.connection(), "index", "channels_scoped_name").unwrap());
