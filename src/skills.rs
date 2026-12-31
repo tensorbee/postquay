@@ -14,9 +14,9 @@ use crate::ipc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
@@ -26,6 +26,9 @@ const MANIFEST_VERSION: u32 = 1;
 /// The project-local state directory and manifest name.
 const MANIFEST_DIR: &str = ".postquay";
 const MANIFEST_FILE: &str = "skills.json";
+const UPDATE_FILE: &str = "skills-update.json";
+const UPDATE_RECORD_VERSION: u32 = 1;
+const MAX_UPDATE_RECORD: u64 = 2 * 1024 * 1024;
 /// The advisory lock serialising manifest read-modify-write runs.
 const LOCK_FILE: &str = "skills.lock";
 /// A bounded per-file unified diff in `plan`.
@@ -123,6 +126,21 @@ impl Manifest {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct PendingUpdate {
+    version: u32,
+    before: String,
+    manifest: Manifest,
+    files: Vec<UpdateFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct UpdateFile {
+    path: String,
+    before: Option<String>,
+    contents: String,
+}
+
 /// What a manifest path holds.
 enum ManifestState {
     Missing,
@@ -159,6 +177,7 @@ struct FileStatus {
     state: &'static str,
     /// The digest recorded in the manifest, when the file is managed.
     recorded: Option<String>,
+    installed_digest: Option<String>,
     /// The digest of the bundled bytes.
     bundled_digest: String,
     /// A bounded diff of the installed bytes against the bundled bytes.
@@ -485,7 +504,7 @@ fn load_manifest(root: &Path) -> Result<ManifestState, ErrorBody> {
     }
 }
 
-fn save_manifest(root: &Path, manifest: &Manifest) -> Result<(), ErrorBody> {
+fn manifest_bytes(manifest: &Manifest) -> Result<Vec<u8>, ErrorBody> {
     let mut manifest = manifest.clone();
     manifest
         .roots
@@ -494,9 +513,137 @@ fn save_manifest(root: &Path, manifest: &Manifest) -> Result<(), ErrorBody> {
         entry.hosts.sort();
         entry.hosts.dedup();
     }
-    let bytes = serde_json::to_vec_pretty(&manifest).map_err(|_| write_failed())?;
-    let path = manifest_path(root)?;
-    atomic_write(&path, &bytes)
+    serde_json::to_vec_pretty(&manifest).map_err(|_| write_failed())
+}
+
+fn save_manifest(root: &Path, manifest: &Manifest) -> Result<(), ErrorBody> {
+    atomic_write(&manifest_path(root)?, &manifest_bytes(manifest)?)
+}
+
+fn update_path(project: &Path) -> Result<PathBuf, ErrorBody> {
+    safe_path(project, &format!("{MANIFEST_DIR}/{UPDATE_FILE}"))
+}
+
+fn pending_update(project: &Path) -> Result<Option<PendingUpdate>, ErrorBody> {
+    let path = update_path(project)?;
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_UPDATE_RECORD => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err(invalid_project()),
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(|_| write_failed())?
+        .take(MAX_UPDATE_RECORD + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| write_failed())?;
+    if bytes.len() as u64 > MAX_UPDATE_RECORD {
+        return Err(invalid_project());
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| invalid_project())
+}
+
+fn target_digest<'a>(manifest: &'a Manifest, path: &str) -> Option<&'a str> {
+    for (root, _) in ALL_ROOTS {
+        let Some(rest) = path
+            .strip_prefix(*root)
+            .and_then(|rest| rest.strip_prefix('/'))
+        else {
+            continue;
+        };
+        let (skill, file) = rest.split_once('/')?;
+        if SKILLS.contains(&skill) && FILES.contains(&file) {
+            return manifest
+                .entry(root)?
+                .skills
+                .get(skill)?
+                .files
+                .get(file)
+                .map(String::as_str);
+        }
+    }
+    None
+}
+
+fn update_pending() -> ErrorBody {
+    ErrorBody::new(
+        "write_failed",
+        true,
+        "A skill update is incomplete. Check project storage and run postquay skills update to resume it.",
+    )
+}
+
+fn recovery_conflict(path: String) -> ErrorBody {
+    ErrorBody::new(
+        "skill_conflict",
+        false,
+        "A file changed during an interrupted skill update. Review the file and the saved update before retrying.",
+    )
+    .with_details(json!({"paths": [path], "update_record": format!("{MANIFEST_DIR}/{UPDATE_FILE}")}))
+}
+
+fn finish_update(
+    project: &Path,
+    pending: &PendingUpdate,
+    mut write_file: impl FnMut(&Path, &[u8]) -> Result<(), ErrorBody>,
+) -> Result<(), ErrorBody> {
+    if pending.version != UPDATE_RECORD_VERSION
+        || pending.manifest.version != MANIFEST_VERSION
+        || pending.files.is_empty()
+        || pending.files.len() > ALL_ROOTS.len() * SKILLS.len() * FILES.len()
+    {
+        return Err(invalid_project());
+    }
+    let path = update_path(project)?;
+    let state_dir = path.parent().ok_or_else(invalid_project)?;
+    let manifest = load_manifest(project)?;
+    let existing = manifest.entries().ok_or_else(ErrorBody::skill_unmanaged)?;
+    let current = sha256(&manifest_bytes(existing)?);
+    if current != pending.before && current != sha256(&manifest_bytes(&pending.manifest)?) {
+        return Err(recovery_conflict(format!("{MANIFEST_DIR}/{MANIFEST_FILE}")));
+    }
+
+    // Check all targets before changing anything, including targets already
+    // written by the interrupted run. A concurrent user edit stays theirs.
+    let mut paths = BTreeSet::new();
+    let mut writes = Vec::new();
+    for file in &pending.files {
+        let content = file.contents.as_bytes();
+        let wanted = sha256(content);
+        if !paths.insert(&file.path)
+            || target_digest(&pending.manifest, &file.path) != Some(wanted.as_str())
+        {
+            return Err(invalid_project());
+        }
+        let target = safe_path(project, &file.path)?;
+        let actual = read_target(&target)?.as_deref().map(sha256);
+        if actual == file.before {
+            writes.push((target, file));
+        } else if actual.as_deref() != Some(wanted.as_str()) {
+            return Err(recovery_conflict(file.path.clone()));
+        }
+    }
+    for (target, file) in writes {
+        let (relative, _) = file.path.rsplit_once('/').ok_or_else(invalid_project)?;
+        let directory = ensure_dir(project, relative)?;
+        clean_temps(&directory);
+        write_file(&target, file.contents.as_bytes()).map_err(|_| update_pending())?;
+    }
+    for path in paths {
+        let target = safe_path(project, path)?;
+        for directory in target.ancestors().skip(1) {
+            crate::backup::sync_dir(directory).map_err(|_| update_pending())?;
+            if directory == project {
+                break;
+            }
+        }
+    }
+    save_manifest(project, &pending.manifest).map_err(|_| update_pending())?;
+    crate::backup::sync_dir(state_dir).map_err(|_| update_pending())?;
+    fs::remove_file(&path).map_err(|_| update_pending())?;
+    crate::backup::sync_dir(state_dir).map_err(|_| update_pending())
 }
 
 fn remove_manifest(root: &Path) -> Result<(), ErrorBody> {
@@ -600,19 +747,19 @@ fn inspect_root(
             let recorded = skill_entry
                 .and_then(|entry| entry.files.get(*file))
                 .cloned();
-            let state = match (&recorded, &current) {
+            let installed_digest = current.as_deref().map(sha256);
+            let state = match (&recorded, &installed_digest) {
                 (None, None) => "missing",
                 (None, Some(_)) => "unmanaged",
                 (Some(_), None) => "missing",
-                (Some(recorded), Some(bytes)) => {
-                    let digest = sha256(bytes);
-                    if digest == bundled_digest {
+                (Some(recorded), Some(digest)) => {
+                    if *digest == bundled_digest {
                         if *recorded == bundled_digest {
                             "unchanged"
                         } else {
                             "update_available"
                         }
-                    } else if digest == *recorded {
+                    } else if digest == recorded {
                         "update_available"
                     } else {
                         "modified"
@@ -632,6 +779,7 @@ fn inspect_root(
                 abs,
                 state,
                 recorded,
+                installed_digest,
                 bundled_digest,
                 diff,
             });
@@ -961,6 +1109,7 @@ fn update(
     }
 
     let mut manifest = existing.clone();
+    let mut files_to_write = Vec::new();
     let mut updated = Vec::new();
     let mut unchanged = Vec::new();
     let mut unmanaged = Vec::new();
@@ -978,7 +1127,11 @@ fn update(
                 }
                 _ => {
                     if let Some(action) = write_plan(status.state, force) {
-                        write_target(project, status)?;
+                        files_to_write.push(UpdateFile {
+                            path: status.path.clone(),
+                            before: status.installed_digest.clone(),
+                            contents: bundled_content(status.skill, status.file).to_owned(),
+                        });
                         if action == "written" {
                             updated.push(status.path.clone());
                         } else {
@@ -1032,7 +1185,25 @@ fn update(
             "skills": skill_values_with_actions(files, &actions, SKILLS),
         }));
     }
-    save_manifest(project, &manifest)?;
+    if files_to_write.is_empty() {
+        save_manifest(project, &manifest)?;
+    } else {
+        let pending = PendingUpdate {
+            version: UPDATE_RECORD_VERSION,
+            before: sha256(&manifest_bytes(existing)?),
+            manifest,
+            files: files_to_write,
+        };
+        let path = update_path(project)?;
+        let directory = path.parent().ok_or_else(invalid_project)?;
+        let bytes = serde_json::to_vec(&pending).map_err(|_| write_failed())?;
+        if bytes.len() as u64 > MAX_UPDATE_RECORD {
+            return Err(write_failed());
+        }
+        atomic_write(&path, &bytes)?;
+        crate::backup::sync_dir(directory).map_err(|_| write_failed())?;
+        finish_update(project, &pending, atomic_write)?;
+    }
     Ok(json!({
         "project": project.display().to_string(),
         "version": bundle_version(),
@@ -1245,6 +1416,9 @@ pub fn run(
     let selection = selection(host)?;
     let manifest = load_manifest(&project_root)?;
     if action == Action::Plan {
+        if pending_update(&project_root)?.is_some() {
+            return Err(update_pending());
+        }
         return plan(&project_root, &selection, &manifest);
     }
     // A refusal here leaves an untouched project untouched. Once another command
@@ -1256,6 +1430,9 @@ pub fn run(
     }
     let state_dir = ensure_state_dir(&project_root)?;
     let _lock = lock_manifest(&state_dir)?;
+    if let Some(pending) = pending_update(&project_root)? {
+        finish_update(&project_root, &pending, atomic_write)?;
+    }
     let manifest = load_manifest(&project_root)?;
     preflight(&project_root, &selection, &manifest, action, force)?;
     match action {
@@ -1440,6 +1617,138 @@ mod tests {
                 sha256(bundled_content(skill, file).as_bytes())
             );
         }
+    }
+
+    #[test]
+    fn a_partial_skill_update_is_recovered_before_a_later_uninstall() {
+        for external_edit in [false, true] {
+            let project = tempfile::tempdir().expect("synthetic project");
+            let root = project.path().canonicalize().expect("project");
+            let setting = root.to_str();
+            run(Action::Install, Some("codex"), setting, false).unwrap();
+            let previous = load_manifest(&root).unwrap();
+            let previous = previous.entries().unwrap();
+            let mut updated = previous.clone();
+            let mut files = Vec::new();
+            let project_root = ".agents/skills";
+            let skill = "postquay";
+            for file in FILES {
+                let path = format!("{project_root}/{skill}/{file}");
+                let bytes = fs::read(root.join(&path)).unwrap();
+                let contents = format!("synthetic updated {file}\n");
+                updated.roots[0]
+                    .skills
+                    .get_mut(skill)
+                    .unwrap()
+                    .files
+                    .insert((*file).to_owned(), sha256(contents.as_bytes()));
+                files.push(UpdateFile {
+                    path,
+                    before: Some(sha256(&bytes)),
+                    contents,
+                });
+            }
+            let pending = PendingUpdate {
+                version: UPDATE_RECORD_VERSION,
+                before: sha256(&manifest_bytes(previous).unwrap()),
+                manifest: updated,
+                files,
+            };
+            let intent = update_path(&root).unwrap();
+            atomic_write(&intent, &serde_json::to_vec(&pending).unwrap()).unwrap();
+            let second = root.join(&pending.files[1].path);
+            let original_second = fs::read(&second).unwrap();
+            assert!(
+                finish_update(&root, &pending, |path, bytes| {
+                    if path == second {
+                        return Err(write_failed());
+                    }
+                    atomic_write(path, bytes)
+                })
+                .is_err()
+            );
+            assert!(intent.is_file());
+            let first = root.join(&pending.files[0].path);
+            assert_eq!(
+                fs::read(&first).unwrap(),
+                pending.files[0].contents.as_bytes()
+            );
+            assert_eq!(fs::read(&second).unwrap(), original_second);
+            assert_eq!(
+                fs::read(manifest_path(&root).unwrap()).unwrap(),
+                manifest_bytes(previous).unwrap()
+            );
+            assert_eq!(
+                run(Action::Plan, Some("codex"), setting, false)
+                    .unwrap_err()
+                    .code,
+                "write_failed"
+            );
+            if external_edit {
+                fs::write(&second, b"synthetic user edit").unwrap();
+                assert_eq!(
+                    run(Action::Uninstall, Some("codex"), setting, false)
+                        .unwrap_err()
+                        .code,
+                    "skill_conflict"
+                );
+                assert_eq!(fs::read(&second).unwrap(), b"synthetic user edit");
+                assert!(intent.is_file());
+                fs::write(&second, &original_second).unwrap();
+            }
+            run(Action::Uninstall, Some("codex"), setting, false).unwrap();
+            assert!(!intent.exists());
+            assert!(!first.exists());
+            assert!(!second.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_records_its_intent_before_replacing_the_first_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = tempfile::tempdir().expect("synthetic project");
+        let root = folder.path().canonicalize().unwrap();
+        let setting = root.to_str();
+        run(Action::Install, Some("codex"), setting, false).unwrap();
+        let mut older = load_manifest(&root).unwrap().entries().unwrap().clone();
+        let skill_root = root.join(".agents/skills/postquay");
+        for file in FILES {
+            let contents = b"synthetic previous version\n";
+            fs::write(skill_root.join(file), contents).unwrap();
+            older.roots[0]
+                .skills
+                .get_mut("postquay")
+                .unwrap()
+                .files
+                .insert((*file).to_owned(), sha256(contents));
+        }
+        save_manifest(&root, &older).unwrap();
+
+        let locked = skill_root.join("agents");
+        let permissions = locked.metadata().unwrap().permissions();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        let probe = locked.join("probe");
+        if fs::write(&probe, b"").is_ok() {
+            // This fixture requires a process that cannot bypass file permissions.
+            fs::set_permissions(&locked, permissions).unwrap();
+            return;
+        }
+        let first = run(Action::Update, Some("codex"), setting, false);
+        fs::set_permissions(&locked, permissions).unwrap();
+        assert_eq!(first.unwrap_err().code, "write_failed");
+        assert!(update_path(&root).unwrap().is_file());
+        assert_eq!(
+            fs::read(skill_root.join("SKILL.md")).unwrap(),
+            bundled_content("postquay", "SKILL.md").as_bytes(),
+        );
+        run(Action::Update, Some("codex"), setting, false).unwrap();
+        assert!(!update_path(&root).unwrap().exists());
+        assert_eq!(
+            fs::read(locked.join("openai.yaml")).unwrap(),
+            bundled_content("postquay", "agents/openai.yaml").as_bytes(),
+        );
     }
 
     #[test]

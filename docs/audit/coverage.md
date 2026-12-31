@@ -28,3 +28,5 @@ The [Cycle 61 implementer checks](cycles/61/implementer.md) exercise shared task
 The [Cycle 62 implementer checks](cycles/62/implementer.md) cover a nested S13 binding, failed attachment-reset recovery, CLI and terminal invitation confirmation, and the installer’s lock on hosts without standalone flock. The native installer run used synthetic releases on Linux x86-64. Native macOS evidence for the Perl fallback is outstanding.
 
 The [Cycle 63 implementer checks](cycles/63/implementer.md) cover delayed membership decisions, failed cache and spool cleanup, and the networkless reboot test. The reboot test uses two guest boots and checks the saved manual stop and channel states. The Linux walkthrough, Chromium checks and Windows GNU cross-Clippy passed on the Cycle 63 build.
+
+The [Cycle 64 implementer checks](cycles/64/implementer.md) exercise interrupted skill updates and the two bounded performance paths. The skill checks cover both a real write refusal and a concurrent edit in disposable projects. The offline operator guide describes how to finish the interrupted update.

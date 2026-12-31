@@ -577,6 +577,65 @@ fn local_preview_inner(
             .map_err(|_| journal_error())?,
     };
 
+    // The recent-activity rule runs before the local thread and attachment
+    // barriers. If every potentially confirmed time is later than the cutoff,
+    // the result needs only a thread count. Leave same-second timestamps to
+    // the full comparison, which handles fractional seconds.
+    if let Some(cutoff_seconds) = cutoff.get(..19)
+        && parse_utc_nanos(cutoff).is_some()
+    {
+        let possible_candidate: bool = if local_channel == 0 {
+            transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events
+                 WHERE channel_id = ?1 AND kind = 'message_published' AND sequence <= ?2
+                   AND substr(created_at, 1, 19) <= ?3)",
+                params![channel_id, high_water_seq, cutoff_seconds],
+                |row| row.get(0),
+            )
+        } else {
+            transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages
+                 WHERE channel_id = ?1 AND evicted_at IS NULL
+                   AND substr(created_at, 1, 19) <= ?2)",
+                params![channel_id, cutoff_seconds],
+                |row| row.get(0),
+            )
+        }
+        .map_err(|_| journal_error())?;
+        if !possible_candidate {
+            let count: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(DISTINCT thread_id)
+                 FROM messages WHERE channel_id = ?1 AND evicted_at IS NULL",
+                    params![channel_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| journal_error())?;
+            transaction.commit().map_err(|_| journal_error())?;
+            return Ok(RetentionResult {
+                eligible_threads: Vec::new(),
+                counts: RetentionCounts::default(),
+                reasons: REASONS
+                    .iter()
+                    .map(|reason| {
+                        (
+                            *reason,
+                            if *reason == "recent_activity" {
+                                count
+                            } else {
+                                0
+                            },
+                        )
+                    })
+                    .collect(),
+                digest: eligible_digest(&[]),
+                empty: true,
+                cutoff: cutoff.to_owned(),
+                high_water_seq,
+            });
+        }
+    }
+
     // Read the published events once, in sequence order, rather than joining
     // every message to the event payload. The event's created_at is the
     // server-assigned commit time for a remote channel (S8-R5).
@@ -2449,8 +2508,8 @@ mod tests {
 
     #[test]
     fn the_local_adapter_selects_a_resolved_thread_and_counts_one_unique_file() {
-        let journal = crate::journal::Journal::open_in_memory().expect("journal");
-        let connection = journal.connection();
+        let mut journal = crate::journal::Journal::open_in_memory().expect("journal");
+        let connection = journal.connection_mut();
         let profile_id = "11111111-1111-4111-8111-111111111111";
         let channel_id = "22222222-2222-4222-8222-222222222222";
         let agent_a = "33333333-3333-4333-8333-333333333333";
@@ -2571,10 +2630,25 @@ mod tests {
         assert_eq!(result.cutoff, "2030-01-01T00:00:00Z");
         assert_eq!(result.digest.len(), 64);
 
-        let recent =
-            local_preview(connection, channel_id, "2024-01-01T00:00:00Z", false).expect("preview");
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        connection
+            .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Read {
+                    table_name: "events",
+                    column_name: "payload",
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+        let recent = local_preview(connection, channel_id, "2024-01-01T00:00:00Z", false)
+            .expect("preview without reading payloads");
         assert!(recent.empty);
         assert_eq!(reason(&recent, "recent_activity"), 1);
+        assert_eq!(recent.digest, eligible_digest(&[]));
+        assert_eq!(recent.high_water_seq, 3);
+        connection
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
 
         // A queued reply protects its parent thread even though its own message
         // is not committed locally.

@@ -1921,3 +1921,16 @@ The [implementer record](cycles/62/implementer.md) covers LC59B-002, CLI59-004, 
 ## Cycle 63 implementer follow-up on `c8143fd`
 
 The [implementer record](cycles/63/implementer.md) covers LC59-001, LC59B-001 and ARCH63-001. The corrections recheck worker authority before retrying holds, report incomplete file cleanup and keep a failed spool removal eligible for retry, and let the Linux reboot harness fit the current executable in the guest.
+
+## Cycle 64 implementer follow-up on `144e58c`
+
+The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the performance mitigations for ARCH59-001 and ARCH59-002. Mixed-age local retention preparation and eager loading of the startup claim backlog remain open.
+
+### Open findings carried forward
+
+| Finding | Remaining work |
+|---|---|
+| C59-OPS-001 | Older delegated uninstalls can still run without holding the update lock. |
+| CLI59-003 | A PID-directed interrupt to the launcher can fail to reach the agent. |
+| ARCH59-001 | Mixed-age local retention can still materialise channel history on the daemon. |
+| ARCH59-002 | Startup can still materialise the complete lease and effect recovery backlog before serving IPC. |

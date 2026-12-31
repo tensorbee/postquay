@@ -34,7 +34,7 @@ use crate::workers::{
 };
 use rusqlite::OptionalExtension;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -613,8 +613,8 @@ fn run_daemon(
         &mut coordination,
         &wake_supervisor,
         &legacy_runtime,
-        renewals_due,
-        effects_due,
+        renewals_due.into(),
+        effects_due.into(),
     );
     // Take no more calls before the threads are awaited. Who called since the loop
     // ended gets an answer too.
@@ -639,6 +639,9 @@ const MAX_BACKGROUND_REMOTE: usize = 48;
 /// How many of those one profile may use. A server that does not answer must
 /// leave places for the others.
 const MAX_PROFILE_BACKGROUND: usize = 16;
+/// Limit the number of persisted startup claims one daemon turn reads while
+/// a profile has occupied all of its background worker slots.
+const MAX_STARTUP_CLAIM_SCAN: usize = MAX_BACKGROUND_REMOTE;
 
 /// The places left for work of the service itself.
 struct Room {
@@ -746,8 +749,8 @@ fn daemon_loop(
     coordination: &mut snapshot::CoordinationCache,
     wake: &crate::wake::WakeSupervisor,
     legacy: &crate::legacy::LegacyRuntime,
-    mut renewals_due: Vec<crate::claims::LeaseRow>,
-    mut effects_due: Vec<crate::claims::EffectRow>,
+    mut renewals_due: VecDeque<crate::claims::LeaseRow>,
+    mut effects_due: VecDeque<crate::claims::EffectRow>,
 ) -> Result<(), ServiceError> {
     let mut last_heartbeat = Instant::now();
     let mut heartbeats_due: Vec<(String, String, String)> = Vec::new();
@@ -24117,7 +24120,7 @@ fn background_lease_renewals(
     workers: &mut WorkerRegistry,
     sync_runtime: &SyncRuntime,
     pending: &[PendingRemote],
-    due: &mut Vec<crate::claims::LeaseRow>,
+    due: &mut VecDeque<crate::claims::LeaseRow>,
 ) -> Vec<DeferredRemote> {
     if due.is_empty() {
         return Vec::new();
@@ -24127,7 +24130,13 @@ fn background_lease_renewals(
         return Vec::new();
     }
     let mut jobs = Vec::new();
-    for lease in std::mem::take(due) {
+    for _ in 0..due.len().min(MAX_STARTUP_CLAIM_SCAN) {
+        if room.is_full() {
+            break;
+        }
+        let lease = due
+            .pop_front()
+            .expect("item within the original queue length");
         // It may have ended while it waited for a place.
         if !crate::claims::find_lease(journal.connection(), &lease.lease_id)
             .is_ok_and(|now| now.is_some_and(|now| now.state == crate::claims::ACTIVE))
@@ -24140,7 +24149,7 @@ fn background_lease_renewals(
             continue;
         };
         if !room.has(&profile_id) {
-            due.push(lease);
+            due.push_back(lease);
             continue;
         }
         let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
@@ -24274,7 +24283,7 @@ fn background_effect_reports(
     workers: &mut WorkerRegistry,
     sync_runtime: &SyncRuntime,
     pending: &[PendingRemote],
-    due: &mut Vec<crate::claims::EffectRow>,
+    due: &mut VecDeque<crate::claims::EffectRow>,
 ) -> Vec<DeferredRemote> {
     if due.is_empty() {
         return Vec::new();
@@ -24284,7 +24293,13 @@ fn background_effect_reports(
         return Vec::new();
     }
     let mut jobs = Vec::new();
-    for effect in std::mem::take(due) {
+    for _ in 0..due.len().min(MAX_STARTUP_CLAIM_SCAN) {
+        if room.is_full() {
+            break;
+        }
+        let effect = due
+            .pop_front()
+            .expect("item within the original queue length");
         // Somebody may have settled it while it waited for a place.
         if !crate::claims::find_effect(journal.connection(), &effect.effect_id).is_ok_and(|now| {
             now.is_some_and(|now| {
@@ -24306,7 +24321,7 @@ fn background_effect_reports(
             continue;
         };
         if !room.has(&profile_id) {
-            due.push(effect);
+            due.push_back(effect);
             continue;
         }
         let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
@@ -29067,8 +29082,12 @@ mod tests {
             .expect("effect");
         }
         crate::claims::mark_interrupted_uncertain(connection).expect("uncertain");
-        let mut leases = crate::claims::active_leases(connection).expect("leases");
-        let mut effects = crate::claims::uncertain_effects(connection).expect("effects");
+        let mut leases: VecDeque<_> = crate::claims::active_leases(connection)
+            .expect("leases")
+            .into();
+        let mut effects: VecDeque<_> = crate::claims::uncertain_effects(connection)
+            .expect("effects")
+            .into();
         assert_eq!((leases.len(), effects.len()), (count, count));
         let (journal, profiles, sync_runtime) =
             (&harness.journal, &harness.runtime, &harness.sync_runtime);
@@ -29089,6 +29108,82 @@ mod tests {
         let jobs = release_channel_leases(journal, profiles, workers, sync_runtime, &channel_id);
         assert_eq!(jobs.len(), MAX_PROFILE_BACKGROUND);
         harness.workers.stop_all();
+    }
+
+    #[test]
+    fn a_full_profile_limits_each_startup_claim_pass_and_keeps_the_rest() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel, agent) = harness.remote_agent();
+        let db = harness.journal.connection();
+        let profile: String = db
+            .query_row(
+                "SELECT profile_id FROM channels WHERE channel_id = ?1",
+                [&channel],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let pending = waiting(&profile, MAX_PROFILE_BACKGROUND);
+        let count = MAX_STARTUP_CLAIM_SCAN + 2;
+        for n in 0..count {
+            let id = |kind: &str| format!("00000000-0000-4000-8000-{kind}{n:08}");
+            crate::claims::record_grant(
+                db,
+                &id("000a"),
+                &channel,
+                &id("000b"),
+                1,
+                &agent,
+                &id("000c"),
+                &id("000d"),
+                "2099-01-01T00:00:00Z",
+            )
+            .unwrap();
+            crate::claims::record_effect(
+                db,
+                &id("000e"),
+                &id("000a"),
+                &channel,
+                &id("000b"),
+                crate::claims::PHASE_INTENT,
+                "synthetic",
+            )
+            .unwrap();
+        }
+        crate::claims::mark_interrupted_uncertain(db).unwrap();
+        let mut leases: VecDeque<_> = crate::claims::active_leases(db).unwrap().into();
+        let mut effects: VecDeque<_> = crate::claims::uncertain_effects(db).unwrap().into();
+        let deferred_lease = leases[MAX_STARTUP_CLAIM_SCAN].lease_id.clone();
+        let deferred_effect = effects[MAX_STARTUP_CLAIM_SCAN].effect_id.clone();
+        crate::claims::set_state(db, &deferred_lease, crate::claims::RELEASED).unwrap();
+        db.execute(
+            "UPDATE claim_effect_intents SET resolution = 'completed' WHERE effect_id = ?1",
+            [&deferred_effect],
+        )
+        .unwrap();
+        for remaining in [count, count - 1] {
+            let jobs = background_lease_renewals(
+                &harness.journal,
+                &harness.runtime,
+                &mut harness.workers,
+                &harness.sync_runtime,
+                &pending,
+                &mut leases,
+            );
+            let reports = background_effect_reports(
+                &harness.journal,
+                &harness.runtime,
+                &mut harness.workers,
+                &harness.sync_runtime,
+                &pending,
+                &mut effects,
+            );
+            assert!(jobs.is_empty());
+            assert!(reports.is_empty());
+            assert_eq!(leases.len(), remaining);
+            assert_eq!(effects.len(), remaining);
+        }
     }
 
     #[test]
@@ -47709,7 +47804,10 @@ mod tests {
                 .is_none(),
                 "session_background_for must skip pending_logout profile"
             );
-            let mut leases = crate::claims::active_leases(harness.journal.connection()).unwrap();
+            let mut leases: VecDeque<_> =
+                crate::claims::active_leases(harness.journal.connection())
+                    .unwrap()
+                    .into();
             assert!(
                 background_lease_renewals(
                     &harness.journal,
@@ -47735,8 +47833,10 @@ mod tests {
                 .is_empty(),
                 "release_leases_for must skip pending_logout profile"
             );
-            let mut effects =
-                crate::claims::uncertain_effects(harness.journal.connection()).unwrap();
+            let mut effects: VecDeque<_> =
+                crate::claims::uncertain_effects(harness.journal.connection())
+                    .unwrap()
+                    .into();
             assert!(
                 background_effect_reports(
                     &harness.journal,
