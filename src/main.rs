@@ -37,6 +37,7 @@ mod journal;
 mod legacy;
 mod lifecycle;
 #[cfg_attr(not(unix), allow(dead_code))]
+mod memory_mcp;
 mod messages;
 mod model;
 mod names;

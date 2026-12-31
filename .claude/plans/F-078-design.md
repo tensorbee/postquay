@@ -6,7 +6,7 @@ Route typed MCP requests from configured local hosts through the same scoped dae
 
 ## Design
 
-Follow [Host integration](../../docs/hld/18-task-memory-and-reviews.md#host-integration). Inspect local MCP transport, daemon auth and host setup guide on the integration base before implementation.
+Use a local standard-input and standard-output MCP subprocess. Negotiate a supported protocol version and expose only task memory tools. The process obtains its scoped Postquay session by the same transport as the CLI. Each tool routes to the existing daemon operation with that session. Tool arguments carry only task IDs, pagination and bounded update fields. Unknown session, scope and operations fail before any task data is read. Use the host’s project-local configuration and record a connection check and a manual CLI path. [MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and [OpenCode local MCP](https://opencode.ai/docs/mcp-servers/).
 
 ## Tests
 

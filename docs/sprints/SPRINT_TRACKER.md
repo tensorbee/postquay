@@ -80,3 +80,6 @@ Generated from done stories and completion records.
 | F-074 | Authorised task publication and remote event storage | S14 | L | not measured | 2026-12-31 |
 | F-075 | Offline replay, sync state and concurrent edits | S14 | L | not measured | 2026-12-31 |
 | F-076 | Retention, deletion and backup for shared memory | S14 | L | not measured | 2026-12-31 |
+| F-077 | Grok Build, Antigravity, OpenCode, Pi and Oh My Pi adapters | S15 | L | not measured | 2026-12-31 |
+| F-078 | Optional local MCP bridge | S15 | M | not measured | 2026-12-31 |
+| F-079 | Seven-host pilot and operator guide | S15 | L | not measured | 2026-12-31 |

@@ -82,9 +82,9 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-074 | Authorised task publication and remote event storage | S14 | L | done | - | F-070, F-073, F-066 |
 | F-075 | Offline replay, sync state and concurrent edits | S14 | L | done | - | F-074, F-071 |
 | F-076 | Retention, deletion and backup for shared memory | S14 | L | done | - | F-074, F-075, F-047 |
-| F-077 | Grok Build, Antigravity, OpenCode, Pi and Oh My Pi adapters | S15 | L | pending | - | F-072, F-050 |
-| F-078 | Optional local MCP bridge | S15 | M | pending | - | F-072, F-074 |
-| F-079 | Seven-host pilot and operator guide | S15 | L | pending | - | F-073, F-075, F-076, F-077, F-078 |
+| F-077 | Grok Build, Antigravity, OpenCode, Pi and Oh My Pi adapters | S15 | L | done | - | F-072, F-050 |
+| F-078 | Optional local MCP bridge | S15 | M | done | - | F-072, F-074 |
+| F-079 | Seven-host pilot and operator guide | S15 | L | done | - | F-073, F-075, F-076, F-077, F-078 |
 | F-080 | Request a review of a fixed Git revision | S16 | M | pending | - | F-071, F-075 |
 | F-081 | Findings, verdicts and re-review | S16 | L | pending | - | F-080 |
 | F-082 | Review queue and evidence export | S16 | M | pending | - | F-081 |

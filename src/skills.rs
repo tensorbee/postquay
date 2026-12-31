@@ -48,7 +48,9 @@ pub const FILES: &[&str] = &["SKILL.md", "agents/openai.yaml"];
 pub const ALL_ROOTS: &[(&str, &[&str])] = &[
     (".agents/skills", &["antigravity", "codex", "opencode"]),
     (".claude/skills", &["claude-code"]),
+    (".grok/skills", &["grok"]),
     (".omp/skills", &["omp"]),
+    (".pi/skills", &["pi"]),
 ];
 
 /// The four bundled files. `include_str!` keeps the binary self-contained and
@@ -1410,7 +1412,9 @@ mod tests {
         assert_eq!(root_for("antigravity").unwrap(), ".agents/skills");
         assert_eq!(root_for("opencode").unwrap(), ".agents/skills");
         assert_eq!(root_for("claude-code").unwrap(), ".claude/skills");
+        assert_eq!(root_for("grok").unwrap(), ".grok/skills");
         assert_eq!(root_for("omp").unwrap(), ".omp/skills");
+        assert_eq!(root_for("pi").unwrap(), ".pi/skills");
         assert_eq!(root_for("cursor").unwrap_err().code, "unsupported_host");
         assert_eq!(
             hosts_for_root(".agents/skills").unwrap(),
