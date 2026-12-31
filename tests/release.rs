@@ -582,9 +582,9 @@ fn wrong_size_target_version_and_schema_are_refused() {
 
     // A manifest that requires a newer local schema than this build carries.
     let newer = with_field(
-        &with_field(&fixture.manifest, "local_schema_min", json!(28)),
+        &with_field(&fixture.manifest, "local_schema_min", json!(999)),
         "local_schema_max",
-        json!(28),
+        json!(999),
     );
     let (manifest, signature) = sign_manifest(&directory, "newer-schema.json", &newer, &key);
     let output = run_verify(
