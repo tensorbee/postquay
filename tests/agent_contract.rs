@@ -372,6 +372,7 @@ fn context_publishes_the_documented_capability_block() {
             "receipt",
             "wait",
             "attachment",
+            "memory",
         ])
     );
     assert_eq!(context["features"]["attachments"].as_bool(), Some(true));
@@ -379,6 +380,11 @@ fn context_publishes_the_documented_capability_block() {
     assert_eq!(context["features"]["coordination"].as_bool(), Some(false));
     assert_eq!(context["features"]["handovers"].as_bool(), Some(false));
     assert_eq!(context["limits"]["stdin_bytes"].as_u64(), Some(131_072));
+    assert_eq!(
+        context["limits"]["memory_record_bytes"].as_u64(),
+        Some(8192)
+    );
+    assert_eq!(context["limits"]["memory_page_size"].as_u64(), Some(16));
     assert_eq!(context["limits"]["body_bytes"].as_u64(), Some(65_536));
     assert_eq!(context["limits"]["subject_bytes"].as_u64(), Some(512));
     assert_eq!(context["limits"]["inbox_max"].as_u64(), Some(100));

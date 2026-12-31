@@ -2879,10 +2879,22 @@ pub fn folder_binding(path: &str) -> Result<Value, ServiceError> {
     request_with("folder_binding", json!({"path": path}), false)
 }
 
-pub fn session_launch(binding_id: &str, ttl_seconds: u64) -> Result<Value, ServiceError> {
+pub fn session_launch(
+    binding_id: &str,
+    ttl_seconds: u64,
+    capture_task: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = json!({"binding_id": binding_id, "ttl_seconds": ttl_seconds});
+    if let Some(task) = capture_task {
+        fields["capture_task"] = json!(task);
+    }
+    request_with("session_launch", fields, false)
+}
+
+pub fn session_pause_capture(session_id: &str) -> Result<Value, ServiceError> {
     request_with(
-        "session_launch",
-        json!({"binding_id": binding_id, "ttl_seconds": ttl_seconds}),
+        "session_pause_capture",
+        json!({"session_id": session_id}),
         false,
     )
 }
@@ -2899,6 +2911,18 @@ pub fn session_ended(session_id: &str) -> Result<Value, ServiceError> {
 
 pub fn context(session: &str) -> Result<Value, ServiceError> {
     request_with("context", json!({"session": session}), false)
+}
+
+pub fn personal_preferences(command: &str, input: Value) -> Result<Value, ServiceError> {
+    request_with(command, json!({"input": input}), false)
+}
+
+pub fn task_operator(command: &str, binding: &str, input: Value) -> Result<Value, ServiceError> {
+    request_with(command, json!({"binding": binding, "input": input}), false)
+}
+
+pub fn task_memory(command: &str, session: &str, input: Value) -> Result<Value, ServiceError> {
+    request_with(command, json!({"session": session, "input": input}), false)
 }
 
 pub fn send(fields: Value) -> Result<Value, ServiceError> {
@@ -8129,7 +8153,15 @@ fn dispatch_async(
 
     let agent_command = matches!(
         command,
-        "context"
+        "memory_create"
+            | "memory_append"
+            | "memory_resume"
+            | "memory_list"
+            | "memory_edit_brief"
+            | "memory_stage"
+            | "memory_stop"
+            | "memory_capture_status"
+            | "context"
             | "send"
             | "reply"
             | "resolve"
@@ -8508,6 +8540,7 @@ fn dispatch_async(
                         "command",
                         "binding_id",
                         "ttl_seconds",
+                        "capture_task",
                     ],
                 )?;
                 let binding_id = &*standard_id(field(value, "binding_id")?);
@@ -8540,7 +8573,20 @@ fn dispatch_async(
                         )
                     }
                 };
+                let capture_task = value
+                    .get("capture_task")
+                    .map(|task| {
+                        crate::task_memory::require_task(
+                            journal.connection(),
+                            &context.channel_id,
+                            task.as_str().ok_or_else(invalid_payload)?,
+                        )
+                    })
+                    .transpose()?;
                 let (grant, capability) = sessions.create(&context, &identity, ttl_seconds)?;
+                if let Some(task) = capture_task.clone() {
+                    sessions.enable_capture(&grant.session_id, task);
+                }
                 let expires_in_seconds = grant.expires_in_seconds();
                 let expires_at = grant.expires_at_epoch;
                 Ok(json!({
@@ -8557,7 +8603,16 @@ fn dispatch_async(
                     "expires_in_seconds": expires_in_seconds,
                     "expires_at": expires_at,
                     "capability": capability,
+                    "capture_task": capture_task,
                 }))
+            })();
+            (command_result(request_id, result), false)
+        }
+        "session_pause_capture" => {
+            let result = (|| {
+                reject_fields(value, &["version", "request_id", "command", "session_id"])?;
+                let id = standard_id(field(value, "session_id")?);
+                Ok(json!({"paused": sessions.pause_capture(&id)?}))
             })();
             (command_result(request_id, result), false)
         }
@@ -10098,6 +10153,244 @@ fn dispatch_async(
                 }))
             })();
             (command_result(request_id, result), false)
+        }
+        "memory_create"
+        | "memory_append"
+        | "memory_resume"
+        | "memory_list"
+        | "memory_edit_brief"
+        | "memory_stage"
+        | "memory_stop"
+        | "memory_capture_status" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "session", "input"],
+                )?;
+                let action = if matches!(
+                    command,
+                    "memory_resume" | "memory_list" | "memory_capture_status"
+                ) {
+                    "memory_read"
+                } else {
+                    "memory_write"
+                };
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, action)?;
+                let input = value.get("input").cloned().ok_or_else(invalid_payload)?;
+                let data = match command {
+                    "memory_create" => crate::task_memory::create(
+                        journal.connection_mut(),
+                        (&grant).into(),
+                        serde_json::from_value(input).map_err(|_| invalid_payload())?,
+                    ),
+                    "memory_append" => crate::task_memory::append(
+                        journal.connection_mut(),
+                        &grant,
+                        serde_json::from_value(input).map_err(|_| invalid_payload())?,
+                    ),
+                    "memory_stage" => crate::task_capture::Capture::stage(
+                        sessions.capture(&grant.session_id),
+                        journal.connection(),
+                        &grant,
+                        serde_json::from_value(input).map_err(|_| invalid_payload())?,
+                    ),
+                    "memory_stop" => {
+                        if input != json!({}) {
+                            return Err(invalid_payload());
+                        }
+                        crate::task_capture::Capture::stop(
+                            sessions.capture(&grant.session_id),
+                            journal.connection_mut(),
+                            &grant,
+                        )
+                    }
+                    "memory_capture_status" => {
+                        if input != json!({}) {
+                            return Err(invalid_payload());
+                        }
+                        Ok(sessions
+                            .capture(&grant.session_id)
+                            .map_or_else(|| json!({"enabled": false}), |capture| capture.state()))
+                    }
+                    "memory_edit_brief" => crate::task_memory::edit_brief(
+                        journal.connection_mut(),
+                        &grant,
+                        serde_json::from_value(input).map_err(|_| invalid_payload())?,
+                    ),
+                    "memory_list" => {
+                        #[derive(serde::Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct List {
+                            after: Option<String>,
+                        }
+                        let list: List =
+                            serde_json::from_value(input).map_err(|_| invalid_payload())?;
+                        crate::task_memory::list(
+                            journal.connection(),
+                            &grant.channel_id,
+                            list.after.as_deref(),
+                        )
+                    }
+                    _ => {
+                        #[derive(serde::Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Resume {
+                            task_id: String,
+                            before: Option<i64>,
+                        }
+                        let resume: Resume =
+                            serde_json::from_value(input).map_err(|_| invalid_payload())?;
+                        if resume.before.is_some_and(|sequence| sequence <= 0) {
+                            return Err(invalid_payload());
+                        }
+                        crate::task_memory::resume(
+                            journal.connection(),
+                            &grant.channel_id,
+                            &resume.task_id,
+                            resume.before,
+                        )
+                    }
+                }?;
+                Ok((
+                    context_with_session(&context, &grant, journal, profiles),
+                    data,
+                ))
+            })();
+            context_command(request_id, result)
+        }
+        "personal_preferences_list"
+        | "personal_preferences_save"
+        | "personal_preferences_remove" => {
+            let result = (|| {
+                reject_fields(value, &["version", "request_id", "command", "input"])?;
+                let input = value.get("input").ok_or_else(invalid_payload)?;
+                match command {
+                    "personal_preferences_list" => {
+                        reject_fields(input, &[])?;
+                        crate::personal_preferences::list(journal.connection())
+                    }
+                    "personal_preferences_save" => crate::personal_preferences::save(
+                        journal.connection_mut(),
+                        serde_json::from_value(input.clone()).map_err(|_| invalid_payload())?,
+                    ),
+                    _ => {
+                        reject_fields(input, &["preference_id", "revision"])?;
+                        let preference = field(input, "preference_id")?;
+                        let revision = input
+                            .get("revision")
+                            .and_then(Value::as_i64)
+                            .ok_or_else(invalid_payload)?;
+                        crate::personal_preferences::remove(
+                            journal.connection(),
+                            preference,
+                            revision,
+                        )
+                    }
+                }
+            })();
+            (command_result(request_id, result), false)
+        }
+        "task_operator_list"
+        | "task_operator_open"
+        | "task_operator_create"
+        | "task_operator_archive"
+        | "task_operator_remove_preview"
+        | "task_operator_remove" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "binding", "input"],
+                )?;
+                let binding = field(value, "binding")?;
+                let context = bindings::binding_context(journal.connection(), binding)?;
+                let input = value.get("input").cloned().ok_or_else(invalid_payload)?;
+                let data = match command {
+                    "task_operator_list" => {
+                        reject_fields(&input, &["after"])?;
+                        let after = optional_text(&input, "after", 36)?;
+                        crate::task_memory::list(
+                            journal.connection(),
+                            &context.channel_id,
+                            after.as_deref(),
+                        )
+                    }
+                    "task_operator_open" => {
+                        reject_fields(&input, &["task_id"])?;
+                        let task = field(&input, "task_id")?;
+                        crate::task_memory::resume(
+                            journal.connection(),
+                            &context.channel_id,
+                            task,
+                            None,
+                        )
+                    }
+                    "task_operator_archive" => {
+                        reject_fields(&input, &["task_id", "archive_revision", "archived"])?;
+                        let task = crate::task_memory::id(field(&input, "task_id")?)?;
+                        let revision = input
+                            .get("archive_revision")
+                            .and_then(Value::as_i64)
+                            .ok_or_else(invalid_payload)?;
+                        let archived = input
+                            .get("archived")
+                            .and_then(Value::as_bool)
+                            .ok_or_else(invalid_payload)?;
+                        if archived && sessions.has_pending_capture(&context.channel_id, &task) {
+                            return Err(ErrorBody::new(
+                                "pending_work",
+                                false,
+                                "Save or pause the staged checkpoint before archiving this task.",
+                            ));
+                        }
+                        crate::task_lifecycle::set_archived(
+                            journal.connection_mut(),
+                            &context.channel_id,
+                            &task,
+                            revision,
+                            archived,
+                        )
+                    }
+                    "task_operator_remove_preview" => {
+                        reject_fields(&input, &["task_id"])?;
+                        crate::task_lifecycle::preview_removal(
+                            journal.connection(),
+                            &context.channel_id,
+                            field(&input, "task_id")?,
+                        )
+                    }
+                    "task_operator_remove" => {
+                        reject_fields(&input, &["task_id", "archive_revision", "confirmation"])?;
+                        let revision = input
+                            .get("archive_revision")
+                            .and_then(Value::as_i64)
+                            .ok_or_else(invalid_payload)?;
+                        crate::task_lifecycle::remove(
+                            journal.connection_mut(),
+                            &context.channel_id,
+                            field(&input, "task_id")?,
+                            revision,
+                            field(&input, "confirmation")?,
+                        )
+                    }
+                    _ => {
+                        let actor = crate::task_memory::Actor {
+                            channel_id: &context.channel_id,
+                            agent_id: "operator",
+                            name: "Local operator",
+                            session_id: "operator",
+                            binding_id: &context.binding,
+                        };
+                        crate::task_memory::create(
+                            journal.connection_mut(),
+                            actor,
+                            serde_json::from_value(input).map_err(|_| invalid_payload())?,
+                        )
+                    }
+                }?;
+                Ok((context.to_json(), data))
+            })();
+            context_command(request_id, result)
         }
         "context" => {
             let result = (|| {

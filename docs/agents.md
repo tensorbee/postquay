@@ -215,3 +215,52 @@ Other tools can use the [plain prompts](../prompts/README.md). A later stdio MCP
 Default to a local notification and durable inbox. During an active task an agent can use a bounded wait and recheck the inbox. During idle time the daemon may signal an explicitly configured, supported host automation. Track received, notified, wake requested, session started, claimed and handled independently. Require a successful end-to-end test before showing automatic handling as enabled: a host stays `local_notification` until an operator records a real wake-to-session chain, and an unsupported host label records `unsupported` (F-052 pilot runbook). Use one wake request per binding with coalescing, rate limits, a maximum runtime, a stop switch and a failure log. Never launch arbitrary command text from a message. A sleeping computer or closed chat can delay action indefinitely.
 
 F-051 implements the policy. A binding without wake settings keeps the local-notification default: the addressed item is committed and ingested, `notified_at` is recorded in a content-free row and the terminal shows it; nothing is launched. Host wake is opt-in per binding and per supported host label (`codex`, `claude-code`, `antigravity`, `opencode`, `omp`). The daemon writes six independent stages per addressed item and binding — `received`, `notified`, `wake_requested`, `session_started`, `claimed` and `handled` — from their own sources: `received` and `notified` at ingest, `wake_requested` when the supervisor accepts one launch, `session_started` only when a real approved session whose grant was issued at or after the record's `wake_requested_at` authenticates, so a session already running before the wake never marks or verifies a later wake, and it verifies the binding only when that session authenticates within `max_runtime_seconds` of the request while the launched child is running or has just exited, so a session issued after the wake but outside the window marks the stage without verifying; `claimed` from a successful claim, which verifies only a `launched` wake claimed inside the same window by a session issued after the request; and `handled` from a committed local reply or a committed remote reply. A manual session outside that window never verifies a wake. Until the agent of a wake has begun, items inside the coalescing window are recorded `coalesced` without a launch: the agent finds them in its inbox. An item that comes later requests another launch, which starts once the one before it has ended, so two woken agents never work in one folder at the same time, whichever channels woke them. The service does not see a tool that a person started in the folder by hand: such a tool gets its messages from its own inbox, and a wake starts another one beside it. Leave the wake off for a folder where you work with an agent yourself. The defaults are a 60 s coalescing window, 6 launches per rolling hour and a 300 s maximum runtime; each is configurable within bounds (coalescing 10–3600 s, rate limit 1–60 per hour, runtime 5–3600 s). A launch is the operator's fixed program and fixed arguments, started with `std::process::Command` and no shell, null standard streams, the binding's canonical root as the working directory, the daemon's environment unchanged and never a message-derived argument or value. The child is asked to end (`SIGTERM`) and two seconds later killed with its process group on Unix (or its job object or process on Windows) at the runtime bound and on service shutdown. This includes programs that a launcher left behind when it ended. A launch that ends with an error before its agent read anything is `failed` with `launch_failed`, and counts towards the hourly limit. Failure classes are content-free: `launch_failed`, `timeout`, `unsupported_host`, `rate_limited`, `binding_disabled`, `channel_stopped`, `session_revoked`, `membership_revoked`, `grant_revoked` and `profile_logged_out`. The newest 500 records per binding and 30 days are retained. Enabling or configuring wake is operator-only, refused inside an approved agent session with `operator_forbidden`, and shows the fixed program, arguments and working directory before confirmation. A session that ends with its program cancels nothing. Stopping a channel, revoking a session, grant or membership, logging a profile out, detaching or disabling a binding and a failed tombstone probe cancel pending wakes with their reason and stop an in-flight launcher. `wake status` and the terminal view show counts, bounds, pending work, verification and the bounded failure log, never a body, subject, path or token. A host that is asleep or a closed chat can delay action indefinitely; wake is a best-effort nudge, never a delivery guarantee, and OS desktop notifications remain deferred.
+
+## Local task memory
+
+In an approved session for a bound project, use `postquay agent memory create --stdin --json` to save a brief. Pass an `operation_id` UUID, a `title` and a `goal` as a JSON object. Keep the returned `task_id` to resume the same work. To save a decision, use `postquay agent memory append --stdin --json` with a fresh `operation_id`, the `task_id`, a `kind` of `decision`, `progress`, `blocker` or `check`, and `text`. Reuse the original operation ID and input when a write acknowledgement is lost.
+
+Run `postquay agent memory resume --task ID --json` to read the brief and up to 16 events, newest first. Pass the returned `next_before` as `--before SEQUENCE` for the previous page. The writer records the agent, session and binding. Keep the title and goal together within 8 KiB of UTF-8 and keep each update within 8 KiB. Memory stays in the local journal and works with no Postquay profile or server. Save useful progress as it happens so another approved session can read it after a restart.
+
+Local journal schema 23 adds the task and event tables. Back up the local journal before upgrading. A release that only reads schema 22 needs its pre-upgrade snapshot, which cannot contain task records saved after that upgrade.
+
+From a bound folder, `postquay tui tasks` opens the local task list. Press `n` to create a task, use the arrow keys to select a task and press Enter to resume. The agent equivalent is `postquay agent memory list --json` followed by resume with the selected ID.
+
+Updates may include `base_commit`, `checkout_dirty` and a list of repository-relative `references`. Resume reports the current checkout and compares its state with the saved records for that binding. A check is a saved claim, and a moved or dirty checkout or an unavailable reference means the check needs to run again. To edit the brief, use `postquay agent memory edit-brief --stdin --json` with `operation_id`, `task_id`, `expected_revision`, `title` and `goal`. A stale edit returns its proposal ID and preserves the proposed text beside the current brief. To reconcile it, read both versions, then explicitly submit the chosen text against the current revision.
+
+### Optional turn checkpoints in Claude Code and Codex
+
+First create or choose a task with `postquay tui tasks`. Copy the task ID and use the approved binding for this workspace. Manual save and resume work with a normal `postquay run` launch. Turn checkpoints require an explicit opt-in at launch:
+
+```console
+postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- claude
+postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- codex
+```
+
+Add this `Stop` group to your project-local `.claude/settings.local.json` or trusted `.codex/hooks.json`. Keep any existing hook groups. In Codex, review and trust the exact command in `/hooks`. Ensure the hook can find the provisioned `postquay` on its PATH.
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "postquay agent memory capture-stop --stdin",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+To prepare a checkpoint, send a short progress summary through `postquay agent memory stage --stdin --json` using the same fields as a progress append and the task selected at launch. `postquay agent memory capture-status --json` reports the selected task, whether a summary is waiting and the latest committed checkpoint in this launch. The Stop hook saves the staged summary after a normally completed turn. Postquay takes the summary from the stage call and discards the host event data. Keep decisions and time-sensitive progress durable with `memory append` as they happen. A crash before Stop can lose the staged summary.
+
+Pause from an operator shell with `postquay session pause-capture SESSION_ID` using the session ID printed at launch. Pausing clears the waiting summary. Manual append and resume remain available in the same session. Start a new approved launch to turn capture back on. If a host skips the hook or loses its inherited session, check the capture status and save progress explicitly.
+
+Linux test coverage at these hook boundaries is Claude Code 2.1.358 and Codex CLI 0.179.0, using synthetic providers on loopback. Verify the hook with a short summary after any host upgrade. [Claude Code Stop](https://code.claude.com/docs/en/hooks#stop) · [Codex Stop and hook trust](https://learn.chatgpt.com/docs/hooks#stop).
+
+Open `postquay tui preferences` from an operator terminal to inspect or change preferences for the local user. Agent task resume and diagnostic bundles carry no preferences. Archived tasks are readable. In Tasks, archive before previewing removal and type `REMOVE` only for the displayed revision. A task removed from the live journal can still be present in a snapshot taken earlier. Follow the [local recovery walkthrough](guide/operator-reference.html#local-task-memory).

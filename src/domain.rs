@@ -45,6 +45,7 @@ pub const AGENT_OPERATIONS: &[&str] = &[
     "resolve",
     "receipt",
     "wait",
+    "memory",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1541,6 +1542,8 @@ pub fn exit_code_for(code: &str) -> u8 {
         | "attachment_not_found"
         | "channel_purged"
         | "content_unavailable"
+        | "task_removed"
+        | "task_operation_removed"
         | "account_not_found"
         | "member_ambiguous"
         | "not_found" => 3,

@@ -27,7 +27,9 @@
 //! records (F-055); schema 19 adds the cutover state machine and its
 //! content-free quarantine (F-056); schema 20 indexes the event that published
 //! each message (PQ-021); schema 21 tracks the draining of a stopped channel;
-//! schema 22 indexes the leases and effects that are still open.
+//! schema 22 indexes open leases and effects; schema 23 records local task memory;
+//! schema 24 adds task checkout references and brief proposals.
+//! Schema 25 adds local task archive and removal state and personal preferences.
 //! Unknown future versions, nonempty unversioned databases and incomplete
 //! journals are refused before any migration runs. Each migration is one
 //! transaction, so a failure leaves the previous version intact.
@@ -36,7 +38,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 25;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -61,6 +63,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (20, include_str!("schema_020.sql")),
     (21, include_str!("schema_021.sql")),
     (22, include_str!("schema_022.sql")),
+    (23, include_str!("schema_023.sql")),
+    (24, include_str!("schema_024.sql")),
+    (25, include_str!("schema_025.sql")),
 ];
 
 #[derive(Debug)]
@@ -851,6 +856,45 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             }
         }
     }
+    if version >= 23 {
+        for table in ["tasks", "task_events"] {
+            if !object_exists(connection, "table", table)? {
+                missing.push(table);
+            }
+        }
+        if !object_exists(connection, "index", "task_events_by_task")? {
+            missing.push("task_events_by_task");
+        }
+    }
+    if version >= 24 {
+        missing.extend(missing_columns(
+            connection,
+            "task_events",
+            &["base_commit", "checkout_dirty", "path_references"],
+        )?);
+        if !object_exists(connection, "table", "task_brief_edits")? {
+            missing.push("task_brief_edits");
+        }
+        if !object_exists(connection, "index", "task_brief_edits_by_task")? {
+            missing.push("task_brief_edits_by_task");
+        }
+    }
+    if version >= 25 {
+        missing.extend(missing_columns(
+            connection,
+            "tasks",
+            &["archive_revision", "archived"],
+        )?);
+        for table in [
+            "task_removals",
+            "removed_task_operations",
+            "personal_preferences",
+        ] {
+            if !object_exists(connection, "table", table)? {
+                missing.push(table);
+            }
+        }
+    }
     if !missing.is_empty() {
         return Err(JournalError::IncompleteSchema { missing });
     }
@@ -1116,12 +1160,12 @@ mod tests {
                     .unwrap(),
                 1
             );
-            assert_eq!(table_count(journal.connection()), 28);
+            assert_eq!(table_count(journal.connection()), 34);
         }
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen migrated database");
             assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-            assert_eq!(table_count(journal.connection()), 28);
+            assert_eq!(table_count(journal.connection()), 34);
         }
         cleanup(&path);
     }
@@ -1533,7 +1577,7 @@ mod tests {
         }
         let journal = Journal::open(&path).expect("upgrade");
         assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(table_count(journal.connection()), 28);
+        assert_eq!(table_count(journal.connection()), 34);
         assert_eq!(count(journal.connection(), "profiles"), 0);
         assert!(object_exists(journal.connection(), "table", "profiles").unwrap());
         assert!(object_exists(journal.connection(), "index", "channels_scoped_name").unwrap());
@@ -1680,19 +1724,19 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_twenty_three_journal() {
+    fn refuses_a_version_twenty_six_journal() {
         let path = temp_path();
         {
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 23).unwrap();
+            connection.pragma_update(None, "user_version", 26).unwrap();
         }
         let error = match Journal::open(&path) {
-            Ok(_) => panic!("schema 23 must be refused"),
+            Ok(_) => panic!("schema 26 must be refused"),
             Err(error) => error,
         };
         match error {
             JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 23);
+                assert_eq!(found, 26);
                 assert_eq!(supported, SCHEMA_VERSION);
             }
             other => panic!("unexpected error: {other}"),

@@ -130,6 +130,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         actions: &["transition"],
         remote_only: true,
     },
+    CommandSpec {
+        name: "memory",
+        actions: &["memory_read", "memory_write"],
+        remote_only: false,
+    },
 ];
 
 /// A channel is remote when the binding resolves a profile and a server
@@ -162,6 +167,7 @@ pub fn features(context: &Context, grant: &Grant) -> Value {
             && grant.allows("release"),
         "coordination": remote && grant.allows("coordination"),
         "handovers": remote && grant.allows("transition"),
+        "task_capture": grant.allows("memory_read") && grant.allows("memory_write"),
         // F-051: the real per-binding wake state is filled in by the service;
         // the static default is the local-notification mode.
         "wake": {"enabled": false, "verified": false, "host": Value::Null, "mode": "local"},
@@ -183,6 +189,8 @@ pub fn limits() -> Value {
         "attachment_bytes": ATTACHMENT_BYTES,
         "message_bytes": MESSAGE_BYTES,
         "wait_max_seconds": WAIT_MAX_SECONDS,
+        "memory_record_bytes": crate::task_memory::MAX_BYTES,
+        "memory_page_size": crate::task_memory::PAGE_SIZE,
     })
 }
 
@@ -377,6 +385,7 @@ mod tests {
                 "receipt",
                 "wait",
                 "attachment",
+                "memory",
             ]
         );
         let features = features(&context, &grant);

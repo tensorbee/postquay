@@ -318,6 +318,9 @@ struct TerminalFlags {
 enum Route {
     Demo(TerminalFlags),
     Tui(TerminalFlags),
+    TaskTui {
+        preferences: bool,
+    },
     Help,
     AgentContext,
     AgentSend(Vec<String>),
@@ -337,6 +340,11 @@ enum Route {
         cursor: Option<String>,
     },
     AgentReceipt(String),
+    AgentMemoryWrite(&'static str),
+    AgentMemoryResume(String, Option<i64>),
+    AgentMemoryList(Option<String>),
+    AgentMemoryStop,
+    AgentMemoryCaptureStatus,
     AgentAttachment(String, i64),
     AgentClaim(String, bool),
     AgentRenew(String, bool),
@@ -406,10 +414,12 @@ enum Route {
     SessionLaunch {
         binding: String,
         ttl_seconds: u64,
+        capture_task: Option<String>,
         program: String,
         args: Vec<String>,
     },
     SessionRevoke(String),
+    SessionPauseCapture(String),
     Connect(onboard::ConnectOptions),
     Here(onboard::HereOptions),
     Web(onboard::WebOptions),
@@ -498,6 +508,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
     match route(&args, inherited.is_some()) {
         Route::Demo(flags) => demo(flags),
         Route::Tui(flags) => tui(flags),
+        Route::TaskTui { preferences } => task_tui(preferences),
         Route::Help => {
             print!("{}{}", banner(), help());
             ExitCode::SUCCESS
@@ -519,6 +530,65 @@ pub fn run(args: Vec<String>) -> ExitCode {
             agent_thread(session.as_deref(), &thread_id, cursor.as_deref())
         }
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
+        Route::AgentMemoryWrite(command) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            match stdin_payload() {
+                Ok(input) => service_result(service::task_memory(command, session, input)),
+                Err(error) => failure(error),
+            }
+        }
+        Route::AgentMemoryStop => agent_memory_stop(session.as_deref()),
+        Route::AgentMemoryCaptureStatus => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            service_result(service::task_memory(
+                "memory_capture_status",
+                session,
+                serde_json::json!({}),
+            ))
+        }
+        Route::AgentMemoryList(after) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            service_result(service::task_memory(
+                "memory_list",
+                session,
+                serde_json::json!({"after": after}),
+            ))
+        }
+        Route::AgentMemoryResume(task_id, before) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            let result = service::task_memory(
+                "memory_resume",
+                session,
+                serde_json::json!({"task_id": task_id, "before": before}),
+            )
+            .map(|mut envelope| {
+                if let Some(root) = envelope
+                    .pointer("/context/root")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let root = std::path::PathBuf::from(root);
+                    let binding = envelope
+                        .pointer("/context/binding")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    crate::task_checkout::annotate(
+                        &root,
+                        binding.as_deref(),
+                        &mut envelope["data"],
+                    );
+                }
+                envelope
+            });
+            service_result(result)
+        }
         Route::AgentAttachment(message_id, file_id) => {
             agent_attachment(session.as_deref(), &message_id, file_id)
         }
@@ -608,9 +678,21 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::SessionLaunch {
             binding,
             ttl_seconds,
+            capture_task,
             program,
             args,
-        } => session_launch(binding, ttl_seconds, program, args, true, None),
+        } => session_launch(
+            binding,
+            ttl_seconds,
+            program,
+            args,
+            true,
+            None,
+            capture_task.as_deref(),
+        ),
+        Route::SessionPauseCapture(session_id) => {
+            service_result(service::session_pause_capture(&session_id))
+        }
         Route::SessionRevoke(session_id) => session_revoke(&session_id),
         Route::Connect(options) => onboard::connect(options),
         Route::Here(options) => onboard::here(options),
@@ -802,6 +884,12 @@ fn route(args: &[String], has_session: bool) -> Route {
             Route::CommandHelp(asked_for_help(args).unwrap_or_default())
         }
         [first, rest @ ..] if first == "demo" => route_terminal(rest, false),
+        [first, second] if first == "tui" && second == "tasks" => {
+            Route::TaskTui { preferences: false }
+        }
+        [first, second] if first == "tui" && second == "preferences" => {
+            Route::TaskTui { preferences: true }
+        }
         [first, rest @ ..] if first == "tui" => route_terminal(rest, true),
         // Names and owners are the operator's to change, not an agent's.
         [first, verb, ..]
@@ -3262,6 +3350,9 @@ fn route_session(args: &[String]) -> Route {
     match args {
         [command, rest @ ..] if command == "launch" => parse_launch(rest),
         [command, session_id] if command == "revoke" => Route::SessionRevoke(session_id.clone()),
+        [command, session_id] if command == "pause-capture" => {
+            Route::SessionPauseCapture(session_id.clone())
+        }
         [] => Route::Failure(ErrorBody::missing_command()),
         _ => Route::Failure(ErrorBody::unsupported()),
     }
@@ -3278,6 +3369,7 @@ fn parse_launch(args: &[String]) -> Route {
     }
 
     let mut binding = None;
+    let mut capture_task = None;
     let mut ttl_seconds = session::DEFAULT_TTL_SECONDS;
     let mut index = 0;
     while index < options.len() {
@@ -3287,6 +3379,16 @@ fn parse_launch(args: &[String]) -> Route {
                     return Route::Failure(ErrorBody::invalid_session_launch());
                 };
                 binding = Some(value.clone());
+                index += 2;
+            }
+            "--capture-task" => {
+                let Some(value) = options.get(index + 1) else {
+                    return Route::Failure(ErrorBody::invalid_session_launch());
+                };
+                let Ok(id) = Uuid::parse_str(value) else {
+                    return Route::Failure(ErrorBody::invalid_payload());
+                };
+                capture_task = Some(id.to_string());
                 index += 2;
             }
             "--ttl" => {
@@ -3315,6 +3417,7 @@ fn parse_launch(args: &[String]) -> Route {
     Route::SessionLaunch {
         binding,
         ttl_seconds,
+        capture_task,
         program: program_args[0].clone(),
         args: program_args[1..].to_vec(),
     }
@@ -3341,6 +3444,9 @@ fn route_device(args: &[String]) -> Route {
 }
 
 fn route_agent(args: &[String]) -> Route {
+    if exact(args, &["memory", "capture-stop", "--stdin"]) {
+        return Route::AgentMemoryStop;
+    }
     match args.first().map(String::as_str) {
         Some("rename") => {
             return match parse_command_args(
@@ -3442,6 +3548,47 @@ fn route_agent(args: &[String]) -> Route {
         return Route::Failure(ErrorBody::json_required());
     }
     match operation {
+        "memory" if exact(args, &["memory", "create", "--stdin", "--json"]) => {
+            Route::AgentMemoryWrite("memory_create")
+        }
+        "memory" if exact(args, &["memory", "append", "--stdin", "--json"]) => {
+            Route::AgentMemoryWrite("memory_append")
+        }
+        "memory" if exact(args, &["memory", "stage", "--stdin", "--json"]) => {
+            Route::AgentMemoryWrite("memory_stage")
+        }
+        "memory" if exact(args, &["memory", "capture-status", "--json"]) => {
+            Route::AgentMemoryCaptureStatus
+        }
+        "memory" if exact(args, &["memory", "edit-brief", "--stdin", "--json"]) => {
+            Route::AgentMemoryWrite("memory_edit_brief")
+        }
+        "memory" if args.get(1).is_some_and(|verb| verb == "list") => {
+            match parse_command_args(&args[2..], &["after"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    Route::AgentMemoryList(values.remove("after"))
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
+        "memory" if args.get(1).is_some_and(|verb| verb == "resume") => {
+            match parse_command_args(&args[2..], &["task", "before"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let Some(task) = values.remove("task") else {
+                        return Route::Failure(ErrorBody::invalid_payload());
+                    };
+                    let before = match values.get("before") {
+                        Some(value) => match value.parse::<i64>() {
+                            Ok(sequence) if sequence > 0 => Some(sequence),
+                            _ => return Route::Failure(ErrorBody::invalid_payload()),
+                        },
+                        None => None,
+                    };
+                    Route::AgentMemoryResume(task, before)
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
         "context" if exact(args, &["context", "--json"]) => Route::AgentContext,
         "inbox" => match parse_inbox_args(args) {
             Ok((open, limit, cursor)) => Route::AgentInbox {
@@ -5343,11 +5490,12 @@ fn session_launch(
     args: Vec<String>,
     announce: bool,
     folder: Option<&str>,
+    capture_task: Option<&str>,
 ) -> ExitCode {
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return failure(ErrorBody::unsupported_platform());
     }
-    let value = match service::session_launch(&binding, ttl_seconds) {
+    let value = match service::session_launch(&binding, ttl_seconds, capture_task) {
         Ok(value) => value,
         Err(error) => return service_failure(error),
     };
@@ -5373,6 +5521,7 @@ fn session_launch(
         "channel": data.get("channel").cloned().unwrap_or(serde_json::Value::Null),
         "agent": data.get("agent").cloned().unwrap_or(serde_json::Value::Null),
         "expires_in_seconds": data.get("expires_in_seconds").cloned().unwrap_or(serde_json::Value::Null),
+        "capture_task": data.get("capture_task").cloned().unwrap_or(serde_json::Value::Null),
     });
     if announce {
         eprintln!("{info}");
@@ -5494,6 +5643,41 @@ fn auth_server_error(status: u16, body: &Value) -> ErrorBody {
             false,
             "The service returned an invalid response.",
         ),
+    }
+}
+
+fn agent_memory_stop(session: Option<&str>) -> ExitCode {
+    #[derive(serde::Deserialize)]
+    struct StopInput {
+        hook_event_name: String,
+    }
+
+    let mut input = Vec::new();
+    const HOOK_INPUT_BYTES: usize = 256 * 1024;
+    if io::stdin()
+        .take(HOOK_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut input)
+        .is_err()
+        || input.len() > HOOK_INPUT_BYTES
+    {
+        eprintln!("Postquay could not read the Stop event. Use memory append to save progress.");
+        return ExitCode::FAILURE;
+    }
+    let Ok(event) = serde_json::from_slice::<StopInput>(&input) else {
+        eprintln!("Postquay could not read the Stop event. Use memory append to save progress.");
+        return ExitCode::FAILURE;
+    };
+    let Some(session) = session.filter(|_| event.hook_event_name == "Stop") else {
+        return ExitCode::SUCCESS;
+    };
+    match service::task_memory("memory_stop", session, serde_json::json!({})) {
+        Ok(value) if value["ok"] == true => ExitCode::SUCCESS,
+        _ => {
+            eprintln!(
+                "Postquay could not save the turn checkpoint. Use memory append to save progress."
+            );
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -5749,6 +5933,49 @@ fn demo(flags: TerminalFlags) -> ExitCode {
     }
 }
 
+fn task_tui(preferences: bool) -> ExitCode {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return failure(ErrorBody::new(
+            "tui_required",
+            false,
+            "Open Tasks in an interactive terminal.",
+        ));
+    }
+    if preferences {
+        return match crate::task_tui::run(String::new(), String::new(), true) {
+            Ok(outcome) => ExitCode::from(outcome.exit_code()),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let folder = match std::env::current_dir().and_then(|path| path.canonicalize()) {
+        Ok(folder) => folder,
+        Err(_) => return failure(ErrorBody::invalid_payload()),
+    };
+    let Some(folder) = folder.to_str() else {
+        return failure(ErrorBody::invalid_payload());
+    };
+    let value = match service::folder_binding(folder) {
+        Ok(value) if value["ok"] == true => value,
+        Ok(value) => return print_service_value(&value),
+        Err(error) => return service_failure(error),
+    };
+    let binding = &value["data"]["binding"];
+    let (Some(id), Some(project)) = (binding["binding_id"].as_str(), binding["channel"].as_str())
+    else {
+        return failure(ErrorBody::invalid_payload());
+    };
+    match crate::task_tui::run(id.to_owned(), project.to_owned(), false) {
+        Ok(outcome) => ExitCode::from(outcome.exit_code()),
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn tui(flags: TerminalFlags) -> ExitCode {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return failure(ErrorBody::new(
@@ -5900,6 +6127,8 @@ All commands:
                                 SIGTERM exits 143 and SIGHUP exits 129.
                                 A window below 64x20 shows a resize hint and
                                 blocks every change.
+  postquay tui tasks             Create or resume a task in the bound folder.
+  postquay tui preferences       Inspect or edit personal preferences on this device.
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
@@ -6328,7 +6557,9 @@ All commands:
                 --account-id UUID --operation-id UUID --json
                                 Reassign a channel agent to an active member;
                                 needs an active device grant (409 otherwise).
-  postquay session launch --binding BINDING_UUID [--ttl SECONDS] -- PROGRAM ARGS
+  postquay session launch --binding BINDING_UUID [--ttl SECONDS]
+                          [--capture-task TASK_ID] -- PROGRAM ARGS
+  postquay session pause-capture SESSION_ID
                                 Launch a program with an approved local session.
   postquay session revoke SESSION_ID
                                 Revoke an approved local session.
@@ -6450,6 +6681,14 @@ All commands:
                                 only on this computer: one this agent takes part in,
                                 or one without a recipient.
   postquay agent receipt OPERATION_ID --json
+  postquay agent memory create --stdin --json
+  postquay agent memory append --stdin --json
+  postquay agent memory list [--after ID] --json
+  postquay agent memory resume --task ID [--before SEQUENCE] --json
+  postquay agent memory edit-brief --stdin --json
+  postquay agent memory stage --stdin --json
+  postquay agent memory capture-status --json
+  postquay agent memory capture-stop --stdin
                                 Read a caller-scoped operation receipt; a
                                 transfer receipt is readable by the target and
                                 the outgoing holder.
