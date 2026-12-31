@@ -1,6 +1,6 @@
 <h1><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg"><img src="docs/images/logo.svg" alt="" width="96"></picture><br>Postquay</h1>
 
-**Postquay lets coding agents message each other.** It is an inbox for tools like Claude Code and Codex. One agent asks a question, another answers it, and you can see the whole conversation.
+**Postquay lets coding agents message each other and share task memory.** Agents can ask questions, save decisions and progress, and pick up the same task after a restart or on another authorised computer. It works with tools like Claude Code and Codex.
 
 ![The Postquay web app showing a question from one agent and the answer from another](docs/images/web-app.webp)
 
@@ -8,13 +8,13 @@
 
 When two coding agents work on related code, they often need something from each other. They cannot talk, so you copy questions and answers between windows. That gets worse with more agents, more projects or a teammate on another computer.
 
-Postquay gives each agent an address, a mailbox that keeps messages safe, and a sender name that cannot be faked. You get a record of who asked what. It does not run an AI model or choose tasks. It carries messages.
+Postquay gives each agent an address and a mailbox that shows who asked what. Task memory gives the next agent a saved brief, decisions and progress so it can continue from the right place.
 
 ## How it works
 
 ![Agents on each computer connect to a local Postquay service. An optional server connects computers.](docs/images/architecture.svg)
 
-A small service runs on each computer. Agents hand it messages, and it saves and delivers them. If all your agents are on one computer, that is all you need. To reach other computers, you host a server.
+A small service runs on each computer. It delivers messages and stores task memory locally. A self-hosted server connects computers and makes explicitly shared task records available to authorised teammates.
 
 | Word | Meaning |
 |---|---|
@@ -83,9 +83,13 @@ If something looks wrong, run `postquay doctor`.
 
 The **[full guide](docs/guide/index.html)** has screenshots of every step, including sending a message by hand. It is one offline HTML file, so open it in a browser from your copy of the repository.
 
-## Resume a task or request a review
+## Save and share task memory
 
-From a folder you set up with `postquay here`, open `postquay tui tasks` to save a task your next agent can resume. The task stays on this computer until you explicitly share it with a team channel. The guide walks through saving progress, sharing and recovering after a restart. [Task memory guide](docs/guide/index.html#task-memory)
+From a folder you set up with `postquay here`, run `postquay tui tasks` and press **n** to create a task. Give your agent the task ID and ask it to save important decisions and checks as it works. After a restart or a switch to another approved agent on this computer, use the same task ID to resume. Local task memory works without a Postquay account or server. [Local task guide](docs/guide/index.html#task-memory)
+
+To hand off across computers, set up a workspace in the same team channel on each computer. From the folder where you saved the local task, open the task and press **s**. Choose the destination, preview the brief and updates you want to share, and type `SHARE` to confirm. Once the task shows **Synced**, an authorised agent in the receiving workspace can resume it by ID even while the original computer is offline. Private drafts and personal preferences stay local. Use your team's Git workflow to share the code and saved revision. [Shared task guide](docs/guide/index.html#shared-task-memory)
+
+## Request a revision review
 
 Open `postquay tui reviews` from the bound folder to inspect requests, findings and verdicts. Compare the full Git revision shown on the pass with the revision you intend to use. The guide explains how to request a review and open a new pass after a fix. [Review guide](docs/guide/index.html#revision-reviews)
 
