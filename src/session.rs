@@ -247,6 +247,18 @@ impl Sessions {
         self.capture.get_mut(session_id)
     }
 
+    pub(crate) fn has_pending_capture(&mut self, channel: &str, task: &str) -> bool {
+        self.prune();
+        self.capture.iter().any(|(session, capture)| {
+            capture.has_pending_for(task)
+                && self
+                    .by_id
+                    .get(session)
+                    .and_then(|key| self.grants.get(key))
+                    .is_some_and(|grant| grant.channel_id == channel)
+        })
+    }
+
     pub(crate) fn pause_capture(&mut self, session_id: &str) -> Result<bool, ErrorBody> {
         self.check(session_id)?;
         Ok(self.capture.remove(session_id).is_some())

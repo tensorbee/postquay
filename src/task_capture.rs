@@ -26,6 +26,10 @@ impl Capture {
         }
     }
 
+    pub(crate) fn has_pending_for(&self, task: &str) -> bool {
+        self.task_id == task && self.pending.is_some()
+    }
+
     pub fn state(&self) -> Value {
         json!({
             "enabled": true, "task_id": self.task_id,
@@ -36,12 +40,15 @@ impl Capture {
 
     pub fn stage(
         capture: Option<&mut Self>,
+        journal: &Connection,
+        grant: &Grant,
         mut input: task_memory::Append,
     ) -> Result<Value, ErrorBody> {
         let capture = capture.ok_or_else(disabled)?;
         if task_memory::id(&input.task_id)? != capture.task_id || input.kind != "progress" {
             return Err(ErrorBody::invalid_payload());
         }
+        crate::task_lifecycle::require_writable(journal, &grant.channel_id, &capture.task_id)?;
         input.task_id.clone_from(&capture.task_id);
         input.operation_id = task_memory::id(&input.operation_id)?;
         if input.text.trim().is_empty() {

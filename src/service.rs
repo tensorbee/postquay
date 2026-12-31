@@ -2913,6 +2913,10 @@ pub fn context(session: &str) -> Result<Value, ServiceError> {
     request_with("context", json!({"session": session}), false)
 }
 
+pub fn personal_preferences(command: &str, input: Value) -> Result<Value, ServiceError> {
+    request_with(command, json!({"input": input}), false)
+}
+
 pub fn task_operator(command: &str, binding: &str, input: Value) -> Result<Value, ServiceError> {
     request_with(command, json!({"binding": binding, "input": input}), false)
 }
@@ -10187,6 +10191,8 @@ fn dispatch_async(
                     ),
                     "memory_stage" => crate::task_capture::Capture::stage(
                         sessions.capture(&grant.session_id),
+                        journal.connection(),
+                        &grant,
                         serde_json::from_value(input).map_err(|_| invalid_payload())?,
                     ),
                     "memory_stop" => {
@@ -10253,7 +10259,44 @@ fn dispatch_async(
             })();
             context_command(request_id, result)
         }
-        "task_operator_list" | "task_operator_open" | "task_operator_create" => {
+        "personal_preferences_list"
+        | "personal_preferences_save"
+        | "personal_preferences_remove" => {
+            let result = (|| {
+                reject_fields(value, &["version", "request_id", "command", "input"])?;
+                let input = value.get("input").ok_or_else(invalid_payload)?;
+                match command {
+                    "personal_preferences_list" => {
+                        reject_fields(input, &[])?;
+                        crate::personal_preferences::list(journal.connection())
+                    }
+                    "personal_preferences_save" => crate::personal_preferences::save(
+                        journal.connection_mut(),
+                        serde_json::from_value(input.clone()).map_err(|_| invalid_payload())?,
+                    ),
+                    _ => {
+                        reject_fields(input, &["preference_id", "revision"])?;
+                        let preference = field(input, "preference_id")?;
+                        let revision = input
+                            .get("revision")
+                            .and_then(Value::as_i64)
+                            .ok_or_else(invalid_payload)?;
+                        crate::personal_preferences::remove(
+                            journal.connection(),
+                            preference,
+                            revision,
+                        )
+                    }
+                }
+            })();
+            (command_result(request_id, result), false)
+        }
+        "task_operator_list"
+        | "task_operator_open"
+        | "task_operator_create"
+        | "task_operator_archive"
+        | "task_operator_remove_preview"
+        | "task_operator_remove" => {
             let result = (|| {
                 reject_fields(
                     value,
@@ -10280,6 +10323,54 @@ fn dispatch_async(
                             &context.channel_id,
                             task,
                             None,
+                        )
+                    }
+                    "task_operator_archive" => {
+                        reject_fields(&input, &["task_id", "archive_revision", "archived"])?;
+                        let task = crate::task_memory::id(field(&input, "task_id")?)?;
+                        let revision = input
+                            .get("archive_revision")
+                            .and_then(Value::as_i64)
+                            .ok_or_else(invalid_payload)?;
+                        let archived = input
+                            .get("archived")
+                            .and_then(Value::as_bool)
+                            .ok_or_else(invalid_payload)?;
+                        if archived && sessions.has_pending_capture(&context.channel_id, &task) {
+                            return Err(ErrorBody::new(
+                                "pending_work",
+                                false,
+                                "Save or pause the staged checkpoint before archiving this task.",
+                            ));
+                        }
+                        crate::task_lifecycle::set_archived(
+                            journal.connection_mut(),
+                            &context.channel_id,
+                            &task,
+                            revision,
+                            archived,
+                        )
+                    }
+                    "task_operator_remove_preview" => {
+                        reject_fields(&input, &["task_id"])?;
+                        crate::task_lifecycle::preview_removal(
+                            journal.connection(),
+                            &context.channel_id,
+                            field(&input, "task_id")?,
+                        )
+                    }
+                    "task_operator_remove" => {
+                        reject_fields(&input, &["task_id", "archive_revision", "confirmation"])?;
+                        let revision = input
+                            .get("archive_revision")
+                            .and_then(Value::as_i64)
+                            .ok_or_else(invalid_payload)?;
+                        crate::task_lifecycle::remove(
+                            journal.connection_mut(),
+                            &context.channel_id,
+                            field(&input, "task_id")?,
+                            revision,
+                            field(&input, "confirmation")?,
                         )
                     }
                     _ => {

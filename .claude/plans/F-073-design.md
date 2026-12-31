@@ -6,7 +6,7 @@ Add local-user preferences and task controls, including previewed deletion, capt
 
 ## Design
 
-Follow [Capture and local controls](../../docs/hld/18-task-memory-and-reviews.md#capture-and-local-controls). Inspect local journal, TUI settings, diagnostics, backup and docs/guide on the integration base before implementation.
+Follow [Capture and local controls](../../docs/hld/18-task-memory-and-reviews.md#capture-and-local-controls). Store personal preferences in a separate local-user table with stable IDs, bounded names and values, and revision checks. Offer inspect, edit, pin and remove in a keyboard-operable operator panel. Archive is reversible and blocked while a turn checkpoint is waiting. Task removal is operator-only and uses an archive revision preview, typed confirmation and an atomic journal change. Keep content-free removal evidence and operation identities to reject stale replay. Show archived and removed state in the task workflow. Verify the existing coherent local snapshot path by recovering task and preference records into an empty disposable serverless state directory. Explain the limits of copies taken before removal.
 
 ## Tests
 

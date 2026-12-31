@@ -1,6 +1,7 @@
 //! F-070 local task journal. The service supplies a validated session grant.
 use crate::domain::ErrorBody;
 use crate::session::Grant;
+use crate::task_lifecycle;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -79,14 +80,6 @@ pub(crate) fn id(value: &str) -> Result<String, ErrorBody> {
     Uuid::parse_str(value)
         .map(|id| id.to_string())
         .map_err(|_| ErrorBody::invalid_payload())
-}
-
-fn not_found() -> ErrorBody {
-    ErrorBody::new(
-        "not_found",
-        false,
-        "This task is unavailable in the bound project.",
-    )
 }
 
 fn journal_error(_: rusqlite::Error) -> ErrorBody {
@@ -172,6 +165,7 @@ fn write(db: &mut Connection, actor: Actor<'_>, input: Write<'_>) -> Result<Valu
     }
     let digest = format!("{:x}", Sha256::digest(hash_input.to_string()));
     let tx = db.transaction().map_err(journal_error)?;
+    task_lifecycle::operation_removed(&tx, actor.channel_id, &operation_id)?;
     let existing = tx
         .query_row(
             "SELECT payload_digest, author_agent_id, task_id, event_id, sequence, saved_at
@@ -212,16 +206,7 @@ fn write(db: &mut Connection, actor: Actor<'_>, input: Write<'_>) -> Result<Valu
     }
     let task_id = match (input.task_id, input.title) {
         (Some(task), _) => {
-            let exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE channel_id = ?1 AND task_id = ?2)",
-                    params![actor.channel_id, task],
-                    |row| row.get(0),
-                )
-                .map_err(journal_error)?;
-            if !exists {
-                return Err(not_found());
-            }
+            task_lifecycle::require_writable(&tx, actor.channel_id, &task)?;
             task
         }
         (None, Some(title)) => {
@@ -276,14 +261,8 @@ pub(crate) fn require_task(
     task_id: &str,
 ) -> Result<String, ErrorBody> {
     let task_id = id(task_id)?;
-    let found: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks WHERE channel_id = ?1 AND task_id = ?2)",
-            params![channel_id, task_id],
-            |row| row.get(0),
-        )
-        .map_err(journal_error)?;
-    if found { Ok(task_id) } else { Err(not_found()) }
+    task_lifecycle::require_writable(db, channel_id, &task_id)?;
+    Ok(task_id)
 }
 
 pub fn resume(
@@ -293,21 +272,26 @@ pub fn resume(
     before: Option<i64>,
 ) -> Result<Value, ErrorBody> {
     let task_id = id(task_id)?;
-    let (title, goal, revision) = db
+    let header = db
         .query_row(
-            "SELECT title, goal, brief_revision FROM tasks WHERE channel_id = ?1 AND task_id = ?2",
+            "SELECT title, goal, brief_revision, archived, archive_revision
+             FROM tasks WHERE channel_id = ?1 AND task_id = ?2",
             params![channel_id, task_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             },
         )
         .optional()
-        .map_err(journal_error)?
-        .ok_or_else(not_found)?;
+        .map_err(journal_error)?;
+    let Some((title, goal, revision, archived, archive_revision)) = header else {
+        return Err(task_lifecycle::unavailable(db, channel_id, &task_id)?);
+    };
     let mut statement = db
         .prepare(
             "SELECT sequence, event_id, kind, body, saved_at, author_agent_id, author_agent,
@@ -361,6 +345,7 @@ pub fn resume(
     let proposals = recent_proposals(db, channel_id, &task_id)?;
     Ok(json!({
         "task_id": task_id, "brief": {"title": title, "goal": goal, "revision": revision},
+        "archived": archived, "archive_revision": archive_revision,
         "events": events, "next_before": next_before, "brief_proposals": proposals, "sync_state": "local_only",
     }))
 }
@@ -369,7 +354,7 @@ pub fn list(db: &Connection, channel_id: &str, after: Option<&str>) -> Result<Va
     let after = after.map(id).transpose()?.unwrap_or_default();
     let mut statement = db
         .prepare(
-            "SELECT task_id, title, brief_revision,
+            "SELECT task_id, title, brief_revision, archived,
                 (SELECT saved_at FROM task_events e
                  WHERE e.channel_id = t.channel_id AND e.task_id = t.task_id
                  ORDER BY sequence DESC LIMIT 1)
@@ -383,7 +368,8 @@ pub fn list(db: &Connection, channel_id: &str, after: Option<&str>) -> Result<Va
                 "task_id": row.get::<_, String>(0)?,
                 "title": row.get::<_, String>(1)?,
                 "brief_revision": row.get::<_, i64>(2)?,
-                "saved_at": row.get::<_, Option<String>>(3)?,
+                "archived": row.get::<_, bool>(3)?,
+                "saved_at": row.get::<_, Option<String>>(4)?,
             }))
         })
         .map_err(journal_error)?
@@ -448,6 +434,7 @@ pub fn edit_brief(
     let payload = json!([task, input.expected_revision, input.title, input.goal]);
     let digest = format!("{:x}", Sha256::digest(payload.to_string()));
     let tx = db.transaction().map_err(journal_error)?;
+    task_lifecycle::operation_removed(&tx, &grant.channel_id, &operation)?;
     let prior = tx.query_row(
         "SELECT payload_digest, author_agent_id, proposal_id, resulting_revision, applied, saved_at
          FROM task_brief_edits WHERE channel_id = ?1 AND operation_id = ?2",
@@ -473,15 +460,14 @@ pub fn edit_brief(
         return Err(conflict());
     }
 
+    task_lifecycle::require_writable(&tx, &grant.channel_id, &task)?;
     let current: i64 = tx
         .query_row(
             "SELECT brief_revision FROM tasks WHERE channel_id = ?1 AND task_id = ?2",
             params![grant.channel_id, task],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(journal_error)?
-        .ok_or_else(not_found)?;
+        .map_err(journal_error)?;
     let applied = current == input.expected_revision;
     let resulting_revision = if applied {
         let next = current

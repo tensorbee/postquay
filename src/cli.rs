@@ -318,7 +318,9 @@ struct TerminalFlags {
 enum Route {
     Demo(TerminalFlags),
     Tui(TerminalFlags),
-    TaskTui,
+    TaskTui {
+        preferences: bool,
+    },
     Help,
     AgentContext,
     AgentSend(Vec<String>),
@@ -506,7 +508,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
     match route(&args, inherited.is_some()) {
         Route::Demo(flags) => demo(flags),
         Route::Tui(flags) => tui(flags),
-        Route::TaskTui => task_tui(),
+        Route::TaskTui { preferences } => task_tui(preferences),
         Route::Help => {
             print!("{}{}", banner(), help());
             ExitCode::SUCCESS
@@ -882,7 +884,12 @@ fn route(args: &[String], has_session: bool) -> Route {
             Route::CommandHelp(asked_for_help(args).unwrap_or_default())
         }
         [first, rest @ ..] if first == "demo" => route_terminal(rest, false),
-        [first, second] if first == "tui" && second == "tasks" => Route::TaskTui,
+        [first, second] if first == "tui" && second == "tasks" => {
+            Route::TaskTui { preferences: false }
+        }
+        [first, second] if first == "tui" && second == "preferences" => {
+            Route::TaskTui { preferences: true }
+        }
         [first, rest @ ..] if first == "tui" => route_terminal(rest, true),
         // Names and owners are the operator's to change, not an agent's.
         [first, verb, ..]
@@ -5926,13 +5933,22 @@ fn demo(flags: TerminalFlags) -> ExitCode {
     }
 }
 
-fn task_tui() -> ExitCode {
+fn task_tui(preferences: bool) -> ExitCode {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return failure(ErrorBody::new(
             "tui_required",
             false,
             "Open Tasks in an interactive terminal.",
         ));
+    }
+    if preferences {
+        return match crate::task_tui::run(String::new(), String::new(), true) {
+            Ok(outcome) => ExitCode::from(outcome.exit_code()),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let folder = match std::env::current_dir().and_then(|path| path.canonicalize()) {
         Ok(folder) => folder,
@@ -5951,7 +5967,7 @@ fn task_tui() -> ExitCode {
     else {
         return failure(ErrorBody::invalid_payload());
     };
-    match crate::task_tui::run(id.to_owned(), project.to_owned()) {
+    match crate::task_tui::run(id.to_owned(), project.to_owned(), false) {
         Ok(outcome) => ExitCode::from(outcome.exit_code()),
         Err(error) => {
             eprintln!("{error}");
@@ -6112,6 +6128,7 @@ All commands:
                                 A window below 64x20 shows a resize hint and
                                 blocks every change.
   postquay tui tasks             Create or resume a task in the bound folder.
+  postquay tui preferences       Inspect or edit personal preferences on this device.
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.

@@ -11,6 +11,11 @@ use uuid::Uuid;
 enum View {
     Tasks,
     Task,
+    Preferences(crate::preferences_tui::Preferences),
+    Remove {
+        preview: Value,
+        confirmation: String,
+    },
     New {
         title: String,
         goal: String,
@@ -32,7 +37,7 @@ struct Panel {
     scroll: u16,
 }
 
-fn terminal_text(value: &str) -> String {
+pub(crate) fn terminal_text(value: &str) -> String {
     value
         .chars()
         .filter(|c| {
@@ -43,7 +48,7 @@ fn terminal_text(value: &str) -> String {
         .collect()
 }
 
-fn text(value: &Value, key: &str) -> String {
+pub(crate) fn text(value: &Value, key: &str) -> String {
     terminal_text(value[key].as_str().unwrap_or_default())
 }
 
@@ -152,6 +157,7 @@ impl Panel {
                 KeyCode::Down => self.move_selection(true),
                 KeyCode::Enter => self.open_selected(),
                 KeyCode::Char('r') => self.refresh(),
+                KeyCode::Char('p') => self.open_preferences(),
                 KeyCode::PageDown if self.next_after.is_some() => {
                     self.after = self.next_after.clone();
                     self.refresh();
@@ -172,9 +178,49 @@ impl Panel {
                 _ => {}
             },
             View::Task => match key.code {
-                KeyCode::Esc => self.view = View::Tasks,
+                KeyCode::Esc => {
+                    self.view = View::Tasks;
+                    self.refresh();
+                }
+                KeyCode::Char('a') => self.change_archive(),
+                KeyCode::Char('d') if self.detail["archived"] == true => self.preview_removal(),
+                KeyCode::Char('p') => self.open_preferences(),
                 KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
                 KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
+                _ => {}
+            },
+            View::Preferences(panel) => {
+                if !panel.key(key) {
+                    if self.binding.is_empty() {
+                        return false;
+                    }
+                    self.view = View::Tasks;
+                    self.refresh();
+                }
+            }
+            View::Remove {
+                preview,
+                confirmation,
+            } => match key.code {
+                KeyCode::Esc => self.view = View::Task,
+                KeyCode::Backspace => {
+                    confirmation.pop();
+                }
+                KeyCode::Enter if confirmation == "REMOVE" => {
+                    let input = json!({
+                        "task_id": preview["task_id"], "archive_revision": preview["archive_revision"],
+                        "confirmation": confirmation,
+                    });
+                    if self.request("task_operator_remove", input).is_some() {
+                        self.view = View::Tasks;
+                        self.detail = Value::Null;
+                        self.refresh();
+                        self.notice = "Task removed from this device.".to_owned();
+                    }
+                }
+                KeyCode::Char(c) if c.is_ascii_uppercase() && confirmation.len() < 6 => {
+                    confirmation.push(c);
+                }
                 _ => {}
             },
             View::New {
@@ -226,6 +272,39 @@ impl Panel {
         true
     }
 
+    fn open_preferences(&mut self) {
+        self.notice.clear();
+        self.view = View::Preferences(crate::preferences_tui::Preferences::open());
+    }
+
+    fn change_archive(&mut self) {
+        let archived = self.detail["archived"] == true;
+        let input = json!({
+            "task_id": self.detail["task_id"],
+            "archive_revision": self.detail["archive_revision"],
+            "archived": !archived,
+        });
+        if self.request("task_operator_archive", input).is_some() {
+            self.open_selected();
+            self.notice = if archived {
+                "Task reopened."
+            } else {
+                "Task archived."
+            }
+            .to_owned();
+        }
+    }
+
+    fn preview_removal(&mut self) {
+        let input = json!({"task_id": self.detail["task_id"]});
+        if let Some(preview) = self.request("task_operator_remove_preview", input) {
+            self.view = View::Remove {
+                preview,
+                confirmation: String::new(),
+            };
+        }
+    }
+
     fn draw(&self, frame: &mut Frame<'_>) {
         let rows = Layout::vertical([
             Constraint::Length(1),
@@ -234,7 +313,11 @@ impl Panel {
         ])
         .split(frame.area());
         frame.render_widget(
-            Paragraph::new(format!("Tasks · {}", terminal_text(&self.project))),
+            Paragraph::new(if matches!(self.view, View::Preferences(_)) {
+                "Personal preferences · This device".to_owned()
+            } else {
+                format!("Tasks · {}", terminal_text(&self.project))
+            }),
             rows[0],
         );
         let (body, controls, scroll) = match &self.view {
@@ -257,11 +340,18 @@ impl Panel {
                         } else {
                             " "
                         };
-                        format!(
-                            "{marker} {}  {}",
-                            text(task, "title").replace('\n', " "),
-                            text(task, "saved_at")
-                        )
+                        if task["archived"] == true {
+                            format!(
+                                "{marker} [Archived] {}",
+                                text(task, "title").replace('\n', " ")
+                            )
+                        } else {
+                            format!(
+                                "{marker} {}  {}",
+                                text(task, "title").replace('\n', " "),
+                                text(task, "saved_at")
+                            )
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
@@ -272,7 +362,8 @@ impl Panel {
                 };
                 (
                     body,
-                    "↑/↓ Choose  Enter Resume  n New  r Refresh  PgUp/PgDn  Esc Exit",
+                    "↑/↓ Choose  Enter Resume  n New  p Preferences
+PgUp/PgDn Pages  r Refresh  Esc Exit",
                     0,
                 )
             }
@@ -283,6 +374,12 @@ impl Panel {
                     text(brief, "goal"),
                     String::new(),
                     format!("Task ID {}", text(&self.detail, "task_id")),
+                    if self.detail["archived"] == true {
+                        "Archived · Read-only"
+                    } else {
+                        "Open"
+                    }
+                    .to_owned(),
                     format!("Checkout · {}", text(&self.detail["checkout"], "state")),
                 ];
                 lines.push(
@@ -316,9 +413,45 @@ impl Panel {
                             text(event, "kind")
                         ));
                         lines.push(text(event, "text"));
+                        let verification = &event["verification"];
+                        if verification["revision"] == "moved" {
+                            lines.push(
+                                "Saved revision differs from the current checkout.".to_owned(),
+                            );
+                        }
+                        for reference in verification["unavailable_references"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                        {
+                            lines.push(format!("Missing reference · {}", terminal_text(reference)));
+                        }
                     }
                 }
-                (lines.join("\n"), "↑/↓ Scroll  Esc Tasks", self.scroll)
+                let controls = if self.detail["archived"] == true {
+                    "↑/↓ Scroll  a Reopen  d Remove  Esc Tasks"
+                } else {
+                    "↑/↓ Scroll  a Archive  p Preferences  Esc Tasks"
+                };
+                (lines.join("\n"), controls, self.scroll)
+            }
+            View::Preferences(panel) => {
+                let (body, controls) = panel.body(rows[1].height.saturating_sub(2));
+                (body, controls, 0)
+            }
+            View::Remove {
+                preview,
+                confirmation,
+            } => {
+                let details = format!(
+                    "Remove this archived task?\n\n{}\n{} saved updates and {} brief edits\n\nExisting backups may still contain this task.\n\nType REMOVE to confirm: {}",
+                    text(preview, "title"),
+                    preview["event_count"].as_u64().unwrap_or(0),
+                    preview["proposal_count"].as_u64().unwrap_or(0),
+                    terminal_text(confirmation),
+                );
+                (details, "Enter Remove   Esc Cancel", 0)
             }
             View::New {
                 title,
@@ -348,18 +481,30 @@ impl Panel {
             content.wrap(Wrap { trim: false })
         };
         frame.render_widget(content, rows[1]);
-        let footer = if self.notice.is_empty() {
+        let notice = match &self.view {
+            View::Preferences(panel) => &panel.notice,
+            _ => &self.notice,
+        };
+        let footer = if notice.is_empty() {
             controls.to_owned()
         } else {
-            format!("{}\n{controls}", terminal_text(&self.notice))
+            format!("{}\n{controls}", terminal_text(notice))
         };
         frame.render_widget(Paragraph::new(footer), rows[2]);
     }
 }
 
-pub fn run(binding: String, project: String) -> Result<terminal::RunOutcome, terminal::Error> {
+pub fn run(
+    binding: String,
+    project: String,
+    preferences: bool,
+) -> Result<terminal::RunOutcome, terminal::Error> {
     let mut panel = Panel::new(binding, project);
-    panel.refresh();
+    if preferences {
+        panel.open_preferences();
+    } else {
+        panel.refresh();
+    }
     terminal::run(true, false, |screen| {
         loop {
             if let Some(signal) = terminal::take_signal() {

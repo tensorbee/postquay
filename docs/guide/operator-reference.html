@@ -98,7 +98,7 @@
     <li><a href="#startup">Local service and login startup</a></li>
     <li><a href="#accounts">Accounts and channels</a></li>
     <li><a href="#tui">Using the terminal client</a></li>
-    <li><a href="#agents">Using Postquay with coding agents</a></li>
+    <li><a href="#agents">Using Postquay with coding agents</a> · <a href="#local-task-memory">Local task memory and recovery</a></li>
     <li><a href="#updates">Updates and recovery</a></li>
     <li><a href="#legacy">Legacy Desktop/comms migration</a></li>
     <li><a href="#troubleshooting">Troubleshooting and exit codes</a></li>
@@ -763,6 +763,51 @@ postquay agent transition request --json
 postquay agent transition release --json
 postquay agent transition acknowledge EVENT_ID --json
 postquay coordination duty create --profile engineering --channel cleanroom --name review --json</pre>
+<div id="local-task-memory">
+<h3>Local task memory and recovery</h3>
+<p>Set up a serverless workspace with <code>postquay here --local</code> if the folder has no binding. Open <code>postquay tui tasks</code>, press <span class="kbd">n</span> to save the initial brief and select it with <span class="kbd">Enter</span>. Start your host under an approved session with <code>postquay run claude</code> or <code>postquay run codex</code>. The task ID lets the next approved session select the same work from its bound project.</p>
+<pre class="cmd" tabindex="0" aria-label="Task memory commands">postquay agent memory list --json
+postquay agent memory resume --task TASK_ID --json
+postquay agent memory append --stdin --json</pre>
+<p>These three commands run within the approved session. An append takes a JSON object with an <code>operation_id</code> UUID, <code>task_id</code>, <code>kind</code> and <code>text</code>. Optional Git metadata includes the full commit, dirty state and repository-relative references. Save decisions and checks when they occur. Retry an uncertain write with the original ID and identical input. A moved HEAD, dirty checkout or missing reference can make a saved check stale. Use Git to inspect the working tree and verify outstanding checks.</p>
+
+<h4>Enable a turn checkpoint for one launch</h4>
+<p>For Claude Code, merge this Stop group into <code>.claude/settings.local.json</code>. For Codex, use the trusted project's <code>.codex/hooks.json</code> and approve the exact hook in <code>/hooks</code>. Keep existing hook groups. The host must be able to find the installed <code>postquay</code>.</p>
+<pre class="cmd" tabindex="0" aria-label="Stop hook configuration">{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "postquay agent memory capture-stop --stdin",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}</pre>
+<pre class="cmd" tabindex="0" aria-label="Launch with turn checkpoints">postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- claude
+postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- codex</pre>
+<p>In that session, the agent can use <code>postquay agent memory stage --stdin --json</code> with a progress update for the selected task. <code>postquay agent memory capture-status --json</code> shows a waiting summary and the most recent committed checkpoint in that launch. The hook commits the staged summary after a normal turn. Save important updates immediately with <code>memory append</code>. The hook's host payload is discarded.</p>
+<pre class="cmd" tabindex="0" aria-label="Pause a checkpoint session">postquay session pause-capture SESSION_ID</pre>
+<p>Run pause from an operator terminal using the session ID printed at launch. Pausing clears a waiting summary. Manual save and resume remain available. To enable checkpointing again, launch a new scoped session. If your host skips the hook or the session expires, use explicit save and resume. The tested Linux hook versions are Claude Code 2.1.358 and Codex CLI 0.179.0.</p>
+
+<h4>Private preferences and task removal</h4>
+<p>Use <code>postquay tui preferences</code>, or press <span class="kbd">p</span> in Tasks. Press <span class="kbd">n</span> for a new preference, <span class="kbd">Enter</span> to view and edit, <span class="kbd">p</span> to toggle a pin, or <span class="kbd">d</span> to preview removal. Preferences are separate local-user data. Repository instructions and the active user's direction take precedence over saved text.</p>
+<p>In a task detail, <span class="kbd">a</span> archives an open task or reopens an archived one. A waiting turn checkpoint must be saved or paused before archive. On an archived task, <span class="kbd">d</span> opens a removal preview. Press <span class="kbd">Esc</span> to cancel, or type <code>REMOVE</code> and press <span class="kbd">Enter</span> for the displayed revision. Refresh and preview again if the task changed.</p>
+
+<h4>Make a coherent copy and rehearse recovery</h4>
+<pre class="cmd" tabindex="0" aria-label="Create a local snapshot">postquay self snapshot --out /path/to/private-backups --json</pre>
+<p>Keep the owner-only SQLite snapshot and record the binary version that reads its schema. To rehearse a serverless restore, put a copy of the selected SQLite snapshot in a new disposable data directory as <code>journal.sqlite</code>. Point a compatible Postquay client at that directory and start its local service.</p>
+<pre class="cmd" tabindex="0" aria-label="Rehearse a local restore">RECOVERY_HOME=$(mktemp -d)
+install -m 600 /path/to/snapshot.sqlite "$RECOVERY_HOME/journal.sqlite"
+printf '%s\n' "$RECOVERY_HOME"
+POSTQUAY_HOME="$RECOVERY_HOME" postquay service start</pre>
+<p>In a second terminal, set <code>POSTQUAY_HOME</code> to the printed path and open <code>postquay tui tasks</code> from a bound folder and check the task ID and saved updates. Open <code>postquay tui preferences</code> to confirm the saved values. With the recovery path still set, run <code>postquay service stop</code> when finished. Use a fresh authorised session to resume a task as an agent. The snapshot recovers the journal as of that copy, including task or preference content removed later. It cannot recover Git edits, a waiting checkpoint or progress saved after the snapshot. Do not replace a running journal.</p>
+</div>
+
 </section>
 
 <section id="updates">
@@ -955,7 +1000,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
 
 <p>Linux x86-64 is passed by local tests. Linux arm64 and macOS are pending CI or cross-build evidence. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
 
-<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 31 and local journal 24) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
+<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 31 and local journal 25) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
 </section>
 
 </main>

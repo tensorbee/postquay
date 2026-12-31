@@ -45,14 +45,14 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     let db = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
     db.busy_timeout(std::time::Duration::from_secs(5))
         .expect("busy timeout");
-    db.execute_batch("DROP TABLE task_brief_edits; DROP TABLE task_events; DROP TABLE tasks; PRAGMA user_version = 22;")
+    db.execute_batch("DROP TABLE personal_preferences; DROP TABLE removed_task_operations; DROP TABLE task_removals; DROP TABLE task_brief_edits; DROP TABLE task_events; DROP TABLE tasks; PRAGMA user_version = 22;")
         .expect("fixture retains the schema 22 project data");
     daemon = agent::start(&home);
     agent::wait_ready(&home);
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
 
     let create = json!({
         "operation_id": Uuid::new_v4().to_string(),
@@ -137,7 +137,12 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     {
         let conn = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
         conn.execute_batch(
-            "DROP TABLE task_brief_edits;
+            "DROP TABLE personal_preferences;
+             DROP TABLE removed_task_operations;
+             DROP TABLE task_removals;
+             ALTER TABLE tasks DROP COLUMN archived;
+             ALTER TABLE tasks DROP COLUMN archive_revision;
+             DROP TABLE task_brief_edits;
              ALTER TABLE task_events DROP COLUMN base_commit;
              ALTER TABLE task_events DROP COLUMN checkout_dirty;
              ALTER TABLE task_events DROP COLUMN path_references;
@@ -426,4 +431,218 @@ printf '%s' '{"hook_event_name":"Stop"}' | "$bin" agent memory capture-stop --st
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["text"], "Turn checkpoint\nBounded saved progress");
     assert!(!resumed.to_string().contains("Excluded host text"));
+}
+
+fn local_operator(home: &Path, command: &str, binding: Option<&str>, input: Value) -> Value {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    let mut request = json!({
+        "version": 1, "request_id": Uuid::new_v4().to_string(), "command": command, "input": input,
+    });
+    if let Some(binding) = binding {
+        request["binding"] = json!(binding);
+    }
+    let mut socket = UnixStream::connect(home.join("service.sock")).expect("operator socket");
+    socket
+        .write_all(request.to_string().as_bytes())
+        .expect("request");
+    socket.shutdown(Shutdown::Write).expect("close write side");
+    let mut response = Vec::new();
+    socket.read_to_end(&mut response).expect("response");
+    serde_json::from_slice(&response).expect("operator response envelope")
+}
+
+#[test]
+fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
+    use std::io::Read;
+
+    let home = agent::home();
+    let mut daemon = agent::start(&home);
+    agent::wait_ready(&home);
+    let (root, binding) = project(&home, "controls");
+    let (other_root, other_binding) = project(&home, "controls-unrelated");
+    let create = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "title": "Redaction Task Fixture",
+        "goal": "Redaction Goal Fixture",
+    });
+    let create_task = || {
+        agent::session_run_stdin(
+            &home,
+            &root,
+            &binding,
+            &["agent", "memory", "create", "--stdin", "--json"],
+            create.to_string().as_bytes(),
+        )
+    };
+    let task = ok(create_task())["task_id"]
+        .as_str()
+        .expect("task ID")
+        .to_owned();
+    let resume = ["agent", "memory", "resume", "--task", &task, "--json"];
+    let control = |command, input| local_operator(&home, command, Some(&binding), input);
+    let preference = |command, input| local_operator(&home, command, None, input);
+    let archive = |archived, revision| {
+        control(
+            "task_operator_archive",
+            json!({
+                "task_id": task, "archived": archived, "archive_revision": revision,
+            }),
+        )
+    };
+    let remove = |revision, token| {
+        control(
+            "task_operator_remove",
+            json!({
+                "task_id": task, "archive_revision": revision, "confirmation": token,
+            }),
+        )
+    };
+    let save = |id: Option<&str>, value: &str, revision: i64, pinned: bool| {
+        preference(
+            "personal_preferences_save",
+            json!({
+                "preference_id": id, "name": "Review notes", "value": value,
+                "expected_revision": revision, "pinned": pinned,
+            }),
+        )
+    };
+    let remove_pref = |id: &str, revision: i64| {
+        preference(
+            "personal_preferences_remove",
+            json!({"preference_id": id, "revision": revision}),
+        )
+    };
+    let saved = save(None, "Redaction Private Fixture", 0, false);
+    let id = saved["data"]["preference_id"]
+        .as_str()
+        .expect("preference ID");
+    assert_eq!(
+        save(Some(id), "Redaction Edited Fixture", 1, true)["data"]["revision"],
+        2
+    );
+    assert_eq!(remove_pref(id, 1)["error"]["code"], "stale_revision");
+    let read = preference("personal_preferences_list", json!({}));
+    assert_eq!(
+        read["data"]["preferences"][0]["value"],
+        "Redaction Edited Fixture"
+    );
+    assert_eq!(read["data"]["preferences"][0]["pinned"], true);
+    let payload = ok(agent::session_run_in(&home, &root, &binding, &resume)).to_string();
+    assert!(!payload.contains("Redaction Edited Fixture"));
+
+    let bundle = home.join("diagnostics.json");
+    ok(agent::run(
+        &home,
+        &[
+            "doctor",
+            "--bundle",
+            bundle.to_str().expect("bundle"),
+            "--json",
+        ],
+    ));
+    let diagnostics = std::fs::read_to_string(bundle).expect("diagnostics bundle");
+    for text in [
+        "Redaction Task Fixture",
+        "Redaction Goal Fixture",
+        "Redaction Edited Fixture",
+    ] {
+        assert!(!diagnostics.contains(text));
+    }
+
+    let snapshot_dir = home.join("backup-point");
+    ok(agent::run(
+        &home,
+        &[
+            "self",
+            "snapshot",
+            "--out",
+            snapshot_dir.to_str().expect("snapshot folder"),
+            "--json",
+        ],
+    ));
+    let snapshot = std::fs::read_dir(snapshot_dir)
+        .expect("snapshot location")
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "sqlite"))
+        .expect("coherent SQLite snapshot");
+    use std::os::unix::fs::DirBuilderExt;
+    let restored_home = agent::home();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&restored_home)
+        .expect("disposable restore directory");
+    std::fs::copy(snapshot, restored_home.join("journal.sqlite")).expect("restore into empty home");
+    let _restored = agent::start(&restored_home);
+    agent::wait_ready(&restored_home);
+    assert_eq!(
+        local_operator(&restored_home, "personal_preferences_list", None, json!({}))["data"]["preferences"]
+            [0]["value"],
+        "Redaction Edited Fixture"
+    );
+    assert_eq!(
+        ok(agent::session_run_in(
+            &restored_home,
+            &root,
+            &binding,
+            &resume
+        ))["brief"]["title"],
+        "Redaction Task Fixture"
+    );
+
+    assert_eq!(
+        control("task_operator_remove_preview", json!({"task_id": task}))["error"]["code"],
+        "task_active"
+    );
+    assert_eq!(archive(true, 0)["data"]["archive_revision"], 1);
+    let archived_update = json!({
+        "operation_id": Uuid::new_v4().to_string(), "task_id": task,
+        "kind": "decision", "text": "Archived task should refuse this update.",
+    });
+    error(
+        agent::session_run_stdin(
+            &home,
+            &root,
+            &binding,
+            &["agent", "memory", "append", "--stdin", "--json"],
+            archived_update.to_string().as_bytes(),
+        ),
+        "task_archived",
+    );
+    let preview = control("task_operator_remove_preview", json!({"task_id": task}));
+    assert_eq!(preview["data"]["event_count"], 1);
+    assert_eq!(remove(1, "CANCEL")["error"]["code"], "invalid_payload");
+    assert_eq!(archive(false, 1)["data"]["archive_revision"], 2);
+    assert_eq!(archive(true, 2)["data"]["archive_revision"], 3);
+    assert_eq!(remove(1, "REMOVE")["error"]["code"], "stale_revision");
+    assert_eq!(remove(3, "REMOVE")["ok"], true);
+    error(create_task(), "task_operation_removed");
+    error(
+        agent::session_run_in(&home, &root, &binding, &resume),
+        "task_removed",
+    );
+    error(
+        agent::session_run_in(&home, &other_root, &other_binding, &resume),
+        "not_found",
+    );
+
+    assert_eq!(remove_pref(id, 2)["ok"], true);
+    let renamed = save(None, "Replacement preference", 0, false);
+    assert_ne!(renamed["data"]["preference_id"], id);
+    assert_eq!(remove_pref(id, 1)["error"]["code"], "stale_revision");
+
+    daemon.kill().expect("stop disposable daemon");
+    daemon.wait().expect("reap disposable daemon");
+    let mut stderr = String::new();
+    daemon
+        .stderr
+        .take()
+        .expect("daemon stderr")
+        .read_to_string(&mut stderr)
+        .expect("read log");
+    assert!(!stderr.contains("Redaction Task Fixture"));
+    assert!(!stderr.contains("Redaction Edited Fixture"));
 }
