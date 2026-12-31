@@ -11,8 +11,8 @@ const fontLicence: Plugin = {
   apply: 'build',
   closeBundle() {
     const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
-    const font = read('./node_modules/@fontsource-variable/schibsted-grotesk/LICENSE')
-    const text = `${read('./dist/licences.txt')}\n## Schibsted Grotesk (OFL-1.1)\n\n${font}`
+    const font = read('./node_modules/@fontsource-variable/dm-sans/LICENSE')
+    const text = `${read('./dist/licences.txt')}\n## DM Sans (OFL-1.1)\n\n${font}`
     // Some packages ship Windows line endings; the committed file has one kind.
     writeFileSync(
       new URL('./dist/licences.txt', import.meta.url),

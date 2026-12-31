@@ -49,7 +49,7 @@ export function Dialog({
   return (
     <Radix.Root open={open} onOpenChange={(next) => next || onClose()}>
       <Radix.Portal>
-        <Radix.Overlay className="fixed inset-0 bg-ink/60" />
+        <Radix.Overlay className="fixed inset-0 bg-text/50" />
         <Radix.Content
           onCloseAutoFocus={goBack}
           // Radix links the description by itself; without one, say so.
@@ -57,7 +57,7 @@ export function Dialog({
           className="fixed top-1/2 left-1/2 grid max-h-[90dvh] w-[min(30rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 gap-5 overflow-y-auto rounded-control bg-white p-6"
         >
           <div className="grid gap-1">
-            <Radix.Title className="text-xl font-bold">{title}</Radix.Title>
+            <Radix.Title className="text-xl font-medium">{title}</Radix.Title>
             {description ? (
               <Radix.Description className="text-quiet">{description}</Radix.Description>
             ) : null}

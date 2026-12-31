@@ -221,7 +221,7 @@ export function Join({
     <Welcome title={titles[invite.purpose]}>
       {invite.purpose !== 'passkey' ? (
         <section className="grid gap-3">
-          <h2 className="text-xl font-bold">Connect your computer</h2>
+          <h2 className="text-xl font-medium">Connect your computer</h2>
           {invite.connects ? (
             <>
               <p>
@@ -243,7 +243,7 @@ export function Join({
       {invite.purpose !== 'computer' ? (
         <section className="grid gap-3">
           {invite.purpose === 'person' ? (
-            <h2 className="text-xl font-bold">Choose a password</h2>
+            <h2 className="text-xl font-medium">Choose a password</h2>
           ) : null}
           {invite.adds_passkey ? (
             <>

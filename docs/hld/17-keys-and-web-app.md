@@ -73,7 +73,7 @@ Messages are read-only in this version. Unsent messages, folder bindings and the
 
 **Stack.** React, Radix and Tailwind with shadcn/ui-style components, built by Vite. The server stays on axum. Moving it to actix would rewrite every route and its tests without changing anything a user sees.
 
-**Colours.** Charcoal `#4c4648`, grey `#e4e4e4`, off-white `#fbfbfb` and white.
+**Look.** The web app follows tensorbee.io: warm paper `#f3f0eb`, near-black text `#292622`, brown `#57463a` for buttons and the current page, and DM Sans. Every page credits TENSORBEE with its mark and a link to tensorbee.io.
 
 **Terminal screen.** `postquay tui` stays and gets no new features. The commands and the web app cover everyday work, and the terminal screen is still the only live view for people with no server.
 

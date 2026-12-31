@@ -243,7 +243,7 @@ export function Channels({ channelId }: { channelId?: string }) {
   if (!chosen) {
     return (
       <div className="grid max-w-xl gap-3 p-5 md:p-10">
-        <h1 className="text-3xl font-bold">No channels yet</h1>
+        <h1 className="text-3xl font-light">No channels yet</h1>
         <p>
           In a project folder on a connected computer, run{' '}
           <code className="font-mono">postquay here</code>. It makes a channel for that project and
@@ -257,7 +257,7 @@ export function Channels({ channelId }: { channelId?: string }) {
   if (!channels.some((channel) => channel.channel_id === chosen)) {
     return (
       <div className="grid max-w-xl justify-items-start gap-3 p-5 md:p-10">
-        <h1 className="text-3xl font-bold">You cannot see this channel</h1>
+        <h1 className="text-3xl font-light">You cannot see this channel</h1>
         <p>It was removed, or you are no longer in it. Someone in the channel can add you.</p>
         <Link className="font-semibold underline" href="/">
           Go to your channels
@@ -409,7 +409,7 @@ function ChannelView({
       <h1 className="sr-only">
         {channels.find((channel) => channel.channel_id === channelId)?.name ?? 'Channel'}
       </h1>
-      <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-b border-line bg-white px-5 py-4 md:col-span-2">
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-b border-edge bg-white px-5 py-4 md:col-span-2">
         <nav
           ref={list}
           aria-label="Channels"
@@ -463,12 +463,12 @@ function ChannelView({
       </div>
       <div
         className={cn(
-          'border-line md:block md:min-h-0 md:overflow-y-auto md:border-r',
+          'border-edge md:block md:min-h-0 md:overflow-y-auto md:border-r',
           reading && 'hidden',
         )}
       >
         {detail.data && (reviewRows.length || reviewPage) ? (
-          <section aria-labelledby="channel-reviews" className="border-b border-line px-5 py-4">
+          <section aria-labelledby="channel-reviews" className="border-b border-edge px-5 py-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 id="channel-reviews" className="font-semibold">Reviews</h2>
               <button
@@ -518,7 +518,7 @@ function ChannelView({
         ) : null}
         <ul>
           {threads.map((entry) => (
-            <li key={entry.id} className="border-b border-line">
+            <li key={entry.id} className="border-b border-edge">
               <button
                 type="button"
                 ref={entry === thread ? pressed : undefined}
@@ -616,7 +616,7 @@ function Conversation({
         <Button variant="quiet" size="small" className="-ml-3 md:hidden" onClick={onBack}>
           Back to conversations
         </Button>
-        <h2 className="text-2xl font-bold">{thread.subject}</h2>
+        <h2 className="text-2xl font-normal">{thread.subject}</h2>
         <State thread={thread} />
       </div>
       <ol className="grid gap-6">

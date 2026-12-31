@@ -167,7 +167,7 @@ export function SignedIn({
           {told ? null : (
             <p
               role="status"
-              className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-white px-5 py-3"
+              className="flex flex-wrap items-center justify-between gap-3 border-b border-edge bg-white px-5 py-3"
             >
               The sign-in changed in another tab. You are now {stripBidi(me.name)} at{' '}
               {stripBidi(me.organisation)}.
@@ -177,7 +177,7 @@ export function SignedIn({
             </p>
           )}
           {first ? (
-            <p className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-white px-5 py-3 font-semibold">
+            <p className="flex flex-wrap items-center justify-between gap-3 border-b border-edge bg-white px-5 py-3 font-semibold">
               {describe(first).title} is waiting for you.
               <Link className="underline" href={`/approve/${first.approval_id}`}>
                 Review it
@@ -185,7 +185,7 @@ export function SignedIn({
             </p>
           ) : null}
           {me.can_change ? null : (
-            <p className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-white px-5 py-3">
+            <p className="flex flex-wrap items-center justify-between gap-3 border-b border-edge bg-white px-5 py-3">
               You can look around. To change anything, sign in with your password or passkey.
               <Link className="font-semibold underline" href={`/sign-in?next=${path}`}>
                 Sign in
