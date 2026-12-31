@@ -595,3 +595,113 @@ Show shared review status on the web and local or shared status in the TUI and C
 Run the revision-linked exit scenario locally and across devices. Include OpenCode, Pi and Oh My Pi as reviewer targets and validate both HTML guides. Follow [the design](18-task-memory-and-reviews.md#review-queue-and-operator-guidance).
 
 **Acceptance**  Record harness versions, revisions, checks and verdicts. Exercise unavailable commit, changed local diff, lost acknowledgement and revoked reviewer access. Compare queue, thread, export and audit history and list unverified hosts and OSes.
+
+## S17, Web/CLI-first fleets, role mobility and pre-send guardrails
+
+### F-084, Retire TUI and Python preview with CLI and web parity
+
+Confirm every operator action previously reachable only through `postquay tui` (tasks, reviews, updates, lifecycle/retention previews and channel controls) is available cleanly via the CLI and embedded web app, then remove `postquay tui`, `postquay demo`, the Ratatui/Crossterm dependencies and the Python Textual `preview.py` reference. Follow [the design](19-fleet-coordination.md#retiring-the-tui-and-easy-onboarding).
+
+**Acceptance**  Verify CLI and web coverage for every retired TUI flow. Confirm `postquay tui` and `postquay demo` are cleanly retired (or return clear CLI/web guidance if deprecated), `Cargo.toml` drops Ratatui/Crossterm, `preview.py` is removed, `python3 scripts/verify.py` passes without `textual`, and `tests/guide.rs` proves both HTML guides contain only live CLI/web commands.
+
+### F-085, One-command server Docker/binary setup and harness onboarding
+
+Deliver a zero-external-database Docker/Compose server package alongside the single binary plus guided `postquay serve --init`, and upgrade `postquay here` so one command per checkout binds a project/role and auto-installs the skill and local MCP config for the detected coding harness. Follow [the design](19-fleet-coordination.md#retiring-the-tui-and-easy-onboarding).
+
+**Acceptance**  Start a disposable server cleanly via the streamlined init flow, validate the Dockerfile/Compose manifest and config checks, and prove one-command `postquay here` binds a workspace and wires project-local skill and MCP configuration for Claude Code, Codex and Antigravity without manual config edits or contacting external services.
+
+### F-086, Multi-repo project fleets and durable role leases
+
+Introduce the Organisation → Project (Fleet) → Roles & Channels hierarchy with durable server-side Role Leases (`status`, `lease_epoch`, `machine_name`, `harness`, `repo`, `worktree_path`, `branch`, `head_sha`, verbatim `resume_command`, `last_heartbeat_utc`, `active_job_summary`) and `postquay fleet`. Preserve one-command single-repo channel ergonomics. Follow [the design](19-fleet-coordination.md#multi-repo-project-fleets-durable-role-leases-and-mobility).
+
+**Acceptance**  Create two separate multi-repo Projects in one Organisation with overlapping role names (`infra`, `build`) and prove complete isolation. Restart a client daemon and confirm `postquay fleet --json` still reports every role's machine, harness, repo/branch and copy-pasteable `resume_command`. Exercise migrations and backup/restore cleanly.
+
+### F-087, Atomic cross-machine role handover and durable coordinator failover
+
+Implement atomic `postquay role claim --force-handover` bumping `lease_epoch`, revoking the old machine's waiter/session token and transferring the unread cursor; extend coordinator fencing for heartbeat-miss offline detection, `coordinator_offline` alerts, operator deputy promotion, opt-in standby claim (strictly agent/operator-initiated) and `holder_offline` lock flagging with audited reclaim. Follow [the design](19-fleet-coordination.md#multi-repo-project-fleets-durable-role-leases-and-mobility).
+
+**Acceptance**  Move a role from home A to home B and prove home A's active waiter exits with `lease_revoked` while home B receives the exact unread cursor with zero replay or drop. Expire the coordinator lease, prove spokes continue sending and acquiring locks, verify a waking old coordinator is refused `coordinator_superseded`, promote a deputy cleanly and prove an offline holder's lock is flagged `holder_offline` until explicitly reclaimed with an audit reason.
+
+### F-088, Universal wake-up bridge, active job telemetry and topic routing
+
+Harden `postquay agent wait --heartbeat` with outbound reconnect and distinct exit codes (`new_message`, `approval_decided`, `coordinator_offline`, `lease_revoked`, `server_unreachable`, `timeout`), add `postquay agent job start|progress|finish` distinguishing `building` from `stalled`, and add multi-role topic channels, `@mentions`, `blocking`, `priority`, structured `git_ref` metadata and server-managed per-role ack cursors. Follow [the design](19-fleet-coordination.md#universal-wake-up-bridge-active-job-telemetry-and-topic-routing).
+
+**Acceptance**  Prove every `agent wait` exit code and JSON payload on loopback, verify heartbeat survival across a simulated long build job versus a missed-heartbeat stall, post once to `#releases` with `@mentions` and `blocking: true` reaching all subscribed roles without duplicate fan-out, and confirm per-role `agent ack` prevents duplicate delivery across restarts.
+
+### F-089, Pre-send security, secret, PHI and style guardrails
+
+Add a deterministic pre-send content validator enforced on both the client/daemon (before queueing or sending) and the server (before commit) scanning subjects, bodies, handoffs, decisions and text attachments against built-in secret/AWS/ARN/key/IP/PHI detectors and org/project rules. Follow [the design](19-fleet-coordination.md#pre-send-security-secret-phi-and-style-guardrails).
+
+**Acceptance**  Attempt sends and text attachments containing synthetic AWS access keys, account IDs/ARNs, PEM headers, internal IP literals, PHI fixtures and workspace-banned patterns; prove both client and direct server API calls refuse `content_policy_rejected` naming the rule ID and location, prove local/project rules cannot weaken org-level blocks, and sweep logs, database and diagnostics to confirm no matched secret material is persisted or printed.
+
+## S18, Context-clear continuity, decisions and full MCP
+
+### F-090, Project pinned decisions ledger
+
+Store project-scoped and channel-scoped pinned decisions with author, timestamp, thread provenance and `active | superseded` chain via CLI and server API. Follow [the design](19-fleet-coordination.md#context-clear-continuity-decisions-runbook-checklist-briefings-and-full-mcp).
+
+**Acceptance**  Pin a decision from a thread, supersede it with a newer ruling, verify `decisions --active` returns only active rulings while full history preserves the chain and provenance link, and enforce project/channel membership boundaries.
+
+### F-091, Pending operational and deploy runbook checklist
+
+Add a durable checklist of operational and deploy-time actions attached to a project or merge that stays open until explicitly marked executed with actor and verification note. Follow [the design](19-fleet-coordination.md#context-clear-continuity-decisions-runbook-checklist-briefings-and-full-mcp).
+
+**Acceptance**  Add two pre-upgrade actions, confirm both appear in pending checklist views and briefings across restarts, mark one executed with evidence and verify only the remaining open item stays active.
+
+### F-092, Deterministic role briefing and explicit session handoffs
+
+Implement `postquay agent brief [--format md|json]` compiling open `requires_response` inbox/outbox items, active blockers, pinned decisions, active locks, pending deploy checklist items, latest handoff note and recent threads, plus versioned `postquay agent handoff --note`. Follow [the design](19-fleet-coordination.md#context-clear-continuity-decisions-runbook-checklist-briefings-and-full-mcp).
+
+**Acceptance**  Record a handoff note, open question, pinned decision, active lock and deploy item, clear session context and rotate to a second harness; verify `agent brief` produces bounded, deterministic Markdown and JSON containing every required section and respecting channel/project visibility.
+
+### F-093, Full-surface local MCP server
+
+Expand `postquay agent mcp` (strictly local outbound agent → server calls) to expose inbox, send, reply, ack, brief, handoff, decisions, checklist, locks, sync-check, job telemetry and approval requests alongside S15 task memory tools. Follow [the design](19-fleet-coordination.md#context-clear-continuity-decisions-runbook-checklist-briefings-and-full-mcp).
+
+**Acceptance**  Exercise every new MCP tool against a loopback server, compare results with the CLI equivalents, verify pre-send guardrails apply identically over MCP, and confirm unbound or revoked sessions fail closed.
+
+## S19, Multi-repo coordination registries and searchable audit trail
+
+### F-094, Disjoint allocation locks and atomic sequence pools
+
+Add server-enforced named allocation locks (for example branch holds and keyed migration slots) and atomic monotonic sequence pools (for example per-zone SQL migration numbers and sequential story keys) with fencing, release audit and `holder_offline` flagging. Follow [the design](19-fleet-coordination.md#multi-repo-coordination-registries-and-searchable-audit-trail).
+
+**Acceptance**  Race concurrent requests from two homes against a keyed lock (one winner, one conflict naming holder) and against an atomic sequence pool (strictly disjoint monotonic values with idempotent `operation_id` replay). Expire the holder's role lease, verify `holder_offline` flagging, and prove audited `lock reclaim --force --reason` records the actor and reason.
+
+### F-095, Touched-file sync registry and overlap warnings
+
+Add `postquay agent sync-check` registering `(repo, branch, touched_paths[])` per active role and immediately returning overlapping paths edited by other active roles on the same repository. Follow [the design](19-fleet-coordination.md#multi-repo-coordination-registries-and-searchable-audit-trail).
+
+**Acceptance**  Register overlapping and disjoint path sets from two roles on `acme-app` and a third role on `acme-infra`; prove exact overlap warnings on the same repo, zero false positives across different repos, and automatic clearance when a branch/role releases or completes.
+
+### F-096, Searchable audit trail and Markdown export
+
+Add SQLite FTS5 search across visible messages, pinned decisions, handoffs and role lease history (`postquay search`) plus explicit Markdown thread export (`postquay thread ID --export md`), respecting visibility, retention trimming and purge tombstones. Follow [the design](19-fleet-coordination.md#multi-repo-coordination-registries-and-searchable-audit-trail).
+
+**Acceptance**  Search across threads, decisions and past leases from two organisations and prove strict tenant/channel isolation. Trim and purge a channel, confirm retired/purged text disappears from FTS5 immediately and stays absent after backup restore, and verify Markdown thread export redacts unavailable linked content cleanly.
+
+## S20, Web operator cockpit, action approvals and GitHub PR/CI bridge
+
+### F-097, Generic human-in-the-loop action approval gates
+
+Extend F-067's signed approval flow to agent-submitted `kind: approval_request` items (such as production `terraform apply` or release countersignature) with scope and plan/diff digest; operator Approve/Reject with passkey or password re-authentication writes an immutable `human_decision` event waking the waiting agent with exit code `11`. Follow [the design](19-fleet-coordination.md#web-operator-cockpit-action-approvals-and-optional-github-prci-bridge).
+
+**Acceptance**  Submit an `approval_request` from a role, prove a non-admin or agent session cannot self-approve, approve and reject via Web App and `postquay server approve` with re-auth, verify the signed `human_decision` event wakes `agent wait` with exit code `11` and cannot be replayed across different scopes.
+
+### F-098, Web fleet cockpit and operator direct-send
+
+Upgrade the embedded React web app into the multi-project operator cockpit: live Project/Role cards (status, harness, machine, repo/branch, running job telemetry, copyable `resume_command`), coordinator health banner with 1-click deputy promotion, Approvals queue, Pinned Decisions, Allocation Locks, Search and Direct-Send / Broadcast to any role or topic. Follow [the design](19-fleet-coordination.md#web-operator-cockpit-action-approvals-and-optional-github-prci-bridge).
+
+**Acceptance**  Exercise every new Web App surface with Vitest unit/page tests and Rust `tests/web.rs` integration checks (including CSRF, bidi stripping, cross-org isolation, view-only link restrictions and narrow-viewport accessibility), verify `web/dist` builds cleanly, and confirm direct-send from the web app wakes a waiting role via `agent wait`.
+
+### F-099, Optional GitHub PR and CI outbound event bridge
+
+Add an opt-in outbound `ETag` poller inside `postquay serve` (requiring zero inbound ports, public IP or Tailscale) posting PR open, CI green/red, review requested and PR merged events into configured project channels, plus an optional HMAC-verified inbound webhook route for public HTTPS deployments. Follow [the design](19-fleet-coordination.md#web-operator-cockpit-action-approvals-and-optional-github-prci-bridge).
+
+**Acceptance**  Test the outbound poller against a local stub HTTP server verifying `If-None-Match` 304 handling, idempotent event deduplication across restarts, token redaction in logs/diagnostics, rate-limit backoff and immediate wake of a waiting reviewer role; test webhook HMAC signature verification and invalid-signature refusal without contacting live GitHub.
+
+### F-100, Five-repo fleet pilot and migration playbook
+
+Run an end-to-end synthetic five-repository, multi-home, multi-harness pilot mirroring the real hub-and-spoke workflow (role handover, coordinator crash and deputy failover, concurrent migration/story-key lock races, touched-file overlap, pre-send secret refusal, human approval gate, outbound PR/CI stub events and legacy SMB cutover) and update both HTML guides and [the five-repo playbook](../examples/multi-repo-fleet-playbook.md). Follow [the design](19-fleet-coordination.md#web-operator-cockpit-action-approvals-and-optional-github-prci-bridge).
+
+**Acceptance**  Execute the complete synthetic five-repo pilot on loopback with disposable homes, verify zero leaked secrets and clean daemon teardown, confirm `tests/guide.rs` validates every copyable command in both HTML guides and `python3 scripts/verify.py` passes cleanly.

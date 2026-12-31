@@ -14,6 +14,8 @@ The [backlog](BACKLOG.md) owns state, assignments and dependencies. Read the [ac
 | Agent integration | S09 | Host-by-host results for the five coding tools |
 | Release | S10–S11 | Migration rehearsal, native packages and operational sign-off |
 | Simple setup | S12 | One link to join, no identity provider, and a web app |
+| Task memory & reviews | S13–S16 | Local and shared task memory, seven harnesses, and revision-linked reviews |
+| Multi-repo fleets | S17–S20 | Web/CLI-first fleets, durable coordinator failover, continuity briefings, registries and approvals |
 
 ## Release boundaries
 
@@ -288,3 +290,64 @@ Design: [docs/hld/18-task-memory-and-reviews.md](../hld/18-task-memory-and-revie
 - F-081 · Findings, verdicts and re-review (L)
 - F-082 · Review queue and evidence export (M)
 - F-083 · Local and cross-machine review pilot (M)
+
+## S17, Web/CLI-first fleets, role mobility and pre-send guardrails
+
+Milestone: Multi-repo fleets
+
+Goal: Retire the TUI in favour of the web app and CLI, simplify server and agent setup, add multi-repo project fleets with durable role leases and coordinator failover, and enforce pre-send secret and PHI guardrails before pilot traffic.
+
+Exit: Start a server from the streamlined setup, onboard two disposable homes into one multi-repo project, hand over a role atomically across homes, prove coordinator offline detection and deputy failover, wake on topic/@mention messages while distinguishing active builds from stalls, and refuse a secret/ARN/PHI payload before send or storage.
+
+Design: [docs/hld/19-fleet-coordination.md](../hld/19-fleet-coordination.md)
+
+- F-084 · Retire TUI and Python preview with CLI and web parity (M)
+- F-085 · One-command server Docker/binary setup and harness onboarding (M)
+- F-086 · Multi-repo project fleets and durable role leases (L)
+- F-087 · Atomic cross-machine role handover and durable coordinator failover (L)
+- F-088 · Universal wake-up bridge, active job telemetry and topic routing (M)
+- F-089 · Pre-send security, secret, PHI and style guardrails (M)
+
+## S18, Context-clear continuity, decisions and full MCP
+
+Milestone: Multi-repo fleets
+
+Goal: Let any freshly cleared or rotated coding session across Claude Code, Codex and Antigravity inherit open questions, pinned rulings, deploy actions and handoff context in one command or MCP call.
+
+Exit: Clear and rotate a session across two harnesses; `agent brief` and `agent mcp` return identical open `requires_response` items, active pinned decisions, pending deploy actions and the latest handoff note without copying prompts.
+
+Design: [docs/hld/19-fleet-coordination.md](../hld/19-fleet-coordination.md)
+
+- F-090 · Project pinned decisions ledger (M)
+- F-091 · Pending operational and deploy runbook checklist (S)
+- F-092 · Deterministic role briefing and explicit session handoffs (M)
+- F-093 · Full-surface local MCP server (L)
+
+## S19, Multi-repo coordination registries and searchable audit trail
+
+Milestone: Multi-repo fleets
+
+Goal: Prevent cross-repo migration, story-key and file-edit collisions with server-enforced registries and make messages, decisions and lease history searchable and exportable.
+
+Exit: Race two roles for disjoint SQL migration slots and story keys with strict unique winners, trigger a live touched-file overlap warning before PR conflict, trace a past decision with FTS5 search and export its thread to Markdown while keeping retired/purged content absent.
+
+Design: [docs/hld/19-fleet-coordination.md](../hld/19-fleet-coordination.md)
+
+- F-094 · Disjoint allocation locks and atomic sequence pools (L)
+- F-095 · Touched-file sync registry and overlap warnings (M)
+- F-096 · Searchable audit trail and Markdown export (M)
+
+## S20, Web operator cockpit, action approvals and GitHub PR/CI bridge
+
+Milestone: Multi-repo fleets
+
+Goal: Give operators one web control plane for multi-repo fleets, human approval gates for high-risk agent actions, optional outbound GitHub PR/CI notifications and a verified five-repo migration playbook.
+
+Exit: An agent requests approval for a synthetic production infrastructure change and waits; the operator approves in the web app with re-authentication, waking the agent with a signed decision; the operator messages a role from the web cockpit; outbound PR/CI polling wakes the reviewer channel; and the five-repo synthetic fleet pilot passes.
+
+Design: [docs/hld/19-fleet-coordination.md](../hld/19-fleet-coordination.md)
+
+- F-097 · Generic human-in-the-loop action approval gates (L)
+- F-098 · Web fleet cockpit and operator direct-send (L)
+- F-099 · Optional GitHub PR and CI outbound event bridge (M)
+- F-100 · Five-repo fleet pilot and migration playbook (M)

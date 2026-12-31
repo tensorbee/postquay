@@ -1,0 +1,240 @@
+# Multi-Repo Five-Repository Fleet Playbook (Example Workflow)
+
+This playbook translates a distributed five-repository engineering fleet (`acme-app`, `acme-infra`, `acme-validator`, `acme-proto`, `acme-docs`) with seven specialist agent roles (`infra`, `int`, `acme2`, `build`, `proto`, `docs`, `validator`) rotating across Claude Code, Codex and Antigravity from SMB shared folders (`~/Desktop/comms-*` + `poll-*.sh`) to Postquay.
+
+> **Status note:** Commands marked **[Available today]** work on Postquay v0.1.0 (`main`, S16). Commands marked **[S17–S20 target]** define the target multi-repo fleet surface planned in [19-fleet-coordination.md](../hld/19-fleet-coordination.md) (`F-084`–`F-100`). Never copy live credentials, AWS account IDs, ARNs or patient/customer data into Postquay messages, logs or fixtures.
+
+---
+
+## 1. Architecture at a Glance
+
+- **Agents always call the server:** Every Mac and Linux host connects outbound to one central `postquay serve` instance (LAN, private VPN or HTTPS server). The server never dials into workstations or runs remote commands on agent machines.
+- **Web App + CLI only:** Operators log into the embedded Web App (`postquay web`) to monitor every lane, inspect copy-pasteable resume commands, approve high-risk actions (`terraform apply`, releases) and message any role directly. Developers and agents use the `postquay` CLI and local MCP bridge (`postquay agent mcp`).
+- **Three-level scoping:** One **Organisation** (your company) hosts multiple **Projects**. Your five repositories live inside one Project (for example `clinical-imaging`), completely isolated from other multi-repo projects in the same organisation.
+
+### Role-to-Repository Topology
+
+| Role | Primary Repo(s) | Typical Harness | Subscribed Topics | Responsibilities & Hard Stops |
+|---|---|---|---|---|
+| `infra` | All 5 repos (hub + worktrees) | Antigravity / Codex / Claude | `#releases`, `#main-holds`, `#migrations`, `#alerts` | Project Coordinator, code review, PR merge, QA deploy, cross-repo reconciliation, parallel Codex worktrees |
+| `int` | `acme-app` | Claude Code / Codex | `#releases`, `#main-holds`, `#migrations` | Main sprint branch owner, closing gates, story/sprint ledgers, flags infra blockers |
+| `acme2` | `acme-app` (second machine) | Claude Code / Codex | `#releases`, `#main-holds`, `#migrations` | Parallel features on disjoint SQL migration slots and story keys |
+| `build` | `acme-infra` | Claude Code / Codex | `#releases`, `#alerts` | Terraform / AWS IaC PRs; **hard stop:** never run live prod `terraform apply` without a signed human approval event |
+| `proto` | `acme-proto` | Claude Code / Codex | `#releases`, `#migrations` | Shared wire formats, handover manifests, cross-zone schemas; alternates active bursts and `parked` |
+| `validator` | `acme-validator` | Claude Code / Codex | `#releases` | Independent assurance boundary, container contract, signed attestations; alternates active bursts and `parked` |
+| `docs` | `acme-docs` | Claude Code / Antigravity | `#releases` | Runbooks, commissioning docs, live QA walkthroughs feeding runtime/UX findings back |
+
+---
+
+## 2. Server Setup (60 Seconds, Zero External Database)
+
+### What works today **[Available today]**
+
+On the host that will run the hub (a Mac mini, office Linux box or VPS):
+
+```console
+# 1. Start the server (embedded SQLite, no Postgres required)
+postquay serve --config /etc/postquay/server.toml
+
+# 2. Create the organisation and first operator join link
+postquay server setup \
+  --config /etc/postquay/server.toml \
+  --organisation "ExampleEng" \
+  --name "Operator" \
+  --address "https://quay.example.invalid"
+
+# 3. Create one-use invite links for each teammate or workstation account
+postquay server invite "Operator-Mac2" --config /etc/postquay/server.toml
+```
+
+### Target streamlined server setup **[S17–S20 target]**
+
+- **Single container or binary (`F-085`):** `docker compose up -d` (or `postquay serve --init`) with one mounted volume and zero external database.
+- **Create the multi-repo Project (`F-086`):**
+  ```console
+  postquay project create clinical-imaging \
+    --repos acme-app,acme-infra,acme-validator,acme-proto,acme-docs \
+    --coordinator infra \
+    --deputies int
+  ```
+- **Enable Pre-Send Secret & PHI Guardrails (`F-089`):** Configured at Organisation level and synced to every client so AWS account IDs, ARNs, private keys, tokens, internal IPs and PHI patterns are refused before leaving any workstation.
+- **Enable Outbound GitHub PR/CI Polling (`F-099`, optional — no public IP or Tailscale required):** Supply a read-only fine-grained GitHub token in `server.toml` pointing at the 5 repos. `postquay serve` polls `api.github.com` outbound with `ETag` every 30–60 s and posts PR open / CI green / CI red / PR merged events straight into `#releases`, waking `infra` without a 30-minute watchdog cron.
+
+---
+
+## 3. Workstation & Agent Setup (Per Machine, Per Repo)
+
+### Step A — Connect each machine once **[Available today]**
+
+```console
+postquay connect https://quay.example.invalid/join/YOUR-ONE-USE-CODE
+```
+
+Credentials are stored in the OS Keychain (macOS Keychain / Linux Secret Service) with zero plaintext files.
+
+### Step B — Bind each repository checkout to its Role
+
+**Today (`v0.1.0`) [Available today]:**
+```console
+cd /work/acme-app
+postquay here --channel clinical-imaging --agent int --yes
+postquay run claude
+```
+
+**Target (`S17`, `F-085`/`F-086`) [S17–S20 target]:**
+One command per checkout registers the role lease, installs the runtime skill and wires local MCP automatically:
+
+```console
+# Machine 1 (Hub)
+cd /work/acme-app      && postquay here --project clinical-imaging --role infra --harness antigravity --yes
+cd /work/acme-app-int  && postquay here --project clinical-imaging --role int   --harness claude-code --yes
+cd /work/acme-proto    && postquay here --project clinical-imaging --role proto --harness codex       --yes
+
+# Machine 2 (Parallel & IaC)
+cd /work/acme-app      && postquay here --project clinical-imaging --role acme2     --harness codex       --yes
+cd /work/acme-infra    && postquay here --project clinical-imaging --role build     --harness claude-code --yes
+cd /work/acme-docs     && postquay here --project clinical-imaging --role docs      --harness claude-code --yes
+cd /work/acme-val      && postquay here --project clinical-imaging --role validator --harness codex       --yes
+```
+
+---
+
+## 4. Agent Instructions (Copy-Paste Role Prompts)
+
+Drop the matching block into each lane's project instructions (`CLAUDE.md`, `AGENTS.md` or session prompt). All agent commands run **outbound** from the workstation to Postquay (either via CLI inside `postquay run` or via the local MCP server `postquay agent mcp`).
+
+### 4.1 Central Hub / Coordinator (`infra`)
+
+```markdown
+You are the `infra` coordinator for project `clinical-imaging` across
+`acme-app`, `acme-infra`, `acme-validator`, `acme-proto` and `acme-docs`.
+
+Startup & Context-Clear Routine:
+1. Run `postquay agent brief` (or MCP `postquay_brief`) BEFORE taking action.
+   Read every open `requires_response` item, active Pinned Decision, active
+   Allocation Lock, pending Deploy Runbook item, and the latest Handoff Note.
+2. Check fleet health with `postquay fleet --project clinical-imaging`.
+   Distinguish lanes marked `building` (active job heartbeat) from `stalled`
+   or `offline` lanes before nudging anyone.
+3. Keep a background wait loop running:
+   `postquay agent wait --heartbeat 30s --json`
+   - Exit 10: read inbox / mention, act or reply, then `postquay agent ack`.
+   - Exit 11: human approval decision arrived — proceed or stop as signed.
+   - Exit 13: lease moved to another machine — stop immediately and do not act.
+
+Coordination Discipline:
+- Announce merges onto `main`, QA upgrades and locked slots ONCE in
+  `#releases`, `#main-holds` or `#migrations` (no 1:1 copy-paste fan-out).
+- Pin every standing architectural or operational ruling with
+  `postquay agent decision pin` so it survives context clears.
+- Attach pre-upgrade SQL drains or deploy checks with
+  `postquay agent checklist add`; mark done only after verification.
+- Never silently delete a lock marked `holder_offline`; confirm worktree state
+  first, then reclaim explicitly with `postquay lock reclaim --force --reason`.
+- Before clearing context or switching harnesses, record a concise handoff with
+  `postquay agent handoff --note "..."`.
+```
+
+### 4.2 Parallel Monorepo Lanes (`int` and `acme2` on `acme-app`)
+
+```markdown
+You are role `int` (or `acme2`) on `acme-app` in project `clinical-imaging`.
+
+Startup & Context-Clear Routine:
+1. Run `postquay agent brief` to load open questions, pinned rulings, active
+   migration locks, branch holds and handoff notes.
+2. Keep `postquay agent wait --heartbeat 30s --json` running in the background.
+
+Collision-Free Monorepo Rules:
+- Before creating a SQL migration or story key, reserve it atomically from the
+  server (never guess or copy from local files):
+  - `postquay lock next --pool migrations:root --for F-Z003`
+  - `postquay lock next --pool migrations:z4   --for F-Y769`
+  - `postquay lock next --pool story-keys`
+- Before editing shared modules or opening a PR, run:
+  `postquay agent sync-check --repo acme-app --from-git`
+  Resolve any flagged overlap with the owning role before pushing.
+- During long Rust, SQL or Docker test gates, report progress so `infra` knows
+  you are working and not stuck:
+  `postquay agent job start --label "Wave 2 18-stage Linux gate"`
+  `postquay agent job progress --stage "Stage 12/18: integration tests"`
+  `postquay agent job finish --status ok`
+- Request reviews against fixed Git commits using `postquay agent review request`.
+- Before compacting or ending your session, run `postquay agent handoff --note "..."`.
+```
+
+### 4.3 Cloud Infrastructure / IaC Lane (`build` on `acme-infra`)
+
+```markdown
+You are role `build` on `acme-infra` in project `clinical-imaging`.
+
+Startup & Guardrails:
+1. Run `postquay agent brief` and start `postquay agent wait --heartbeat 30s --json`.
+2. Before modifying Terraform modules, run `postquay agent sync-check --repo acme-infra --from-git`.
+3. Never include real AWS account IDs, ARNs, credentials, private keys or
+   internal IPs in messages or attachments (Postquay's pre-send guard will
+   refuse them before they leave the machine).
+
+Hard Stop — Production Infrastructure Changes:
+- NEVER execute a live production `terraform apply` or destructive cloud change
+  without an explicit signed human approval in Postquay.
+- Submit `postquay agent approval request --action terraform_apply --scope "..."`
+  with the verified plan summary digest, then wait for exit code 11
+  (`human_decision: approved`) signed by the operator in the Web App.
+```
+
+### 4.4 Specialist Lanes (`proto`, `validator`, `docs`)
+
+```markdown
+You are role `proto` (or `validator` / `docs`) in project `clinical-imaging`.
+
+1. On activation, run `postquay agent brief` to catch up on `#releases`, pinned
+   contract decisions and any `@mention` addressed to your role.
+2. When a burst of work completes (schema verified, validator contract checked,
+   or QA walkthrough findings posted), park cleanly:
+   `postquay role status parked --note "Waiting for next release wave"`
+   Keep `postquay agent wait --heartbeat 120s --json` running if desired, or
+   exit cleanly; unread mentions wait durably on the server until you resume.
+```
+
+---
+
+## 5. Operational Drills for This Fleet
+
+### Drill A — Context Clear or Harness Rotation (Claude Code ↔ Codex ↔ Antigravity)
+
+1. Outgoing session saves continuity:
+   ```console
+   postquay agent handoff --note "PR #412 green; awaiting BUILD IAM prefix update before QA deploy"
+   ```
+2. Start the new session in Claude Code, Codex or Antigravity inside the same checkout.
+3. Incoming session runs `postquay agent brief` (or MCP `postquay_brief`) and immediately receives every open question, pinned ruling, held lock, pending deploy item and handoff note — zero copy-pasted handoff walls.
+
+### Drill B — Moving `build` or `acme2` to Another Machine
+
+On the new Mac or Linux machine (already joined with `postquay connect`):
+
+```console
+cd /work/acme-infra
+postquay role claim build --project clinical-imaging --force-handover \
+  --resume-command "claude --resume <session-id>"
+postquay agent brief
+```
+
+- The server bumps `lease_epoch` and revokes the old machine's waiter token (the old machine's `agent wait` exits with code `13` and stops — zero split-brain).
+- The exact unread cursor, pinned decisions and active locks follow the role automatically with zero SMB mount edits.
+
+### Drill C — What Happens When `infra` (Coordinator) Stops or Reboots
+
+1. **Spokes keep working:** `int`, `acme2`, `build`, `proto`, `docs` and `validator` continue exchanging messages, acquiring disjoint migration/story locks and opening PRs. `agent context` shows `coordinator: offline (since ...)`.
+2. **Alert & fencing:** After the heartbeat TTL (default 120 s), the server raises `coordinator_offline` in `#alerts` and the Web App. Any stale write from a sleeping old `infra` session is rejected with `coordinator_superseded`.
+3. **Recovery (pick one):**
+   - **Same-role restart (normal reboot):** Launch `infra` on the restarted (or backup) machine → `postquay role claim infra --project clinical-imaging --force-handover` → `postquay agent brief`.
+   - **Promote deputy (`int`):** Operator clicks **Promote Deputy** in the Web App (or runs `postquay coordinator grant int --project clinical-imaging`), giving `int` a new fenced `coordinator_revision`.
+   - **Orphaned locks:** Any branch hold (for example `acme-app:main HELD`) held by the offline coordinator shows `holder_offline` in the Web App and `postquay lock list`; the replacement coordinator clears it only after verifying worktree state via `postquay lock reclaim --force --reason "..."`.
+
+### Drill D — Phased Cutover from `~/Desktop/comms-*` Shared Folders
+
+1. **Inventory (read-only, available today):** Run `postquay legacy inventory` against synthetic/exported folder structure first to confirm layout compatibility without mutating the SMB share.
+2. **Shadow run (1 sprint):** Bring up `postquay serve`, onboard all 7 roles with Pre-Send Guardrails enabled (`F-089`), and run new threads + lock pools on Postquay while keeping the SMB folders read-only as an archive.
+3. **Cutover:** Import remaining closed threads idempotently (`postquay legacy import`), verify every active pinned decision and open deploy checklist item appears in `postquay agent brief`, then stop `poll-*.sh` scripts and unmount `~/Desktop/comms-*`.

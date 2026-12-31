@@ -1,26 +1,28 @@
-# Current Sprint, S16
+# Current Sprint, S17
 
-Branch: `sprint/s16`
+Branch: `sprint/s17`
 
-## S16, Revision-linked review requests
+## S17, Web/CLI-first fleets, role mobility and pre-send guardrails
 
-Milestone: Verify a fix at its exact revision
+Milestone: Multi-repo fleets
 
-Goal: Make requests, findings, re-review and verdict history easy to follow locally and across devices.
+Goal: Retire the TUI in favour of the web app and CLI, simplify server and agent setup, add multi-repo project fleets with durable role leases and coordinator failover, and enforce pre-send secret and PHI guardrails before pilot traffic.
 
-Exit: Request review at A, record a finding, fix at B and verify B in a new pass. Repeat across two disposable homes and a loopback server, with an unavailable commit and reconnect retry. Verify the review, recovery and export HTML examples.
+Exit: Start a server from the streamlined setup, onboard two disposable homes into one multi-repo project, hand over a role atomically across homes, prove coordinator offline detection and deputy failover, wake on topic/@mention messages while distinguishing active builds from stalls, and refuse a secret/ARN/PHI payload before send or storage.
 
-Design: [docs/hld/18-task-memory-and-reviews.md](../hld/18-task-memory-and-reviews.md)
+Design: [docs/hld/19-fleet-coordination.md](../hld/19-fleet-coordination.md)
 
 Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [acceptance checks](../hld/16-development-backlog.md).
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-080 | [plan](../../.claude/plans/F-080-design.md) | Request a review of a fixed Git revision | M | done | - | F-071, F-075 |
-| F-081 | [plan](../../.claude/plans/F-081-design.md) | Findings, verdicts and re-review | L | done | - | F-080 |
-| F-082 | [plan](../../.claude/plans/F-082-design.md) | Review queue and evidence export | M | done | - | F-081 |
-| F-083 | [plan](../../.claude/plans/F-083-design.md) | Local and cross-machine review pilot | M | done | - | F-082, F-079 |
+| F-084 | - | Retire TUI and Python preview with CLI and web parity | M | pending | - | F-069, F-083 |
+| F-085 | - | One-command server Docker/binary setup and harness onboarding | M | pending | - | F-084, F-068, F-079 |
+| F-086 | - | Multi-repo project fleets and durable role leases | L | pending | - | F-085, F-064 |
+| F-087 | - | Atomic cross-machine role handover and durable coordinator failover | L | pending | - | F-086, F-034 |
+| F-088 | - | Universal wake-up bridge, active job telemetry and topic routing | M | pending | - | F-087, F-049 |
+| F-089 | - | Pre-send security, secret, PHI and style guardrails | M | pending | - | F-086, F-028 |
 
-Ready to start: none
+Ready to start: F-084
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.

@@ -89,3 +89,20 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-081 | Findings, verdicts and re-review | S16 | L | done | - | F-080 |
 | F-082 | Review queue and evidence export | S16 | M | done | - | F-081 |
 | F-083 | Local and cross-machine review pilot | S16 | M | done | - | F-082, F-079 |
+| F-084 | Retire TUI and Python preview with CLI and web parity | S17 | M | pending | - | F-069, F-083 |
+| F-085 | One-command server Docker/binary setup and harness onboarding | S17 | M | pending | - | F-084, F-068, F-079 |
+| F-086 | Multi-repo project fleets and durable role leases | S17 | L | pending | - | F-085, F-064 |
+| F-087 | Atomic cross-machine role handover and durable coordinator failover | S17 | L | pending | - | F-086, F-034 |
+| F-088 | Universal wake-up bridge, active job telemetry and topic routing | S17 | M | pending | - | F-087, F-049 |
+| F-089 | Pre-send security, secret, PHI and style guardrails | S17 | M | pending | - | F-086, F-028 |
+| F-090 | Project pinned decisions ledger | S18 | M | pending | - | F-086, F-088 |
+| F-091 | Pending operational and deploy runbook checklist | S18 | S | pending | - | F-086, F-090 |
+| F-092 | Deterministic role briefing and explicit session handoffs | S18 | M | pending | - | F-087, F-088, F-090, F-091, F-075 |
+| F-093 | Full-surface local MCP server | S18 | L | pending | - | F-092, F-078 |
+| F-094 | Disjoint allocation locks and atomic sequence pools | S19 | L | pending | - | F-087, F-092 |
+| F-095 | Touched-file sync registry and overlap warnings | S19 | M | pending | - | F-086, F-094 |
+| F-096 | Searchable audit trail and Markdown export | S19 | M | pending | - | F-090, F-092, F-082 |
+| F-097 | Generic human-in-the-loop action approval gates | S20 | L | pending | - | F-067, F-088, F-089 |
+| F-098 | Web fleet cockpit and operator direct-send | S20 | L | pending | - | F-069, F-087, F-094, F-096, F-097 |
+| F-099 | Optional GitHub PR and CI outbound event bridge | S20 | M | pending | - | F-088, F-098 |
+| F-100 | Five-repo fleet pilot and migration playbook | S20 | M | pending | - | F-093, F-095, F-098, F-099 |
