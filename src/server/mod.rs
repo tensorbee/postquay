@@ -198,6 +198,7 @@ impl Drop for DownloadGuard {
 /// Shared state for the HTTP handlers and the writer.
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) restore_epoch: uuid::Uuid,
     inner: Arc<StateInner>,
 }
 
@@ -232,6 +233,7 @@ struct StateInner {
 impl AppState {
     pub fn new(listen: SocketAddr, schema_version: i64, clock: Arc<dyn Clock>) -> Self {
         Self {
+            restore_epoch: uuid::Uuid::nil(),
             inner: Arc::new(StateInner {
                 readiness: AtomicU8::new(Readiness::Starting as u8),
                 writer_up: Arc::new(AtomicBool::new(false)),
@@ -572,7 +574,27 @@ async fn serve_async(
 
     let needs_setup = people::needs_setup(&connection)
         .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
-    let state = AppState::new(listen, schema_version, clock.clone());
+    let marker = config.data_dir.join(crate::backup::RESTORE_EPOCH_FILE);
+    let invalid_epoch = || {
+        ServeError::runtime(
+            "restore_epoch_invalid",
+            "The server restore marker could not be read.",
+        )
+    };
+    let restore_epoch = match std::fs::symlink_metadata(&marker) {
+        Ok(metadata)
+            if metadata.is_file()
+                && metadata.len() == 36
+                && !fs::is_symlink_or_reparse(&metadata) =>
+        {
+            let value = std::fs::read_to_string(&marker).map_err(|_| invalid_epoch())?;
+            uuid::Uuid::parse_str(&value).map_err(|_| invalid_epoch())?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => uuid::Uuid::nil(),
+        _ => return Err(invalid_epoch()),
+    };
+    let mut state = AppState::new(listen, schema_version, clock.clone());
+    state.restore_epoch = restore_epoch;
     let writer = db::Writer::start(
         connection,
         db::WRITER_QUEUE_CAPACITY,

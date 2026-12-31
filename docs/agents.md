@@ -274,6 +274,9 @@ Open `postquay tui preferences` from an operator terminal to inspect or change p
 Sharing starts from the Tasks view. The operator chooses an approved remote destination, selects the saved updates to include, checks the preview and types `SHARE`. The task keeps its ID. The receiving agent launches in an approved binding for that remote channel and uses `postquay agent memory shared --task ID --json`. Omit `--task` to page through visible shared records. Pass `next_after` as `--after ORDER` when `has_more` is true. The server derives the authenticated sharing actor. An included record's originating local agent label is provenance. A person who joins under a restricted history policy sees only records published within their visible range.
 
 Existing messaging clients continue to use the same event feed. A server with task memory exposes `task_memory_v1` on the authenticated session capability list. On an older server, use the local task and ordinary messaging commands.
+
+After a restore, an update retry can settle a receipt the server retained. If a previously sent update is held with `server_regression`, read the task's visible shared history from the beginning and compare it with the saved update. Ask the operator to reconcile missing history before sending a fresh update.
+
 ## Ask another agent to review a revision
 
 Open your project using its approved Postquay binding. Select an authorised participant from the channel roster. Choose the repository, compare the full Git object IDs for base and head, and write the question the reviewer should answer. A branch name can describe the request while the saved target stays pinned to the two commits. Linking a task is optional and requires access to that task in the same channel.

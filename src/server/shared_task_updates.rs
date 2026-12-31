@@ -23,6 +23,7 @@ pub struct Anchor {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Update {
+    restore_epoch: Option<String>,
     operation_id: String,
     session_id: String,
     generation: i64,
@@ -56,11 +57,17 @@ pub fn append(
     channel_id: &str,
     task_id: &str,
     request: Update,
+    restore_epoch: uuid::Uuid,
     now: SystemTime,
 ) -> Result<Value, AuthError> {
     let task = shared_tasks::uuid(task_id)?;
     let operation = shared_tasks::uuid(&request.operation_id)?;
     let session = shared_tasks::uuid(&request.session_id)?;
+    let expected_epoch = request
+        .restore_epoch
+        .as_deref()
+        .map(|value| uuid::Uuid::parse_str(value).map_err(|_| AuthError::InvalidPayload))
+        .transpose()?;
     let anchor_event = shared_tasks::uuid(&request.anchor.event_id)?;
     if request.generation <= 0 || request.anchor.order <= 0 {
         return Err(AuthError::InvalidPayload);
@@ -134,6 +141,9 @@ pub fn append(
             &outcome,
             revision,
         ));
+    }
+    if expected_epoch.is_some_and(|expected| expected != restore_epoch) {
+        return Err(AuthError::ServerRegression);
     }
     if channel.state != ChannelState::Open || channel.phase != "open" {
         return Err(AuthError::ChannelNotOpen);

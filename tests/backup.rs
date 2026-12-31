@@ -1461,8 +1461,58 @@ fn restored_shared_task_retirement_blocks_old_content_and_replay() {
     let token = Some(pilot.admin_token.as_str());
     let (status, original) = post(pilot.server.address, &endpoint, &published, token);
     assert_eq!(status, 200, "{original}");
+    let (status, live_session) = get(pilot.server.address, "/v1/session", token);
+    assert_eq!(status, 200, "{live_session}");
+    let stable_task = uuid::Uuid::new_v4().to_string();
+    let stable_brief = uuid::Uuid::new_v4().to_string();
+    let stable = json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "session_id": pilot.session_id,
+        "generation": 1,
+        "task_id": stable_task,
+        "restore_epoch": live_session["task_publication_epoch"],
+        "records": [{"source_event_id": stable_brief, "kind": "brief",
+                     "title": "Surviving task", "text": "The replay anchor survives"}],
+    });
+    let (status, stable_receipt) = post(pilot.server.address, &endpoint, &stable, token);
+    assert_eq!(status, 200, "{stable_receipt}");
+    let updates = format!("{endpoint}/{stable_task}/updates");
+    let update = |text: &str| {
+        let operation = uuid::Uuid::new_v4().to_string();
+        json!({
+            "operation_id": operation, "session_id": pilot.session_id, "generation": 1,
+            "restore_epoch": live_session["task_publication_epoch"],
+            "record": {"source_event_id": operation, "kind": "progress", "text": text},
+            "anchor": {"order": stable_receipt["last_order"], "event_id": stable_brief},
+        })
+    };
+    let mut surviving_update = update("Committed before backup");
+    let (status, surviving_receipt) =
+        post(pilot.server.address, &updates, &surviving_update, token);
+    assert_eq!(status, 200, "{surviving_receipt}");
     let output_dir = private_tempdir();
     let set = created_set(&backup_create(&pilot.config, output_dir.path(), &[]));
+    let mut unsettled_update = update("Committed after backup");
+    let (status, unsettled_receipt) =
+        post(pilot.server.address, &updates, &unsettled_update, token);
+    assert_eq!(status, 200, "{unsettled_receipt}");
+    let unsettled_task = uuid::Uuid::new_v4().to_string();
+    let mut unsettled = json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "session_id": pilot.session_id,
+        "generation": 1,
+        "task_id": unsettled_task,
+        "restore_epoch": live_session["task_publication_epoch"],
+        "records": [{"source_event_id": uuid::Uuid::new_v4().to_string(),
+                     "kind": "brief", "title": "Unconfirmed share", "text": "After the backup"}],
+    });
+    // The server committed this after the backup. The retry below uses the
+    // same input that an origin with a lost reply would keep in its journal.
+    assert_eq!(
+        post(pilot.server.address, &endpoint, &unsettled, token).0,
+        200
+    );
+
     let lifecycle = format!("{endpoint}/{task}/lifecycle");
     let manage = |action: &str, preview: Option<&str>, confirm: Option<&str>| {
         post(
@@ -1528,6 +1578,41 @@ fn restored_shared_task_retirement_blocks_old_content_and_replay() {
     let session = new_session["session_id"]
         .as_str()
         .expect("restored session");
+    let (status, restored_session) = get(server.address, "/v1/session", token);
+    assert_eq!(status, 200, "{restored_session}");
+    assert_ne!(
+        restored_session["task_publication_epoch"],
+        live_session["task_publication_epoch"]
+    );
+    unsettled["session_id"] = json!(session);
+    let (status, refused) = post(server.address, &endpoint, &unsettled, token);
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["code"], "server_regression");
+    let republished: i64 = db
+        .query_row(
+            "SELECT count(*) FROM shared_task_events WHERE task_id = ?1",
+            [&unsettled_task],
+            |row| row.get(0),
+        )
+        .expect("restored task events");
+    assert_eq!(republished, 0);
+
+    surviving_update["session_id"] = json!(session);
+    let (status, replayed) = post(server.address, &updates, &surviving_update, token);
+    assert_eq!(status, 200, "{replayed}");
+    assert_eq!(replayed, surviving_receipt);
+    unsettled_update["session_id"] = json!(session);
+    let (status, refused) = post(server.address, &updates, &unsettled_update, token);
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["code"], "server_regression");
+    let (status, view) = get(
+        server.address,
+        &format!("{endpoint}?task_id={stable_task}&session_id={session}"),
+        token,
+    );
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["events"].as_array().expect("visible history").len(), 2);
+
     let (status, view) = get(
         server.address,
         &format!("{endpoint}?task_id={task}&session_id={session}&include_conflicts=true"),

@@ -1284,11 +1284,26 @@ fn local_policy_audit(
     Ok(())
 }
 
+pub(crate) fn local_policy_audit_head(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<Option<String>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT audit_id FROM retention_policy_audit
+         WHERE channel_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            [channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
 /// Enable, update or disable one local policy. `next_due_at` is set to one
 /// interval after the change so the operator can preview before the first run;
 /// a test or an operator can move it with the journal fixture (S8-R11).
 #[allow(clippy::too_many_arguments)]
-pub fn local_policy_set(
+pub(crate) fn configure_local_policy(
     connection: &Connection,
     channel_id: &str,
     enabled: bool,
@@ -1297,7 +1312,7 @@ pub fn local_policy_set(
     max_batch_threads: i64,
     max_batch_bytes: i64,
     now: SystemTime,
-) -> Result<serde_json::Value, ErrorBody> {
+) -> Result<(), ErrorBody> {
     if !(86_400..=MAX_OLDER_THAN_SECONDS).contains(&older_than_seconds) {
         return Err(ErrorBody::invalid_request());
     }
@@ -1378,7 +1393,31 @@ pub fn local_policy_set(
         }),
         &now_text,
     )?;
-    transaction.commit().map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn local_policy_set(
+    connection: &Connection,
+    channel_id: &str,
+    enabled: bool,
+    older_than_seconds: u64,
+    interval_seconds: u64,
+    max_batch_threads: i64,
+    max_batch_bytes: i64,
+    now: SystemTime,
+) -> Result<serde_json::Value, ErrorBody> {
+    configure_local_policy(
+        connection,
+        channel_id,
+        enabled,
+        older_than_seconds,
+        interval_seconds,
+        max_batch_threads,
+        max_batch_bytes,
+        now,
+    )?;
     local_policy_status(connection, channel_id, now)
 }
 

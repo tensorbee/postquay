@@ -1842,16 +1842,17 @@ fn shared_updates_keep_conflicting_briefs_and_reject_a_replaced_anchor() {
     let endpoint = format!("/v1/channels/{channel_id}/task-memory");
     let task = uuid::Uuid::new_v4().to_string();
     let original = uuid::Uuid::new_v4().to_string();
-    let (status, share) = post(
-        server.address,
-        &endpoint,
-        &json!({
-            "operation_id": uuid::Uuid::new_v4().to_string(), "session_id": owner_session["session_id"],
-            "generation": 1, "task_id": task,
-            "records": [{"source_event_id": original, "kind": "brief", "title": "Initial brief", "text": "Synthetic goal"}],
-        }),
-        Some(&owner),
-    );
+    let mut publication = json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(), "session_id": owner_session["session_id"],
+        "generation": 1, "task_id": task, "restore_epoch": uuid::Uuid::new_v4().to_string(),
+        "records": [{"source_event_id": original, "kind": "brief", "title": "Initial brief", "text": "Synthetic goal"}],
+    });
+    let (status, rejected) = post(server.address, &endpoint, &publication, Some(&owner));
+    assert_eq!(status, 409, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "server_regression");
+    assert_eq!(count(&server, "shared_task_events", channel_id), 0);
+    publication["restore_epoch"] = json!(uuid::Uuid::nil().to_string());
+    let (status, share) = post(server.address, &endpoint, &publication, Some(&owner));
     assert_eq!(status, 200, "{share}");
     let anchor = json!({"order": share["last_order"], "event_id": original});
     let append = format!("{endpoint}/{task}/updates");

@@ -491,6 +491,7 @@ pub struct AttachmentRef {
 }
 
 pub enum TaskMemoryAction {
+    PreparePublish,
     Publish(Value),
     RequestReview(Value),
     MutateReview {
@@ -515,9 +516,21 @@ pub enum TaskMemoryAction {
     },
 }
 
+fn task_restore_epoch(capabilities: &Value) -> Result<Value, WorkerFailure> {
+    let epoch = match &capabilities["task_publication_epoch"] {
+        Value::Null => return Err(WorkerFailure::Remote("unsupported".into())),
+        Value::String(value) => {
+            uuid::Uuid::parse_str(value).map_err(|_| WorkerFailure::InvalidResponse)?
+        }
+        _ => return Err(WorkerFailure::InvalidResponse),
+    };
+    Ok(serde_json::json!({"restore_epoch": epoch.to_string()}))
+}
+
 impl std::fmt::Debug for TaskMemoryAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::PreparePublish => "PreparePublish",
             Self::Publish(_) => "Publish",
             Self::RequestReview(_) => "RequestReview",
             Self::MutateReview { .. } => "MutateReview",
@@ -2316,6 +2329,7 @@ fn run_job(
                             )
                         })
                     }
+                    TaskMemoryAction::PreparePublish => task_restore_epoch(&capabilities),
                     TaskMemoryAction::Publish(mut body) => {
                         body["session_id"] = serde_json::json!(session_id);
                         remote_body(cache, identity, store, remote, |token| {
@@ -2328,6 +2342,9 @@ fn run_job(
                         }
                         if uuid::Uuid::parse_str(&task_id).is_err() {
                             return Err(WorkerFailure::InvalidResponse);
+                        }
+                        if body["restore_epoch"].is_null() {
+                            return task_restore_epoch(&capabilities);
                         }
                         body["session_id"] = serde_json::json!(session_id);
                         let response = call_with_token(cache, identity, store, remote, |token| {

@@ -83,6 +83,12 @@ If something looks wrong, run `postquay doctor`.
 
 The **[full guide](docs/guide/index.html)** has screenshots of every step, including sending a message by hand. It is one offline HTML file, so open it in a browser from your copy of the repository.
 
+## Resume a task or request a review
+
+From a folder you set up with `postquay here`, open `postquay tui tasks` to save a task your next agent can resume. The task stays on this computer until you explicitly share it with a team channel. The guide walks through saving progress, sharing and recovering after a restart. [Task memory guide](docs/guide/index.html#task-memory)
+
+Open `postquay tui reviews` from the bound folder to inspect requests, findings and verdicts. Compare the full Git revision shown on the pass with the revision you intend to use. The guide explains how to request a review and open a new pass after a fix. [Review guide](docs/guide/index.html#revision-reviews)
+
 ## What is ready today
 
 Version 0.1.0 has not been released.
@@ -95,6 +101,8 @@ Version 0.1.0 has not been released.
 | macOS, Intel | Not tested yet |
 | Windows | Not supported in this release |
 | Server and web app | Work. Tested with two people's computers and a real browser on one machine, not yet on a public server. |
+
+The current audit runs on Linux x86-64. Linux ARM and native macOS still need verification against the current candidate.
 
 ## Find out more
 

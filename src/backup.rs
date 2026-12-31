@@ -55,6 +55,7 @@ pub const DELETIONS_FILE: &str = "deletions.jsonl";
 pub const PENDING_DELETIONS_FILE: &str = "pending-deletions.jsonl";
 /// Persists the operator's explicit restore override across startup and restart.
 pub const DELETIONS_OVERRIDE_FILE: &str = "deletions-independent-unavailable";
+pub(crate) const RESTORE_EPOCH_FILE: &str = "restore-epoch";
 
 /// The applied deletion records, kept beside the journal as proof of what the
 /// server reconciled before readiness.
@@ -1553,6 +1554,15 @@ fn restore_into(
     server_fs::prepare_state_dir(&temporary.join(SET_FILES_DIR))
         .map_err(|_| BackupError::restore_failed())?;
     remove_leases(&temporary.join(SET_MAINTENANCE_DIR));
+
+    // The replacement has a distinct identity even when its channel heads
+    // are unchanged. Queue retries use it to keep unresolved shares private.
+    write_file(
+        &temporary.join(RESTORE_EPOCH_FILE),
+        uuid::Uuid::new_v4().to_string().as_bytes(),
+        false,
+    )
+    .map_err(|_| BackupError::restore_failed())?;
 
     sync_tree(temporary).map_err(|_| BackupError::restore_failed())?;
 
@@ -4508,6 +4518,8 @@ mod tests {
         );
         assert!(restored_dir.join(PENDING_DELETIONS_FILE).is_file());
         assert!(restored_dir.join(DELETIONS_OVERRIDE_FILE).is_file());
+        let epoch = std::fs::read_to_string(restored_dir.join(RESTORE_EPOCH_FILE)).unwrap();
+        assert_ne!(uuid::Uuid::parse_str(&epoch).unwrap(), uuid::Uuid::nil());
     }
 
     #[test]

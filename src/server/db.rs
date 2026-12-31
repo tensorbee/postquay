@@ -175,6 +175,7 @@ pub enum WriteRequest {
         channel_id: String,
         task_id: String,
         input: crate::server::shared_task_updates::Update,
+        restore_epoch: uuid::Uuid,
         reply: oneshot::Sender<Result<serde_json::Value, AuthError>>,
     },
     RequestReview {
@@ -193,6 +194,7 @@ pub enum WriteRequest {
         context: AuthContext,
         channel_id: String,
         input: crate::server::shared_tasks::Publish,
+        restore_epoch: uuid::Uuid,
         reply: oneshot::Sender<Result<serde_json::Value, AuthError>>,
     },
     ReserveUpload {
@@ -991,6 +993,7 @@ impl Writer {
                             channel_id,
                             task_id,
                             input,
+                            restore_epoch,
                             reply,
                         } => {
                             let result = crate::server::shared_task_updates::append(
@@ -999,6 +1002,7 @@ impl Writer {
                                 &channel_id,
                                 &task_id,
                                 input,
+                                restore_epoch,
                                 clock.now(),
                             );
                             let _ = reply.send(result);
@@ -1039,6 +1043,7 @@ impl Writer {
                             context,
                             channel_id,
                             input,
+                            restore_epoch,
                             reply,
                         } => {
                             let result = crate::server::shared_tasks::publish(
@@ -1046,6 +1051,7 @@ impl Writer {
                                 &context,
                                 &channel_id,
                                 input,
+                                restore_epoch,
                                 clock.now(),
                             );
                             let _ = reply.send(result);
@@ -2249,6 +2255,7 @@ impl WriterClient {
         channel_id: String,
         task_id: String,
         input: crate::server::shared_task_updates::Update,
+        restore_epoch: uuid::Uuid,
     ) -> Result<oneshot::Receiver<Result<serde_json::Value, AuthError>>, WriterError> {
         if !self.is_up() {
             return Err(WriterError::WriterDown);
@@ -2261,6 +2268,7 @@ impl WriterClient {
                 channel_id,
                 task_id,
                 input,
+                restore_epoch,
                 reply,
             },
         )?;
@@ -2272,6 +2280,7 @@ impl WriterClient {
         context: AuthContext,
         channel_id: String,
         input: crate::server::shared_tasks::Publish,
+        restore_epoch: uuid::Uuid,
     ) -> Result<oneshot::Receiver<Result<serde_json::Value, AuthError>>, WriterError> {
         if !self.is_up() {
             return Err(WriterError::WriterDown);
@@ -2283,6 +2292,7 @@ impl WriterClient {
                 context,
                 channel_id,
                 input,
+                restore_epoch,
                 reply,
             },
         )?;

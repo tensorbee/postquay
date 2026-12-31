@@ -439,6 +439,30 @@ pub fn pending(db: &Connection, now: i64, after: i64) -> Result<Vec<Pending>, Er
     Ok(rows)
 }
 
+pub fn record_restore_epoch(
+    db: &Connection,
+    operation: &str,
+    response: &Value,
+) -> Result<(), ErrorBody> {
+    let epoch = response["restore_epoch"]
+        .as_str()
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        .ok_or_else(bad_remote)?
+        .to_string();
+    let updated = db.execute(
+        "UPDATE shared_task_outbox SET request_json = json_set(request_json, '$.restore_epoch', ?2)
+         WHERE operation_id = ?1 AND state IN ('pending', 'uncertain')
+           AND (json_extract(request_json, '$.restore_epoch') IS NULL
+                OR json_extract(request_json, '$.restore_epoch') = ?2)",
+        params![operation, epoch],
+    ).map_err(journal_error)?;
+    if updated == 1 {
+        Ok(())
+    } else {
+        Err(regression())
+    }
+}
+
 pub fn hold(db: &Connection, operation: &str, reason: &str) -> Result<(), ErrorBody> {
     db.execute(
         "UPDATE shared_task_outbox SET state = 'held', reason = ?2
@@ -1337,6 +1361,14 @@ mod audit_tests {
         }
         let first = pending(db, 0, 0).unwrap();
         assert_eq!(first.len(), 32);
+        let epoch = uuid::Uuid::new_v4().to_string();
+        let different_epoch = uuid::Uuid::new_v4().to_string();
+        record_restore_epoch(db, "0", &json!({"restore_epoch": epoch})).unwrap();
+        assert!(record_restore_epoch(db, "0", &json!({"restore_epoch": different_epoch})).is_err());
+        assert_eq!(
+            pending(db, 0, 0).unwrap()[0].request["restore_epoch"],
+            epoch
+        );
         let next = pending(db, 0, first.last().unwrap().sequence).unwrap();
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].operation, "32");

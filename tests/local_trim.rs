@@ -471,6 +471,74 @@ fn trim_offline_and_restart_while_another_device_keeps_its_history() {
 }
 
 #[test]
+fn a_due_local_policy_prepares_and_cleans_up_after_service_start() {
+    let home = home_dir();
+    let database = home.join("journal.sqlite");
+    migrate(&home);
+    seed(&database, &home, Seed::default());
+    let cache = cache_file(&home, QUESTION_ID);
+    assert!(cache.exists());
+    let guard = start(&home);
+    wait_ready(&home);
+    let changed = run(
+        &home,
+        &[
+            "history",
+            "policy",
+            "--channel",
+            "pilot",
+            "--scope",
+            "local",
+            "--enable",
+            "--interval",
+            "daily",
+            "--json",
+        ],
+    );
+    let policy = envelope(&changed);
+    assert!(changed.status.success(), "{policy}");
+    assert_eq!(policy["data"]["enabled"], true);
+    assert_eq!(policy["data"]["estimate"]["empty"], false);
+    stop(&home, guard);
+    open(&database).execute(
+        "UPDATE retention_policies SET next_due_at = '2020-01-01T00:00:00Z' WHERE channel_id = ?1",
+        [CHANNEL_ID],
+    ).unwrap();
+
+    let guard = start(&home);
+    wait_ready(&home);
+    wait_for_file(&cache);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = run(
+            &home,
+            &[
+                "history",
+                "policy",
+                "status",
+                "--channel",
+                "pilot",
+                "--json",
+            ],
+        );
+        let policy = envelope(&status);
+        assert!(status.status.success(), "{policy}");
+        if policy["data"]["last_outcome"] == "completed" {
+            assert_eq!(policy["data"]["estimate"]["empty"], true);
+            assert_eq!(policy["data"]["last_report"]["files"], 1);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "scheduled policy did not settle: {policy}"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    stop(&home, guard);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn a_restart_sweeps_files_left_after_rows_done() {
     let home = home_dir();
     let database = home.join("journal.sqlite");

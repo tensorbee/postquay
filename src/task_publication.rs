@@ -363,6 +363,33 @@ pub fn state(db: &Connection, channel: &str, task: &str) -> Result<Option<Value>
     ).optional().map_err(journal_error)
 }
 
+pub fn record_restore_epoch(
+    db: &Connection,
+    operation: &str,
+    response: &Value,
+) -> Result<(), ErrorBody> {
+    let uncertain = || ErrorBody::uncertain_outcome().with_operation_id(operation);
+    let epoch = response["restore_epoch"].as_str().ok_or_else(uncertain)?;
+    if uuid::Uuid::parse_str(epoch).is_err() {
+        return Err(uncertain());
+    }
+    let updated = db
+        .execute(
+            "UPDATE task_publications
+         SET payload_json = json_set(payload_json, '$.restore_epoch', ?2)
+         WHERE operation_id = ?1 AND state = 'pending'
+           AND (json_extract(payload_json, '$.restore_epoch') IS NULL
+                OR json_extract(payload_json, '$.restore_epoch') = ?2)",
+            params![operation, epoch],
+        )
+        .map_err(journal_error)?;
+    if updated == 1 {
+        Ok(())
+    } else {
+        Err(uncertain())
+    }
+}
+
 pub fn recorded_receipt(db: &Connection, operation: &str) -> Result<Option<Value>, ErrorBody> {
     db.query_row(
         "SELECT receipt_json FROM task_publications WHERE operation_id = ?1 AND state = 'synced'",
@@ -540,6 +567,17 @@ mod tests {
             .err()
             .expect("changed selection must be refused");
         assert_eq!(error.code, "operation_conflict");
+
+        let epoch = uuid::Uuid::new_v4().to_string();
+        record_restore_epoch(db, &operation, &json!({"restore_epoch": epoch})).unwrap();
+        let changed_epoch = uuid::Uuid::new_v4().to_string();
+        assert!(
+            record_restore_epoch(db, &operation, &json!({"restore_epoch": changed_epoch})).is_err()
+        );
+        assert_eq!(
+            pending(db, 0, None).unwrap()[0].body["restore_epoch"],
+            epoch
+        );
 
         hold(db, &operation, "grant_revoked").unwrap();
         let confirmation = confirm(db, &source, &destination, choice(), &plan.digest, "SHARE");

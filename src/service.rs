@@ -410,6 +410,7 @@ fn run_daemon(
 
     let mut sync_runtime = SyncRuntime {
         poll_scale: tuning.poll_scale,
+        interrupted_effect_recovery: true,
         ..SyncRuntime::default()
     };
     // Run every fallible local SQLite startup check and crash-recovery step
@@ -425,12 +426,6 @@ fn run_daemon(
     for channel_id in at_start(sync::snapshot_targets_in_progress(journal.connection()))? {
         sync_runtime.continue_with(&channel_id);
     }
-    // Promote interrupted effect intents before any new claim can repeat the
-    // external action. The service loop pages through expired leases and checks
-    // the state of each lease before it renews it.
-    at_start(crate::claims::mark_interrupted_uncertain(
-        journal.connection(),
-    ))?;
     at_start(messages::doubt_queued(journal.connection()))?;
     // Expire consented rows that passed their deadline before any replay, then
     // reconcile queued and uncertain rows once the ready line is out. This is
@@ -581,7 +576,6 @@ fn run_daemon(
 
     // Run every due owner-approved local policy once at start (F-048). A
     // missed slot runs once and never once per slot.
-    let _ = run_local_policy_due_at(&mut journal, &files, SystemTime::now(), &HashSet::new());
     // One dedicated supervisor thread owns every fixed launcher spawn.
     let wake_supervisor = crate::wake::WakeSupervisor::start();
     // F-054: one supervisor thread owns every legacy share read and write. It
@@ -753,7 +747,8 @@ fn daemon_loop(
     let mut last_heartbeat = Instant::now();
     let mut lapse_sweep = Some(crate::claims::LapseSweep::new(SystemTime::now()));
     let mut heartbeats_due: Vec<(String, String, String)> = Vec::new();
-    let mut last_policy_tick = Instant::now();
+    let mut next_policy_tick = Instant::now();
+    let mut pending_policy: Option<PendingLocalPolicy> = None;
     let mut last_wake_tick = Instant::now();
     let mut last_wake_check = Instant::now();
     let mut pending_attachments: Vec<PendingAttach> = Vec::new();
@@ -762,8 +757,9 @@ fn daemon_loop(
     let mut store_check = StoreCheck::default();
     let mut pending_checksums: Vec<PendingChecksums> = Vec::new();
     let mut pending_review_observations: Vec<PendingReviewObservation> = Vec::new();
-    let mut pending_local_preview: Option<PendingLocalPreview> = None;
+    let mut pending_local_history: Option<PendingLocalHistory> = None;
     let mut pending_local_trim: Option<PendingLocalTrim> = None;
+    let mut trim_cleanup: Option<PendingTrimCleanup> = None;
     let mut pending_waits: Vec<PendingWait> = Vec::new();
     let mut pending_legacy_ingests: Vec<PendingIngest> = Vec::new();
     let mut pending_imports: Vec<PendingImport> = Vec::new();
@@ -774,6 +770,9 @@ fn daemon_loop(
     let mut active_imports: HashSet<String> = HashSet::new();
     let mut accept_failure = None;
     loop {
+        if sync_runtime.interrupted_effect_recovery {
+            recover_startup_effects(journal.connection(), sync_runtime);
+        }
         // F-051: apply supervisor reports here. The supervisor never opens the
         // journal; this thread alone writes the wake outcome.
         while let Some(report) = wake.try_report() {
@@ -832,35 +831,40 @@ fn daemon_loop(
                 }
             }
         }
-        if let Some(entry) = &mut pending_local_preview {
+        if let Some(entry) = &mut pending_local_history {
             if entry.connection.as_ref().is_some_and(Connection::is_gone) {
                 entry.connection = None;
             }
             match entry.result.try_recv() {
                 Ok(result) => {
-                    let entry = pending_local_preview.take().expect("pending preview");
+                    let entry = pending_local_history.take().expect("pending preview");
                     if let Some(connection) = entry.connection {
                         let result = if Instant::now() >= entry.deadline {
-                            Err(local_preview_timeout())
+                            Err(entry.plan.timeout())
                         } else {
-                            result.and_then(|preview| {
-                                entry
-                                    .plan
-                                    .complete(journal.connection(), sync_runtime, preview)
-                            })
+                            result
+                                .map_err(|error| entry.plan.annotate_error(error))
+                                .and_then(|preview| {
+                                    entry
+                                        .plan
+                                        .complete(journal.connection(), sync_runtime, preview)
+                                })
                         };
                         answer(
                             connection,
-                            limit_response(command_result(entry.plan.request_id, result)),
+                            limit_response(command_result(
+                                entry.plan.request_id().to_owned(),
+                                result,
+                            )),
                         );
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
-                    let entry = pending_local_preview.take().expect("pending preview");
+                    let entry = pending_local_history.take().expect("pending preview");
                     if let Some(connection) = entry.connection {
                         answer(
                             connection,
-                            failure(entry.plan.request_id, local_preview_timeout()),
+                            failure(entry.plan.request_id().to_owned(), entry.plan.timeout()),
                         );
                     }
                 }
@@ -870,12 +874,27 @@ fn daemon_loop(
                     {
                         answer(
                             connection,
-                            failure(entry.plan.request_id.clone(), local_preview_timeout()),
+                            failure(entry.plan.request_id().to_owned(), entry.plan.timeout()),
                         );
                     }
                     // Even without a caller, one slow reader keeps this slot
                     // until its read-only transaction has finished.
                 }
+            }
+        }
+        if let Some(cleanup) = &trim_cleanup {
+            match cleanup.result.try_recv() {
+                Ok(removed) => {
+                    let cleanup = trim_cleanup.take().expect("pending file cleanup");
+                    cleanup.finish(journal, spool_dir, removed);
+                    sync_runtime.trim_cleanup_channel = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    let cleanup = trim_cleanup.take().expect("pending file cleanup");
+                    cleanup.finish(journal, spool_dir, TrimFilesRemoved::incomplete());
+                    sync_runtime.trim_cleanup_channel = None;
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(entry) = &mut pending_local_trim {
@@ -890,6 +909,13 @@ fn daemon_loop(
                             Err(local_trim_timeout())
                         } else {
                             result.and_then(|preview| {
+                                if trim_cleanup.is_some()
+                                    || pending_hydrations
+                                        .iter()
+                                        .any(|job| job.channel_id == entry.plan.channel_id)
+                                {
+                                    return Err(service_busy());
+                                }
                                 if entry.journal_version
                                     != local_trim_version(journal.connection())?
                                 {
@@ -899,16 +925,27 @@ fn daemon_loop(
                                     entry.plan,
                                     preview,
                                     journal,
-                                    files,
                                     spool_dir,
                                     &active_imports,
                                 )
                             })
                         };
-                        answer(
-                            connection,
-                            limit_response(command_result(entry.request_id, result)),
-                        );
+                        match result {
+                            Ok(LocalTrimOutcome::Cleanup(work)) => {
+                                sync_runtime.trim_cleanup_channel = Some(work.channel_id.clone());
+                                trim_cleanup = Some(PendingTrimCleanup::start(
+                                    *work,
+                                    journal,
+                                    Some((entry.request_id, connection)),
+                                ));
+                            }
+                            Ok(LocalTrimOutcome::Complete(body)) => {
+                                answer(connection, limit_response(success(entry.request_id, body)));
+                            }
+                            Err(error) => {
+                                answer(connection, limit_response(failure(entry.request_id, error)))
+                            }
+                        }
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -1334,65 +1371,67 @@ fn daemon_loop(
             }
         }
 
-        let mut renewals_due = claim_recovery
-            .next_page(
-                crate::claims::RecoveryTable::Leases,
+        if !sync_runtime.interrupted_effect_recovery {
+            let mut renewals_due = claim_recovery
+                .next_page(
+                    crate::claims::RecoveryTable::Leases,
+                    journal,
+                    profiles,
+                    sync_runtime,
+                    pending,
+                )
+                .into_iter()
+                .filter_map(|id| {
+                    crate::claims::find_lease(journal.connection(), &id)
+                        .ok()
+                        .flatten()
+                })
+                .collect();
+            for deferred in background_lease_renewals(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 pending,
-            )
-            .into_iter()
-            .filter_map(|id| {
-                crate::claims::find_lease(journal.connection(), &id)
-                    .ok()
-                    .flatten()
-            })
-            .collect();
-        for deferred in background_lease_renewals(
-            journal,
-            profiles,
-            workers,
-            sync_runtime,
-            pending,
-            &mut renewals_due,
-        ) {
-            pending.push(PendingRemote {
-                deferred,
-                connection: None,
-                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
-                waited_longer: false,
-            });
-        }
-        let mut effects_due = claim_recovery
-            .next_page(
-                crate::claims::RecoveryTable::Effects,
+                &mut renewals_due,
+            ) {
+                pending.push(PendingRemote {
+                    deferred,
+                    connection: None,
+                    deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+                    waited_longer: false,
+                });
+            }
+            let mut effects_due = claim_recovery
+                .next_page(
+                    crate::claims::RecoveryTable::Effects,
+                    journal,
+                    profiles,
+                    sync_runtime,
+                    pending,
+                )
+                .into_iter()
+                .filter_map(|id| {
+                    crate::claims::find_effect(journal.connection(), &id)
+                        .ok()
+                        .flatten()
+                })
+                .collect();
+            for deferred in background_effect_reports(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 pending,
-            )
-            .into_iter()
-            .filter_map(|id| {
-                crate::claims::find_effect(journal.connection(), &id)
-                    .ok()
-                    .flatten()
-            })
-            .collect();
-        for deferred in background_effect_reports(
-            journal,
-            profiles,
-            workers,
-            sync_runtime,
-            pending,
-            &mut effects_due,
-        ) {
-            pending.push(PendingRemote {
-                deferred,
-                connection: None,
-                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
-                waited_longer: false,
-            });
+                &mut effects_due,
+            ) {
+                pending.push(PendingRemote {
+                    deferred,
+                    connection: None,
+                    deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+                    waited_longer: false,
+                });
+            }
         }
 
         if last_heartbeat.elapsed() >= SESSION_HEARTBEAT {
@@ -1426,13 +1465,57 @@ fn daemon_loop(
             });
         }
 
-        // A local retention policy runs at start and hourly (F-048). The
-        // scheduler uses the journal only and never contacts the server.
-        if last_policy_tick.elapsed()
-            >= Duration::from_secs(crate::retention::LOCAL_POLICY_INTERVAL_SECONDS)
+        if let Some(work) = &pending_policy {
+            match work.result.try_recv() {
+                Ok(result) => {
+                    let work = pending_policy.take().expect("pending policy");
+                    let applied = result.and_then(|preview| {
+                        if trim_cleanup.is_some()
+                            || pending_hydrations
+                                .iter()
+                                .any(|job| job.channel_id == work.policy.channel_id)
+                            || local_trim_version(journal.connection())? != work.journal_version
+                            || import_in_progress(
+                                &active_imports,
+                                journal.connection(),
+                                &work.policy.channel_id,
+                            )?
+                        {
+                            return Ok(false);
+                        }
+                        if let Some(after) =
+                            apply_local_policy(journal, work.now, work.policy, preview)?
+                        {
+                            sync_runtime.trim_cleanup_channel = Some(after.channel_id.clone());
+                            trim_cleanup = Some(PendingTrimCleanup::start(after, journal, None));
+                        }
+                        Ok(true)
+                    });
+                    next_policy_tick = Instant::now()
+                        + if matches!(applied, Ok(true)) {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_secs(5)
+                        };
+                }
+                Err(TryRecvError::Disconnected) => {
+                    pending_policy = None;
+                    next_policy_tick = Instant::now() + Duration::from_secs(5);
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if trim_cleanup.is_none() && pending_policy.is_none() && Instant::now() >= next_policy_tick
         {
-            last_policy_tick = Instant::now();
-            let _ = run_local_policy_due_at(journal, files, SystemTime::now(), &active_imports);
+            match PendingLocalPolicy::start(journal, spool_dir, &active_imports, SystemTime::now())
+            {
+                Ok(Some(job)) => pending_policy = Some(job),
+                Ok(None) => {
+                    next_policy_tick = Instant::now()
+                        + Duration::from_secs(retention::LOCAL_POLICY_INTERVAL_SECONDS);
+                }
+                Err(_) => next_policy_tick = Instant::now() + Duration::from_secs(5),
+            }
         }
         if last_wake_check.elapsed() >= Duration::from_secs(1) {
             last_wake_check = Instant::now();
@@ -1469,13 +1552,17 @@ fn daemon_loop(
             && pending_hydrations.is_empty()
             && pending_checksums.is_empty()
             && pending_review_observations.is_empty()
-            && pending_local_preview.is_none()
+            && pending_local_history.is_none()
             && pending_local_trim.is_none()
+            && trim_cleanup.is_none()
+            && pending_policy.is_none()
+            && !sync_runtime.interrupted_effect_recovery
             && pending_legacy_ingests.is_empty()
             && pending_imports.is_empty()
             && pending_cutovers.is_empty());
         let wait = if working { WORKER_POLL } else { IDLE_POLL };
         sync_runtime.remote_full = pending.len() >= MAX_PENDING_REMOTE;
+        sync_runtime.local_history_read_busy = pending_local_history.is_some();
         sync_runtime.downloads_full = pending_hydrations.len() >= MAX_PENDING_ATTACHMENTS;
         sync_runtime.attachments_full = pending_attachments.len() >= MAX_PENDING_ATTACHMENTS;
         sync_runtime.imports_full =
@@ -1538,20 +1625,21 @@ fn daemon_loop(
                 sync_runtime.checksums.clear();
                 sync_runtime.checksum_deadline = None;
                 match result {
-                    DispatchResult::DeferredLocalPreview(plan) => {
-                        let request_id = plan.request_id.clone();
-                        if pending_local_preview.is_some() {
-                            answer(connection, failure(request_id, service_busy()));
+                    DispatchResult::DeferredLocalHistory(plan) => {
+                        let request_id = plan.request_id().to_owned();
+                        let busy = plan.busy();
+                        if pending_local_history.is_some() {
+                            answer(connection, failure(request_id, busy));
                         } else {
-                            match PendingLocalPreview::start(
+                            match PendingLocalHistory::start(
                                 *plan,
                                 spool_dir.state_dir().join(JOURNAL_FILE),
                             ) {
                                 Ok(mut entry) => {
                                     entry.connection = Some(connection);
-                                    pending_local_preview = Some(entry);
+                                    pending_local_history = Some(entry);
                                 }
-                                Err(_) => answer(connection, failure(request_id, service_busy())),
+                                Err(_) => answer(connection, failure(request_id, busy)),
                             }
                         }
                     }
@@ -1752,11 +1840,19 @@ fn daemon_loop(
             .into_iter()
             .map(|entry| (entry.request_id, entry.connection)),
     );
-    if let Some(entry) = pending_local_preview {
-        waiting.push((entry.plan.request_id, entry.connection));
+    if let Some(entry) = pending_local_history {
+        waiting.push((entry.plan.request_id().to_owned(), entry.connection));
     }
     if let Some(entry) = pending_local_trim {
         waiting.push((entry.request_id, entry.connection));
+    }
+    if let Some(cleanup) = trim_cleanup {
+        // Finish before the next daemon can reuse a deterministic cache path.
+        let removed = cleanup
+            .result
+            .recv()
+            .unwrap_or_else(|_| TrimFilesRemoved::incomplete());
+        cleanup.finish(journal, spool_dir, removed);
     }
     waiting.extend(
         pending_review_observations
@@ -4073,6 +4169,7 @@ enum DeferredKind {
         operation_id: String,
         task_id: String,
         generation: i64,
+        preparing: bool,
     },
     SharedMemory {
         session_id: String,
@@ -4097,6 +4194,7 @@ enum DeferredKind {
         operation_id: String,
         task_id: String,
         generation: i64,
+        preparing: bool,
     },
     Roster {
         row: ProfileRow,
@@ -7554,7 +7652,9 @@ fn start_hydration(
     };
     // Everything that can refuse comes before the row says `hydrating`: nothing
     // would ever take it out of that state again.
-    if sync_runtime.downloads_full {
+    if sync_runtime.downloads_full
+        || sync_runtime.trim_cleanup_channel.as_deref() == Some(&context.channel_id)
+    {
         return reply(service_busy());
     }
     if attachments::prepare_cache(spool.state_dir()).is_err() {
@@ -7890,7 +7990,7 @@ fn review_observation_timeout() -> ErrorBody {
 enum DispatchResult {
     Reply(Envelope, bool),
     DeferredReviewObservation(Box<PlannedReviewObservation>),
-    DeferredLocalPreview(Box<LocalPreviewPlan>),
+    DeferredLocalHistory(Box<LocalHistoryRead>),
     DeferredLocalTrim {
         request_id: String,
         preview: Box<retention::LocalHistoryPreview>,
@@ -8829,6 +8929,19 @@ fn dispatch_async(
         return DispatchResult::Reply(failure(request_id, ErrorBody::session_required()), false);
     }
     let session_token = session_token.unwrap_or_default();
+    if sync_runtime.interrupted_effect_recovery
+        && matches!(
+            command,
+            "claim" | "renew" | "release" | "effect_record" | "effect_resolve"
+        )
+    {
+        let error = ErrorBody::new(
+            "service_busy",
+            true,
+            "Postquay is checking interrupted actions after restart. Retry shortly.",
+        );
+        return DispatchResult::Reply(failure(request_id, error), false);
+    }
 
     // F-054: a legacy channel exposes only the documented capability list. An
     // operator command that would change membership, role, history or lifecycle
@@ -9070,6 +9183,7 @@ fn dispatch_async(
                 journal,
                 profiles,
                 workers,
+                sync_runtime,
             ));
             (success(domain::request_id(), Value::Null), false)
         }
@@ -14080,11 +14194,11 @@ fn dispatch_with(
     sync_runtime.checksums.clear();
     sync_runtime.checksum_deadline = None;
     match result {
-        DispatchResult::DeferredLocalPreview(plan) => {
+        DispatchResult::DeferredLocalHistory(plan) => {
             let result = plan
                 .calculate(journal.connection())
                 .and_then(|preview| plan.complete(journal.connection(), sync_runtime, preview));
-            (command_result(plan.request_id, result), false)
+            (command_result(plan.request_id().to_owned(), result), false)
         }
         DispatchResult::DeferredLocalTrim {
             request_id,
@@ -14092,14 +14206,18 @@ fn dispatch_with(
         } => {
             let result =
                 recompute_local_trim(journal.connection(), &preview).and_then(|recomputed| {
-                    apply_local_trim(
+                    match apply_local_trim(
                         *preview,
                         recomputed,
                         journal,
-                        files,
                         spool_dir,
                         &HashSet::new(),
-                    )
+                    )? {
+                        LocalTrimOutcome::Complete(body) => Ok(body),
+                        LocalTrimOutcome::Cleanup(work) => {
+                            work.finish_inline(journal, Some(spool_dir))
+                        }
+                    }
                 });
             (command_result(request_id, result), false)
         }
@@ -14994,15 +15112,112 @@ fn preview_device_id(connection: &rusqlite::Connection, profile_id: &str) -> Str
         .unwrap_or_default()
 }
 
-struct PendingLocalPreview {
-    plan: LocalPreviewPlan,
-    result: Receiver<Result<LocalPreviewData, ErrorBody>>,
+#[derive(Clone)]
+enum LocalHistoryRead {
+    Preview(LocalPreviewPlan),
+    Policy {
+        request_id: String,
+        channel: bindings::ChannelRef,
+        now: SystemTime,
+        saved: bool,
+    },
+}
+
+enum LocalHistoryResult {
+    Preview(LocalPreviewData),
+    Policy(Value),
+}
+
+impl LocalHistoryRead {
+    fn request_id(&self) -> &str {
+        match self {
+            Self::Preview(plan) => &plan.request_id,
+            Self::Policy { request_id, .. } => request_id,
+        }
+    }
+
+    fn annotate_error(&self, error: ErrorBody) -> ErrorBody {
+        if matches!(self, Self::Policy { saved: true, .. }) {
+            ErrorBody::new(
+                error.code,
+                error.retryable,
+                "The local policy was saved. Refresh its status to read the latest estimate.",
+            )
+            .with_details(json!({"configuration_saved": true}))
+        } else {
+            error
+        }
+    }
+
+    fn busy(&self) -> ErrorBody {
+        self.annotate_error(service_busy())
+    }
+
+    fn timeout(&self) -> ErrorBody {
+        match self {
+            Self::Preview(_) => local_preview_timeout(),
+            Self::Policy { .. } => self.annotate_error(ErrorBody::new(
+                "service_busy",
+                true,
+                "The local policy estimate did not finish. Refresh to try again.",
+            )),
+        }
+    }
+
+    fn calculate(&self, reader: &rusqlite::Connection) -> Result<LocalHistoryResult, ErrorBody> {
+        match self {
+            Self::Preview(plan) => plan.calculate(reader).map(LocalHistoryResult::Preview),
+            Self::Policy { channel, now, .. } => {
+                retention::local_policy_status(reader, &channel.channel_id, *now)
+                    .map(LocalHistoryResult::Policy)
+            }
+        }
+        .map_err(|error| self.annotate_error(error))
+    }
+
+    fn complete(
+        &self,
+        journal: &rusqlite::Connection,
+        runtime: &mut SyncRuntime,
+        data: LocalHistoryResult,
+    ) -> Result<Value, ErrorBody> {
+        match (self, data) {
+            (Self::Preview(plan), LocalHistoryResult::Preview(data)) => {
+                plan.complete(journal, runtime, data)
+            }
+            (Self::Policy { channel, .. }, LocalHistoryResult::Policy(mut status)) => (|| {
+                let current = resolve_history_channel(journal, &channel.channel_id, None)?;
+                if let Some(error) = history_channel_refusal(journal, &channel.channel_id)? {
+                    return Err(error);
+                }
+                if current.generation != channel.generation
+                    || current.profile_id != channel.profile_id
+                    || current.remote_channel_id != channel.remote_channel_id
+                    || current.detached_at != channel.detached_at
+                {
+                    return Err(history_stale_preview("changed"));
+                }
+                status["channel"] = json!(current.name);
+                status["profile"] = json!(current.profile);
+                status["profile_id"] = json!(current.profile_id);
+                Ok(status)
+            })(
+            )
+            .map_err(|error| self.annotate_error(error)),
+            _ => Err(self.annotate_error(bindings::journal_error())),
+        }
+    }
+}
+
+struct PendingLocalHistory {
+    plan: LocalHistoryRead,
+    result: Receiver<Result<LocalHistoryResult, ErrorBody>>,
     deadline: Instant,
     connection: Option<Connection>,
 }
 
-impl PendingLocalPreview {
-    fn start(plan: LocalPreviewPlan, path: PathBuf) -> io::Result<Self> {
+impl PendingLocalHistory {
+    fn start(plan: LocalHistoryRead, path: PathBuf) -> io::Result<Self> {
         let worker_plan = plan.clone();
         let deadline = Instant::now() + LOCAL_PREVIEW_BUDGET;
         let (complete, result) = mpsc::sync_channel(1);
@@ -15010,15 +15225,7 @@ impl PendingLocalPreview {
             .name("history-preview".into())
             .spawn(move || {
                 let result = (|| {
-                    use rusqlite::{Connection as Sqlite, OpenFlags};
-                    let reader = Sqlite::open_with_flags(
-                        path,
-                        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                    )
-                    .map_err(|_| bindings::journal_error())?;
-                    reader
-                        .busy_timeout(Duration::from_secs(2))
-                        .map_err(|_| bindings::journal_error())?;
+                    let reader = open_local_history_reader(&path)?;
                     worker_plan.calculate(&reader)
                 })();
                 let _ = complete.send(result);
@@ -15030,6 +15237,19 @@ impl PendingLocalPreview {
             connection: None,
         })
     }
+}
+
+fn open_local_history_reader(path: &Path) -> Result<rusqlite::Connection, ErrorBody> {
+    use rusqlite::{Connection as Sqlite, OpenFlags};
+    let reader = Sqlite::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| bindings::journal_error())?;
+    reader
+        .busy_timeout(Duration::from_secs(2))
+        .map_err(|_| bindings::journal_error())?;
+    Ok(reader)
 }
 
 fn local_preview_timeout() -> ErrorBody {
@@ -15120,15 +15340,15 @@ fn history_preview_command(
                 ),
             };
             let device_id = preview_device_id(journal.connection(), &profile_id);
-            return Ok(DispatchResult::DeferredLocalPreview(Box::new(
-                LocalPreviewPlan {
+            return Ok(DispatchResult::DeferredLocalHistory(Box::new(
+                LocalHistoryRead::Preview(LocalPreviewPlan {
                     request_id: request_id.to_owned(),
                     channel: resolved,
                     profile_id,
                     device_id,
                     cutoff,
                     attachments_only,
-                },
+                }),
             )));
         }
 
@@ -15256,12 +15476,7 @@ impl PendingLocalTrim {
             .name("history-trim-check".into())
             .spawn(move || {
                 let result = (|| {
-                    use rusqlite::{Connection as Sqlite, OpenFlags};
-                    let reader = Sqlite::open_with_flags(
-                        path,
-                        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                    )
-                    .map_err(|_| bindings::journal_error())?;
+                    let reader = open_local_history_reader(&path)?;
                     recompute_local_trim(&reader, &worker_plan)
                 })();
                 let _ = complete.send(result);
@@ -15284,10 +15499,9 @@ fn apply_local_trim(
     preview: retention::LocalHistoryPreview,
     recomputed: retention::RetentionResult,
     journal: &mut Journal,
-    files: &FilePool,
     spool_dir: &Spool,
     active_imports: &HashSet<String>,
-) -> Result<Value, ErrorBody> {
+) -> Result<LocalTrimOutcome, ErrorBody> {
     let connection = journal.connection();
     let exists: bool = connection
         .query_row(
@@ -15384,7 +15598,7 @@ fn apply_local_trim(
                 json!(journal_wal_bytes(spool_dir.state_dir())),
             );
         }
-        return Ok(body);
+        return Ok(LocalTrimOutcome::Complete(body));
     }
 
     let counts_json = serde_json::json!({
@@ -15401,7 +15615,7 @@ fn apply_local_trim(
         preview.high_water_seq,
         &counts_json,
     )?;
-    let mut rows = match retention::apply_local_rows(
+    let rows = match retention::apply_local_rows(
         journal.connection_mut(),
         &preview.channel_id,
         &recomputed.eligible_threads,
@@ -15420,88 +15634,106 @@ fn apply_local_trim(
             return Err(error);
         }
     };
-    let done_counts = finish_local_trim(journal, files, &trim_id, &mut rows)?;
-    if let Some(error) = rows.stopped {
-        return Err(error);
-    }
-
-    let mut body = base;
-    if let Some(object) = body.as_object_mut() {
-        object.insert("trim_id".into(), json!(trim_id));
-        object.insert("state".into(), json!("completed"));
-        object.insert("counts".into(), done_counts);
-        object.insert(
-            "cache_bytes_remaining".into(),
-            json!(retention::cache_bytes_remaining(
-                journal.connection(),
-                &preview.channel_id
-            )?),
-        );
-        object.insert(
-            "sqlite_free_pages".into(),
-            json!(retention::sqlite_free_pages(journal.connection())),
-        );
-        object.insert(
-            "wal_bytes".into(),
-            json!(journal_wal_bytes(spool_dir.state_dir())),
-        );
-    }
-    Ok(body)
+    Ok(LocalTrimOutcome::Cleanup(Box::new(LocalTrimCompletion {
+        channel_id: preview.channel_id,
+        trim_id,
+        rows,
+        reason: LocalTrimCompletionReason::Manual(base),
+    })))
 }
 
-/// Remove the files of a local trim and record how it ended. A trim that stopped
-/// part of the way counts what it did remove.
-fn finish_local_trim(
+enum LocalTrimOutcome {
+    Complete(Value),
+    Cleanup(Box<LocalTrimCompletion>),
+}
+
+enum LocalTrimCompletionReason {
+    Manual(Value),
+    Policy {
+        next_due_at: String,
+        now_text: String,
+        audit_head: Option<String>,
+    },
+}
+
+struct LocalTrimCompletion {
+    channel_id: String,
+    trim_id: String,
+    rows: retention::LocalTrimRows,
+    reason: LocalTrimCompletionReason,
+}
+
+struct TrimFilesRemoved {
+    files: i64,
+    bytes: u64,
+    incomplete: bool,
+}
+
+impl TrimFilesRemoved {
+    fn incomplete() -> Self {
+        Self {
+            files: 0,
+            bytes: 0,
+            incomplete: true,
+        }
+    }
+
+    fn remove(paths: &[PathBuf]) -> Self {
+        let mut removed = Self {
+            files: 0,
+            bytes: 0,
+            incomplete: false,
+        };
+        for path in paths {
+            let size = std::fs::symlink_metadata(path)
+                .ok()
+                .filter(|file| file.is_file())
+                .map_or(0, |file| file.len());
+            match std::fs::remove_file(path) {
+                Ok(()) => {
+                    removed.files += 1;
+                    removed.bytes = removed.bytes.saturating_add(size);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => removed.incomplete = true,
+            }
+        }
+        removed
+    }
+}
+
+fn local_trim_counts(rows: &retention::LocalTrimRows, files: i64, bytes: u64) -> Value {
+    json!({
+        "threads": rows.threads, "messages": rows.messages,
+        "attachments": rows.attachments, "files": files, "bytes": bytes,
+    })
+}
+
+fn mark_trim_rows_done(
     journal: &Journal,
-    _files: &FilePool,
     trim_id: &str,
-    rows: &mut crate::retention::LocalTrimRows,
-) -> Result<Value, ErrorBody> {
-    let initial = json!({
-        "threads": rows.threads,
-        "messages": rows.messages,
-        "attachments": rows.attachments,
-        "files": 0,
-        "bytes": 0,
-    });
-    let recorded = if rows.stopped.is_none() {
-        crate::retention::set_local_trim_state(
+    rows: &retention::LocalTrimRows,
+) -> Result<(), ErrorBody> {
+    if rows.stopped.is_none() {
+        retention::set_local_trim_state(
             journal.connection(),
             trim_id,
             "rows_done",
-            &initial.to_string(),
+            &local_trim_counts(rows, 0, 0).to_string(),
             None,
-        )
-    } else {
-        Ok(())
-    };
-    // The row updates have committed. Remove each unreferenced file
-    // synchronously before another hydration can reuse its path.
-    let mut removed = 0;
-    let mut bytes = 0u64;
-    let mut incomplete = false;
-    for path in &rows.cache_files {
-        let size = std::fs::symlink_metadata(path)
-            .ok()
-            .filter(|file| file.is_file())
-            .map_or(0, |file| file.len());
-        match std::fs::remove_file(path) {
-            Ok(()) => {
-                removed += 1;
-                bytes = bytes.saturating_add(size);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => incomplete = true,
-        }
+        )?;
     }
-    let counts = json!({
-        "threads": rows.threads,
-        "messages": rows.messages,
-        "attachments": rows.attachments,
-        "files": removed,
-        "bytes": bytes,
-    });
-    if incomplete && rows.stopped.is_none() {
+    Ok(())
+}
+
+fn record_trim_file_result(
+    journal: &Journal,
+    trim_id: &str,
+    rows: &mut retention::LocalTrimRows,
+    removed: TrimFilesRemoved,
+) -> Result<Value, ErrorBody> {
+    let counts = local_trim_counts(rows, removed.files, removed.bytes);
+    if removed.incomplete && rows.stopped.is_none() {
         rows.stopped = Some(
             ErrorBody::new(
                 "cache_cleanup_incomplete",
@@ -15511,12 +15743,11 @@ fn finish_local_trim(
             .with_details(json!({"counts": counts})),
         );
     }
-    recorded?;
     let (state, class) = match &rows.stopped {
         None => ("completed", None),
         Some(error) => ("failed", Some(error.code)),
     };
-    crate::retention::set_local_trim_state(
+    retention::set_local_trim_state(
         journal.connection(),
         trim_id,
         state,
@@ -15524,6 +15755,124 @@ fn finish_local_trim(
         class,
     )?;
     Ok(counts)
+}
+
+impl LocalTrimCompletion {
+    #[cfg(test)]
+    fn finish_inline(self, journal: &Journal, spool: Option<&Spool>) -> Result<Value, ErrorBody> {
+        let recorded = mark_trim_rows_done(journal, &self.trim_id, &self.rows);
+        let removed = TrimFilesRemoved::remove(&self.rows.cache_files);
+        recorded?;
+        self.finish(journal, spool, removed)
+    }
+
+    fn finish(
+        mut self,
+        journal: &Journal,
+        spool: Option<&Spool>,
+        removed: TrimFilesRemoved,
+    ) -> Result<Value, ErrorBody> {
+        let counts = record_trim_file_result(journal, &self.trim_id, &mut self.rows, removed)?;
+        match self.reason {
+            LocalTrimCompletionReason::Manual(mut body) => {
+                if let Some(error) = self.rows.stopped {
+                    return Err(error);
+                }
+                let state_dir = spool.ok_or_else(bindings::journal_error)?.state_dir();
+                body["trim_id"] = json!(self.trim_id);
+                body["state"] = json!("completed");
+                body["counts"] = counts;
+                body["cache_bytes_remaining"] = json!(retention::cache_bytes_remaining(
+                    journal.connection(),
+                    &self.channel_id,
+                )?);
+                body["sqlite_free_pages"] =
+                    json!(retention::sqlite_free_pages(journal.connection()));
+                body["wal_bytes"] = json!(journal_wal_bytes(state_dir));
+                Ok(body)
+            }
+            LocalTrimCompletionReason::Policy {
+                next_due_at,
+                now_text,
+                audit_head,
+            } => {
+                if retention::local_policy_audit_head(journal.connection(), &self.channel_id)?
+                    != audit_head
+                {
+                    return Ok(Value::Null);
+                }
+                if let Some(error) = self.rows.stopped {
+                    let mut report = counts;
+                    report["outcome"] = json!("failed");
+                    report["error_class"] = json!(error.code);
+                    retention::local_policy_pause(
+                        journal.connection(),
+                        &self.channel_id,
+                        "local_failure",
+                        &report,
+                        &now_text,
+                    )?;
+                } else {
+                    retention::local_policy_record_run(
+                        journal.connection(),
+                        &self.channel_id,
+                        Some(&self.trim_id),
+                        "completed",
+                        &counts,
+                        &next_due_at,
+                        &now_text,
+                    )?;
+                }
+                Ok(Value::Null)
+            }
+        }
+    }
+}
+
+struct PendingTrimCleanup {
+    work: LocalTrimCompletion,
+    result: Receiver<TrimFilesRemoved>,
+    recorded: Result<(), ErrorBody>,
+    request: Option<(String, Connection)>,
+}
+
+impl PendingTrimCleanup {
+    fn start(
+        mut work: LocalTrimCompletion,
+        journal: &Journal,
+        request: Option<(String, Connection)>,
+    ) -> Self {
+        let recorded = mark_trim_rows_done(journal, &work.trim_id, &work.rows);
+        let paths = Arc::new(std::mem::take(&mut work.rows.cache_files));
+        let worker_paths = paths.clone();
+        let (worker, result) = mpsc::sync_channel(1);
+        let sender = worker.clone();
+        if worker_paths.is_empty()
+            || thread::Builder::new()
+                .name("history-trim-files".into())
+                .spawn(move || {
+                    let _ = sender.send(TrimFilesRemoved::remove(&worker_paths));
+                })
+                .is_err()
+        {
+            let _ = worker.send(TrimFilesRemoved::remove(&paths));
+        }
+        Self {
+            work,
+            result,
+            recorded,
+            request,
+        }
+    }
+
+    fn finish(self, journal: &Journal, spool: &Spool, removed: TrimFilesRemoved) {
+        let result = self
+            .recorded
+            .and_then(|()| self.work.finish(journal, Some(spool), removed));
+        if let Some((id, connection)) = self.request {
+            answer(connection, limit_response(command_result(id, result)));
+        }
+    }
 }
 
 fn history_stale_preview(reason: &str) -> ErrorBody {
@@ -15545,6 +15894,7 @@ fn history_policy_command(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
 ) -> DispatchResult {
     let result = (|| -> Result<DispatchResult, ErrorBody> {
         reject_fields(
@@ -15608,6 +15958,9 @@ fn history_policy_command(
             return Err(ErrorBody::unsupported_history());
         }
         if scope == "local" {
+            if sync_runtime.local_history_read_busy {
+                return Err(service_busy());
+            }
             if let Some(error) =
                 history_channel_refusal(journal.connection(), &resolved.channel_id)?
             {
@@ -15661,7 +16014,8 @@ fn history_policy_command(
             {
                 return Err(ErrorBody::unsupported_history());
             }
-            let status = crate::retention::local_policy_set(
+            let now = SystemTime::now();
+            crate::retention::configure_local_policy(
                 journal.connection(),
                 &resolved.channel_id,
                 enabled,
@@ -15669,18 +16023,16 @@ fn history_policy_command(
                 interval,
                 threads,
                 bytes,
-                SystemTime::now(),
+                now,
             )?;
-            let mut body = status;
-            if let Some(object) = body.as_object_mut() {
-                object.insert("channel".into(), json!(resolved.name));
-                object.insert("profile".into(), json!(resolved.profile));
-                object.insert("profile_id".into(), json!(resolved.profile_id));
-            }
-            return Ok(DispatchResult::Reply(
-                success(request_id.to_owned(), body),
-                false,
-            ));
+            return Ok(DispatchResult::DeferredLocalHistory(Box::new(
+                LocalHistoryRead::Policy {
+                    request_id: request_id.to_owned(),
+                    channel: resolved,
+                    now,
+                    saved: true,
+                },
+            )));
         }
         let profile = profile.expect("server scope requires a profile");
         let row = profile_access(journal, profiles, workers, profile)?;
@@ -15825,21 +16177,14 @@ fn history_policy_status_command(
         if let Some(error) = history_channel_refusal(journal.connection(), &resolved.channel_id)? {
             return Err(error);
         }
-        let status = crate::retention::local_policy_status(
-            journal.connection(),
-            &resolved.channel_id,
-            SystemTime::now(),
-        )?;
-        let mut body = status;
-        if let Some(object) = body.as_object_mut() {
-            object.insert("channel".into(), json!(resolved.name));
-            object.insert("profile".into(), json!(resolved.profile));
-            object.insert("profile_id".into(), json!(resolved.profile_id));
-        }
-        Ok(DispatchResult::Reply(
-            success(request_id.to_owned(), body),
-            false,
-        ))
+        Ok(DispatchResult::DeferredLocalHistory(Box::new(
+            LocalHistoryRead::Policy {
+                request_id: request_id.to_owned(),
+                channel: resolved,
+                now: SystemTime::now(),
+                saved: false,
+            },
+        )))
     })();
     match result {
         Ok(result) => result,
@@ -15847,10 +16192,6 @@ fn history_policy_status_command(
     }
 }
 
-/// Run every due local retention policy at one instant (F-048). It uses F-045's
-/// apply path, records a content-free result, collapses missed slots to one run
-/// and pauses visibly on a volume spike, a partial failure or an unavailable
-/// channel. It never calls the server.
 /// Whether nothing but this computer holds the history of a channel: it has no
 /// server, and no legacy share that is still in use.
 fn only_copy_here(connection: &rusqlite::Connection, channel_id: &str) -> Result<bool, ErrorBody> {
@@ -15864,58 +16205,183 @@ fn only_copy_here(connection: &rusqlite::Connection, channel_id: &str) -> Result
     Ok(local && !crate::legacy::adapter::share_in_use(connection, channel_id)?)
 }
 
+fn next_local_policy(
+    policies: impl IntoIterator<Item = retention::LocalPolicyDue>,
+    journal: &Journal,
+    active_imports: &HashSet<String>,
+    now: SystemTime,
+) -> Result<Option<retention::LocalPolicyDue>, ErrorBody> {
+    for policy in policies {
+        let channel = &policy.channel_id;
+        let connection = journal.connection();
+        if import_in_progress(active_imports, connection, channel)? {
+            continue;
+        }
+        if bindings::channel_purged(connection, channel)?
+            || bindings::channel_detached(connection, channel)?
+            || history_membership_revoked(connection, channel)?
+            || only_copy_here(connection, channel)?
+        {
+            let report = json!({"outcome": "paused", "reason": "channel_unavailable"});
+            retention::local_policy_pause(
+                connection,
+                channel,
+                "channel_unavailable",
+                &report,
+                &crate::server::events::rfc3339_utc(now),
+            )?;
+            continue;
+        }
+        return Ok(Some(policy));
+    }
+    Ok(None)
+}
+
+struct PendingLocalPolicy {
+    policy: retention::LocalPolicyDue,
+    now: SystemTime,
+    journal_version: (u64, i64),
+    result: Receiver<Result<retention::RetentionResult, ErrorBody>>,
+}
+
+impl PendingLocalPolicy {
+    fn start(
+        journal: &Journal,
+        spool: &Spool,
+        active_imports: &HashSet<String>,
+        now: SystemTime,
+    ) -> Result<Option<Self>, ErrorBody> {
+        let due = retention::local_policy_due(journal.connection(), now)?;
+        let Some(policy) = next_local_policy(due, journal, active_imports, now)? else {
+            return Ok(None);
+        };
+        let journal_version = local_trim_version(journal.connection())?;
+        let channel = policy.channel_id.clone();
+        let cutoff = retention::cutoff_from_age(now, policy.older_than_seconds);
+        let path = spool.state_dir().join(JOURNAL_FILE);
+        let (complete, result) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("history-policy-check".into())
+            .spawn(move || {
+                let outcome = open_local_history_reader(&path)
+                    .and_then(|reader| retention::local_preview(&reader, &channel, &cutoff, false));
+                let _ = complete.send(outcome);
+            })
+            .map_err(|_| service_busy())?;
+        Ok(Some(Self {
+            policy,
+            now,
+            journal_version,
+            result,
+        }))
+    }
+}
+
+#[cfg(test)]
 fn run_local_policy_due_at(
     journal: &mut Journal,
-    files: &FilePool,
+    _files: &FilePool,
     now: SystemTime,
     active_imports: &HashSet<String>,
 ) -> Result<(), ErrorBody> {
-    let now_text = crate::server::events::rfc3339_utc(now);
-    let due = crate::retention::local_policy_due(journal.connection(), now)?;
-    for policy in due {
-        let channel_id = policy.channel_id.clone();
-        // F-055: never start a local trim while an import is in flight for the
-        // same channel; the import owns the channel until its last chunk.
-        if import_in_progress(active_imports, journal.connection(), &channel_id)? {
-            continue;
-        }
-        let next_due_at =
-            crate::server::events::rfc3339_utc(now + Duration::from_secs(policy.interval_seconds));
-        if bindings::channel_purged(journal.connection(), &channel_id)?
-            || bindings::channel_detached(journal.connection(), &channel_id)?
-        {
-            let report = json!({"outcome": "paused", "reason": "channel_unavailable"});
-            crate::retention::local_policy_pause(
-                journal.connection(),
-                &channel_id,
-                "channel_unavailable",
-                &report,
-                &now_text,
-            )?;
-            continue;
-        }
-        if history_membership_revoked(journal.connection(), &channel_id)?
-            || only_copy_here(journal.connection(), &channel_id)?
-        {
-            let report = json!({"outcome": "paused", "reason": "channel_unavailable"});
-            crate::retention::local_policy_pause(
-                journal.connection(),
-                &channel_id,
-                "channel_unavailable",
-                &report,
-                &now_text,
-            )?;
-            continue;
-        }
-        let cutoff = crate::retention::cutoff_from_age(now, policy.older_than_seconds);
+    let due = retention::local_policy_due(journal.connection(), now)?;
+    let mut remaining = due.into_iter();
+    while let Some(policy) = next_local_policy(&mut remaining, journal, active_imports, now)? {
+        let cutoff = retention::cutoff_from_age(now, policy.older_than_seconds);
         let preview =
-            crate::retention::local_preview(journal.connection(), &channel_id, &cutoff, false)?;
-        if preview.counts.threads > policy.max_batch_threads
-            || preview.counts.bytes > policy.max_batch_bytes as u64
-        {
+            retention::local_preview(journal.connection(), &policy.channel_id, &cutoff, false)?;
+        if let Some(work) = apply_local_policy(journal, now, policy, preview)? {
+            work.finish_inline(journal, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Settle one scheduled plan prepared by the read-only worker.
+fn apply_local_policy(
+    journal: &mut Journal,
+    now: SystemTime,
+    policy: retention::LocalPolicyDue,
+    preview: retention::RetentionResult,
+) -> Result<Option<LocalTrimCompletion>, ErrorBody> {
+    let channel_id = policy.channel_id;
+    let now_text = crate::server::events::rfc3339_utc(now);
+    let next_due_at =
+        crate::server::events::rfc3339_utc(now + Duration::from_secs(policy.interval_seconds));
+    if preview.counts.threads > policy.max_batch_threads
+        || preview.counts.bytes > policy.max_batch_bytes as u64
+    {
+        let report = json!({
+            "outcome": "paused",
+            "reason": "volume_exceeded",
+            "threads": preview.counts.threads,
+            "messages": preview.counts.messages,
+            "attachments": preview.counts.attachments,
+            "bytes": preview.counts.bytes,
+        });
+        crate::retention::local_policy_pause(
+            journal.connection(),
+            &channel_id,
+            "volume_exceeded",
+            &report,
+            &now_text,
+        )?;
+        return Ok(None);
+    }
+    if preview.empty {
+        let report = json!({
+            "threads": 0,
+            "messages": 0,
+            "attachments": 0,
+            "files": 0,
+            "bytes": 0,
+        });
+        crate::retention::local_policy_record_run(
+            journal.connection(),
+            &channel_id,
+            None,
+            "completed",
+            &report,
+            &next_due_at,
+            &now_text,
+        )?;
+        return Ok(None);
+    }
+    let counts_json = json!({
+        "threads": preview.counts.threads,
+        "messages": preview.counts.messages,
+        "attachments": preview.counts.attachments,
+        "bytes": preview.counts.bytes,
+    })
+    .to_string();
+    let audit_head = retention::local_policy_audit_head(journal.connection(), &channel_id)?;
+    let trim_id = crate::retention::start_local_trim_triggered(
+        journal.connection(),
+        &channel_id,
+        &preview.cutoff,
+        preview.high_water_seq,
+        &counts_json,
+        "schedule",
+    )?;
+    let rows = match crate::retention::apply_local_rows(
+        journal.connection_mut(),
+        &channel_id,
+        &preview.eligible_threads,
+        false,
+    ) {
+        Ok(rows) => rows,
+        Err(error) => {
+            let code = error.code;
+            let _ = crate::retention::set_local_trim_state(
+                journal.connection(),
+                &trim_id,
+                "failed",
+                &counts_json,
+                Some(code),
+            );
             let report = json!({
-                "outcome": "paused",
-                "reason": "volume_exceeded",
+                "outcome": "failed",
+                "error_class": code,
                 "threads": preview.counts.threads,
                 "messages": preview.counts.messages,
                 "attachments": preview.counts.attachments,
@@ -15924,113 +16390,23 @@ fn run_local_policy_due_at(
             crate::retention::local_policy_pause(
                 journal.connection(),
                 &channel_id,
-                "volume_exceeded",
-                &report,
-                &now_text,
-            )?;
-            continue;
-        }
-        if preview.empty {
-            let report = json!({
-                "threads": 0,
-                "messages": 0,
-                "attachments": 0,
-                "files": 0,
-                "bytes": 0,
-            });
-            crate::retention::local_policy_record_run(
-                journal.connection(),
-                &channel_id,
-                None,
-                "completed",
-                &report,
-                &next_due_at,
-                &now_text,
-            )?;
-            continue;
-        }
-        let high_water: i64 = journal
-            .connection()
-            .query_row(
-                "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE channel_id = ?1",
-                rusqlite::params![channel_id],
-                |row| row.get(0),
-            )
-            .map_err(|_| bindings::journal_error())?;
-        let counts_json = json!({
-            "threads": preview.counts.threads,
-            "messages": preview.counts.messages,
-            "attachments": preview.counts.attachments,
-            "bytes": preview.counts.bytes,
-        })
-        .to_string();
-        let trim_id = crate::retention::start_local_trim_triggered(
-            journal.connection(),
-            &channel_id,
-            &cutoff,
-            high_water,
-            &counts_json,
-            "schedule",
-        )?;
-        let mut rows = match crate::retention::apply_local_rows(
-            journal.connection_mut(),
-            &channel_id,
-            &preview.eligible_threads,
-            false,
-        ) {
-            Ok(rows) => rows,
-            Err(error) => {
-                let code = error.code;
-                let _ = crate::retention::set_local_trim_state(
-                    journal.connection(),
-                    &trim_id,
-                    "failed",
-                    &counts_json,
-                    Some(code),
-                );
-                let report = json!({
-                    "outcome": "failed",
-                    "error_class": code,
-                    "threads": preview.counts.threads,
-                    "messages": preview.counts.messages,
-                    "attachments": preview.counts.attachments,
-                    "bytes": preview.counts.bytes,
-                });
-                crate::retention::local_policy_pause(
-                    journal.connection(),
-                    &channel_id,
-                    "local_failure",
-                    &report,
-                    &now_text,
-                )?;
-                continue;
-            }
-        };
-        let done_counts = finish_local_trim(journal, files, &trim_id, &mut rows)?;
-        if let Some(error) = rows.stopped {
-            let mut report = done_counts;
-            report["outcome"] = json!("failed");
-            report["error_class"] = json!(error.code);
-            crate::retention::local_policy_pause(
-                journal.connection(),
-                &channel_id,
                 "local_failure",
                 &report,
                 &now_text,
             )?;
-            continue;
+            return Ok(None);
         }
-        crate::retention::local_policy_record_run(
-            journal.connection(),
-            &channel_id,
-            Some(&trim_id),
-            "completed",
-            &done_counts,
-            &next_due_at,
-            &now_text,
-        )?;
-    }
-    Ok(())
+    };
+    Ok(Some(LocalTrimCompletion {
+        channel_id,
+        trim_id,
+        rows,
+        reason: LocalTrimCompletionReason::Policy {
+            next_due_at,
+            now_text,
+            audit_head,
+        },
+    }))
 }
 
 /// The journal WAL sidecar's size. A missing sidecar is zero.
@@ -19047,6 +19423,15 @@ fn web_link_command(
     }
 }
 
+fn share_worker_action(body: Value) -> (crate::workers::TaskMemoryAction, bool) {
+    use crate::workers::TaskMemoryAction;
+    if body["restore_epoch"].is_null() {
+        (TaskMemoryAction::PreparePublish, true)
+    } else {
+        (TaskMemoryAction::Publish(body), false)
+    }
+}
+
 fn confirm_task_share(
     value: &Value,
     request_id: &str,
@@ -19108,13 +19493,14 @@ fn confirm_task_share(
                 false,
             ));
         }
+        let (action, preparing) = share_worker_action(preview.body);
         let reply = workers
             .submit(
                 &row.profile_id,
                 WorkerRequest::TaskMemory {
                     channel_id: preview.remote_channel,
                     agent_id: destination.agent_id,
-                    action: crate::workers::TaskMemoryAction::Publish(preview.body),
+                    action,
                 },
             )
             .ok_or_else(ErrorBody::profile_offline)?;
@@ -19124,6 +19510,7 @@ fn confirm_task_share(
                 operation_id: preview.operation_id,
                 task_id: preview.task_id,
                 generation: preview.generation,
+                preparing,
             },
             replies: vec![PendingReply {
                 profile_id: row.profile_id,
@@ -20248,6 +20635,7 @@ fn resolve_deferred(
             operation_id,
             task_id,
             generation,
+            preparing,
         } => {
             let was_superseded = superseded.first() == Some(&true);
             let (profile_id, report) = reports.pop().expect("one worker reply");
@@ -20271,6 +20659,21 @@ fn resolve_deferred(
                 return failure(request_id, uncertain());
             }
             match report.outcome {
+                WorkerOutcome::TaskMemory(value) if preparing => {
+                    match crate::task_publication::record_restore_epoch(
+                        journal.connection(),
+                        &operation_id,
+                        &value.0,
+                    ) {
+                        Ok(()) => success(
+                            request_id,
+                            json!({
+                                "task_id": task_id, "operation_id": operation_id, "sync_state": "pending_sync",
+                            }),
+                        ),
+                        Err(error) => failure(request_id, error),
+                    }
+                }
                 WorkerOutcome::TaskMemory(value) => {
                     match crate::task_publication::accept_receipt(
                         journal.connection(),
@@ -20550,6 +20953,7 @@ fn resolve_deferred(
             operation_id,
             task_id,
             generation,
+            preparing,
         } => {
             let was_superseded = superseded.first() == Some(&true);
             let (profile_id, report) = reports.pop().expect("one worker reply");
@@ -20573,6 +20977,23 @@ fn resolve_deferred(
                     );
                 }
                 match report.outcome {
+                    WorkerOutcome::TaskMemory(value) if preparing => {
+                        if crate::shared_task_local::record_restore_epoch(
+                            journal.connection(),
+                            &operation_id,
+                            &value.0,
+                        )
+                        .is_err()
+                        {
+                            crate::shared_task_local::delay(
+                                journal.connection(),
+                                &operation_id,
+                                now,
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    }
                     WorkerOutcome::TaskMemory(value) => {
                         if crate::shared_task_local::acknowledge(
                             journal.connection(),
@@ -24983,6 +25404,17 @@ impl ClaimRecovery {
     }
 }
 
+/// Settle a bounded page before admitting any action that could reuse an effect
+/// from an earlier process. Other service requests stay available.
+fn recover_startup_effects(connection: &rusqlite::Connection, runtime: &mut SyncRuntime) {
+    const PAGE_SIZE: usize = 16;
+    if crate::claims::recover_interrupted_effects_page(connection, PAGE_SIZE)
+        .is_ok_and(|count| count < PAGE_SIZE)
+    {
+        runtime.interrupted_effect_recovery = false;
+    }
+}
+
 /// One renewal for each lease that was active at the start, as places come free.
 /// The worker reuses or renews the server session; a failed renewal marks the
 /// lease locally.
@@ -26982,12 +27414,13 @@ fn background_shared_updates(
             if !runtime.ready_to_publish_share(&context.channel_id) {
                 continue;
             }
+            let (action, preparing) = share_worker_action(share.body);
             let Some(receiver) = workers.submit(
                 &share.profile,
                 WorkerRequest::TaskMemory {
                     channel_id: share.remote,
                     agent_id: context.agent_id,
-                    action: crate::workers::TaskMemoryAction::Publish(share.body),
+                    action,
                 },
             ) else {
                 continue;
@@ -26999,6 +27432,7 @@ fn background_shared_updates(
                     operation_id: share.operation,
                     task_id: share.task,
                     generation: share.generation,
+                    preparing,
                 },
                 replies: vec![PendingReply {
                     profile_id: share.profile,
@@ -27082,6 +27516,7 @@ fn background_shared_updates(
             runtime.want_replay(&row.channel);
             continue;
         }
+        let preparing = row.request["restore_epoch"].is_null();
         let Some(receiver) = workers.submit(
             &profile,
             WorkerRequest::TaskMemory {
@@ -27102,6 +27537,7 @@ fn background_shared_updates(
                 operation_id: row.operation,
                 task_id: row.task,
                 generation: row.generation,
+                preparing,
             },
             replies: vec![PendingReply {
                 profile_id: profile,
@@ -30000,6 +30436,70 @@ mod tests {
         let jobs = release_channel_leases(journal, profiles, workers, sync_runtime, &channel_id);
         assert_eq!(jobs.len(), MAX_PROFILE_BACKGROUND);
         harness.workers.stop_all();
+    }
+
+    #[test]
+    fn startup_effects_promote_in_pages_before_claims_can_repeat() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let session = harness.remote_capability(workspace.path());
+        let (channel, agent) = harness.remote_agent();
+        let db = harness.journal.connection();
+        for _ in 0..17 {
+            let id = || Uuid::new_v4().to_string();
+            let (lease, message) = (id(), id());
+            crate::claims::record_grant(
+                db,
+                &lease,
+                &channel,
+                &message,
+                1,
+                &agent,
+                &id(),
+                &id(),
+                "2099-01-01T00:00:00Z",
+            )
+            .unwrap();
+            crate::claims::record_effect(
+                db,
+                &id(),
+                &lease,
+                &channel,
+                &message,
+                crate::claims::PHASE_INTENT,
+                "synthetic",
+            )
+            .unwrap();
+        }
+        harness.sync_runtime.interrupted_effect_recovery = true;
+        recover_startup_effects(harness.journal.connection(), &mut harness.sync_runtime);
+        assert!(harness.sync_runtime.interrupted_effect_recovery);
+        assert_eq!(
+            crate::claims::uncertain_effects(harness.journal.connection())
+                .unwrap()
+                .len(),
+            16
+        );
+
+        let blocked = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION, "request_id": Uuid::new_v4().to_string(),
+            "command": "effect_record", "session": session,
+        }));
+        assert_eq!(blocked.error.unwrap().code, "service_busy");
+        let available = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION, "request_id": Uuid::new_v4().to_string(),
+            "command": "status",
+        }));
+        assert!(available.error.is_none());
+
+        recover_startup_effects(harness.journal.connection(), &mut harness.sync_runtime);
+        assert!(!harness.sync_runtime.interrupted_effect_recovery);
+        assert_eq!(
+            crate::claims::uncertain_effects(harness.journal.connection())
+                .unwrap()
+                .len(),
+            17
+        );
     }
 
     #[test]
@@ -35874,6 +36374,7 @@ mod tests {
         assert!(started.load(Ordering::SeqCst), "the copy never started");
         harness.lifecycle.set_paused(true).expect("pause");
         GatedFs::release(&gate);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while !attach.poll(
             &mut harness.journal,
             &harness.files,
@@ -35886,7 +36387,7 @@ mod tests {
         {
             thread::sleep(Duration::from_millis(2));
         }
-        let envelope = attach.outcome.expect("outcome");
+        let envelope = attach.outcome.expect("the paused copy must settle");
         let error = envelope.error.expect("error");
         assert_eq!(error.code, "service_paused");
         assert!(error.retryable);
@@ -41792,7 +42293,7 @@ mod tests {
             "{}",
         )
         .unwrap();
-        let mut rows = crate::retention::LocalTrimRows {
+        let rows = crate::retention::LocalTrimRows {
             threads: 1,
             messages: 1,
             attachments: 3,
@@ -41800,9 +42301,22 @@ mod tests {
             cache_files: vec![removed.clone(), blocked.clone(), missing],
             ..Default::default()
         };
-        let report = finish_local_trim(&journal, &test_files(), &trim, &mut rows).unwrap();
-        assert_eq!(report["files"], 1);
-        assert_eq!(report["bytes"], bytes.len());
+        let work = LocalTrimCompletion {
+            channel_id: channel,
+            trim_id: trim.clone(),
+            rows,
+            reason: LocalTrimCompletionReason::Policy {
+                next_due_at: "2026-01-02T00:00:00Z".to_owned(),
+                now_text: "2026-01-01T00:00:00Z".to_owned(),
+                audit_head: None,
+            },
+        };
+        let task = PendingTrimCleanup::start(work, &journal, None);
+        let removed_files = task.result.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(removed_files.files, 1);
+        assert_eq!(removed_files.bytes, bytes.len() as u64);
+        let spool = Spool::open(directory.path()).unwrap();
+        task.finish(&journal, &spool, removed_files);
         assert!(blocked.is_dir());
         assert!(!removed.exists());
         let result: (String, String) = journal
@@ -41814,6 +42328,46 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result, ("failed".into(), "cache_cleanup_incomplete".into()));
+    }
+
+    #[test]
+    fn completing_scheduled_trim_preserves_a_new_policy() {
+        let (journal, _, channel, _) = queue_environment();
+        let directory = tempfile::tempdir().unwrap();
+        let spool = Spool::open(directory.path()).unwrap();
+        let db = journal.connection();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_775_000_000);
+        retention::local_policy_set(db, &channel, true, 86_400, 3_600, 10, 2_000, now).unwrap();
+        let audit_head = retention::local_policy_audit_head(db, &channel).unwrap();
+        let trim_id =
+            retention::start_local_trim(db, &channel, "2026-01-01T00:00:00Z", 1, "{}").unwrap();
+        let work = LocalTrimCompletion {
+            channel_id: channel.clone(),
+            trim_id: trim_id.clone(),
+            rows: retention::LocalTrimRows::default(),
+            reason: LocalTrimCompletionReason::Policy {
+                next_due_at: "2026-01-02T00:00:00Z".to_owned(),
+                now_text: "2026-01-01T00:00:00Z".to_owned(),
+                audit_head,
+            },
+        };
+        let cleanup = PendingTrimCleanup::start(work, &journal, None);
+        let changed =
+            retention::local_policy_set(db, &channel, true, 172_800, 7_200, 20, 5_000, now)
+                .unwrap();
+        let files = cleanup.result.recv_timeout(Duration::from_secs(3)).unwrap();
+        cleanup.finish(&journal, &spool, files);
+        let updated = retention::local_policy_status(db, &channel, now).unwrap();
+        assert_eq!(updated["next_due_at"], changed["next_due_at"]);
+        assert_eq!(updated["last_outcome"], changed["last_outcome"]);
+        let state: String = db
+            .query_row(
+                "SELECT state FROM local_trims WHERE trim_id = ?1",
+                [&trim_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "completed");
     }
 
     #[test]
@@ -43111,7 +43665,7 @@ mod tests {
             "scope": "local",
             "before": "2030-01-01T00:00:00Z",
         });
-        let DispatchResult::DeferredLocalPreview(plan) = history_preview_command(
+        let DispatchResult::DeferredLocalHistory(plan) = history_preview_command(
             &request,
             &request_id,
             &mut harness.journal,
@@ -43191,9 +43745,58 @@ mod tests {
     }
 
     #[test]
+    fn local_policy_status_prepares_its_estimate_off_the_daemon() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let request = json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "history_policy_status",
+            "channel": "remote",
+        });
+        let DispatchResult::DeferredLocalHistory(plan) = history_policy_status_command(
+            &request,
+            "synthetic",
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+        ) else {
+            panic!("local policy estimates must be deferred");
+        };
+        assert!(matches!(
+            plan.as_ref(),
+            LocalHistoryRead::Policy { saved: false, .. }
+        ));
+        let evaluated = plan.calculate(harness.journal.connection()).unwrap();
+        let observed = plan
+            .complete(
+                harness.journal.connection(),
+                &mut harness.sync_runtime,
+                evaluated,
+            )
+            .unwrap();
+        assert_eq!(observed["enabled"], false);
+        assert_eq!(observed["estimate"]["threads"], 0);
+
+        harness.sync_runtime.local_history_read_busy = true;
+        let change = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "history_policy",
+            "channel": "remote",
+            "scope": "local",
+            "enabled": true,
+        }));
+        assert_eq!(change.error.unwrap().code, "service_busy");
+        assert_eq!(harness.count("retention_policies"), 0);
+    }
+
+    #[test]
     fn a_due_local_policy_runs_one_scheduled_trim_and_records_it() {
         let mut harness = Harness::new();
         let state_path = harness.state.path().to_path_buf();
+        harness.journal = Journal::open(state_path.join(JOURNAL_FILE)).unwrap();
         let _capability = harness.remote_capability(&state_path);
         let channel_id: String = harness
             .journal
@@ -43260,13 +43863,28 @@ mod tests {
                 )
                 .expect("due slot");
         }
-        run_local_policy_due_at(
-            &mut harness.journal,
-            harness.files.as_ref(),
-            SystemTime::now(),
+        let work = PendingLocalPolicy::start(
+            &harness.journal,
+            &harness.spool_dir,
             &HashSet::new(),
+            SystemTime::now(),
         )
-        .expect("policy run");
+        .expect("policy scan request")
+        .expect("due policy");
+        let preview = work
+            .result
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            local_trim_version(harness.journal.connection()).unwrap(),
+            work.journal_version
+        );
+        apply_local_policy(&mut harness.journal, work.now, work.policy, preview)
+            .expect("policy run")
+            .expect("trimmed rows")
+            .finish_inline(&harness.journal, None)
+            .expect("completed policy");
 
         let connection = harness.journal.connection();
         let (body, evicted): (String, Option<String>) = connection

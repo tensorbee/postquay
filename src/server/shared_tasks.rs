@@ -36,6 +36,7 @@ pub struct Record {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Publish {
+    pub restore_epoch: Option<String>,
     pub operation_id: String,
     pub session_id: String,
     pub generation: i64,
@@ -193,6 +194,7 @@ pub fn publish(
     context: &AuthContext,
     channel_id: &str,
     input: Publish,
+    restore_epoch: Uuid,
     now: SystemTime,
 ) -> Result<Value, AuthError> {
     let operation = uuid(&input.operation_id)?;
@@ -217,6 +219,12 @@ pub fn publish(
     membership::require_human_member(&tx, context)?;
     let channel = channel(&tx, context, channel_id)?;
     let actor = actor(&tx, context, &channel.channel_id, &session_id)?;
+    if let Some(expected) = &input.restore_epoch {
+        let expected = Uuid::parse_str(expected).map_err(|_| AuthError::InvalidPayload)?;
+        if expected != restore_epoch {
+            return Err(AuthError::ServerRegression);
+        }
+    }
     if let Some((visibility, _)) =
         super::shared_task_retention::retired(&tx, &channel.channel_id, &task_id)?
     {

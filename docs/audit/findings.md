@@ -1928,12 +1928,12 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 
 ### Open findings carried forward
 
-| Finding | Remaining work |
+| Finding | Disposition |
 |---|---|
 | C59-OPS-001 | The owner confirmed there are no legacy installs. Cycle 65 reorders lock removal in both supported uninstall paths. |
 | CLI59-003 | Cycle 65 adds process-group forwarding and verifies PID-directed SIGINT and terminal Ctrl+C on Linux. Native macOS job control remains unverified. |
-| ARCH59-001 | Cycle 71 moves manual preview to a bounded reader. Apply and automatic retention can still materialise channel history on the daemon. |
-| ARCH59-002 | Cycles 70 and 75 run indexed pages for recovery and lease expiry after readiness. Cycle 73 scopes release and single-effect checks. Interrupted effects are marked uncertain before readiness. |
+| ARCH59-001 | Cycles 71, 86, 88, 89 and 92 move trim eligibility checks, cache file cleanup and policy estimates to bounded workers. The daemon still owns the checked journal mutation. |
+| ARCH59-002 | Cycles 70, 73, 75 and 90 scope lease operations and page claim expiry and interrupted-effect recovery after readiness. Claim and effect mutations wait for the interrupted-effect recovery to finish. |
 
 ## Cycle 65 independent review on `847bd7c`
 
@@ -2015,3 +2015,14 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 - The shared-task read validates the cached position when the server advertises that check. The two-device fixture covers a replaced event. See [Cycle 77](cycles/77/implementer.md).
 - Shared publications observe replay checks and retain the exact approved input. A detected channel history regression holds pending task work in the same journal transaction as queued messages. A delayed response cannot convert held publication work into a synced share. A restoration that produces no observable channel or task history regression remains open. See [Cycles 79–81](cycles/81/implementer.md).
 - The MCP bridge now preserves retry information for scoped writes. The terminal keeps the original confirmation available after a lost reply and displays why a share is held. Both HTML guides describe the resulting recovery steps. See [Cycle 78](cycles/78/implementer.md), [Cycle 82](cycles/82/implementer.md) and [Cycle 83](cycles/83/implementer.md).
+
+## Cycles 87–93 implementer follow-up
+
+| Finding | Disposition |
+|---|---|
+| An initial task publication could retry against a restored server with the same channel head. | [Cycle 87](cycles/87/implementer.md) records the server's restore marker before sending. The supported backup restore changes the marker and rejects the older publication. |
+| Due retention eligibility and policy estimates could block unrelated daemon work. | [Cycles 88](cycles/88/implementer.md) and [92](cycles/92/implementer.md) prepare them in a bounded read-only worker. |
+| Unlinking trimmed cache files could block other requests. | [Cycle 89](cycles/89/implementer.md) moves the cleanup to a worker and holds same-channel downloads until it finishes. |
+| Startup could delay readiness while promoting interrupted external effects. | [Cycle 90](cycles/90/implementer.md) runs bounded promotion pages after readiness, with affected claims and effects held until recovery finishes. |
+| A scheduled cleanup could overwrite the result of a newer policy edit. | [Cycle 91](cycles/91/implementer.md) links the scheduled cleanup to the recorded policy audit head and finalises only its trim if the policy changed. |
+| An unconfirmed shared update could write again after restore when its earlier task event survived. | [Cycle 93](cycles/93/implementer.md) records the marker before sending. Replay recovers a surviving receipt and holds older work when the receipt is missing. |

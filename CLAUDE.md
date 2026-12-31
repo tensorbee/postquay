@@ -1,6 +1,6 @@
 # Postquay
 
-A cross-platform Rust terminal client and planned self-hosted coding-agent communication service. The current program is an offline Ratatui preview. The Python reference is kept for comparison.
+A Rust terminal client, local daemon and optional self-hosted server for coding-agent messaging, task memory and revision-linked reviews. The Python preview is kept for comparison.
 
 [.claude/WORKFLOW.md](.claude/WORKFLOW.md) governs the shared development process. Read [the current sprint](docs/sprints/CURRENT_SPRINT.md), [plan](docs/sprints/SPRINT_PLAN.md), [backlog](docs/sprints/BACKLOG.md) and the relevant [acceptance checks](docs/hld/16-development-backlog.md). Use the design files linked by each sprint. The top-level README identifies which parts actually run.
 

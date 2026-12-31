@@ -25,10 +25,12 @@ pub async fn publish(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let receiver = match runtime
-        .writer
-        .try_publish_shared_task(context, channel_id, input)
-    {
+    let receiver = match runtime.writer.try_publish_shared_task(
+        context,
+        channel_id,
+        input,
+        state.restore_epoch,
+    ) {
         Ok(receiver) => receiver,
         Err(error) => return writer_error_response(error),
     };
@@ -51,10 +53,13 @@ pub async fn append(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let receiver = match runtime
-        .writer
-        .try_append_shared_task(context, channel_id, task_id, input)
-    {
+    let receiver = match runtime.writer.try_append_shared_task(
+        context,
+        channel_id,
+        task_id,
+        input,
+        state.restore_epoch,
+    ) {
         Ok(receiver) => receiver,
         Err(error) => return writer_error_response(error),
     };

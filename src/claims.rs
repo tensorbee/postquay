@@ -585,15 +585,33 @@ pub fn uncertain_effects(connection: &Connection) -> Result<Vec<EffectRow>, Erro
 /// Promote every interrupted `intent` or `started` effect to `uncertain` on
 /// start. The server is told about them once a session exists; until then the
 /// local hold keeps a new claim from repeating the action.
-pub fn mark_interrupted_uncertain(connection: &Connection) -> Result<usize, ErrorBody> {
+pub fn recover_interrupted_effects_page(
+    connection: &Connection,
+    limit: usize,
+) -> Result<usize, ErrorBody> {
     connection
         .execute(
             "UPDATE claim_effect_intents
              SET phase = 'uncertain', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-             WHERE phase IN ('intent','started') AND resolution IS NULL",
-            [],
+             WHERE effect_id IN (
+                 SELECT effect_id FROM claim_effect_intents INDEXED BY claim_effects_open_by_lease
+                 WHERE phase IN ('intent','started') AND resolution IS NULL LIMIT ?1
+             )",
+            [limit as i64],
         )
         .map_err(|_| journal_error())
+}
+
+#[cfg(test)]
+pub fn mark_interrupted_uncertain(connection: &Connection) -> Result<usize, ErrorBody> {
+    let mut total = 0;
+    loop {
+        let written = recover_interrupted_effects_page(connection, 16)?;
+        total += written;
+        if written < 16 {
+            return Ok(total);
+        }
+    }
 }
 
 #[cfg(test)]

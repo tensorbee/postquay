@@ -457,6 +457,9 @@ pub struct SyncRuntime {
     pub remote_full: bool,
     /// The same for attachment downloads.
     pub downloads_full: bool,
+    pub(crate) local_history_read_busy: bool,
+    pub(crate) interrupted_effect_recovery: bool,
+    pub trim_cleanup_channel: Option<String>,
     /// No more sends with files may start: their files would be read for nothing.
     pub attachments_full: bool,
     /// The same for imports and cutovers from the old message folder.
@@ -551,6 +554,9 @@ impl Default for SyncRuntime {
             being_sent: std::collections::HashSet::new(),
             remote_full: false,
             downloads_full: false,
+            local_history_read_busy: false,
+            interrupted_effect_recovery: false,
+            trim_cleanup_channel: None,
             attachments_full: false,
             imports_full: false,
             checksums: HashMap::new(),
