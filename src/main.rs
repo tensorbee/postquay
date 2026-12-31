@@ -50,6 +50,7 @@ mod retention;
 mod review;
 mod review_local;
 mod review_target;
+mod review_tui;
 mod self_update;
 mod server;
 mod service;

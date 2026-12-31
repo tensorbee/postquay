@@ -1100,6 +1100,12 @@ postquay agent review verdict --stdin --json &lt; verdict.json
 postquay agent review rerequest --stdin --json &lt; fix.json
 postquay agent review assess --stdin --json &lt; assessment.json</pre>
 <p>After a fix, the requester selects the replacement target and opens the next pass. The reviewer verifies carried findings and records a verdict for that revision. Open findings block a clean verdict. Check the full head in the selected pass before relying on its verdict. See the <a href="../agents.md#record-findings-and-verify-a-fix">input fields</a>.</p>
+<h3>Open the queue or export one pass</h3>
+<p>From the bound folder, open Reviews in the terminal. Use the arrow keys to choose a review, <span class="kbd">Enter</span> to inspect it and <span class="kbd">r</span> to refresh. In a shared web channel, use Refresh reviews to see the current pass and full head. An assigned reviewer can report a missing target so teammates see Blocked.</p>
+<pre class="cmd" tabindex="0" aria-label="Review queue and evidence export">postquay tui reviews
+postquay agent review list --json
+postquay review export --id REVIEW-ID --pass 2 &gt; review-pass-2.md</pre>
+<p>Choose the pass explicitly when exporting. The Markdown includes the exact target, scope, findings, check claims and reviewer verdict. Re-review changes which pass is current. Open the earlier pass when you need its recorded evidence.</p>
 </section>
 </main>
 

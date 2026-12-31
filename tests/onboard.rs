@@ -1450,6 +1450,18 @@ fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
         });
         computer.agent(&["review", verb, "--stdin"], &input.to_string())
     };
+    mutation(
+        &reviewer,
+        "block",
+        id,
+        1,
+        json!({
+            "reason":"The requested Git objects are unavailable in this checkout.",
+        }),
+    );
+    let blocked = reviewer.agent(&["review", "list"], "");
+    assert_eq!(blocked["reviews"][0]["review_id"], id);
+    assert_eq!(blocked["reviews"][0]["status"], "blocked");
     let git = |folder: &Path, args: &[&str]| {
         let mut command = Command::new("git");
         command
@@ -1543,4 +1555,15 @@ fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
     let historical = reviewer.agent(&["review", "show", "--id", id, "--pass", "1"], "");
     assert_eq!(historical["verdict"]["head"], head);
     assert_eq!(historical["verdict"]["result"], "changes_requested");
+    let queue = reviewer.agent(&["review", "list"], "");
+    let rows = queue["reviews"].as_array().unwrap();
+    assert_eq!(rows.iter().filter(|row| row["review_id"] == id).count(), 1);
+    assert!(
+        rows.iter()
+            .any(|row| row["review_id"] == id && row["status"] == "clean" && row["head"] == fixed)
+    );
+    let export = reviewer.run(&["review", "export", "--id", id, "--pass", "2"]);
+    let markdown = text(&export);
+    assert!(markdown.contains(&format!("Head `{fixed}`")));
+    assert!(markdown.contains("Reviewed revision B."));
 }

@@ -30,8 +30,9 @@ pub struct Request {
 #[serde(deny_unknown_fields)]
 pub struct Query {
     pub session_id: String,
-    pub review_id: String,
+    pub review_id: Option<String>,
     pub pass: Option<i64>,
+    pub after: Option<String>,
 }
 
 fn store(_: rusqlite::Error) -> AuthError {
@@ -178,7 +179,23 @@ pub fn show(
     now: SystemTime,
 ) -> Result<Value, AuthError> {
     let session = shared_tasks::uuid(&input.session_id)?;
-    let id = Uuid::parse_str(&input.review_id).map_err(|_| AuthError::InvalidPayload)?;
+    let Some(id) = input.review_id else {
+        if input.pass.is_some() {
+            return Err(AuthError::InvalidPayload);
+        }
+        return list(
+            db,
+            context,
+            channel_id,
+            &input.session_id,
+            input.after.as_deref(),
+            now,
+        );
+    };
+    if input.after.is_some() {
+        return Err(AuthError::InvalidPayload);
+    }
+    let id = Uuid::parse_str(&id).map_err(|_| AuthError::InvalidPayload)?;
     let tx = db.unchecked_transaction().map_err(store)?;
     membership::require_active_member(&tx, context)?;
     membership::require_human_member(&tx, context)?;
@@ -291,4 +308,82 @@ pub fn mutate(
         receipt["thread_id"] = json!(parent);
     }
     Ok(receipt)
+}
+
+/// A browser can see a review through its own current channel membership.
+pub(crate) fn web_page(
+    db: &Connection,
+    context: &AuthContext,
+    channel: &str,
+) -> Result<Vec<Value>, AuthError> {
+    let mut stmt = db.prepare(
+        "SELECT t.review_id, p.pass, p.target_json, p.verdict_json, p.thread_id,
+            EXISTS(SELECT 1 FROM review_events e WHERE e.channel_id = t.channel_id
+                AND e.review_id = t.review_id AND e.pass = p.pass AND e.event_kind = 'target_blocked')
+         FROM review_threads t JOIN review_passes p USING (channel_id, review_id)
+         WHERE t.channel_id = ?1 AND p.pass = t.active_pass
+           AND EXISTS (
+               SELECT 1 FROM channel_memberships m JOIN channel_agents a USING (channel_id, agent_id)
+               WHERE m.channel_id = t.channel_id AND m.account_id = ?2 AND a.account_id = m.account_id
+                AND m.state = 'active' AND a.state = 'active' AND m.visible_from_seq <= t.visibility_seq
+                AND m.agent_id IN (t.requester_id, t.reviewer_id)
+           )
+         ORDER BY t.updated_at DESC, t.review_id LIMIT 16",
+    ).map_err(store)?;
+    let rows = stmt
+        .query_map(params![channel, context.account_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, bool>(5)?,
+            ))
+        })
+        .map_err(store)?;
+    rows.map(|row| {
+        let (id, pass, target, verdict, thread, blocked) = row.map_err(store)?;
+        let target: Value = serde_json::from_str(&target).map_err(|_| AuthError::Internal)?;
+        let verdict: Option<Value> = verdict
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| AuthError::Internal)?;
+        Ok(json!({
+            "review_id":id,"pass":pass,"thread_id":thread,
+            "repository":target["revision"]["repository"],
+            "base":target["revision"]["base"],"head":target["revision"]["head"],
+            "status":review::queue::status(pass, verdict.as_ref(), blocked && verdict.is_none()),
+        }))
+    })
+    .collect()
+}
+
+pub fn list(
+    db: &Connection,
+    context: &AuthContext,
+    channel_id: &str,
+    session: &str,
+    after: Option<&str>,
+    now: SystemTime,
+) -> Result<Value, AuthError> {
+    let session = shared_tasks::uuid(session)?;
+    let after = after.map(shared_tasks::uuid).transpose()?;
+    let tx = db.unchecked_transaction().map_err(store)?;
+    membership::require_active_member(&tx, context)?;
+    membership::require_human_member(&tx, context)?;
+    let channel = shared_tasks::channel(&tx, context, channel_id)?;
+    let member = shared_tasks::actor(&tx, context, &channel.channel_id, &session)?;
+    shared_tasks::live(&member, now)?;
+    let actor = Actor {
+        channel: &channel.channel_id,
+        agent: &member.agent_id,
+        device: &context.device_id,
+        label: "",
+        visible_from: member.visible_from_seq,
+    };
+    let mut page = review::queue::page(&tx, &actor, after.as_deref()).map_err(error)?;
+    page["generation"] = json!(channel.generation);
+    Ok(page)
 }

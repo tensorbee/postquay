@@ -6,7 +6,7 @@ Show shared review status on the web and local or shared status in the TUI and C
 
 ## Design
 
-Follow [Review queue and operator guidance](../../docs/hld/18-task-memory-and-reviews.md#review-queue-and-operator-guidance). Inspect TUI, web, agent CLI, Markdown export and docs/guide on the integration base before implementation.
+Follow [Review queue and operator guidance](../../docs/hld/18-task-memory-and-reviews.md#review-queue-and-operator-guidance). Read the current pass as one row per authorised review. The terminal and agent CLI identify the target and surface checkout unavailability. The assigned reviewer can report an unavailable shared target. The signed-in web channel reads current pass metadata through active participating membership within its history boundary. The bound operator exports a selected pass to standard output with its target, findings, requester checks and reviewer evidence.
 
 ## Tests
 

@@ -34,6 +34,9 @@ pub enum Action {
         result: Verdict,
         evidence: String,
     },
+    Block {
+        reason: String,
+    },
     Rerequest {
         target: Target,
         evidence: Option<String>,
@@ -218,6 +221,18 @@ pub fn mutate(
             )?;
             receipt["historical"] = json!(!is_current);
             "verdict"
+        }
+        Action::Block { reason } => {
+            if !is_reviewer {
+                return Err(Error::Unavailable);
+            }
+            if !is_current || !view["verdict"].is_null() {
+                return Err(Error::StalePass);
+            }
+            if !bounded(reason) || observation.available {
+                return Err(Error::Invalid);
+            }
+            "target_blocked"
         }
         Action::Rerequest {
             target: next,

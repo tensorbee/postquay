@@ -191,7 +191,17 @@ pub fn show(
     query: Query,
 ) -> Result<Value, ErrorBody> {
     let id = Uuid::parse_str(&query.review_id).map_err(|_| ErrorBody::invalid_payload())?;
-    let mut view = review::show(db, &actor(context, grant), id, query.pass).map_err(error)?;
+    scoped_show(db, context, &actor(context, grant), id, query.pass)
+}
+
+fn scoped_show(
+    db: &Connection,
+    context: &Context,
+    actor: &Actor<'_>,
+    id: Uuid,
+    pass: Option<i64>,
+) -> Result<Value, ErrorBody> {
+    let mut view = review::show(db, actor, id, pass).map_err(error)?;
     let root: Option<String> = if let Some(binding) = view["target"]["origin_binding"].as_str() {
         db.query_row(
             "SELECT canonical_root FROM bindings WHERE channel_id = ?1 AND binding_id = ?2 AND enabled = 1",
@@ -206,6 +216,9 @@ pub fn show(
         Path::new(&context.root),
         root.as_deref().map(Path::new)
     ));
+    if view["target_state"] != "available" && view["verdict"].is_null() {
+        view["status"] = json!("blocked");
+    }
     if let Some(task) = view["task_id"].as_str() {
         let available = db
             .query_row(
@@ -282,4 +295,51 @@ pub fn mutate(
         receipt["thread_id"] = json!(thread);
     }
     Ok(receipt)
+}
+
+pub fn list(
+    db: &Connection,
+    context: &Context,
+    grant: Option<&Grant>,
+    after: Option<&str>,
+) -> Result<Value, ErrorBody> {
+    if let Some(after) = after {
+        Uuid::parse_str(after).map_err(|_| ErrorBody::invalid_payload())?;
+    }
+    let actor = grant.map_or(
+        Actor {
+            channel: &context.channel_id,
+            agent: &context.agent_id,
+            device: "",
+            label: "",
+            visible_from: 1,
+        },
+        |grant| actor(context, grant),
+    );
+    let mut page = review::queue::page(db, &actor, after).map_err(error)?;
+    if let Some(entries) = page["reviews"].as_array_mut() {
+        for review in entries {
+            let Some(id) = review["review_id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+            else {
+                continue;
+            };
+            let view = scoped_show(db, context, &actor, id, review["pass"].as_i64())?;
+            review["status"] = view["status"].clone();
+        }
+    }
+    Ok(page)
+}
+
+pub fn operator_show(db: &Connection, context: &Context, query: Query) -> Result<Value, ErrorBody> {
+    let id = Uuid::parse_str(&query.review_id).map_err(|_| ErrorBody::invalid_payload())?;
+    let actor = Actor {
+        channel: &context.channel_id,
+        agent: &context.agent_id,
+        device: "",
+        label: "",
+        visible_from: 1,
+    };
+    scoped_show(db, context, &actor, id, query.pass)
 }

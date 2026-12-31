@@ -310,6 +310,36 @@ test('the keyboard stays on the channel link that was used', async () => {
   expect(document.activeElement).toBe(document.body)
 })
 
+test('refreshing the review queue updates the pass in the same row', async () => {
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  let pass = 1
+  answers['GET /channels/c1'] = () => ({
+    ...channel,
+    head_seq: 0,
+    agents: [],
+    reviews: [{
+      review_id: 'review-one',
+      thread_id: 'thread-one',
+      repository: 'Synthetic repository',
+      base: 'a'.repeat(40),
+      head: (pass === 1 ? 'b' : 'c').repeat(40),
+      pass,
+      status: pass === 1 ? 'changes_requested' : 'clean',
+    }],
+  })
+  answers['GET /channels/c1/messages'] = () => ({
+    messages: [], next_after_seq: 0, visible_from_seq: 1,
+    head_seq: 0, retention_revision: 0, has_more: false,
+  })
+  render(<Channels channelId="c1" />)
+  await screen.findByText('Changes requested · Pass 1')
+  pass = 2
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh reviews' }))
+  await screen.findByText('Clean · Pass 2')
+  expect(screen.getAllByText('Synthetic repository')).toHaveLength(1)
+  expect(screen.queryByText('Changes requested · Pass 1')).toBeNull()
+})
+
 test('a message keeps the name its agent had when it wrote', async () => {
   answers['GET /channels'] = () => ({ channels: [channel] })
   answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 1, agents: [] })

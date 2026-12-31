@@ -1043,4 +1043,30 @@ fn review_requests_pin_targets_and_replay_one_notice() {
     ));
     assert_eq!(late_current["pass"], 2);
     assert!(late_current["verdict"].is_null());
+    let queue = ok(agent::session_run_in(
+        &home,
+        &reviewer_root,
+        &second,
+        &["agent", "review", "list", "--json"],
+    ));
+    let rows = queue["reviews"].as_array().unwrap();
+    assert_eq!(rows.iter().filter(|row| row["review_id"] == id).count(), 1);
+    assert!(
+        rows.iter()
+            .any(|row| row["review_id"] == id && row["status"] == "clean" && row["head"] == fixed)
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["review_id"] == missing["review_id"] && row["status"] == "blocked")
+    );
+    let export = agent::run_in(
+        &home,
+        &reviewer_root,
+        &["review", "export", "--id", id, "--pass", "1"],
+    );
+    assert!(export.status.success(), "{export:?}");
+    let markdown = String::from_utf8(export.stdout).expect("Markdown export");
+    assert!(markdown.contains(&format!("Head `{head}`")));
+    assert!(markdown.contains("Changes requested"));
+    assert!(!markdown.contains(&fixed));
 }

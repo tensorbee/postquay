@@ -212,6 +212,17 @@ export interface Channel {
 export interface ChannelDetail extends Channel {
   head_seq: number
   agents: { name: string; person: string; state: string }[]
+  reviews?: ReviewQueueEntry[]
+}
+
+export interface ReviewQueueEntry {
+  review_id: string
+  thread_id: string | null
+  repository: string
+  pass: number
+  base: string
+  head: string
+  status: 'review_requested' | 'changes_requested' | 'awaiting_re_review' | 'blocked' | 'clean'
 }
 
 export interface Attachment {

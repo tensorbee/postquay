@@ -278,6 +278,14 @@ export function Channels({ channelId }: { channelId?: string }) {
 /** More agents than this are shown as a number that opens the list. */
 const SHOWN_AGENTS = 6
 
+const reviewStatus = {
+  review_requested: 'Review requested',
+  changes_requested: 'Changes requested',
+  awaiting_re_review: 'Awaiting re-review',
+  blocked: 'Blocked',
+  clean: 'Clean',
+}
+
 function ChannelView({
   channelId,
   channels,
@@ -406,6 +414,29 @@ function ChannelView({
         )}
       >
         <Problem>{error ?? detail.error}</Problem>
+        {detail.data?.reviews?.length ? (
+          <section aria-labelledby="channel-reviews" className="border-b border-line px-5 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 id="channel-reviews" className="font-semibold">Reviews</h2>
+              <button
+                type="button"
+                className="rounded px-2 py-1 text-sm underline underline-offset-2 hover:bg-line"
+                onClick={() => void detail.reload()}
+              >
+                Refresh reviews
+              </button>
+            </div>
+            <ul className="mt-2 grid gap-2 text-sm">
+              {detail.data.reviews.map((review) => (
+                <li key={review.review_id} className="grid gap-1 py-1">
+                  <span className="font-medium">{reviewStatus[review.status]} · Pass {review.pass}</span>
+                  <span className="break-words text-quiet">{stripBidi(review.repository)}</span>
+                  <span className="break-all font-mono text-xs">Head {review.head}</span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
         {threads.length === 0 && detail.data && !error && !detail.error ? (
           <p className="p-5 text-quiet">
             {!ready

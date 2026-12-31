@@ -450,6 +450,17 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    fn list_reviews(
+        &self,
+        _origin: &str,
+        _token: &str,
+        _channel: &str,
+        _session: &str,
+        _after: Option<&str>,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+
     fn show_review(
         &self,
         _origin: &str,
@@ -1225,6 +1236,22 @@ impl RemoteApi for UreqRemoteApi {
             token,
             body,
         )
+    }
+
+    fn list_reviews(
+        &self,
+        origin: &str,
+        token: &str,
+        channel: &str,
+        session: &str,
+        after: Option<&str>,
+    ) -> Result<HttpResponse, ClientError> {
+        let mut url = format!("{origin}/v1/channels/{channel}/reviews?session_id={session}");
+        if let Some(after) = after {
+            use std::fmt::Write as _;
+            let _ = write!(url, "&after={after}");
+        }
+        bearer_get_with_limit(&url, token, MAX_PAGE_RESPONSE_BYTES)
     }
 
     fn show_review(

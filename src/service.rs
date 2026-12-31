@@ -1057,7 +1057,7 @@ fn daemon_loop(
                         ..
                     }
                     | DeferredKind::Review {
-                        session_id,
+                        session_id: Some(session_id),
                         binding,
                         ..
                     } => sessions
@@ -3528,6 +3528,9 @@ fn client_read_timeout(command: &str) -> Duration {
         | "review_request"
         | "review_mutate"
         | "review_show"
+        | "review_list"
+        | "review_operator_list"
+        | "review_operator_show"
         | "task_operator_shared_manage"
         | "task_operator_shared_evict"
         | "task_operator_share_confirm" => ipc::DEFERRED_READ_TIMEOUT,
@@ -3799,7 +3802,7 @@ enum DeferredKind {
         after: i64,
     },
     Review {
-        session_id: String,
+        session_id: Option<String>,
         binding: bindings::Context,
         context: Value,
         operation_id: Option<String>,
@@ -8252,6 +8255,7 @@ fn dispatch_async(
             | "review_request"
             | "review_mutate"
             | "review_show"
+            | "review_list"
             | "context"
             | "send"
             | "reply"
@@ -10245,13 +10249,13 @@ fn dispatch_async(
             })();
             (command_result(request_id, result), false)
         }
-        "review_request" | "review_mutate" | "review_show" => {
+        "review_request" | "review_mutate" | "review_show" | "review_list" => {
             let result = (|| {
                 reject_fields(
                     value,
                     &["version", "request_id", "command", "session", "input"],
                 )?;
-                let action = if command == "review_show" {
+                let action = if matches!(command, "review_show" | "review_list") {
                     "review_read"
                 } else {
                     "review_write"
@@ -10259,7 +10263,16 @@ fn dispatch_async(
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, action)?;
                 let input = value.get("input").cloned().ok_or_else(invalid_payload)?;
-                let data = if command == "review_show" {
+                let data = if command == "review_list" {
+                    reject_fields(&input, &["after"])?;
+                    let after = optional_text(&input, "after", 36)?;
+                    crate::review_local::list(
+                        journal.connection(),
+                        &context,
+                        Some(&grant),
+                        after.as_deref(),
+                    )?
+                } else if command == "review_show" {
                     crate::review_local::show(
                         journal.connection(),
                         &context,
@@ -10430,6 +10443,35 @@ fn dispatch_async(
                 }
             })();
             (command_result(request_id, result), false)
+        }
+        "review_operator_list" | "review_operator_show" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "binding", "input"],
+                )?;
+                let context =
+                    bindings::binding_context(journal.connection(), field(value, "binding")?)?;
+                let input = value.get("input").cloned().ok_or_else(invalid_payload)?;
+                let data = if command == "review_operator_list" {
+                    reject_fields(&input, &["after"])?;
+                    let after = optional_text(&input, "after", 36)?;
+                    crate::review_local::list(
+                        journal.connection(),
+                        &context,
+                        None,
+                        after.as_deref(),
+                    )?
+                } else {
+                    crate::review_local::operator_show(
+                        journal.connection(),
+                        &context,
+                        serde_json::from_value(input).map_err(|_| invalid_payload())?,
+                    )?
+                };
+                Ok((context.to_json(), data))
+            })();
+            context_command(request_id, result)
         }
         "task_operator_shared_status" => {
             let result = (|| {
@@ -11278,7 +11320,7 @@ fn dispatch_async(
 /// agent command the adapter supports.
 fn legacy_agent_capability(command: &str) -> Option<&'static str> {
     match command {
-        "review_request" | "review_mutate" | "review_show" => Some("review"),
+        "review_request" | "review_mutate" | "review_show" | "review_list" => Some("review"),
         "claim" => Some("claim"),
         "renew" => Some("renew"),
         "release" => Some("release"),
@@ -13131,6 +13173,9 @@ fn remote_command(
     wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Option<DispatchResult> {
     match command {
+        "review_operator_list" | "review_operator_show" => {
+            remote_review_operator(command, value, request_id, journal, profiles, workers)
+        }
         "task_operator_shared_manage" | "task_operator_shared_evict" => Some(manage_shared_task(
             value,
             request_id,
@@ -13142,16 +13187,18 @@ fn remote_command(
         "task_operator_share_confirm" => Some(confirm_task_share(
             value, request_id, journal, profiles, workers,
         )),
-        "review_request" | "review_mutate" | "review_show" => remote_review_command(
-            command,
-            value,
-            request_id,
-            journal,
-            profiles,
-            workers,
-            sessions,
-            session_token,
-        ),
+        "review_request" | "review_mutate" | "review_show" | "review_list" => {
+            remote_review_command(
+                command,
+                value,
+                request_id,
+                journal,
+                profiles,
+                workers,
+                sessions,
+                session_token,
+            )
+        }
         "memory_shared" => Some(read_shared_memory(
             value,
             request_id,
@@ -18350,7 +18397,7 @@ fn remote_review_command(
         sessions,
         session_token,
         journal,
-        if command == "review_show" {
+        if matches!(command, "review_show" | "review_list") {
             "review_read"
         } else {
             "review_write"
@@ -18371,7 +18418,13 @@ fn remote_review_command(
             &["version", "request_id", "command", "session", "input"],
         )?;
         let input = value.get("input").cloned().ok_or_else(invalid_payload)?;
-        let (action, operation_id) = if command == "review_show" {
+        let (action, operation_id) = if command == "review_list" {
+            reject_fields(&input, &["after"])?;
+            let after = optional_text(&input, "after", 36)?
+                .map(|id| crate::task_memory::id(&id))
+                .transpose()?;
+            (crate::workers::TaskMemoryAction::ListReviews(after), None)
+        } else if command == "review_show" {
             let mut query: crate::review_local::Query =
                 serde_json::from_value(input).map_err(|_| invalid_payload())?;
             query.review_id = crate::task_memory::id(&query.review_id)?;
@@ -18427,7 +18480,7 @@ fn remote_review_command(
         Ok(DeferredRemote {
             request_id: request_id.to_owned(),
             kind: DeferredKind::Review {
-                session_id: grant.session_id,
+                session_id: Some(grant.session_id),
                 binding,
                 context,
                 operation_id,
@@ -18443,6 +18496,82 @@ fn remote_review_command(
         Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
         Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remote_review_operator(
+    command: &str,
+    value: &Value,
+    request_id: &str,
+    journal: &Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> Option<DispatchResult> {
+    let result = (|| -> Result<Option<DeferredRemote>, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "binding", "input"],
+        )?;
+        let binding = bindings::binding_context(journal.connection(), field(value, "binding")?)?;
+        let Some(channel_id) = binding.remote_channel_id.clone() else {
+            return Ok(None);
+        };
+        let input = value.get("input").cloned().ok_or_else(invalid_payload)?;
+        let action = if command == "review_operator_list" {
+            reject_fields(&input, &["after"])?;
+            let after = optional_text(&input, "after", 36)?
+                .map(|id| crate::task_memory::id(&id))
+                .transpose()?;
+            crate::workers::TaskMemoryAction::ListReviews(after)
+        } else {
+            let mut query: crate::review_local::Query =
+                serde_json::from_value(input).map_err(|_| invalid_payload())?;
+            query.review_id = crate::task_memory::id(&query.review_id)?;
+            crate::workers::TaskMemoryAction::ShowReview(query)
+        };
+        let row = profile_access(
+            journal,
+            profiles,
+            workers,
+            binding
+                .profile
+                .as_deref()
+                .ok_or_else(ErrorBody::unsupported_remote)?,
+        )?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::TaskMemory {
+                    channel_id,
+                    agent_id: binding.agent_id.clone(),
+                    action,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let context = binding.to_json();
+        Ok(Some(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::Review {
+                session_id: None,
+                binding,
+                context,
+                operation_id: None,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        }))
+    })();
+    match result {
+        Ok(Some(deferred)) => Some(DispatchResult::Deferred(Box::new(deferred))),
+        Ok(None) => None,
+        Err(error) => Some(DispatchResult::Reply(
+            failure(request_id.to_owned(), error),
+            false,
+        )),
+    }
 }
 
 fn read_shared_memory(
@@ -19339,11 +19468,17 @@ fn resolve_deferred(
                         if value.0["generation"] != binding.generation {
                             return failure(request_id, ErrorBody::stale_generation());
                         }
-                        value.0["target_state"] = json!(crate::review_local::target_state(
-                            &value.0,
-                            std::path::Path::new(&binding.root),
-                            None,
-                        ));
+                        if value.0["target"].is_object() {
+                            let availability = crate::review_local::target_state(
+                                &value.0,
+                                std::path::Path::new(&binding.root),
+                                None,
+                            );
+                            value.0["target_state"] = json!(availability);
+                            if availability != "available" && value.0["verdict"].is_null() {
+                                value.0["status"] = json!("blocked");
+                            }
+                        }
                     }
                     Envelope::success(request_id, context, value.0)
                 }

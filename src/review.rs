@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub mod mutations;
+pub mod queue;
 
 #[derive(Debug)]
 pub enum Error {
@@ -202,8 +203,15 @@ pub fn show(
     let target = decode(&target)?;
     let verdict = verdict.as_deref().map(decode).transpose()?;
     let findings = mutations::findings(db, actor, &id, pass, active)?;
+    let blocked: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM review_events WHERE channel_id = ?1 AND review_id = ?2
+                        AND pass = ?3 AND event_kind = 'target_blocked')",
+        params![actor.channel, id, pass],
+        |row| row.get(0),
+    )?;
+    let status = queue::status(pass, verdict.as_ref(), blocked && verdict.is_none());
     Ok(json!({
         "review_id":id,"requester_id":requester,"reviewer_id":reviewer,"pass":pass,
-        "active_pass":active,"target":target,"verdict":verdict,"findings":findings,"thread_id":thread,"task_id":task,
+        "active_pass":active,"target":target,"verdict":verdict,"findings":findings,"thread_id":thread,"task_id":task,"status":status,
     }))
 }

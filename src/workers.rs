@@ -499,6 +499,7 @@ pub enum TaskMemoryAction {
         root: String,
     },
     ShowReview(crate::review_local::Query),
+    ListReviews(Option<String>),
     Update {
         task_id: String,
         body: Value,
@@ -520,6 +521,7 @@ impl std::fmt::Debug for TaskMemoryAction {
             Self::RequestReview(_) => "RequestReview",
             Self::MutateReview { .. } => "MutateReview",
             Self::ShowReview(_) => "ShowReview",
+            Self::ListReviews(_) => "ListReviews",
             Self::Update { .. } => "Update",
             Self::Manage { .. } => "Manage",
             Self::Read { .. } => "Read",
@@ -2232,7 +2234,7 @@ fn run_job(
                         use crate::review::mutations::Action;
                         let observed_head = if matches!(
                             mutation.action,
-                            Action::Verdict { .. } | Action::Assess { .. }
+                            Action::Verdict { .. } | Action::Assess { .. } | Action::Block { .. }
                         ) {
                             let query = crate::review_local::Query {
                                 review_id: mutation.review_id.clone(),
@@ -2262,6 +2264,27 @@ fn run_job(
                         });
                         remote_body(cache, identity, store, remote, |token| {
                             remote.mutate_review(&identity.origin, token, &channel_id, &body)
+                        })
+                    }
+                    TaskMemoryAction::ListReviews(after) => {
+                        if !capabilities["capabilities"]
+                            .as_array()
+                            .is_some_and(|items| {
+                                items
+                                    .iter()
+                                    .any(|item| item == crate::server::reviews::CAPABILITY)
+                            })
+                        {
+                            return Err(WorkerFailure::Remote("unsupported".into()));
+                        }
+                        remote_body(cache, identity, store, remote, |token| {
+                            remote.list_reviews(
+                                &identity.origin,
+                                token,
+                                &channel_id,
+                                &session_id,
+                                after.as_deref(),
+                            )
                         })
                     }
                     TaskMemoryAction::ShowReview(query) => {
