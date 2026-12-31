@@ -14,6 +14,7 @@ use std::process::{Child, ChildStderr, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(15);
+const SERVER_SCHEMA: u64 = 37;
 
 /// A temporary directory that also satisfies the server's owner-only data
 /// directory requirement. `tempfile` uses the process umask, which may allow
@@ -106,7 +107,7 @@ fn start_server(config: PathBuf) -> Server {
     );
     assert_eq!(
         readiness["schema_version"].as_u64(),
-        Some(36),
+        Some(SERVER_SCHEMA),
         "readiness line: {readiness}"
     );
     let address: SocketAddr = readiness["listen"]
@@ -488,7 +489,10 @@ fn serve_recovers_after_abrupt_termination() {
 
     let restarted = start_server(config.clone());
     wait_until_ready(restarted.address);
-    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(36));
+    assert_eq!(
+        restarted.readiness["schema_version"].as_u64(),
+        Some(SERVER_SCHEMA)
+    );
     let (status, body) = get(restarted.address, "/readyz").expect("readyz after restart");
     assert_eq!(status, 200);
     assert!(body.contains("\"ready\""));

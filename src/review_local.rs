@@ -58,6 +58,11 @@ pub fn error(error: review::Error) -> ErrorBody {
             false,
             "This operation ID already has a different request.",
         ),
+        review::Error::PassFull => ErrorBody::new(
+            "review_pass_full",
+            false,
+            crate::domain::REVIEW_PASS_FULL_DESCRIPTION,
+        ),
         review::Error::Store => ErrorBody::new(
             "journal_error",
             true,

@@ -223,7 +223,7 @@ fn doctor_reports_a_healthy_install_without_writing() {
     assert_eq!(value["data"]["ok"].as_bool(), Some(true));
     assert_eq!(value["data"]["status"].as_str(), Some("ok"));
     assert_eq!(value["data"]["version"].as_str(), Some("0.1.0"));
-    assert_eq!(value["data"]["schema_version"].as_i64(), Some(30));
+    assert_eq!(value["data"]["schema_version"].as_i64(), Some(31));
     assert_eq!(value["data"]["protocol_major"].as_u64(), Some(1));
     assert!(
         value["data"]["target"]
@@ -240,7 +240,7 @@ fn doctor_reports_a_healthy_install_without_writing() {
     assert!(
         check(&value, "journal")["detail"]
             .as_str()
-            .is_some_and(|detail| detail.contains("schema 30") && detail.contains("quick_check ok"))
+            .is_some_and(|detail| detail.contains("schema 31") && detail.contains("quick_check ok"))
     );
     assert_eq!(check(&value, "service")["status"].as_str(), Some("ok"));
     assert!(

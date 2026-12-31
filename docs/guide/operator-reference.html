@@ -543,6 +543,8 @@ postquay demo --no-color</pre>
 
 <p>A coordination read older than 30 seconds, or missing after a restart, reads <code>STALE</code> and blocks mutations until <span class="kbd">R</span> re-reads. A stale, expired or consumed preview is refused with <code>stale_preview</code> (exit 6). A snapshot that is stale, overflowing or older than a pending uncertain outcome blocks mutations until a snapshot requested after that outcome reconciles the state. A refused mutation shows the server code and the current holder and revision. A lost response is settled through the receipt command with the same operation ID.</p>
 
+<p>Run a fresh local history preview if a cached attachment changes before you confirm a trim. Compare the updated counts before applying it.</p>
+
 <p>Below 64×20 the view shows a resize hint and keeps reads and <span class="kbd">Q</span> working, and blocks changes. In the one-pane compact mode, <span class="kbd">Tab</span> moves between panes and Pause and Resume stay visible.</p>
 
 <h3>6.5 What the terminal client never does</h3>
@@ -1091,7 +1093,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
 
 <p>Linux x86-64 is passed by local tests. Linux arm64 and macOS are pending CI or cross-build evidence. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
 
-<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 36 and local journal 30) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
+<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 37 and local journal 31) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
 </section>
 
 <section id="revision-reviews">
@@ -1108,6 +1110,7 @@ postquay agent review verdict --stdin --json &lt; verdict.json
 postquay agent review rerequest --stdin --json &lt; fix.json
 postquay agent review assess --stdin --json &lt; assessment.json</pre>
 <p>After a fix, the requester selects the replacement target and opens the next pass. The reviewer verifies carried findings and records a verdict for that revision. If the earlier inbox conversation has closed or been retired, Postquay sends the reviewer a fresh notice for the same review. Open findings block a clean verdict. Check the full head in the selected pass before relying on its verdict. See the <a href="../agents.md#record-findings-and-verify-a-fix">input fields</a>.</p>
+<p>A pass can hold sixteen findings, including unresolved findings carried from the previous pass. Review the carried findings before asking the requester to open another pass. Earlier passes retain their recorded findings and assessments.</p>
 <h3>Open the queue or export one pass</h3>
 <p>From the bound folder, open Reviews in the terminal. Use the arrow keys to choose a review and <span class="kbd">Enter</span> to inspect it. Press <span class="kbd">r</span> to refresh the current page, <span class="kbd">n</span> for the next page, or <span class="kbd">Home</span> for the first page. In a shared web channel, use Refresh reviews to see the current pass and full base and head. When the reviewer reports a block, the queue shows their reason. Use Next reviews to see older entries, and First reviews to return to the latest page.</p>
 <pre class="cmd" tabindex="0" aria-label="Review queue and evidence export">postquay tui reviews

@@ -4887,7 +4887,8 @@ mod scan_tests {
             params![channel, review],
         ).unwrap();
         db.execute(
-            "INSERT INTO review_passes VALUES (?1, ?2, 1, '{}', NULL, 'operation', NULL, 'time')",
+            "INSERT INTO review_passes (channel_id, review_id, pass, target_json,
+                request_operation_id, created_at) VALUES (?1, ?2, 1, '{}', 'operation', 'time')",
             params![channel, review],
         )
         .unwrap();

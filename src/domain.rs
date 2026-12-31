@@ -65,7 +65,10 @@ pub struct ErrorBody {
 
 /// What the server refuses with: the code, whether the same request may work a
 /// moment later, and what to tell the person.
+pub(crate) const REVIEW_PASS_FULL_DESCRIPTION: &str = "This pass already has sixteen findings. Review the carried findings before asking the requester to open another pass.";
+
 const SERVER_ERRORS: &[(&str, bool, &str)] = &[
+    ("review_pass_full", false, REVIEW_PASS_FULL_DESCRIPTION),
     ("invite_expired", false, "The invitation expired."),
     (
         "invite_consumed",
@@ -1597,6 +1600,7 @@ pub fn exit_code_for(code: &str) -> u8 {
         | "not_coordinator" => 5,
         "stale_generation"
         | "operation_conflict"
+        | "review_pass_full"
         | "send_held"
         | "upload_offset_mismatch"
         | "server_regression" => 6,

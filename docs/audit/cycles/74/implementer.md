@@ -1,0 +1,9 @@
+# Cycle 74 implementer follow-up
+
+Remediation started from `9c62b41`. The independent clean-round count remains 0 of 2.
+
+- Local journal schema 31 and server schema 37 give each review pass its own allowance. A pass includes findings reported on it and findings carried from the preceding pass. Completed findings remain visible on the passes that recorded or assessed them. The unit scenario records sixteen findings, verifies them on another revision and records a new finding on a third revision.
+- Both journals index assessments by finding and pass. Terminal review pages seek through requester and reviewer indexes to avoid unrelated reviews. The two HTML guides explain how to open earlier passes and review their evidence.
+- The migration test preserves which findings were applicable to earlier passes. The corrected backup tests exercise both encrypted restore and a restore from an older schema.
+
+Focused review and migration checks, all eight backup tests, the seven local task and review tests and the eight onboarding tests passed. The installer rollout passed all 33 self-update tests and the S11 rollback scenario. Strict Linux Clippy and offline Chromium accessibility checks for both updated guides passed. The first combined run exposed a rollback unit assertion that still expected the old schema. It now checks which schema the recorded release can read. The full run also exposed a readiness helper still expecting server schema 36. Its corrected suite passed all twenty tests. Windows cross-Clippy, all 57 walkthrough steps, both HTML guides and the shared review queue passed their focused checks. Across the verification run and corrected reruns, all 1,783 Rust unit tests, all 77 Rust integration targets, both Python suites and 94 web tests passed. The web build matched the checked-in assets. The Python gate skipped its optional reboot check. The repeat full gate is in progress.

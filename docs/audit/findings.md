@@ -1933,7 +1933,7 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 | C59-OPS-001 | The owner confirmed there are no legacy installs. Cycle 65 reorders lock removal in both supported uninstall paths. |
 | CLI59-003 | Cycle 65 adds process-group forwarding and verifies PID-directed SIGINT and terminal Ctrl+C on Linux. Native macOS job control remains unverified. |
 | ARCH59-001 | Cycle 71 moves manual preview to a bounded reader. Apply and automatic retention can still materialise channel history on the daemon. |
-| ARCH59-002 | Cycle 70 runs indexed lease and effect recovery pages after readiness. Cycle 73 scopes release and single-effect checks. Startup and periodic expiry scans remain synchronous. |
+| ARCH59-002 | Cycles 70 and 75 run indexed pages for recovery and lease expiry after readiness. Cycle 73 scopes release and single-effect checks. Interrupted effects are marked uncertain before readiness. |
 
 ## Cycle 65 independent review on `847bd7c`
 
@@ -1953,7 +1953,7 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 | [LC65C-002](cycles/65/1c-local-core-service.json) | P3 | Remote saturation rejects local review list, mutations and operator reads | Local admission changed in Cycle 65 |
 | [LC65C-003](cycles/65/1c-local-core-service.json) | P3 | Local review notices skip delivery records and configured wakes | Cycle 68 calls ordinary delivery and wake handling for a new committed local notice |
 | [LC65C-004](cycles/65/1c-local-core-service.json) | P2 | A committed local review pass can be left without its inbox notice | Local pass, receipt, and inbox notice commit together. Rollback tested |
-| [LC65C-005](cycles/65/1c-local-core-service.json) | P3 | Resolved findings continue to consume the allowance on later passes | Open for implementer triage and remediation |
+| [LC65C-005](cycles/65/1c-local-core-service.json) | P3 | Resolved findings continue to consume the allowance on later passes | Cycle 74 records which unresolved findings carry into the next pass. Earlier passes keep their findings and assessments |
 | [LC65D-001](cycles/65/1d-local-core-service.json) | P2 | Repeated retirement reads cannot repair an obsolete cleanup binding or generation | Cycle 71 retries the acknowledgement from a current binding for the same channel and agent |
 | [LC65D-002](cycles/65/1d-local-core-service.json) | P2 | The agent can queue a new shared update after confirming that the task is archived | Local append now checks the saved archive state |
 | [LC65D-003](cycles/65/1d-local-core-service.json) | P3 | A shared task status or preview timeout reports an uncertain server change | Task management status and preview are treated as reads for timeout and pending-slot purposes |
@@ -1989,8 +1989,8 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 | [ARCH65-001](cycles/65/8-architecture-performance-tests.json) | P2 | Review Git and file reads stall the daemon’s request loop | Cycles 68 and 69 move shared review read checks to the caller and local checks to bounded workers. The held-Git fixture verifies IPC responsiveness and authorisation on completion |
 | [ARCH65-002](cycles/65/8-architecture-performance-tests.json) | P2 | The review TUI stops handling keys while it waits for IPC | Terminal review IPC no longer blocks navigation or quit |
 | [ARCH65-003](cycles/65/8-architecture-performance-tests.json) | P2 | A selected shared-task page scans unrelated task history | The selected-task read now uses the task-specific index |
-| [ARCH65-004](cycles/65/8-architecture-performance-tests.json) | P2 | Review mutations rebuild assessment history on the single server writer | Active review writes avoid historical finding reconstruction. Historical queries still need bounds |
-| [ARCH65-005](cycles/65/8-architecture-performance-tests.json) | P3 | Review queue work grows with channel history despite sixteen-row pages | Cycle 70 seeks browser pages by authorised role and terminal pages by cursor. Sparse terminal pages still scan unrelated rows after the cursor |
+| [ARCH65-004](cycles/65/8-architecture-performance-tests.json) | P2 | Review mutations rebuild assessment history on the single server writer | Cycle 74 limits historical reads to the selected pass's findings and seeks their assessments by indexed identity and pass |
+| [ARCH65-005](cycles/65/8-architecture-performance-tests.json) | P3 | Review queue work grows with channel history despite sixteen-row pages | Cycle 70 seeks browser pages by authorised role. Cycle 74 seeks terminal pages past the cursor in each participant's index |
 | [ARCH65-006](cycles/65/8-architecture-performance-tests.json) | P3 | The web queue hides older actionable reviews after sixteen newer updates | Cycle 67 adds browser pages for older review rows |
 | [TESTA65-001](cycles/65/8b-tests-server.json) | P2 | The browser review queue omits part of the exact target and gives no reason or next action | Web shows the exact base and head and the recorded block reason |
 | [TESTA65-002](cycles/65/8b-tests-server.json) | P2 | Selected-pass Markdown drops recorded finding attribution and unavailable task references | Export prints finding and assessment authors and labels an unavailable linked task |

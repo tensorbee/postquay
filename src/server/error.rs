@@ -87,6 +87,7 @@ pub enum AuthError {
     InviteWrongAccount,
     /// The operation ID was reused with a different body.
     OperationConflict,
+    ReviewPassFull,
     /// The channel generation in the request is not the current generation.
     StaleGeneration,
     /// The task feed lost the last record this device confirmed.
@@ -278,6 +279,7 @@ impl AuthError {
             Self::InviteConsumed => "invite_consumed",
             Self::InviteWrongAccount => "invite_wrong_account",
             Self::OperationConflict => "operation_conflict",
+            Self::ReviewPassFull => "review_pass_full",
             Self::StaleGeneration => "stale_generation",
             Self::ServerRegression => "server_regression",
             Self::InvalidRecipient => "invalid_recipient",
@@ -391,6 +393,7 @@ impl AuthError {
             | Self::OrgLimit
             | Self::ChannelFull
             | Self::OperationConflict
+            | Self::ReviewPassFull
             | Self::StaleGeneration
             | Self::ServerRegression
             | Self::SessionClosed
@@ -509,6 +512,7 @@ impl AuthError {
             Self::InviteExpired => "The invitation has expired.",
             Self::InviteConsumed => "The invitation has already been used.",
             Self::InviteWrongAccount => "The invitation is bound to a different account.",
+            Self::ReviewPassFull => crate::domain::REVIEW_PASS_FULL_DESCRIPTION,
             Self::OperationConflict => {
                 "The operation ID or message ID conflicts with an earlier committed request."
             }

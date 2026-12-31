@@ -936,8 +936,6 @@ fn local_preview_inner(
             });
         }
     }
-    transaction.commit().map_err(|_| journal_error())?;
-
     let mut result = evaluate(&RetentionInput {
         scope: RetentionScope::Local,
         cutoff: cutoff.to_owned(),
@@ -962,7 +960,68 @@ fn local_preview_inner(
         result.digest = eligible_digest(&result.eligible_threads);
         result.empty = result.eligible_threads.is_empty();
     }
+    if !result.empty {
+        result.digest = local_trim_digest(
+            &transaction,
+            channel_id,
+            &result.eligible_threads,
+            attachments_only,
+        )?;
+    }
+    transaction.commit().map_err(|_| journal_error())?;
     Ok(result)
+}
+
+/// Bind a local ticket to the attachment rows it authorises us to change.
+/// A cache download or replacement can change the scope within one thread.
+fn local_trim_digest(
+    db: &Connection,
+    channel: &str,
+    threads: &[String],
+    attachments_only: bool,
+) -> Result<String, ErrorBody> {
+    let selection = serde_json::to_string(threads).map_err(|_| journal_error())?;
+    let mut statement = db.prepare_cached(
+        "SELECT m.message_id, a.attachment_index, a.size_bytes, a.sha256, a.blob_id,
+                a.cache_path, a.spool_id, a.verification_state, a.verified_at
+         FROM json_each(?2) selected
+         JOIN messages m ON m.channel_id = ?1 AND m.thread_id = selected.value AND m.evicted_at IS NULL
+         JOIN message_attachments a ON a.channel_id = m.channel_id AND a.message_id = m.message_id
+         WHERE NOT ?3 OR (a.origin = 'remote' AND a.verification_state = 'verified'
+                           AND a.cache_path IS NOT NULL AND a.spool_id IS NULL)
+         ORDER BY m.message_id, a.attachment_index",
+    ).map_err(|_| journal_error())?;
+    let mut rows = statement
+        .query(params![channel, selection, attachments_only])
+        .map_err(|_| journal_error())?;
+    let mut hash = Sha256::new();
+    hash.update(b"postquay local trim selection v2");
+    hash.update([u8::from(attachments_only)]);
+    hash.update(eligible_digest(threads).as_bytes());
+    while let Some(row) = rows.next().map_err(|_| journal_error())? {
+        hash.update(
+            row.get::<_, i64>(1)
+                .map_err(|_| journal_error())?
+                .to_be_bytes(),
+        );
+        hash.update(
+            row.get::<_, i64>(2)
+                .map_err(|_| journal_error())?
+                .to_be_bytes(),
+        );
+        for column in [0, 3, 4, 5, 6, 7, 8] {
+            let field: Option<String> = row.get(column).map_err(|_| journal_error())?;
+            match field {
+                Some(field) => {
+                    hash.update([1]);
+                    hash.update((field.len() as u64).to_be_bytes());
+                    hash.update(field.as_bytes());
+                }
+                None => hash.update([0]),
+            }
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 /// One in-memory local preview ticket. It binds the profile, device, channel,
@@ -3599,6 +3658,25 @@ mod tests {
         assert_eq!(preview.counts.messages, 0);
         assert_eq!(preview.counts.attachments, 1);
         assert_eq!(preview.counts.bytes, 128);
+        let content_preview =
+            local_preview(connection, &ch, "2026-06-01T00:00:00Z", false).unwrap();
+        connection.execute(
+            "UPDATE message_attachments SET sha256 = ?1 WHERE channel_id = ?2 AND message_id = ?3",
+            params!["b".repeat(64), ch, m2],
+        ).unwrap();
+        for (previous, attachments_only) in [(preview, true), (content_preview, false)] {
+            let updated = local_preview_at(
+                connection,
+                &ch,
+                &previous.cutoff,
+                previous.high_water_seq,
+                attachments_only,
+            )
+            .unwrap();
+            assert_eq!(updated.eligible_threads, previous.eligible_threads);
+            assert_eq!(updated.counts, previous.counts);
+            assert_ne!(updated.digest, previous.digest);
+        }
     }
 
     #[test]

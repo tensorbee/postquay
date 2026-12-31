@@ -6,7 +6,7 @@
 **Decision:** conditional (see [RELEASE_DECISION.md](RELEASE_DECISION.md))
 **Shipping:** false · **Tag:** none · **Publish:** none · **Deploy:** none
 
-**Since this record:** the server schema is now 36 and the local journal schema 30 (see [system.md](../system.md)). The numbers below are those of the candidate that was checked on the date above.
+**Since this record:** the server schema is now 37 and the local journal schema 31 (see [system.md](../system.md)). The numbers below are those of the candidate that was checked on the date above.
 
 This record consolidates the support matrix, residual risks, upgrade notes, migration gate and release verification checklist. It is an evidence record, not a shipping claim. No tag was created, no release was uploaded, no infrastructure was deployed and no real release host was contacted (S11-O3). The decision record is kept separate from shipping.
 

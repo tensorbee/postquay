@@ -515,7 +515,23 @@ fn attachment_only_eviction_resets_the_row_and_keeps_the_message() {
         .as_str()
         .expect("preview id")
         .to_owned();
-    let applied = apply(&home, &preview_id);
+    assert_eq!(
+        open(&database).execute(
+            "UPDATE message_attachments SET sha256 = ?3 WHERE channel_id = ?1 AND message_id = ?2",
+            rusqlite::params![CHANNEL_ID, QUESTION_ID, "b".repeat(64)],
+        ).expect("replace the recorded attachment after preview"),
+        1,
+    );
+    let refused = run(
+        &home,
+        &["history", "apply", "--preview", &preview_id, "--json"],
+    );
+    assert_eq!(refused.status.code(), Some(6), "{refused:?}");
+    assert_eq!(envelope(&refused)["error"]["code"], "stale_preview");
+    assert!(cache_file(&home, QUESTION_ID).is_file());
+
+    let refreshed = preview(&home, true);
+    let applied = apply(&home, refreshed["data"]["preview_id"].as_str().unwrap());
     assert_eq!(applied["data"]["counts"]["messages"].as_i64(), Some(0));
     assert_eq!(applied["data"]["counts"]["attachments"].as_i64(), Some(1));
     wait_for_file(&cache_file(&home, QUESTION_ID));

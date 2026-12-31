@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 36;
+pub const SCHEMA_VERSION: i64 = 37;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -65,6 +65,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (34, include_str!("schema/034_shared_task_retention.sql")),
     (35, include_str!("schema/035_revision_reviews.sql")),
     (36, include_str!("schema/036_review_purge_inventory.sql")),
+    (37, include_str!("../schema_031.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -894,6 +895,16 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             }
         }
     }
+    if version >= 37 {
+        if !column_exists(connection, "review_passes", "carried_findings_json")? {
+            missing.push("column review_passes.carried_findings_json".to_owned());
+        }
+        for &index in crate::review::PASS_WINDOW_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
     if version >= 36 && !object_exists(connection, "index", "review_events_by_channel_order")? {
         missing.push("index review_events_by_channel_order".to_owned());
     }
@@ -1046,7 +1057,7 @@ mod tests {
             rusqlite::params![job, channel, org, account]).unwrap();
         connection.execute("INSERT INTO purge_inventory (job_id, channel_id, item_kind, item_id, size_bytes, recorded_at)
             VALUES (?1, ?2, 'file', 'original', 12, 'time')", rusqlite::params![job, channel]).unwrap();
-        assert_eq!(run(&mut connection).unwrap(), 36);
+        assert_eq!(run(&mut connection).unwrap(), 37);
         let original: i64 = connection
             .query_row(
                 "SELECT size_bytes FROM purge_inventory WHERE job_id = ?1 AND item_id = 'original'",

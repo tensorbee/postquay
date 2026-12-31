@@ -158,11 +158,15 @@ pub fn mutate(
                 return Err(Error::Invalid);
             }
             let count: u32 = db.query_row(
-                "SELECT COUNT(*) FROM review_findings WHERE channel_id = ?1 AND review_id = ?2 AND opened_pass <= ?3",
-                scope, |row| row.get(0),
+                "SELECT json_array_length(p.carried_findings_json) + (
+                    SELECT COUNT(*) FROM review_findings f WHERE f.channel_id = p.channel_id
+                      AND f.review_id = p.review_id AND f.opened_pass = p.pass)
+                 FROM review_passes p WHERE p.channel_id = ?1 AND p.review_id = ?2 AND p.pass = ?3",
+                scope,
+                |row| row.get(0),
             )?;
             if count >= 16 {
-                return Err(Error::Invalid);
+                return Err(Error::PassFull);
             }
             let id = Uuid::new_v4().to_string();
             db.execute(
@@ -194,8 +198,12 @@ pub fn mutate(
                 Assessment::Waived => "waived",
             };
             if db.execute(
-                "UPDATE review_findings SET state = ?4 WHERE channel_id = ?1 AND review_id = ?2 AND finding_id = ?3",
-                params![actor.channel, review_id, finding_id, state],
+                "UPDATE review_findings SET state = ?4
+                 WHERE channel_id = ?1 AND review_id = ?2 AND finding_id = ?3
+                   AND (opened_pass = ?5 OR EXISTS (
+                        SELECT 1 FROM review_passes p, json_each(p.carried_findings_json) carried
+                        WHERE p.channel_id = ?1 AND p.review_id = ?2 AND p.pass = ?5 AND carried.value = ?3))",
+                params![actor.channel, review_id, finding_id, state, input.pass],
             )? != 1 {
                 return Err(Error::Unavailable);
             }
@@ -293,8 +301,12 @@ pub fn mutate(
                 "fingerprint": observation.fingerprint,
             });
             db.execute(
-                "INSERT INTO review_passes (channel_id, review_id, pass, target_json, request_operation_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO review_passes (channel_id, review_id, pass, target_json, request_operation_id,
+                    created_at, carried_findings_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, (
+                    SELECT json_group_array(finding_id) FROM review_findings
+                    WHERE channel_id = ?1 AND review_id = ?2 AND state IN ('open', 'awaiting_verification')
+                 ))",
                 params![actor.channel, review_id, event_pass, encode(next)?, operation, observation.now],
             )?;
             db.execute(
@@ -336,10 +348,18 @@ pub(super) fn findings(
     pass: i64,
     active: i64,
 ) -> Result<Vec<Value>, Error> {
-    let mut statement = db.prepare(
-        "SELECT finding_id, opened_pass, actor_json, details_json, state
-         FROM review_findings WHERE channel_id = ?1 AND review_id = ?2 AND opened_pass <= ?3
-         ORDER BY opened_pass, finding_id",
+    let mut statement = db.prepare_cached(
+        "WITH selected(finding_id) AS (
+            SELECT finding_id FROM review_findings
+             WHERE channel_id = ?1 AND review_id = ?2 AND opened_pass = ?3
+            UNION ALL
+            SELECT carried.value FROM review_passes p, json_each(p.carried_findings_json) carried
+             WHERE p.channel_id = ?1 AND p.review_id = ?2 AND p.pass = ?3
+         )
+         SELECT f.finding_id, f.opened_pass, f.actor_json, f.details_json, f.state
+         FROM selected s JOIN review_findings f ON f.channel_id = ?1 AND f.review_id = ?2
+            AND f.finding_id = s.finding_id
+         ORDER BY f.opened_pass, f.finding_id",
     )?;
     let rows = statement.query_map(params![actor.channel, review_id, pass], |row| {
         Ok((
@@ -354,14 +374,15 @@ pub(super) fn findings(
     for row in rows {
         let (id, opened, author, details, current) = row?;
         let result: Option<(i64, String, String)> = db
-            .query_row(
+            .prepare_cached(
                 "SELECT pass, actor_json, event_json FROM review_events
-             WHERE channel_id = ?1 AND review_id = ?2 AND pass <= ?3
-               AND event_kind = 'assessment' AND json_extract(event_json, '$.finding_id') = ?4
-             ORDER BY event_order DESC LIMIT 1",
-                params![actor.channel, review_id, pass, id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
+                 WHERE channel_id = ?1 AND review_id = ?2 AND pass <= ?3
+                   AND event_kind = 'assessment' AND json_extract(event_json, '$.finding_id') = ?4
+                 ORDER BY pass DESC, event_order DESC LIMIT 1",
+            )?
+            .query_row(params![actor.channel, review_id, pass, id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .optional()?;
         let mut historical = if opened == pass {
             "open"
@@ -389,4 +410,202 @@ pub(super) fn findings(
         }));
     }
     Ok(findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review::{self, Request, ResolvedRequest};
+
+    #[test]
+    fn a_previous_review_backfills_only_findings_applicable_to_each_pass() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE channels(channel_id TEXT PRIMARY KEY); INSERT INTO channels VALUES ('channel');").unwrap();
+        db.execute_batch(include_str!("../schema_029.sql")).unwrap();
+        db.execute_batch(
+            "INSERT INTO review_threads (channel_id, review_id, requester_id, reviewer_id,
+                active_pass, visibility_seq, created_at, updated_at)
+                VALUES ('channel', 'review', 'author', 'reviewer', 3, 1, 'time', 'time');
+             INSERT INTO review_passes (channel_id, review_id, pass, target_json, request_operation_id, created_at)
+                VALUES ('channel', 'review', 1, '{}', 'one', 'time'),
+                       ('channel', 'review', 2, '{}', 'two', 'time'),
+                       ('channel', 'review', 3, '{}', 'three', 'time');
+             INSERT INTO review_findings (channel_id, review_id, finding_id, opened_pass, actor_json, details_json, state)
+                VALUES ('channel', 'review', 'fixed', 1, '{}', '{}', 'verified'),
+                       ('channel', 'review', 'outstanding', 1, '{}', '{}', 'awaiting_verification');",
+        ).unwrap();
+        db.execute(
+            "INSERT INTO review_events (channel_id, review_id, pass, operation_id, actor_json,
+                event_kind, event_json, recorded_at)
+             VALUES ('channel', 'review', 2, 'assessment', '{}', 'assessment', ?1, 'time')",
+            [
+                json!({"finding_id": "fixed", "state": "verified", "evidence": "Checked on B"})
+                    .to_string(),
+            ],
+        )
+        .unwrap();
+        db.execute_batch(include_str!("../schema_031.sql")).unwrap();
+        let carried = |pass| {
+            let value: String = db
+                .query_row(
+                    "SELECT carried_findings_json FROM review_passes WHERE pass = ?1",
+                    [pass],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str::<Value>(&value).unwrap()
+        };
+        assert_eq!(carried(1), json!([]));
+        assert_eq!(carried(2).as_array().unwrap().len(), 2);
+        assert_eq!(carried(3), json!(["outstanding"]));
+    }
+
+    #[test]
+    fn a_new_pass_can_record_findings_after_sixteen_were_resolved() {
+        let journal = crate::journal::Journal::open_in_memory().unwrap();
+        let db = journal.connection();
+        let now = "2026-12-31T12:00:00Z";
+        let channel = "00000000-0000-4000-8000-000000000017";
+        db.execute(
+            "INSERT INTO channels (channel_id, name, created_at, updated_at)
+             VALUES (?1, 'synthetic', ?2, ?2)",
+            params![channel, now],
+        )
+        .unwrap();
+        let actor = |agent| Actor {
+            channel,
+            agent,
+            label: agent,
+            device: "disposable",
+            visible_from: 1,
+        };
+        let author = actor("author");
+        let reviewer = actor("reviewer");
+        let target = |head: &str| Target {
+            repository: "synthetic".into(),
+            base: "a".repeat(40),
+            head: head.repeat(40),
+            scope: "Check the change".into(),
+            branch: None,
+            checks: Vec::new(),
+            working_tree: None,
+        };
+        let opened = review::request(
+            db,
+            &author,
+            &Request {
+                operation_id: Uuid::new_v4().to_string(),
+                reviewer: "reviewer".into(),
+                task_id: None,
+                target: target("b"),
+            },
+            &ResolvedRequest {
+                reviewer_id: "reviewer",
+                visibility: 1,
+                now,
+                origin_binding: None,
+                fingerprint: None,
+            },
+        )
+        .unwrap();
+        let review_id = opened["review_id"].as_str().unwrap();
+        let review_uuid = Uuid::parse_str(review_id).unwrap();
+        let submit = |actor: &Actor<'_>, pass: &Value, action| {
+            let tx = db.unchecked_transaction()?;
+            let receipt = mutate(
+                &tx,
+                actor,
+                &Mutation {
+                    operation_id: Uuid::new_v4().to_string(),
+                    review_id: review_id.into(),
+                    pass: pass["pass"].as_i64().unwrap(),
+                    pass_id: pass["pass_id"].as_str().unwrap().into(),
+                    action,
+                },
+                &Observation {
+                    now,
+                    origin_binding: None,
+                    fingerprint: None,
+                    available: true,
+                },
+            )?;
+            tx.commit()?;
+            Ok::<_, Error>(receipt)
+        };
+        let report = |number: usize| Action::Finding {
+            summary: format!("Synthetic finding {number}"),
+            path: None,
+            line: None,
+            side: None,
+        };
+        let ids = (1..=16)
+            .map(|number| {
+                submit(&reviewer, &opened, report(number)).unwrap()["finding_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            submit(&reviewer, &opened, report(17)),
+            Err(Error::PassFull)
+        ));
+        let next = submit(
+            &author,
+            &opened,
+            Action::Rerequest {
+                target: target("c"),
+                evidence: None,
+            },
+        )
+        .unwrap();
+        let clean = || Action::Verdict {
+            head: "c".repeat(40),
+            result: Verdict::Clean,
+            evidence: "Checked the fix".into(),
+        };
+        assert!(matches!(
+            submit(&reviewer, &next, clean()),
+            Err(Error::Conflict)
+        ));
+        for finding_id in ids {
+            submit(
+                &reviewer,
+                &next,
+                Action::Assess {
+                    finding_id,
+                    state: Assessment::Verified,
+                    evidence: "Verified on the selected target".into(),
+                },
+            )
+            .unwrap();
+        }
+        submit(&reviewer, &next, clean()).unwrap();
+        let third = submit(
+            &author,
+            &next,
+            Action::Rerequest {
+                target: target("d"),
+                evidence: None,
+            },
+        )
+        .unwrap();
+        submit(&reviewer, &third, report(17)).unwrap();
+        let first_view = review::show(db, &reviewer, review_uuid, Some(1)).unwrap();
+        let second_view = review::show(db, &reviewer, review_uuid, Some(2)).unwrap();
+        let current = review::show(db, &reviewer, review_uuid, None).unwrap();
+        assert_eq!(first_view["findings"].as_array().unwrap().len(), 16);
+        assert!(
+            first_view["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|finding| finding["state"] == "open")
+        );
+        assert_eq!(second_view["findings"].as_array().unwrap().len(), 16);
+        assert!(second_view["findings"].as_array().unwrap().iter().all(|finding| finding["state"] == "verified" && finding["assessment"]["pass"] == 2));
+        assert_eq!(current["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(current["findings"][0]["opened_pass"], 3);
+        assert!(current["verdict"].is_null());
+    }
 }

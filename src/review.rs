@@ -9,6 +9,14 @@ use uuid::Uuid;
 pub mod mutations;
 pub mod queue;
 
+pub(crate) const PASS_WINDOW_INDEXES: &[&str] = &[
+    "review_findings_by_pass",
+    "review_findings_outstanding",
+    "review_events_by_assessment",
+    "review_threads_requester_seek",
+    "review_threads_reviewer_seek",
+];
+
 /// Both journals use the same review projection. Recovery checks its shape
 /// before either writer advertises readiness.
 pub(crate) const SCHEMA_COLUMNS: &[(&str, &[&str])] = &[
@@ -86,6 +94,7 @@ pub enum Error {
     Conflict,
     TargetUnavailable,
     StalePass,
+    PassFull,
     Store,
 }
 impl From<rusqlite::Error> for Error {

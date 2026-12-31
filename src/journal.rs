@@ -38,7 +38,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 30;
+pub const SCHEMA_VERSION: i64 = 31;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -71,6 +71,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (28, include_str!("schema_028.sql")),
     (29, include_str!("schema_029.sql")),
     (30, include_str!("schema_030.sql")),
+    (31, include_str!("schema_031.sql")),
 ];
 
 #[derive(Debug)]
@@ -948,6 +949,18 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
         )?);
         if !object_exists(connection, "table", "shared_task_retirement_local")? {
             missing.push("shared_task_retirement_local");
+        }
+    }
+    if version >= 31 {
+        missing.extend(missing_columns(
+            connection,
+            "review_passes",
+            &["carried_findings_json"],
+        )?);
+        for &index in crate::review::PASS_WINDOW_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(index);
+            }
         }
     }
     if version >= 30 {

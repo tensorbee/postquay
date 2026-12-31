@@ -46,6 +46,7 @@ fn error(error: review::Error) -> AuthError {
         review::Error::TargetUnavailable => AuthError::ContentUnavailable,
         review::Error::StalePass => AuthError::StaleRevision,
         review::Error::Conflict => AuthError::OperationConflict,
+        review::Error::PassFull => AuthError::ReviewPassFull,
         review::Error::Store => AuthError::Internal,
     }
 }

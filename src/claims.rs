@@ -211,55 +211,97 @@ pub fn set_state(connection: &Connection, lease_id: &str, state: &str) -> Result
 /// may be behind the one here.
 const LAPSED_AFTER_SECONDS: i64 = 600;
 
-/// End the leases whose time is long over. Most belong to work that was
-/// finished, which nobody releases. Their open effects become uncertain. The end
-/// is a time of the server. Where the clock here is far ahead of it, the last
-/// sign of life, which has a time of this computer, counts instead.
-pub fn end_lapsed(connection: &Connection, now: std::time::SystemTime) -> Result<(), ErrorBody> {
-    let now = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs() as i64);
-    const PAGE: i64 = 128;
-    let mut first = connection
-        .prepare(
-            "SELECT created_at, lease_id, expires_at, renewed_at FROM claim_leases
-         WHERE state = 'active' ORDER BY created_at, lease_id LIMIT ?3",
-        )
-        .map_err(|_| journal_error())?;
-    let mut later = connection
-        .prepare(
-            "SELECT created_at, lease_id, expires_at, renewed_at FROM claim_leases
-         WHERE state = 'active' AND (created_at, lease_id) > (?1, ?2)
-         ORDER BY created_at, lease_id LIMIT ?3",
-        )
-        .map_err(|_| journal_error())?;
-    let mut after: Option<(String, String)> = None;
-    loop {
-        let (statement, created, id) = match &after {
-            Some((created, id)) => (&mut later, Some(created), Some(id)),
-            None => (&mut first, None, None),
-        };
-        let page = statement
-            .query_map(params![created, id, PAGE], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            })
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
-            .map_err(|_| journal_error())?;
-        if page.is_empty() {
-            return Ok(());
-        }
-        for (created, id, expires, renewed) in page {
-            if lease_is_lapsed(now, &created, &expires, renewed.as_deref()) {
-                set_state(connection, &id, EXPIRED)?;
-            }
-            after = Some((created, id));
+/// Scan a bounded number of active leases at a time after IPC is ready.
+/// Keep the same observation time for the whole sweep. The last local sign of
+/// life guards against expiring work because of clock skew on the server.
+pub struct LapseSweep {
+    now: i64,
+    after: Option<(String, String)>,
+}
+
+impl LapseSweep {
+    pub fn new(now: std::time::SystemTime) -> Self {
+        Self {
+            now: epoch_seconds(now),
+            after: None,
         }
     }
+
+    /// Return whether there may be another page.
+    pub fn step(&mut self, connection: &Connection) -> Result<bool, ErrorBody> {
+        const PAGE: usize = 16;
+        let (sql, after) = match self.after.as_ref() {
+            Some(after) => (
+                "SELECT created_at, lease_id, expires_at, renewed_at FROM claim_leases
+                 WHERE state = 'active' AND (created_at, lease_id) > (?1, ?2)
+                 ORDER BY created_at, lease_id LIMIT ?3",
+                Some(after),
+            ),
+            None => (
+                "SELECT created_at, lease_id, expires_at, renewed_at FROM claim_leases
+                 WHERE state = 'active' ORDER BY created_at, lease_id LIMIT ?3",
+                None,
+            ),
+        };
+        let mut statement = connection
+            .prepare_cached(sql)
+            .map_err(|_| journal_error())?;
+        let rows = statement
+            .query_map(
+                params![after.map(|x| &x.0), after.map(|x| &x.1), PAGE as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|_| journal_error())?;
+        let more = rows.len() == PAGE;
+        for (created, id, expires, renewed) in rows {
+            if lease_is_lapsed(self.now, &created, &expires, renewed.as_deref()) {
+                set_state(connection, &id, EXPIRED)?;
+            }
+            self.after = Some((created, id));
+        }
+        Ok(more)
+    }
+}
+
+#[cfg(test)]
+pub fn end_lapsed(connection: &Connection, now: std::time::SystemTime) -> Result<(), ErrorBody> {
+    let mut sweep = LapseSweep::new(now);
+    while sweep.step(connection)? {}
+    Ok(())
+}
+
+fn epoch_seconds(now: std::time::SystemTime) -> i64 {
+    now.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64)
+}
+
+/// Recheck one authorised lease when a caller or a startup worker acts on it
+/// before the periodic sweep reaches its row.
+pub fn expire_if_lapsed(
+    db: &Connection,
+    lease: &mut LeaseRow,
+    now: std::time::SystemTime,
+) -> Result<(), ErrorBody> {
+    if lease.state == ACTIVE
+        && lease_is_lapsed(
+            epoch_seconds(now),
+            &lease.created_at,
+            &lease.expires_at,
+            lease.renewed_at.as_deref(),
+        )
+    {
+        set_state(db, &lease.lease_id, EXPIRED)?;
+        lease.state = EXPIRED.to_owned();
+    }
+    Ok(())
 }
 
 fn lease_is_lapsed(now: i64, created: &str, expires: &str, renewed: Option<&str>) -> bool {
@@ -343,10 +385,7 @@ pub fn held_by_active_lease(
     let Some((id, created, expires, renewed)) = lease else {
         return Ok(false);
     };
-    let now = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |time| time.as_secs() as i64);
-    if lease_is_lapsed(now, &created, &expires, renewed.as_deref()) {
+    if lease_is_lapsed(epoch_seconds(now), &created, &expires, renewed.as_deref()) {
         set_state(connection, &id, EXPIRED)?;
         return Ok(false);
     }
@@ -598,6 +637,33 @@ mod tests {
             "2026-01-01T00:02:00Z",
         )
         .expect("grant");
+    }
+
+    #[test]
+    fn the_expiry_sweep_leaves_work_for_the_next_page() {
+        let journal = journal();
+        let db = journal.connection();
+        for n in 0..35 {
+            grant(db, &format!("00000000-0000-4000-8000-{n:012}"), n + 1);
+        }
+        db.execute(
+            "UPDATE claim_leases SET created_at = '2026-01-01T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+        let time = crate::release::parse_rfc3339("2026-01-01T01:00:00Z").unwrap() as u64;
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(time);
+        let use_first = "00000000-0000-4000-8000-000000000034";
+        let mut lease = find_lease(db, use_first).unwrap().unwrap();
+        let mut sweep = LapseSweep::new(now);
+        assert!(sweep.step(db).unwrap());
+        assert_eq!(active_leases(db).unwrap().len(), 19);
+        expire_if_lapsed(db, &mut lease, now).unwrap();
+        assert_eq!(lease.state, EXPIRED);
+        assert!(sweep.step(db).unwrap());
+        assert_eq!(active_leases(db).unwrap().len(), 2);
+        assert!(!sweep.step(db).unwrap());
+        assert!(active_leases(db).unwrap().is_empty());
     }
 
     #[test]

@@ -4,14 +4,25 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 const PAGE_SQL: &str =
-        "SELECT t.review_id, t.active_pass, p.target_json, p.verdict_json, p.thread_id,
+        "WITH requests(review_id) AS (
+            SELECT review_id FROM review_threads INDEXED BY review_threads_requester_seek
+             WHERE channel_id = ?1 AND requester_id = ?2 AND visibility_seq >= ?3 AND review_id > ?4
+             ORDER BY review_id LIMIT 17
+         ), assignments(review_id) AS (
+            SELECT review_id FROM review_threads INDEXED BY review_threads_reviewer_seek
+             WHERE channel_id = ?1 AND reviewer_id = ?2 AND visibility_seq >= ?3 AND review_id > ?4
+             ORDER BY review_id LIMIT 17
+         ), page(review_id) AS (
+            SELECT review_id FROM requests UNION SELECT review_id FROM assignments
+            ORDER BY review_id LIMIT 17
+         )
+         SELECT t.review_id, t.active_pass, p.target_json, p.verdict_json, p.thread_id,
             EXISTS(SELECT 1 FROM review_events e WHERE e.channel_id = t.channel_id
                 AND e.review_id = t.review_id AND e.pass = p.pass AND e.event_kind = 'target_blocked')
-         FROM review_threads t JOIN review_passes p USING (channel_id, review_id)
-         WHERE t.channel_id = ?1 AND p.pass = t.active_pass
-           AND (t.requester_id = ?2 OR t.reviewer_id = ?2) AND t.visibility_seq >= ?3
-           AND t.review_id > ?4
-         ORDER BY t.review_id LIMIT 17";
+         FROM page JOIN review_threads t ON t.channel_id = ?1 AND t.review_id = page.review_id
+         JOIN review_passes p ON p.channel_id = t.channel_id AND p.review_id = t.review_id
+            AND p.pass = t.active_pass
+         ORDER BY t.review_id";
 
 pub fn page(db: &Connection, actor: &Actor<'_>, after: Option<&str>) -> Result<Value, Error> {
     let mut query = db.prepare_cached(PAGE_SQL)?;
@@ -222,9 +233,13 @@ mod tests {
             .expect("explain")
             .collect::<rusqlite::Result<Vec<_>>>()
             .expect("read plan");
-        assert!(
-            plan.iter().any(|step| step.contains("review_id>?")),
-            "{plan:?}"
-        );
+        for role in ["requester", "reviewer"] {
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains(&format!("review_threads_{role}_seek"))
+                        && step.contains("review_id>?")),
+                "{plan:?}"
+            );
+        }
     }
 }

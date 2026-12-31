@@ -426,12 +426,11 @@ fn run_daemon(
         sync_runtime.continue_with(&channel_id);
     }
     // Promote interrupted effect intents before any new claim can repeat the
-    // external action. Leases that ran out long ago end here. The service loop
-    // renews the others; a failed renewal marks one locally instead of reviving it.
+    // external action. The service loop pages through expired leases and checks
+    // the state of each lease before it renews it.
     at_start(crate::claims::mark_interrupted_uncertain(
         journal.connection(),
     ))?;
-    let _ = crate::claims::end_lapsed(journal.connection(), SystemTime::now());
     at_start(messages::doubt_queued(journal.connection()))?;
     // Expire consented rows that passed their deadline before any replay, then
     // reconcile queued and uncertain rows once the ready line is out. This is
@@ -752,6 +751,7 @@ fn daemon_loop(
     mut claim_recovery: ClaimRecovery,
 ) -> Result<(), ServiceError> {
     let mut last_heartbeat = Instant::now();
+    let mut lapse_sweep = Some(crate::claims::LapseSweep::new(SystemTime::now()));
     let mut heartbeats_due: Vec<(String, String, String)> = Vec::new();
     let mut last_policy_tick = Instant::now();
     let mut last_wake_tick = Instant::now();
@@ -1345,13 +1345,18 @@ fn daemon_loop(
 
         if last_heartbeat.elapsed() >= SESSION_HEARTBEAT {
             last_heartbeat = Instant::now();
-            let _ = crate::claims::end_lapsed(journal.connection(), SystemTime::now());
+            lapse_sweep.get_or_insert_with(|| crate::claims::LapseSweep::new(SystemTime::now()));
             for target in bindings::running_remote_targets(journal.connection()).unwrap_or_default()
             {
                 if !heartbeats_due.contains(&target) {
                     heartbeats_due.push(target);
                 }
             }
+        }
+        if let Some(sweep) = &mut lapse_sweep
+            && !sweep.step(journal.connection()).unwrap_or(false)
+        {
+            lapse_sweep = None;
         }
         for deferred in background_heartbeats(
             journal,
@@ -17036,11 +17041,12 @@ fn renew_lease_command(
             .remote_channel_id
             .clone()
             .ok_or_else(ErrorBody::unsupported_claims)?;
-        let lease = crate::claims::find_lease(journal.connection(), lease_id)?
+        let mut lease = crate::claims::find_lease(journal.connection(), lease_id)?
             .filter(|lease| {
                 lease.channel_id == context.channel_id && lease.agent_id == context.agent_id
             })
             .ok_or_else(lease_not_found)?;
+        crate::claims::expire_if_lapsed(journal.connection(), &mut lease, SystemTime::now())?;
         match lease.state.as_str() {
             crate::claims::ACTIVE => {}
             crate::claims::EXPIRED => return Err(lease_expired()),
@@ -17113,11 +17119,12 @@ fn release_lease_command(
             .remote_channel_id
             .clone()
             .ok_or_else(ErrorBody::unsupported_claims)?;
-        let lease = crate::claims::find_lease(journal.connection(), lease_id)?
+        let mut lease = crate::claims::find_lease(journal.connection(), lease_id)?
             .filter(|lease| {
                 lease.channel_id == context.channel_id && lease.agent_id == context.agent_id
             })
             .ok_or_else(lease_not_found)?;
+        crate::claims::expire_if_lapsed(journal.connection(), &mut lease, SystemTime::now())?;
         match lease.state.as_str() {
             // A released one may be a repeat after a lost answer. The server
             // answers it again.
@@ -17208,11 +17215,12 @@ fn effect_record_command(
             .remote_channel_id
             .clone()
             .ok_or_else(ErrorBody::unsupported_claims)?;
-        let lease = crate::claims::find_lease(journal.connection(), lease_id)?
+        let mut lease = crate::claims::find_lease(journal.connection(), lease_id)?
             .filter(|lease| {
                 lease.channel_id == context.channel_id && lease.agent_id == context.agent_id
             })
             .ok_or_else(lease_not_found)?;
+        crate::claims::expire_if_lapsed(journal.connection(), &mut lease, SystemTime::now())?;
         match lease.state.as_str() {
             crate::claims::ACTIVE => {}
             crate::claims::EXPIRED => return Err(lease_expired()),
@@ -24764,12 +24772,17 @@ fn background_lease_renewals(
         if room.is_full() {
             break;
         }
-        let lease = due
+        let queued = due
             .pop_front()
             .expect("item within the original queue length");
-        // It may have ended while it waited for a place.
-        if !crate::claims::find_lease(journal.connection(), &lease.lease_id)
-            .is_ok_and(|now| now.is_some_and(|now| now.state == crate::claims::ACTIVE))
+        // It may have ended or changed while it waited for a place.
+        let Ok(Some(mut lease)) = crate::claims::find_lease(journal.connection(), &queued.lease_id)
+        else {
+            continue;
+        };
+        if crate::claims::expire_if_lapsed(journal.connection(), &mut lease, SystemTime::now())
+            .is_err()
+            || lease.state != crate::claims::ACTIVE
         {
             continue;
         }
