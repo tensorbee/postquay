@@ -894,15 +894,15 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
         }
     }
     if version >= 35 {
-        for table in [
-            "review_threads",
-            "review_passes",
-            "review_findings",
-            "review_events",
-            "review_receipts",
-        ] {
+        for &(table, columns) in crate::review::SCHEMA_COLUMNS {
             if !object_exists(connection, "table", table)? {
                 missing.push(format!("table {table}"));
+                continue;
+            }
+            for column in columns {
+                if !column_exists(connection, table, column)? {
+                    missing.push(format!("column {table}.{column}"));
+                }
             }
         }
         for index in [
@@ -1009,6 +1009,19 @@ mod tests {
         let mut connection = Connection::open_in_memory().expect("open");
         run(&mut connection).expect("first");
         run(&mut connection).expect("second");
+        assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn refuses_a_missing_review_projection_column_without_migrating() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("build the current schema");
+        connection
+            .execute_batch("ALTER TABLE review_passes DROP COLUMN target_json")
+            .unwrap();
+        let error = run(&mut connection).unwrap_err();
+        assert!(matches!(error, MigrationError::InvalidSchema { missing }
+            if missing.contains(&"column review_passes.target_json".to_owned())));
         assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
     }
 

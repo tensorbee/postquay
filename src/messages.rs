@@ -2321,6 +2321,7 @@ pub(crate) fn hold_demoted_agent_in_transaction(
     channel_id: &str,
     agent_id: &str,
 ) -> Result<(), ErrorBody> {
+    crate::shared_task_local::hold_membership(transaction, channel_id, Some(agent_id))?;
     let entries = channel_queue_entries(transaction, channel_id)?;
     let mut held = HashSet::new();
     for entry in &entries {
@@ -2342,6 +2343,7 @@ pub(crate) fn mark_channel_membership_revoked_in_transaction(
     channel_id: &str,
 ) -> Result<(), ErrorBody> {
     mark_membership_revoked(transaction, channel_id)?;
+    crate::shared_task_local::hold_membership(transaction, channel_id, None)?;
     hold_waiting_channel_in_transaction(transaction, channel_id, "membership_revoked")?;
     Ok(())
 }

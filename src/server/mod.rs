@@ -556,6 +556,17 @@ async fn serve_async(
     // A restored server applies every pending deletion record before it serves
     // a read or accepts a write (F-042, S7-R9). A leftover row or file stops
     // startup with `deletions_invalid` instead of serving purged content.
+    let override_path = config.data_dir.join(crate::backup::DELETIONS_OVERRIDE_FILE);
+    let deletions_unverified = match std::fs::symlink_metadata(override_path) {
+        Ok(metadata) if metadata.is_file() && !fs::is_symlink_or_reparse(&metadata) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        _ => {
+            return Err(ServeError::runtime(
+                "deletions_invalid",
+                "The restore provenance could not be read.",
+            ));
+        }
+    };
     let deletions_applied = reconcile_pending_deletions(&mut connection, &config.data_dir)
         .map_err(|error| ServeError::runtime(error.code, error.description))?;
 
@@ -632,10 +643,11 @@ async fn serve_async(
         let mut stdout = std::io::stdout().lock();
         writeln!(
             stdout,
-            "{{\"ready\":true,\"listen\":\"{}\",\"schema_version\":{},\"deletions_applied\":{},\"deletions_unverified\":false}}",
+            "{{\"ready\":true,\"listen\":\"{}\",\"schema_version\":{},\"deletions_applied\":{},\"deletions_unverified\":{}}}",
             state.listen(),
             state.schema_version(),
-            deletions_applied
+            deletions_applied,
+            deletions_unverified
         )
         .map_err(|_| {
             ServeError::runtime(

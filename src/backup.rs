@@ -53,6 +53,9 @@ pub const AUDIT_FILE: &str = "audit.jsonl";
 pub const DELETIONS_FILE: &str = "deletions.jsonl";
 /// The restored deletion records the server applies at startup before serving.
 pub const PENDING_DELETIONS_FILE: &str = "pending-deletions.jsonl";
+/// Persists the operator's explicit restore override across startup and restart.
+pub const DELETIONS_OVERRIDE_FILE: &str = "deletions-independent-unavailable";
+
 /// The applied deletion records, kept beside the journal as proof of what the
 /// server reconciled before readiness.
 pub const APPLIED_DELETIONS_FILE: &str = "deletions-applied.jsonl";
@@ -1536,6 +1539,11 @@ fn restore_into(
     )
     .map_err(|_| BackupError::restore_failed())?;
 
+    if !deletions_independent {
+        write_file(&temporary.join(DELETIONS_OVERRIDE_FILE), b"1\n", false)
+            .map_err(|_| BackupError::restore_failed())?;
+    }
+
     // An interrupted upload's stage is never restored, and stale leases never
     // survive into the served tree.
     server_fs::prepare_state_dir(&temporary.join(SET_STAGE_DIR))
@@ -2155,6 +2163,25 @@ pub fn run_deletions(config_path: &Path, out: &Path) -> Result<DeletionsReport, 
         Ok(_) => return Err(BackupError::source_unavailable()),
         Err(_) => return Err(BackupError::source_unavailable()),
     }
+    let parent = out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = out.file_name().ok_or_else(BackupError::write_failed)?;
+    std::fs::create_dir_all(parent).map_err(|_| BackupError::write_failed())?;
+    let mut lock_name = name.to_owned();
+    lock_name.push(".postquay-lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(parent.join(lock_name))
+        .map_err(|_| BackupError::write_failed())?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Err(BackupError::in_progress()),
+        Err(std::fs::TryLockError::Error(_)) => return Err(BackupError::write_failed()),
+    }
     let connection = db::open_reader(&database).map_err(|_| BackupError::source_unavailable())?;
     if !table_exists(&connection, "channel_tombstones") {
         return Err(BackupError::deletions_unavailable());
@@ -2167,13 +2194,20 @@ pub fn run_deletions(config_path: &Path, out: &Path) -> Result<DeletionsReport, 
     let deletions = read_tombstones(&snapshot)?;
     drop(snapshot);
     let text = versioned_log(&deletions)?;
-    if let Some(parent) = out.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|_| BackupError::write_failed())?;
+    let temporary = parent.join(format!(".deletions-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = open_owner_only(&temporary).map_err(|_| BackupError::write_failed())?;
+    let publish = (|| {
+        file.write_all(text.as_bytes())
+            .map_err(|_| BackupError::write_failed())?;
+        file.sync_all().map_err(|_| BackupError::write_failed())?;
+        drop(file);
+        std::fs::rename(&temporary, out).map_err(|_| BackupError::write_failed())?;
+        sync_dir(parent).map_err(|_| BackupError::write_failed())
+    })();
+    if publish.is_err() {
+        let _ = std::fs::remove_file(&temporary);
     }
-    write_atomic(out, text.as_bytes())?;
-    secure_file(out).map_err(|_| BackupError::write_failed())?;
+    publish?;
     Ok(DeletionsReport {
         out: out.to_path_buf(),
         deletions: deletions.len(),
@@ -4129,6 +4163,14 @@ mod tests {
             .unwrap();
         drop(connection);
         let out = fixture.root.path().join("deletions.jsonl");
+        let lock = std::fs::File::create(fixture.root.path().join("deletions.jsonl.postquay-lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let busy =
+            run_deletions(&fixture.config, &out).expect_err("another export owns the destination");
+        assert_eq!(busy.code, "backup_in_progress");
+        assert!(!out.exists());
+        drop(lock);
         let report = run_deletions(&fixture.config, &out).expect("export");
         assert_eq!(report.deletions, 1);
         let text = std::fs::read_to_string(&out).unwrap();
@@ -4465,6 +4507,7 @@ mod tests {
             Some(false)
         );
         assert!(restored_dir.join(PENDING_DELETIONS_FILE).is_file());
+        assert!(restored_dir.join(DELETIONS_OVERRIDE_FILE).is_file());
     }
 
     #[test]

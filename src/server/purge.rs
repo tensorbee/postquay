@@ -896,6 +896,12 @@ const DELETE_TABLES: &[&str] = &[
     "shared_task_receipts",
     "shared_task_events",
     "shared_tasks",
+    // Peel review dependants in bounded batches before their parents.
+    "review_receipts",
+    "review_findings",
+    "review_events",
+    "review_passes",
+    "review_threads",
     // `channel_lifecycle` cascades from `channels` (011_lifecycle.sql:29), so
     // deleting `channels` first keeps `phase = 'purging'` intact for delete
     // triggers across any retry until `channels` itself deletes cleanly, while
@@ -4839,6 +4845,42 @@ mod failure_tests {
 mod scan_tests {
     use super::*;
     use crate::server::test_support::{fixture_channel, migrated_connection};
+
+    #[test]
+    fn review_events_are_deleted_in_batches_before_the_review_pass() {
+        let mut db = migrated_connection();
+        let channel = fixture_channel(&db);
+        let review = Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO review_threads VALUES (?1, ?2, 'author', 'reviewer', 1, 1, NULL, 'time', 'time')",
+            params![channel, review],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO review_passes VALUES (?1, ?2, 1, '{}', NULL, 'operation', NULL, 'time')",
+            params![channel, review],
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        for sequence in 0..=DELETE_BATCH {
+            tx.execute(
+                "INSERT INTO review_events (channel_id, review_id, pass, operation_id, actor_json,
+                    event_kind, event_json, recorded_at)
+                 VALUES (?1, ?2, 1, ?3, '{}', 'finding', '{}', 'time')",
+                params![channel, review, sequence.to_string()],
+            )
+            .unwrap();
+        }
+        assert_eq!(next_table("review_events"), Some("review_passes"));
+        assert_eq!(
+            delete_batch(&tx, "review_events", &channel).unwrap(),
+            DELETE_BATCH
+        );
+        assert!(has_remaining(&tx, "review_events", &channel).unwrap());
+        assert_eq!(delete_batch(&tx, "review_events", &channel).unwrap(), 1);
+        assert!(!has_remaining(&tx, "review_events", &channel).unwrap());
+        assert_eq!(delete_batch(&tx, "review_passes", &channel).unwrap(), 1);
+        assert_eq!(delete_batch(&tx, "review_threads", &channel).unwrap(), 1);
+    }
 
     #[test]
     fn a_late_file_is_removed_and_the_post_cleanup_scan_is_zero() {

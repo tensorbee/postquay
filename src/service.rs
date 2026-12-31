@@ -3615,6 +3615,11 @@ fn request_at_with(
     let operation_id = object
         .get("operation_id")
         .and_then(Value::as_str)
+        .or_else(|| {
+            let operation = object.get("input")?.get("operation_id")?.as_str()?;
+            uuid::Uuid::parse_str(operation).ok()?;
+            Some(operation)
+        })
         .map(str::to_owned);
     let request = Value::Object(object);
     let text = request.to_string();
@@ -7526,6 +7531,12 @@ fn changes_the_server(kind: &DeferredKind) -> bool {
     // Without a default, so that a new kind has to be decided.
     match kind {
         DeferredKind::Review { operation_id, .. } => operation_id.is_some(),
+        DeferredKind::SharedTaskManage { action, .. } => {
+            matches!(
+                action.as_str(),
+                "archive" | "reopen" | "retire" | "acknowledge"
+            )
+        }
         DeferredKind::Create { .. }
         | DeferredKind::Join { .. }
         | DeferredKind::Logout { .. }
@@ -7551,7 +7562,6 @@ fn changes_the_server(kind: &DeferredKind) -> bool {
         | DeferredKind::QueueReconcile { .. }
         | DeferredKind::ShareTask { .. }
         | DeferredKind::SharedUpdate { .. }
-        | DeferredKind::SharedTaskManage { .. }
         | DeferredKind::Resubmit { .. } => true,
         DeferredKind::JoinPreview
         | DeferredKind::ChannelList
@@ -19575,6 +19585,15 @@ fn resolve_deferred(
                     }
                     Envelope::success(request_id, context, value.0)
                 }
+                WorkerOutcome::Failed(
+                    WorkerFailure::Unavailable
+                    | WorkerFailure::Uncertain
+                    | WorkerFailure::InvalidResponse,
+                ) if operation_id.is_some() => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome()
+                        .with_operation_id(operation_id.expect("review write")),
+                ),
                 WorkerOutcome::Failed(error) => {
                     let mut error = remote_failure_body(&error, RemoteFailureClass::Command);
                     if let Some(operation_id) = operation_id {
@@ -30568,28 +30587,30 @@ mod tests {
     /// It took the call and ended before it read it.
     #[test]
     fn a_line_closed_without_an_answer_is_a_broken_one() {
-        let folder = private_folder();
-        let (calls, received) = mpsc::channel();
-        let accept = AcceptLoop::start(folder.path().to_path_buf(), calls).expect("accept");
-        thread::spawn(move || drop(received.recv_timeout(Duration::from_secs(20))));
-        let answer = request_at(
-            folder.path(),
-            "claim",
-            json!({"operation_id": "synthetic"}),
-            false,
-        );
-        let Err(ServiceError::Ended {
-            command,
-            operation_id,
-        }) = answer
-        else {
-            panic!("{answer:?}");
-        };
-        assert_eq!(
-            (&*command, operation_id.as_deref()),
-            ("claim", Some("synthetic"))
-        );
-        accept.stop();
+        let review = Uuid::new_v4().to_string();
+        for (verb, payload, expected) in [
+            ("claim", json!({"operation_id": "synthetic"}), "synthetic"),
+            (
+                "review_mutate",
+                json!({"input":{"operation_id": review}}),
+                review.as_str(),
+            ),
+        ] {
+            let folder = private_folder();
+            let (calls, received) = mpsc::channel();
+            let accept = AcceptLoop::start(folder.path().to_path_buf(), calls).expect("accept");
+            thread::spawn(move || drop(received.recv_timeout(Duration::from_secs(20))));
+            let answer = request_at(folder.path(), verb, payload, false);
+            let Err(ServiceError::Ended {
+                command,
+                operation_id,
+            }) = answer
+            else {
+                panic!("{answer:?}");
+            };
+            assert_eq!((&*command, operation_id.as_deref()), (verb, Some(expected)));
+            accept.stop();
+        }
     }
 
     /// Otherwise each repeat of an interrupted command reads the whole share

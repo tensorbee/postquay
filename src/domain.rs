@@ -963,6 +963,14 @@ impl ErrorBody {
             | "profile_list"
             | "queue_list"
             | "receipt"
+            | "memory_capture_status"
+            | "memory_list"
+            | "memory_resume"
+            | "memory_shared"
+            | "review_list"
+            | "review_operator_list"
+            | "review_operator_show"
+            | "review_show"
             | "roster"
             | "roster_remote"
             | "snapshot"
@@ -985,6 +993,15 @@ impl ErrorBody {
             "send" | "reply" | "resolve" | "claim" | "renew" | "release" | "effect_record"
             | "effect_resolve" => {
                 "The local service did not answer in time. The change may still happen. Before you repeat it, ask with `postquay agent receipt OPERATION_ID`."
+            }
+            "review_request"
+            | "review_mutate"
+            | "memory_create"
+            | "memory_append"
+            | "memory_edit_brief"
+            | "memory_shared_append"
+            | "memory_stage" => {
+                "The local service did not answer. Resend the same request with its original operation ID to check whether it was saved."
             }
             // Also for a command that is new and not in the list of reads.
             _ => {

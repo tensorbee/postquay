@@ -1451,6 +1451,7 @@ fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
     let lost = send(&input);
     assert!(!lost.status.success(), "{lost:?}");
     let lost = support::agent::envelope(&lost);
+    assert_eq!(lost["error"]["code"], "uncertain_outcome");
     assert_eq!(lost["error"]["operation_id"], input["operation_id"]);
     let receipt: Value = serde_json::from_str(&text(&send(&input))).expect("receipt");
     assert_eq!(receipt["data"]["replayed"], true);

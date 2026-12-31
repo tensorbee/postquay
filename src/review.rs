@@ -9,6 +9,76 @@ use uuid::Uuid;
 pub mod mutations;
 pub mod queue;
 
+/// Both journals use the same review projection. Recovery checks its shape
+/// before either writer advertises readiness.
+pub(crate) const SCHEMA_COLUMNS: &[(&str, &[&str])] = &[
+    (
+        "review_threads",
+        &[
+            "channel_id",
+            "review_id",
+            "requester_id",
+            "reviewer_id",
+            "active_pass",
+            "visibility_seq",
+            "task_id",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "review_passes",
+        &[
+            "channel_id",
+            "review_id",
+            "pass",
+            "target_json",
+            "verdict_json",
+            "request_operation_id",
+            "thread_id",
+            "created_at",
+        ],
+    ),
+    (
+        "review_findings",
+        &[
+            "channel_id",
+            "review_id",
+            "finding_id",
+            "opened_pass",
+            "actor_json",
+            "details_json",
+            "state",
+        ],
+    ),
+    (
+        "review_events",
+        &[
+            "event_order",
+            "channel_id",
+            "review_id",
+            "pass",
+            "operation_id",
+            "actor_json",
+            "event_kind",
+            "event_json",
+            "recorded_at",
+        ],
+    ),
+    (
+        "review_receipts",
+        &[
+            "channel_id",
+            "review_id",
+            "operation_id",
+            "actor_id",
+            "device_id",
+            "request_digest",
+            "receipt_json",
+        ],
+    ),
+];
+
 #[derive(Debug)]
 pub enum Error {
     Invalid,
@@ -215,7 +285,7 @@ pub fn request(
     Ok(receipt)
 }
 
-pub fn show(
+pub(crate) fn pass_header(
     db: &Connection,
     actor: &Actor<'_>,
     id: Uuid,
@@ -244,24 +314,37 @@ pub fn show(
         .ok_or(Error::Unavailable)?;
     let target = decode(&target)?;
     let verdict = verdict.as_deref().map(decode).transpose()?;
-    let findings = mutations::findings(db, actor, &id, pass, active)?;
-    let blocked: Option<String> = db
+    Ok(json!({
+        "review_id":id,"requester_id":requester,"reviewer_id":reviewer,"pass":pass,
+        "active_pass":active,"target":target,"verdict":verdict,"thread_id":thread,"task_id":task,
+    }))
+}
+
+pub fn show(
+    db: &Connection,
+    actor: &Actor<'_>,
+    id: Uuid,
+    pass: Option<i64>,
+) -> Result<Value, Error> {
+    let mut view = pass_header(db, actor, id, pass)?;
+    let pass = view["pass"].as_i64().ok_or(Error::Store)?;
+    let active = view["active_pass"].as_i64().ok_or(Error::Store)?;
+    let id = id.to_string();
+    view["findings"] = json!(mutations::findings(db, actor, &id, pass, active)?);
+    let blocked_reason: Option<String> = db
         .query_row(
-            "SELECT event_json FROM review_events WHERE channel_id = ?1 AND review_id = ?2
-          AND pass = ?3 AND event_kind = 'target_blocked' ORDER BY event_order DESC LIMIT 1",
+            "SELECT json_extract(event_json, '$.reason') FROM review_events WHERE channel_id = ?1 AND review_id = ?2
+             AND pass = ?3 AND event_kind = 'target_blocked' ORDER BY event_order DESC LIMIT 1",
             params![actor.channel, id, pass],
             |row| row.get(0),
         )
         .optional()?;
-    let blocked = blocked.as_deref().map(decode).transpose()?;
-    let status = queue::status(
+    let verdict = (!view["verdict"].is_null()).then_some(&view["verdict"]);
+    view["status"] = json!(queue::status(
         pass,
-        verdict.as_ref(),
-        blocked.is_some() && verdict.is_none(),
-    );
-    let blocked_reason = blocked.as_ref().and_then(|event| event["reason"].as_str());
-    Ok(json!({
-        "review_id":id,"requester_id":requester,"reviewer_id":reviewer,"pass":pass,
-        "active_pass":active,"target":target,"verdict":verdict,"findings":findings,"thread_id":thread,"task_id":task,"status":status,"blocked_reason":blocked_reason,
-    }))
+        verdict,
+        blocked_reason.is_some() && verdict.is_none()
+    ));
+    view["blocked_reason"] = json!(blocked_reason);
+    Ok(view)
 }

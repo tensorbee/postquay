@@ -1365,7 +1365,7 @@ fn restore_requires_an_independent_deletion_log_or_an_explicit_override() {
     );
 
     // The documented path: the independent log is merged and reported.
-    let (_independent_dir, independent_config, independent_data) = replacement_host();
+    let (independent_dir, independent_config, independent_data) = replacement_host();
     let restored = backup_restore(
         &independent_config,
         &set,
@@ -1388,9 +1388,16 @@ fn restore_requires_an_independent_deletion_log_or_an_explicit_override() {
         "the documented path carries no unverified-history warning"
     );
 
+    let independently_restored = TestServer::start(&independent_config, independent_dir);
+    assert_eq!(
+        independently_restored.readiness["deletions_unverified"],
+        false
+    );
+    drop(independently_restored);
+
     // The explicit override restores, reports `deletions_independent:false` and
     // warns without naming a path, channel or content.
-    let (_override_dir, override_config, override_data) = replacement_host();
+    let (override_dir, override_config, override_data) = replacement_host();
     let overridden = backup_restore(&override_config, &set, &["--no-independent-deletions"]);
     assert_eq!(
         overridden.status.code(),
@@ -1410,6 +1417,11 @@ fn restore_requires_an_independent_deletion_log_or_an_explicit_override() {
         assert!(!warning.contains(secret), "the warning carries no {secret}");
     }
     assert!(override_data.join("server.sqlite3").is_file());
+    let restored = TestServer::start(&override_config, override_dir);
+    assert_eq!(restored.readiness["deletions_unverified"], true);
+    let restarted = restored.restart();
+    assert_eq!(restarted.readiness["deletions_unverified"], true);
+    assert!(!override_data.join("pending-deletions.jsonl").exists());
 
     // Both flags are contradictory and refused before anything is written.
     let (_both_dir, both_config, both_data) = replacement_host();

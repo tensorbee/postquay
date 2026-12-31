@@ -414,6 +414,31 @@ pub(crate) fn hold_profile(
     Ok(())
 }
 
+/// Preserve shared drafts when receipt of a membership change closes replay.
+pub(crate) fn hold_membership(
+    tx: &rusqlite::Transaction<'_>,
+    channel: &str,
+    agent: Option<&str>,
+) -> Result<(), ErrorBody> {
+    tx.execute(
+        "UPDATE task_publications SET state = 'held', reason = 'membership_revoked'
+         WHERE state = 'pending' AND destination_binding_id IN (
+           SELECT binding_id FROM bindings WHERE channel_id = ?1
+             AND (?2 IS NULL OR agent_id = ?2)
+         )",
+        params![channel, agent],
+    )
+    .map_err(journal_error)?;
+    tx.execute(
+        "UPDATE shared_task_outbox SET state = 'held', reason = 'membership_revoked'
+         WHERE channel_id = ?1 AND (?2 IS NULL OR agent_id = ?2)
+           AND state IN ('pending', 'uncertain')",
+        params![channel, agent],
+    )
+    .map_err(journal_error)?;
+    Ok(())
+}
+
 pub fn delay(db: &Connection, operation: &str, now: i64) -> Result<(), ErrorBody> {
     db.execute(
         "UPDATE shared_task_outbox SET state = 'uncertain', retry_after = ?2
@@ -1002,5 +1027,16 @@ mod audit_tests {
         let next = pending(db, 0, first.last().unwrap().sequence).unwrap();
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].operation, "32");
+        db.execute(
+            "UPDATE shared_task_outbox SET agent_id = 'other' WHERE operation_id = '32'",
+            [],
+        )
+        .unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        hold_membership(&tx, &channel, Some("agent")).unwrap();
+        tx.commit().unwrap();
+        let remaining = pending(db, 0, 0).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].operation, "32");
     }
 }

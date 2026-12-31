@@ -922,15 +922,11 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
         }
     }
     if version >= 29 {
-        for table in [
-            "review_threads",
-            "review_passes",
-            "review_findings",
-            "review_events",
-            "review_receipts",
-        ] {
+        for &(table, columns) in crate::review::SCHEMA_COLUMNS {
             if !object_exists(connection, "table", table)? {
                 missing.push(table);
+            } else {
+                missing.extend(missing_columns(connection, table, columns)?);
             }
         }
         for index in [
@@ -3865,6 +3861,26 @@ mod tests {
             );
         }
         cleanup(&path);
+    }
+
+    #[test]
+    fn diagnosis_checks_the_review_projection_even_when_sqlite_is_healthy() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("journal.sqlite");
+        let journal = Journal::open(&path).unwrap();
+        journal
+            .connection()
+            .execute_batch("ALTER TABLE review_passes DROP COLUMN target_json")
+            .unwrap();
+        drop(journal);
+        let result = diagnose(&path).unwrap();
+        assert_eq!(result.quick_check, "ok");
+        assert!(!result.complete);
+        assert!(result.missing.contains(&"target_json"));
+        assert!(matches!(
+            Journal::open(&path),
+            Err(JournalError::IncompleteSchema { .. })
+        ));
     }
 
     #[test]

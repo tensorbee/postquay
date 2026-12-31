@@ -278,7 +278,7 @@ pub fn mutate(
     {
         return Ok(receipt);
     }
-    let view = review::show(&tx, &actor, id, Some(input.mutation.pass)).map_err(error)?;
+    let view = review::pass_header(&tx, &actor, id, Some(input.mutation.pass)).map_err(error)?;
     let recipient = if matches!(input.mutation.action, Action::Rerequest { .. }) {
         if view["requester_id"].as_str() != Some(&member.agent_id) {
             return Err(AuthError::NotFound);

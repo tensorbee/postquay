@@ -245,6 +245,14 @@ fn impact(
     let retention_until = retention_until(phase, settings);
     let (purge_inventory_estimate, agents, messages, bytes) =
         purge_inventory_estimate(connection, channel_id)?;
+    let reviews: (i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM review_threads WHERE channel_id = ?1),
+                    (SELECT count(*) FROM review_passes WHERE channel_id = ?1)",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| AuthError::Internal)?;
     let unconfirmed = |last_seen: &str| -> bool {
         matches!(&phase.archived_at, Some(archived) if last_seen < archived.as_str())
     };
@@ -302,6 +310,8 @@ fn impact(
         "participants": participants,
         "agents": agents,
         "messages": messages,
+        "review_threads": reviews.0,
+        "review_passes": reviews.1,
         "bytes": bytes,
         "uploads_in_progress": uploads_in_progress,
         "active_claims": active_claims,

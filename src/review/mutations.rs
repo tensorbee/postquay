@@ -118,7 +118,7 @@ pub fn mutate(
     if let Some(receipt) = replay(db, actor, &operation, &digest)? {
         return Ok(receipt);
     }
-    let view = super::show(db, actor, id, Some(input.pass))?;
+    let view = super::pass_header(db, actor, id, Some(input.pass))?;
     let is_reviewer = view["reviewer_id"].as_str() == Some(actor.agent);
     let is_requester = view["requester_id"].as_str() == Some(actor.agent);
     let is_current = view["active_pass"] == input.pass;
@@ -213,17 +213,30 @@ pub fn mutate(
                 return Err(Error::TargetUnavailable);
             }
             if matches!(result, Verdict::Clean) {
-                let outstanding = findings(
-                    db,
-                    actor,
-                    &review_id,
-                    input.pass,
-                    view["active_pass"].as_i64().ok_or(Error::Store)?,
-                )?
-                .iter()
-                .any(|finding| {
-                    finding["state"] == "open" || finding["state"] == "awaiting_verification"
-                });
+                let outstanding = if is_current {
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM review_findings
+                         WHERE channel_id = ?1 AND review_id = ?2 AND opened_pass <= ?3
+                           AND state IN ('open', 'awaiting_verification'))",
+                        scope,
+                        |row| row.get::<_, bool>(0),
+                    )?
+                } else {
+                    findings(
+                        db,
+                        actor,
+                        &review_id,
+                        input.pass,
+                        view["active_pass"].as_i64().ok_or(Error::Store)?,
+                    )?
+                    .iter()
+                    .any(|finding| {
+                        matches!(
+                            finding["state"].as_str(),
+                            Some("open" | "awaiting_verification")
+                        )
+                    })
+                };
                 if outstanding {
                     return Err(Error::Conflict);
                 }

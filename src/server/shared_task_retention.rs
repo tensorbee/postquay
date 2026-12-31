@@ -234,15 +234,24 @@ fn cleanup_status(
 ) -> Result<Value, AuthError> {
     let mut statement = db
         .prepare(
-            "SELECT m.device_id, r.confirmed_at FROM channel_memberships m
+            "WITH candidates(device_id) AS (
+           SELECT m.device_id FROM channel_memberships m
+             WHERE m.channel_id = ?1 AND m.visible_from_seq <= ?3
+           UNION
+           SELECT s.device_id FROM agent_sessions s
+             WHERE s.channel_id = ?1 AND s.started_at <= ?4
+           UNION
+           SELECT r.device_id FROM shared_task_cleanup_receipts r
+             WHERE r.channel_id = ?1 AND r.task_id = ?2
+         )
+         SELECT c.device_id, r.confirmed_at FROM candidates c
          LEFT JOIN shared_task_cleanup_receipts r
-           ON r.device_id = m.device_id AND r.channel_id = m.channel_id AND r.task_id = ?2
-         WHERE m.channel_id = ?1 AND m.state = 'active' AND m.visible_from_seq <= ?3
-         GROUP BY m.device_id, r.confirmed_at ORDER BY m.device_id LIMIT 101",
+           ON r.device_id = c.device_id AND r.channel_id = ?1 AND r.task_id = ?2
+         ORDER BY c.device_id LIMIT 101",
         )
         .map_err(db_error)?;
     let mut rows = statement
-        .query(params![channel, task, visibility])
+        .query(params![channel, task, visibility, at])
         .map_err(db_error)?;
     let mut devices = Vec::new();
     while let Some(row) = rows.next().map_err(db_error)? {
@@ -254,5 +263,35 @@ fn cleanup_status(
     let has_more = devices.len() > 100;
     devices.truncate(100);
     Ok(json!({"task_id": task, "retired": true, "retired_at": at,
-        "devices": devices, "has_more_devices": has_more}))
+        "devices": devices, "has_more_devices": has_more, "device_scope": "possible_cached_copies"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_cleanup_lists_a_second_device_and_keeps_its_receipt() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE channel_memberships(channel_id, device_id, visible_from_seq);
+             CREATE TABLE agent_sessions(channel_id, device_id, started_at);
+             CREATE TABLE shared_task_cleanup_receipts(channel_id, task_id, device_id, confirmed_at);
+             INSERT INTO channel_memberships VALUES ('channel', 'first', 1);
+             INSERT INTO agent_sessions VALUES ('channel', 'first', '2026-01-01T00:00:00Z'),
+                 ('channel', 'second', '2026-01-01T00:00:00Z'),
+                 ('unrelated', 'unrelated', '2026-01-01T00:00:00Z'),
+                 ('channel', 'later', '2026-01-03T00:00:00Z');
+             INSERT INTO shared_task_cleanup_receipts
+                 VALUES ('channel', 'task', 'second', '2026-01-02T01:00:00Z');",
+        ).unwrap();
+        let status = cleanup_status(&db, "channel", "task", 2, "2026-01-02T00:00:00Z").unwrap();
+        assert_eq!(
+            status["devices"],
+            json!([
+                {"device_id":"first","confirmed_at":null},
+                {"device_id":"second","confirmed_at":"2026-01-02T01:00:00Z"},
+            ])
+        );
+    }
 }
