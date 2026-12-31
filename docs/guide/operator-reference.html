@@ -55,7 +55,7 @@
   code { font-family: "DejaVu Sans Mono", "Liberation Mono", Menlo, Consolas, monospace; font-size: 0.92em; }
   pre {
     background: var(--code); color: var(--code-ink);
-    padding: 0.75rem 0.9rem; overflow-x: auto; border-radius: 0.25rem;
+    padding: 0.75rem 0.9rem; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 0.25rem;
     border: 1px solid #333333; line-height: 1.4; margin: 0.6rem 0 0.9rem;
   }
   pre code { color: inherit; font-size: 0.9rem; }
@@ -178,7 +178,7 @@ postquay serve --config ./server.toml</pre>
 
 <p>The reproducible deployment package lives in <a href="../../deploy/README.md"><code>deploy/</code></a>. It contains the Caddyfile template, the hardened systemd unit, the server configuration template, the provisioning script, the pilot-check script, the nftables policy and the rollback runbook. Every value is a placeholder; nothing in the package provisions, downloads, applies the firewall or contacts a host by itself.</p>
 
-<p>On an operator-authorised Droplet, copy the directory and run the provisioning script as root:</p>
+<p>On an operator-authorised Droplet with Caddy, <code>nftables</code>, <code>curl</code> and <code>iproute2</code> installed, copy the directory and run the provisioning script as root:</p>
 
 <pre class="cmd">deploy/provision.sh \
   --domain comms.example.invalid \
@@ -187,7 +187,7 @@ postquay serve --config ./server.toml</pre>
   --binary /root/postquay \
   --yes</pre>
 
-<p>The script creates the unprivileged <code>postquay</code> user, <code>/var/lib/postquay</code> at mode 0700 and <code>/etc/postquay</code>, installs the operator-provided binary and rendered configuration, installs and reloads the unit, validates the Caddyfile, and runs the read-only server diagnostic as the service user. It enables <code>postquay.service</code> and Caddy only after those checks pass. It never fetches a binary, writes a secret or applies the firewall.</p>
+<p>The script creates the unprivileged <code>postquay</code> user, <code>/var/lib/postquay</code> at mode 0700 and <code>/etc/postquay</code>. It installs the operator-provided binary, configuration and unit, validates the Caddyfile, and runs the read-only server diagnostic as the service user. It starts or reloads Caddy after confirming that the Postquay service process answers on loopback. If readiness fails, inspect <code>journalctl -u postquay.service</code>.</p>
 
 <p>You can run it again, for example with a new binary. It then keeps <code>/etc/postquay/server.toml</code> with every setting in it, such as a legal hold, and stops if the address there is not the one of <code>--domain</code>. Only <code>--replace-config</code> writes that file again from the template.</p>
 
@@ -281,6 +281,7 @@ chown -R postquay:postquay /var/lib/postquay</pre>
 <p>The server schema is forward-only. A newer binary may migrate an older schema; an older binary refuses a newer schema. Never run a migration down in place. Follow <a href="../../deploy/rollback.md"><code>deploy/rollback.md</code></a>.</p>
 
 <pre class="cmd">postquay backup create --config /etc/postquay/server.toml --output /var/lib/postquay-backups
+systemctl stop caddy
 systemctl stop postquay.service
 journalctl -u postquay.service -n 50 --no-pager
 runuser -u postquay -- postquay serve --config /etc/postquay/server.toml --check-config
@@ -289,6 +290,7 @@ curl --fail --silent http://127.0.0.1:8787/livez
 curl --fail --silent http://127.0.0.1:8787/readyz</pre>
 
 <p>The backup and the configuration check run as the service user; the <code>systemctl</code> commands need root.</p>
+<p>During a restore, keep Caddy and any public proxy route stopped while the loopback backend starts and you reapply account, device and key revocations. Reopen public traffic after verifying synthetic access and checking the restored revocations.</p>
 
 <p>Before an upgrade, record the binary version, the server <code>user_version</code> and the last successful backup timestamp, and keep the previous binary and configuration outside the Droplet or in a versioned directory on it. To roll back, stop the unit, keep <code>/var/lib/postquay</code> untouched, restore the previous binary and configuration, and restore the pre-migration backup set if the schema changed. Never delete <code>server.lock</code>, the database, <code>files/</code>, <code>stage/</code> or <code>maintenance/</code>. A client update never upgrades a remote server.</p>
 </section>
@@ -1090,7 +1092,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
 
 <p>Linux x86-64 is passed by local tests. Linux arm64 and macOS are pending CI or cross-build evidence. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
 
-<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 35 and local journal 29) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
+<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 36 and local journal 29) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
 </section>
 
 <section id="revision-reviews">
@@ -1099,16 +1101,16 @@ journalctl -u caddy -n 50 --no-pager</pre>
 <pre class="cmd" tabindex="0" aria-label="Review request and pass commands">postquay agent review request --stdin --json &lt; review.json
 postquay agent review show --id REVIEW-ID --json</pre>
 <p>The target needs a repository label, full <code>base</code> and <code>head</code>, and a short <code>scope</code>. If the connection drops, retry with the same operation UUID and input. The assigned reviewer receives a normal inbox message with the review ID.</p>
-<p>When the target is unavailable, check that both commits exist in the approved checkout. Share commits through your team's usual Git workflow. A local working-tree target can include named untracked paths. A changed diff makes the captured target stale.</p>
+<p>When the target is unavailable, check that both commits exist in the approved checkout. Share commits through your team's usual Git workflow. A local working-tree target can include named untracked paths. A changed diff makes the captured target stale. Commit submodule changes first or request a separate review in the submodule checkout.</p>
 <h3>Record findings and verify a fix</h3>
-<p>Use the review ID and pass from the review view. For each write, keep a new operation UUID and the review ID, pass and action together in your input file. Findings name the issue and its location when applicable. A verdict names the full head and the reviewer's evidence.</p>
+<p>Use the review ID and pass from the review view. For each write, keep a new operation UUID and the review ID, pass number, <code>pass_id</code> from the selected review view and action together in your input file. Findings name the issue and its location when applicable. A verdict names the full head and the reviewer's evidence.</p>
 <pre class="cmd" tabindex="0" aria-label="Findings and re-review commands">postquay agent review finding --stdin --json &lt; finding.json
 postquay agent review verdict --stdin --json &lt; verdict.json
 postquay agent review rerequest --stdin --json &lt; fix.json
 postquay agent review assess --stdin --json &lt; assessment.json</pre>
 <p>After a fix, the requester selects the replacement target and opens the next pass. The reviewer verifies carried findings and records a verdict for that revision. If the earlier inbox conversation has closed or been retired, Postquay sends the reviewer a fresh notice for the same review. Open findings block a clean verdict. Check the full head in the selected pass before relying on its verdict. See the <a href="../agents.md#record-findings-and-verify-a-fix">input fields</a>.</p>
 <h3>Open the queue or export one pass</h3>
-<p>From the bound folder, open Reviews in the terminal. Use the arrow keys to choose a review and <span class="kbd">Enter</span> to inspect it. Press <span class="kbd">r</span> to refresh the current page, <span class="kbd">n</span> for the next page, or <span class="kbd">Home</span> for the first page. In a shared web channel, use Refresh reviews to see the current pass and full base and head. When the reviewer reports a block, the queue shows their reason.</p>
+<p>From the bound folder, open Reviews in the terminal. Use the arrow keys to choose a review and <span class="kbd">Enter</span> to inspect it. Press <span class="kbd">r</span> to refresh the current page, <span class="kbd">n</span> for the next page, or <span class="kbd">Home</span> for the first page. In a shared web channel, use Refresh reviews to see the current pass and full base and head. When the reviewer reports a block, the queue shows their reason. Use Next reviews to see older entries, and First reviews to return to the latest page.</p>
 <pre class="cmd" tabindex="0" aria-label="Review queue and evidence export">postquay tui reviews
 postquay agent review list --json
 postquay review export --id REVIEW-ID --pass 2 &gt; review-pass-2.md</pre>

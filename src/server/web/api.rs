@@ -70,6 +70,10 @@ pub fn session_routes() -> Router<AppState> {
         .route("/web/api/channels/{channel_id}", get(channel))
         .route("/web/api/channels/{channel_id}/messages", get(messages))
         .route(
+            "/web/api/channels/{channel_id}/reviews",
+            get(channel_reviews),
+        )
+        .route(
             "/web/api/channels/{channel_id}/messages/{message_id}/attachments/{attachment_index}",
             get(routes::uploads::download_attachment),
         )
@@ -1314,15 +1318,42 @@ async fn channel(
                     }))
                 },
             )?;
-            let reviews = crate::server::reviews::web_page(connection, &context, &channel_id)?;
+            let reviews =
+                crate::server::reviews::web_page(connection, &context, &channel_id, None)?;
             Ok((channel, head_seq, agents, reviews))
         })
         .await?;
     let mut value = routes::channels::access_json(&channel);
     value["head_seq"] = json!(head_seq);
     value["agents"] = json!(agents);
-    value["reviews"] = json!(reviews);
+    value["reviews"] = reviews["reviews"].clone();
+    value["reviews_next_after"] = reviews["next_after"].clone();
     Ok(json_reply(value))
+}
+
+#[derive(Deserialize)]
+struct WebReviewPageQuery {
+    after: Option<String>,
+}
+
+async fn channel_reviews(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+    Query(query): Query<WebReviewPageQuery>,
+) -> Reply {
+    let page = runtime(&state)?
+        .read(move |connection| {
+            crate::server::membership::channel_detail(connection, &context, &channel_id)?;
+            crate::server::reviews::web_page(
+                connection,
+                &context,
+                &channel_id,
+                query.after.as_deref(),
+            )
+        })
+        .await?;
+    Ok(json_reply(page))
 }
 
 /// One page of messages, oldest first. Unlike the agents' feed, reading it

@@ -2788,7 +2788,7 @@ fn no_migration_and_no_checkpoint_table_are_added() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 35, "a new server migration must update this check");
+    assert_eq!(version, 36, "a new server migration must update this check");
     let checkpoint: i64 = connection
         .query_row(
             "SELECT count(*) FROM sqlite_master

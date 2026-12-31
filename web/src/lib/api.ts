@@ -218,6 +218,7 @@ export interface ChannelDetail extends Channel {
   head_seq: number
   agents: { name: string; person: string; state: string }[]
   reviews?: ReviewQueueEntry[]
+  reviews_next_after?: string | null
 }
 
 export interface ReviewQueueEntry {

@@ -260,7 +260,7 @@ pub fn request(
             resolved.now
         ],
     )?;
-    let receipt = json!({"review_id":review,"pass":1,"operation_id":operation,"replayed":false});
+    let receipt = json!({"review_id":review,"pass":1,"pass_id":operation,"operation_id":operation,"replayed":false});
     let author = json!({"agent_id":actor.agent,"name":actor.label,"device_id":actor.device});
     db.execute(
         "INSERT INTO review_events
@@ -303,12 +303,12 @@ pub(crate) fn pass_header(
         .optional()?
         .ok_or(Error::Unavailable)?;
     let pass = pass.unwrap_or(active);
-    let (target, verdict, thread): (String, Option<String>, Option<String>) = db
+    let (target, verdict, thread, pass_id): (String, Option<String>, Option<String>, String) = db
         .query_row(
-            "SELECT target_json, verdict_json, thread_id FROM review_passes
+            "SELECT target_json, verdict_json, thread_id, request_operation_id FROM review_passes
              WHERE channel_id = ?1 AND review_id = ?2 AND pass = ?3",
             params![actor.channel, id, pass],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?
         .ok_or(Error::Unavailable)?;
@@ -316,7 +316,7 @@ pub(crate) fn pass_header(
     let verdict = verdict.as_deref().map(decode).transpose()?;
     Ok(json!({
         "review_id":id,"requester_id":requester,"reviewer_id":reviewer,"pass":pass,
-        "active_pass":active,"target":target,"verdict":verdict,"thread_id":thread,"task_id":task,
+        "pass_id":pass_id,"active_pass":active,"target":target,"verdict":verdict,"thread_id":thread,"task_id":task,
     }))
 }
 

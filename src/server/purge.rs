@@ -1214,6 +1214,37 @@ const INVENTORY_TABLES: &[InventoryPage] = &[
         col_b: "created_at",
         item_expr: "ticket_id",
     },
+    InventoryPage::TextKey {
+        kind: "review_thread",
+        table: "review_threads",
+        key_col: "review_id",
+        size_expr: "0",
+    },
+    InventoryPage::PairTextInt {
+        kind: "review_pass",
+        table: "review_passes",
+        col_a: "review_id",
+        col_b: "pass",
+        size_expr: "0",
+    },
+    InventoryPage::PairTextText {
+        kind: "review_finding",
+        table: "review_findings",
+        col_a: "review_id",
+        col_b: "finding_id",
+    },
+    InventoryPage::IntKey {
+        kind: "review_event",
+        table: "review_events",
+        key_col: "event_order",
+        item_expr: "CAST(event_order AS TEXT)",
+    },
+    InventoryPage::TextKey {
+        kind: "review_receipt",
+        table: "review_receipts",
+        key_col: "operation_id",
+        size_expr: "0",
+    },
 ];
 
 fn inventory_page_sql(page: InventoryPage) -> String {

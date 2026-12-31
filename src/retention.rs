@@ -272,11 +272,11 @@ pub fn evaluate(input: &RetentionInput) -> RetentionResult {
     for thread in &input.threads {
         let reason = if input.facts.legal_hold {
             Some("legal_hold")
-        } else if thread.messages.iter().any(|message| {
-            !message.time_confirmed
-                || message.seq > input.high_water_seq
-                || is_at_or_after_cutoff(&message.created_at, &input.cutoff)
-        }) {
+        } else if thread
+            .messages
+            .iter()
+            .any(|message| recent_message(message, input.high_water_seq, &input.cutoff))
+        {
             Some("recent_activity")
         } else if !standalone_informational(thread) {
             let ordered: Vec<ThreadMessage> = thread.messages.iter().map(thread_message).collect();
@@ -336,6 +336,12 @@ pub fn evaluate(input: &RetentionInput) -> RetentionResult {
         cutoff: input.cutoff.clone(),
         high_water_seq: input.high_water_seq,
     }
+}
+
+fn recent_message(message: &RetentionMessage, high_water_seq: i64, cutoff: &str) -> bool {
+    !message.time_confirmed
+        || message.seq > high_water_seq
+        || is_at_or_after_cutoff(&message.created_at, cutoff)
 }
 
 /// Parse a UTC RFC3339 timestamp with optional fractional seconds into
@@ -636,120 +642,94 @@ fn local_preview_inner(
         }
     }
 
-    // Read the published events once, in sequence order, rather than joining
-    // every message to the event payload. The event's created_at is the
-    // server-assigned commit time for a remote channel (S8-R5).
-    let mut published: HashMap<String, (i64, String)> = HashMap::new();
+    // Look up the earliest visible publication for each message with the
+    // message-event index. Keep message data only for threads that can pass
+    // the time barrier. A recent reply excludes its entire thread.
+    let mut threads = Vec::new();
+    let mut recent_threads = 0i64;
     {
         let mut statement = transaction
             .prepare(
-                "SELECT json_extract(payload, '$.message_id'), sequence, created_at
-                 FROM events
-                 WHERE channel_id = ?1 AND kind = 'message_published' AND sequence <= ?2
-                 ORDER BY sequence",
+                "SELECT m.thread_id, m.message_id, m.parent_id, m.sender_agent_id,
+                    m.kind, m.requires_response, m.created_at, m.actor_account_id,
+                    m.kind = 'status' AND m.subject = 'blocked', p.sequence, p.created_at
+             FROM messages m
+             LEFT JOIN events p ON p.channel_id = m.channel_id AND p.sequence = (
+               SELECT e.sequence FROM events e INDEXED BY events_by_message
+               WHERE e.channel_id = m.channel_id AND e.kind = 'message_published'
+                 AND json_extract(e.payload, '$.message_id') = +m.message_id AND e.sequence <= ?2
+               ORDER BY e.sequence LIMIT 1
+             )
+             WHERE m.channel_id = ?1 AND m.evicted_at IS NULL
+             ORDER BY m.thread_id, m.message_id",
             )
             .map_err(|_| journal_error())?;
-        let rows = statement
-            .query_map(params![channel_id, high_water_seq], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
+        let mut rows = statement
+            .query(params![channel_id, high_water_seq])
             .map_err(|_| journal_error())?;
-        for row in rows {
-            let (message_id, sequence, created_at) = row.map_err(|_| journal_error())?;
-            if let Some(message_id) = message_id {
-                published
-                    .entry(message_id)
-                    .or_insert((sequence, created_at));
-            }
-        }
-    }
-
-    let mut threads: BTreeMap<String, Vec<RetentionMessage>> = BTreeMap::new();
-    {
-        let mut statement = transaction
-            .prepare(
-                "SELECT message_id, thread_id, parent_id, sender_agent_id,
-                        kind, requires_response, created_at, actor_account_id,
-                        CASE WHEN kind = 'status' AND subject = 'blocked' THEN 1 ELSE 0 END
-                 FROM messages
-                 WHERE channel_id = ?1 AND evicted_at IS NULL
-                 ORDER BY thread_id, message_id",
-            )
-            .map_err(|_| journal_error())?;
-        let rows = statement
-            .query_map(params![channel_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, i64>(8)?,
-                ))
-            })
-            .map_err(|_| journal_error())?;
-        for row in rows {
-            let (
-                message_id,
-                thread_id,
-                parent_id,
-                sender_agent_id,
-                kind,
-                requires_response,
-                row_created_at,
-                account_id,
-                status_blocked,
-            ) = row.map_err(|_| journal_error())?;
-            // A remote channel's eligibility time is the ingested event's
-            // server time; a local-only channel's event time is its own commit
-            // time, and that scope is refused before this adapter runs. A
-            // message with no published event has no confirmed server time.
-            let (seq, created_at, time_confirmed) = match published.get(&message_id) {
-                Some((seq, event_created_at)) if local_channel == 0 => {
-                    (*seq, event_created_at.clone(), !event_created_at.is_empty())
-                }
-                Some((seq, _)) => (*seq, row_created_at, true),
-                None => (0, row_created_at, false),
-            };
-            threads
-                .entry(thread_id.clone())
-                .or_default()
-                .push(RetentionMessage {
-                    message_id,
-                    thread_id,
-                    parent_id,
-                    sender_agent_id,
-                    kind,
-                    status_blocked: status_blocked != 0,
-                    requires_response: requires_response != 0,
-                    created_at,
-                    seq,
-                    account_id,
-                    time_confirmed,
+        let mut current: Option<RetentionThread> = None;
+        let mut recent = false;
+        let mut finish = |mut thread: RetentionThread, recent| {
+            if recent {
+                recent_threads += 1;
+            } else {
+                thread.messages.sort_by(|left, right| {
+                    left.seq
+                        .cmp(&right.seq)
+                        .then_with(|| left.message_id.cmp(&right.message_id))
                 });
+                threads.push(thread);
+            }
+        };
+        while let Some(row) = rows.next().map_err(|_| journal_error())? {
+            let thread_id: String = row.get(0).map_err(|_| journal_error())?;
+            if current
+                .as_ref()
+                .is_some_and(|thread| thread.thread_id != thread_id)
+            {
+                finish(current.take().expect("finished thread"), recent);
+                recent = false;
+            }
+            let thread = current.get_or_insert_with(|| RetentionThread {
+                thread_id: thread_id.clone(),
+                messages: Vec::new(),
+            });
+            if recent {
+                continue;
+            }
+            let seq: Option<i64> = row.get(9).map_err(|_| journal_error())?;
+            let event_time: Option<String> = row.get(10).map_err(|_| journal_error())?;
+            let (created_at, time_confirmed) = if local_channel == 0 && seq.is_some() {
+                let time = event_time.unwrap_or_default();
+                let confirmed = !time.is_empty();
+                (time, confirmed)
+            } else {
+                (row.get(6).map_err(|_| journal_error())?, seq.is_some())
+            };
+            let message = RetentionMessage {
+                thread_id,
+                message_id: row.get(1).map_err(|_| journal_error())?,
+                parent_id: row.get(2).map_err(|_| journal_error())?,
+                sender_agent_id: row.get(3).map_err(|_| journal_error())?,
+                kind: row.get(4).map_err(|_| journal_error())?,
+                requires_response: row.get(5).map_err(|_| journal_error())?,
+                account_id: row.get(7).map_err(|_| journal_error())?,
+                status_blocked: row.get(8).map_err(|_| journal_error())?,
+                created_at,
+                seq: seq.unwrap_or_default(),
+                time_confirmed,
+            };
+            recent = recent_message(&message, high_water_seq, cutoff);
+            if recent {
+                thread.messages.clear();
+            } else {
+                thread.messages.push(message);
+            }
+        }
+        if let Some(thread) = current {
+            finish(thread, recent);
         }
     }
-    let threads: Vec<RetentionThread> = threads
-        .into_iter()
-        .map(|(thread_id, mut messages)| {
-            messages.sort_by(|left, right| {
-                left.seq
-                    .cmp(&right.seq)
-                    .then_with(|| left.message_id.cmp(&right.message_id))
-            });
-            RetentionThread {
-                thread_id,
-                messages,
-            }
-        })
-        .collect();
 
     let thread_of_message: HashMap<String, String> = threads
         .iter()
@@ -914,11 +894,11 @@ fn local_preview_inner(
     {
         let mut statement = transaction
             .prepare(
-                "SELECT message_id, COALESCE(cache_path, spool_id), size_bytes,
-                        verification_state, spool_id, origin, cache_path
-                 FROM message_attachments
-                 WHERE channel_id = ?1
-                   AND (cache_path IS NOT NULL OR spool_id IS NOT NULL)",
+                "SELECT m.thread_id, COALESCE(a.cache_path, a.spool_id), a.size_bytes,
+                        a.verification_state, a.spool_id, a.origin, a.cache_path
+                 FROM message_attachments a JOIN messages m USING (channel_id, message_id)
+                 WHERE a.channel_id = ?1 AND m.evicted_at IS NULL
+                   AND (a.cache_path IS NOT NULL OR a.spool_id IS NOT NULL)",
             )
             .map_err(|_| journal_error())?;
         let rows = statement
@@ -935,11 +915,8 @@ fn local_preview_inner(
             })
             .map_err(|_| journal_error())?;
         for row in rows {
-            let (message_id, key, size_bytes, verification_state, spool_id, origin, cache_path) =
+            let (thread_id, key, size_bytes, verification_state, spool_id, origin, cache_path) =
                 row.map_err(|_| journal_error())?;
-            let Some(thread_id) = thread_of_message.get(&message_id) else {
-                continue;
-            };
             if attachments_only {
                 if origin != "remote"
                     || cache_path.is_none()
@@ -955,7 +932,7 @@ fn local_preview_inner(
             attachments.push(RetentionAttachment {
                 key,
                 size_bytes: size_bytes.max(0) as u64,
-                thread_id: thread_id.clone(),
+                thread_id,
             });
         }
     }
@@ -969,6 +946,13 @@ fn local_preview_inner(
         facts,
         attachments,
     });
+    if let Some((_, count)) = result
+        .reasons
+        .iter_mut()
+        .find(|(reason, _)| *reason == "recent_activity")
+    {
+        *count += recent_threads;
+    }
     if attachments_only {
         result
             .eligible_threads
@@ -2649,6 +2633,49 @@ mod tests {
         connection
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
             .unwrap();
+
+        let newer = uuid::Uuid::new_v4().to_string();
+        let later = "2031-01-01T00:00:00Z";
+        connection
+            .execute(
+                "INSERT INTO events (channel_id, sequence, event_id, kind, actor_agent_id,
+                generation, created_at, payload)
+             VALUES (?1, 4, ?2, 'message_published', ?3, 1, ?4, ?5)",
+                params![
+                    channel_id,
+                    uuid::Uuid::new_v4().to_string(),
+                    agent_a,
+                    later,
+                    serde_json::json!({"message_id": newer}).to_string()
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages (channel_id, message_id, thread_id, sender_agent_id,
+                kind, body, created_at)
+             VALUES (?1, ?2, ?2, ?3, 'status', 'synthetic recent status', ?4)",
+                params![channel_id, newer, agent_a, later],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message_attachments (channel_id, message_id, attachment_index, origin,
+                 name, size_bytes, sha256, blob_id, cache_path, verification_state, created_at)
+             SELECT channel_id, ?3, attachment_index, origin, name, size_bytes, sha256, blob_id,
+                    cache_path, verification_state, ?4
+             FROM message_attachments WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, question, newer, later],
+            )
+            .unwrap();
+        let mixed = local_preview(connection, channel_id, "2030-01-01T00:00:00Z", false).unwrap();
+        assert_eq!(reason(&mixed, "recent_activity"), 1);
+        assert_eq!(mixed.eligible_threads, [question]);
+        assert_eq!(
+            mixed.counts.attachments, 0,
+            "recent history also uses the cache file"
+        );
+        assert_eq!(mixed.counts.bytes, 0);
 
         // A queued reply protects its parent thread even though its own message
         // is not committed locally.

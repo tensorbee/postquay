@@ -1493,8 +1493,21 @@ fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
     .expect("row count");
     assert_eq!(count, 1);
     let mutation = |computer: &Computer, verb: &str, review: &str, pass: i64, action: Value| {
+        let view = computer.agent(
+            &[
+                "review",
+                "show",
+                "--id",
+                review,
+                "--pass",
+                &pass.to_string(),
+            ],
+            "",
+        );
+        assert!(view["pass_id"].is_string());
         let input = json!({
-            "operation_id":Uuid::new_v4().to_string(), "review_id":review, "pass":pass, "action":action,
+            "operation_id":Uuid::new_v4().to_string(), "review_id":review, "pass":pass,
+            "pass_id":view["pass_id"], "action":action,
         });
         computer.agent(&["review", verb, "--stdin"], &input.to_string())
     };
@@ -1645,7 +1658,7 @@ fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
         "operation_id":Uuid::new_v4().to_string(),"parent_id":answer["message_id"],"body":"Closing the conversation.",
     }).to_string());
     let again = json!({
-        "operation_id":Uuid::new_v4().to_string(),"review_id":id,"pass":2,"action":{"target":target(&verdicts[1])},
+        "operation_id":Uuid::new_v4().to_string(),"review_id":id,"pass":2,"pass_id":active["pass_id"],"action":{"target":target(&verdicts[1])},
     }).to_string();
     let third = owner.agent(&["review", "rerequest", "--stdin"], &again);
     assert_eq!(third["pass"], 3);

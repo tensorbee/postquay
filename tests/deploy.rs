@@ -212,18 +212,28 @@ fn the_provision_script_is_explicit_and_never_provisions_from_the_network() {
     assert!(PROVISION.contains("install -d -m 0700 -o postquay -g postquay /var/lib/postquay"));
     assert!(PROVISION.contains("--check-config"));
     assert!(
-        PROVISION.contains("systemctl enable --now postquay.service"),
+        PROVISION.contains("systemctl enable postquay.service"),
         "the script must enable the unit"
     );
     let check_at = PROVISION
         .find("runuser -u postquay -- \"$candidate\" serve --config")
         .expect("the script must run the diagnostic as the service user");
     let enable_at = PROVISION
-        .find("systemctl enable --now postquay.service")
+        .find("systemctl enable postquay.service")
         .expect("the script must enable the unit");
     assert!(
         check_at < enable_at,
         "--check-config must run before the unit is enabled"
+    );
+    let ready_at = PROVISION
+        .find("\nwait_for_postquay\n")
+        .expect("wait for ready");
+    let public_at = PROVISION
+        .find("systemctl enable --now caddy")
+        .expect("start the public proxy");
+    assert!(
+        ready_at < public_at,
+        "verify the ready backend before starting the proxy"
     );
     let replaced_at = PROVISION
         .find("mv -f \"$candidate\" \"$installed\"")
@@ -235,6 +245,12 @@ fn the_provision_script_is_explicit_and_never_provisions_from_the_network() {
         check_at < replaced_at && unit_at < replaced_at,
         "a refused candidate must leave the program in use alone"
     );
+    let readiness = "curl --noproxy '*' --fail --silent --max-time 2 http://127.0.0.1:8787/readyz";
+    assert!(PROVISION.contains(readiness), "check readiness on loopback");
+    let non_readiness = PROVISION.replace(readiness, "").replace(
+        "command -v curl >/dev/null 2>&1 || die \"curl is required\"",
+        "",
+    );
     for forbidden in [
         "api.digitalocean.com",
         "curl ",
@@ -245,7 +261,7 @@ fn the_provision_script_is_explicit_and_never_provisions_from_the_network() {
         "PRIVATE KEY",
     ] {
         assert!(
-            !PROVISION.contains(forbidden),
+            !non_readiness.contains(forbidden),
             "the provisioning script must not contain {forbidden}"
         );
     }
@@ -372,6 +388,7 @@ fn the_rollback_runbook_keeps_the_data_and_never_downgrades_the_schema() {
     let rollback = normalised(ROLLBACK);
     for step in [
         "systemctl stop postquay.service",
+        "systemctl stop caddy",
         "/var/lib/postquay",
         "server.sqlite3",
         "--check-config",

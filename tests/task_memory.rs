@@ -926,9 +926,27 @@ fn review_requests_pin_targets_and_replay_one_notice() {
             payload.to_string().as_bytes(),
         )
     };
-    let payload = |review_id: &str, pass, action: Value| {
+    let payload = |review_id: &str, pass: i64, action: Value| {
+        let view = ok(agent::session_run_in(
+            &home,
+            &reviewer_root,
+            &second,
+            &[
+                "agent",
+                "review",
+                "show",
+                "--id",
+                review_id,
+                "--pass",
+                &pass.to_string(),
+                "--json",
+            ],
+        ));
+        let expected = &view["pass_id"];
+        assert!(expected.is_string());
         json!({
-            "operation_id":Uuid::new_v4().to_string(), "review_id":review_id, "pass":pass, "action":action,
+            "operation_id":Uuid::new_v4().to_string(), "review_id":review_id, "pass":pass,
+            "pass_id":expected,"action":action,
         })
     };
 
@@ -954,6 +972,12 @@ fn review_requests_pin_targets_and_replay_one_notice() {
         json!({
             "summary":"Verify the new message is meaningful.","path":"change.txt","line":1,"side":"head",
         }),
+    );
+    let mut stale = finding.clone();
+    stale["pass_id"] = json!(Uuid::new_v4().to_string());
+    error(
+        write(&reviewer_root, &second, "finding", &stale),
+        "stale_revision",
     );
     let first_finding = ok(write(&reviewer_root, &second, "finding", &finding));
     let repeated = ok(write(&reviewer_root, &second, "finding", &finding));

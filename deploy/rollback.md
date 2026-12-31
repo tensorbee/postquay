@@ -23,9 +23,13 @@ so an older binary refuses a newer schema; never downgrade the schema in place.
 
 ## Rollback sequence
 
-1. Stop the unit and confirm it exited after draining:
+1. Close public ingress before changing the backend. Stop Caddy with
+   `systemctl stop caddy` and check from a normal client network that the public
+   address no longer serves Postquay. Keep Caddy stopped during the recovery.
+   If you use another proxy or a load balancer, disable the Postquay route there
+   as well. Then stop the unit and confirm it exited after draining:
    `systemctl stop postquay.service`
-   `systemctl is-active --quiet postquay.service || true`
+   `systemctl is-active postquay.service` should report `inactive`.
    `journalctl -u postquay.service -n 50 --no-pager`
 2. Keep `/var/lib/postquay` untouched. Do not delete `server.lock`, the
    database, `files/`, `stage/` or `maintenance/`.
@@ -63,15 +67,23 @@ so an older binary refuses a newer schema; never downgrade the schema in place.
    Script keys go on working. Messages that were not sent yet are set aside on
    each computer; its user sends or discards them with `postquay queue`. Tell
    people before you start the server.
-5. Start the unit:
+5. Start the unit on its loopback listener with public ingress still closed:
    `systemctl start postquay.service`
-6. Validate the restored state:
+6. Validate the restored state from the recovery host:
    `runuser -u postquay -- /usr/local/bin/postquay serve --config /etc/postquay/server.toml --check-config`
    `curl --fail --silent http://127.0.0.1:8787/livez`
    `curl --fail --silent http://127.0.0.1:8787/readyz`
-   Then verify a synthetic sign-in, a channel read and a synthetic message from
-   a workstation. Do not claim the rollback complete until all three succeed.
-7. Record the rollback reason, the restored schema version, the restored
+   Review the restored accounts, devices and script keys against your change
+   records and reapply every intervening removal and revocation while ingress
+   remains closed. Use the local server administration commands for those
+   changes. Use a restricted administration connection to check a synthetic
+   sign-in, channel read and message. Check any revoked access that was
+   restored before reopening traffic.
+7. Start Caddy with `systemctl start caddy` and re-enable the Postquay route
+   if an external proxy or load balancer was fenced. Check readiness through
+   the public hostname from an authorised workstation. If it fails, close
+   ingress again and investigate.
+8. Record the rollback reason, the restored schema version, the restored
    binary version and the data gap (messages accepted after the backup
    watermark) in the as-built and the operator log.
 
@@ -86,9 +98,10 @@ or empty `data_dir`. Then run
 as root, then `chown -R postquay:postquay` on the `data_dir`. People, computers,
 keys, passwords and passkeys return as they were when the backup was made: list
 those removed since then and remove them again before you let anybody else reach
-the server. Every computer used after the backup has to be connected again, and
-work that was not sent yet waits in `postquay queue`, as in step 4 of the
-rollback. Start the unit, run `--check-config`, verify `/livez` and
+the server. Keep the replacement host's public routes closed as described in
+steps 1 and 5–7. Every computer used after the backup has to be connected again,
+and work that was not sent yet waits in `postquay queue`. Start the unit on
+loopback, run `--check-config`, verify `/livez` and
 `/readyz`, then a synthetic sign-in, the message and attachment digests, the
 refused revoked device and disabled membership, and `recovery_ms` from the
 restore output. Run `deploy/pilot-check.sh --restore-host` and record the

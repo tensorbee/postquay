@@ -1702,6 +1702,43 @@ fn review_queue_is_visible_to_the_participants_and_respects_a_withdrawn_browser(
     let hidden = observer.get(&path);
     assert_eq!(hidden.status, 200, "{}", hidden.body);
     assert_eq!(hidden.body["reviews"], json!([]));
+    let mut expected =
+        std::collections::BTreeSet::from([review["review_id"].as_str().unwrap().to_owned()]);
+    for _ in 0..17 {
+        let (status, review) = post(
+            server.address,
+            &format!("/v1/channels/{id}/reviews"),
+            &json!({
+                "session_id":session["session_id"],"generation":1,
+                "review":{"operation_id":uuid::Uuid::new_v4().to_string(),"reviewer":"reviewer",
+                          "target":{"repository":"synthetic","base":"a".repeat(40),"head":head,"scope":"Private review scope"}}
+            }),
+            Some(&author),
+        );
+        assert_eq!(status, 200, "{review}");
+        expected.insert(review["review_id"].as_str().unwrap().to_owned());
+    }
+    let first = reviewer.get(&path);
+    let reviews = first.body["reviews"].as_array().unwrap();
+    assert_eq!(reviews.len(), 16);
+    let after = first.body["reviews_next_after"]
+        .as_str()
+        .expect("next page");
+    let next_path = format!("{path}/reviews?after={after}");
+    let next = reviewer.get(&next_path);
+    assert_eq!(next.status, 200);
+    assert!(next.body["next_after"].is_null());
+    let remaining = next.body["reviews"].as_array().unwrap();
+    assert_eq!(remaining.len(), 2);
+    let shown = reviews
+        .iter()
+        .chain(remaining)
+        .map(|row| row["review_id"].as_str().unwrap().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(shown, expected);
+    assert_eq!(observer.get(&next_path).body["reviews"], json!([]));
+
     operator(server.address, &["remove", "maya"]);
     assert_eq!(reviewer.get(&path).status, 401);
+    assert_eq!(reviewer.get(&next_path).status, 401);
 }

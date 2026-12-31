@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::time::SystemTime;
 use uuid::Uuid;
 
-pub const CAPABILITY: &str = "revision_reviews_v1";
+pub const CAPABILITY: &str = "revision_reviews_v2";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -398,25 +398,37 @@ pub(crate) fn web_page(
     db: &Connection,
     context: &AuthContext,
     channel: &str,
-) -> Result<Vec<Value>, AuthError> {
+    after: Option<&str>,
+) -> Result<Value, AuthError> {
+    let cursor = after
+        .map(|value| {
+            let (time, id) = value.split_once('~').ok_or(AuthError::InvalidPayload)?;
+            if time.len() > 40 || crate::release::parse_rfc3339(time).is_none() {
+                return Err(AuthError::InvalidPayload);
+            }
+            Ok((time, shared_tasks::uuid(id)?))
+        })
+        .transpose()?;
+    let (time, id) = cursor.unzip();
     let mut stmt = db.prepare(
         "SELECT t.review_id, p.pass, p.target_json, p.verdict_json, p.thread_id,
             (SELECT json_extract(e.event_json, '$.reason') FROM review_events e
               WHERE e.channel_id = t.channel_id AND e.review_id = t.review_id
                 AND e.pass = p.pass AND e.event_kind = 'target_blocked'
-              ORDER BY e.event_order DESC LIMIT 1)
+              ORDER BY e.event_order DESC LIMIT 1), t.updated_at
          FROM review_threads t JOIN review_passes p USING (channel_id, review_id)
          WHERE t.channel_id = ?1 AND p.pass = t.active_pass
+           AND (?3 IS NULL OR t.updated_at < ?3 OR (t.updated_at = ?3 AND t.review_id > ?4))
            AND EXISTS (
                SELECT 1 FROM channel_memberships m JOIN channel_agents a USING (channel_id, agent_id)
                WHERE m.channel_id = t.channel_id AND m.account_id = ?2 AND a.account_id = m.account_id
                 AND m.state = 'active' AND a.state = 'active' AND m.visible_from_seq <= t.visibility_seq
                 AND m.agent_id IN (t.requester_id, t.reviewer_id)
            )
-         ORDER BY t.updated_at DESC, t.review_id LIMIT 16",
+         ORDER BY t.updated_at DESC, t.review_id LIMIT 17",
     ).map_err(store)?;
     let rows = stmt
-        .query_map(params![channel, context.account_id], |row| {
+        .query_map(params![channel, context.account_id, time, id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
@@ -424,26 +436,35 @@ pub(crate) fn web_page(
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
             ))
         })
         .map_err(store)?;
-    rows.map(|row| {
-        let (id, pass, target, verdict, thread, blocked_reason) = row.map_err(store)?;
+    let mut reviews = Vec::new();
+    let mut last = None;
+    let mut next_after = None;
+    for row in rows {
+        let (id, pass, target, verdict, thread, blocked_reason, updated_at) = row.map_err(store)?;
+        if reviews.len() == 16 {
+            next_after = last;
+            break;
+        }
+        last = Some(format!("{updated_at}~{id}"));
         let target: Value = serde_json::from_str(&target).map_err(|_| AuthError::Internal)?;
         let verdict: Option<Value> = verdict
             .as_deref()
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| AuthError::Internal)?;
-        Ok(json!({
+        reviews.push(json!({
             "review_id":id,"pass":pass,"thread_id":thread,
             "repository":target["revision"]["repository"],
             "base":target["revision"]["base"],"head":target["revision"]["head"],
             "status":review::queue::status(pass, verdict.as_ref(), blocked_reason.is_some() && verdict.is_none()),
             "blocked_reason":blocked_reason.filter(|_| verdict.is_none()),
-        }))
-    })
-    .collect()
+        }));
+    }
+    Ok(json!({"reviews": reviews, "next_after": next_after}))
 }
 
 pub fn list(

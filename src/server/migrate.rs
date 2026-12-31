@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 35;
+pub const SCHEMA_VERSION: i64 = 36;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -64,6 +64,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (33, include_str!("schema/033_task_updates.sql")),
     (34, include_str!("schema/034_shared_task_retention.sql")),
     (35, include_str!("schema/035_revision_reviews.sql")),
+    (36, include_str!("schema/036_review_purge_inventory.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -893,6 +894,9 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             }
         }
     }
+    if version >= 36 && !object_exists(connection, "index", "review_events_by_channel_order")? {
+        missing.push("index review_events_by_channel_order".to_owned());
+    }
     if version >= 35 {
         for &(table, columns) in crate::review::SCHEMA_COLUMNS {
             if !object_exists(connection, "table", table)? {
@@ -1010,6 +1014,54 @@ mod tests {
         run(&mut connection).expect("first");
         run(&mut connection).expect("second");
         assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn review_inventory_migration_preserves_previous_purge_records() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for &(version, sql) in MIGRATIONS.iter().take_while(|(version, _)| *version < 36) {
+            apply_one(&mut connection, version, sql).unwrap();
+        }
+        let account = Uuid::new_v4().to_string();
+        let org = Uuid::new_v4().to_string();
+        let channel = Uuid::new_v4().to_string();
+        let job = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+            VALUES (?1, 'synthetic', 'synthetic', 'time', 'time')",
+                [&account],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at)
+            VALUES (?1, 'synthetic', 'time')",
+                [&org],
+            )
+            .unwrap();
+        connection.execute("INSERT INTO purge_jobs
+            (job_id, channel_id, org_id, actor_account_id, generation, phase, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, 1, 'inventory', 'time', 'time')",
+            rusqlite::params![job, channel, org, account]).unwrap();
+        connection.execute("INSERT INTO purge_inventory (job_id, channel_id, item_kind, item_id, size_bytes, recorded_at)
+            VALUES (?1, ?2, 'file', 'original', 12, 'time')", rusqlite::params![job, channel]).unwrap();
+        assert_eq!(run(&mut connection).unwrap(), 36);
+        let original: i64 = connection
+            .query_row(
+                "SELECT size_bytes FROM purge_inventory WHERE job_id = ?1 AND item_id = 'original'",
+                [&job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(original, 12);
+        connection
+            .execute(
+                "INSERT INTO purge_inventory (job_id, channel_id, item_kind, item_id, recorded_at)
+            VALUES (?1, ?2, 'review_event', 'opaque', 'time')",
+                rusqlite::params![job, channel],
+            )
+            .unwrap();
     }
 
     #[test]

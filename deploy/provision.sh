@@ -130,6 +130,8 @@ esac
 [ -x "$BINARY" ] || die "--binary is not executable: $BINARY"
 
 command -v systemctl >/dev/null 2>&1 || die "systemctl is required"
+command -v curl >/dev/null 2>&1 || die "curl is required"
+command -v ss >/dev/null 2>&1 || die "ss is required; install iproute2 first"
 command -v runuser >/dev/null 2>&1 || die "runuser is required"
 command -v caddy >/dev/null 2>&1 || die "caddy is required; install it from the operator's package source first"
 command -v useradd >/dev/null 2>&1 || die "useradd is required"
@@ -267,11 +269,31 @@ chmod 0644 /etc/postquay/firewall.nft
 install -m 0644 -o root -g root "$SCRIPT_DIR/postquay.service" "$unit_path"
 systemctl daemon-reload
 
-# Only after every check passes.
-systemctl enable --now postquay.service
-systemctl enable --now caddy
-# Running this again must also use the new program and settings.
+# Verify the backend before enabling or reloading the public proxy. A ready
+# answer from a different listener on this port does not verify the unit.
+wait_for_postquay() {
+	local deadline=$((SECONDS + 45))
+	local main_pid _state _receive _send address _peer owners
+	while [ "$SECONDS" -lt "$deadline" ]; do
+		main_pid="$(systemctl show --property=MainPID --value postquay.service)"
+		if [[ "$main_pid" =~ ^[1-9][0-9]*$ ]]; then
+			while read -r _state _receive _send address _peer owners; do
+				if [[ "$address" == "127.0.0.1:8787" && "$owners" == *"pid=$main_pid,"* ]] &&
+					curl --noproxy '*' --fail --silent --max-time 2 http://127.0.0.1:8787/readyz >/dev/null &&
+					[ "$(systemctl show --property=MainPID --value postquay.service)" = "$main_pid" ]; then
+					return 0
+				fi
+			done < <(ss -H -ltnp 'sport = :8787')
+		fi
+		sleep 1
+	done
+	die "Postquay did not become ready. Inspect journalctl -u postquay.service."
+}
+
+systemctl enable postquay.service
 systemctl restart postquay.service
+wait_for_postquay
+systemctl enable --now caddy
 systemctl reload-or-restart caddy
 
 if [ "$keep_config" -eq 1 ]; then

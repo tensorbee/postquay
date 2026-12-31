@@ -81,6 +81,23 @@ impl Target {
         {
             return None;
         }
+        // The superproject's patch can represent many different submodule
+        // edits as the same "-dirty" marker. Committed gitlinks are exact;
+        // require uncommitted submodule work to be reviewed in its own checkout.
+        let status = crate::task_checkout::run_git(
+            &root,
+            &[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--untracked-files=no",
+                "--ignore-submodules=none",
+            ],
+            DIFF_LIMIT,
+        )?;
+        if has_dirty_submodule(&status) {
+            return None;
+        }
         let mut digest = Sha256::new();
         let mut remaining = DIFF_LIMIT;
         let mut include = |content: &[u8]| {
@@ -95,11 +112,21 @@ impl Target {
                 "--binary",
                 "--no-ext-diff",
                 "--no-textconv",
+                "--ignore-submodules=none",
+                "--submodule=short",
                 "--cached",
                 "HEAD",
                 "--",
             ][..],
-            &["diff", "--binary", "--no-ext-diff", "--no-textconv", "--"][..],
+            &[
+                "diff",
+                "--binary",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "--submodule=short",
+                "--",
+            ][..],
         ] {
             let diff = crate::task_checkout::run_git(&root, args, DIFF_LIMIT)?;
             include(&diff)?;
@@ -132,5 +159,47 @@ impl Target {
             include(&bytes)?;
         }
         Some(format!("{:x}", digest.finalize()))
+    }
+}
+
+// Porcelain v2 reports a four-character submodule state: S followed by
+// commit, modified worktree, and untracked indicators. A rename/copy has a
+// second NUL-delimited path that is not itself a status record.
+fn has_dirty_submodule(status: &[u8]) -> bool {
+    let mut entries = status.split(|byte| *byte == 0);
+    while let Some(entry) = entries.next() {
+        if matches!(entry.first(), Some(b'1' | b'2' | b'u'))
+            && entry
+                .split(|byte| *byte == b' ')
+                .nth(2)
+                .is_some_and(|field| matches!(field, [b'S', _, b'M', _] | [b'S', _, _, b'U']))
+        {
+            return true;
+        }
+        if entry.starts_with(b"2 ") {
+            entries.next();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submodule_status_keeps_commits_and_refuses_ambiguous_dirty_contents() {
+        assert!(!has_dirty_submodule(
+            b"1 M. SC.. 160000 160000 160000 old new submodule\0"
+        ));
+        assert!(has_dirty_submodule(
+            b"1 .M S.M. 160000 160000 160000 same same submodule\0"
+        ));
+        assert!(has_dirty_submodule(
+            b"1 .M S..U 160000 160000 160000 same same submodule\0"
+        ));
+        assert!(!has_dirty_submodule(
+            b"2 R. N... a b c old new R100 file\0              1 .M S.M. non-record path\0"
+        ));
     }
 }

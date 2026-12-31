@@ -192,7 +192,9 @@ class DeployPackageTests(unittest.TestCase):
         order = [
             provision.index('runuser -u postquay -- "$candidate" serve --config'),
             provision.index('mv -f "$candidate" "$installed"'),
-            provision.index("systemctl enable --now postquay.service"),
+            provision.index("systemctl enable postquay.service"),
+            provision.index("\nwait_for_postquay\n"),
+            provision.index("systemctl enable --now caddy"),
         ]
         self.assertEqual(order, sorted(order))
         self.assertNotIn("systemctl enable --now postquay.service", pilot)
@@ -217,6 +219,35 @@ class DeployPackageTests(unittest.TestCase):
                 continue
             if "dport 8787" in stripped:
                 self.assertIn("saddr", stripped, stripped)
+
+    def test_provision_readiness_is_owned_by_the_expected_unit(self):
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash is unavailable")
+        source = (DEPLOY / "provision.sh").read_text(encoding="utf-8")
+        start = source.index("wait_for_postquay()")
+        end = source.index("\n\nsystemctl enable postquay.service", start)
+        shim = r"""
+systemctl() { printf '%s\n' 42; }
+ss() {
+    printf 'LISTEN 0 128 127.0.0.1:8787 0.0.0.0:* users:(("postquay",pid=%s,fd=5))\n' "$owner"
+}
+curl() { return 0; }
+sleep() { SECONDS=$((SECONDS + 45)); }
+die() { printf '%s\n' "$*" >&2; exit 1; }
+owner=$1
+"""
+        for owner, expected in (("42", 0), ("87", 1)):
+            result = subprocess.run(
+                [bash, "-s", "--", owner],
+                input=shim + source[start:end] + "\nwait_for_postquay\n",
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, expected, result.stderr)
+            if expected:
+                self.assertIn("journalctl -u postquay.service", result.stderr)
 
 
 if __name__ == "__main__":

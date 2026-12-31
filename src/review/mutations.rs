@@ -12,6 +12,7 @@ pub struct Mutation {
     pub operation_id: String,
     pub review_id: String,
     pub pass: i64,
+    pub pass_id: String,
     pub action: Action,
 }
 
@@ -119,12 +120,18 @@ pub fn mutate(
         return Ok(receipt);
     }
     let view = super::pass_header(db, actor, id, Some(input.pass))?;
+    // A restore can reuse a display pass number. The request identifier
+    // persists with the exact immutable target the caller inspected.
+    let pass_id = uuid(&input.pass_id)?.to_string();
+    if view["pass_id"] != pass_id {
+        return Err(Error::StalePass);
+    }
     let is_reviewer = view["reviewer_id"].as_str() == Some(actor.agent);
     let is_requester = view["requester_id"].as_str() == Some(actor.agent);
     let is_current = view["active_pass"] == input.pass;
     let scope = params![actor.channel, review_id, input.pass];
     let mut receipt = json!({
-        "review_id":review_id, "pass": input.pass, "operation_id":operation, "replayed":false,
+        "review_id":review_id, "pass": input.pass, "pass_id":pass_id, "operation_id":operation, "replayed":false,
     });
     let mut event_pass = input.pass;
     let mut event_payload = serde_json::to_value(&input.action).map_err(|_| Error::Store)?;
@@ -301,6 +308,7 @@ pub fn mutate(
             )?;
             receipt["pass"] = json!(event_pass);
             receipt["notice_id"] = json!(Uuid::new_v4().to_string());
+            receipt["pass_id"] = json!(operation);
             "rerequest"
         }
     };

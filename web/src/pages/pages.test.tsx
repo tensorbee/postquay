@@ -363,6 +363,33 @@ test('refreshing the review queue updates the pass in the same row', async () =>
   expect(screen.getByText('The base commit is unavailable.')).toBeTruthy()
 })
 
+test('the shared review queue can open older pages and return to the first', async () => {
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  const review = {
+    review_id: 'first', repository: 'Latest repository', pass: 1,
+    base: 'a'.repeat(40), head: 'b'.repeat(40), status: 'review_requested',
+  }
+  answers['GET /channels/c1'] = () => ({
+    ...channel, head_seq: 0, agents: [], reviews: [review], reviews_next_after: 'older',
+  })
+  answers['GET /channels/c1/reviews'] = () => ({
+    reviews: [{ ...review, review_id: 'older', repository: 'Older repository' }],
+    next_after: null,
+  })
+  answers['GET /channels/c1/messages'] = () => ({
+    messages: [], next_after_seq: 0, visible_from_seq: 1,
+    head_seq: 0, retention_revision: 0, has_more: false,
+  })
+  render(<Channels channelId="c1" />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Next reviews' }))
+  await screen.findByText('Older repository')
+  expect(screen.queryByRole('button', { name: 'Next reviews' })).toBeNull()
+  expect(asked).toContain('GET /channels/c1/reviews?after=older')
+  fireEvent.click(screen.getByRole('button', { name: 'First reviews' }))
+  await screen.findByText('Latest repository')
+  expect(screen.queryByText('Older repository')).toBeNull()
+})
+
 test('a message keeps the name its agent had when it wrote', async () => {
   answers['GET /channels'] = () => ({ channels: [channel] })
   answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 1, agents: [] })

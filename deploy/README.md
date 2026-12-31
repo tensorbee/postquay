@@ -60,7 +60,8 @@ the sprint review, not a defect):
   templates use placeholders.
 - The operator-provided `postquay` binary, built for Linux from the reviewed
   commit.
-- Caddy installed from the operator's package source, plus `nftables`.
+- Caddy installed from the operator's package source, plus `nftables`,
+  `curl` and `iproute2` for the loopback readiness check.
 - A key-based SSH administration path and console recovery available before the
   firewall is applied.
 
@@ -81,9 +82,10 @@ The script creates the `postquay` user, `/var/lib/postquay` (0700) and
 `/etc/postquay`, installs the binary and rendered configuration, installs and
 reloads the unit, runs `caddy validate`, and runs
 `postquay serve --config /etc/postquay/server.toml --check-config` as the
-service user. It enables `postquay.service` and `caddy` only after those checks
-pass. It never fetches a binary, never writes a secret and never applies the
-firewall.
+service user. After those checks pass, it enables and restarts
+`postquay.service`. It starts or reloads Caddy after verifying that the
+Postquay service process answers on loopback. The operator applies the firewall
+separately and supplies the binary and credentials.
 
 You can run it again, for example with a new binary or another `--admin-cidr`.
 Before you run it with a new binary, follow [Before an upgrade](rollback.md#before-an-upgrade).

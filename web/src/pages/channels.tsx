@@ -21,6 +21,7 @@ import {
   type ChannelDetail,
   type Message,
   type MessagePage,
+  type ReviewQueueEntry,
 } from '@/lib/api'
 import { useLive } from '@/lib/live'
 import { useTitle } from '@/lib/router'
@@ -286,6 +287,12 @@ const reviewStatus = {
   clean: 'Clean',
 }
 
+type ReviewPage = {
+  reviews: ReviewQueueEntry[]
+  next_after: string | null
+  cursor: string
+}
+
 function ChannelView({
   channelId,
   channels,
@@ -298,6 +305,40 @@ function ChannelView({
   onListChanged: () => void
 }) {
   const detail = useData<ChannelDetail>(`/channels/${channelId}`)
+  const [reviewPage, setReviewPage] = useState<ReviewPage>()
+  const [reviewWaiting, setReviewWaiting] = useState(false)
+  const [reviewError, setReviewError] = useState<string>()
+  const reviewRequest = useRef(0)
+  const reviewRows = reviewPage?.reviews ?? detail.data?.reviews ?? []
+  const nextReviews = reviewPage ? reviewPage.next_after : detail.data?.reviews_next_after
+  async function loadReviewPage(cursor: string) {
+    const request = ++reviewRequest.current
+    setReviewWaiting(true)
+    setReviewError(undefined)
+    try {
+      const page = await api<Omit<ReviewPage, 'cursor'>>('GET',
+        `/channels/${channelId}/reviews?after=${encodeURIComponent(cursor)}`)
+      if (request === reviewRequest.current) setReviewPage({ ...page, cursor })
+    } catch (error) {
+      if (request !== reviewRequest.current) return
+      if (isWithdrawn(error)) {
+        setReviewPage(undefined)
+        void detail.reload()
+      } else {
+        setReviewError(messageOf(error))
+      }
+    } finally {
+      if (request === reviewRequest.current) setReviewWaiting(false)
+    }
+  }
+  function firstReviews() {
+    ++reviewRequest.current
+    setReviewPage(undefined)
+    setReviewError(undefined)
+    setReviewWaiting(false)
+    void detail.reload()
+  }
+
   const { messages, error, ready, follow, earlier, busy, hasEarlier } = useMessages(detail.data)
   const threads = useMemo(() => groupThreads(messages), [messages])
   const [chosen, setChosen] = useState<string>()
@@ -354,7 +395,8 @@ function ChannelView({
   // it, so a burst of hints does not start one for each.
   const catchUp = useRef(async () => {})
   catchUp.current = async () => {
-    await Promise.all([follow(), detail.reload()])
+    await Promise.all([follow(), detail.reload(),
+      reviewPage ? loadReviewPage(reviewPage.cursor) : undefined])
   }
   const [hinted] = useState(() => coalesced(() => catchUp.current()))
   const live = useLive((changed) => {
@@ -425,20 +467,20 @@ function ChannelView({
           reading && 'hidden',
         )}
       >
-        {detail.data?.reviews?.length ? (
+        {detail.data && (reviewRows.length || reviewPage) ? (
           <section aria-labelledby="channel-reviews" className="border-b border-line px-5 py-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 id="channel-reviews" className="font-semibold">Reviews</h2>
               <button
                 type="button"
                 className="rounded px-2 py-1 text-sm underline underline-offset-2 hover:bg-line"
-                onClick={() => void detail.reload()}
+                onClick={() => reviewPage ? void loadReviewPage(reviewPage.cursor) : firstReviews()}
               >
                 Refresh reviews
               </button>
             </div>
             <ul aria-live="polite" className="mt-2 grid gap-2 text-sm">
-              {detail.data.reviews.map((review) => (
+              {reviewRows.map((review) => (
                 <li key={review.review_id} className="grid gap-1 py-1">
                   <span className="font-medium">{reviewStatus[review.status]} · Pass {review.pass}</span>
                   <span className="break-words text-quiet">{stripBidi(review.repository)}</span>
@@ -454,6 +496,15 @@ function ChannelView({
                 </li>
               ))}
             </ul>
+            {reviewError && <Problem>{reviewError}</Problem>}
+            {(reviewPage || nextReviews) && (
+              <nav className="mt-2 flex flex-wrap gap-3 text-sm" aria-label="Review pages">
+                {reviewPage && <Button size="small" onClick={firstReviews}>First reviews</Button>}
+                {nextReviews && <Button size="small" disabled={reviewWaiting}
+                  onClick={() => void loadReviewPage(nextReviews)}>Next reviews</Button>}
+              </nav>
+            )}
+
           </section>
         ) : null}
         {threads.length === 0 && detail.data && !error && !detail.error ? (
