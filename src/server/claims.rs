@@ -3746,7 +3746,7 @@ mod tests {
     fn cycle56_claims_and_effects_queries_use_schema31_partial_indexes() {
         let mut connection = Connection::open_in_memory().expect("in-memory db");
         let version = crate::server::migrate::run(&mut connection).expect("migrate");
-        assert_eq!(version, 31);
+        assert_eq!(version, crate::server::migrate::SCHEMA_VERSION);
 
         let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
             let mut stmt = connection

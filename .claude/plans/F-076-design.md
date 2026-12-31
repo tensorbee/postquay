@@ -6,7 +6,13 @@ Apply revision-bound cleanup previews and existing deletion evidence to shared m
 
 ## Design
 
-Follow [Shared memory](../../docs/hld/18-task-memory-and-reviews.md#shared-memory). Inspect local and server retention, backups, task UI and docs/guide on the integration base before implementation.
+Follow [Shared memory](../../docs/hld/18-task-memory-and-reviews.md#shared-memory). Extend the operator preview and retention path to pin the affected task revision, pending and active state, and audience. Device eviction removes only an already recoverable copy. Authoritative remote retirement keeps the minimal content-free ordering, attribution and replay records and prevents the retired payload from being read or resurrected.
+
+Use the independent deletion information in the server backup and restore path before any reads or replay. Exercise stale backup recovery and keep devices whose cleanup has not been confirmed identified by their last receipt. Update both HTML guides for shared recovery, held updates and deletion limits. Keep actual destructive tests inside a disposable loopback server.
+
+Give shared tasks a reversible archive state and a separate retirement record. Archiving freezes shared writes and shows the task as read-only. Retirement needs an archived task, a matching generation and task state, a current preview and an authorised operator. Recheck channel status and its legal hold at commit. Give the confirmation an exact task label and scope. Protect pinned or unsettled local work during eviction. Keep a recoverable source available before evicting a cache.
+
+Use the channel administrator and authenticated device for remote lifecycle mutations. The server writer applies a retirement and scrubs task content in one transaction. Preserve task and order identifiers, deletion time and receipt identity for replay. Store the deletion record independently of the task rows so a restore can apply it even when the task did not yet exist in the older snapshot. Keep the history boundary for reads and deletion notices. Clear task bodies and stop queued writes when a device observes retirement. Record only a device's confirmed cleanup, with older or offline devices shown as unconfirmed.
 
 ## Tests
 

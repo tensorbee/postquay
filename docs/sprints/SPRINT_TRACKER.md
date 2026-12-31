@@ -77,3 +77,6 @@ Generated from done stories and completion records.
 | F-071 | Resume and parallel worktree progress | S13 | M | not measured | 2026-12-30 |
 | F-072 | Incremental capture and Claude Code–Codex recovery | S13 | L | not measured | 2026-12-30 |
 | F-073 | Local controls, private preferences and recovery runbook | S13 | M | not measured | 2026-12-31 |
+| F-074 | Authorised task publication and remote event storage | S14 | L | not measured | 2026-12-31 |
+| F-075 | Offline replay, sync state and concurrent edits | S14 | L | not measured | 2026-12-31 |
+| F-076 | Retention, deletion and backup for shared memory | S14 | L | not measured | 2026-12-31 |

@@ -160,6 +160,11 @@ pub enum WorkerRequest {
     PublishMessage {
         request: PublishRequest,
     },
+    TaskMemory {
+        channel_id: String,
+        agent_id: String,
+        action: TaskMemoryAction,
+    },
     /// Reconcile queued and uncertain rows against the server receipt, replaying
     /// only consented rows that the server reports as never committed.
     QueueReconcile {
@@ -485,6 +490,33 @@ pub struct AttachmentRef {
     pub sha256: String,
 }
 
+pub enum TaskMemoryAction {
+    Publish(Value),
+    Update { task_id: String, body: Value },
+    Manage { task_id: String, body: Value },
+    Read { task_id: Option<String>, after: i64 },
+}
+
+impl std::fmt::Debug for TaskMemoryAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Publish(_) => "Publish",
+            Self::Update { .. } => "Update",
+            Self::Manage { .. } => "Manage",
+            Self::Read { .. } => "Read",
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct TaskMemoryResponse(pub Value);
+
+impl std::fmt::Debug for TaskMemoryResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TaskMemoryResponse")
+    }
+}
+
 /// The exact validated body of one remote send, staged by the service thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishRequest {
@@ -674,6 +706,7 @@ pub enum WorkerOutcome {
     DevicePatched(Value),
     SessionActive,
     SessionEnded,
+    TaskMemory(TaskMemoryResponse),
     MessagePublished {
         message_id: String,
         seq: i64,
@@ -2107,6 +2140,132 @@ fn run_job(
                     last_sync: Some(now_text()),
                 },
                 Err(failure) => failure.into_report(),
+            }
+        }
+        WorkerRequest::TaskMemory {
+            channel_id,
+            agent_id,
+            action,
+        } => {
+            let result = (|| {
+                let capabilities = remote_body(cache, identity, store, remote, |token| {
+                    remote.task_memory_capabilities(&identity.origin, token)
+                })?;
+                if !capabilities["capabilities"]
+                    .as_array()
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item == crate::server::shared_tasks::CAPABILITY)
+                    })
+                {
+                    return Err(WorkerFailure::Remote("unsupported".into()));
+                }
+                let updates_supported = capabilities["capabilities"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item == "task_memory_updates_v1"));
+                let session_id = ensure_session(
+                    cache,
+                    sessions,
+                    identity,
+                    store,
+                    remote,
+                    &channel_id,
+                    &agent_id,
+                )?;
+                if uuid::Uuid::parse_str(&channel_id).is_err()
+                    || uuid::Uuid::parse_str(&session_id).is_err()
+                {
+                    return Err(WorkerFailure::InvalidResponse);
+                }
+                match action {
+                    TaskMemoryAction::Publish(mut body) => {
+                        body["session_id"] = serde_json::json!(session_id);
+                        remote_body(cache, identity, store, remote, |token| {
+                            remote.publish_shared_task(&identity.origin, token, &channel_id, &body)
+                        })
+                    }
+                    TaskMemoryAction::Update { task_id, mut body } => {
+                        if !updates_supported {
+                            return Err(WorkerFailure::Remote("unsupported".into()));
+                        }
+                        if uuid::Uuid::parse_str(&task_id).is_err() {
+                            return Err(WorkerFailure::InvalidResponse);
+                        }
+                        body["session_id"] = serde_json::json!(session_id);
+                        let response = call_with_token(cache, identity, store, remote, |token| {
+                            remote.update_shared_task(
+                                &identity.origin,
+                                token,
+                                &channel_id,
+                                &task_id,
+                                &body,
+                            )
+                        })?;
+                        if (200..300).contains(&response.status)
+                            || (response.status == 409
+                                && response.body["outcome"] == "stale_revision")
+                        {
+                            Ok(response.body)
+                        } else if crate::client::http::from_a_proxy(response.status) {
+                            Err(WorkerFailure::Unavailable)
+                        } else {
+                            Err(remote_failure(&response))
+                        }
+                    }
+                    TaskMemoryAction::Manage { task_id, mut body } => {
+                        if !capabilities["capabilities"]
+                            .as_array()
+                            .is_some_and(|items| {
+                                items.iter().any(|item| item == "task_memory_retention_v1")
+                            })
+                        {
+                            return Err(WorkerFailure::Remote("unsupported".into()));
+                        }
+                        if uuid::Uuid::parse_str(&task_id).is_err() {
+                            return Err(WorkerFailure::InvalidResponse);
+                        }
+                        body["session_id"] = serde_json::json!(session_id);
+                        remote_body(cache, identity, store, remote, |token| {
+                            remote.manage_shared_task(
+                                &identity.origin,
+                                token,
+                                &channel_id,
+                                &task_id,
+                                &body,
+                            )
+                        })
+                    }
+                    TaskMemoryAction::Read { task_id, after } => {
+                        if task_id
+                            .as_ref()
+                            .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
+                        {
+                            return Err(WorkerFailure::InvalidResponse);
+                        }
+                        remote_body(cache, identity, store, remote, |token| {
+                            remote.fetch_shared_tasks(
+                                &identity.origin,
+                                token,
+                                &channel_id,
+                                &session_id,
+                                crate::client::http::TaskFeedQuery {
+                                    task_id: task_id.as_deref(),
+                                    after,
+                                    include_conflicts: updates_supported,
+                                },
+                            )
+                        })
+                    }
+                }
+            })();
+            match result {
+                Ok(value) => WorkerReport {
+                    outcome: WorkerOutcome::TaskMemory(TaskMemoryResponse(value)),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
             }
         }
         WorkerRequest::QueueReconcile { entries } => {

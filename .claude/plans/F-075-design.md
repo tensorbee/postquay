@@ -6,7 +6,9 @@ Make the write and queue intent atomic and expose clear sync, conflict and hold 
 
 ## Design
 
-Follow [Shared memory](../../docs/hld/18-task-memory-and-reviews.md#shared-memory). Inspect local outbox, sync workers, task event feed and TUI status on the integration base before implementation.
+Follow [Shared memory](../../docs/hld/18-task-memory-and-reviews.md#shared-memory). Use durable local queue intent only for explicitly project-scoped updates on a confirmed share. Write the task event and queue row in one journal transaction. Assign the stable operation before sending and authenticate again with the profile's current worker session. Hold stale generation, revoked membership, retired tasks and server regression. Preserve exact payload and operation on uncertain responses and settle with the original server receipt. Render Local only, Saved here · pending sync, Synced and Held with a reason.
+
+Keep a cursor and scoped cache for approved remote task memory so a receiving device can resume while the origin is offline. Track its last confirmed sync, visibility fence and last available revision. Remote accepted order is canonical. Concurrent updates append. Brief updates compare the expected revision, keep the stale proposal and require explicit selection to reconcile. Test retries and recovery through the task view and CLI on the actual two-home fixture.
 
 ## Tests
 

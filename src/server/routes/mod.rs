@@ -11,5 +11,6 @@ pub mod messages;
 pub mod org;
 pub mod retention;
 pub mod sessions;
+pub mod shared_tasks;
 pub mod transitions;
 pub mod uploads;

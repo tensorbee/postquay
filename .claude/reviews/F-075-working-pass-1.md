@@ -1,0 +1,9 @@
+# F-075 working review, pass 1
+
+Reviewed the integrated S14 working diff from `c37f242`. Local schema 27 stores the precise scoped update and replay status in a single transaction. Server schema 33 orders progress from both devices, accepts brief edits against the expected revision, and keeps a stale edit and its repeatable receipt. The updated feed returns the latest visible brief and preserved proposals. The compatibility feed continues to exclude rejected proposals. The local cache tracks the actor and history scope, and shared reads report the last confirmed time and check whether a supplied Git commit is available in the current checkout.
+
+The Linux two-home loopback test passed. One device saved a decision and progress, and the other read only server-confirmed updates while the origin was offline. The test killed the origin after the server committed its queued update and before the response arrived. Reconnection settled the original operation with one server event. The test subsequently restored an older SQLite snapshot, re-authorised the original profile after its saved sign-in expired, and verified that the server rejected the lost history anchor. The queued update stayed held with `server_regression`.
+
+The server integration test verified concurrent progress, the identical conflict receipt, explicit reconciliation against the new brief revision, and refusal of replay across archived, generation-advanced and revoked fixtures. The journal, local task memory, server messages and onboarding targets passed before the final scenario was extended. The changed server and onboarding acceptance cases passed again after the extension. The all-target Clippy check passed and both HTML guides passed offline keyboard and axe checks at widths of 390 and 1,280 pixels. The sprint gate still has to verify the integrated retention changes.
+
+Verdict: clean

@@ -93,6 +93,10 @@ pub enum Handler {
     RenameAgent,
     AssignAgent,
     PublishMessage,
+    PublishSharedTask,
+    ReadSharedTasks,
+    AppendSharedTask,
+    ManageSharedTask,
     MessageReceipt,
     CreateUpload,
     UploadChunk,
@@ -361,6 +365,30 @@ pub const ROUTES: &[RouteSpec] = &[
         path: "/v1/channels/{channel_id}/messages",
         auth: AuthClass::Tenant,
         handler: Handler::PublishMessage,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/task-memory",
+        auth: AuthClass::Tenant,
+        handler: Handler::PublishSharedTask,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/task-memory",
+        auth: AuthClass::Tenant,
+        handler: Handler::ReadSharedTasks,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/task-memory/{task_id}/updates",
+        auth: AuthClass::Tenant,
+        handler: Handler::AppendSharedTask,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/task-memory/{task_id}/lifecycle",
+        auth: AuthClass::Tenant,
+        handler: Handler::ManageSharedTask,
     },
     RouteSpec {
         method: Method::POST,
@@ -739,6 +767,10 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::RenameAgent) => post(routes::sessions::rename_agent),
         (Method::POST, Handler::AssignAgent) => post(routes::sessions::assign_agent),
         (Method::POST, Handler::PublishMessage) => post(routes::messages::publish),
+        (Method::POST, Handler::PublishSharedTask) => post(routes::shared_tasks::publish),
+        (Method::GET, Handler::ReadSharedTasks) => get(routes::shared_tasks::page),
+        (Method::POST, Handler::AppendSharedTask) => post(routes::shared_tasks::append),
+        (Method::POST, Handler::ManageSharedTask) => post(routes::shared_tasks::manage),
         (Method::GET, Handler::MessageReceipt) => get(routes::messages::receipt),
         (Method::POST, Handler::ClaimMessage) => post(routes::claims::claim),
         (Method::POST, Handler::RenewLease) => post(routes::claims::renew),
@@ -1433,7 +1465,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 72);
+        assert_eq!(ROUTES.len(), 76);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -1465,6 +1497,9 @@ mod tests {
                 | "/v1/channels/{channel_id}/agents/{agent_id}/rename"
                 | "/v1/channels/{channel_id}/agents/{agent_id}/assign"
                 | "/v1/channels/{channel_id}/messages"
+                | "/v1/channels/{channel_id}/task-memory"
+                | "/v1/channels/{channel_id}/task-memory/{task_id}/updates"
+                | "/v1/channels/{channel_id}/task-memory/{task_id}/lifecycle"
                 | "/v1/channels/{channel_id}/messages/{message_id}/claim"
                 | "/v1/channels/{channel_id}/leases/{lease_id}/renew"
                 | "/v1/channels/{channel_id}/leases/{lease_id}/release"

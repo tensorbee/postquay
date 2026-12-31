@@ -145,6 +145,13 @@ fn preview(db: &Connection, channel: &str, task: &str) -> Result<RemovalPreview,
     let Some(result) = result else {
         return Err(unavailable(db, channel, task)?);
     };
+    if crate::task_publication::state(db, channel, task)?.is_some() {
+        return Err(ErrorBody::new(
+            "pending_work",
+            false,
+            "Use shared task controls for a task that was shared.",
+        ));
+    }
     if !result.archived {
         return Err(ErrorBody::new(
             "task_active",

@@ -461,7 +461,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
             .expect("manifest");
     assert_eq!(manifest["format_version"].as_i64(), Some(1));
     assert_eq!(manifest["complete"].as_bool(), Some(true));
-    assert_eq!(manifest["schema_version"].as_i64(), Some(31));
+    assert_eq!(manifest["schema_version"].as_i64(), Some(34));
     assert_eq!(manifest["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(manifest["encryption"].as_str(), Some("none"));
     assert_eq!(manifest["deletions_available"].as_bool(), Some(true));
@@ -563,7 +563,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
         String::from_utf8_lossy(&restored.stdout)
     );
     let report = restored_report(&restored);
-    assert_eq!(report["schema_version"].as_i64(), Some(31));
+    assert_eq!(report["schema_version"].as_i64(), Some(34));
     assert_eq!(report["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(report["revocations"].as_u64(), Some(2));
     assert_eq!(report["deletions"].as_u64(), Some(0));
@@ -779,7 +779,12 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
         let connection = support::server::open_db(&database);
         connection
             .execute_batch(
-                "DROP INDEX channel_agent_names_by_agent;
+                "DROP TABLE shared_task_cleanup_receipts;
+                 DROP TABLE shared_task_retirements;
+                 DROP TABLE shared_task_receipts;
+                 DROP TABLE shared_task_events;
+                 DROP TABLE shared_tasks;
+                 DROP INDEX channel_agent_names_by_agent;
                  DROP INDEX channel_memberships_active_by_account;
                  DROP INDEX agent_sessions_open_by_account;
                  DROP INDEX agent_sessions_open_by_device;
@@ -910,7 +915,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
     let restored_database = restored_data.join("server.sqlite3");
     assert_eq!(
         row_count(&restored_database, "PRAGMA user_version"),
-        31,
+        34,
         "serve migrates the restored set forward"
     );
     assert_eq!(
@@ -1153,7 +1158,7 @@ fi
     );
     assert_eq!(
         restored_report(&restored)["schema_version"].as_i64(),
-        Some(31)
+        Some(34)
     );
     let restored_server = TestServer::start(&restored_config, _replacement_dir);
     wait_until_ready(restored_server.address);
@@ -1174,6 +1179,21 @@ fi
 #[test]
 fn restore_applies_a_deletion_record_before_serving() {
     let pilot = pilot();
+    let task = uuid::Uuid::new_v4().to_string();
+    let task_path = format!("/v1/channels/{}/task-memory", pilot.channel_id);
+    let share = json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(), "session_id": pilot.session_id,
+        "generation": 1, "task_id": task,
+        "records": [{"source_event_id": uuid::Uuid::new_v4().to_string(),
+                     "kind": "brief", "title": "Purge fixture", "text": "Synthetic task content"}],
+    });
+    let (status, body) = post(
+        pilot.server.address,
+        &task_path,
+        &share,
+        Some(&pilot.admin_token),
+    );
+    assert_eq!(status, 200, "{body}");
     let output_dir = private_tempdir();
     let set = created_set(&backup_create(&pilot.config, output_dir.path(), &[]));
 
@@ -1234,6 +1254,24 @@ fn restore_applies_a_deletion_record_before_serving() {
         )
         .expect("message rows");
     assert_eq!(message_rows, 0);
+    let task_rows: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM shared_task_events WHERE task_id = ?1",
+            [&task],
+            |row| row.get(0),
+        )
+        .expect("shared task rows");
+    assert_eq!(task_rows, 0);
+    assert_eq!(
+        post(
+            restored_server.address,
+            &task_path,
+            &share,
+            Some(&pilot.admin_token)
+        )
+        .0,
+        404
+    );
     let tombstones: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM channel_tombstones WHERE channel_id = ?1",
@@ -1387,4 +1425,111 @@ fn restore_requires_an_independent_deletion_log_or_an_explicit_override() {
     assert!(!both_data.exists());
 
     let _ = delete(pilot.server.address, "/v1/session", Some(&pilot.session_id));
+}
+
+#[test]
+fn restored_shared_task_retirement_blocks_old_content_and_replay() {
+    let pilot = pilot();
+    let task = uuid::Uuid::new_v4().to_string();
+    let event = uuid::Uuid::new_v4().to_string();
+    let endpoint = format!("/v1/channels/{}/task-memory", pilot.channel_id);
+    let published = json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "session_id": pilot.session_id,
+        "generation": 1,
+        "task_id": task,
+        "records": [{"source_event_id": event, "kind": "brief",
+                     "title": "Private synthetic test brief", "text": "Content removed in the test"}],
+    });
+    let token = Some(pilot.admin_token.as_str());
+    let (status, original) = post(pilot.server.address, &endpoint, &published, token);
+    assert_eq!(status, 200, "{original}");
+    let output_dir = private_tempdir();
+    let set = created_set(&backup_create(&pilot.config, output_dir.path(), &[]));
+    let lifecycle = format!("{endpoint}/{task}/lifecycle");
+    let manage = |action: &str, preview: Option<&str>, confirm: Option<&str>| {
+        post(
+            pilot.server.address,
+            &lifecycle,
+            &json!({
+                "action": action, "session_id": pilot.session_id, "preview": preview, "confirm": confirm,
+            }),
+            token,
+        )
+    };
+    let (_, active) = manage("preview", None, None);
+    assert_eq!(active["phase"], "active_task", "{active}");
+    assert_eq!(manage("archive", None, None).1["archived"], true);
+    let (status, first_preview) = manage("preview", None, None);
+    assert_eq!(status, 200, "{first_preview}");
+    assert_eq!(manage("reopen", None, None).0, 200);
+    assert_eq!(manage("archive", None, None).0, 200);
+    let (_, stale) = manage("retire", first_preview["preview"].as_str(), Some("RETIRE"));
+    assert_eq!(stale["error"]["code"], "stale_preview");
+    let (_, current) = manage("preview", None, None);
+    let (status, retired) = manage("retire", current["preview"].as_str(), Some("RETIRE"));
+    assert_eq!(status, 200, "{retired}");
+    assert_eq!(retired["retired"], true);
+    assert!(retired["devices"][0]["confirmed_at"].is_null());
+
+    let log_dir = private_tempdir();
+    let independent = log_dir.path().join("deletions.jsonl");
+    assert!(
+        backup_deletions(&pilot.config, &independent)
+            .status
+            .success()
+    );
+    let log = std::fs::read_to_string(&independent).expect("deletion log");
+    assert!(log.contains("task_retired"));
+    assert!(log.contains(&task));
+    assert!(!log.contains("Content removed in the test"));
+    let (replacement, config, data) = replacement_host();
+    let restored = backup_restore(
+        &config,
+        &set,
+        &[
+            "--deletions",
+            independent.to_str().expect("deletion log path"),
+        ],
+    );
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stdout)
+    );
+    let server = TestServer::start(&config, replacement);
+    wait_until_ready(server.address);
+    let db = support::server::open_db(data.join("server.sqlite3"));
+    let agent: String = db
+        .query_row(
+            "SELECT agent_id FROM agent_sessions WHERE session_id = ?1",
+            [&pilot.session_id],
+            |row| row.get(0),
+        )
+        .expect("original session agent");
+    let new_session = create_session(&server, &pilot.admin_token, &pilot.channel_id, &agent);
+    let session = new_session["session_id"]
+        .as_str()
+        .expect("restored session");
+    let (status, view) = get(
+        server.address,
+        &format!("{endpoint}?task_id={task}&session_id={session}&include_conflicts=true"),
+        token,
+    );
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["task_id"], task);
+    assert_eq!(view["events"], json!([]));
+    assert_eq!(view["retired_at"], retired["retired_at"]);
+    let mut replay = published;
+    replay["session_id"] = json!(session);
+    let (_, refused) = post(server.address, &endpoint, &replay, token);
+    assert_eq!(refused["error"]["code"], "content_unavailable");
+    let payload: String = db
+        .query_row(
+            "SELECT record_json FROM shared_task_events WHERE task_id = ?1",
+            [&task],
+            |row| row.get(0),
+        )
+        .expect("retired record envelope");
+    assert_eq!(payload, "{}");
 }

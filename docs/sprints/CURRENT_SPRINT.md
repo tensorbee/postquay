@@ -1,14 +1,14 @@
-# Current Sprint, S13
+# Current Sprint, S14
 
-Branch: `sprint/s13`
+Branch: `sprint/s14`
 
-## S13, Local task memory and recovery
+## S14, Opt-in cross-machine task memory
 
-Milestone: Resume after an abrupt restart
+Milestone: Resume while the origin device is offline
 
-Goal: Resume a task with another bound local agent without server setup.
+Goal: Share task memory explicitly and retrieve an authorised, confirmed version on another device.
 
-Exit: In a disposable checkout, record a brief and decision, edit a file and kill the agent and daemon. Resume in another authorised harness, recover the saved context, find the edit through Git and identify the outstanding check. Verify the local setup and recovery HTML examples.
+Exit: Use two disposable homes and a loopback server. Resume a synced decision with the origin offline. Save an update on the offline origin, reconnect and verify ordered replay and deduplication. Verify the sharing, sync and recovery HTML examples.
 
 Design: [docs/hld/18-task-memory-and-reviews.md](../hld/18-task-memory-and-reviews.md)
 
@@ -16,10 +16,9 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-070 | [plan](../../.claude/plans/F-070-design.md) | Durable local task journal | M | done | - | F-015, F-049 |
-| F-071 | [plan](../../.claude/plans/F-071-design.md) | Resume and parallel worktree progress | M | done | - | F-070 |
-| F-072 | [plan](../../.claude/plans/F-072-design.md) | Incremental capture and Claude Code–Codex recovery | L | done | - | F-071, F-050 |
-| F-073 | [plan](../../.claude/plans/F-073-design.md) | Local controls, private preferences and recovery runbook | M | done | - | F-071, F-072 |
+| F-074 | [plan](../../.claude/plans/F-074-design.md) | Authorised task publication and remote event storage | L | done | - | F-070, F-073, F-066 |
+| F-075 | [plan](../../.claude/plans/F-075-design.md) | Offline replay, sync state and concurrent edits | L | done | - | F-074, F-071 |
+| F-076 | [plan](../../.claude/plans/F-076-design.md) | Retention, deletion and backup for shared memory | L | done | - | F-074, F-075, F-047 |
 
 Ready to start: none
 

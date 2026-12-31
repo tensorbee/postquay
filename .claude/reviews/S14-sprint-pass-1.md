@@ -1,0 +1,15 @@
+# S14 sprint review, pass 1
+
+Reviewed the integrated shared task memory changes at `86a9afb` against tag `s13`. The milestone was resuming a shared task while the origin computer was unavailable.
+
+- F-074 (`c37f242`) adds explicit sharing from the keyboard task panel and an authenticated, separate task feed. A two-home fixture verified one stable task ID and attributed versions, restricted history, and exclusion of an unselected draft and preference. An earlier client exchanged ordinary messages with the new client after a task share.
+- F-075 (`0c6cc2c`) adds durable queued updates, ordered replay and brief conflict handling. The server comparison preserves both brief proposals and an explicit edit reconciles them. Archive, generation changes and revocation refused stale replay.
+- F-076 (`9c06292`) adds versioned previews, device eviction, authoritative retirement and the independent deletion log. When an archived task was evicted, the device read it again from the server. A changed lifecycle revision invalidated the old preview. A disposable restore redacted shared records before startup and replay could not publish them again. A channel purge also removed its task content.
+
+In the exit demonstration, two disposable homes shared a decision through one loopback server. The origin saved more progress while offline. The second home read the last accepted decision and identified the recorded Git commit as unavailable. The origin's daemon was killed after the server accepted the queued update and before the response arrived. The second device read the accepted update with the origin unavailable. Reconnection replayed the original operation and settled a single ordered event. The fixture then restored an older server database and re-authorised the same profile. The outstanding update stayed held because the server lacked its last confirmed event. Both devices subsequently acknowledged an explicitly retired task.
+
+Both guide sections passed offline keyboard navigation and axe checks at 390 and 1,280 pixels. The 64 × 20 terminal walkthrough covered selected sharing, cancellation, device eviction and online reread, and retirement preview and confirmation. The release fixture fix at `86a9afb` keeps the future-schema refusal test ahead of the current journal version.
+
+The integrated Linux x86-64 gate passed all 1,751 unit tests and all 77 integration targets across the full run and the rerun of the corrected release target. One redundant parallel run also timed out once during an existing daemon startup check. The same test passed alone and in the preceding run against the identical unit binary. The final `python3 scripts/verify.py` check confirmed those results, reran all 14 release and six guide tests, and passed formatting, Clippy, workflow, build, diff and all 91 web tests with generated build parity. Python reported four skips for missing ShellCheck and Caddy. The server upgrades through schemas 32–34 and the local journal through 26–28. Native macOS and Windows, production channels and off-host recovery were outside the disposable Linux run.
+
+Verdict: clean

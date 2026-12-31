@@ -11,6 +11,12 @@ use uuid::Uuid;
 enum View {
     Tasks,
     Task,
+    Share(crate::task_share_tui::SharePanel),
+    Sync {
+        tasks: Vec<Value>,
+        selected: usize,
+    },
+    Cleanup(crate::task_cleanup_tui::CleanupPanel),
     Preferences(crate::preferences_tui::Preferences),
     Remove {
         preview: Value,
@@ -158,6 +164,7 @@ impl Panel {
                 KeyCode::Enter => self.open_selected(),
                 KeyCode::Char('r') => self.refresh(),
                 KeyCode::Char('p') => self.open_preferences(),
+                KeyCode::Char('h') => self.open_sync(),
                 KeyCode::PageDown if self.next_after.is_some() => {
                     self.after = self.next_after.clone();
                     self.refresh();
@@ -183,12 +190,48 @@ impl Panel {
                     self.refresh();
                 }
                 KeyCode::Char('a') => self.change_archive(),
+                KeyCode::Char('s')
+                    if self.detail["archived"] != true && self.detail["publication"].is_null() =>
+                {
+                    self.view = View::Share(crate::task_share_tui::SharePanel::open(
+                        &self.binding,
+                        &self.detail,
+                    ));
+                }
                 KeyCode::Char('d') if self.detail["archived"] == true => self.preview_removal(),
                 KeyCode::Char('p') => self.open_preferences(),
                 KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
                 KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
                 _ => {}
             },
+            View::Sync { tasks, selected } => match key.code {
+                KeyCode::Char('r') => self.open_sync(),
+                KeyCode::Esc => {
+                    self.view = View::Tasks;
+                    self.refresh();
+                }
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => *selected = (*selected + 1).min(tasks.len().saturating_sub(1)),
+                KeyCode::Enter => {
+                    if let Some(task) = tasks.get(*selected) {
+                        self.view = View::Cleanup(crate::task_cleanup_tui::CleanupPanel::open(
+                            &self.binding,
+                            task,
+                        ));
+                    }
+                }
+                _ => {}
+            },
+            View::Cleanup(panel) => {
+                if !panel.key(key) {
+                    self.open_sync();
+                }
+            }
+            View::Share(panel) => {
+                if !panel.key(key) {
+                    self.open_selected();
+                }
+            }
             View::Preferences(panel) => {
                 if !panel.key(key) {
                     if self.binding.is_empty() {
@@ -270,6 +313,16 @@ impl Panel {
             },
         }
         true
+    }
+
+    fn open_sync(&mut self) {
+        if let Some(status) = self.request("task_operator_shared_status", json!({})) {
+            self.view = View::Sync {
+                tasks: status["tasks"].as_array().cloned().unwrap_or_default(),
+                selected: 0,
+            };
+            self.scroll = 0;
+        }
     }
 
     fn open_preferences(&mut self) {
@@ -363,7 +416,7 @@ impl Panel {
                 (
                     body,
                     "↑/↓ Choose  Enter Resume  n New  p Preferences
-PgUp/PgDn Pages  r Refresh  Esc Exit",
+h Shared status  PgUp/PgDn Pages  r Refresh  Esc Exit",
                     0,
                 )
             }
@@ -378,6 +431,13 @@ PgUp/PgDn Pages  r Refresh  Esc Exit",
                         "Archived · Read-only"
                     } else {
                         "Open"
+                    }
+                    .to_owned(),
+                    match self.detail["sync_state"].as_str() {
+                        Some("synced") => "Synced · Server confirmed this task",
+                        Some("pending") => "Saved here · Pending sync",
+                        Some("held") => "Held · Check the share status",
+                        _ => "Local only",
                     }
                     .to_owned(),
                     format!("Checkout · {}", text(&self.detail["checkout"], "state")),
@@ -431,11 +491,73 @@ PgUp/PgDn Pages  r Refresh  Esc Exit",
                 }
                 let controls = if self.detail["archived"] == true {
                     "↑/↓ Scroll  a Reopen  d Remove  Esc Tasks"
+                } else if self.detail["publication"].is_null() {
+                    "↑/↓ Scroll  s Share  a Archive  p Preferences  Esc Tasks"
                 } else {
                     "↑/↓ Scroll  a Archive  p Preferences  Esc Tasks"
                 };
                 (lines.join("\n"), controls, self.scroll)
             }
+            View::Sync { tasks, selected } => {
+                let mut lines = vec!["Shared task status".to_owned(), String::new()];
+                if tasks.is_empty() {
+                    lines.push("No shared tasks read in this workspace yet.".to_owned());
+                    lines.push("Use memory shared in an approved agent session.".to_owned());
+                }
+                let start = selected.saturating_sub(2);
+                for (index, task) in tasks.iter().enumerate().skip(start).take(4) {
+                    let title = text(task, "title");
+                    let label = if task["retired"] == true {
+                        "Retired task".to_owned()
+                    } else if title.is_empty() {
+                        "Brief unavailable".to_owned()
+                    } else {
+                        title
+                    };
+                    lines.push(format!(
+                        "{} {label}",
+                        if index == *selected { ">" } else { " " }
+                    ));
+                }
+                if let Some(task) = tasks.get(*selected) {
+                    lines.push(String::new());
+                    lines.push(format!("Task ID {}", text(task, "task_id")));
+                    lines.push(format!(
+                        "Last confirmed {}",
+                        text(task, "last_confirmed_at")
+                    ));
+                    let pending = task["pending"].as_u64().unwrap_or_default();
+                    if task["retired"] == true {
+                        lines.push("Retired · Shared content removed".to_owned());
+                    } else if pending > 0 {
+                        lines.push(format!("Saved here · {pending} pending sync"));
+                    } else if task["held"].is_null() {
+                        lines.push("Synced as of the last confirmed read".to_owned());
+                    }
+                    if let Some(code) = task["held"].as_str() {
+                        let reason = match code {
+                            "stale_revision" => "A competing brief needs review.",
+                            "stale_generation" => "The channel generation changed.",
+                            "archived" | "channel_not_open" => "The channel or task is archived.",
+                            "membership_revoked" | "grant_revoked" => "Sharing access was removed.",
+                            "server_regression" => "The server has an older task history.",
+                            "channel_purged" => "The remote channel was removed.",
+                            "task_retired" | "content_unavailable" => {
+                                "The shared task was retired."
+                            }
+                            _ => "This device could not send the update.",
+                        };
+                        lines.push(format!("Held · {reason}"));
+                    }
+                }
+                (
+                    lines.join("\n"),
+                    "↑/↓ Choose  Enter Manage  r Refresh  Esc Tasks",
+                    0,
+                )
+            }
+            View::Cleanup(panel) => panel.body(),
+            View::Share(panel) => panel.body(rows[1].height.saturating_sub(2)),
             View::Preferences(panel) => {
                 let (body, controls) = panel.body(rows[1].height.saturating_sub(2));
                 (body, controls, 0)
@@ -483,6 +605,8 @@ PgUp/PgDn Pages  r Refresh  Esc Exit",
         frame.render_widget(content, rows[1]);
         let notice = match &self.view {
             View::Preferences(panel) => &panel.notice,
+            View::Share(panel) => &panel.notice,
+            View::Cleanup(panel) => &panel.notice,
             _ => &self.notice,
         };
         let footer = if notice.is_empty() {
@@ -509,6 +633,9 @@ pub fn run(
         loop {
             if let Some(signal) = terminal::take_signal() {
                 return Ok(terminal::RunOutcome::Signal(signal));
+            }
+            if let View::Share(share) = &mut panel.view {
+                share.poll();
             }
             screen.draw(|frame| panel.draw(frame))?;
             if event::poll(Duration::from_millis(200))?

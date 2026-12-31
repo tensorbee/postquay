@@ -893,6 +893,9 @@ const DELETE_TABLES: &[&str] = &[
     RETIREMENTS,
     // A question to an administrator quotes the channel's name.
     "approvals",
+    "shared_task_receipts",
+    "shared_task_events",
+    "shared_tasks",
     // `channel_lifecycle` cascades from `channels` (011_lifecycle.sql:29), so
     // deleting `channels` first keeps `phase = 'purging'` intact for delete
     // triggers across any retry until `channels` itself deletes cleanly, while
@@ -2297,11 +2300,14 @@ pub fn check_deletion(
     connection: &Connection,
     record: &crate::backup::DeletionRecord,
 ) -> Result<(), AuthError> {
-    use crate::backup::DeletionRecord::{ChannelPurge, MessageRetired};
+    use crate::backup::DeletionRecord::{ChannelPurge, MessageRetired, TaskRetired};
     let (ChannelPurge {
         channel_id, org_id, ..
     }
     | MessageRetired {
+        channel_id, org_id, ..
+    }
+    | TaskRetired {
         channel_id, org_id, ..
     }) = record;
     let one = |sql: &str, values: &[&str]| -> Result<Option<String>, AuthError> {
@@ -2337,6 +2343,15 @@ pub fn check_deletion(
                 format!("SELECT thread_id FROM {table} WHERE channel_id = ?1 AND message_id = ?2");
             known.push((one(&sql, &[channel_id, message_id])?, thread_id));
         }
+    }
+    if let TaskRetired { task_id, .. } = record {
+        known.push((
+            one(
+                "SELECT org_id FROM shared_task_retirements WHERE channel_id = ?1 AND task_id = ?2",
+                &[channel_id, task_id],
+            )?,
+            org_id,
+        ));
     }
     if known
         .iter()
@@ -2384,6 +2399,26 @@ pub fn reconcile_deletion(
                 purged_at,
                 audit_ref,
             )
+        }
+        crate::backup::DeletionRecord::TaskRetired {
+            channel_id,
+            org_id,
+            task_id,
+            visibility_seq,
+            retired_at,
+        } => {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| AuthError::Internal)?;
+            super::shared_task_retention::apply(
+                &tx,
+                channel_id,
+                org_id,
+                task_id,
+                *visibility_seq,
+                retired_at,
+            )?;
+            tx.commit().map_err(|_| AuthError::Internal)
         }
         crate::backup::DeletionRecord::MessageRetired {
             channel_id,

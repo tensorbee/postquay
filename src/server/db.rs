@@ -163,6 +163,26 @@ pub enum WriteRequest {
         input: PublishInput,
         reply: oneshot::Sender<Result<PublishResult, AuthError>>,
     },
+    ManageSharedTask {
+        context: AuthContext,
+        channel_id: String,
+        task_id: String,
+        input: crate::server::shared_task_retention::Request,
+        reply: oneshot::Sender<Result<serde_json::Value, AuthError>>,
+    },
+    AppendSharedTask {
+        context: AuthContext,
+        channel_id: String,
+        task_id: String,
+        input: crate::server::shared_task_updates::Update,
+        reply: oneshot::Sender<Result<serde_json::Value, AuthError>>,
+    },
+    PublishSharedTask {
+        context: AuthContext,
+        channel_id: String,
+        input: crate::server::shared_tasks::Publish,
+        reply: oneshot::Sender<Result<serde_json::Value, AuthError>>,
+    },
     ReserveUpload {
         context: AuthContext,
         channel_id: String,
@@ -933,6 +953,56 @@ impl Writer {
                                 &input,
                                 clock.now(),
                                 hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::ManageSharedTask {
+                            context,
+                            channel_id,
+                            task_id,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::shared_task_retention::manage(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                &task_id,
+                                input,
+                                lifecycle.legal_hold,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::AppendSharedTask {
+                            context,
+                            channel_id,
+                            task_id,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::shared_task_updates::append(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                &task_id,
+                                input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PublishSharedTask {
+                            context,
+                            channel_id,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::shared_tasks::publish(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                input,
+                                clock.now(),
                             );
                             let _ = reply.send(result);
                         }
@@ -2054,6 +2124,76 @@ impl WriterClient {
             &self.sender,
             WriteRequest::PublishMessage {
                 context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_manage_shared_task(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        task_id: String,
+        input: crate::server::shared_task_retention::Request,
+    ) -> Result<oneshot::Receiver<Result<serde_json::Value, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::ManageSharedTask {
+                context,
+                channel_id,
+                task_id,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_append_shared_task(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        task_id: String,
+        input: crate::server::shared_task_updates::Update,
+    ) -> Result<oneshot::Receiver<Result<serde_json::Value, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::AppendSharedTask {
+                context,
+                channel_id,
+                task_id,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_publish_shared_task(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        input: crate::server::shared_tasks::Publish,
+    ) -> Result<oneshot::Receiver<Result<serde_json::Value, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PublishSharedTask {
+                context,
+                channel_id,
                 input,
                 reply,
             },

@@ -89,6 +89,8 @@ pub enum AuthError {
     OperationConflict,
     /// The channel generation in the request is not the current generation.
     StaleGeneration,
+    /// The task feed lost the last record this device confirmed.
+    ServerRegression,
     /// The addressed recipient name is unknown, retired, inactive or the sender.
     InvalidRecipient,
     /// The reply target is unknown, not a question addressed to the sender, or
@@ -277,6 +279,7 @@ impl AuthError {
             Self::InviteWrongAccount => "invite_wrong_account",
             Self::OperationConflict => "operation_conflict",
             Self::StaleGeneration => "stale_generation",
+            Self::ServerRegression => "server_regression",
             Self::InvalidRecipient => "invalid_recipient",
             Self::InvalidParent | Self::NotAnswerable => "invalid_parent",
             Self::InvalidKind => "invalid_kind",
@@ -389,6 +392,7 @@ impl AuthError {
             | Self::ChannelFull
             | Self::OperationConflict
             | Self::StaleGeneration
+            | Self::ServerRegression
             | Self::SessionClosed
             | Self::AgentNameConflict
             | Self::NameRetired
@@ -510,6 +514,9 @@ impl AuthError {
             }
             Self::StaleGeneration => {
                 "The channel generation is stale; refresh the channel and retry."
+            }
+            Self::ServerRegression => {
+                "The shared task history changed on the server. Reconcile it before replaying updates."
             }
             Self::InvalidRecipient => {
                 "The addressed agent is unknown, retired, inactive or the sender."

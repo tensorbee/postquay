@@ -809,3 +809,517 @@ fn two_folders_with_one_name_are_two_agents() {
         "{settled}"
     );
 }
+
+#[test]
+fn two_computers_see_the_same_explicit_shared_task() {
+    use serde_json::json;
+    use support::agent::local_operator;
+    use uuid::Uuid;
+
+    if !inside_disposable_keyring("two_computers_see_the_same_explicit_shared_task") {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .expect("server directory")
+        .path()
+        .join("server.toml");
+    server.pin_origin_as(&config, &origin);
+    let proxy = support::proxy::DroppingProxy::start(server.address, 0);
+    let invite = invite_link(&origin, "sam");
+    let proxied_invite = format!(
+        "http://{}/join/{}",
+        proxy.address(),
+        invite.rsplit('/').next().expect("invite code")
+    );
+    let owner = Computer::new();
+    let peer = Computer::new();
+    text(&owner.run(&["connect", &proxied_invite, "--yes"]));
+    text(&owner.run(&[
+        "here",
+        "--channel",
+        "shared-memory",
+        "--agent",
+        "builder",
+        "--yes",
+    ]));
+    text(&peer.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    text(&peer.run(&[
+        "here",
+        "--channel",
+        "shared-memory",
+        "--agent",
+        "peer",
+        "--yes",
+    ]));
+
+    let local = private_tempdir();
+    text(&owner.run_in(
+        local.path(),
+        &[
+            "here",
+            "--local",
+            "--channel",
+            "private-work",
+            "--agent",
+            "author",
+            "--yes",
+        ],
+        "",
+    ));
+    let local_agent = |args: &[&str], input: Value| {
+        let mut command = vec!["run", env!("CARGO_BIN_EXE_postquay"), "agent"];
+        command.extend(args);
+        command.push("--json");
+        serde_json::from_str::<Value>(&text(&owner.run_in(
+            local.path(),
+            &command,
+            &input.to_string(),
+        )))
+        .expect("agent reply")["data"]
+            .clone()
+    };
+    let local_context_output = text(&owner.run_in(
+        local.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "context",
+            "--json",
+        ],
+        "",
+    ));
+    let local_context: Value = serde_json::from_str(&local_context_output).expect("local context");
+    let source = local_context["context"]["binding"]
+        .as_str()
+        .expect("source binding");
+    let remote_context: Value = serde_json::from_str(&text(&owner.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "context",
+        "--json",
+    ])))
+    .expect("remote context");
+    let destination = remote_context["context"]["binding"]
+        .as_str()
+        .expect("remote binding");
+    let operator = |command, input| local_operator(owner.home.path(), command, Some(source), input);
+    assert!(
+        operator("task_operator_share_destinations", json!({}))["data"]["destinations"]
+            .as_array()
+            .expect("destinations")
+            .iter()
+            .any(|entry| entry["binding_id"] == destination)
+    );
+    let created = local_agent(
+        &["memory", "create", "--stdin"],
+        json!({
+            "operation_id": Uuid::new_v4().to_string(), "title": "Original brief", "goal": "Only publish selected work",
+        }),
+    );
+    let task = created["task_id"].as_str().expect("task id");
+    let unavailable_revision = "a8ca53bd2727a068e96b54d293b3f3af4053a22c";
+    let append = |body| {
+        local_agent(
+            &["memory", "append", "--stdin"],
+            json!({
+                "operation_id": Uuid::new_v4().to_string(), "task_id": task, "kind": "decision", "text": body,
+                "base_commit": unavailable_revision,
+            }),
+        )
+    };
+    let shareable = append("Approved decision for the other device");
+    append("Local draft outside the share");
+    let private = local_operator(
+        owner.home.path(),
+        "personal_preferences_save",
+        None,
+        json!({
+            "name": "Private note", "value": "Private preference outside task memory",
+            "pinned": false, "expected_revision": 0,
+        }),
+    );
+    assert_eq!(private["ok"], true);
+
+    let choice = json!({
+        "operation_id": Uuid::new_v4().to_string(), "task_id": task,
+        "destination_binding": destination, "event_ids": [shareable["event_id"]],
+    });
+    let preview = |choice: &Value| operator("task_operator_share_preview", choice.clone());
+    let confirm = |choice: &Value, preview: &Value| {
+        operator(
+            "task_operator_share_confirm",
+            json!({
+                "choice": choice, "digest": preview["data"]["digest"], "confirm": "SHARE",
+            }),
+        )
+    };
+    let initial = preview(&choice);
+    assert_eq!(initial["ok"], true, "{initial}");
+    assert_eq!(
+        initial["data"]["records"]
+            .as_array()
+            .expect("preview records")
+            .len(),
+        2
+    );
+    let unavailable = peer.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "memory",
+        "shared",
+        "--task",
+        task,
+        "--json",
+    ]);
+    assert_eq!(error_code(&unavailable), "not_found");
+    local_agent(
+        &["memory", "edit-brief", "--stdin"],
+        json!({
+            "operation_id": Uuid::new_v4().to_string(), "task_id": task, "expected_revision": 1,
+            "title": "Confirmed brief", "goal": "Only publish selected work",
+        }),
+    );
+    assert_eq!(confirm(&choice, &initial)["error"]["code"], "stale_preview");
+    let current = preview(&choice);
+    let committed = confirm(&choice, &current);
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_eq!(committed["data"]["task_id"], task);
+    assert_eq!(confirm(&choice, &current)["data"], committed["data"]);
+
+    let remote_on_peer = peer.agent(&["memory", "shared", "--task", task], "");
+    let remote_on_owner = owner.agent(&["memory", "shared", "--task", task], "");
+    assert_eq!(remote_on_owner["events"], remote_on_peer["events"]);
+    let events = remote_on_peer["events"]
+        .as_array()
+        .expect("published versions");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["record"]["title"], "Confirmed brief");
+    assert_eq!(events[1]["record"]["source_agent"], "author");
+    assert_eq!(events[1]["author"]["agent"], "builder");
+    assert_eq!(
+        events[1]["record"]["text"],
+        "Approved decision for the other device"
+    );
+    assert!(!remote_on_peer.to_string().contains("outside the share"));
+    assert!(!remote_on_peer.to_string().contains("outside task memory"));
+
+    let backup = private_tempdir();
+    let backup_file = backup.path().join("before-update.sqlite");
+    server
+        .open_db()
+        .execute(
+            "VACUUM INTO ?1",
+            [backup_file.to_str().expect("backup path")],
+        )
+        .expect("save older server history");
+
+    let wait = |name: &str, matches: &mut dyn FnMut() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        while !matches() {
+            assert!(std::time::Instant::now() < deadline, "{name}");
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    };
+    let operation = Uuid::new_v4().to_string();
+    proxy.go_offline();
+    let input = json!({
+        "operation_id": operation, "task_id": task, "kind": "progress",
+        "text": "Progress queued on the disconnected device",
+    });
+    let saved = owner.agent(&["memory", "shared-append", "--stdin"], &input.to_string());
+    assert_eq!(saved["operation_id"], operation);
+    let cached = owner.agent(&["memory", "shared", "--task", task], "");
+    assert_eq!(cached["sync_state"], "last_confirmed");
+    assert_eq!(cached["local_updates"][0]["sync_state"], "pending_sync");
+    let still_absent = peer.agent(&["memory", "shared", "--task", task], "");
+    assert!(!still_absent.to_string().contains("disconnected device"));
+    text(&owner.run(&["service", "stop"]));
+    proxy.hold_task_update_response();
+    let mut interrupted = support::agent::start(owner.home.path());
+    support::agent::wait_ready(owner.home.path());
+    let remote_count = || {
+        server
+            .open_db()
+            .query_row(
+                "SELECT count(*) FROM shared_task_events WHERE source_event_id = ?1",
+                [&operation],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("remote committed event")
+    };
+    wait("server did not accept the offline update", &mut || {
+        remote_count() == 1
+    });
+    interrupted
+        .kill()
+        .expect("kill the client waiting for the held response");
+    interrupted.wait().expect("reap the interrupted client");
+    let while_origin_is_offline = peer.agent(&["memory", "shared", "--task", task], "");
+    assert!(
+        while_origin_is_offline
+            .to_string()
+            .contains("disconnected device")
+    );
+    assert_eq!(
+        while_origin_is_offline["saved_checkout"]["commit"],
+        unavailable_revision
+    );
+    assert_eq!(
+        while_origin_is_offline["saved_checkout"]["available"],
+        false
+    );
+    let replayed = while_origin_is_offline["events"]
+        .as_array()
+        .expect("ordered feed");
+    assert_eq!(replayed.len(), 3);
+    assert!(
+        replayed
+            .windows(2)
+            .all(|pair| pair[0]["order"].as_i64() < pair[1]["order"].as_i64())
+    );
+    let _resumed = support::agent::start(owner.home.path());
+    support::agent::wait_ready(owner.home.path());
+    let queued_state = || {
+        support::server::open_db(owner.home.path().join("journal.sqlite"))
+            .query_row(
+                "SELECT state FROM shared_task_outbox WHERE operation_id = ?1",
+                [&operation],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("outbox state")
+    };
+    wait(
+        "response replay did not settle the original update",
+        &mut || queued_state() == "synced",
+    );
+    assert_eq!(remote_count(), 1);
+    assert_eq!(
+        owner.agent(&["memory", "shared-append", "--stdin"], &input.to_string()),
+        saved
+    );
+    let manage = |input| {
+        local_operator(
+            owner.home.path(),
+            "task_operator_shared_manage",
+            Some(destination),
+            input,
+        )
+    };
+    let peer_context: Value = serde_json::from_str(&text(&peer.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "context",
+        "--json",
+    ])))
+    .expect("peer context");
+    let peer_binding = peer_context["context"]["binding"]
+        .as_str()
+        .expect("peer binding");
+    let evict = |input| {
+        local_operator(
+            peer.home.path(),
+            "task_operator_shared_evict",
+            Some(peer_binding),
+            input,
+        )
+    };
+    assert_eq!(
+        evict(json!({"task_id": task}))["error"]["code"],
+        "task_cleanup_blocked"
+    );
+    let archived = manage(json!({"task_id": task, "action": "archive"}));
+    assert_eq!(archived["data"]["archived"], true, "{archived}");
+    assert_eq!(
+        peer.agent(&["memory", "shared", "--task", task], "")["archived"],
+        true
+    );
+    let preview = evict(json!({"task_id": task}));
+    assert_eq!(preview["data"]["confirm"], "EVICT", "{preview}");
+    assert_eq!(
+        manage(json!({"task_id": task, "action": "reopen"}))["data"]["archived"],
+        false
+    );
+    assert_eq!(
+        manage(json!({"task_id": task, "action": "archive"}))["data"]["archived"],
+        true
+    );
+    let stale = evict(json!({
+        "task_id": task, "preview": preview["data"]["preview"], "confirm": "EVICT",
+    }));
+    assert_eq!(stale["error"]["code"], "stale_preview", "{stale}");
+    let preview = evict(json!({"task_id": task}));
+    let evicted = evict(json!({
+        "task_id": task, "preview": preview["data"]["preview"], "confirm": "EVICT",
+    }));
+    assert_eq!(evicted["data"]["evicted"], true, "{evicted}");
+    let locally_cached = support::server::open_db(peer.home.path().join("journal.sqlite"))
+        .query_row(
+            "SELECT count(*) FROM shared_task_received WHERE task_id = ?1",
+            [task],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("peer cache rows");
+    assert_eq!(locally_cached, 0);
+    assert!(
+        peer.agent(&["memory", "shared", "--task", task], "")
+            .to_string()
+            .contains("disconnected device")
+    );
+    let reopened = manage(json!({"task_id": task, "action": "reopen"}));
+    assert_eq!(reopened["data"]["archived"], false, "{reopened}");
+
+    let other = private_tempdir();
+    text(&peer.run_in(
+        other.path(),
+        &[
+            "here",
+            "--local",
+            "--channel",
+            "unrelated",
+            "--agent",
+            "local",
+            "--yes",
+        ],
+        "",
+    ));
+    let refused = peer.run_in(
+        other.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "memory",
+            "shared",
+            "--task",
+            task,
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(error_code(&refused), "unsupported");
+
+    let last_confirmed = owner.agent(&["memory", "shared", "--task", task], "");
+    assert!(last_confirmed.to_string().contains("disconnected device"));
+    proxy.go_offline();
+    let held_id = Uuid::new_v4().to_string();
+    let later = json!({
+        "operation_id": held_id, "task_id": task, "kind": "progress",
+        "text": "Update awaiting a matching server history",
+    });
+    owner.agent(&["memory", "shared-append", "--stdin"], &later.to_string());
+    text(&owner.run(&["service", "stop"]));
+    let previous_address = server.address;
+    let database = server.database();
+    let (status, stderr, directory) = server.stop_keep_directory();
+    assert!(status.is_some_and(|status| status.success()), "{stderr}");
+    std::fs::copy(&backup_file, database).expect("restore the older server snapshot");
+    let restored = TestServer::start(&directory.path().join("server.toml"), directory);
+    assert_eq!(restored.address, previous_address);
+    proxy.clear_requests();
+    proxy.go_online();
+    let _after_restore = support::agent::start(owner.home.path());
+    support::agent::wait_ready(owner.home.path());
+    // The older snapshot predates the refresh credential issued at the last
+    // restart. Re-authorise this same device and profile before checking replay.
+    wait(
+        "restored server did not ask for re-authorisation",
+        &mut || profiles(&owner)[0]["observed_state"] == "reauth_required",
+    );
+    let before = profiles(&owner);
+    let invite = invite_link(&origin, "sam");
+    let proxied_invite = format!(
+        "http://{}/join/{}",
+        proxy.address(),
+        invite.rsplit('/').next().expect("invite code")
+    );
+    text(&owner.run(&["connect", &proxied_invite, "--yes"]));
+    let after = profiles(&owner);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["profile_id"], before[0]["profile_id"]);
+    let held_state = || {
+        support::server::open_db(owner.home.path().join("journal.sqlite"))
+            .query_row(
+                "SELECT state, COALESCE(reason, '')
+                 FROM shared_task_outbox WHERE operation_id = ?1",
+                [&held_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .expect("held operation")
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !matches!(held_state().0.as_str(), "held" | "synced") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "restore state: {:?}; profiles: {:?}; requests: {:?}",
+            held_state(),
+            profiles(&owner)
+                .iter()
+                .map(|p| (&p["observed_state"], &p["last_error"]))
+                .collect::<Vec<_>>(),
+            proxy
+                .requests()
+                .iter()
+                .rev()
+                .take(15)
+                .map(|request| request.split('?').next().unwrap_or_default())
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    assert_eq!(held_state(), ("held".into(), "server_regression".into()));
+    assert_eq!(
+        restored
+            .open_db()
+            .query_row(
+                "SELECT count(*) FROM shared_task_events WHERE source_event_id = ?1",
+                [&held_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("restored server history"),
+        0
+    );
+    assert_eq!(
+        manage(json!({"task_id": task, "action": "archive"}))["data"]["archived"],
+        true
+    );
+    let retirement = manage(json!({"task_id": task, "action": "preview"}));
+    let retired = manage(json!({
+        "task_id": task, "action": "retire", "preview": retirement["data"]["preview"],
+        "confirm": "RETIRE",
+    }));
+    assert_eq!(retired["data"]["retired"], true, "{retired}");
+    let devices = retired["data"]["devices"]
+        .as_array()
+        .expect("cleanup devices");
+    assert_eq!(devices.len(), 2);
+    assert!(
+        devices
+            .iter()
+            .all(|device| device["confirmed_at"].is_null())
+    );
+    let peer_view = peer.agent(&["memory", "shared", "--task", task], "");
+    assert_eq!(peer_view["sync_state"], "retired", "{peer_view}");
+    assert_eq!(peer_view["events"], json!([]));
+    wait(
+        "both devices did not acknowledge the retirement",
+        &mut || {
+            restored
+                .open_db()
+                .query_row(
+                    "SELECT count(*) FROM shared_task_cleanup_receipts WHERE task_id = ?1",
+                    [task],
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("cleanup receipts")
+                == 2
+        },
+    );
+}
