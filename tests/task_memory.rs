@@ -625,3 +625,118 @@ fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
     assert!(!stderr.contains("Redaction Task Fixture"));
     assert!(!stderr.contains("Redaction Edited Fixture"));
 }
+
+#[test]
+fn local_mcp_reuses_the_scoped_memory_operations() {
+    let home = agent::home();
+    let daemon = agent::start(&home);
+    agent::wait_ready(&home);
+    let (root, binding) = project(&home, "mcp-project");
+    let (other, other_binding) = project(&home, "outside-mcp");
+    let create = |working: &Path, scope: &str| {
+        ok(agent::session_run_stdin(
+            &home, working, scope,
+            &["agent", "memory", "create", "--stdin", "--json"],
+            json!({"operation_id": Uuid::new_v4().to_string(), "title": "MCP fixture", "goal": "Save one decision"})
+                .to_string().as_bytes(),
+        ))
+    };
+    let task = create(&root, &binding)["task_id"].clone();
+    let unrelated = create(&other, &other_binding)["task_id"].clone();
+    let append = json!({
+        "operation_id": Uuid::new_v4().to_string(), "task_id": task, "kind": "decision", "text": "Saved across both interfaces",
+    });
+    let rpc = |id, method, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    let requests = [
+        rpc(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fixture", "version": "1"}})),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        rpc(2, "tools/list", json!({})),
+        rpc(3, "tools/call", json!({"name": "postquay_memory_append", "arguments": append})),
+        rpc(4, "tools/call", json!({"name": "postquay_memory_resume", "arguments": {"task_id": task}})),
+        rpc(5, "tools/call", json!({"name": "postquay_memory_resume", "arguments": {"task_id": unrelated}})),
+    ].map(|request| request.to_string()).join("\n") + "\n";
+    let refused = agent::run_stdin(&home, &root, &["agent", "mcp"], requests.as_bytes());
+    assert_eq!(refused.status.code(), Some(5));
+    assert!(refused.stdout.is_empty());
+    let detached = agent::run_stdin(
+        &home,
+        &root,
+        &[
+            "session",
+            "launch",
+            "--binding",
+            &binding,
+            "--",
+            "sh",
+            "-c",
+            "exec 3<&-; unset POSTQUAY_SESSION_PID; exec \"$1\" agent mcp",
+            "sh",
+            env!("CARGO_BIN_EXE_postquay"),
+        ],
+        requests.as_bytes(),
+    );
+    assert_eq!(detached.status.code(), Some(5));
+    assert!(detached.stdout.is_empty());
+
+    let output = agent::session_run_stdin(
+        &home,
+        &root,
+        &binding,
+        &["agent", "mcp"],
+        requests.as_bytes(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let replies: Vec<_> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSON-RPC reply"))
+        .collect();
+    assert_eq!(replies.len(), 5);
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(
+        replies[1]["result"]["tools"]
+            .as_array()
+            .expect("MCP tools")
+            .len(),
+        4
+    );
+    let payload = |reply: usize| {
+        serde_json::from_str::<Value>(
+            replies[reply]["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool payload"),
+        )
+        .expect("JSON content")
+    };
+    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(replies[3]["result"]["isError"], false);
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert_eq!(payload(4)["code"], "not_found");
+    let cli_write = ok(agent::session_run_stdin(
+        &home,
+        &root,
+        &binding,
+        &["agent", "memory", "append", "--stdin", "--json"],
+        append.to_string().as_bytes(),
+    ));
+    assert_eq!(payload(2), cli_write);
+    let cli_read = ok(agent::session_run_in(
+        &home,
+        &root,
+        &binding,
+        &[
+            "agent",
+            "memory",
+            "resume",
+            "--task",
+            task.as_str().expect("task id"),
+            "--json",
+        ],
+    ));
+    assert_eq!(payload(3), cli_read);
+    drop(daemon);
+    agent::cleanup(&home);
+}

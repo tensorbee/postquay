@@ -149,6 +149,35 @@ impl Computer {
         let output = text(&self.run_in(self.folder.path(), &full, input));
         serde_json::from_str::<Value>(&output).expect("an envelope")["data"].clone()
     }
+
+    fn memory_tool(&self, name: &str, arguments: Value) -> Value {
+        let messages = [
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                           "clientInfo": {"name": "fixture", "version": "1"}}}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}),
+        ]
+        .map(|message| message.to_string())
+        .join("\n")
+            + "\n";
+        let output = text(&self.run_in(
+            self.folder.path(),
+            &["run", env!("CARGO_BIN_EXE_postquay"), "agent", "mcp"],
+            &messages,
+        ));
+        let response: Value = serde_json::from_str(output.lines().last().expect("MCP response"))
+            .expect("MCP tool response");
+        assert_eq!(response["id"], 2, "{response}");
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        serde_json::from_str(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool content"),
+        )
+        .expect("tool content object")
+    }
 }
 
 fn profiles(computer: &Computer) -> Vec<Value> {
@@ -994,6 +1023,8 @@ fn two_computers_see_the_same_explicit_shared_task() {
     assert_eq!(confirm(&choice, &current)["data"], committed["data"]);
 
     let remote_on_peer = peer.agent(&["memory", "shared", "--task", task], "");
+    let mcp_on_peer = peer.memory_tool("postquay_memory_shared", json!({"task_id": task}));
+    assert_eq!(mcp_on_peer["events"], remote_on_peer["events"]);
     let remote_on_owner = owner.agent(&["memory", "shared", "--task", task], "");
     assert_eq!(remote_on_owner["events"], remote_on_peer["events"]);
     let events = remote_on_peer["events"]
@@ -1033,7 +1064,7 @@ fn two_computers_see_the_same_explicit_shared_task() {
         "operation_id": operation, "task_id": task, "kind": "progress",
         "text": "Progress queued on the disconnected device",
     });
-    let saved = owner.agent(&["memory", "shared-append", "--stdin"], &input.to_string());
+    let saved = owner.memory_tool("postquay_memory_shared_append", input.clone());
     assert_eq!(saved["operation_id"], operation);
     let cached = owner.agent(&["memory", "shared", "--task", task], "");
     assert_eq!(cached["sync_state"], "last_confirmed");

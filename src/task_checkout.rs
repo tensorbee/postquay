@@ -78,6 +78,26 @@ pub fn observe(root: &Path) -> Value {
     json!({"state": state, "head": head, "dirty": dirty})
 }
 
+/// Add local Git observations to a memory read while keeping the daemon's data.
+pub fn annotate_response(mut envelope: Value, shared: bool) -> Value {
+    if envelope["ok"] != true {
+        return envelope;
+    }
+    if let Some(root) = envelope.pointer("/context/root").and_then(Value::as_str) {
+        let root = std::path::PathBuf::from(root);
+        if shared {
+            annotate_shared(&root, &mut envelope["data"]);
+        } else {
+            let binding = envelope
+                .pointer("/context/binding")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            annotate(&root, binding.as_deref(), &mut envelope["data"]);
+        }
+    }
+    envelope
+}
+
 pub fn annotate_shared(root: &Path, data: &mut Value) {
     let checkout = observe(root);
     let commit = data["events"]

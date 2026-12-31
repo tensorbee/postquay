@@ -210,7 +210,7 @@ digests, the six step outcomes and the wake mode without launching a host;
 `tests/exit_s09.rs` runs the same question, answer, consented handover and four
 refusals for all five synthetic profiles on one test channel.
 
-Other tools can use the [plain prompts](../prompts/README.md). A later stdio MCP bridge can expose the same scoped operations as typed tools. It must share the daemon's session checks and have no administrative credentials. Use the CLI first to avoid coupling delivery to a host-specific plugin.
+Other tools can use the [plain prompts](../prompts/README.md). The optional `postquay agent mcp` subprocess exposes scoped task resume and append over local stdio. It uses the inherited approved session and the same daemon operations as the CLI. See [project-local MCP configuration](guide/operator-reference.html#task-memory-mcp).
 
 ## Wake policy
 

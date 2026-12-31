@@ -825,6 +825,21 @@ export default function (pi) {
 postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- omp --extension ./postquay-checkpoint.ts</pre>
 <p>OpenCode, Grok Build and Antigravity can use explicit save and resume. Check the last saved record after an interrupted turn.</p>
 
+<h4 id="task-memory-mcp">Optional local MCP connection</h4>
+<p>The local MCP process uses the same approved workspace as the agent CLI. For Pi, add the server in the trusted project’s <code>.pi/mcp.json</code>.</p>
+<pre tabindex="0" aria-label="Project-local Pi MCP configuration">{
+  "mcpServers": {
+    "postquay": {
+      "command": "postquay",
+      "args": ["agent", "mcp"],
+      "exposure": "direct"
+    }
+  }
+}</pre>
+<pre class="cmd" tabindex="0" aria-label="Launch Pi inside an approved Postquay session">postquay session launch --binding BINDING_UUID -- pi</pre>
+<p>Open <code>/mcp</code> in Pi and check the Postquay connection. Ask Pi to resume the selected task before saving an update. Other hosts can run <code>postquay agent mcp</code> as a local stdio process if the child starts under the approved session. If your host cannot connect, use the agent CLI in the approved workspace.</p>
+<p>The bridge offers local and shared task resume and append. Use the task ID for the workspace you opened. Sharing, retirement and other operator controls remain in the operator terminal. Remove the project’s MCP entry to return to command-line save and resume.</p>
+
 <h4>Share a local task</h4>
 <p>From task details, press <span class="kbd">s</span>, choose an approved remote binding and select the saved updates to include. The preview shows the destination and everything Postquay will send. Type <code>SHARE</code> to confirm. The confirmation records the share locally and the server replies with the same task ID. Select the same channel in the receiving agent's approved workspace to read the resulting task.</p>
 <pre class="cmd" tabindex="0" aria-label="Read a shared task in an approved session">postquay agent memory shared --task TASK_ID --json</pre>

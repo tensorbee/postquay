@@ -340,6 +340,7 @@ enum Route {
         cursor: Option<String>,
     },
     AgentReceipt(String),
+    AgentMemoryMcp,
     AgentMemoryWrite(&'static str),
     AgentMemoryResume(String, Option<i64>),
     AgentMemoryList(Option<String>),
@@ -534,6 +535,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             agent_thread(session.as_deref(), &thread_id, cursor.as_deref())
         }
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
+        Route::AgentMemoryMcp => agent_memory_mcp(session.as_deref()),
         Route::AgentMemoryWrite(command) => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -555,17 +557,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
                     "task_id": task, "after": after,
                 }),
             )
-            .map(|mut envelope| {
-                if envelope["ok"] == true
-                    && let Some(root) = envelope
-                        .pointer("/context/root")
-                        .and_then(serde_json::Value::as_str)
-                {
-                    let root = std::path::PathBuf::from(root);
-                    crate::task_checkout::annotate_shared(&root, &mut envelope["data"]);
-                }
-                envelope
-            });
+            .map(|value| crate::task_checkout::annotate_response(value, true));
             service_result(result)
         }
         Route::AgentMemoryCaptureStatus => {
@@ -597,24 +589,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 session,
                 serde_json::json!({"task_id": task_id, "before": before}),
             )
-            .map(|mut envelope| {
-                if let Some(root) = envelope
-                    .pointer("/context/root")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    let root = std::path::PathBuf::from(root);
-                    let binding = envelope
-                        .pointer("/context/binding")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned);
-                    crate::task_checkout::annotate(
-                        &root,
-                        binding.as_deref(),
-                        &mut envelope["data"],
-                    );
-                }
-                envelope
-            });
+            .map(|value| crate::task_checkout::annotate_response(value, false));
             service_result(result)
         }
         Route::AgentAttachment(message_id, file_id) => {
@@ -3472,6 +3447,9 @@ fn route_device(args: &[String]) -> Route {
 }
 
 fn route_agent(args: &[String]) -> Route {
+    if exact(args, &["mcp"]) {
+        return Route::AgentMemoryMcp;
+    }
     if exact(args, &["memory", "capture-stop", "--stdin"]) {
         return Route::AgentMemoryStop;
     }
@@ -5298,6 +5276,36 @@ fn no_session() -> ErrorBody {
     }
 }
 
+fn agent_memory_mcp(session: Option<&str>) -> ExitCode {
+    let Some(session) = session else {
+        let error = no_session();
+        eprintln!("{}", error.description);
+        return ExitCode::from(error.exit_code());
+    };
+    match service::context(session) {
+        Ok(value) if value["ok"] == true => {}
+        Ok(value) => {
+            let description = value["error"]["description"]
+                .as_str()
+                .unwrap_or("The Postquay session is unavailable.");
+            eprintln!("{description}");
+            return ExitCode::from(5);
+        }
+        Err(_) => {
+            eprintln!("The Postquay service could not confirm this session.");
+            return ExitCode::from(4);
+        }
+    }
+    match crate::memory_mcp::serve(session, io::stdin().lock(), io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(_) => {
+            eprintln!("The Postquay MCP stream could not continue.");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn agent_context(session: Option<&str>) -> ExitCode {
     let Some(session) = session else {
         return failure(no_session());
@@ -6741,6 +6749,7 @@ All commands:
   postquay agent memory shared-append --stdin --json
   postquay agent memory capture-status --json
   postquay agent memory capture-stop --stdin
+  postquay agent mcp            Serve scoped task memory to a local MCP client.
                                 Read a caller-scoped operation receipt; a
                                 transfer receipt is readable by the target and
                                 the outgoing holder.
