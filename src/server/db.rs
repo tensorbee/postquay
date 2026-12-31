@@ -202,6 +202,7 @@ pub enum WriteRequest {
         channel_id: String,
         input: ReservationInput,
         headroom: Option<Headroom>,
+        refuse_percent: u64,
         reply: oneshot::Sender<Result<ReservationResult, AuthError>>,
     },
     CommitUploadChunk {
@@ -1061,15 +1062,17 @@ impl Writer {
                             channel_id,
                             input,
                             headroom,
+                            refuse_percent,
                             reply,
                         } => {
-                            let result = uploads::reserve(
+                            let result = uploads::reserve_with_limit(
                                 &mut connection,
                                 &context,
                                 &channel_id,
                                 &input,
                                 clock.now(),
                                 headroom,
+                                refuse_percent,
                             );
                             let _ = reply.send(result);
                         }
@@ -2305,6 +2308,7 @@ impl WriterClient {
         channel_id: String,
         input: ReservationInput,
         headroom: Option<Headroom>,
+        refuse_percent: u64,
     ) -> Result<oneshot::Receiver<Result<ReservationResult, AuthError>>, WriterError> {
         if !self.is_up() {
             return Err(WriterError::WriterDown);
@@ -2317,6 +2321,7 @@ impl WriterClient {
                 channel_id,
                 input,
                 headroom,
+                refuse_percent,
                 reply,
             },
         )?;

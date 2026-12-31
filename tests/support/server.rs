@@ -53,6 +53,7 @@ pub fn config_text_with_access_ttl(
     let mut text = format!(
         "public_origin = \"https://comms.example.test\"\n\
          [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+         disk_refuse_percent = 100\n\
          [auth]\n\
          access_token_ttl_seconds = {access_token_ttl_seconds}\n\
          refresh_token_ttl_seconds = 2592000\n",

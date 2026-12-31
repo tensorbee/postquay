@@ -203,6 +203,7 @@ pub fn refuse_duplicate_attachment_names(names: &[String]) -> Result<(), AuthErr
 
 /// Reserve one manifest entry. The caller passes the data directory's disk
 /// headroom so no filesystem call runs inside the transaction.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn reserve(
     connection: &mut Connection,
     context: &AuthContext,
@@ -211,11 +212,32 @@ pub fn reserve(
     now: SystemTime,
     headroom: Option<Headroom>,
 ) -> Result<ReservationResult, AuthError> {
+    reserve_with_limit(
+        connection,
+        context,
+        channel_id,
+        input,
+        now,
+        headroom,
+        DISK_REFUSE_PERCENT,
+    )
+}
+
+/// Reserve one manifest entry against an explicit disk refusal percentage.
+pub fn reserve_with_limit(
+    connection: &mut Connection,
+    context: &AuthContext,
+    channel_id: &str,
+    input: &ReservationInput,
+    now: SystemTime,
+    headroom: Option<Headroom>,
+    refuse_percent: u64,
+) -> Result<ReservationResult, AuthError> {
     validate_reservation(input)?;
     if !is_uuid(channel_id) {
         return Err(AuthError::NotFound);
     }
-    if headroom.is_some_and(headroom_refuses) {
+    if headroom.is_some_and(|disk| headroom_refuses_at(disk, refuse_percent)) {
         return Err(AuthError::InsufficientStorage);
     }
     let now_text = rfc3339_utc(now);
@@ -1888,10 +1910,15 @@ pub fn headroom(_data_dir: &Path) -> Option<Headroom> {
     None
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn headroom_refuses(headroom: Headroom) -> bool {
+    headroom_refuses_at(headroom, DISK_REFUSE_PERCENT)
+}
+
+pub fn headroom_refuses_at(headroom: Headroom, refuse_percent: u64) -> bool {
     headroom.total == 0
         || (headroom.total.saturating_sub(headroom.available)).saturating_mul(100)
-            >= headroom.total.saturating_mul(DISK_REFUSE_PERCENT)
+            >= headroom.total.saturating_mul(refuse_percent)
 }
 
 pub fn headroom_alerts(headroom: Headroom) -> bool {
@@ -3293,6 +3320,27 @@ mod tests {
             available: 0,
             total: 0
         }));
+        assert!(headroom_refuses_at(
+            Headroom {
+                available: 8,
+                total: 100
+            },
+            85
+        ));
+        assert!(!headroom_refuses_at(
+            Headroom {
+                available: 8,
+                total: 100
+            },
+            100
+        ));
+        assert!(headroom_refuses_at(
+            Headroom {
+                available: 0,
+                total: 100
+            },
+            100
+        ));
     }
 
     /// A completed or cancelled upload must not leave its mutex in the

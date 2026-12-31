@@ -98,6 +98,7 @@ pub struct ValidatedConfig {
     pub data_dir: PathBuf,
     pub shutdown_timeout: Duration,
     pub log_level: tracing::Level,
+    pub disk_refuse_percent: u64,
     pub auth: AuthConfig,
     /// `[lifecycle]` restore window, legal hold, retention and second approver.
     pub lifecycle: LifecycleConfig,
@@ -142,6 +143,8 @@ struct ServerSection {
     shutdown_timeout_seconds: u64,
     #[serde(default = "default_log_level")]
     log_level: String,
+    #[serde(default = "default_disk_refuse_percent")]
+    disk_refuse_percent: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,6 +175,10 @@ fn default_shutdown_timeout() -> u64 {
 
 fn default_log_level() -> String {
     DEFAULT_LOG_LEVEL.to_owned()
+}
+
+fn default_disk_refuse_percent() -> u64 {
+    crate::server::uploads::DISK_REFUSE_PERCENT
 }
 
 fn default_access_ttl() -> u64 {
@@ -314,6 +321,12 @@ pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
         ));
     }
 
+    if server.disk_refuse_percent == 0 || server.disk_refuse_percent > 100 {
+        return Err(ConfigError::Invalid(
+            "disk_refuse_percent must be between 1 and 100.",
+        ));
+    }
+
     let log_level = match server.log_level.as_str() {
         "error" => tracing::Level::ERROR,
         "warn" => tracing::Level::WARN,
@@ -399,6 +412,7 @@ pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
         data_dir: server.data_dir,
         shutdown_timeout: Duration::from_secs(server.shutdown_timeout_seconds),
         log_level,
+        disk_refuse_percent: server.disk_refuse_percent,
         auth,
         lifecycle,
         public_origin,
@@ -714,5 +728,22 @@ mod tests {
         );
         let error = parse(&rendered).expect_err("refused");
         assert_eq!(error.code(), "invalid_config");
+    }
+
+    #[test]
+    fn disk_refuse_percent_defaults_to_85_and_validates_bounds() {
+        let default_cfg = parse(&valid("")).expect("default config");
+        assert_eq!(default_cfg.disk_refuse_percent, 85);
+
+        let custom = parse(&valid("disk_refuse_percent = 95")).expect("custom 95");
+        assert_eq!(custom.disk_refuse_percent, 95);
+
+        let max = parse(&valid("disk_refuse_percent = 100")).expect("custom 100");
+        assert_eq!(max.disk_refuse_percent, 100);
+
+        for invalid in ["disk_refuse_percent = 0", "disk_refuse_percent = 101"] {
+            let error = parse(&valid(invalid)).expect_err(invalid);
+            assert_eq!(error.code(), "invalid_config", "{invalid}");
+        }
     }
 }

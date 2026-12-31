@@ -68,14 +68,16 @@ pub async fn create_upload(
         tracing::warn!("attachment storage is above the pilot alert threshold");
     }
     let recheck_context = context.clone();
-    let receiver =
-        match runtime
-            .writer
-            .try_reserve_upload(context, channel_id.clone(), input, headroom)
-        {
-            Ok(receiver) => receiver,
-            Err(error) => return writer_error_response(error),
-        };
+    let receiver = match runtime.writer.try_reserve_upload(
+        context,
+        channel_id.clone(),
+        input,
+        headroom,
+        state.disk_refuse_percent(),
+    ) {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
     match receiver.await {
         Ok(Ok(result)) => {
             if result.reset_stage {

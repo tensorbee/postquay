@@ -228,6 +228,8 @@ struct StateInner {
     passwords: web::passwords::Gate,
     /// Present only while the server waits to be set up in a browser.
     setup: Mutex<Option<web::SetupCode>>,
+    /// Bulk upload refusal threshold as a percentage of disk used (default 85).
+    disk_refuse_percent: std::sync::atomic::AtomicU64,
 }
 
 impl AppState {
@@ -250,8 +252,21 @@ impl AppState {
                 sign_in_starts: limiter::Limiter::starts(),
                 passwords: web::passwords::Gate::default(),
                 setup: Mutex::new(None),
+                disk_refuse_percent: std::sync::atomic::AtomicU64::new(
+                    uploads::DISK_REFUSE_PERCENT,
+                ),
             }),
         }
+    }
+
+    pub fn set_disk_refuse_percent(&self, percent: u64) {
+        self.inner
+            .disk_refuse_percent
+            .store(percent, Ordering::Relaxed);
+    }
+
+    pub fn disk_refuse_percent(&self) -> u64 {
+        self.inner.disk_refuse_percent.load(Ordering::Relaxed)
     }
 
     /// Attach the authentication runtime after the writer and database are up.
@@ -595,6 +610,7 @@ async fn serve_async(
     };
     let mut state = AppState::new(listen, schema_version, clock.clone());
     state.restore_epoch = restore_epoch;
+    state.set_disk_refuse_percent(config.disk_refuse_percent);
     let writer = db::Writer::start(
         connection,
         db::WRITER_QUEUE_CAPACITY,

@@ -14,7 +14,7 @@
 use crate::server::config;
 use crate::server::fs::{self, DatabaseInspection, PathState};
 use crate::server::migrate::{APPLICATION_ID, SCHEMA_VERSION};
-use crate::server::uploads::{self, DISK_ALERT_PERCENT, DISK_REFUSE_PERCENT};
+use crate::server::uploads::{self, DISK_ALERT_PERCENT};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::ExitCode;
@@ -152,7 +152,7 @@ pub fn build(config_path: &Path) -> CheckReport {
         checks.push(subdirectory_check(&data_dir, name, directory));
     }
 
-    checks.push(headroom_check(&data_dir));
+    checks.push(headroom_check(&data_dir, config.disk_refuse_percent));
     CheckReport { checks }
 }
 
@@ -307,7 +307,7 @@ fn subdirectory_check(data_dir: &Path, name: &'static str, directory: &str) -> C
     }
 }
 
-fn headroom_check(data_dir: &Path) -> CheckItem {
+fn headroom_check(data_dir: &Path, refuse_percent: u64) -> CheckItem {
     if !data_dir.exists() {
         return CheckItem::passed(
             "disk_headroom",
@@ -329,10 +329,10 @@ fn headroom_check(data_dir: &Path) -> CheckItem {
     let used = headroom.total.saturating_sub(headroom.available);
     let percent = used.saturating_mul(100) / headroom.total;
     let detail = format!(
-        "used {percent}% ({} of {} bytes available); alert at {DISK_ALERT_PERCENT}%, bulk uploads refused with insufficient_storage at {DISK_REFUSE_PERCENT}%",
+        "used {percent}% ({} of {} bytes available); alert at {DISK_ALERT_PERCENT}%, bulk uploads refused with insufficient_storage at {refuse_percent}%",
         headroom.available, headroom.total
     );
-    if percent >= DISK_REFUSE_PERCENT {
+    if percent >= refuse_percent {
         CheckItem::passed(
             "disk_headroom",
             format!(
