@@ -1,6 +1,8 @@
 # Audit coverage
 
-"Independent" means a finished report from the reviewer. Through cycle 58, every area had a report in each cycle, with the exception of server security in cycle 5. The last column is the implementer's own work and does not count towards a clean pass.
+"Independent" means a finished report from the reviewer. Through cycle 58, every area had a report in each cycle, with the exception of server security in cycle 5. The last column is the implementer's own work and does not count towards an independent clean pass.
+
+The owner requested self-review for the current audit. [Cycle 96](cycles/96/self-review.md) reports zero actionable findings on `15654a7`. [Cycle 97](cycles/97/self-review.md) found narrow-screen reflow problems in the guides. The clean self-review count has returned to 0 of 2. The count for independent reviews remains 0 of 2.
 
 | Area | Brief | Reports | Own checks |
 |---|---|---|---|

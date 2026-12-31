@@ -2039,3 +2039,7 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 |---|---|
 | TUI95-001 (P2). Local task detail could stop drawing and handling keys during a slow Git check. | [Cycle 95](cycles/95/implementer.md) performs task reads and workspace observation in the background and discards late results after the operator returns to the list. |
 | DOC95-001 (P3). The main guide's health-check example showed journal schema 22. | [Cycle 95](cycles/95/implementer.md) uses current `doctor` output from a disposable home. |
+
+## Cycle 97 implementer follow-up
+
+DOC97-001 (P3). The tables in both HTML guides widened the entire page at 320 pixels. The [fix](cycles/97/implementer.md) wraps the task-memory table and gives the operator support matrix a keyboard-scrollable region. Offline Chromium verified both pages at 320 and 1,440 pixels.
