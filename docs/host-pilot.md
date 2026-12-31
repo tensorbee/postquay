@@ -1,4 +1,26 @@
-# Five-host compatibility pilot (F-052)
+# Agent harness compatibility pilots
+
+## Seven-harness task memory pilot (S15)
+
+The Linux x86-64 pilot used disposable Git projects and Postquay homes. Controlled host runs used the installed executables and synthetic model responses on loopback. Each task used the CLI grant for its selected project. The OpenCode and Pi cross-device run stayed on loopback, with the original device’s daemon stopped before the receiving agent resumed.
+
+| Harness | Version | Explicit save and resume | Automatic checkpoint | MCP |
+|---|---|---|---|---|
+| Claude Code | 2.1.358 | Controlled run with a fresh approved session | Opt-in Stop callback committed a staged summary | Unverified |
+| Codex | 0.179.0 | Controlled recovery of the Claude Code task after abrupt termination | Opt-in Stop callback committed a staged summary | Unverified |
+| Grok Build | 1.0.122 | Installed project skill read explicitly in headless mode. Save, resume and cross-project refusal passed. | Manual save | Unverified |
+| Antigravity | 1.6.5 | Managed skill installation and ACP initialization passed. Opening the conversation required sign-in. Native save and resume remain unverified. | Unverified | Unverified |
+| OpenCode | 2.5.1 | Project skill tool, save, resume and cross-project refusal passed. Supplied the shared decision for the cross-device exercise. | Manual save | Project setup did not expose the MCP tools in the controlled run. CLI fallback passed. |
+| Pi | 1.12.0 | Trusted project skill, save, resume and cross-project refusal passed. Recovered the OpenCode decision while its daemon was stopped. | Opt-in `agent_end` callback committed a staged summary | Native connection, scoped resume and append passed. |
+| Oh My Pi | 19.9.1 | Native project skill, save, resume and cross-project refusal passed. | Opt-in `agent_end` callback committed a staged summary | Project setup did not expose the tools in the controlled run. CLI fallback passed. |
+
+The S13 two-worktree test exercised independent progress streams, attribution, dirty checkout detection and competing brief edits. The native crash rehearsal killed Claude Code and its daemon without a graceful exit. The subsequent Codex session recovered the recorded context and the local Git edit, and identified a remaining check. A staged summary still waiting at interruption did not become a saved update.
+
+In the cross-device run, OpenCode saved the decision in the approved local project. The operator previewed its brief and selected decision before sharing. After the origin daemon stopped, Pi opened the same task ID from a second disposable home and read the attributed server copy through its native shell tool. The serverless and two-device integration suites cover interrupted writes, exact operation replay, private drafts, fallback and held states. Provider accounts, native macOS and Windows, and a physical power loss remain unverified.
+
+See the [task memory and recovery guide](guide/operator-reference.html#local-task-memory) for setup, task selection, checkpoint opt-in, sync states, retirement, and the verified Pi MCP configuration.
+
+## Five-host compatibility pilot (F-052)
 
 This runbook is the operator-owned live half of F-052. The automated half is
 `tests/exit_s09.rs`, which runs five synthetic host profiles against one real

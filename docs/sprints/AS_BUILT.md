@@ -80,3 +80,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S14 · [F-076 Retention, deletion and backup for shared memory](as-built/S14/F-076.md) · 2026-12-31
 - S15 · [F-077 Grok Build, Antigravity, OpenCode, Pi and Oh My Pi adapters](as-built/S15/F-077.md) · 2026-12-31
 - S15 · [F-078 Optional local MCP bridge](as-built/S15/F-078.md) · 2026-12-31
+- S15 · [F-079 Seven-host pilot and operator guide](as-built/S15/F-079.md) · 2026-12-31

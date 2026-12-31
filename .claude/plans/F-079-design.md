@@ -6,7 +6,7 @@ Run the seven-harness pilot and add a versioned compatibility matrix and tested 
 
 ## Design
 
-Follow [Host integration](../../docs/hld/18-task-memory-and-reviews.md#host-integration). Inspect host-pilot.md, disposable harness fixtures and docs/guide on the integration base before implementation.
+Use two disposable homes and a loopback server. Record a task in OpenCode through its approved workspace, preview and share it to the team channel, and stop the origin service. Read the same task in Pi through its approved session and identify what the server accepted. Supply deterministic loopback model responses with synthetic task content. Reuse the S13 abrupt-recovery and worktree cases and repeat the integrated exit tests. Record versions, project trust, checkpoints and MCP results by harness. Record Antigravity’s sign-in gate and each unverified operating system.
 
 ## Tests
 

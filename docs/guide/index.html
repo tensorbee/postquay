@@ -1075,6 +1075,22 @@ postquay tui tasks</pre>
 <p>Save important work immediately. If you opt in to a compatible Stop hook in Claude Code or Codex, a short progress summary staged by the agent can also save when a turn ends normally. Check the last saved update after an interruption. A staged summary waiting for Stop can be lost. See the <a href="operator-reference.html#local-task-memory">operator setup and pause controls</a>.</p>
 <p>If your harness supports a local MCP server, the <a href="operator-reference.html#task-memory-mcp">optional Postquay connection</a> exposes the same task reads and saves through the approved workspace session.</p>
 
+<h3>Tested harnesses on Linux</h3>
+<table class="keys">
+<caption>Controlled task memory pilot</caption>
+<thead><tr><th scope="col">Harness</th><th scope="col">Save and resume</th><th scope="col">Checkpoint</th></tr></thead>
+<tbody>
+<tr><th scope="row">Claude Code 2.1.358</th><td>Passed</td><td>Opt-in Stop</td></tr>
+<tr><th scope="row">Codex 0.179.0</th><td>Passed</td><td>Opt-in Stop</td></tr>
+<tr><th scope="row">Grok Build 1.0.122</th><td>Passed</td><td>Manual save</td></tr>
+<tr><th scope="row">Antigravity 1.6.5</th><td>Sign-in required for the conversation test</td><td>Unverified</td></tr>
+<tr><th scope="row">OpenCode 2.5.1</th><td>Passed</td><td>Manual save</td></tr>
+<tr><th scope="row">Pi 1.12.0</th><td>Passed with CLI and MCP</td><td>Opt-in callback</td></tr>
+<tr><th scope="row">Oh My Pi 19.9.1</th><td>Passed</td><td>Opt-in callback</td></tr>
+</tbody>
+</table>
+<p>Use explicit save and resume whenever a checkpoint integration is unavailable. See the <a href="operator-reference.html#memory-pilot">operator compatibility notes</a> for project trust, MCP and connection troubleshooting.</p>
+
 <h3>Share a task with an authorised team</h3>
 <p>Open the task and press <kbd>s</kbd>. Choose the remote channel, select the saved updates to include and review the brief and contents. Type <code>SHARE</code> to send that preview. The receiving agent can read the same task ID through its approved binding to that channel.</p>
 <p>After sharing a task, ask the agent to read its shared brief and save updates intended for the team. Press <kbd>h</kbd> in Tasks from the shared project to see its sync status. <strong>Saved here · pending sync</strong> means this device has the update. <strong>Synced</strong> means the server accepted it. <strong>Held</strong> shows why an update needs attention. A task without a share stays <strong>local only</strong>.</p>
