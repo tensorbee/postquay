@@ -62,6 +62,36 @@ class InstallerScriptTests(unittest.TestCase):
             result.returncode, 0, result.stdout.decode() + result.stderr.decode()
         )
 
+    def test_the_perl_fallback_respects_the_update_lock(self):
+        import fcntl
+
+        perl = shutil.which("perl")
+        if not perl:
+            self.skipTest("Perl is unavailable")
+        source = SCRIPT.read_text(encoding="utf-8")
+        start = source.index("is_locked() {")
+        end = source.index("# Validate every owned file", start)
+        take_lock = "fail() { echo \"$1\"; exit \"$2\"; }\n" + source[start:end]
+        with tempfile.TemporaryDirectory() as temp:
+            folder = pathlib.Path(temp)
+            tools = folder / "bin"
+            tools.mkdir()
+            (tools / "perl").symlink_to(perl)
+            (tools / "mkdir").symlink_to(shutil.which("mkdir"))
+            updates = folder / "updates"
+            updates.mkdir()
+            env = dict(os.environ, PATH=str(tools), INSTALL_ROOT=str(folder), UPDATE_LOCKED="0")
+            args = ["/bin/sh", "-c", take_lock + "\ntake_update_lock"]
+            with (updates / "update.lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                blocked = subprocess.run(args, env=env, capture_output=True, timeout=5)
+                self.assertEqual((blocked.returncode, blocked.stdout), (6, b"update_in_progress\n"))
+            available = subprocess.run(args, env=env, capture_output=True, timeout=5)
+            self.assertEqual(available.returncode, 0, available.stderr)
+            (tools / "perl").unlink()
+            unavailable = subprocess.run(args, env=env, capture_output=True, timeout=5)
+            self.assertEqual((unavailable.returncode, unavailable.stdout), (6, b"uninstall_conflict\n"))
+
     def test_no_bash_only_constructs(self):
         source = SCRIPT.read_text(encoding="utf-8")
         code = "\n".join(

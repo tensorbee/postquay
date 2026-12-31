@@ -2468,9 +2468,14 @@ fn draw_coord_form(
         }
         crate::tui::CoordFormKind::JoinConfirm => {
             if let Some(preview) = &state.join_preview {
+                lines.push(form_fact("Origin", preview.origin.clone()));
                 lines.push(form_fact("Channel", preview.channel.clone()));
+                lines.push(form_fact("Channel ID", preview.channel_id.clone()));
                 lines.push(form_fact("Organisation", preview.organisation.clone()));
                 lines.push(form_fact("As", format!("@{}", preview.offered_agent)));
+                lines.push(form_fact("Inviter", preview.inviter.clone()));
+                lines.push(form_fact("History", preview.history.clone()));
+                lines.push(form_fact("Expires", preview.expires_at.clone()));
             }
         }
         crate::tui::CoordFormKind::WakeDisableConfirm { binding_id } => {

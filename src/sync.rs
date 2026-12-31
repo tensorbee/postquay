@@ -496,6 +496,7 @@ pub struct SyncRuntime {
     /// The daemon's process-local local-retention previews (F-044). One per
     /// profile and channel, fifteen minutes, lost on restart.
     pub history_previews: crate::retention::HistoryPreviewStore,
+    pub(crate) hydration_resets: crate::service::UnsettledHydrations,
 }
 
 impl Default for SyncRuntime {
@@ -555,6 +556,7 @@ impl Default for SyncRuntime {
             retirement_cursor: HashMap::new(),
             retirement_retry_at: HashMap::new(),
             history_previews: crate::retention::HistoryPreviewStore::default(),
+            hydration_resets: Default::default(),
         }
     }
 }

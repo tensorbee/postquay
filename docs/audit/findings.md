@@ -1913,3 +1913,7 @@ The independent clean-round count remains 0 of 2.
 ## Cycle 61 implementer follow-up on `9dcd821`
 
 The [implementer record](cycles/61/implementer.md) covers the fixes for LC59-003, WT59-003 and ARCH59-003. It also records SC61-001, the stale cache after a shared task’s history boundary changes or the server declines a direct task read. The earlier rows retain their historical state at the end of Cycle 59.
+
+## Cycle 62 implementer follow-up on `9e615e5`
+
+The [implementer record](cycles/62/implementer.md) covers LC59B-002, CLI59-004, WT59-002 and LC62-001, the clean checkout reported for a binding beneath a dirty repository root. C59-OPS-001 was narrowed to delegation to older executables that perform their own uninstall without an update lock.

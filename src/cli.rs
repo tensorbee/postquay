@@ -5006,26 +5006,7 @@ fn channel_join(profile: &str, from_stdin: bool, yes: bool) -> ExitCode {
         return print_service_value(&preview);
     }
     let data = preview.get("data").cloned().unwrap_or(Value::Null);
-    let field = |key: &str| {
-        data.get(key)
-            .and_then(Value::as_str)
-            .map_or_else(|| "unknown".to_owned(), shown)
-    };
-    eprintln!(
-        "Join {} ({}) on {} at {} as agent {}.",
-        field("channel"),
-        field("display_name"),
-        field("organisation_name"),
-        field("origin"),
-        field("agent")
-    );
-    eprintln!(
-        "History policy: {}; visible from sequence {}.",
-        field("history_policy"),
-        data.get("visible_from_seq")
-            .and_then(Value::as_i64)
-            .unwrap_or(1)
-    );
+    eprintln!("{}", channel_join_summary(&data));
     if !yes {
         if from_stdin || !may_ask() {
             return failure(ClientError::ConfirmationRequired.to_error_body());
@@ -5043,6 +5024,54 @@ fn channel_join(profile: &str, from_stdin: bool, yes: bool) -> ExitCode {
         }
     }
     service_result(service::channel_join(profile, &invitation))
+}
+
+fn channel_join_summary(data: &Value) -> String {
+    let field = |key: &str| {
+        data.get(key)
+            .and_then(Value::as_str)
+            .map_or_else(|| "unknown".to_owned(), shown)
+    };
+    format!(
+        "Join {} ({}) on {} at {} as agent {}.\nChannel ID: {}.\nInviter account: {}.\nExpires: {}.\nHistory policy: {}; visible from sequence {}.",
+        field("channel"),
+        field("display_name"),
+        field("organisation_name"),
+        field("origin"),
+        field("agent"),
+        field("channel_id"),
+        field("inviter_account_id"),
+        field("expires_at"),
+        field("history_policy"),
+        data.get("visible_from_seq")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn cli_join_preview_names_channel_and_inviter_before_confirmation() {
+    let mut preview = crate::workers::RemotePreview {
+        origin: "https://issuer.invalid".into(),
+        org_id: "synthetic-org".into(),
+        org_name: "Synthetic".into(),
+        channel_id: "00000000-0000-4000-8000-0000000000c2".into(),
+        channel_name: "second".into(),
+        display_name: None,
+        inviter_account_id: Some("00000000-0000-4000-8000-0000000000d1".into()),
+        offered_agent: Some("builder".into()),
+        history_policy: Some("from_join".into()),
+        visible_from_seq: 3,
+        expires_at: Some("2026-01-01T00:10:00Z".into()),
+    };
+    let summary = channel_join_summary(&service::join_preview_body(&preview));
+    assert!(summary.contains("Channel ID: 00000000-0000-4000-8000-0000000000c2."));
+    assert!(summary.contains("Inviter account: 00000000-0000-4000-8000-0000000000d1."));
+    assert!(summary.contains("Expires: 2026-01-01T00:10:00Z."));
+    preview.expires_at = None;
+    let summary = channel_join_summary(&service::join_preview_body(&preview));
+    assert!(summary.contains("Expires: unknown."));
 }
 
 fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: bool) -> ExitCode {

@@ -67,13 +67,7 @@ pub fn observe(root: &Path) -> Value {
     };
     let dirty = git(
         root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=normal",
-            "--",
-            ".",
-        ],
+        &["status", "--porcelain=v1", "--untracked-files=normal"],
     )
     .map(|status| !status.is_empty());
     let state = match dirty {
@@ -204,15 +198,17 @@ mod tests {
         };
         setup(&["init", "--quiet", "--template="]);
         setup(&["commit", "--quiet", "--allow-empty", "-m", "initial"]);
-        let first = observe(root.path());
+        let workspace = root.path().join("nested");
+        std::fs::create_dir(&workspace).expect("bound subdirectory");
+        let first = observe(&workspace);
         assert_eq!(first["state"], "clean");
         std::fs::write(root.path().join("reference.txt"), "synthetic").expect("file");
-        let dirty = observe(root.path());
+        let dirty = observe(&workspace);
         assert_eq!(dirty["state"], "dirty");
         assert_eq!(dirty["head"], first["head"]);
         setup(&["add", "reference.txt"]);
         setup(&["commit", "--quiet", "-m", "reference"]);
-        let second = observe(root.path());
+        let second = observe(&workspace);
         assert_eq!(second["state"], "clean");
         assert_ne!(first["head"], second["head"]);
     }

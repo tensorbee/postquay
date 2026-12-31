@@ -757,7 +757,6 @@ fn daemon_loop(
     let mut pending_attachments: Vec<PendingAttach> = Vec::new();
     let mut pending_uploads: Vec<PendingUpload> = Vec::new();
     let mut pending_hydrations: Vec<PendingHydration> = Vec::new();
-    let mut unsettled_hydrations = UnsettledHydrations::default();
     let mut store_check = StoreCheck::default();
     let mut pending_checksums: Vec<PendingChecksums> = Vec::new();
     let mut pending_waits: Vec<PendingWait> = Vec::new();
@@ -1004,7 +1003,12 @@ fn daemon_loop(
             }
             if done {
                 let entry = pending_hydrations.remove(hydration_index);
-                unsettled_hydrations.add(journal, &entry);
+                sync_runtime.hydration_resets.add(
+                    journal,
+                    &entry.channel_id,
+                    &entry.message_id,
+                    entry.attachment_index,
+                );
                 if let Some(connection) = entry.connection
                     && let Some(outcome) = entry.outcome
                 {
@@ -1020,7 +1024,7 @@ fn daemon_loop(
             }
         }
 
-        unsettled_hydrations.settle(journal);
+        sync_runtime.hydration_resets.settle(journal);
 
         store_check.run(journal, profiles, workers, sync_runtime, Some(wake));
 
@@ -4983,27 +4987,25 @@ impl PendingWait {
 /// Downloads that ended when the journal could not be written. Their rows still
 /// say `hydrating`, which refuses another download.
 #[derive(Default)]
-struct UnsettledHydrations {
+pub(crate) struct UnsettledHydrations {
     rows: Vec<(String, String, i64)>,
     next_try: Option<Instant>,
 }
 
 impl UnsettledHydrations {
-    fn add(&mut self, journal: &Journal, ended: &PendingHydration) {
-        let row = attachments::load_attachment(
-            journal.connection(),
-            &ended.channel_id,
-            &ended.message_id,
-            ended.attachment_index,
-        );
+    fn add(&mut self, journal: &Journal, channel: &str, message: &str, index: i64) {
+        let row = attachments::load_attachment(journal.connection(), channel, message, index);
         let settled =
             matches!(&row, Ok(None)) || matches!(&row, Ok(Some(row)) if row.state != "hydrating");
         if !settled {
-            self.rows.push((
-                ended.channel_id.clone(),
-                ended.message_id.clone(),
-                ended.attachment_index,
-            ));
+            self.rows
+                .push((channel.to_owned(), message.to_owned(), index));
+        }
+    }
+
+    fn reset_or_defer(&mut self, journal: &Journal, channel: &str, message: &str, index: i64) {
+        if attachments::reset_hydration(journal.connection(), channel, message, index).is_err() {
+            self.add(journal, channel, message, index);
         }
     }
 
@@ -7009,7 +7011,7 @@ fn attachment_envelope(
 #[allow(clippy::too_many_arguments)] // The dispatch state is explicit.
 fn start_hydration(
     journal: &mut Journal,
-    sync_runtime: &SyncRuntime,
+    sync_runtime: &mut SyncRuntime,
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
     files: &FilePool,
@@ -7302,6 +7304,14 @@ fn start_hydration(
             Err(error) => reply(error),
         };
     }
+    // A later hydration can replace a removed attachment at the same key.
+    // Discard any earlier deferred reset before handing out the new download.
+    sync_runtime
+        .hydration_resets
+        .rows
+        .retain(|(channel, message, index)| {
+            channel != &context.channel_id || message != message_id || *index != file_id
+        });
     let nonce = Uuid::new_v4().to_string();
     let temp = attachments::cache_temp_file(spool.state_dir(), &context.channel_id, &nonce);
     let final_path =
@@ -7361,8 +7371,8 @@ fn start_hydration(
         })),
         None => {
             // Nothing was fetched, so nothing is known to be wrong with it.
-            let _ = attachments::reset_hydration(
-                journal.connection(),
+            sync_runtime.hydration_resets.reset_or_defer(
+                journal,
                 &context.channel_id,
                 message_id,
                 file_id,
@@ -38741,7 +38751,12 @@ mod tests {
             report(DownloadOutcome::Failed),
         );
         let mut unsettled = UnsettledHydrations::default();
-        unsettled.add(&journal, &hydration);
+        unsettled.add(
+            &journal,
+            &hydration.channel_id,
+            &hydration.message_id,
+            hydration.attachment_index,
+        );
         unsettled.settle(&journal);
         assert_eq!(unsettled.rows.len(), 1);
         journal
@@ -38752,7 +38767,12 @@ mod tests {
         unsettled.settle(&journal);
         assert!(unsettled.rows.is_empty());
         assert_eq!(state(&journal), "remote");
-        unsettled.add(&journal, &hydration);
+        unsettled.add(
+            &journal,
+            &hydration.channel_id,
+            &hydration.message_id,
+            hydration.attachment_index,
+        );
         assert!(unsettled.rows.is_empty(), "this one is settled");
 
         // A caller who waited too long is answered, and the download goes on:
@@ -42219,7 +42239,7 @@ mod tests {
             .expect("context");
         let result = start_hydration(
             &mut harness.journal,
-            &harness.sync_runtime,
+            &mut harness.sync_runtime,
             &harness.runtime,
             &mut harness.workers,
             &harness.files,
@@ -42240,6 +42260,45 @@ mod tests {
             !removed.lock().unwrap().contains(&final_path),
             "FilePool::remove must not be queued asynchronously for final_path"
         );
+    }
+
+    #[test]
+    fn a_refused_attachment_submission_retries_a_failed_journal_reset() {
+        let mut harness = Harness::new();
+        let workspace = tempfile::tempdir().unwrap();
+        harness.remote_capability(workspace.path());
+        let (channel, agent) = harness.remote_agent();
+        let message = Uuid::new_v4().to_string();
+        let db = harness.journal.connection();
+        db.execute(
+            "INSERT INTO messages (channel_id, message_id, thread_id, sender_agent_id,
+                kind, subject, body, requires_response, created_at)
+             VALUES (?1, ?2, ?2, ?3, 'status', '', '', 0, 'time')",
+            rusqlite::params![channel, message, agent],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO message_attachments (channel_id, message_id, attachment_index,
+               origin, name, size_bytes, sha256, blob_id, verification_state, created_at)
+             VALUES (?1, ?2, 1, 'remote', 'synthetic.txt', 1, ?3, ?4, 'hydrating', 'time')",
+            rusqlite::params![channel, message, "a".repeat(64), Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_reset BEFORE UPDATE ON message_attachments
+             BEGIN SELECT RAISE(ABORT, 'synthetic reset failure'); END;",
+        )
+        .unwrap();
+        let resets = &mut harness.sync_runtime.hydration_resets;
+        resets.reset_or_defer(&harness.journal, &channel, &message, 1);
+        assert_eq!(resets.rows.len(), 1);
+        db.execute_batch("DROP TRIGGER fail_reset").unwrap();
+        resets.settle(&harness.journal);
+        let attachment = attachments::load_attachment(db, &channel, &message, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(attachment.state, "remote");
+        assert!(resets.rows.is_empty());
     }
 
     #[test]

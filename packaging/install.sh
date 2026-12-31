@@ -1066,6 +1066,10 @@ is_locked() {
     flock -n "$lock" true 2>/dev/null && return 1
     return 0
   fi
+  if command -v perl >/dev/null 2>&1; then
+    perl -MFcntl=LOCK_EX,LOCK_NB -e 'exit(flock(STDIN, LOCK_EX | LOCK_NB) ? 0 : 1)' < "$lock" && return 1
+    return 0
+  fi
   if command -v lockf >/dev/null 2>&1; then
     lockf -k -s -t 0 "$lock" true 2>/dev/null && return 1
     return 0
@@ -1081,8 +1085,8 @@ refuse_during_update() {
   fi
 }
 
-# The same, and keep an updater from starting until this script ends. Without
-# flock the script can only look whether one is running now.
+# Keep the lock on the shell's open file description until this script ends.
+# Perl can take that same flock where the standalone flock command is absent.
 take_update_lock() {
   [ "$UPDATE_LOCKED" -eq 0 ] || return 0
   update_lock=$INSTALL_ROOT/updates/update.lock
@@ -1090,14 +1094,21 @@ take_update_lock() {
     fail uninstall_conflict 6 "the update lock is a symbolic link"
   fi
   refuse_during_update
-  command -v flock >/dev/null 2>&1 || return 0
+  if ! command -v flock >/dev/null 2>&1 && ! command -v perl >/dev/null 2>&1; then
+    fail uninstall_conflict 6 "changing this managed install requires flock or Perl to hold its update lock"
+  fi
   mkdir "$INSTALL_ROOT/updates" 2>/dev/null || true
   # A failed redirection of exec would end the script without a message.
   if ! (: >> "$update_lock") 2>/dev/null; then
     fail uninstall_conflict 6 "the update lock could not be opened"
   fi
   exec 9>> "$update_lock"
-  flock -n 9 || fail update_in_progress 6 "an update of this install is running; try again when it has finished"
+  if command -v flock >/dev/null 2>&1; then
+    flock -n 9 || fail update_in_progress 6 "an update of this install is running; try again when it has finished"
+  else
+    perl -MFcntl=LOCK_EX,LOCK_NB -e 'exit(flock(STDIN, LOCK_EX | LOCK_NB) ? 0 : 1)' <&9 ||
+      fail update_in_progress 6 "the install update lock could not be taken"
+  fi
   UPDATE_LOCKED=1
 }
 

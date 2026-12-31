@@ -24,3 +24,5 @@ Linux x86-64 has direct suite, walkthrough and browser evidence. Windows GNU x86
 Cycle 60 follow-up started from S16 tag `s16` at `0a7b4f5`. [Implementer checks](cycles/60/implementer.md) include release rollback, credential acknowledgement, mobile refresh and S16 review/inbox interaction. The change reopens the audit and does not count towards the two independent clean rounds.
 
 The [Cycle 61 implementer checks](cycles/61/implementer.md) exercise shared task history after a visibility change, a delayed membership probe, the used-link recovery page and benchmark startup. Windows GNU cross-Clippy and Linux Chromium accessibility checks passed on the Cycle 61 tree. Shared review and offline guide browser checks used synthetic loopback data.
+
+The [Cycle 62 implementer checks](cycles/62/implementer.md) cover a nested S13 binding, failed attachment-reset recovery, CLI and terminal invitation confirmation, and the installer’s lock on hosts without standalone flock. The native installer run used synthetic releases on Linux x86-64. Native macOS evidence for the Perl fallback is outstanding.

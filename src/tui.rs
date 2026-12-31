@@ -1251,6 +1251,7 @@ pub struct JoinPreviewView {
     pub origin: String,
     pub organisation: String,
     pub channel: String,
+    pub channel_id: String,
     pub offered_agent: String,
     pub inviter: String,
     pub history: String,
@@ -1266,6 +1267,7 @@ impl JoinPreviewView {
             origin: sanitize(text("origin")?, 96),
             organisation: sanitize(text("organisation_name").unwrap_or("unknown"), 48),
             channel: sanitize(text("channel")?, 48),
+            channel_id: sanitize(text("channel_id").unwrap_or("unknown"), 36),
             offered_agent: sanitize(text("agent")?, 32),
             inviter: sanitize(text("inviter_account_id").unwrap_or("unknown"), 64),
             history: sanitize(text("history_policy").unwrap_or("unknown"), 16),
@@ -10520,16 +10522,36 @@ mod tests {
         assert_eq!(preview.inviter, "00000000-0000-4000-8000-0000000000d1");
         assert_eq!(preview.history, "from_join");
         assert_eq!(preview.expires_at, "2026-01-01T00:10:00Z");
-        let screen = text(&render(&state, 140, 40, true));
-        assert!(screen.contains("second"), "{screen}");
-        assert!(screen.contains("@builder"), "{screen}");
-        assert!(!screen.contains("unknown"), "{screen}");
+        for (width, height) in [(64, 20), (140, 40)] {
+            let screen = text(&render(&state, width, height, true));
+            for fact in [
+                "https://issuer.invalid",
+                "second",
+                "00000000-0000-4000-8000-0000000000c2",
+                "@builder",
+                "00000000-0000-4000-8000-0000000000d1",
+                "from_join",
+                "2026-01-01T00:10:00Z",
+                "Type JOIN",
+            ] {
+                assert!(
+                    screen.contains(fact),
+                    "{width}×{height} missed {fact}: {screen}"
+                );
+            }
+        }
 
         // An older server sends no expiry; that is said and does not stop it.
         let mut older = join_preview_value();
         older["expires_at"] = Value::Null;
         let state = ready(older);
-        assert_eq!(state.join_preview.expect("a preview").expires_at, "unknown");
+        let screen = text(&render(&state, 64, 20, true));
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains("Expires") && line.contains("unknown")),
+            "{screen}"
+        );
 
         // Nobody confirms a channel or agent that is not named.
         for field in ["channel", "agent"] {
