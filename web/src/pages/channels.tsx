@@ -338,8 +338,10 @@ function ChannelView({
       list.current.scrollTop = open.offsetTop - list.current.offsetTop
     }
     // The keyboard stays on the link that was used.
-    if (followed.current === channelId) open?.focus({ preventScroll: true })
-    followed.current = undefined
+    if (open && followed.current === channelId) {
+      open.focus({ preventScroll: true })
+      followed.current = undefined
+    }
   }, [channelId, followed])
   // Losing the channel is seen here first. The list then takes the page away.
   const lost = Boolean(detail.error) && !detail.data
@@ -375,7 +377,12 @@ function ChannelView({
             <Link
               key={channel.channel_id}
               href={`/channels/${channel.channel_id}`}
-              onClick={() => (followed.current = channel.channel_id)}
+              onClick={(event) => {
+                if (channel.channel_id !== channelId && !event.defaultPrevented &&
+                    !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+                  followed.current = channel.channel_id
+                }
+              }}
               aria-current={channel.channel_id === channelId ? 'page' : undefined}
               className={cn(
                 'rounded-control px-3 py-1 font-semibold hover:bg-line',
@@ -406,6 +413,11 @@ function ChannelView({
         <p className="ml-auto text-sm text-quiet" role="status">
           {live}
         </p>
+        {error || detail.error ? (
+          <div className="w-full">
+            <Problem>{error ?? detail.error}</Problem>
+          </div>
+        ) : null}
       </div>
       <div
         className={cn(
@@ -413,7 +425,6 @@ function ChannelView({
           reading && 'hidden',
         )}
       >
-        <Problem>{error ?? detail.error}</Problem>
         {detail.data?.reviews?.length ? (
           <section aria-labelledby="channel-reviews" className="border-b border-line px-5 py-4">
             <div className="flex flex-wrap items-center justify-between gap-2">

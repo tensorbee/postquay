@@ -264,6 +264,23 @@ pub fn mutate(
     };
     let id = Uuid::parse_str(&input.mutation.review_id).map_err(|_| AuthError::InvalidPayload)?;
     let view = review::show(&tx, &actor, id, Some(input.mutation.pass)).map_err(error)?;
+    let recipient = if matches!(input.mutation.action, Action::Rerequest { .. }) {
+        if view["requester_id"].as_str() != Some(&member.agent_id) {
+            return Err(AuthError::NotFound);
+        }
+        Some(tx.query_row(
+            "SELECT n.name FROM channel_agent_names n
+             JOIN channel_agents a USING (channel_id, agent_id)
+             JOIN channel_memberships m USING (channel_id, agent_id)
+             JOIN review_threads t ON t.channel_id = n.channel_id AND t.reviewer_id = n.agent_id
+             WHERE t.channel_id = ?1 AND t.review_id = ?2 AND n.retired_at IS NULL
+              AND a.state = 'active' AND m.state = 'active' AND m.visible_from_seq <= t.visibility_seq",
+            params![channel.channel_id, id.to_string()],
+            |row| row.get::<_, String>(0),
+        ).optional().map_err(store)?.ok_or(AuthError::NotFound)?)
+    } else {
+        None
+    };
     let observation = Observation {
         now: &rfc3339_utc(now),
         origin_binding: None,
@@ -278,10 +295,10 @@ pub fn mutate(
         review::mutations::mutate(&tx, &actor, &input.mutation, &observation).map_err(error)?;
     tx.commit().map_err(store)?;
     if matches!(input.mutation.action, Action::Rerequest { .. }) {
-        let parent = view["thread_id"].as_str().ok_or(AuthError::NotFound)?;
+        let parent = view["thread_id"].as_str();
         let notice = receipt["notice_id"].as_str().ok_or(AuthError::Internal)?;
         let pass = receipt["pass"].as_i64().ok_or(AuthError::Internal)?;
-        let publish = messages::PublishInput {
+        let mut publish = messages::PublishInput {
             channel_id: channel.channel_id.clone(),
             message_id: notice.to_owned(),
             operation_id: notice.to_owned(),
@@ -289,7 +306,7 @@ pub fn mutate(
             session_id: session,
             kind: "clarification".to_owned(),
             recipient: None,
-            reply_to: Some(parent.to_owned()),
+            reply_to: parent.map(str::to_owned),
             subject: String::new(),
             body: format!(
                 "Re-review requested for review {id}, pass {pass}. Use postquay agent review show --id {id} --pass {pass} --json."
@@ -300,12 +317,50 @@ pub fn mutate(
             lease_id: None,
             fencing: None,
         };
-        messages::publish_with_hints(db, context, &publish, now, hints)?;
+        let thread: Option<String> = db
+            .query_row(
+                "SELECT COALESCE(m.thread_id, ?4, r.message_id) FROM message_receipts r
+             LEFT JOIN messages m ON m.channel_id = r.channel_id AND m.message_id = r.message_id
+             WHERE r.channel_id = ?1 AND r.sender_agent_id = ?2 AND r.operation_id = ?3",
+                params![channel.channel_id, member.agent_id, notice, parent],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(store)?;
+        let thread = match thread {
+            Some(thread) => thread,
+            None => {
+                let needs_question = if parent.is_some() {
+                    match messages::publish_with_hints(db, context, &publish, now, hints) {
+                        Ok(_) => false,
+                        Err(
+                            AuthError::ThreadResolved
+                            | AuthError::ThreadRetired
+                            | AuthError::InvalidParent,
+                        ) => true,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    true
+                };
+                if needs_question {
+                    publish.kind = "question".to_owned();
+                    publish.reply_to = None;
+                    publish.subject = format!("Re-review requested {id}");
+                    publish.recipient = recipient;
+                    publish.requires_response = Some(true);
+                    messages::publish_with_hints(db, context, &publish, now, hints)?;
+                    notice.to_owned()
+                } else {
+                    parent.ok_or(AuthError::Internal)?.to_owned()
+                }
+            }
+        };
         db.execute(
             "UPDATE review_passes SET thread_id = ?4 WHERE channel_id = ?1 AND review_id = ?2 AND pass = ?3",
-            params![channel.channel_id, id.to_string(), pass, parent],
+            params![channel.channel_id, id.to_string(), pass, thread],
         ).map_err(store)?;
-        receipt["thread_id"] = json!(parent);
+        receipt["thread_id"] = json!(thread);
     }
     Ok(receipt)
 }

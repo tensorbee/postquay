@@ -223,6 +223,23 @@ pub(super) fn connect(options: ConnectOptions) -> ExitCode {
     run_connect(options).unwrap_or_else(|code| code)
 }
 
+fn finish_connect(
+    saved: Result<Value, service::ServiceError>,
+    revoke_unsaved: impl FnOnce(),
+) -> Result<Value, ExitCode> {
+    match saved {
+        Ok(value) if value["ok"] == true => Ok(value),
+        result => {
+            // Only an explicit refusal establishes that the new credential was
+            // not saved. Losing the daemon's reply can happen after commit.
+            if result.as_ref().is_ok_and(|value| value["ok"] == false) {
+                revoke_unsaved();
+            }
+            Err(service_result(result))
+        }
+    }
+}
+
 fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
     let client_failure = |error: ClientError| failure(error.to_error_body());
     let interactive = !options.yes && !options.json && is_interactive();
@@ -339,17 +356,11 @@ fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
         access_token: credentials.access_token.as_str(),
         access_expires_at: &credentials.access_expires_at,
     });
-    let value = match saved {
-        Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => value,
-        result => {
-            // Nothing was saved, so end the credential the server just issued.
-            // Not for a key: that would sign out everything else that uses it.
-            if by_link {
-                let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
-            }
-            return Err(service_result(result));
+    let value = finish_connect(saved, || {
+        if by_link {
+            let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
         }
-    };
+    })?;
     if options.json {
         super::print_json(&value);
         return Ok(ExitCode::SUCCESS);
@@ -1002,6 +1013,21 @@ pub(super) fn run_agent(program: String, args: Vec<String>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_only_revokes_after_a_confirmed_local_refusal() {
+        let revoked = std::cell::Cell::new(false);
+        let dropped = service::ServiceError::Ended {
+            command: "login_complete".to_owned(),
+            operation_id: None,
+        };
+        assert!(finish_connect(Err(dropped), || revoked.set(true)).is_err());
+        assert!(!revoked.get());
+        let refused =
+            json!({"ok":false,"error":{"code":"invalid_payload","description":"fixture"}});
+        assert!(finish_connect(Ok(refused), || revoked.set(true)).is_err());
+        assert!(revoked.get());
+    }
 
     #[test]
     fn a_link_gives_the_origin_and_code() {

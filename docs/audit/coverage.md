@@ -20,3 +20,5 @@ Cycle 58 remediation (`PQ-112`). Linux x86-64 passed `scripts/verify.py` in a di
 Cycle 59 on `8971433` has [six validated specialist reports](cycles/59) and seven missing passes. The clean-round count remains 0 of 2.
 
 Platforms: Linux on x86-64 is verified directly on Cycle 40+ (`77/77` Rust suites, `scripts/verify.py`, 57/57 CLI/TUI walkthrough, Chromium WCAG 2.2 AA). macOS on Apple silicon and Linux on arm64 were verified through Cycle 39 (`3794513`) and Windows x86-64 was cross-linted through Cycle 39; post-Cycle-40 macOS arm64, Intel Mac, and Windows cross-lint/runtime remain untested on this host until run on those platforms / CI.
+
+Cycle 60 follow-up started from S16 tag `s16` at `0a7b4f5`. [Implementer checks](cycles/60/implementer.md) include release rollback, credential acknowledgement, mobile refresh and S16 review/inbox interaction. The change reopens the audit and does not count towards the two independent clean rounds.

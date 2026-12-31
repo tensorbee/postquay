@@ -271,23 +271,13 @@ pub fn mutate(
         review::mutations::mutate(&tx, &actor, &input, &observation).map_err(error)?;
     tx.commit().map_err(storage)?;
     if matches!(input.action, Action::Rerequest { .. }) {
-        let parent = view["thread_id"].as_str().ok_or_else(unavailable)?;
+        let notice = receipt["notice_id"]
+            .as_str()
+            .ok_or_else(|| error(review::Error::Store))?;
         let pass = receipt["pass"]
             .as_i64()
             .ok_or_else(|| error(review::Error::Store))?;
-        let fields = json!({
-            "kind":"clarification", "operation_id":receipt["notice_id"], "parent_id":parent,
-            "body": format!("Re-review requested for review {id}, pass {pass}. Use postquay agent review show --id {id} --pass {pass} --json."),
-        });
-        let sent = messages::reply(
-            db,
-            context,
-            &attribution(grant),
-            fields.as_object().expect("notice fields"),
-        )?;
-        let thread = sent["thread_id"]
-            .as_str()
-            .ok_or_else(|| error(review::Error::Store))?;
+        let thread = rereview_notice(db, context, grant, &view, id, pass, notice)?;
         db.execute(
             "UPDATE review_passes SET thread_id = ?4 WHERE channel_id = ?1 AND review_id = ?2 AND pass = ?3",
             params![actor.channel, id.to_string(), pass, thread],
@@ -295,6 +285,71 @@ pub fn mutate(
         receipt["thread_id"] = json!(thread);
     }
     Ok(receipt)
+}
+
+fn rereview_notice(
+    db: &mut Connection,
+    context: &Context,
+    grant: &Grant,
+    view: &Value,
+    id: Uuid,
+    pass: i64,
+    notice: &str,
+) -> Result<String, ErrorBody> {
+    match messages::receipt(db, context, notice) {
+        Ok(receipt) => {
+            return receipt["thread_id"]
+                .as_str()
+                .or_else(|| view["thread_id"].as_str())
+                .or_else(|| receipt["message_id"].as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| error(review::Error::Store));
+        }
+        Err(error) if error.code == "unknown_receipt" => {}
+        Err(error) => return Err(error),
+    }
+    let attribution = attribution(grant);
+    let body = format!(
+        "Re-review requested for review {id}, pass {pass}. Use postquay agent review show --id {id} --pass {pass} --json."
+    );
+    if let Some(parent) = view["thread_id"].as_str() {
+        let fields = json!({
+            "kind": "clarification", "operation_id": notice, "parent_id": parent, "body": body,
+        });
+        match messages::reply(
+            db,
+            context,
+            &attribution,
+            fields.as_object().expect("notice fields"),
+        ) {
+            Ok(_) => return Ok(parent.to_owned()),
+            Err(error) if matches!(error.code, "thread_resolved" | "invalid_parent") => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let recipient: String = db
+        .query_row(
+            "SELECT display_name FROM memberships WHERE channel_id = ?1 AND agent_id = ?2",
+            params![context.channel_id, view["reviewer_id"].as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .ok_or_else(unavailable)?;
+    let fields = json!({
+        "kind": "question", "operation_id": notice, "to": recipient,
+        "subject": format!("Re-review requested {id}"), "body": body,
+    });
+    let sent = messages::send(
+        db,
+        context,
+        &attribution,
+        fields.as_object().expect("notice fields"),
+    )?;
+    sent["thread_id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| error(review::Error::Store))
 }
 
 pub fn list(

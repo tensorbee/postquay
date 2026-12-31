@@ -1016,6 +1016,41 @@ fn review_requests_pin_targets_and_replay_one_notice() {
     assert_eq!(historical["verdict"]["head"], head);
     assert_eq!(historical["findings"][0]["state"], "open");
 
+    let message = |cwd: &Path, binding: &str, verb: &str, input: Value| {
+        ok(agent::session_run_stdin(
+            &home,
+            cwd,
+            binding,
+            &["agent", verb, "--stdin", "--json"],
+            input.to_string().as_bytes(),
+        ))
+    };
+    let answered = message(
+        &reviewer_root,
+        &second,
+        "reply",
+        json!({
+            "operation_id": Uuid::new_v4().to_string(), "parent_id": receipt["thread_id"],
+            "kind":"answer","body":"The ordinary conversation is settled.",
+        }),
+    );
+    message(
+        &root,
+        &first,
+        "resolve",
+        json!({
+            "operation_id":Uuid::new_v4().to_string(),"parent_id":answered["message_id"],"body":"Closing the conversation.",
+        }),
+    );
+    let reopen = payload(id, 2, json!({"target":next_target}));
+    let third = ok(write(&root, &first, "rerequest", &reopen));
+    assert_eq!(third["pass"], 3);
+    assert_ne!(third["thread_id"], receipt["thread_id"]);
+    assert_eq!(
+        ok(write(&root, &first, "rerequest", &reopen))["thread_id"],
+        third["thread_id"]
+    );
+
     let late = ok(request(
         &json!({ "operation_id":Uuid::new_v4().to_string(),"reviewer":"reviewer","target":{"repository":"synthetic","base":base,"head":head,"scope":"Check the initial pass."} }),
     ));
@@ -1051,10 +1086,9 @@ fn review_requests_pin_targets_and_replay_one_notice() {
     ));
     let rows = queue["reviews"].as_array().unwrap();
     assert_eq!(rows.iter().filter(|row| row["review_id"] == id).count(), 1);
-    assert!(
-        rows.iter()
-            .any(|row| row["review_id"] == id && row["status"] == "clean" && row["head"] == fixed)
-    );
+    assert!(rows.iter().any(|row| row["review_id"] == id
+        && row["status"] == "awaiting_re_review"
+        && row["head"] == fixed));
     assert!(
         rows.iter()
             .any(|row| row["review_id"] == missing["review_id"] && row["status"] == "blocked")

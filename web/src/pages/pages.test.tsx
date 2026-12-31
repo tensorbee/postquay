@@ -300,6 +300,15 @@ test('the keyboard stays on the channel link that was used', async () => {
   expect(document.activeElement).toBe(document.body)
   link.focus()
   fireEvent.click(link)
+  // Two background list refreshes can remount the old view before the route settles.
+  answers['GET /channels'] = () => ({ channels: [other] })
+  fireEvent(document, new Event('visibilitychange'))
+  await screen.findByRole('heading', { name: 'You cannot see this channel' })
+  answers['GET /channels'] = () => ({
+    channels: [{ ...channel, name: 'updated checkout' }, other],
+  })
+  fireEvent(document, new Event('visibilitychange'))
+  await screen.findByRole('link', { name: 'updated checkout' })
   rerender(<Channels channelId="c2" />)
   const open = screen.getByRole('link', { name: 'search' })
   expect(open.getAttribute('aria-current')).toBe('page')
@@ -493,6 +502,24 @@ test.each([
   const pane = screen.getByRole('region', { name: 'Conversation' })
   expect(document.activeElement).toBe(both ? entry : pane)
   shown.mockRestore()
+})
+
+test('a refresh error stays visible while reading a conversation on mobile', async () => {
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 1, agents: [] })
+  answers['GET /channels/c1/messages'] = () => ({
+    messages: [written(1, 'saved message')],
+    next_after_seq: 1, visible_from_seq: 1, head_seq: 1, retention_revision: 0, has_more: false,
+  })
+  render(<Channels />)
+  fireEvent.click(await screen.findByRole('button', { name: /Synthetic 1/ }))
+  await screen.findByText('saved message')
+  answers['GET /channels/c1/messages'] = () => new Refusal(503, 'service_unavailable')
+  hint()
+  const alert = await screen.findByRole('alert')
+  const navigation = screen.getByRole('navigation', { name: 'Channels' })
+  expect(navigation.parentElement?.contains(alert)).toBe(true)
+  expect(screen.getByText('saved message')).toBeTruthy()
 })
 
 test('a page catches up when it connects, and once for a burst of hints', async () => {

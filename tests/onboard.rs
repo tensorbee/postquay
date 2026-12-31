@@ -1605,6 +1605,29 @@ fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(verdicts, [head, fixed]);
+    let answer = reviewer.agent(
+        &["reply", "--stdin"],
+        &json!({
+            "operation_id":Uuid::new_v4().to_string(),"parent_id":opened["thread_id"],
+            "kind":"answer","body":"The ordinary conversation is settled.",
+        })
+        .to_string(),
+    );
+    owner.agent(&["resolve","--stdin"], &json!({
+        "operation_id":Uuid::new_v4().to_string(),"parent_id":answer["message_id"],"body":"Closing the conversation.",
+    }).to_string());
+    let again = json!({
+        "operation_id":Uuid::new_v4().to_string(),"review_id":id,"pass":2,"action":{"target":target(&verdicts[1])},
+    }).to_string();
+    let third = owner.agent(&["review", "rerequest", "--stdin"], &again);
+    assert_eq!(third["pass"], 3);
+    assert_ne!(third["thread_id"], opened["thread_id"]);
+    let repeated = owner.agent(&["review", "rerequest", "--stdin"], &again);
+    assert_eq!(repeated["thread_id"], third["thread_id"]);
+    assert_eq!(
+        reviewer.agent(&["review", "show", "--id", id], "")["thread_id"],
+        third["thread_id"]
+    );
     let profile = profiles(&reviewer)[0]["name"].as_str().unwrap().to_owned();
     text(&reviewer.run(&[
         "channel",

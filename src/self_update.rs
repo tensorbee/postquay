@@ -4240,75 +4240,92 @@ fn journal_counts(state_dir: &Path) -> Result<(i64, i64), ErrorBody> {
     Ok((queued, held))
 }
 
-/// A content-free SHA-256 over every table's `count(*)`, `max(rowid)` and
-/// `max(updated_at)` where the column exists, plus `user_version`. It covers
-/// every table so an in-place update cannot be missed and never reads content.
+/// A versioned digest of one journal snapshot. The update record stores only
+/// the digest. The new domain tag makes older aggregate fingerprints fail
+/// closed when compared with the current journal.
 pub fn journal_fingerprint(state_dir: &Path) -> Result<String, ErrorBody> {
+    use rusqlite::types::ValueRef;
+
     let path = state_dir.join(crate::ipc::JOURNAL_FILE);
     let mut hasher = Sha256::new();
-    if !path.is_file() {
-        hasher.update(b"no-journal");
-        return Ok(format!("{:x}", hasher.finalize()));
+    hasher.update(b"postquay journal fingerprint v2");
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            hasher.update(b"no-journal");
+            return Ok(format!("{:x}", hasher.finalize()));
+        }
+        Ok(metadata) if metadata.is_file() => {}
+        _ => return Err(invalid_record()),
     }
     let connection = Connection::open_with_flags(
         &path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|_| invalid_record())?;
-    let _ = connection.busy_timeout(Duration::from_secs(5));
-    let version: i64 = connection
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|_| invalid_record())?;
+    let tx = connection
+        .unchecked_transaction()
+        .map_err(|_| invalid_record())?;
+    let version: i64 = tx
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|_| invalid_record())?;
-    hasher.update(format!("user_version={version};").as_bytes());
-    let mut tables = connection
+    hasher.update(version.to_be_bytes());
+    let tables = tx
         .prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            "SELECT name, sql FROM sqlite_schema
+             WHERE type = 'table' AND (name NOT GLOB 'sqlite_*' OR name = 'sqlite_sequence')
+             ORDER BY name",
         )
         .map_err(|_| invalid_record())?
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .map_err(|_| invalid_record())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| invalid_record())?;
-    tables.sort();
-    for table in tables {
+    for (table, definition) in tables {
+        hasher.update([0]);
+        hash_fingerprint_field(&mut hasher, definition.as_bytes());
         let quoted = format!("\"{}\"", table.replace('"', "\"\""));
-        let count: i64 = connection
-            .query_row(&format!("SELECT COUNT(*) FROM {quoted}"), [], |row| {
-                row.get(0)
-            })
+        let mut statement = tx
+            .prepare(&format!("SELECT _rowid_, * FROM {quoted} ORDER BY _rowid_"))
             .map_err(|_| invalid_record())?;
-        let max_rowid: i64 = connection
-            .query_row(
-                &format!("SELECT COALESCE(MAX(rowid), 0) FROM {quoted}"),
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|_| invalid_record())?;
-        let has_updated: bool = connection
-            .prepare(&format!("PRAGMA table_info({quoted})"))
-            .map_err(|_| invalid_record())?
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(|_| invalid_record())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| invalid_record())?
-            .iter()
-            .any(|column| column == "updated_at");
-        let max_updated: String = if has_updated {
-            connection
-                .query_row(
-                    &format!("SELECT COALESCE(MAX(updated_at), '') FROM {quoted}"),
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|_| invalid_record())?
-        } else {
-            String::new()
-        };
-        hasher.update(
-            format!("{table}:count={count};rowid={max_rowid};updated={max_updated};").as_bytes(),
-        );
+        let columns = statement.column_count();
+        let mut rows = statement.query([]).map_err(|_| invalid_record())?;
+        while let Some(row) = rows.next().map_err(|_| invalid_record())? {
+            hasher.update([1]);
+            for index in 0..columns {
+                match row.get_ref(index).map_err(|_| invalid_record())? {
+                    ValueRef::Null => hasher.update([2]),
+                    ValueRef::Integer(value) => {
+                        hasher.update([3]);
+                        hasher.update(value.to_be_bytes());
+                    }
+                    ValueRef::Real(value) => {
+                        hasher.update([4]);
+                        hasher.update(value.to_bits().to_be_bytes());
+                    }
+                    ValueRef::Text(value) => {
+                        hasher.update([5]);
+                        hash_fingerprint_field(&mut hasher, value);
+                    }
+                    ValueRef::Blob(value) => {
+                        hasher.update([6]);
+                        hash_fingerprint_field(&mut hasher, value);
+                    }
+                }
+            }
+        }
     }
+    tx.commit().map_err(|_| invalid_record())?;
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn hash_fingerprint_field(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
 }
 
 fn write_health(
@@ -4712,7 +4729,7 @@ mod update_tests {
     }
 
     #[test]
-    fn the_fingerprint_covers_rows_and_never_reads_content() {
+    fn the_fingerprint_detects_in_place_writes_without_exposing_content() {
         let directory = tempdir().unwrap();
         let connection = state_journal(directory.path());
         connection
@@ -4735,6 +4752,15 @@ mod update_tests {
             first, second,
             "an in-place insert must change the fingerprint"
         );
+        connection
+            .execute("UPDATE channels SET desired_state = 'stopped'", [])
+            .unwrap();
+        let updated = journal_fingerprint(directory.path()).unwrap();
+        assert_ne!(
+            second, updated,
+            "an update with unchanged row counts and timestamps must change the fingerprint"
+        );
+        assert!(!updated.contains("stopped"));
         assert!(!first.contains("running"));
         assert!(!second.contains("queued"));
     }
