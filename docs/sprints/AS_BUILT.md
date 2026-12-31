@@ -84,3 +84,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S16 · [F-080 Request a review of a fixed Git revision](as-built/S16/F-080.md) · 2026-12-31
 - S16 · [F-081 Findings, verdicts and re-review](as-built/S16/F-081.md) · 2026-12-31
 - S16 · [F-082 Review queue and evidence export](as-built/S16/F-082.md) · 2026-12-31
+- S16 · [F-083 Local and cross-machine review pilot](as-built/S16/F-083.md) · 2026-12-31

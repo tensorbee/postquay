@@ -1639,3 +1639,69 @@ fn web_approvals_attachments_and_setup_security_surfaces() {
     assert_eq!(replay.status, 409, "{}", replay.body);
     assert_eq!(code_of(&replay), Some("already_set_up"));
 }
+
+#[test]
+fn review_queue_is_visible_to_the_participants_and_respects_a_withdrawn_browser() {
+    let server = start();
+    operator(server.address, &["invite", "maya"]);
+    operator(server.address, &["invite", "lee"]);
+    let author = token(&server, "sam");
+    let reviewer = token(&server, "maya");
+    let observer = token(&server, "lee");
+    let (created, channel) = post(
+        server.address,
+        "/v1/channels",
+        &json!({"name":"revision-review","agent":"author","visibility":"team_open","history_policy":"from_join"}),
+        Some(&author),
+    );
+    assert_eq!(created, 201, "{channel}");
+    let id = channel["channel_id"].as_str().unwrap();
+    let join = |access: &str, name: &str| {
+        let (status, result) = post(
+            server.address,
+            &format!("/v1/channels/{id}/join"),
+            &json!({"agent_name":name}),
+            Some(access),
+        );
+        assert_eq!(status, 201, "{result}");
+    };
+    join(&reviewer, "reviewer");
+    let (created, session) = post(
+        server.address,
+        "/v1/sessions",
+        &json!({"channel_id":id,"agent_id":channel["agent_id"],"tool_label":"synthetic"}),
+        Some(&author),
+    );
+    assert_eq!(created, 201, "{session}");
+    let head = "b".repeat(40);
+    let (status, review) = post(
+        server.address,
+        &format!("/v1/channels/{id}/reviews"),
+        &json!({
+            "session_id":session["session_id"],"generation":1,
+            "review":{"operation_id":uuid::Uuid::new_v4().to_string(),"reviewer":"reviewer",
+                      "target":{"repository":"synthetic","base":"a".repeat(40),"head":head,"scope":"Private review scope"}}
+        }),
+        Some(&author),
+    );
+    assert_eq!(status, 200, "{review}");
+    join(&observer, "observer");
+    let path = format!("/web/api/channels/{id}");
+    let reviewer = Browser::open(&server, &link_code(&server, &reviewer))
+        .ok()
+        .unwrap();
+    let observer = Browser::open(&server, &link_code(&server, &observer))
+        .ok()
+        .unwrap();
+    let page = reviewer.get(&path);
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert_eq!(page.body["reviews"][0]["review_id"], review["review_id"]);
+    assert_eq!(page.body["reviews"][0]["head"], head);
+    assert_eq!(page.body["reviews"][0]["status"], "review_requested");
+    assert!(!page.body.to_string().contains("Private review scope"));
+    let hidden = observer.get(&path);
+    assert_eq!(hidden.status, 200, "{}", hidden.body);
+    assert_eq!(hidden.body["reviews"], json!([]));
+    operator(server.address, &["remove", "maya"]);
+    assert_eq!(reviewer.get(&path).status, 401);
+}

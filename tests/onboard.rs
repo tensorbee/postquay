@@ -1367,9 +1367,23 @@ fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
     }
     unlock_keyring();
     let (server, origin) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    server.pin_origin_as(&config, &origin);
+    let proxy = support::proxy::DroppingProxy::start(server.address, 0);
+    let invite = invite_link(&origin, "sam");
+    let proxied_invite = format!(
+        "http://{}/join/{}",
+        proxy.address(),
+        invite.rsplit('/').next().unwrap(),
+    );
     let owner = Computer::new();
     let reviewer = Computer::new();
-    text(&owner.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&owner.run(&["connect", &proxied_invite, "--yes"]));
     text(&owner.run(&[
         "here",
         "--channel",
@@ -1406,7 +1420,13 @@ fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
         "operation_id":Uuid::new_v4().to_string(), "reviewer": "reviewer",
         "target":{"repository":"synthetic","base":"a".repeat(40),"head":"b".repeat(40),"scope":"Review the specified change"},
     });
+    proxy.drop_next_review_response();
+    let lost = send(&input);
+    assert!(!lost.status.success(), "{lost:?}");
+    let lost = support::agent::envelope(&lost);
+    assert_eq!(lost["error"]["operation_id"], input["operation_id"]);
     let receipt: Value = serde_json::from_str(&text(&send(&input))).expect("receipt");
+    assert_eq!(receipt["data"]["replayed"], true);
     let replay: Value = serde_json::from_str(&text(&send(&input))).expect("replay");
     let id = receipt["data"]["review_id"].as_str().unwrap();
     assert_eq!(replay["data"]["review_id"], id);
@@ -1566,4 +1586,45 @@ fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
     let markdown = text(&export);
     assert!(markdown.contains(&format!("Head `{fixed}`")));
     assert!(markdown.contains("Reviewed revision B."));
+    let database = support::server::open_db(
+        server
+            .directory
+            .as_ref()
+            .unwrap()
+            .path()
+            .join("server.sqlite3"),
+    );
+    let verdicts: Vec<String> = database
+        .prepare(
+            "SELECT json_extract(event_json, '$.head') FROM review_events
+         WHERE review_id = ?1 AND event_kind = 'verdict' ORDER BY pass",
+        )
+        .unwrap()
+        .query_map([id], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(verdicts, [head, fixed]);
+    let profile = profiles(&reviewer)[0]["name"].as_str().unwrap().to_owned();
+    text(&reviewer.run(&[
+        "channel",
+        "account-leave",
+        "--profile",
+        &profile,
+        "--channel",
+        "revision-review",
+        "--yes",
+    ]));
+    let withdrawn = reviewer.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "review",
+        "show",
+        "--id",
+        id,
+        "--json",
+    ]);
+    assert!(!withdrawn.status.success(), "{withdrawn:?}");
+    assert!(!String::from_utf8_lossy(&withdrawn.stdout).contains("Reviewed revision B."));
 }
