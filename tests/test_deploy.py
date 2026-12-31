@@ -17,7 +17,9 @@ DEPLOY = ROOT / "deploy"
 
 REQUIRED_FILES = [
     "Caddyfile.template",
+    "docker-compose.yml",
     "postquay.service",
+    "server.container.toml",
     "server.toml.template",
     "provision.sh",
     "pilot-check.sh",
@@ -61,6 +63,19 @@ CADDY_DIRECTIVES = [
 
 
 class DeployPackageTests(unittest.TestCase):
+    def test_compose_starts_rootless_with_a_loopback_port_and_one_data_volume(self):
+        compose = (DEPLOY / "docker-compose.yml").read_text(encoding="utf-8")
+        dockerfile = (ROOT / "packaging/Dockerfile").read_text(encoding="utf-8")
+        config = (DEPLOY / "server.container.toml").read_text(encoding="utf-8")
+        self.assertIn('"127.0.0.1:8787:8787"', compose)
+        self.assertEqual(compose.count("postquay-data:/var/lib/postquay"), 1)
+        self.assertIn("read_only: true", compose)
+        self.assertIn("USER 10001:10001", dockerfile)
+        self.assertIn("cargo build --locked --release", dockerfile)
+        self.assertIn("http://127.0.0.1:8787/readyz", dockerfile)
+        self.assertIn('data_dir = "/var/lib/postquay"', config)
+        self.assertIn("allow_non_loopback = true", config)
+
     def test_required_files_exist(self):
         for name in REQUIRED_FILES:
             self.assertTrue((DEPLOY / name).is_file(), name)

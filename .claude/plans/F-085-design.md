@@ -11,6 +11,8 @@ Follow [Retiring the TUI and easy onboarding](../../docs/hld/19-fleet-coordinati
 - Extend `src/cli/onboard.rs` so `here --project NAME --role NAME` validates the pair, adopts a matching binding and records explicitly supplied intent on the local checkout. Use the F-086 registration API once available. During F-085 report project/role metadata as local intent and require a real existing channel membership for any remote channel binding.
 - Use existing harness descriptors in `src/skills.rs`, the local `agent mcp` entry point and scoped session machinery. Write project-specific config idempotently while preserving unrelated keys. Detect a supported harness from unambiguous local evidence or require `--harness`. Print actionable setup state for an offline server or failed configuration write. Keep agent and coordinator product skills separate.
 
+The operator selected the Antigravity ACP adapter after local probing showed that the installed CLI reads per-user MCP configuration. The adapter supplies the managed Postquay stdio server to ACP requests for the approved workspace. It uses the existing local session launcher and its descendant authorization.
+
 ## Tests
 
 Run disposable loopback init, restart, repeated setup and config validation. Validate Compose and Docker build when available using local inputs. Exercise Claude Code, Codex and Antigravity plus descriptors for the other supported harnesses through synthetic homes, repeated installs, existing configs and conflict cases. Prove normal single-repo `here` still works. Run the full gate on Linux and separately report macOS, Docker/architecture and actual harness coverage.

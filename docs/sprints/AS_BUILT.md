@@ -86,3 +86,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S16 · [F-082 Review queue and evidence export](as-built/S16/F-082.md) · 2026-12-31
 - S16 · [F-083 Local and cross-machine review pilot](as-built/S16/F-083.md) · 2026-12-31
 - S17 · [F-084 Retire TUI and Python preview with CLI and web parity](as-built/S17/F-084.md) · 2026-12-31
+- S17 · [F-085 One-command server Docker/binary setup and harness onboarding](as-built/S17/F-085.md) · 2026-12-31

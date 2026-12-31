@@ -327,7 +327,7 @@ fn safe_path(root: &Path, relative: &str) -> Result<PathBuf, ErrorBody> {
 /// Resolve a project-relative directory, creating any missing component. Each
 /// created or existing component is re-checked after canonicalisation so a
 /// symlink or a race cannot redirect a write outside the project.
-fn ensure_dir(root: &Path, relative: &str) -> Result<PathBuf, ErrorBody> {
+pub(crate) fn ensure_dir(root: &Path, relative: &str) -> Result<PathBuf, ErrorBody> {
     validate_relative_path(relative).map_err(|_| invalid_project())?;
     let mut current = root.to_path_buf();
     for component in relative.split('/') {
@@ -365,7 +365,7 @@ fn ensure_dir(root: &Path, relative: &str) -> Result<PathBuf, ErrorBody> {
 
 /// Read one target file. A symlink, a directory or a read failure is refused;
 /// an absent file is `None`.
-fn read_target(path: &Path) -> Result<Option<Vec<u8>>, ErrorBody> {
+pub(crate) fn read_target(path: &Path) -> Result<Option<Vec<u8>>, ErrorBody> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {
             fs::read(path).map(Some).map_err(|_| invalid_project())
@@ -399,7 +399,7 @@ fn clean_temps(dir: &Path) {
 
 /// Write bytes with a temp file plus `fs::rename` in the target directory. A
 /// failure removes the temp and leaves the previous file intact.
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ErrorBody> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ErrorBody> {
     let dir = path.parent().ok_or_else(write_failed)?;
     let name = path
         .file_name()
@@ -429,11 +429,11 @@ fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Create `.postquay` (owner-only on Unix) and take the advisory manifest lock.
-struct ManifestLock {
+pub(crate) struct ManifestLock {
     _file: File,
 }
 
-fn ensure_state_dir(root: &Path) -> Result<PathBuf, ErrorBody> {
+pub(crate) fn ensure_state_dir(root: &Path) -> Result<PathBuf, ErrorBody> {
     let dir = ensure_dir(root, MANIFEST_DIR)?;
     #[cfg(unix)]
     {
@@ -443,7 +443,7 @@ fn ensure_state_dir(root: &Path) -> Result<PathBuf, ErrorBody> {
     Ok(dir)
 }
 
-fn lock_manifest(state_dir: &Path) -> Result<ManifestLock, ErrorBody> {
+pub(crate) fn lock_manifest(state_dir: &Path) -> Result<ManifestLock, ErrorBody> {
     let path = state_dir.join(LOCK_FILE);
     ipc::refuse_reparse(&path, "skills lock").map_err(|_| invalid_project())?;
     let mut options = OpenOptions::new();

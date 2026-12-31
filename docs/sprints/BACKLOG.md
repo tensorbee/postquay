@@ -90,7 +90,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-082 | Review queue and evidence export | S16 | M | done | - | F-081 |
 | F-083 | Local and cross-machine review pilot | S16 | M | done | - | F-082, F-079 |
 | F-084 | Retire TUI and Python preview with CLI and web parity | S17 | M | done | - | F-069, F-083 |
-| F-085 | One-command server Docker/binary setup and harness onboarding | S17 | M | pending | - | F-084, F-068, F-079 |
+| F-085 | One-command server Docker/binary setup and harness onboarding | S17 | M | done | - | F-084, F-068, F-079 |
 | F-086 | Multi-repo project fleets and durable role leases | S17 | L | pending | - | F-085, F-064 |
 | F-087 | Atomic cross-machine role handover and durable coordinator failover | S17 | L | pending | - | F-086, F-034 |
 | F-088 | Universal wake-up bridge, active job telemetry and topic routing | S17 | M | pending | - | F-087, F-049 |

@@ -15,11 +15,13 @@ use std::process::ExitCode;
 use std::time::Duration;
 use uuid::Uuid;
 
+mod antigravity_acp;
 mod console;
 mod onboard;
 mod operator_coordination;
 mod operator_memory;
 mod server_admin;
+mod workspace_setup;
 
 const MAX_STDIN: usize = crate::contract::STDIN_BYTES;
 const MAX_INVITATION: usize = 512;
@@ -335,6 +337,7 @@ enum Route {
     },
     AgentReceipt(String),
     AgentMemoryMcp,
+    AntigravityAcp(String, Vec<String>),
     AgentMemoryWrite(&'static str),
     AgentReviewShow(String, Option<i64>),
     AgentReviewMutation(&'static str),
@@ -384,6 +387,7 @@ enum Route {
         reconcile_required: bool,
     },
     Service(ServiceCommand),
+    ServeInit(crate::server::init::InitOptions),
     Serve {
         config: Option<String>,
         check: bool,
@@ -543,6 +547,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
         }
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
         Route::AgentMemoryMcp => agent_memory_mcp(session.as_deref()),
+        Route::AntigravityAcp(program, args) => {
+            antigravity_acp::run(session.as_deref(), &program, &args)
+        }
         Route::AgentMemoryWrite(command) => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -702,6 +709,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             reconcile_required,
         )),
         Route::Service(command) => service_command(command),
+        Route::ServeInit(options) => crate::server::serve_init(options),
         Route::Serve { config, check } => match config {
             Some(config) if check => crate::server::check_config(&config),
             config => crate::server::serve(config.as_deref()),
@@ -1617,7 +1625,46 @@ fn route_service(args: &[String]) -> Route {
     }
 }
 
+fn route_serve_init(args: &[String]) -> Route {
+    let (positionals, mut values, switches) = match parse_command_args(
+        args,
+        &[
+            "config",
+            "data-dir",
+            "listen",
+            "address",
+            "organisation",
+            "name",
+        ],
+        &["init", "allow-non-loopback"],
+    ) {
+        Ok(parsed) => parsed,
+        Err(error) => return Route::Failure(error),
+    };
+    if !positionals.is_empty() {
+        return Route::Failure(ErrorBody::unsupported());
+    }
+    let operator = match (values.remove("organisation"), values.remove("name")) {
+        (Some(organisation), Some(name)) => {
+            Some(crate::server::init::InitialOperator { organisation, name })
+        }
+        (None, None) => None,
+        _ => return Route::Failure(ErrorBody::invalid_request()),
+    };
+    Route::ServeInit(crate::server::init::InitOptions {
+        config: values.remove("config"),
+        data_dir: values.remove("data-dir"),
+        listen: values.remove("listen"),
+        address: values.remove("address"),
+        allow_non_loopback: switches.contains("allow-non-loopback"),
+        operator,
+    })
+}
+
 fn route_serve(args: &[String]) -> Route {
+    if args.iter().any(|arg| arg == "--init") {
+        return route_serve_init(args);
+    }
     if !flags_are_clear(args) {
         return Route::Failure(ErrorBody::unsupported());
     }
@@ -3488,6 +3535,12 @@ fn route_device(args: &[String]) -> Route {
 }
 
 fn route_agent(args: &[String]) -> Route {
+    if let [verb, program, mode, ..] = args
+        && verb == "antigravity-acp"
+        && mode == "acp"
+    {
+        return Route::AntigravityAcp(program.clone(), args[2..].to_vec());
+    }
     if exact(args, &["mcp"]) {
         return Route::AgentMemoryMcp;
     }
@@ -6068,6 +6121,9 @@ All commands:
   postquay connect --key-stdin --origin URL [--profile NAME] [--yes] [--json]
                                 Connect with an invite link, or with a script
                                 key read from standard input.
+  postquay here --project NAME --role NAME [--profile NAME] [--local]
+                [--harness auto|claude-code|codex|antigravity|opencode|pi|omp|grok] [--yes]
+                                Set up the workspace and its harness's local MCP.
   postquay here [--channel NAME] [--agent NAME] [--profile NAME] [--local]
                 [--yes]
                                 Join or create the channel, bind this folder and
@@ -6200,6 +6256,11 @@ All commands:
                                 refuses an existing file or symlink. No
                                 credential, token, header, body, subject,
                                 attachment name or local path is ever printed.
+  postquay serve --init [--config PATH] [--data-dir PATH] [--listen IP:PORT]
+                         [--address ORIGIN] [--allow-non-loopback]
+                         [--organisation NAME --name OPERATOR]
+                                Create a server configuration on first start.
+                                Pass both names to issue the first join link.
   postquay serve --config PATH --check-config
                                 Validate the server configuration and data
                                 directory without binding, locking or migrating.

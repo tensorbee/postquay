@@ -88,3 +88,4 @@ Generated from done stories and completion records.
 | F-082 | Review queue and evidence export | S16 | M | not measured | 2026-12-31 |
 | F-083 | Local and cross-machine review pilot | S16 | M | not measured | 2026-12-31 |
 | F-084 | Retire TUI and Python preview with CLI and web parity | S17 | M | not measured | 2026-12-31 |
+| F-085 | One-command server Docker/binary setup and harness onboarding | S17 | M | not measured | 2026-12-31 |

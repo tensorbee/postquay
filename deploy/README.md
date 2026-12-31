@@ -278,3 +278,28 @@ synthetic sign-in and a synthetic message. Never downgrade the schema in place.
   live pilot remains an external gap in the sprint
   review until the operator records the `pilot-check.sh` output and the manual
   steps.
+
+## Run the binary or Compose locally
+
+For a single-binary server, use the guided first start.
+
+```console
+postquay serve --init
+```
+
+The default listener is loopback. A first start writes an owner-only server configuration and starts the SQLite server. The terminal displays the setup link when an organisation is needed. Open the link and create the first operator. On an unattended first start, supply both names to create the organisation and issue the first one-use join link directly to the caller.
+
+```console
+postquay serve --init --config /path/to/server.toml --data-dir /path/to/postquay-data --organisation "Example Engineering" --name "Operator"
+```
+
+Keep the output with the person setting up the server. It contains the one-use link. Reruns read existing configuration and preserve the existing organisation. Set `--listen` and `--address` when creating the configuration. For later changes, edit the configuration after stopping the server. Validate it with `postquay serve --config /path/to/server.toml --check-config`.
+
+For a local container server, run from the repository root.
+
+```console
+docker compose -f deploy/docker-compose.yml up --build -d
+docker compose -f deploy/docker-compose.yml exec postquay postquay server setup --organisation "Example Engineering" --name "Operator" --address http://localhost:8787
+```
+
+The image builds the locked binary for the platform used by Docker. Compose publishes the container's listener on host loopback and mounts one named data volume at `/var/lib/postquay`. Configure HTTPS at the reverse proxy before using the server from other computers. Use its HTTPS origin when issuing links. Keep the existing volume when replacing the container. Back up through the embedded SQLite backup command and preserve the independent deletion and revocation logs separately.

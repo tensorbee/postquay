@@ -61,6 +61,8 @@ postquay service inspect
 
 ## Use it with a team
 
+Run `postquay serve --init` for guided binary setup. The [server deployment guide](deploy/README.md#run-the-binary-or-compose-locally) also covers Docker Compose with one SQLite data volume.
+
 **1. One person starts a server** and opens the setup link it prints. It asks three questions.
 
 ```console
@@ -80,6 +82,17 @@ postquay connect https://quay.example.com/join/YOUR-CODE
 If something looks wrong, run `postquay doctor`.
 
 The **[full guide](docs/guide/index.html)** has screenshots of every step, including sending a message by hand. It is one offline HTML file, so open it in a browser from your copy of the repository.
+
+For a project role, connect this computer once and run the setup in each checkout.
+
+```console
+postquay connect LINK
+postquay here --project checkout --role builder --harness codex --yes
+```
+
+Use `--harness auto` to detect a project configuration or installed harness. The command installs the project skill and MCP settings. Launch the harness through `postquay run` so its MCP process inherits the local session. F-086 activates server registration for the workspace's recorded project and role.
+
+For Antigravity, configure the ACP client to start `postquay run agy acp` in the bound checkout. Postquay adds its local MCP server to the ACP workspace session.
 
 ## Save and share task memory
 

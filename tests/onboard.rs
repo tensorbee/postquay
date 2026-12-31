@@ -249,6 +249,144 @@ fn error_code(output: &Output) -> String {
 }
 
 #[test]
+fn project_role_onboarding_installs_project_local_skill_and_mcp() {
+    let computer = Computer::new();
+    for (host, program, config, fixture) in [
+        (
+            "claude-code",
+            "claude",
+            ".mcp.json",
+            r#"{"mcpServers":{},"unrelated":true}"#,
+        ),
+        (
+            "codex",
+            "codex",
+            ".codex/config.toml",
+            "# keep this comment\nunrelated = true\n",
+        ),
+    ] {
+        let project = computer.folder.path().join(host);
+        fs::create_dir(&project).expect("workspace");
+        let config = project.join(config);
+        fs::create_dir_all(config.parent().unwrap()).expect("harness config directory");
+        fs::write(&config, fixture).expect("prior harness configuration");
+        let args = [
+            "here",
+            "--local",
+            "--project",
+            "sample-fleet",
+            "--role",
+            host,
+            "--harness",
+            "auto",
+            "--yes",
+        ];
+        let result = text(&computer.run_in(&project, &args, ""));
+        assert!(
+            result.contains(&format!("postquay run {program}")),
+            "{result}"
+        );
+        let skill_dir = if host == "claude-code" {
+            ".claude/skills"
+        } else {
+            ".agents/skills"
+        };
+        assert!(project.join(skill_dir).join("postquay/SKILL.md").is_file());
+        let original = fs::read_to_string(&config).expect("managed configuration");
+        if host == "codex" {
+            let value: toml::Value = toml::from_str(&original).expect("Codex configuration");
+            assert_eq!(value["unrelated"].as_bool(), Some(true));
+            assert!(original.contains("# keep this comment"));
+            let server = &value["mcp_servers"]["postquay"];
+            assert_eq!(server["args"][0].as_str(), Some("agent"));
+            assert_eq!(server["args"][1].as_str(), Some("mcp"));
+        } else {
+            let value: Value = serde_json::from_str(&original).expect("MCP configuration");
+            assert_eq!(value["unrelated"], true);
+            assert_eq!(
+                value["mcpServers"]["postquay"]["args"],
+                serde_json::json!(["agent", "mcp"])
+            );
+        }
+        let record_path = project.join(".postquay/fleet-binding.json");
+        let binding = fs::read_to_string(&record_path).expect("role binding");
+        let value: Value = serde_json::from_str(&binding).unwrap();
+        assert_eq!(value["project"], "sample-fleet");
+        assert_eq!(value["role"], host);
+        assert_eq!(value["harness"], host);
+        text(&computer.run_in(&project, &args, ""));
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        assert_eq!(fs::read_to_string(&record_path).unwrap(), binding);
+    }
+}
+
+#[test]
+fn antigravity_acp_receives_the_bound_postquay_mcp_server() {
+    let computer = Computer::new();
+    let root = computer.folder.path().canonicalize().unwrap();
+    let setup = text(&computer.run(&[
+        "here",
+        "--local",
+        "--project",
+        "acp-fleet",
+        "--role",
+        "builder",
+        "--harness",
+        "antigravity",
+        "--yes",
+    ]));
+    assert!(setup.contains("postquay run agy acp"), "{setup}");
+    assert!(root.join(".agents/skills/postquay/SKILL.md").is_file());
+    assert!(root.join(".postquay/antigravity-mcp.json").is_file());
+    assert!(!root.join(".gemini/config/mcp_config.json").exists());
+
+    let agy = root.join("agy");
+    fs::write(&agy, r#"#!/usr/bin/env python3
+import json
+import subprocess
+import sys
+request = json.loads(sys.stdin.readline())
+servers = request["params"]["mcpServers"]
+postquay = next(server for server in servers if server["name"] == "postquay")
+messages = [
+  {"jsonrpc":"2.0","id":1,"method":"initialize",
+   "params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}},
+  {"jsonrpc":"2.0","method":"notifications/initialized"},
+  {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+]
+mcp = subprocess.run([postquay["command"], *postquay["args"]],
+    input="".join(json.dumps(message) + "\n" for message in messages),
+    text=True, capture_output=True, close_fds=True, check=True)
+last = json.loads(mcp.stdout.splitlines()[-1])
+print(json.dumps({"names":[server["name"] for server in servers], "tools":last["result"]["tools"]}))
+"#).unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let request =
+        |folder: &Path| {
+            serde_json::json!({
+        "jsonrpc":"2.0", "id":1, "method":"session/new",
+        "params":{
+            "cwd":folder,
+            "mcpServers":[{"name":"existing", "command":"/usr/bin/false", "args":[], "env":[]}]
+        },
+    }).to_string() + "\n"
+        };
+    let args = ["run", agy.to_str().unwrap(), "acp"];
+    let result = text(&computer.run_in(&root, &args, &request(&root)));
+    let result: Value = serde_json::from_str(&result).expect("ACP fixture output");
+    assert_eq!(result["names"], serde_json::json!(["existing", "postquay"]));
+    assert!(
+        result["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+    );
+    let other = private_tempdir();
+    let refused = computer.run_in(&root, &args, &request(other.path()));
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+}
+
+#[test]
 fn a_new_person_needs_one_link_and_two_commands() {
     if !inside_disposable_keyring("a_new_person_needs_one_link_and_two_commands") {
         return;
@@ -309,6 +447,36 @@ fn a_new_person_needs_one_link_and_two_commands() {
     fs::create_dir(&inner).expect("folder");
     let place = text(&sam.run_in(&inner, &["run", "pwd"], ""));
     assert!(place.trim().ends_with("/inner"), "{place}");
+
+    let fleet = private_tempdir();
+    let fleet_ready = text(&sam.run_in(
+        fleet.path(),
+        &[
+            "here",
+            "--project",
+            "fixture-fleet",
+            "--role",
+            "builder",
+            "--harness",
+            "codex",
+            "--yes",
+        ],
+        "",
+    ));
+    assert!(fleet_ready.contains("agent builder in channel fixture-fleet"));
+    let context = text(&sam.run_in(
+        fleet.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "context",
+            "--json",
+        ],
+        "",
+    ));
+    assert!(context.contains("\"fixture-fleet\""));
+    assert!(fleet.path().join(".codex/config.toml").is_file());
 
     // A second person joins the same channel by name.
     let maya = Computer::new();

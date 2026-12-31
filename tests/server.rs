@@ -57,6 +57,10 @@ struct Server {
 }
 
 fn start_server(config: PathBuf) -> Server {
+    start_server_args(&["--config", config.to_str().expect("config path")])
+}
+
+fn start_server_args(args: &[&str]) -> Server {
     struct StartGuard(Option<Child>);
     impl Drop for StartGuard {
         fn drop(&mut self) {
@@ -70,8 +74,8 @@ fn start_server(config: PathBuf) -> Server {
     }
     let mut guard = StartGuard(Some(
         Command::new(env!("CARGO_BIN_EXE_postquay"))
-            .args(["serve", "--config"])
-            .arg(&config)
+            .arg("serve")
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -295,6 +299,55 @@ fn serve_reports_readiness_and_health() {
         let _ = status;
         let _ = stderr;
     }
+}
+
+#[test]
+fn serve_init_creates_a_server_and_issues_one_first_operator_link() {
+    let directory = private_tempdir();
+    let config = directory.path().join("server.toml");
+    let data = directory.path().join("data");
+    let config_arg = config.to_str().expect("config path");
+    let args = [
+        "--init",
+        "--config",
+        config_arg,
+        "--data-dir",
+        data.to_str().expect("data path"),
+        "--listen",
+        "127.0.0.1:0",
+        "--organisation",
+        "Fixture Fleet",
+        "--name",
+        "Fixture Operator",
+    ];
+    let server = start_server_args(&args);
+    wait_until_ready(server.address);
+    assert!(data.join("server.sqlite3").is_file());
+    assert!(run_check_config(&config).status.success());
+    let original = std::fs::read(&config).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let listen = server.address;
+    let (_, first) = server.stop_gracefully();
+    let join = format!(
+        "First operator join link: http://localhost:{}/join/",
+        listen.port()
+    );
+    assert_eq!(
+        first.lines().filter(|line| line.starts_with(&join)).count(),
+        1
+    );
+    let restarted = start_server_args(&args);
+    wait_until_ready(restarted.address);
+    let (_, second) = restarted.stop_gracefully();
+    assert!(!second.contains("First operator join link:"));
+    assert_eq!(std::fs::read(&config).unwrap(), original);
 }
 
 #[test]

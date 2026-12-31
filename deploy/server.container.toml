@@ -1,0 +1,5 @@
+[server]
+# Compose publishes this socket on the host's loopback interface.
+listen = "0.0.0.0:8787"
+allow_non_loopback = true
+data_dir = "/var/lib/postquay"

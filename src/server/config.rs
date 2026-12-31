@@ -223,7 +223,7 @@ pub fn load(path: &Path) -> Result<ValidatedConfig, ConfigError> {
 }
 
 /// Where the packaged service keeps its configuration.
-const SYSTEM_CONFIG: &str = "/etc/postquay/server.toml";
+pub(super) const SYSTEM_CONFIG: &str = "/etc/postquay/server.toml";
 
 /// Load the named file, else `POSTQUAY_SERVER_CONFIG`, else the system file
 /// when there is one. With none of them the server keeps its data in the user's
@@ -239,6 +239,10 @@ pub fn load_or_default(path: Option<&Path>) -> Result<ValidatedConfig, ConfigErr
         return load(Path::new(SYSTEM_CONFIG));
     }
     let data_dir = default_data_dir().ok_or(ConfigError::Unreadable)?;
+    let local_config = data_dir.join("server.toml");
+    if local_config.exists() {
+        return load(&local_config);
+    }
     let text = toml::to_string(&toml::Table::from_iter([(
         "server".to_owned(),
         toml::Value::Table(toml::Table::from_iter([(
@@ -250,7 +254,7 @@ pub fn load_or_default(path: Option<&Path>) -> Result<ValidatedConfig, ConfigErr
     parse(&text)
 }
 
-fn default_data_dir() -> Option<PathBuf> {
+pub(super) fn default_data_dir() -> Option<PathBuf> {
     let absolute = |name: &str| {
         std::env::var_os(name)
             .map(PathBuf::from)
