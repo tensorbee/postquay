@@ -343,18 +343,23 @@ pub fn page(
             "confirmed_at": rfc3339_utc(now), "next_after": after, "has_more": false,
         }));
     }
-    let task_visible = |task: &str| {
-        tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM shared_task_events WHERE channel_id = ?1 AND task_id = ?2
-                 AND visibility_seq >= ?3)",
-            params![channel.channel_id, task, actor.visible_from_seq],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(db_error)
-    };
-    if let Some(task) = task.as_deref()
-        && !task_visible(task)?
-    {
+    let visible_head = task
+        .as_deref()
+        .map(|task| {
+            tx.query_row(
+                "SELECT event_order, source_event_id FROM shared_task_events
+                 WHERE channel_id = ?1 AND task_id = ?2 AND visibility_seq >= ?3
+                   AND record_json <> '{}'
+                 ORDER BY event_order DESC LIMIT 1",
+                params![channel.channel_id, task, actor.visible_from_seq],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(db_error)
+        })
+        .transpose()?
+        .flatten();
+    if task.is_some() && visible_head.is_none() {
         return Err(AuthError::NotFound);
     }
     let brief = if query.include_conflicts {
@@ -450,6 +455,9 @@ pub fn page(
         "confirmed_at": rfc3339_utc(now)});
     if query.include_conflicts {
         page["task_id"] = json!(task);
+        if let Some((order, event_id)) = visible_head {
+            page["visible_head"] = json!({"order": order, "event_id": event_id});
+        }
         if let Some(task) = &task {
             page["archived"] = json!(
                 tx.query_row(

@@ -762,6 +762,7 @@ fn daemon_loop(
     let mut store_check = StoreCheck::default();
     let mut pending_checksums: Vec<PendingChecksums> = Vec::new();
     let mut pending_review_observations: Vec<PendingReviewObservation> = Vec::new();
+    let mut pending_local_preview: Option<PendingLocalPreview> = None;
     let mut pending_waits: Vec<PendingWait> = Vec::new();
     let mut pending_legacy_ingests: Vec<PendingIngest> = Vec::new();
     let mut pending_imports: Vec<PendingImport> = Vec::new();
@@ -827,6 +828,52 @@ fn daemon_loop(
                     // Keep the slot occupied until the worker exits, including
                     // after its caller times out on an unresponsive filesystem.
                     read_index += 1;
+                }
+            }
+        }
+        if let Some(entry) = &mut pending_local_preview {
+            if entry.connection.as_ref().is_some_and(Connection::is_gone) {
+                entry.connection = None;
+            }
+            match entry.result.try_recv() {
+                Ok(result) => {
+                    let entry = pending_local_preview.take().expect("pending preview");
+                    if let Some(connection) = entry.connection {
+                        let result = if Instant::now() >= entry.deadline {
+                            Err(local_preview_timeout())
+                        } else {
+                            result.and_then(|preview| {
+                                entry
+                                    .plan
+                                    .complete(journal.connection(), sync_runtime, preview)
+                            })
+                        };
+                        answer(
+                            connection,
+                            limit_response(command_result(entry.plan.request_id, result)),
+                        );
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    let entry = pending_local_preview.take().expect("pending preview");
+                    if let Some(connection) = entry.connection {
+                        answer(
+                            connection,
+                            failure(entry.plan.request_id, local_preview_timeout()),
+                        );
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    if Instant::now() >= entry.deadline
+                        && let Some(connection) = entry.connection.take()
+                    {
+                        answer(
+                            connection,
+                            failure(entry.plan.request_id.clone(), local_preview_timeout()),
+                        );
+                    }
+                    // Even without a caller, one slow reader keeps this slot
+                    // until its read-only transaction has finished.
                 }
             }
         }
@@ -1110,34 +1157,9 @@ fn daemon_loop(
         while index < pending.len() {
             if pending[index].deferred.poll() {
                 let entry = pending.remove(index);
-                let scope_error = match &entry.deferred.kind {
-                    DeferredKind::SharedMemory {
-                        session_id,
-                        binding,
-                        ..
-                    }
-                    | DeferredKind::Review {
-                        session_id: Some(session_id),
-                        binding,
-                        ..
-                    } => sessions
-                        .check(session_id)
-                        .and_then(|_| {
-                            let current =
-                                bindings::binding_context(journal.connection(), &binding.binding)?;
-                            if current.channel_id != binding.channel_id
-                                || current.generation != binding.generation
-                                || current.agent_id != binding.agent_id
-                                || current.desired != "running"
-                                || current.root != binding.root
-                            {
-                                return Err(ErrorBody::stale_generation());
-                            }
-                            Ok(())
-                        })
-                        .err(),
-                    _ => None,
-                };
+                let scope_error =
+                    deferred_content_scope(journal.connection(), sessions, &entry.deferred.kind)
+                        .err();
                 let envelope = match scope_error {
                     Some(error) => failure(entry.deferred.request_id, error),
                     None => resolve_deferred(
@@ -1390,6 +1412,7 @@ fn daemon_loop(
             && pending_hydrations.is_empty()
             && pending_checksums.is_empty()
             && pending_review_observations.is_empty()
+            && pending_local_preview.is_none()
             && pending_legacy_ingests.is_empty()
             && pending_imports.is_empty()
             && pending_cutovers.is_empty());
@@ -1457,6 +1480,23 @@ fn daemon_loop(
                 sync_runtime.checksums.clear();
                 sync_runtime.checksum_deadline = None;
                 match result {
+                    DispatchResult::DeferredLocalPreview(plan) => {
+                        let request_id = plan.request_id.clone();
+                        if pending_local_preview.is_some() {
+                            answer(connection, failure(request_id, service_busy()));
+                        } else {
+                            match PendingLocalPreview::start(
+                                *plan,
+                                spool_dir.state_dir().join(JOURNAL_FILE),
+                            ) {
+                                Ok(mut entry) => {
+                                    entry.connection = Some(connection);
+                                    pending_local_preview = Some(entry);
+                                }
+                                Err(_) => answer(connection, failure(request_id, service_busy())),
+                            }
+                        }
+                    }
                     DispatchResult::DeferredReviewObservation(plan) => {
                         let request_id = plan.request_id.clone();
                         if pending_review_observations.len() >= MAX_REVIEW_OBSERVATIONS {
@@ -1633,6 +1673,9 @@ fn daemon_loop(
             .into_iter()
             .map(|entry| (entry.request_id, entry.connection)),
     );
+    if let Some(entry) = pending_local_preview {
+        waiting.push((entry.plan.request_id, entry.connection));
+    }
     waiting.extend(
         pending_review_observations
             .into_iter()
@@ -2338,9 +2381,9 @@ pub fn channel_lifecycle_preview(
     request_with("channel_lifecycle_preview", Value::Object(fields), false)
 }
 
-/// Preview retention eligibility (F-044). The local scope keeps the 2 s local
-/// budget and never contacts the server; the server scope joins the deferred
-/// worker budget.
+const LOCAL_PREVIEW_BUDGET: Duration = Duration::from_secs(8);
+
+/// Preview retention eligibility without contacting the server in local scope.
 pub fn history_preview(
     profile: Option<&str>,
     channel: &str,
@@ -7525,6 +7568,49 @@ fn start_hydration(
     }
 }
 
+fn deferred_content_scope(
+    db: &rusqlite::Connection,
+    sessions: &mut Sessions,
+    kind: &DeferredKind,
+) -> Result<(), ErrorBody> {
+    let (binding, session_id, operation_id) = match kind {
+        DeferredKind::SharedMemory {
+            binding,
+            session_id,
+            ..
+        } => (binding, Some(session_id), None),
+        DeferredKind::Review {
+            binding,
+            session_id,
+            operation_id,
+            ..
+        } => (binding, session_id.as_ref(), operation_id.as_ref()),
+        _ => return Ok(()),
+    };
+    let checked = (|| {
+        if let Some(session_id) = session_id {
+            sessions.check(session_id)?;
+        }
+        let current = bindings::binding_context(db, &binding.binding)?;
+        if current.channel_id != binding.channel_id
+            || current.agent_id != binding.agent_id
+            || current.generation != binding.generation
+            || current.root != binding.root
+            || current.profile_id != binding.profile_id
+            || current.remote_channel_id != binding.remote_channel_id
+            || current.desired != binding.desired
+            || session_id.is_some() && current.desired != "running"
+        {
+            return Err(ErrorBody::stale_generation());
+        }
+        Ok(())
+    })();
+    checked.map_err(|error| match operation_id {
+        Some(operation_id) => error.with_operation_id(operation_id),
+        None => error,
+    })
+}
+
 const MAX_REVIEW_OBSERVATIONS: usize = 2;
 const REVIEW_OBSERVATION_BUDGET: Duration = Duration::from_secs(8);
 
@@ -7692,6 +7778,7 @@ fn review_observation_timeout() -> ErrorBody {
 enum DispatchResult {
     Reply(Envelope, bool),
     DeferredReviewObservation(Box<PlannedReviewObservation>),
+    DeferredLocalPreview(Box<LocalPreviewPlan>),
     Deferred(Box<DeferredRemote>),
     /// A local attachment send: the file pool copies while the accept loop
     /// keeps answering other requests.
@@ -8842,7 +8929,6 @@ fn dispatch_async(
                 journal,
                 profiles,
                 workers,
-                sync_runtime,
             ));
             (success(domain::request_id(), Value::Null), false)
         }
@@ -10081,11 +10167,12 @@ fn dispatch_async(
                     bindings::remote_session_target(journal.connection(), &resolved.channel_id)
                         .ok()
                         .flatten();
-                let leases = crate::claims::active_leases(journal.connection())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|lease| lease.channel_id == resolved.channel_id)
-                    .collect::<Vec<_>>();
+                let leases = crate::claims::leases_for_release(
+                    journal.connection(),
+                    &resolved.channel_id,
+                    MAX_PROFILE_BACKGROUND,
+                )
+                .unwrap_or_default();
                 let data = bindings::detach(
                     journal.connection_mut(),
                     spool_dir.state_dir(),
@@ -13880,6 +13967,12 @@ fn dispatch_with(
     sync_runtime.checksums.clear();
     sync_runtime.checksum_deadline = None;
     match result {
+        DispatchResult::DeferredLocalPreview(plan) => {
+            let result = plan
+                .calculate(journal.connection())
+                .and_then(|preview| plan.complete(journal.connection(), sync_runtime, preview));
+            (command_result(plan.request_id, result), false)
+        }
         DispatchResult::DeferredReviewObservation(plan) => {
             let deadline = Instant::now() + REVIEW_OBSERVATION_BUDGET;
             let result = plan
@@ -14671,16 +14764,158 @@ fn channel_lifecycle_preview_command(
     }
 }
 
-/// Preview retention eligibility (F-044). Local scope reads the journal in one
-/// read transaction, keeps the 2 s budget and never contacts the server. Server
-/// scope submits one worker request and merges the content-free local block.
+/// The authorised scope and parameters for a read-only local history preview.
+#[derive(Clone)]
+struct LocalPreviewPlan {
+    request_id: String,
+    channel: bindings::ChannelRef,
+    profile_id: String,
+    device_id: String,
+    cutoff: String,
+    attachments_only: bool,
+}
+
+struct LocalPreviewData {
+    body: Value,
+    empty: bool,
+    high_water_seq: i64,
+    digest: String,
+}
+
+impl LocalPreviewPlan {
+    fn calculate(&self, connection: &rusqlite::Connection) -> Result<LocalPreviewData, ErrorBody> {
+        let preview = retention::local_preview(
+            connection,
+            &self.channel.channel_id,
+            &self.cutoff,
+            self.attachments_only,
+        )?;
+        let body = local_history_value(connection, &self.channel, &preview, self.attachments_only)?;
+        Ok(LocalPreviewData {
+            empty: preview.empty,
+            high_water_seq: preview.high_water_seq,
+            digest: preview.digest,
+            body,
+        })
+    }
+
+    fn complete(
+        &self,
+        connection: &rusqlite::Connection,
+        sync_runtime: &mut SyncRuntime,
+        mut preview: LocalPreviewData,
+    ) -> Result<Value, ErrorBody> {
+        let id = &self.channel.channel_id;
+        let channel = resolve_history_channel(connection, id, None)?;
+        if bindings::channel_purged(connection, id)? {
+            return Err(ErrorBody::channel_purged());
+        }
+        if history_membership_revoked(connection, id)? {
+            return Err(ErrorBody::membership_revoked());
+        }
+        if channel.generation != self.channel.generation
+            || channel.profile_id != self.channel.profile_id
+            || channel.remote_channel_id != self.channel.remote_channel_id
+            || channel.detached_at != self.channel.detached_at
+            || channel.cache_cleared_at != self.channel.cache_cleared_at
+            || self.profile_id == "legacy" && !crate::legacy::adapter::share_in_use(connection, id)?
+            || self.profile_id != "legacy"
+                && preview_device_id(connection, &self.profile_id) != self.device_id
+        {
+            return Err(history_stale_preview("changed"));
+        }
+        if !preview.empty {
+            let preview_id = sync_runtime
+                .history_previews
+                .store(
+                    &self.profile_id,
+                    &self.device_id,
+                    id,
+                    &self.cutoff,
+                    preview.high_water_seq,
+                    &preview.digest,
+                    preview.body.clone(),
+                    Instant::now(),
+                )
+                .ok_or_else(|| {
+                    ErrorBody::new(
+                        "preview_too_large",
+                        false,
+                        "The local preview exceeds its bounded size; narrow the cutoff and retry.",
+                    )
+                })?;
+            preview.body["preview_id"] = json!(preview_id);
+            preview.body["expires_at"] = json!(crate::server::events::rfc3339_utc(
+                SystemTime::now() + Duration::from_secs(retention::LOCAL_PREVIEW_TTL_SECONDS),
+            ));
+        }
+        Ok(preview.body)
+    }
+}
+
+fn preview_device_id(connection: &rusqlite::Connection, profile_id: &str) -> String {
+    if profile_id == "legacy" {
+        return "legacy".to_owned();
+    }
+    profiles::find_by_id(connection, profile_id)
+        .ok()
+        .flatten()
+        .and_then(|row| row.device_id)
+        .unwrap_or_default()
+}
+
+struct PendingLocalPreview {
+    plan: LocalPreviewPlan,
+    result: Receiver<Result<LocalPreviewData, ErrorBody>>,
+    deadline: Instant,
+    connection: Option<Connection>,
+}
+
+impl PendingLocalPreview {
+    fn start(plan: LocalPreviewPlan, path: PathBuf) -> io::Result<Self> {
+        let worker_plan = plan.clone();
+        let deadline = Instant::now() + LOCAL_PREVIEW_BUDGET;
+        let (complete, result) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("history-preview".into())
+            .spawn(move || {
+                let result = (|| {
+                    use rusqlite::{Connection as Sqlite, OpenFlags};
+                    let reader = Sqlite::open_with_flags(
+                        path,
+                        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )
+                    .map_err(|_| bindings::journal_error())?;
+                    reader
+                        .busy_timeout(Duration::from_secs(2))
+                        .map_err(|_| bindings::journal_error())?;
+                    worker_plan.calculate(&reader)
+                })();
+                let _ = complete.send(result);
+            })?;
+        Ok(Self {
+            plan,
+            result,
+            deadline,
+            connection: None,
+        })
+    }
+}
+
+fn local_preview_timeout() -> ErrorBody {
+    ErrorBody::new(
+        "service_busy",
+        true,
+        "The local history preview did not finish. Use an earlier cutoff or retry.",
+    )
+}
+
 fn history_preview_command(
     value: &Value,
     request_id: &str,
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
-    sync_runtime: &mut SyncRuntime,
 ) -> DispatchResult {
     let result = (|| -> Result<DispatchResult, ErrorBody> {
         reject_fields(
@@ -14754,58 +14989,17 @@ fn history_preview_command(
                     older_than_seconds.unwrap_or_default(),
                 ),
             };
-            let preview = retention::local_preview(
-                journal.connection(),
-                &resolved.channel_id,
-                &cutoff,
-                attachments_only,
-            )?;
-            let mut body =
-                local_history_value(journal.connection(), &resolved, &preview, attachments_only)?;
-            if !preview.empty {
-                let device_id = if profile_id == "legacy" {
-                    "legacy".to_owned()
-                } else {
-                    profiles::find_by_id(journal.connection(), &profile_id)
-                        .ok()
-                        .flatten()
-                        .and_then(|row| row.device_id)
-                        .unwrap_or_default()
-                };
-                let preview_id = sync_runtime
-                    .history_previews
-                    .store(
-                        &profile_id,
-                        &device_id,
-                        &resolved.channel_id,
-                        &cutoff,
-                        preview.high_water_seq,
-                        &preview.digest,
-                        body.clone(),
-                        Instant::now(),
-                    )
-                    .ok_or_else(|| {
-                        ErrorBody::new(
-                            "preview_too_large",
-                            false,
-                            "The local preview exceeds its bounded size; narrow the cutoff and retry.",
-                        )
-                    })?;
-                if let Some(object) = body.as_object_mut() {
-                    object.insert("preview_id".into(), json!(preview_id));
-                    object.insert(
-                        "expires_at".into(),
-                        json!(crate::server::events::rfc3339_utc(
-                            SystemTime::now()
-                                + Duration::from_secs(retention::LOCAL_PREVIEW_TTL_SECONDS)
-                        )),
-                    );
-                }
-            }
-            return Ok(DispatchResult::Reply(
-                success(request_id.to_owned(), body),
-                false,
-            ));
+            let device_id = preview_device_id(journal.connection(), &profile_id);
+            return Ok(DispatchResult::DeferredLocalPreview(Box::new(
+                LocalPreviewPlan {
+                    request_id: request_id.to_owned(),
+                    channel: resolved,
+                    profile_id,
+                    device_id,
+                    cutoff,
+                    attachments_only,
+                },
+            )));
         }
 
         let Some(profile) = profile else {
@@ -21982,12 +22176,13 @@ fn resolve_deferred(
                 }
                 WorkerOutcome::Failed(WorkerFailure::Remote(code)) => {
                     if code == "invalid_effect_state" {
-                        // A claim that ran out does not count.
-                        let _ = crate::claims::end_lapsed(journal.connection(), SystemTime::now());
                         // Under a live claim the action may still be open there,
                         // and then this entry alone keeps it from being repeated.
-                        match crate::claims::held_by_active_lease(journal.connection(), &effect_id)
-                        {
+                        match crate::claims::held_by_active_lease(
+                            journal.connection(),
+                            &effect_id,
+                            SystemTime::now(),
+                        ) {
                             Ok(true) => {
                                 return failure(request_id, effect_still_claimed());
                             }
@@ -24640,16 +24835,14 @@ fn release_channel_leases(
     sync_runtime: &SyncRuntime,
     channel_id: &str,
 ) -> Vec<DeferredRemote> {
-    let Ok(leases) = crate::claims::active_leases(journal.connection()) else {
-        return Vec::new();
-    };
     let Ok(Some(target)) = bindings::remote_session_target(journal.connection(), channel_id) else {
         return Vec::new();
     };
-    let leases: Vec<crate::claims::LeaseRow> = leases
-        .into_iter()
-        .filter(|lease| lease.channel_id == channel_id)
-        .collect();
+    let Ok(leases) =
+        crate::claims::leases_for_release(journal.connection(), channel_id, MAX_PROFILE_BACKGROUND)
+    else {
+        return Vec::new();
+    };
     release_leases_for(journal, profiles, workers, sync_runtime, &target, &leases)
 }
 
@@ -24679,7 +24872,7 @@ fn release_leases_for(
     }
     let mut jobs = Vec::new();
     // The newest first. One that is not released runs out on the server by itself.
-    for lease in leases.iter().rev().take(MAX_PROFILE_BACKGROUND) {
+    for lease in leases {
         let operation_id = domain::request_id();
         let Some(receiver) = workers.submit(
             profile_id,
@@ -26432,23 +26625,17 @@ fn background_shared_updates(
         .collect();
     let mut jobs = Vec::new();
     if let Ok(cleanups) = crate::shared_task_local::cleanup_pending(journal.connection(), now) {
-        for (binding_id, task) in cleanups {
+        for cleanup in cleanups {
             if room.is_full() {
                 break;
             }
-            if crate::shared_task_local::defer_cleanup(
-                journal.connection(),
-                &binding_id,
-                &task,
-                now,
-            )
-            .is_err()
-            {
+            if cleanup.defer(journal.connection(), now).is_err() {
                 continue;
             }
-            let Ok(binding) = bindings::binding_context(journal.connection(), &binding_id) else {
+            let Some(binding) = cleanup.current_binding(journal.connection()) else {
                 continue;
             };
+            let task = cleanup.task;
             let Some(profile) = binding.profile_id.clone() else {
                 continue;
             };
@@ -42486,6 +42673,34 @@ mod tests {
         );
     }
     #[test]
+    fn deferred_operator_review_rechecks_its_binding_before_returning_content() {
+        let mut harness = Harness::new();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let capability = harness.local_capability(workspace.path());
+        let grant = harness.sessions.authorize(&capability).expect("session");
+        let db = harness.journal.connection();
+        let binding = bindings::binding_context(db, &grant.binding_id).expect("binding");
+        let reply = DeferredKind::Review {
+            session_id: None,
+            binding: binding.clone(),
+            context: binding.to_json(),
+            operation_id: None,
+        };
+        deferred_content_scope(db, &mut harness.sessions, &reply).expect("active binding");
+        db.execute(
+            "UPDATE bindings SET enabled = 0 WHERE binding_id = ?1",
+            [&binding.binding],
+        )
+        .expect("disable binding while the reply is pending");
+        assert_eq!(
+            deferred_content_scope(db, &mut harness.sessions, &reply)
+                .unwrap_err()
+                .code,
+            "binding_disabled"
+        );
+    }
+
+    #[test]
     fn local_preview_then_apply_is_a_content_free_synchronous_trim() {
         let mut harness = Harness::new();
         let profile_id = Uuid::new_v4().to_string();
@@ -42581,14 +42796,36 @@ mod tests {
                 )
                 .unwrap();
         }
-        let preview = harness.dispatch(&json!({
+        let request_id = Uuid::new_v4().to_string();
+        let request = json!({
             "version": PROTOCOL_VERSION,
-            "request_id": Uuid::new_v4().to_string(),
+            "request_id": request_id,
             "command": "history_preview",
             "channel": "pilot",
             "scope": "local",
             "before": "2030-01-01T00:00:00Z",
-        }));
+        });
+        let DispatchResult::DeferredLocalPreview(plan) = history_preview_command(
+            &request,
+            &request_id,
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+        ) else {
+            panic!("the dispatcher must hand off local history reads");
+        };
+        let db = harness.journal.connection();
+        let observed = plan.calculate(db).expect("preview observation");
+        db.execute(
+            "UPDATE channels SET generation = 2 WHERE channel_id = ?1",
+            [&channel_id],
+        )
+        .expect("the channel generation changes while the observer is away");
+        let error = plan
+            .complete(db, &mut harness.sync_runtime, observed)
+            .expect_err("recheck scope");
+        assert_eq!(error.code, "stale_preview");
+        let preview = harness.dispatch(&request);
         assert!(preview.error.is_none(), "{preview:?}");
         let preview_data = preview.data.as_ref().expect("preview data");
         assert_eq!(preview_data["counts"]["bytes"].as_u64(), Some(100));

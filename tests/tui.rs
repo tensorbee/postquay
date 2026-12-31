@@ -3,6 +3,8 @@
 //! Live terminal integration tests. They use a real pseudo-terminal and the
 //! foreground daemon with disposable synthetic state.
 
+#[path = "support/git.rs"]
+mod fixture_git;
 #[path = "support/scratch.rs"]
 mod scratch;
 
@@ -497,6 +499,21 @@ impl Pty {
         args: &[&str],
         term: &str,
     ) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
+        command
+            .arg("tui")
+            .args(args)
+            .env("POSTQUAY_HOME", home)
+            .env("TERM", term);
+        if no_color {
+            command.env("NO_COLOR", "1");
+        } else {
+            command.env_remove("NO_COLOR");
+        }
+        Self::spawn_command(command, cols, rows)
+    }
+
+    fn spawn_command(mut command: Command, cols: u16, rows: u16) -> Self {
         let mut master_fd: libc::c_int = 0;
         let mut slave_fd: libc::c_int = 0;
         let ws = libc::winsize {
@@ -525,17 +542,6 @@ impl Pty {
         let master = unsafe { File::from_raw_fd(master_fd) };
         let slave = unsafe { File::from_raw_fd(slave_fd) };
 
-        let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
-        command
-            .arg("tui")
-            .args(args)
-            .env("POSTQUAY_HOME", home)
-            .env("TERM", term);
-        if no_color {
-            command.env("NO_COLOR", "1");
-        } else {
-            command.env_remove("NO_COLOR");
-        }
         command
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -1131,6 +1137,111 @@ fn snapshot_bounds_large_history_and_keeps_a_quiet_channel() {
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
+}
+
+#[test]
+fn compact_review_queue_opens_the_selected_revision_and_preserves_it_on_refresh() {
+    let home = home();
+    let _service = start(&home);
+    wait_ready(&home);
+    let root = home.join("review-worktree");
+    fs::create_dir(&root).expect("worktree");
+    let git = |args: &[&str]| {
+        let output = fixture_git::fixture(&root)
+            .args([
+                "-c",
+                "user.name=Synthetic",
+                "-c",
+                "user.email=synthetic@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .expect("fixture Git command");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet", "--template="]);
+    let commit = |message| {
+        git(&["commit", "--quiet", "--allow-empty", "-m", message]);
+        git(&["rev-parse", "HEAD"])
+    };
+    let base = commit("Synthetic base");
+    let heads = [commit("First target"), commit("Second target")];
+    let reviewer_root = home.join("reviewer-worktree");
+    git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        reviewer_root.to_str().unwrap(),
+        &heads[1],
+    ]);
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "reviews", "--agent", "author"]
+        )
+        .status
+        .success()
+    );
+    let author = bind(&home, &root, "reviews", "author");
+    let reviewer = bind(&home, &reviewer_root, "reviews", "reviewer");
+    assert!(
+        run(&home, &["channel", "start", "reviews"])
+            .status
+            .success()
+    );
+    let mut reviews = heads.map(|head| {
+        let request = json!({
+            "operation_id": Uuid::new_v4().to_string(), "reviewer": "reviewer",
+            "target": {"repository": "Synthetic", "base": base, "head": head, "scope": "Check the target"},
+        });
+        let reply = session_run_stdin(
+            &home, &root, &author, &["agent", "review", "request", "--stdin", "--json"],
+            request.to_string().as_bytes(),
+        );
+        assert!(reply.status.success(), "{reply:?}");
+        (envelope(&reply)["data"].clone(), head)
+    });
+    reviews.sort_by(|a, b| a.0["review_id"].as_str().cmp(&b.0["review_id"].as_str()));
+    let (selected, head) = &reviews[1];
+
+    let mut command = command(&home, &["tui", "reviews"]);
+    command.current_dir(&root).env("TERM", "xterm-256color");
+    let mut terminal = Pty::spawn_command(command, 64, 20);
+    let timeout = Duration::from_secs(10);
+    let opened = format!("Head `{head}`");
+    let row = format!("> Review requested · {}", &head[..12]);
+    assert!(
+        terminal.wait_text(&head[..12], timeout),
+        "{}",
+        terminal.text()
+    );
+    terminal.send(b"\x1b[B");
+    assert!(terminal.wait_text(&row, timeout), "{}", terminal.text());
+    terminal.send(b"\r");
+    assert!(terminal.wait_text(&opened, timeout), "{}", terminal.text());
+    terminal.send(b"\x1b");
+    assert!(terminal.wait_text(&row, timeout), "{}", terminal.text());
+
+    let verdict = json!({
+        "operation_id": Uuid::new_v4().to_string(), "review_id": selected["review_id"], "pass": 1,
+        "pass_id": selected["pass_id"], "action": {"head": head,
+            "result": "changes_requested", "evidence": "Synthetic review result"},
+    });
+    let reply = session_run_stdin(
+        &home,
+        &reviewer_root,
+        &reviewer,
+        &["agent", "review", "verdict", "--stdin", "--json"],
+        verdict.to_string().as_bytes(),
+    );
+    assert!(reply.status.success(), "{reply:?}");
+    terminal.send(b"r");
+    let updated = format!("> Changes requested · {}", &head[..12]);
+    assert!(terminal.wait_text(&updated, timeout), "{}", terminal.text());
+    terminal.send(b"q");
+    assert!(terminal.wait_exit(timeout).success());
 }
 
 #[test]

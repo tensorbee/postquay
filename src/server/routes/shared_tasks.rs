@@ -59,8 +59,16 @@ pub async fn append(
         Err(error) => return writer_error_response(error),
     };
     match receiver.await {
-        Ok(Ok(result)) if result["outcome"] == "stale_revision" => {
-            (axum::http::StatusCode::CONFLICT, Json(result)).into_response()
+        Ok(Ok(mut result)) if result["outcome"] == "stale_revision" => {
+            // A brief proposal was saved. Keep its receipt alongside the code
+            // the HTTP client needs to distinguish a server decision from a proxy refusal.
+            let conflict = AuthError::StaleRevision;
+            result["error"] = serde_json::json!({
+                "code": conflict.code(),
+                "retryable": conflict.retryable(),
+                "description": "The shared brief changed. Review the current brief and the saved proposal.",
+            });
+            (conflict.status(), Json(result)).into_response()
         }
         Ok(Ok(result)) => Json(result).into_response(),
         Ok(Err(error)) => error.into_response(),

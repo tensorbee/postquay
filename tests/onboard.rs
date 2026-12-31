@@ -237,9 +237,15 @@ fn text(output: &Output) -> String {
     text
 }
 
+#[track_caller]
 fn error_code(output: &Output) -> String {
-    let value: Value = serde_json::from_slice(&output.stdout).expect("an error envelope");
-    value["error"]["code"].as_str().expect("code").to_owned()
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("expected an error envelope: {error}; {output:?}"));
+    assert!(!output.status.success(), "expected a refusal: {value}");
+    value["error"]["code"]
+        .as_str()
+        .unwrap_or_else(|| panic!("refusal has no error code: {value}"))
+        .to_owned()
 }
 
 #[test]
@@ -1224,6 +1230,121 @@ fn two_computers_see_the_same_explicit_shared_task() {
     let reopened = manage(json!({"task_id": task, "action": "reopen"}));
     assert_eq!(reopened["data"]["archived"], false, "{reopened}");
 
+    let shared_brief = |device: &Computer| device.agent(&["memory", "shared", "--task", task], "");
+    let initial_revision = shared_brief(&owner)["brief"]["revision"]
+        .as_i64()
+        .expect("initial brief revision");
+    assert_eq!(shared_brief(&peer)["brief"]["revision"], initial_revision);
+    let owner_draft_id = Uuid::new_v4().to_string();
+    let peer_draft_id = Uuid::new_v4().to_string();
+    let edit_brief = |device: &Computer, operation: &str, title: &str, expected: i64| {
+        let saved = device.agent(
+            &["memory", "shared-append", "--stdin"],
+            &json!({
+                "operation_id": operation, "task_id": task, "kind": "brief", "title": title,
+                "text": "Synthetic brief edit", "expected_brief_revision": expected,
+            })
+            .to_string(),
+        );
+        assert_eq!(saved["operation_id"], operation);
+    };
+    let outbox_receipt = |device: &Computer, operation: &str| {
+        support::server::open_db(device.home.path().join("journal.sqlite"))
+            .query_row(
+                "SELECT state, COALESCE(reason, ''), COALESCE(receipt_json, 'null')
+                 FROM shared_task_outbox WHERE operation_id = ?1",
+                [operation],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .expect("brief edit outbox receipt")
+    };
+    proxy.go_offline();
+    edit_brief(
+        &owner,
+        &owner_draft_id,
+        "Owner's competing brief",
+        initial_revision,
+    );
+    assert_eq!(
+        shared_brief(&owner)["local_updates"][0]["sync_state"],
+        "pending_sync"
+    );
+    edit_brief(
+        &peer,
+        &peer_draft_id,
+        "Peer's accepted brief",
+        initial_revision,
+    );
+    wait("the peer's brief did not sync", &mut || {
+        outbox_receipt(&peer, &peer_draft_id).0 == "synced"
+    });
+    text(&owner.run(&["service", "stop"]));
+    proxy.clear_requests();
+    proxy.go_online();
+    let _conflict_restart = support::agent::start(owner.home.path());
+    support::agent::wait_ready(owner.home.path());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while outbox_receipt(&owner, &owner_draft_id).0 != "held" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "conflict state: {:?}; profiles: {:?}; requests: {:?}",
+            outbox_receipt(&owner, &owner_draft_id),
+            profiles(&owner)
+                .iter()
+                .map(|p| (&p["observed_state"], &p["last_error"]))
+                .collect::<Vec<_>>(),
+            proxy
+                .requests()
+                .iter()
+                .rev()
+                .take(12)
+                .map(|request| request.split('?').next().unwrap_or_default())
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let (state, reason, receipt) = outbox_receipt(&owner, &owner_draft_id);
+    assert_eq!(
+        (state.as_str(), reason.as_str()),
+        ("held", "stale_revision")
+    );
+    let receipt: Value = serde_json::from_str(&receipt).expect("server conflict receipt");
+    assert_eq!(receipt["outcome"], "stale_revision");
+    let next_revision = initial_revision + 1;
+    assert_eq!(receipt["brief_revision"], next_revision);
+    let after_conflict = shared_brief(&owner);
+    assert_eq!(after_conflict["brief"]["title"], "Peer's accepted brief");
+    assert_eq!(after_conflict["brief"]["revision"], next_revision);
+    assert_eq!(
+        after_conflict["local_updates"][0]["operation_id"],
+        owner_draft_id
+    );
+    assert_eq!(
+        after_conflict["local_updates"][0]["reason"],
+        "stale_revision"
+    );
+    assert_eq!(
+        after_conflict["local_updates"][0]["record"]["title"],
+        "Owner's competing brief"
+    );
+
+    let reconciled_id = Uuid::new_v4().to_string();
+    edit_brief(&owner, &reconciled_id, "Reconciled brief", next_revision);
+    wait("the reconciled brief did not sync", &mut || {
+        outbox_receipt(&owner, &reconciled_id).0 == "synced"
+    });
+    for device in [&owner, &peer] {
+        let view = shared_brief(device);
+        assert_eq!(view["brief"]["title"], "Reconciled brief");
+        assert_eq!(view["brief"]["revision"], next_revision + 1);
+    }
+
     let other = private_tempdir();
     text(&peer.run_in(
         other.path(),
@@ -1323,6 +1444,28 @@ fn two_computers_see_the_same_explicit_shared_task() {
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
     assert_eq!(held_state(), ("held".into(), "server_regression".into()));
+    let stale_view = owner.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "memory",
+        "shared",
+        "--task",
+        task,
+        "--json",
+    ]);
+    assert_eq!(error_code(&stale_view), "server_regression");
+    let fresh_view = shared_brief(&owner);
+    assert_eq!(fresh_view["brief"]["title"], "Confirmed brief");
+    assert!(
+        fresh_view["local_updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|update| {
+                update["operation_id"] == held_id && update["reason"] == "server_regression"
+            })
+    );
     assert_eq!(
         restored
             .open_db()

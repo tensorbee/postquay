@@ -145,7 +145,8 @@ pub fn active_lease_for_message(
         .map_err(|_| journal_error())
 }
 
-/// Every lease the daemon believes is active, for startup renewal and stop.
+/// Every active lease in a disposable test journal.
+#[cfg(test)]
 pub fn active_leases(connection: &Connection) -> Result<Vec<LeaseRow>, ErrorBody> {
     let mut statement = connection
         .prepare(&format!(
@@ -159,6 +160,26 @@ pub fn active_leases(connection: &Connection) -> Result<Vec<LeaseRow>, ErrorBody
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| journal_error())?;
     Ok(rows)
+}
+
+/// The newest active leases that a stopped or detached channel can release.
+pub fn leases_for_release(
+    connection: &Connection,
+    channel: &str,
+    limit: usize,
+) -> Result<Vec<LeaseRow>, ErrorBody> {
+    let mut statement = connection
+        .prepare_cached(&format!(
+            "SELECT {LEASE_COLUMNS} FROM claim_leases
+             WHERE channel_id = ?1 AND state = 'active'
+             ORDER BY created_at DESC, lease_id DESC LIMIT ?2"
+        ))
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel, limit as i64], row)
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
 }
 
 /// Move a lease to a terminal local state. A lease is never moved back to
@@ -233,18 +254,20 @@ pub fn end_lapsed(connection: &Connection, now: std::time::SystemTime) -> Result
             return Ok(());
         }
         for (created, id, expires, renewed) in page {
-            let alive = renewed.as_deref().unwrap_or(&created);
-            if [expires.as_str(), alive]
-                .into_iter()
-                .filter_map(crate::release::parse_rfc3339)
-                .max()
-                .is_some_and(|end| end + LAPSED_AFTER_SECONDS < now)
-            {
+            if lease_is_lapsed(now, &created, &expires, renewed.as_deref()) {
                 set_state(connection, &id, EXPIRED)?;
             }
             after = Some((created, id));
         }
     }
+}
+
+fn lease_is_lapsed(now: i64, created: &str, expires: &str, renewed: Option<&str>) -> bool {
+    [expires, renewed.unwrap_or(created)]
+        .into_iter()
+        .filter_map(crate::release::parse_rfc3339)
+        .max()
+        .is_some_and(|end| end + LAPSED_AFTER_SECONDS < now)
 }
 
 /// Record a successful renewal. Only an active lease is extended.
@@ -299,17 +322,35 @@ pub fn forget_effect(connection: &Connection, effect_id: &str) -> Result<(), Err
     Ok(())
 }
 
-/// Whether the claim under which an action was recorded is still live here.
-pub fn held_by_active_lease(connection: &Connection, effect_id: &str) -> Result<bool, ErrorBody> {
-    connection
+/// Whether the claim for this effect is live here. End a lapsed claim and
+/// promote its interrupted intent before deciding which resolution is safe.
+pub fn held_by_active_lease(
+    connection: &Connection,
+    effect_id: &str,
+    now: std::time::SystemTime,
+) -> Result<bool, ErrorBody> {
+    let lease = connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM claim_effect_intents e
+            "SELECT l.lease_id, l.created_at, l.expires_at, l.renewed_at FROM claim_effect_intents e
              JOIN claim_leases l ON l.lease_id = e.lease_id
-             WHERE e.effect_id = ?1 AND l.state = 'active')",
-            params![effect_id],
-            |row| row.get(0),
+             WHERE e.effect_id = ?1 AND l.state = 'active'",
+            [effect_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)),
         )
-        .map_err(|_| journal_error())
+        .optional()
+        .map_err(|_| journal_error())?;
+    let Some((id, created, expires, renewed)) = lease else {
+        return Ok(false);
+    };
+    let now = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs() as i64);
+    if lease_is_lapsed(now, &created, &expires, renewed.as_deref()) {
+        set_state(connection, &id, EXPIRED)?;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Drop an action that is uncertain here only: the server has it settled and does
@@ -557,6 +598,40 @@ mod tests {
             "2026-01-01T00:02:00Z",
         )
         .expect("grant");
+    }
+
+    #[test]
+    fn checking_one_effect_does_not_end_unrelated_claims() {
+        let journal = journal();
+        let db = journal.connection();
+        let second = "00000000-0000-4000-8000-0000000000f2";
+        grant(db, LEASE, 1);
+        grant(db, second, 2);
+        db.execute(
+            "UPDATE claim_leases SET created_at = '2026-01-01T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+        let effect = "00000000-0000-4000-8000-0000000000e2";
+        record_effect(
+            db,
+            effect,
+            LEASE,
+            CHANNEL,
+            MESSAGE,
+            PHASE_INTENT,
+            "synthetic",
+        )
+        .unwrap();
+        let time = crate::release::parse_rfc3339("2026-01-01T01:00:00Z").unwrap() as u64;
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(time);
+        assert!(!held_by_active_lease(db, effect, now).unwrap());
+        assert_eq!(find_lease(db, LEASE).unwrap().unwrap().state, EXPIRED);
+        assert_eq!(find_lease(db, second).unwrap().unwrap().state, ACTIVE);
+        assert_eq!(
+            find_effect(db, effect).unwrap().unwrap().phase,
+            PHASE_UNCERTAIN
+        );
     }
 
     #[test]

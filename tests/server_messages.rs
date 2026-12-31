@@ -1901,6 +1901,7 @@ fn shared_updates_keep_conflicting_briefs_and_reject_a_replaced_anchor() {
     let (status, conflict) = post(server.address, &append, &stale, Some(&peer));
     assert_eq!(status, 409, "{conflict}");
     assert_eq!(conflict["outcome"], "stale_revision");
+    assert_eq!(conflict["error"]["code"], "stale_revision");
     assert_eq!(conflict["brief_revision"], 2);
     assert_eq!(
         post(server.address, &append, &stale, Some(&peer)),

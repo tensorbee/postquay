@@ -47,7 +47,7 @@ fn regression() -> ErrorBody {
     ErrorBody::new(
         "server_regression",
         false,
-        "The shared task no longer matches the last confirmed server record.",
+        "The shared task no longer matches the last confirmed server record. Reopen its history from the beginning.",
     )
 }
 
@@ -267,6 +267,34 @@ pub fn apply_page(
         params![channel, agent, floor, generation],
     )
     .map_err(journal_error)?;
+    // A recent server reports the head of the visible feed from the same
+    // snapshot as this page. Older servers can still serve their usual pages.
+    if let (Some(task), Some(head)) = (&requested_task, page.get("visible_head")) {
+        let order = head["order"]
+            .as_i64()
+            .filter(|order| *order > 0)
+            .ok_or_else(bad_remote)?;
+        let event = head["event_id"]
+            .as_str()
+            .ok_or_else(bad_remote)
+            .and_then(task_memory::id)?;
+        if through > after.max(order) || (complete && after <= order && through != order) {
+            return Err(bad_remote());
+        }
+        let removed = tx
+            .execute(
+                "DELETE FROM shared_task_cursors
+             WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3
+               AND (last_order > ?4 OR (last_order = ?4 AND last_event_id <> ?5))",
+                params![channel, agent, task, order, event],
+            )
+            .map_err(journal_error)?;
+        if removed != 0 {
+            // Queued edits keep their original anchor so replay can verify it.
+            tx.commit().map_err(journal_error)?;
+            return Err(regression());
+        }
+    }
     let mut cursors: HashMap<String, (i64, String)> = HashMap::new();
     let mut previous_order = after;
     for event in events {
@@ -894,36 +922,72 @@ pub fn confirm_cleanup(
     task: &str,
 ) -> Result<(), ErrorBody> {
     db.execute(
-        "UPDATE shared_task_retirement_local SET confirmed = 1
+        "UPDATE shared_task_retirement_local SET confirmed = 1, binding_id = ?4, generation = ?5
          WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
-        params![binding.channel_id, binding.agent_id, task],
+        params![
+            binding.channel_id,
+            binding.agent_id,
+            task,
+            binding.binding,
+            binding.generation
+        ],
     )
     .map_err(journal_error)?;
     Ok(())
 }
 
-pub fn cleanup_pending(db: &Connection, now: i64) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut statement = db.prepare(
-        "SELECT r.binding_id, r.task_id FROM shared_task_retirement_local r
-         JOIN channels c ON c.channel_id = r.channel_id
-         WHERE r.confirmed = 0 AND r.retry_after <= ?1 AND r.generation = c.generation
-           AND c.desired_state = 'running' ORDER BY r.retry_after, r.task_id LIMIT 16",
-    )?;
-    let rows = statement.query_map([now], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    rows.collect()
+pub struct PendingCleanup {
+    pub channel: String,
+    pub agent: String,
+    pub task: String,
+    previous_binding: String,
 }
 
-pub fn defer_cleanup(
-    db: &Connection,
-    binding: &str,
-    task: &str,
-    now: i64,
-) -> rusqlite::Result<usize> {
-    db.execute(
-        "UPDATE shared_task_retirement_local SET retry_after = ?3
-         WHERE binding_id = ?1 AND task_id = ?2",
-        params![binding, task, now.saturating_add(30)],
-    )
+impl PendingCleanup {
+    pub fn current_binding(&self, db: &Connection) -> Option<bindings::Context> {
+        let mut statement = db
+            .prepare(
+                "SELECT binding_id FROM bindings
+             WHERE channel_id = ?1 AND agent_id = ?2 AND enabled = 1
+             ORDER BY binding_id <> ?3, binding_id",
+            )
+            .ok()?;
+        let scope = params![self.channel, self.agent, self.previous_binding];
+        let candidates = statement
+            .query_map(scope, |row| row.get::<_, String>(0))
+            .ok()?;
+        candidates
+            .filter_map(Result::ok)
+            .find_map(|binding| bindings::binding_context(db, &binding).ok())
+    }
+
+    pub fn defer(&self, db: &Connection, now: i64) -> rusqlite::Result<usize> {
+        db.execute(
+            "UPDATE shared_task_retirement_local SET retry_after = ?4
+             WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
+            params![self.channel, self.agent, self.task, now.saturating_add(30)],
+        )
+    }
+}
+
+pub fn cleanup_pending(db: &Connection, now: i64) -> rusqlite::Result<Vec<PendingCleanup>> {
+    let mut statement = db.prepare(
+        "SELECT r.channel_id, r.agent_id, r.task_id, r.binding_id
+         FROM shared_task_retirement_local r JOIN channels c ON c.channel_id = r.channel_id
+         WHERE r.confirmed = 0 AND r.retry_after <= ?1
+           AND c.desired_state = 'running' AND c.detached_at IS NULL
+           AND c.observed_state NOT IN ('archived', 'purged', 'membership_revoked')
+         ORDER BY r.retry_after, r.task_id, r.channel_id, r.agent_id LIMIT 16",
+    )?;
+    let rows = statement.query_map([now], |row| {
+        Ok(PendingCleanup {
+            channel: row.get(0)?,
+            agent: row.get(1)?,
+            task: row.get(2)?,
+            previous_binding: row.get(3)?,
+        })
+    })?;
+    rows.collect()
 }
 
 #[cfg(test)]
@@ -1081,6 +1145,86 @@ mod audit_tests {
         assert_eq!(complete["cached_through"], 70);
         assert_eq!(complete["cached_end_confirmed"], true);
         assert_eq!(complete["history_gap"], false);
+
+        let mut older = page(vec![], 70, false);
+        let known = prefix["events"][0]["record"]["source_event_id"].clone();
+        older["visible_head"] = json!({"order":9, "event_id":known});
+        assert_eq!(
+            apply_page(db, &channel, "agent", 1, Some(&task), 70, &older)
+                .unwrap_err()
+                .code,
+            "server_regression"
+        );
+        assert!(cached(db, &scope, &task, 0).unwrap().is_none());
+        let mut rebuilt = page(vec![prefix["events"][0].clone()], 9, false);
+        rebuilt["visible_head"] = older["visible_head"].clone();
+        apply_page(db, &channel, "agent", 1, Some(&task), 0, &rebuilt).unwrap();
+        let restored = cached(db, &scope, &task, 0).unwrap().unwrap();
+        assert_eq!(restored["events"].as_array().unwrap().len(), 1);
+        assert_eq!(restored["cached_through"], 9);
+    }
+
+    #[test]
+    fn retirement_acknowledgement_retries_from_the_same_agent_in_a_rebound_checkout() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let db = journal.connection_mut();
+        let channel = uuid::Uuid::new_v4().to_string();
+        let agent = uuid::Uuid::new_v4().to_string();
+        let first = uuid::Uuid::new_v4().to_string();
+        let replacement = uuid::Uuid::new_v4().to_string();
+        let task = uuid::Uuid::new_v4().to_string();
+        let old_root = tempfile::tempdir().unwrap();
+        let new_root = tempfile::tempdir().unwrap();
+        db.execute(
+            "INSERT INTO channels (channel_id,name,desired_state,created_at,updated_at)
+             VALUES (?1,'fixture','running','time','time')",
+            [&channel],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agents (agent_id, display_name, created_at) VALUES (?1,'agent','time')",
+            [&agent],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO memberships (channel_id,agent_id,display_name,joined_at)
+             VALUES (?1,?2,'agent','time')",
+            params![channel, agent],
+        )
+        .unwrap();
+        for (id, root) in [(&first, &old_root), (&replacement, &new_root)] {
+            let path = root.path().canonicalize().unwrap();
+            db.execute(
+                "INSERT INTO bindings (binding_id,channel_id,agent_id,canonical_root,created_at)
+                 VALUES (?1,?2,?3,?4,'time')",
+                params![id, channel, agent, path.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        let origin = bindings::binding_context(db, &first).unwrap();
+        apply_retirement(db, &origin, &task, "time").unwrap();
+        db.execute(
+            "UPDATE bindings SET enabled = 0 WHERE binding_id = ?1",
+            [&first],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE channels SET generation = 2 WHERE channel_id = ?1",
+            [&channel],
+        )
+        .unwrap();
+
+        let mut due = cleanup_pending(db, 0).unwrap();
+        assert_eq!(due.len(), 1);
+        let pending = due.remove(0);
+        assert_eq!(pending.task, task);
+        pending.defer(db, 0).unwrap();
+        assert!(cleanup_pending(db, 29).unwrap().is_empty());
+        let routed = pending.current_binding(db).expect("current scoped binding");
+        assert_eq!(routed.binding, replacement);
+        assert_eq!(routed.generation, 2);
+        confirm_cleanup(db, &routed, &task).unwrap();
+        assert!(cleanup_pending(db, 30).unwrap().is_empty());
     }
 
     #[test]

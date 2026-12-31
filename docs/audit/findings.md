@@ -1932,8 +1932,8 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 |---|---|
 | C59-OPS-001 | The owner confirmed there are no legacy installs. Cycle 65 reorders lock removal in both supported uninstall paths. |
 | CLI59-003 | Cycle 65 adds process-group forwarding and verifies PID-directed SIGINT and terminal Ctrl+C on Linux. Native macOS job control remains unverified. |
-| ARCH59-001 | Mixed-age local retention can still materialise channel history on the daemon. |
-| ARCH59-002 | Cycle 70 runs indexed lease and effect recovery pages after readiness. The startup lease expiry scan remains synchronous. |
+| ARCH59-001 | Cycle 71 moves manual preview to a bounded reader. Apply and automatic retention can still materialise channel history on the daemon. |
+| ARCH59-002 | Cycle 70 runs indexed lease and effect recovery pages after readiness. Cycle 73 scopes release and single-effect checks. Startup and periodic expiry scans remain synchronous. |
 
 ## Cycle 65 independent review on `847bd7c`
 
@@ -1954,7 +1954,7 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 | [LC65C-003](cycles/65/1c-local-core-service.json) | P3 | Local review notices skip delivery records and configured wakes | Cycle 68 calls ordinary delivery and wake handling for a new committed local notice |
 | [LC65C-004](cycles/65/1c-local-core-service.json) | P2 | A committed local review pass can be left without its inbox notice | Local pass, receipt, and inbox notice commit together. Rollback tested |
 | [LC65C-005](cycles/65/1c-local-core-service.json) | P3 | Resolved findings continue to consume the allowance on later passes | Open for implementer triage and remediation |
-| [LC65D-001](cycles/65/1d-local-core-service.json) | P2 | Repeated retirement reads cannot repair an obsolete cleanup binding or generation | Fresh retirement observations now replace stale acknowledgement routing. Recovery without an observation remains open |
+| [LC65D-001](cycles/65/1d-local-core-service.json) | P2 | Repeated retirement reads cannot repair an obsolete cleanup binding or generation | Cycle 71 retries the acknowledgement from a current binding for the same channel and agent |
 | [LC65D-002](cycles/65/1d-local-core-service.json) | P2 | The agent can queue a new shared update after confirming that the task is archived | Local append now checks the saved archive state |
 | [LC65D-003](cycles/65/1d-local-core-service.json) | P3 | A shared task status or preview timeout reports an uncertain server change | Task management status and preview are treated as reads for timeout and pending-slot purposes |
 | [SC65-001](cycles/65/2-sync-client.json) | P2 | Shared-memory intents can replay after logout or device revocation | Profile logout and revocation transactions now hold pending shared drafts. Channel and membership replay barriers still need independent verification |
@@ -1998,6 +1998,14 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 | [TESTA65-004](cycles/65/8b-tests-server.json) | P3 | S14 purge and stale-restore tests never seed shared tasks in the channel purge fixture | Cycle 69 seeds shared task and review records and verifies purge inventory, stale-restore deletion and replay refusal |
 | [TESTB65-001](cycles/65/8c-tests-client.json) | P3 | Task and review Git fixtures inherit the developer's Git configuration | Cycle 68 uses a scoped Git setup under a synthetic signing configuration |
 | [TESTB65-002](cycles/65/8c-tests-client.json) | P3 | The keyring re-exec can report success when an onboard scenario never runs | Cycle 68 checks that the exact inner onboarding scenario ran and passed |
-| [TESTB65-003](cycles/65/8c-tests-client.json) | P3 | The two-home fixture leaves the client shared-brief conflict path untested | Open for implementer triage and remediation |
-| [TESTB65-004](cycles/65/8c-tests-client.json) | P3 | The compact revision-review terminal queue has no automated keyboard regression test | Terminal keyboard and error handling have unit coverage. A real narrow-terminal walkthrough remains open |
+| [TESTB65-003](cycles/65/8c-tests-client.json) | P3 | The two-home fixture leaves the client shared-brief conflict path untested | Cycle 71 exercises the path and fixes the HTTP response that prevented the client from recognising the conflict receipt |
+| [TESTB65-004](cycles/65/8c-tests-client.json) | P3 | The compact revision-review terminal queue has no automated keyboard regression test | Cycle 71 adds a 64-column keyboard check for opening an exact target and preserving selection on refresh |
 | [TESTB65-005](cycles/65/8c-tests-client.json) | P4 | Focused task-memory runs leave disposable homes behind | Cycle 68 gives disposable task journals scope-bound cleanup guards |
+
+## Implementer findings from Cycles 71–73
+
+| Finding | Status |
+|---|---|
+| A saved competing brief returned a conflict receipt without the structured error code the client required. | Cycle 71 sends the code with the receipt. The two-home fixture shows the saved losing proposal held after reconnect and verifies the explicit reconciliation on both devices. |
+| An operator review read could finish with the scope of a checkout that was disabled while the worker ran. | Cycle 72 rechecks the binding and captured routing before returning content. |
+| A server restore to an older visible task history could leave outdated records in the device cache. | Cycle 72 clears a selected cache when the server reports a shorter head or a different event at the same position. Queued writes keep their recorded anchors. |
