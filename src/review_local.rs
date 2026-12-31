@@ -31,6 +31,16 @@ pub fn error(error: review::Error) -> ErrorBody {
     match error {
         review::Error::Invalid => ErrorBody::invalid_payload(),
         review::Error::Unavailable => unavailable(),
+        review::Error::TargetUnavailable => ErrorBody::new(
+            "target_unavailable",
+            false,
+            "This target is unavailable or stale. Check Git or request a new pass.",
+        ),
+        review::Error::StalePass => ErrorBody::new(
+            "stale_revision",
+            false,
+            "The current review pass changed. Refresh before recording another action.",
+        ),
         review::Error::Conflict => ErrorBody::new(
             "operation_conflict",
             false,
@@ -55,6 +65,17 @@ fn actor<'a>(context: &'a Context, grant: &'a Grant) -> Actor<'a> {
         device: &grant.device_id,
         label: &grant.agent,
         visible_from: 1,
+    }
+}
+
+fn attribution(grant: &Grant) -> MessageAttribution {
+    MessageAttribution {
+        agent_name: grant.agent.clone(),
+        account_id: grant.account_id.clone(),
+        username: grant.username.clone(),
+        hostname: grant.hostname.clone(),
+        device_id: grant.device_id.clone(),
+        session_id: grant.session_id.clone(),
     }
 }
 
@@ -122,14 +143,7 @@ pub fn request(
     let sent = messages::send(
         db,
         context,
-        &MessageAttribution {
-            agent_name: grant.agent.clone(),
-            account_id: grant.account_id.clone(),
-            username: grant.username.clone(),
-            hostname: grant.hostname.clone(),
-            device_id: grant.device_id.clone(),
-            session_id: grant.session_id.clone(),
-        },
+        &attribution(grant),
         fields.as_object().expect("notice fields"),
     )?;
     let thread = sent["thread_id"]
@@ -206,4 +220,66 @@ pub fn show(
         }
     }
     Ok(view)
+}
+
+pub fn mutate(
+    db: &mut Connection,
+    context: &Context,
+    grant: &Grant,
+    input: review::mutations::Mutation,
+) -> Result<Value, ErrorBody> {
+    use review::mutations::{Action, Observation};
+    let actor = actor(context, grant);
+    let id = Uuid::parse_str(&input.review_id).map_err(|_| ErrorBody::invalid_payload())?;
+    let view = show(
+        db,
+        context,
+        grant,
+        Query {
+            review_id: id.to_string(),
+            pass: Some(input.pass),
+        },
+    )?;
+    let root = Path::new(&context.root);
+    let fingerprint = match &input.action {
+        Action::Rerequest { target, .. } if target.working_tree.is_some() => {
+            target.fingerprint(root)
+        }
+        _ => None,
+    };
+    let observation = Observation {
+        now: &crate::server::events::rfc3339_utc(SystemTime::now()),
+        origin_binding: Some(&context.binding),
+        fingerprint: fingerprint.as_deref(),
+        available: view["target_state"] == "available",
+    };
+    let tx = db.transaction().map_err(storage)?;
+    let mut receipt =
+        review::mutations::mutate(&tx, &actor, &input, &observation).map_err(error)?;
+    tx.commit().map_err(storage)?;
+    if matches!(input.action, Action::Rerequest { .. }) {
+        let parent = view["thread_id"].as_str().ok_or_else(unavailable)?;
+        let pass = receipt["pass"]
+            .as_i64()
+            .ok_or_else(|| error(review::Error::Store))?;
+        let fields = json!({
+            "kind":"clarification", "operation_id":receipt["notice_id"], "parent_id":parent,
+            "body": format!("Re-review requested for review {id}, pass {pass}. Use postquay agent review show --id {id} --pass {pass} --json."),
+        });
+        let sent = messages::reply(
+            db,
+            context,
+            &attribution(grant),
+            fields.as_object().expect("notice fields"),
+        )?;
+        let thread = sent["thread_id"]
+            .as_str()
+            .ok_or_else(|| error(review::Error::Store))?;
+        db.execute(
+            "UPDATE review_passes SET thread_id = ?4 WHERE channel_id = ?1 AND review_id = ?2 AND pass = ?3",
+            params![actor.channel, id.to_string(), pass, thread],
+        ).map_err(storage)?;
+        receipt["thread_id"] = json!(thread);
+    }
+    Ok(receipt)
 }

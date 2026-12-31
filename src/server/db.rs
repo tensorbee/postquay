@@ -183,6 +183,12 @@ pub enum WriteRequest {
         input: crate::server::reviews::Request,
         reply: oneshot::Sender<Result<serde_json::Value, AuthError>>,
     },
+    MutateReview {
+        context: AuthContext,
+        channel_id: String,
+        input: crate::server::reviews::Mutation,
+        reply: oneshot::Sender<Result<serde_json::Value, AuthError>>,
+    },
     PublishSharedTask {
         context: AuthContext,
         channel_id: String,
@@ -1004,6 +1010,22 @@ impl Writer {
                             reply,
                         } => {
                             let result = crate::server::reviews::request(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                input,
+                                clock.now(),
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::MutateReview {
+                            context,
+                            channel_id,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::reviews::mutate(
                                 &mut connection,
                                 &context,
                                 &channel_id,
@@ -2190,6 +2212,28 @@ impl WriterClient {
         send_request(
             &self.sender,
             WriteRequest::RequestReview {
+                context,
+                channel_id,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_mutate_review(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        input: crate::server::reviews::Mutation,
+    ) -> Result<oneshot::Receiver<Result<serde_json::Value, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::MutateReview {
                 context,
                 channel_id,
                 input,

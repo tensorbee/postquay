@@ -1444,4 +1444,103 @@ fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
     )
     .expect("row count");
     assert_eq!(count, 1);
+    let mutation = |computer: &Computer, verb: &str, review: &str, pass: i64, action: Value| {
+        let input = json!({
+            "operation_id":Uuid::new_v4().to_string(), "review_id":review, "pass":pass, "action":action,
+        });
+        computer.agent(&["review", verb, "--stdin"], &input.to_string())
+    };
+    let git = |folder: &Path, args: &[&str]| {
+        let mut command = Command::new("git");
+        command
+            .current_dir(folder)
+            .args([
+                "-c",
+                "user.name=Synthetic",
+                "-c",
+                "user.email=synthetic@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args);
+        text(&command.output().expect("local Git"))
+    };
+    for computer in [&owner, &reviewer] {
+        git(computer.folder.path(), &["init", "--quiet", "--template="]);
+    }
+    let commit = |title: &str| {
+        std::fs::write(owner.folder.path().join("change.txt"), title).expect("fixture change");
+        git(owner.folder.path(), &["add", "change.txt"]);
+        git(owner.folder.path(), &["commit", "--quiet", "-m", title]);
+        git(owner.folder.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned()
+    };
+    let base = commit("Initial commit");
+    let head = commit("Candidate change");
+    let fetch = |revision: &str| {
+        git(
+            reviewer.folder.path(),
+            &[
+                "fetch",
+                "--quiet",
+                owner.folder.path().to_str().unwrap(),
+                revision,
+            ],
+        );
+    };
+    fetch(&head);
+    let target = |head: &str| json!({"repository":"synthetic","base":base,"head":head,"scope":"Review the selected change"});
+    let request = json!({
+        "operation_id":Uuid::new_v4().to_string(),"reviewer":"reviewer","target":target(&head),
+    });
+    let opened = owner.agent(&["review", "request", "--stdin"], &request.to_string());
+    let id = opened["review_id"].as_str().unwrap();
+    let finding = mutation(
+        &reviewer,
+        "finding",
+        id,
+        1,
+        json!({
+            "summary":"Improve the change", "path":"change.txt","line":1,"side":"head",
+        }),
+    );
+    mutation(
+        &reviewer,
+        "verdict",
+        id,
+        1,
+        json!({
+            "head":head,"result":"changes_requested","evidence":"Reviewed revision A.",
+        }),
+    );
+    let fixed = commit("Verified change");
+    fetch(&fixed);
+    let pass_two = mutation(&owner, "rerequest", id, 1, json!({"target":target(&fixed)}));
+    assert_eq!(pass_two["pass"], 2);
+    assert_eq!(pass_two["thread_id"], opened["thread_id"]);
+    mutation(
+        &reviewer,
+        "assess",
+        id,
+        2,
+        json!({
+            "finding_id":finding["finding_id"],"state":"verified","evidence":"Checked the fixed content.",
+        }),
+    );
+    mutation(
+        &reviewer,
+        "verdict",
+        id,
+        2,
+        json!({
+            "head":fixed,"result":"clean","evidence":"Reviewed revision B.",
+        }),
+    );
+    let active = reviewer.agent(&["review", "show", "--id", id], "");
+    assert_eq!(active["verdict"]["head"], fixed);
+    assert_eq!(active["findings"][0]["state"], "verified");
+    let historical = reviewer.agent(&["review", "show", "--id", id, "--pass", "1"], "");
+    assert_eq!(historical["verdict"]["head"], head);
+    assert_eq!(historical["verdict"]["result"], "changes_requested");
 }

@@ -3526,6 +3526,7 @@ fn client_read_timeout(command: &str) -> Duration {
         | "queue_resubmit"
         | "memory_shared"
         | "review_request"
+        | "review_mutate"
         | "review_show"
         | "task_operator_shared_manage"
         | "task_operator_shared_evict"
@@ -8249,6 +8250,7 @@ fn dispatch_async(
             | "memory_shared"
             | "memory_shared_append"
             | "review_request"
+            | "review_mutate"
             | "review_show"
             | "context"
             | "send"
@@ -10243,7 +10245,7 @@ fn dispatch_async(
             })();
             (command_result(request_id, result), false)
         }
-        "review_request" | "review_show" => {
+        "review_request" | "review_mutate" | "review_show" => {
             let result = (|| {
                 reject_fields(
                     value,
@@ -10260,6 +10262,13 @@ fn dispatch_async(
                 let data = if command == "review_show" {
                     crate::review_local::show(
                         journal.connection(),
+                        &context,
+                        &grant,
+                        serde_json::from_value(input).map_err(|_| invalid_payload())?,
+                    )?
+                } else if command == "review_mutate" {
+                    crate::review_local::mutate(
+                        journal.connection_mut(),
                         &context,
                         &grant,
                         serde_json::from_value(input).map_err(|_| invalid_payload())?,
@@ -11269,7 +11278,7 @@ fn dispatch_async(
 /// agent command the adapter supports.
 fn legacy_agent_capability(command: &str) -> Option<&'static str> {
     match command {
-        "review_request" | "review_show" => Some("review"),
+        "review_request" | "review_mutate" | "review_show" => Some("review"),
         "claim" => Some("claim"),
         "renew" => Some("renew"),
         "release" => Some("release"),
@@ -13133,7 +13142,7 @@ fn remote_command(
         "task_operator_share_confirm" => Some(confirm_task_share(
             value, request_id, journal, profiles, workers,
         )),
-        "review_request" | "review_show" => remote_review_command(
+        "review_request" | "review_mutate" | "review_show" => remote_review_command(
             command,
             value,
             request_id,
@@ -18367,6 +18376,20 @@ fn remote_review_command(
                 serde_json::from_value(input).map_err(|_| invalid_payload())?;
             query.review_id = crate::task_memory::id(&query.review_id)?;
             (crate::workers::TaskMemoryAction::ShowReview(query), None)
+        } else if command == "review_mutate" {
+            let mutation: crate::review::mutations::Mutation =
+                serde_json::from_value(input).map_err(|_| invalid_payload())?;
+            let operation_id = crate::task_memory::id(&mutation.operation_id)?;
+            let mut mutation = mutation;
+            mutation.review_id = crate::task_memory::id(&mutation.review_id)?;
+            (
+                crate::workers::TaskMemoryAction::MutateReview {
+                    generation: binding.generation,
+                    mutation: Box::new(mutation),
+                    root: binding.root.clone(),
+                },
+                Some(operation_id),
+            )
         } else {
             let request: crate::review::Request =
                 serde_json::from_value(input).map_err(|_| invalid_payload())?;

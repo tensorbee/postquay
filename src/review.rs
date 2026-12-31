@@ -6,11 +6,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub mod mutations;
+
 #[derive(Debug)]
 pub enum Error {
     Invalid,
     Unavailable,
     Conflict,
+    TargetUnavailable,
+    StalePass,
     Store,
 }
 impl From<rusqlite::Error> for Error {
@@ -197,8 +201,9 @@ pub fn show(
         .ok_or(Error::Unavailable)?;
     let target = decode(&target)?;
     let verdict = verdict.as_deref().map(decode).transpose()?;
+    let findings = mutations::findings(db, actor, &id, pass, active)?;
     Ok(json!({
         "review_id":id,"requester_id":requester,"reviewer_id":reviewer,"pass":pass,
-        "active_pass":active,"target":target,"verdict":verdict,"thread_id":thread,"task_id":task,
+        "active_pass":active,"target":target,"verdict":verdict,"findings":findings,"thread_id":thread,"task_id":task,
     }))
 }

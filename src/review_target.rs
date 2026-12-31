@@ -31,7 +31,7 @@ fn single_line(text: &str, limit: usize) -> bool {
     !text.trim().is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
 }
 
-fn relative_path(text: &str) -> bool {
+pub(crate) fn relative_path(text: &str) -> bool {
     single_line(text, 512)
         && !text.contains(['\\', ':'])
         && text

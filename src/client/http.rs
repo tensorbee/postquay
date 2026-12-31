@@ -441,6 +441,15 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    fn mutate_review(
+        &self,
+        _origin: &str,
+        _token: &str,
+        _channel: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn show_review(
         &self,
         _origin: &str,
@@ -1199,6 +1208,20 @@ impl RemoteApi for UreqRemoteApi {
     ) -> Result<HttpResponse, ClientError> {
         bearer_post(
             &format!("{origin}/v1/channels/{channel}/reviews"),
+            token,
+            body,
+        )
+    }
+
+    fn mutate_review(
+        &self,
+        origin: &str,
+        token: &str,
+        channel: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel}/reviews/actions"),
             token,
             body,
         )

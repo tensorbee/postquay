@@ -343,6 +343,7 @@ enum Route {
     AgentMemoryMcp,
     AgentMemoryWrite(&'static str),
     AgentReviewShow(String, Option<i64>),
+    AgentReviewMutation(&'static str),
     AgentMemoryResume(String, Option<i64>),
     AgentMemoryList(Option<String>),
     AgentMemoryStop,
@@ -543,6 +544,29 @@ pub fn run(args: Vec<String>) -> ExitCode {
             };
             match stdin_payload() {
                 Ok(input) => service_result(service::task_memory(command, session, input)),
+                Err(error) => failure(error),
+            }
+        }
+        Route::AgentReviewMutation(kind) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            match stdin_payload() {
+                Ok(mut input) => {
+                    let Some(action) = input
+                        .get_mut("action")
+                        .and_then(serde_json::Value::as_object_mut)
+                    else {
+                        return failure(ErrorBody::invalid_payload());
+                    };
+                    if action
+                        .insert("kind".to_owned(), serde_json::json!(kind))
+                        .is_some()
+                    {
+                        return failure(ErrorBody::invalid_payload());
+                    }
+                    service_result(service::task_memory("review_mutate", session, input))
+                }
                 Err(error) => failure(error),
             }
         }
@@ -3567,6 +3591,18 @@ fn route_agent(args: &[String]) -> Route {
     match operation {
         "review" if exact(args, &["review", "request", "--stdin", "--json"]) => {
             Route::AgentMemoryWrite("review_request")
+        }
+        "review" if exact(args, &["review", "finding", "--stdin", "--json"]) => {
+            Route::AgentReviewMutation("finding")
+        }
+        "review" if exact(args, &["review", "assess", "--stdin", "--json"]) => {
+            Route::AgentReviewMutation("assess")
+        }
+        "review" if exact(args, &["review", "verdict", "--stdin", "--json"]) => {
+            Route::AgentReviewMutation("verdict")
+        }
+        "review" if exact(args, &["review", "rerequest", "--stdin", "--json"]) => {
+            Route::AgentReviewMutation("rerequest")
         }
         "review" if args.get(1).is_some_and(|verb| verb == "show") => {
             match parse_command_args(&args[2..], &["id", "pass"], &["json"]) {
@@ -6776,6 +6812,10 @@ All commands:
   postquay agent memory list [--after ID] --json
   postquay agent memory resume --task ID [--before SEQUENCE] --json
   postquay agent review request --stdin --json
+  postquay agent review finding --stdin --json
+  postquay agent review assess --stdin --json
+  postquay agent review verdict --stdin --json
+  postquay agent review rerequest --stdin --json
   postquay agent review show --id ID [--pass NUMBER] --json
   postquay agent memory edit-brief --stdin --json
   postquay agent memory stage --stdin --json
