@@ -330,27 +330,94 @@ pub fn page(
     query: Query,
     now: SystemTime,
 ) -> Result<Value, AuthError> {
-    let after = query.after.unwrap_or(0);
-    if after < 0 {
-        return Err(AuthError::InvalidPayload);
-    }
     let session = uuid(&query.session_id)?;
-    let task = query.task_id.as_deref().map(uuid).transpose()?;
     let tx = db.unchecked_transaction().map_err(db_error)?;
     membership::require_active_member(&tx, context)?;
     let channel = channel(&tx, context, channel_id)?;
     let actor = actor(&tx, context, &channel.channel_id, &session)?;
     live(&actor, now)?;
+    read_visible_page(
+        &tx,
+        &channel.channel_id,
+        channel.generation,
+        actor.visible_from_seq,
+        PageOptions {
+            task_id: query.task_id,
+            after: query.after,
+            anchor_order: query.anchor_order,
+            anchor_event_id: query.anchor_event_id,
+            include_conflicts: query.include_conflicts,
+        },
+        now,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WebQuery {
+    pub task_id: Option<String>,
+    pub after: Option<i64>,
+}
+
+pub(crate) fn web_page(
+    db: &Connection,
+    context: &AuthContext,
+    channel_id: &str,
+    query: WebQuery,
+    now: SystemTime,
+) -> Result<Value, AuthError> {
+    let tx = db.unchecked_transaction().map_err(db_error)?;
+    membership::require_human_member(&tx, context)?;
+    let channel = membership::channel_detail(&tx, context, channel_id)?;
+    if channel.phase == "purging" {
+        return Err(AuthError::NotFound);
+    }
+    read_visible_page(
+        &tx,
+        &channel.channel_id,
+        channel.generation,
+        channel.visible_from_seq,
+        PageOptions {
+            task_id: query.task_id,
+            after: query.after,
+            anchor_order: None,
+            anchor_event_id: None,
+            include_conflicts: false,
+        },
+        now,
+    )
+}
+
+struct PageOptions {
+    task_id: Option<String>,
+    after: Option<i64>,
+    anchor_order: Option<i64>,
+    anchor_event_id: Option<String>,
+    include_conflicts: bool,
+}
+
+fn read_visible_page(
+    tx: &Connection,
+    channel_id: &str,
+    generation: i64,
+    visible_from: i64,
+    query: PageOptions,
+    now: SystemTime,
+) -> Result<Value, AuthError> {
+    let after = query.after.unwrap_or(0);
+    if after < 0 {
+        return Err(AuthError::InvalidPayload);
+    }
+    let task = query.task_id.as_deref().map(uuid).transpose()?;
     if let Some(task) = task.as_deref()
-        && let Some((visibility, at)) =
-            super::shared_task_retention::retired(&tx, &channel.channel_id, task)?
+        && let Some((visibility, at)) = super::shared_task_retention::retired(tx, channel_id, task)?
     {
-        if visibility < actor.visible_from_seq || !query.include_conflicts {
+        if visibility < visible_from || !query.include_conflicts {
             return Err(AuthError::NotFound);
         }
         return Ok(json!({
             "version": 1, "task_id": task, "retired_at": at, "events": [],
-            "generation": channel.generation, "visible_from_seq": actor.visible_from_seq,
+            "generation": generation, "visible_from_seq": visible_from,
             "confirmed_at": rfc3339_utc(now), "next_after": after, "has_more": false,
         }));
     }
@@ -362,7 +429,7 @@ pub fn page(
                  WHERE channel_id = ?1 AND task_id = ?2 AND visibility_seq >= ?3
                    AND record_json <> '{}'
                  ORDER BY event_order DESC LIMIT 1",
-                params![channel.channel_id, task, actor.visible_from_seq],
+                params![channel_id, task, visible_from],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
             )
             .optional()
@@ -385,7 +452,7 @@ pub fn page(
                 "SELECT EXISTS(SELECT 1 FROM shared_task_events
                  WHERE channel_id = ?1 AND task_id = ?2 AND event_order = ?3 AND source_event_id = ?4
                   AND visibility_seq >= ?5 AND record_json <> '{}')",
-                params![channel.channel_id, task, order, id, actor.visible_from_seq], |row| row.get(0),
+                params![channel_id, task, order, id, visible_from], |row| row.get(0),
             ).map_err(db_error)?;
             if !same {
                 return Err(AuthError::ServerRegression);
@@ -402,7 +469,7 @@ pub fn page(
                  WHERE channel_id = ?1 AND task_id = ?2 AND visibility_seq >= ?3
                    AND kind = 'brief' AND (brief_applied IS NULL OR brief_applied = 1)
                  ORDER BY event_order DESC LIMIT 1",
-                    params![channel.channel_id, task, actor.visible_from_seq],
+                    params![channel_id, task, visible_from],
                     |row| {
                         Ok((
                             row.get::<_, i64>(0)?,
@@ -444,9 +511,9 @@ pub fn page(
     )).map_err(db_error)?;
     let mut rows = stmt
         .query(params![
-            channel.channel_id,
+            channel_id,
             after,
-            actor.visible_from_seq,
+            visible_from,
             task,
             query.include_conflicts,
             MAX_RECORDS as i64 + 1
@@ -482,7 +549,7 @@ pub fn page(
         used += size;
     }
     let mut page = json!({"version": 1, "events": events, "next_after": cursor, "has_more": more,
-        "generation": channel.generation, "visible_from_seq": actor.visible_from_seq,
+        "generation": generation, "visible_from_seq": visible_from,
         "confirmed_at": rfc3339_utc(now)});
     if query.include_conflicts {
         page["task_id"] = json!(task);
@@ -493,7 +560,7 @@ pub fn page(
             page["archived"] = json!(
                 tx.query_row(
                     "SELECT archived FROM shared_tasks WHERE channel_id = ?1 AND task_id = ?2",
-                    params![channel.channel_id, task],
+                    params![channel_id, task],
                     |row| row.get::<_, bool>(0),
                 )
                 .map_err(db_error)?

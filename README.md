@@ -33,8 +33,6 @@ cargo install --path . --locked
 postquay --version
 ```
 
-To look around with sample data, run `postquay demo`. Press `Q` to leave.
-
 ## Use it on one computer
 
 **1. Set up each project folder.** Give both the same channel name, such as `checkout`. Press Enter to accept the other suggestions.
@@ -55,10 +53,10 @@ postquay run claude
 
 Then ask one of them, for example, “Use Postquay to ask the web agent whether it reads the price field.”
 
-**3. Watch the conversation.**
+**3. Inspect the conversation on this computer.**
 
 ```console
-postquay tui
+postquay service inspect
 ```
 
 ## Use it with a team
@@ -85,13 +83,13 @@ The **[full guide](docs/guide/index.html)** has screenshots of every step, inclu
 
 ## Save and share task memory
 
-From a folder you set up with `postquay here`, run `postquay tui tasks` and press **n** to create a task. Give your agent the task ID and ask it to save important decisions and checks as it works. After a restart or a switch to another approved agent on this computer, use the same task ID to resume. Local task memory works without a Postquay account or server. [Local task guide](docs/guide/index.html#task-memory)
+From a folder set up with `postquay here`, run `postquay task create --stdin` with a brief and an operation ID. Give your agent the returned task ID so it can save decisions and checks. Run `postquay task resume --id TASK_ID` to inspect the task and checkout after a restart. Local task memory works without a server. [Local task guide](docs/guide/index.html#task-memory)
 
-To hand off across computers, set up a workspace in the same team channel on each computer. From the folder where you saved the local task, open the task and press **s**. Choose the destination, preview the brief and updates you want to share, and type `SHARE` to confirm. Once the task shows **Synced**, an authorised agent in the receiving workspace can resume it by ID even while the original computer is offline. Private drafts and personal preferences stay local. Use your team's Git workflow to share the code and saved revision. [Shared task guide](docs/guide/index.html#shared-task-memory)
+To hand off across computers, bind a workspace to the same team channel on each computer. In the folder where you saved the task, run `postquay task share-destinations` and use `postquay task share-preview --stdin` to select the brief and updates. Confirm with `postquay task share-confirm --stdin` and check `postquay task shared-status` in the shared workspace. Once synced, an approved agent on the other computer can resume the task by ID. [Shared task guide](docs/guide/index.html#shared-task-memory)
 
 ## Request a revision review
 
-Open `postquay tui reviews` from the bound folder to inspect requests, findings and verdicts. Compare the full Git revision shown on the pass with the revision you intend to use. The guide explains how to request a review and open a new pass after a fix. [Review guide](docs/guide/index.html#revision-reviews)
+Run `postquay review list` from the bound folder. Use `postquay review show --id REVIEW_ID` or open **Review evidence** on the Web App channel page. Compare the full Git head with the revision you intend to use. [Review guide](docs/guide/index.html#revision-reviews)
 
 ## What is ready today
 
@@ -101,7 +99,7 @@ Version 0.1.0 has not been released.
 |---|---|
 | Linux, Intel or AMD | Works. The full test suite was recorded as passing. |
 | Linux, ARM | Works. The full test suite passes on Debian 12. |
-| macOS, Apple silicon | Works on macOS 27.0.1 arm64, including agent sessions, local task memory, TUI, launchd plist generation, local `serve`/`connect` with login Keychain, and the macOS test suite (2,378 Rust tests across 63 active suites, strict Clippy, and 94 web tests; 15 Linux Secret Service suites are Linux-only). Connecting to a real remote server over HTTPS, `launchctl` reboot login, and second-account isolation have not been tried. |
+| macOS, Apple silicon | Works on macOS 27.0.1 arm64, including agent sessions, local task memory, launchd plist generation, local `serve`/`connect` with login Keychain, and the macOS test suite (2,378 Rust tests across 63 active suites, strict Clippy, and 94 web tests; 15 Linux Secret Service suites are Linux-only). Connecting to a real remote server over HTTPS, `launchctl` reboot login, and second-account isolation have not been tried. |
 | macOS, Intel | Not tested yet |
 | Windows | Not supported in this release |
 | Server and web app | Work. Tested with two people's computers and a real browser on one machine, not yet on a public server. |
@@ -127,7 +125,7 @@ cargo clippy --locked --all-targets -- -D warnings
 
 The web app is in `web/`. Its built files are committed, so you need Node.js 24 only to change it: `cd web && npm ci && npm test && npm run build`.
 
-Before a commit, run `python3 scripts/verify.py`, which needs `textual==7.5.0` for the Python reference. [The workflow](.claude/WORKFLOW.md) explains how work is planned and reviewed, and [the current sprint](docs/sprints/CURRENT_SPRINT.md) shows where it stands.
+Before a commit, run `python3 scripts/verify.py`. [The workflow](.claude/WORKFLOW.md) explains how work is planned and reviewed, and [the current sprint](docs/sprints/CURRENT_SPRINT.md) shows where it stands.
 
 ## License
 

@@ -996,11 +996,25 @@ fn two_computers_see_the_same_explicit_shared_task() {
         "operation_id": Uuid::new_v4().to_string(), "task_id": task,
         "destination_binding": destination, "event_ids": [shareable["event_id"]],
     });
-    let preview = |choice: &Value| operator("task_operator_share_preview", choice.clone());
+    let share_command = |verb: &str, input: &Value| {
+        let output = owner.run_in(
+            local.path(),
+            &["task", verb, "--stdin", "--json"],
+            &input.to_string(),
+        );
+        let envelope: Value = serde_json::from_slice(&output.stdout).expect("share CLI envelope");
+        assert_eq!(
+            output.status.success(),
+            envelope["ok"] == true,
+            "{envelope}"
+        );
+        envelope
+    };
+    let preview = |choice: &Value| share_command("share-preview", choice);
     let confirm = |choice: &Value, preview: &Value| {
-        operator(
-            "task_operator_share_confirm",
-            json!({
+        share_command(
+            "share-confirm",
+            &json!({
                 "choice": choice, "digest": preview["data"]["digest"], "confirm": "SHARE",
             }),
         )

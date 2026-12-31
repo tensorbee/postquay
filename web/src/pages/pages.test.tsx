@@ -22,6 +22,7 @@ class Refusal {
   constructor(
     readonly status: number,
     readonly code: string,
+    readonly approvalId?: string,
   ) {}
 }
 
@@ -78,7 +79,10 @@ beforeEach(() => {
       if (body !== undefined) sent.push(String(body))
       const answer = await answers[`${method} ${path.split('?')[0]}`]?.()
       if (answer instanceof Refusal) {
-        return Response.json({ error: { code: answer.code } }, { status: answer.status })
+        return Response.json(
+          { error: { code: answer.code }, approval_id: answer.approvalId },
+          { status: answer.status },
+        )
       }
       return answer === undefined ? new Response(null, { status: 204 }) : Response.json(answer)
     },
@@ -343,6 +347,15 @@ test('refreshing the review queue updates the pass in the same row', async () =>
   })
   render(<Channels channelId="c1" />)
   await screen.findByText('Changes requested · Pass 1')
+  answers['GET /channels/c1/reviews/review-one'] = () => ({
+    active_pass: 1,
+    target: { revision: { scope: 'Verify the synthetic revision' } },
+    findings: [],
+    verdict: null,
+  })
+  fireEvent.click(screen.getByText('Review evidence'))
+  expect(await screen.findByText('Verify the synthetic revision')).toBeTruthy()
+  expect(asked).toContain('GET /channels/c1/reviews/review-one?pass=1')
   const refresh = screen.getByRole('button', { name: 'Refresh reviews' })
   let finishEarlier!: (value: ReturnType<typeof detail>) => void
   const earlier = new Promise<ReturnType<typeof detail>>((resolve) => {
@@ -361,6 +374,42 @@ test('refreshing the review queue updates the pass in the same row', async () =>
   fireEvent.click(refresh)
   await screen.findByText('Blocked · Pass 3')
   expect(screen.getByText('The base commit is unavailable.')).toBeTruthy()
+})
+
+test('the lifecycle form keeps the exact ticket and operation across approval', async () => {
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 0, agents: [] })
+  answers['GET /channels/c1/messages'] = () => ({
+    messages: [], next_after_seq: 0, visible_from_seq: 1,
+    head_seq: 0, retention_revision: 0, has_more: false,
+  })
+  let phase = 'open'
+  answers['GET /channels/c1/lifecycle'] = () => ({ phase })
+  answers['GET /channels/c1/retention'] = () => ({ last_trim_at: null })
+  answers['POST /channels/c1/lifecycle/preview'] = () => ({
+    ticket_id: 'fixture-ticket', phrase: 'ARCHIVE fixture 01234567',
+    expires_at: '2027-01-01T00:00:00Z', impact: { messages: 3 },
+  })
+  answers['POST /channels/c1/lifecycle/archive'] = () => new Refusal(403, 'approval_required', 'fixture-approval')
+  render(<Channels channelId="c1" />)
+  fireEvent.click(await screen.findByText('Channel lifecycle and retention'))
+  fireEvent.click(await screen.findByRole('button', { name: 'Preview archive' }))
+  const submit = await screen.findByRole<HTMLButtonElement>('button', { name: 'Archive channel' })
+  expect(submit.disabled).toBe(true)
+  fireEvent.change(screen.getByLabelText('Confirmation'), { target: { value: 'ARCHIVE fixture 01234567' } })
+  fireEvent.click(submit)
+  const approval = await screen.findByRole('link', { name: 'Open approval' })
+  expect(approval.getAttribute('href')).toBe('/approve/fixture-approval')
+  answers['POST /channels/c1/lifecycle/archive'] = () => {
+    phase = 'archived'
+    return { state: 'archived' }
+  }
+  fireEvent.click(submit)
+  expect(await screen.findByText('Channel status archived')).toBeTruthy()
+  const mutations = sent.map((body) => JSON.parse(body)).filter((body) => body.ticket_id === 'fixture-ticket')
+  expect(mutations).toHaveLength(2)
+  expect(mutations[0].operation_id).toBeTruthy()
+  expect(mutations[1]).toEqual(mutations[0])
 })
 
 test('the shared review queue can open older pages and return to the first', async () => {

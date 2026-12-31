@@ -113,7 +113,7 @@ impl CoordinationCache {
                         (member.get("agent_id").and_then(Value::as_str) == Some(holder.as_str()))
                             .then(|| member.get("agent_name").and_then(Value::as_str))
                             .flatten()
-                            .map(|name| crate::tui::sanitize(name, 32))
+                            .map(|name| crate::terminal_text::sanitize(name, 32))
                     })
                 })
         });
@@ -161,7 +161,7 @@ impl CoordinationCache {
                         Some(UncertainEffect {
                             effect_id: item.get("effect_id")?.as_str()?.to_owned(),
                             work_id: item.get("work_id")?.as_str()?.to_owned(),
-                            phase: crate::tui::sanitize(item.get("phase")?.as_str()?, 16),
+                            phase: crate::terminal_text::sanitize(item.get("phase")?.as_str()?, 16),
                         })
                     })
                     .collect::<Vec<_>>()
@@ -788,7 +788,7 @@ fn roster(
             };
         roster.push(json!({
             "agent_id": agent_id,
-            "agent": crate::tui::sanitize(&agent, 32),
+            "agent": crate::terminal_text::sanitize(&agent, 32),
             "origin": origin,
             "kind": kind,
             "account_id": account_id,

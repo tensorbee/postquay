@@ -1,6 +1,6 @@
 # Postquay development workflow
 
-This is the shared process for humans and coding agents. The development commands are adapted from the AML Cleanroom workflow at revision `d5f475dae`. Postquay uses native Rust, an optional Python UI reference and one set of Markdown delivery records. All commands run at the repository root. Examples use Python 3.10+ as `python3`. On Windows use `py -3` or the active environment's Python.
+This is the shared process for humans and coding agents. The development commands are adapted from the AML Cleanroom workflow at revision `d5f475dae`. Postquay uses native Rust, an embedded web app and one set of Markdown delivery records. All commands run at the repository root. Examples use Python 3.10+ as `python3`. On Windows use `py -3` or the active environment's Python.
 
 ## Start here
 
@@ -33,7 +33,7 @@ Use `python3 scripts/sprint_workflow.py check` to verify consistency. The active
 
 ## Verification and Git
 
-Use focused `cargo test --locked NAME` while coding. `python3 scripts/verify.py` checks ledger integrity, skill drift, workflow unit tests, Python preview tests, Rust formatting, Clippy, build and tests. Install the reference dependency in a virtual environment with `python3 -m pip install textual==7.5.0`. Use the same interpreter for verification. Add migration, remote, operating-system and live-host evidence as each story requires. CI supplements local results. A missing platform check remains unverified. Never use the real Desktop share or a paid host for an automatic test.
+Use focused `cargo test --locked NAME` while coding. `python3 scripts/verify.py` checks ledger integrity, skill drift, workflow unit tests, Python packaging tests, Rust formatting, Clippy, build and tests, and the web checks when Node and its dependencies are installed. Add migration, remote, operating-system and live-host evidence as each story requires. CI supplements local results. A missing platform check remains unverified. Never use the real Desktop share or a paid host for an automatic test.
 
 Commit only within an authorised workflow or explicit request, using reviewed paths, for example `git commit --only -m "F-008 separate demo startup" -- src/main.rs`. Include tests and migration impact in the message body when applicable. Avoid global stash, destructive resets, remote publication and automatic worktree deletion. Leave unrelated edits and staged files alone. Recheck the actual integration diff and test the settled tree before closure.
 

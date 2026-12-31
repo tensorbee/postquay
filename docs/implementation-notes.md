@@ -20,17 +20,9 @@ F-061 adds `packaging/install.sh`, a POSIX `sh` installer that fetches `manifest
 
 F-062 adds verified client self-update and rollback. `postquay self update --check [--version V] [--json]` verifies the signed metadata only and writes nothing; `postquay self update [--version V] [--allow-downgrade] [--yes] [--json]` takes `updates/update.lock`, checks free space for the archive, extracted binary, snapshot and 64 MiB headroom, stages on the destination filesystem, snapshots before any migration, replaces `current` atomically, checks `--version`, the IPC protocol major, the journal schema and `doctor --json` with no failure, and only then releases the queue; `postquay self rollback [--yes] [--json]` restores the previous verified release and refuses when a content-free journal fingerprint shows newer writes. It restarts only previously running services, keeps paused and manually stopped services stopped, leaves stopped channels stopped, and preserves queued, uncertain and held rows, cursors, leases and receipts. A second updater is `update_in_progress` (6), a package-managed install is `package_managed` (2), a failed health check restores the previous release and snapshot before accepting writes (`update_health_failed`, 8), and a rollback never lowers `last_release_seq`. Update state is files beside the install and in the state directory, so the local journal stays at 19 and the server at 015 (S11-R2). In the TUI, `,` opens Settings → Updates; `U` checks then installs after the typed `UPDATE`, `B` previews then rolls back after the typed `ROLLBACK`, `R` re-reads and `Esc` closes. There is no background or periodic check, a client start or agent message never replaces the executable, and a client update never upgrades a remote server. Windows replacement is deferred by S11-O1; no real release host, URL or key is used in the tests (S11-O3).
 
-## Try the demo
+## Inspect a running client
 
-Open a terminal in this directory on macOS, Linux or Windows with a recent stable [Rust toolchain](https://rustup.rs/) and run
-
-```console
-cargo run --locked -- demo
-```
-
-Cargo downloads the locked dependencies on the first build. The preview runs offline and respects NO_COLOR. Use 80×24 or larger with a Unicode font. The smallest supported layout is 64×20. [View the Ratatui dashboard](dashboard.svg) or [preview remote archive](archive.svg).
-
-`postquay demo` is the only entry point that opens sample data. `postquay tui` opens a live operator view backed by the running local daemon and applies explicit keyboard controls to it; it is refused inside an approved agent session. A bare `postquay` invocation and unknown commands return a versioned JSON error envelope instead. On Linux, local `agent context`, `send`, `reply`, `resolve`, `inbox`, `thread`, `wait` and `receipt` require an operator-approved session launched with `postquay session launch --binding BINDING_UUID -- PROGRAM`; a direct agent command fails with `session_required` and there is no ambient workspace fallback. `agent context --json` publishes the versioned capability block (protocol major/minor, documented verbs, limits and features), so a host discovers the shipped surface from one read. An unknown verb or argument shape is `unsupported_command` at exit 2; remote-only claim, lease, effect, coordination and transition verbs fail closed with `unsupported` on a local channel. Invalid or unsupported input exits with status 2, an unknown binding exits with status 3, a stopped, disabled, unavailable, paused or busy service, an expired remote cursor or an expired queued send exits with status 4, a missing, expired or revoked session, a denied action (including `not_requester`) or a pause barrier exits with status 5, a stale generation exits with status 6, and an exhausted uncertain remote send exits with status 7. `thread_resolved`, `thread_not_answered` and `invalid_kind` are refused operations at exit 2. Run `cargo run --locked -- --help` to list the supported commands.
+Use `postquay service inspect` to read a bounded snapshot of a local service. Use `postquay web` for the embedded Web App on a connected profile. The offline demo and Python Textual reference were retired in F-084.
 
 ## Foreground local service
 
@@ -71,26 +63,9 @@ Every agent action revalidates the current binding, pinned workspace, membership
 
 Linux session handles are implemented now. macOS and Windows session launch and native acceptance are deferred to F-065 and report `unsupported_platform`.
 
-### Live terminal
+### Operator inspection and control
 
-```console
-postquay service start
-postquay tui
-```
-
-`postquay tui` is a live operator view separate from the offline demo. It reads bounded snapshots of real local channels, bindings and threads with messages over the daemon IPC. A background reader keeps keyboard input responsive; snapshots refresh every two seconds and `R` requests an immediate refresh. Selection is kept by immutable channel and thread IDs across refreshes. `↑↓` moves channels, `←→` moves threads, `PgUp`/`PgDn` scrolls messages, `Home`/`End` jumps to the first or last message, `R` refreshes and `Q` detaches. Detaching never stops the service. `?` opens a text-only help overlay with the global keys, the current view's keys and the confirmation phrases; `Esc` or `?` closes it, every view change clears it, and global shortcuts are suppressed while a form or the overlay is open, so `?` is typed literally in a form.
-
-`postquay tui [--no-color] [--plain] [--no-alt-screen]` and `postquay demo [--no-color] [--plain]` accept the terminal flags; a repeated flag is `invalid_request` (exit 2) and an unknown flag or `--no-alt-screen` on the demo is `unsupported_command` (exit 2). `--plain` selects the ASCII glyph set (`^ v < >`, `+ - |`, `[ ]`, `(*)`) and no colour for the live view and demo only, so CLI JSON is unchanged; `--no-color` forces colour off and `NO_COLOR` stays honoured. The alternate screen is the default, but `--no-alt-screen`, an unset or `dumb` `TERM`, or a failed enter sequence use inline rendering without the alternate screen, so an SSH session never assumes `smcup`/`rmcup`. Rendering and help need 64×20, the smallest fully supported layout; below it the view shows a resize hint, changes are blocked and reads plus `Q` still work. Resize clears the buffer and redraws immediately. `Ctrl-C` restores the terminal and exits 0; `SIGINT` from outside behaves the same through a self-pipe, `SIGTERM` exits 143 and `SIGHUP` 129. A panic hook and a draw error also restore, in the order leave alternate screen, show cursor, disable raw mode, flush, and a second restore is a no-op.
-
-On remote profile channels the same view connects to live coordination state. `C` opens the coordinator view (`E` requests a vacant role, `X` releases the caller's own role, `G` grants as a channel admin), `H` the handover view (`A` accepts, `D` declines, `C` cancels, `I` reads the last transition receipt), `T` transfer (Space selects work, duties or the role, `T` names the target, Enter previews, then the typed `TRANSFER`), `J` invitation join with a masked input, `V` the departure preview and typed `LEAVE`, and `L` the local detach preview and typed `DETACH`. `H` shows notice delivery and acknowledgement separately, the last transition receipt, and unresolved uncertain effects as IDs and state words only; it never acknowledges, because acknowledgement stays an agent CLI action. A coordination read older than 30 seconds or missing after a restart reads `STALE` and blocks mutations until `R`; a refused mutation shows the server code and the current holder and revision. The join form masks the invitation so the secret never appears in the terminal, logs or the snapshot. Live `V` is departure and live `L` is detach, matching the demo, so a detach can never leave a channel.
-
-Keyboard controls apply explicit operator actions to the running daemon. `N` opens a new-channel form (name and agent), `B` opens a workspace-bind form for the selected channel (path and agent), `S` starts the selected channel, `X` stops it, `P` pauses local scheduling and `U` resumes it. `Tab` moves between form fields, `Enter` submits and `Esc` cancels without a change. The view shows the actual service result after each action, including validation failures such as `invalid_name`, `invalid_path` and `channel_exists`, and refreshes selection by immutable ID so a newly created channel becomes selected. A bind form is pinned to the channel ID and refuses to submit if that channel disappeared or its name changed across a refresh. Paths are preserved exactly; leading or trailing whitespace is rejected rather than silently trimmed, and a non-UTF-8 workspace path fails closed. The live controls never touch demo state or change agent session identity.
-
-Mutations are gated while an action is pending, while the view is stale or showing a partial snapshot, while the coordination read is older than 30 seconds or missing, and on layouts below 64×20, where only a resize hint is drawn. Confirmation forms stay pinned to the selected immutable channel, thread or binding ID while rows reorder, rename or disappear; a vanished target is refused before any IPC command, and a local bind form also refuses a changed name, and a typed phrase always carries the immutable ID. If a mutation returns an uncertain transport outcome, the view blocks further mutations until a snapshot requested after that outcome reconciles the state; an older queued snapshot cannot clear the gate. `R` and `Q` remain responsive throughout. The demo-only sandbox actions, including `ACK` and the seven-day time advance, have no effect in the live view; live `c`, `h`, `t`, `j`, `v` and `l` open the live views above, and the in-view letters act only inside their own view.
-
-The view is operator-only. An inherited agent handle is rejected with `operator_forbidden`, and the snapshot API refuses a `session` field. Untrusted channel names, subjects, roots and message bodies are stripped of terminal controls and bidirectional overrides before rendering, and long text is bounded. On a disconnect the last snapshot is retained and marked `STALE`; the reader retries until the service returns, and `R` reconnects immediately. `NO_COLOR` disables colour. Layouts below 64×20 show a resize hint and block changes. macOS and Windows live-view and keyboard-control native acceptance is deferred to F-065; the code cross-compiles and uses the same local IPC transport.
-
-Snapshots are bounded before materializing history: up to 100 channels, 10 bindings per channel, and up to 100 recent messages per channel within a shared per-channel byte budget. When a limit applies, the view keeps the channel list usable and shows a partial-snapshot notice plus per-channel and per-message truncation markers. If JSON escaping would exceed the IPC response limit, thread previews are dropped while channel and thread counts remain. Truncation is distinct from a lost connection; reading a snapshot never changes the journal, and older history stays on disk and remains available to agent reads. Only the explicit keyboard actions change local state.
+The daemon snapshot retains its channel, binding, thread, message and byte limits. It reports partial reads explicitly and rejects inherited agent sessions. The CLI sanitizes untrusted terminal text and masks invitation input. Use the scoped channel, history and coordination commands to apply changes. The embedded Web App reads shared tasks and review passes under existing membership rules and uses the server's lifecycle and retention previews.
 
 ### Project-local skills (F-050)
 
@@ -528,30 +503,6 @@ postquay backup create --config /etc/postquay/server.toml --output /var/lib/post
 postquay backup deletions --config /etc/postquay/server.toml --out /var/lib/postquay-backups/deletions.jsonl
 postquay backup restore --config /etc/postquay/server.toml --set /var/lib/postquay-backups/backup-20261223T120000Z-00000000-0000-4000-8000-000000000000 --deletions /var/lib/postquay-backups/deletions.jsonl
 ```
-
-## Offline preview controls
-
-| Try this | Result |
-|---|---|
-| I | Show channel agents with their username and hostname, for example `@infra · alex@dev-mac`. Use ← → to page. All identities are fictional. |
-| ↑ ↓ and ← → | Switch channel and thread independently. Try resizing. |
-| S on cleanroom, then ↓ | Stop cleanroom locally. Payroll continues. S again on cleanroom resumes it. |
-| N, type a project name and local agent name | Create a channel. Enter accepts each field. A adds a sample peer. Append ` +open` to the channel name for team self-service. |
-| J, enter `7dc2a502` | Join field-notes as editor using a sample invitation. Try D as a member. |
-| J, enter `cleanroom/pilot` | Join an open channel as another local agent. B switches between your local bindings. |
-| C, type `infra`, Enter twice | Assign the optional coordinator. Use another name to transfer or `-` to clear. |
-| T, type `validator +role`, Enter twice | On the first cleanroom thread after assigning infra, transfer work and coordination together. Omit ` +role` to move only work. |
-| H | Review the latest coordinator announcement. Type `ACK` to simulate the outgoing agent's response. |
-| V | Leave as the selected agent. Type `LEAVE` to release work or `LEAVE validator` to pass remaining work and any coordinator role to validator. |
-| P or O | Toggle all sync or simulate lost connectivity. Enabled channels remember their state. |
-| L | Detach locally. Type `DETACH` to confirm. J shows recent sample memberships. Atlas demonstrates the pending-send guard. |
-| D on cleanroom | Preview remote effects. Escape cancels. Type the displayed phrase to archive. R restores to stopped. |
-| G after archive, then D | Simulate seven days passing, then request permanent removal with a second confirmation. |
-| Q | Exit and forget every change. In production Q only closes the view. |
-
-The preview simulates approved transfers and member consent. The human operator and the selected agent have separate roles. The demo shows channel threads and assignment history. It sends no real notifications. [See the handover view](handover.svg).
-
-The sandbox deliberately compresses account sign-in, membership, remote storage, workspace binding and deletion jobs. Its short IDs and invitation codes are display fixtures. They have no authority in the production design.
 
 ## Design map
 

@@ -1,5 +1,4 @@
-//! Offline prototype, foreground local service and CLI entry point. Only the
-//! explicit `demo` command opens sample data.
+//! Entry point for the client, local service and self-hosted server.
 
 // The next program may close the pipe before all is written, like `head`. The
 // command itself has done its work then, so it ends as it would have. The macros
@@ -27,7 +26,6 @@ mod claims;
 mod cli;
 mod client;
 mod contract;
-mod coordinator;
 mod doctor;
 mod domain;
 mod file_io;
@@ -39,10 +37,8 @@ mod lifecycle;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod memory_mcp;
 mod messages;
-mod model;
 mod names;
 mod personal_preferences;
-mod preferences_tui;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod profiles;
 mod release;
@@ -50,7 +46,6 @@ mod retention;
 mod review;
 mod review_local;
 mod review_target;
-mod review_tui;
 mod self_update;
 mod server;
 mod service;
@@ -64,18 +59,12 @@ mod sync;
 mod sync_quarantine;
 mod task_capture;
 mod task_checkout;
-mod task_cleanup_tui;
 mod task_lifecycle;
 mod task_memory;
 mod task_publication;
-mod task_share_tui;
-mod task_tui;
-mod terminal;
+mod terminal_text;
 mod threads;
-mod tui;
-mod ui;
 mod wake;
-mod work;
 mod workers;
 
 use std::process::ExitCode;
@@ -92,6 +81,3 @@ fn write_out(mut to: impl std::io::Write, text: std::fmt::Arguments<'_>) {
 fn main() -> ExitCode {
     cli::own_arguments().map_or_else(cli::refuse_arguments, cli::run)
 }
-
-#[cfg(test)]
-mod tests;

@@ -8,6 +8,9 @@ import {
   useState,
 } from 'react'
 import { Link } from '@/components/link'
+import { ChannelOperations } from '@/components/channel-operations'
+import { SharedTasks } from '@/components/shared-tasks'
+import { ReviewEvidence } from '@/components/review-evidence'
 import { Button } from '@/components/ui/button'
 import { Page } from '@/components/layout'
 import { Problem } from '@/components/ui/field'
@@ -467,6 +470,13 @@ function ChannelView({
           reading && 'hidden',
         )}
       >
+        {detail.data && <SharedTasks channelId={channelId} />}
+        {detail.data && (
+          <ChannelOperations channelId={channelId} onChanged={() => {
+            void detail.reload()
+            onListChanged()
+          }} />
+        )}
         {detail.data && (reviewRows.length || reviewPage) ? (
           <section aria-labelledby="channel-reviews" className="border-b border-edge px-5 py-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -486,6 +496,7 @@ function ChannelView({
                   <span className="break-words text-quiet">{stripBidi(review.repository)}</span>
                   <span className="break-all font-mono text-xs">Base {review.base}</span>
                   <span className="break-all font-mono text-xs">Head {review.head}</span>
+                  <ReviewEvidence channelId={channelId} id={review.review_id} pass={review.pass} />
                   {review.status === 'blocked' && (
                     <span className="break-words">
                       {review.blocked_reason

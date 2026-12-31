@@ -5,6 +5,7 @@ export class ApiError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    readonly approvalId?: string,
   ) {
     super(message)
   }
@@ -79,6 +80,9 @@ export async function api<T = void>(method: string, path: string, body?: unknown
     throw new ApiError(
       code,
       MESSAGES[code] ?? value?.error?.description ?? 'The server could not do that.',
+      code === 'approval_required' && typeof value?.approval_id === 'string'
+        ? value.approval_id
+        : undefined,
     )
   }
   // The connection broke within the answer.

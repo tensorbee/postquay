@@ -1,0 +1,154 @@
+//! Terminal width and bounded, non-echoing invitation input.
+
+use std::io::{self, Read, Write};
+use zeroize::Zeroizing;
+
+pub(super) fn read_line(limit: usize) -> io::Result<String> {
+    let mut input = io::stdin().lock();
+    let _mode = ConsoleMode::hidden()?;
+    eprint!("Invitation (input is hidden): ");
+    io::stderr().flush()?;
+    read_bounded(&mut input, limit)
+}
+
+fn read_bounded(input: &mut impl Read, limit: usize) -> io::Result<String> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    let mut overflow = false;
+    loop {
+        let mut byte = [0];
+        input.read_exact(&mut byte)?;
+        match byte[0] {
+            b'\r' | b'\n' => break,
+            3 | 4 | 27 => return Err(io::ErrorKind::Interrupted.into()),
+            8 | 127 => while bytes.pop().is_some_and(|last| last & 0xc0 == 0x80) {},
+            b' ' | b'\t' if bytes.is_empty() => {}
+            byte if byte.is_ascii_control() => {}
+            byte if bytes.len() < limit => bytes.push(byte),
+            _ => overflow = true,
+        }
+    }
+    if overflow {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    std::str::from_utf8(&bytes)
+        .map(str::to_owned)
+        .map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+#[cfg(unix)]
+struct ConsoleMode(libc::termios);
+
+#[cfg(unix)]
+impl ConsoleMode {
+    fn hidden() -> io::Result<Self> {
+        // Initialised by tcgetattr on success. Use raw input so Ctrl-C and Esc
+        // return through Drop and restore echo instead of killing the process.
+        let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, original.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let original = unsafe { original.assume_init() };
+        let mut hidden = original;
+        unsafe { libc::cfmakeraw(&mut hidden) };
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &hidden) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(original))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ConsoleMode {
+    fn drop(&mut self) {
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0) };
+    }
+}
+
+#[cfg(windows)]
+struct ConsoleMode {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    mode: u32,
+}
+
+#[cfg(windows)]
+impl ConsoleMode {
+    fn hidden() -> io::Result<Self> {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, GetConsoleMode,
+            GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        };
+
+        // The standard handle is borrowed for the duration of the prompt.
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let mut mode = 0;
+        if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let hidden = mode & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
+        if unsafe { SetConsoleMode(handle, hidden) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { handle, mode })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleMode {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::System::Console::SetConsoleMode(self.handle, self.mode) };
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn width() -> Option<u16> {
+    let mut size = std::mem::MaybeUninit::<libc::winsize>::uninit();
+    // The terminal driver initializes size when the query succeeds.
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, size.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    Some(unsafe { size.assume_init() }.ws_col)
+}
+
+#[cfg(windows)]
+pub(super) fn width() -> Option<u16> {
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    let mut info = std::mem::MaybeUninit::<CONSOLE_SCREEN_BUFFER_INFO>::uninit();
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if unsafe { GetConsoleScreenBufferInfo(handle, info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let window = unsafe { info.assume_init() }.srWindow;
+    u16::try_from(i32::from(window.Right) - i32::from(window.Left) + 1).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_and_bounds_one_line() {
+        let mut input = "  abcé\u{7f}d\rNEXT".as_bytes();
+        assert_eq!(read_bounded(&mut input, 8).unwrap(), "abcd");
+        assert_eq!(input, b"NEXT");
+        assert_eq!(
+            read_bounded(&mut b"abcdef\n".as_slice(), 5)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn cancel_does_not_return_partial_input() {
+        for cancel in *b"\x03\x04\x1b" {
+            assert_eq!(
+                read_bounded(&mut [b'a', cancel].as_slice(), 5)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::Interrupted
+            );
+        }
+    }
+}

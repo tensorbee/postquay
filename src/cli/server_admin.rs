@@ -363,7 +363,10 @@ fn run(options: ServerOptions) -> Result<ExitCode, ExitCode> {
             let service = json!({"service": "server"});
             super::print_json(&Envelope::success(domain::request_id(), service, data));
         } else {
-            println!("{}", crate::tui::sanitize_lines(&human, usize::MAX).0);
+            println!(
+                "{}",
+                crate::terminal_text::sanitize_lines(&human, usize::MAX).0
+            );
         }
         Ok(ExitCode::SUCCESS)
     };

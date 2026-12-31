@@ -502,6 +502,54 @@ pub(crate) fn web_page(
     Ok(json!({"reviews": reviews, "next_after": next_after}))
 }
 
+/// Inspect one pass with the same participant and history rules as the queue.
+pub(crate) fn web_show(
+    db: &Connection,
+    context: &AuthContext,
+    channel: &str,
+    id: &str,
+    pass: Option<i64>,
+) -> Result<Value, AuthError> {
+    let id = Uuid::parse_str(id).map_err(|_| AuthError::InvalidPayload)?;
+    let tx = db.unchecked_transaction().map_err(store)?;
+    membership::require_active_member(&tx, context)?;
+    membership::require_human_member(&tx, context)?;
+    let channel = shared_tasks::channel(&tx, context, channel)?;
+    let (agent, visible_from): (String, i64) = tx
+        .query_row(
+            "SELECT m.agent_id, m.visible_from_seq
+             FROM review_threads t
+             JOIN channel_memberships m ON m.channel_id = t.channel_id
+                  AND m.agent_id IN (t.requester_id, t.reviewer_id)
+             JOIN channel_agents a ON a.channel_id = m.channel_id AND a.agent_id = m.agent_id
+             WHERE t.channel_id = ?1 AND t.review_id = ?2
+               AND m.account_id = ?3 AND a.account_id = m.account_id
+               AND m.state = 'active' AND a.state = 'active'
+               AND t.visibility_seq >= m.visible_from_seq
+             ORDER BY m.visible_from_seq, m.agent_id LIMIT 1",
+            params![channel.channel_id, id.to_string(), context.account_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(store)?
+        .ok_or(AuthError::NotFound)?;
+    let actor = Actor {
+        channel: &channel.channel_id,
+        agent: &agent,
+        device: &context.device_id,
+        label: "",
+        visible_from,
+    };
+    let mut view = review::show(&tx, &actor, id, pass).map_err(error)?;
+    if let Some(task) = view["task_id"].as_str()
+        && !visible_task(&tx, &channel.channel_id, task, visible_from)?
+    {
+        view["task_id"] = Value::Null;
+        view["task_reference"] = json!("unavailable");
+    }
+    Ok(view)
+}
+
 pub fn list(
     db: &Connection,
     context: &AuthContext,
