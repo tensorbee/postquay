@@ -38,7 +38,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -70,6 +70,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (27, include_str!("schema_027.sql")),
     (28, include_str!("schema_028.sql")),
     (29, include_str!("schema_029.sql")),
+    (30, include_str!("schema_030.sql")),
 ];
 
 #[derive(Debug)]
@@ -949,6 +950,41 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             missing.push("shared_task_retirement_local");
         }
     }
+    if version >= 30 {
+        missing.extend(missing_columns(
+            connection,
+            "shared_task_cursors",
+            &["coverage_through", "coverage_complete"],
+        )?);
+        for table in ["claim_leases", "claim_effect_intents"] {
+            missing.extend(missing_columns(
+                connection,
+                table,
+                &["recovery_seen_epoch"],
+            )?);
+        }
+        if !object_exists(connection, "table", "claim_recovery_epoch")? {
+            missing.push("claim_recovery_epoch");
+        }
+        for trigger in [
+            "claim_leases_recovery_insert",
+            "claim_leases_recovery_update",
+            "claim_effects_recovery_insert",
+            "claim_effects_recovery_update",
+        ] {
+            if !object_exists(connection, "trigger", trigger)? {
+                missing.push(trigger);
+            }
+        }
+        for index in [
+            "claim_leases_recovery_order",
+            "claim_effects_recovery_order",
+        ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(index);
+            }
+        }
+    }
     if !missing.is_empty() {
         return Err(JournalError::IncompleteSchema { missing });
     }
@@ -1014,7 +1050,12 @@ fn configure(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA busy_timeout = 5000;
+         CREATE TEMP TABLE claim_recovery_runtime (
+             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+             epoch INTEGER NOT NULL CHECK (epoch >= 0)
+         ) STRICT;
+         INSERT INTO temp.claim_recovery_runtime VALUES (1, 0);",
     )
 }
 
@@ -1214,12 +1255,12 @@ mod tests {
                     .unwrap(),
                 1
             );
-            assert_eq!(table_count(journal.connection()), 44);
+            assert_eq!(table_count(journal.connection()), 45);
         }
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen migrated database");
             assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-            assert_eq!(table_count(journal.connection()), 44);
+            assert_eq!(table_count(journal.connection()), 45);
         }
         cleanup(&path);
     }
@@ -1631,7 +1672,7 @@ mod tests {
         }
         let journal = Journal::open(&path).expect("upgrade");
         assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(table_count(journal.connection()), 44);
+        assert_eq!(table_count(journal.connection()), 45);
         assert_eq!(count(journal.connection(), "profiles"), 0);
         assert!(object_exists(journal.connection(), "table", "profiles").unwrap());
         assert!(object_exists(journal.connection(), "index", "channels_scoped_name").unwrap());

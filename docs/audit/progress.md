@@ -101,3 +101,5 @@ Cycle 67 continued the fixes on `8748a2f`. The [implementer record](cycles/67/im
 Cycle 68 found a second hint-stream connection after a membership lapse. All 77 integration targets passed on that candidate. The [implementer record](cycles/68/implementer.md) covers inbox cursor continuity, checkpoint reporting, review delivery, and isolated fixtures.
 
 Cycle 69 repairs the hint-stream race and moves local review Git checks to bounded workers. The full Linux gate, Windows cross-Clippy, operational drill, walkthrough and HTML guide accessibility checks passed. The [implementer record](cycles/69/implementer.md) records the review authorisation and stale-backup purge evidence. Independent clean rounds remain 0 of 2.
+
+Cycle 70 records continuous cached history for offline shared tasks, pages startup claim recovery and bounds browser review queue queries by participant. The [implementer record](cycles/70/implementer.md) documents the idle-startup rollback fix, the corrected verification gate, the isolated test retry and both updated HTML guides. The networkless reboot smoke and 57-step walkthrough passed. The independent clean-round count remains 0 of 2.

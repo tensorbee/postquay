@@ -1933,7 +1933,7 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 | C59-OPS-001 | The owner confirmed there are no legacy installs. Cycle 65 reorders lock removal in both supported uninstall paths. |
 | CLI59-003 | Cycle 65 adds process-group forwarding and verifies PID-directed SIGINT and terminal Ctrl+C on Linux. Native macOS job control remains unverified. |
 | ARCH59-001 | Mixed-age local retention can still materialise channel history on the daemon. |
-| ARCH59-002 | Startup can still materialise the complete lease and effect recovery backlog before serving IPC. |
+| ARCH59-002 | Cycle 70 runs indexed lease and effect recovery pages after readiness. The startup lease expiry scan remains synchronous. |
 
 ## Cycle 65 independent review on `847bd7c`
 
@@ -1959,7 +1959,7 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 | [LC65D-003](cycles/65/1d-local-core-service.json) | P3 | A shared task status or preview timeout reports an uncertain server change | Task management status and preview are treated as reads for timeout and pending-slot purposes |
 | [SC65-001](cycles/65/2-sync-client.json) | P2 | Shared-memory intents can replay after logout or device revocation | Profile logout and revocation transactions now hold pending shared drafts. Channel and membership replay barriers still need independent verification |
 | [SC65-002](cycles/65/2-sync-client.json) | P2 | Ineligible shared-memory rows can indefinitely starve later work | Replay-window progress changed in Cycle 65 |
-| [SC65-003](cycles/65/2-sync-client.json) | P2 | The offline cache can silently skip unfetched shared history | Offline responses identify cached-only history and identify an online restart cursor |
+| [SC65-003](cycles/65/2-sync-client.json) | P2 | The offline cache can silently skip unfetched shared history | Cycle 70 limits cached paging to the confirmed prefix and reports an online restart position |
 | [SC65-004](cycles/65/2-sync-client.json) | P3 | A closed cached session puts an initial task share on indefinite hold | Closed cached session invalidated and initial publication rescheduled |
 | [SC65-005](cycles/65/2-sync-client.json) | P2 | A device can confirm task retirement after clearing only one of its agent caches | Local device cleanup changed in Cycle 65. Server device census remains open under 3SM65-004 |
 | [SC65-006](cycles/65/2-sync-client.json) | P3 | A review write can commit while the client reports an ordinary connection failure | Lost remote replies identify an uncertain write and its original operation ID |
@@ -1990,11 +1990,11 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 | [ARCH65-002](cycles/65/8-architecture-performance-tests.json) | P2 | The review TUI stops handling keys while it waits for IPC | Terminal review IPC no longer blocks navigation or quit |
 | [ARCH65-003](cycles/65/8-architecture-performance-tests.json) | P2 | A selected shared-task page scans unrelated task history | The selected-task read now uses the task-specific index |
 | [ARCH65-004](cycles/65/8-architecture-performance-tests.json) | P2 | Review mutations rebuild assessment history on the single server writer | Active review writes avoid historical finding reconstruction. Historical queries still need bounds |
-| [ARCH65-005](cycles/65/8-architecture-performance-tests.json) | P3 | Review queue work grows with channel history despite sixteen-row pages | Cycle 67 adds a browser keyset page. The CLI and matching-participant query work still need review |
+| [ARCH65-005](cycles/65/8-architecture-performance-tests.json) | P3 | Review queue work grows with channel history despite sixteen-row pages | Cycle 70 seeks browser pages by authorised role and terminal pages by cursor. Sparse terminal pages still scan unrelated rows after the cursor |
 | [ARCH65-006](cycles/65/8-architecture-performance-tests.json) | P3 | The web queue hides older actionable reviews after sixteen newer updates | Cycle 67 adds browser pages for older review rows |
 | [TESTA65-001](cycles/65/8b-tests-server.json) | P2 | The browser review queue omits part of the exact target and gives no reason or next action | Web shows the exact base and head and the recorded block reason |
 | [TESTA65-002](cycles/65/8b-tests-server.json) | P2 | Selected-pass Markdown drops recorded finding attribution and unavailable task references | Export prints finding and assessment authors and labels an unavailable linked task |
-| [TESTA65-003](cycles/65/8b-tests-server.json) | P2 | Delayed browser-session tests can pass without exercising delayed authorization | Open for implementer triage and remediation |
+| [TESTA65-003](cycles/65/8b-tests-server.json) | P2 | Delayed browser-session tests can pass without exercising delayed authorization | Cycle 70 deterministically tests the writer guards with an already-authenticated session. Timed loopback tests remain route smoke checks |
 | [TESTA65-004](cycles/65/8b-tests-server.json) | P3 | S14 purge and stale-restore tests never seed shared tasks in the channel purge fixture | Cycle 69 seeds shared task and review records and verifies purge inventory, stale-restore deletion and replay refusal |
 | [TESTB65-001](cycles/65/8c-tests-client.json) | P3 | Task and review Git fixtures inherit the developer's Git configuration | Cycle 68 uses a scoped Git setup under a synthetic signing configuration |
 | [TESTB65-002](cycles/65/8c-tests-client.json) | P3 | The keyring re-exec can report success when an onboard scenario never runs | Cycle 68 checks that the exact inner onboarding scenario ran and passed |

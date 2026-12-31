@@ -3,19 +3,25 @@ use super::{Actor, Error, decode};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-pub fn page(db: &Connection, actor: &Actor<'_>, after: Option<&str>) -> Result<Value, Error> {
-    let mut query = db.prepare(
+const PAGE_SQL: &str =
         "SELECT t.review_id, t.active_pass, p.target_json, p.verdict_json, p.thread_id,
             EXISTS(SELECT 1 FROM review_events e WHERE e.channel_id = t.channel_id
                 AND e.review_id = t.review_id AND e.pass = p.pass AND e.event_kind = 'target_blocked')
          FROM review_threads t JOIN review_passes p USING (channel_id, review_id)
          WHERE t.channel_id = ?1 AND p.pass = t.active_pass
            AND (t.requester_id = ?2 OR t.reviewer_id = ?2) AND t.visibility_seq >= ?3
-           AND (?4 IS NULL OR t.review_id > ?4)
-         ORDER BY t.review_id LIMIT 17",
-    )?;
+           AND t.review_id > ?4
+         ORDER BY t.review_id LIMIT 17";
+
+pub fn page(db: &Connection, actor: &Actor<'_>, after: Option<&str>) -> Result<Value, Error> {
+    let mut query = db.prepare_cached(PAGE_SQL)?;
     let rows = query.query_map(
-        params![actor.channel, actor.agent, actor.visible_from, after],
+        params![
+            actor.channel,
+            actor.agent,
+            actor.visible_from,
+            after.unwrap_or("")
+        ],
         |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -196,4 +202,29 @@ pub fn markdown(view: &Value) -> String {
         );
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_continued_review_page_seeks_past_its_cursor() {
+        let journal = crate::journal::Journal::open_in_memory().expect("journal");
+        let mut statement = journal
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {PAGE_SQL}"))
+            .expect("plan");
+        let plan = statement
+            .query_map(params!["channel", "agent", 1, "cursor"], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("explain")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("read plan");
+        assert!(
+            plan.iter().any(|step| step.contains("review_id>?")),
+            "{plan:?}"
+        );
+    }
 }

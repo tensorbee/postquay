@@ -128,7 +128,7 @@ fn build_release_with_key_id(
         key,
         key_id,
         expires_at,
-        "29",
+        "30",
     );
 }
 
@@ -397,6 +397,16 @@ fn ensure_journal(home: &Path) {
     let guard = start_service(home);
     stop_service(home, guard);
     assert!(state_dir(home).join("journal.sqlite").is_file());
+}
+
+fn journal_schema(home: &Path) -> i64 {
+    rusqlite::Connection::open_with_flags(
+        state_dir(home).join("journal.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open journal")
+    .query_row("PRAGMA user_version", [], |row| row.get(0))
+    .expect("read journal schema")
 }
 
 fn read_json(path: &Path) -> Value {
@@ -919,8 +929,16 @@ fn an_update_that_may_change_the_journal_copies_it_first() {
     let (key, _, mirror, binary) = prepare(&directory);
     ensure_journal(&directory);
     let expires = "2099-01-01T00:00:00Z";
+    let next_schema = (journal_schema(&directory) + 1).to_string();
     build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "30",
+        &mirror,
+        "0.1.1",
+        2,
+        &binary,
+        &key,
+        "test-key",
+        expires,
+        &next_schema,
     );
     let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -937,10 +955,18 @@ fn a_message_that_arrives_while_an_update_ends_is_not_lost_by_a_rollback() {
     let directory = temp_home();
     let (key, _, mirror, binary) = prepare(&directory);
     let expires = "2099-01-01T00:00:00Z";
-    build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "30",
-    );
     let guard = start_service(&directory);
+    let next_schema = (journal_schema(&directory) + 1).to_string();
+    build_release_for_schema(
+        &mirror,
+        "0.1.1",
+        2,
+        &binary,
+        &key,
+        "test-key",
+        expires,
+        &next_schema,
+    );
     let lifecycle = state_dir(&directory).join("lifecycle.json");
     let database = state_dir(&directory).join("journal.sqlite");
     let arrival = std::thread::spawn(move || {
@@ -2087,10 +2113,18 @@ fn cycle46_rollback_health_abort_after_snapshot_restore_ends_pending() {
     let (key, _, mirror, binary) = prepare(&directory);
     ensure_journal(&directory);
     let expires = "2099-01-01T00:00:00Z";
-    // Build 0.1.1 declaring local_schema_max=30 so update creates a real
+    // Declare a greater schema maximum so the update creates a real
     // pre-migration snapshot recorded in updates/state.json.
+    let next_schema = (journal_schema(&directory) + 1).to_string();
     build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "30",
+        &mirror,
+        "0.1.1",
+        2,
+        &binary,
+        &key,
+        "test-key",
+        expires,
+        &next_schema,
     );
     let updated = run_installed(&directory, &["self", "update", "--yes", "--json"]);
     assert_eq!(updated.status.code(), Some(0), "{updated:?}");
@@ -2120,7 +2154,7 @@ fn cycle46_rollback_health_abort_after_snapshot_restore_ends_pending() {
     }
     fs::write(&install_path, install.to_string()).expect("update install.json");
 
-    // Set previous_schema_max below the current journal schema (29) so rollback
+    // Set previous_schema_max below the current journal schema so rollback
     // restores the snapshot (`snapshot_restored = true`) before running health.
     let state_path = root.join("updates/state.json");
     let mut state = read_json(&state_path);
@@ -2159,7 +2193,7 @@ fn cycle56_self_update_without_yes_recovers_pending_rollback_and_late_crash() {
     ensure_journal(&directory);
     let expires = "2099-01-01T00:00:00Z";
     build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "29",
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "30",
     );
     let root = install_root(&directory);
 

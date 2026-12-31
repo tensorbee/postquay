@@ -94,13 +94,15 @@ pub fn record_grant(
         .execute(
             "INSERT INTO claim_leases
              (lease_id, channel_id, message_id, fencing, agent_id, session_id,
-              device_id, state, expires_at, renewed_at, created_at)
+              device_id, state, expires_at, renewed_at, created_at, recovery_seen_epoch)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, NULL,
-                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                     (SELECT epoch FROM temp.claim_recovery_runtime WHERE singleton = 1))
              ON CONFLICT(lease_id) DO UPDATE SET
                  fencing = excluded.fencing,
                  session_id = excluded.session_id,
-                 expires_at = excluded.expires_at
+                 expires_at = excluded.expires_at,
+                 recovery_seen_epoch = excluded.recovery_seen_epoch
              WHERE claim_leases.state = 'active'",
             params![
                 lease_id, channel_id, message_id, fencing, agent_id, session_id, device_id,
@@ -273,10 +275,11 @@ pub fn record_effect(
         .execute(
             "INSERT INTO claim_effect_intents
              (effect_id, lease_id, channel_id, message_id, phase, effect_ref,
-              resolution, created_at, updated_at)
+              resolution, created_at, updated_at, recovery_seen_epoch)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
-                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                     (SELECT epoch FROM temp.claim_recovery_runtime WHERE singleton = 1))",
             params![
                 effect_id, lease_id, channel_id, message_id, phase, effect_ref
             ],
@@ -403,7 +406,76 @@ pub fn uncertain_effect(
         .map_err(|_| journal_error())
 }
 
-/// Every unresolved uncertain effect, so start can report it to the server.
+/// Advance the recovery cohort before exposing IPC. New claims and effects
+/// already carry this epoch and are left to the session that creates them.
+pub fn start_recovery(connection: &Connection) -> Result<i64, ErrorBody> {
+    connection
+        .query_row(
+            "UPDATE temp.claim_recovery_runtime
+             SET epoch = (SELECT epoch + 1 FROM main.claim_recovery_epoch WHERE singleton = 1)
+             WHERE singleton = 1 RETURNING epoch",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
+}
+
+/// A private, bounded page of recovery IDs. Mark them before releasing the
+/// transaction so a daemon cannot issue the same startup job twice.
+pub fn take_recovery_page(
+    connection: &Connection,
+    table: RecoveryTable,
+    channel: &str,
+    epoch: i64,
+    limit: usize,
+) -> Result<Vec<String>, ErrorBody> {
+    let (name, id, state) = match table {
+        RecoveryTable::Leases => ("claim_leases", "lease_id", "state = 'active'"),
+        RecoveryTable::Effects => (
+            "claim_effect_intents",
+            "effect_id",
+            "phase = 'uncertain' AND resolution IS NULL",
+        ),
+    };
+    let tx = connection
+        .unchecked_transaction()
+        .map_err(|_| journal_error())?;
+    let ids = {
+        let mut statement = tx
+            .prepare_cached(&format!(
+                "SELECT {id} FROM {name} WHERE channel_id = ?1
+               AND recovery_seen_epoch < ?2 AND {state}
+             ORDER BY recovery_seen_epoch, created_at, {id} LIMIT ?3",
+            ))
+            .map_err(|_| journal_error())?;
+        let rows = statement
+            .query_map(params![channel, epoch, limit as i64], |row| row.get(0))
+            .map_err(|_| journal_error())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| journal_error())?
+    };
+    let mut mark = tx
+        .prepare_cached(&format!(
+            "UPDATE {name} SET recovery_seen_epoch = ?2 WHERE {id} = ?1",
+        ))
+        .map_err(|_| journal_error())?;
+    for id in &ids {
+        mark.execute(params![id, epoch])
+            .map_err(|_| journal_error())?;
+    }
+    drop(mark);
+    tx.commit().map_err(|_| journal_error())?;
+    Ok(ids)
+}
+
+#[derive(Clone, Copy)]
+pub enum RecoveryTable {
+    Leases,
+    Effects,
+}
+
+/// Every unresolved uncertain effect, so tests can inspect the projection.
+#[cfg(test)]
 pub fn uncertain_effects(connection: &Connection) -> Result<Vec<EffectRow>, ErrorBody> {
     let mut statement = connection
         .prepare(
@@ -485,6 +557,61 @@ mod tests {
             "2026-01-01T00:02:00Z",
         )
         .expect("grant");
+    }
+
+    #[test]
+    fn an_idle_startup_does_not_change_the_journal_fingerprint() {
+        let directory = tempfile::tempdir().expect("journal directory");
+        let path = directory.path().join(crate::ipc::JOURNAL_FILE);
+        let journal = Journal::open(&path).expect("journal");
+        let before =
+            crate::self_update::journal_fingerprint(directory.path()).expect("fingerprint");
+        assert_eq!(start_recovery(journal.connection()).expect("epoch"), 1);
+        drop(journal);
+        assert_eq!(
+            crate::self_update::journal_fingerprint(directory.path()).expect("fingerprint"),
+            before,
+        );
+    }
+
+    #[test]
+    fn startup_recovery_pages_exclude_claim_work_from_the_current_boot() {
+        let journal = journal();
+        let db = journal.connection();
+        let second_lease = "00000000-0000-4000-8000-0000000000f2";
+        let new_lease = "00000000-0000-4000-8000-0000000000f3";
+        let old_effect = "00000000-0000-4000-8000-0000000000e2";
+        let new_effect = "00000000-0000-4000-8000-0000000000e3";
+        grant(db, LEASE, 1);
+        grant(db, second_lease, 1);
+        record_effect(db, old_effect, LEASE, CHANNEL, MESSAGE, PHASE_INTENT, "old").unwrap();
+        mark_interrupted_uncertain(db).unwrap();
+
+        let epoch = start_recovery(db).unwrap();
+        grant(db, new_lease, 1);
+        record_effect(
+            db,
+            new_effect,
+            new_lease,
+            CHANNEL,
+            MESSAGE,
+            PHASE_UNCERTAIN,
+            "new",
+        )
+        .unwrap();
+        let leases = || take_recovery_page(db, RecoveryTable::Leases, CHANNEL, epoch, 1).unwrap();
+        assert_eq!(leases(), [LEASE]);
+        assert_eq!(leases(), [second_lease]);
+        assert!(leases().is_empty());
+        let effects = || take_recovery_page(db, RecoveryTable::Effects, CHANNEL, epoch, 1).unwrap();
+        assert_eq!(effects(), [old_effect]);
+        assert!(effects().is_empty());
+
+        let next = start_recovery(db).unwrap();
+        let leases = take_recovery_page(db, RecoveryTable::Leases, CHANNEL, next, 8).unwrap();
+        let effects = take_recovery_page(db, RecoveryTable::Effects, CHANNEL, next, 8).unwrap();
+        assert_eq!(leases, [LEASE, second_lease, new_lease]);
+        assert_eq!(effects, [old_effect, new_effect]);
     }
 
     #[test]
@@ -786,9 +913,17 @@ mod tests {
                 "claim_effects_open_by_lease",
             ),
             (
+                "SELECT lease_id FROM claim_leases
+                 WHERE channel_id = 'x' AND recovery_seen_epoch < 1 AND state = 'active'
+                 ORDER BY recovery_seen_epoch, created_at, lease_id LIMIT 16",
+                "claim_leases_recovery_order",
+            ),
+            (
                 "SELECT effect_id FROM claim_effect_intents
-                 WHERE phase = 'uncertain' AND resolution IS NULL",
-                "claim_effects_uncertain",
+                 WHERE channel_id = 'x' AND recovery_seen_epoch < 1
+                   AND phase = 'uncertain' AND resolution IS NULL
+                 ORDER BY recovery_seen_epoch, created_at, effect_id LIMIT 16",
+                "claim_effects_recovery_order",
             ),
         ] {
             let plan = connection

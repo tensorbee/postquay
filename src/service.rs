@@ -458,8 +458,7 @@ fn run_daemon(
     // Read remaining startup tables before IPC bind, manual_stop clearing,
     // readiness announcement, or worker/adapter launch (LC38-01).
     let legacy_start_requests = at_start(collect_legacy_adapters(journal.connection()))?;
-    let renewals_due = at_start(crate::claims::active_leases(journal.connection()))?;
-    let effects_due = at_start(crate::claims::uncertain_effects(journal.connection()))?;
+    let claim_recovery = at_start(ClaimRecovery::start(journal.connection()))?;
 
     let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
     let mut workers = WorkerRegistry::new(
@@ -613,8 +612,7 @@ fn run_daemon(
         &mut coordination,
         &wake_supervisor,
         &legacy_runtime,
-        renewals_due.into(),
-        effects_due.into(),
+        claim_recovery,
     );
     // Take no more calls before the threads are awaited. Who called since the loop
     // ended gets an answer too.
@@ -675,11 +673,13 @@ impl Room {
     }
 
     fn has(&self, profile_id: &str) -> bool {
-        !self.is_full()
-            && self
-                .taken
-                .get(profile_id)
-                .is_none_or(|taken| *taken < MAX_PROFILE_BACKGROUND)
+        self.available(profile_id) > 0
+    }
+
+    fn available(&self, profile_id: &str) -> usize {
+        let occupied = self.taken.get(profile_id).copied().unwrap_or(0);
+        self.free
+            .min(MAX_PROFILE_BACKGROUND.saturating_sub(occupied))
     }
 
     fn take(&mut self, profile_id: &str) {
@@ -749,8 +749,7 @@ fn daemon_loop(
     coordination: &mut snapshot::CoordinationCache,
     wake: &crate::wake::WakeSupervisor,
     legacy: &crate::legacy::LegacyRuntime,
-    mut renewals_due: VecDeque<crate::claims::LeaseRow>,
-    mut effects_due: VecDeque<crate::claims::EffectRow>,
+    mut claim_recovery: ClaimRecovery,
 ) -> Result<(), ServiceError> {
     let mut last_heartbeat = Instant::now();
     let mut heartbeats_due: Vec<(String, String, String)> = Vec::new();
@@ -1261,6 +1260,21 @@ fn daemon_loop(
             }
         }
 
+        let mut renewals_due = claim_recovery
+            .next_page(
+                crate::claims::RecoveryTable::Leases,
+                journal,
+                profiles,
+                sync_runtime,
+                pending,
+            )
+            .into_iter()
+            .filter_map(|id| {
+                crate::claims::find_lease(journal.connection(), &id)
+                    .ok()
+                    .flatten()
+            })
+            .collect();
         for deferred in background_lease_renewals(
             journal,
             profiles,
@@ -1276,6 +1290,21 @@ fn daemon_loop(
                 waited_longer: false,
             });
         }
+        let mut effects_due = claim_recovery
+            .next_page(
+                crate::claims::RecoveryTable::Effects,
+                journal,
+                profiles,
+                sync_runtime,
+                pending,
+            )
+            .into_iter()
+            .filter_map(|id| {
+                crate::claims::find_effect(journal.connection(), &id)
+                    .ok()
+                    .flatten()
+            })
+            .collect();
         for deferred in background_effect_reports(
             journal,
             profiles,
@@ -19948,6 +19977,8 @@ fn resolve_deferred(
                             &binding.channel_id,
                             &binding.agent_id,
                             binding.generation,
+                            task.as_deref(),
+                            after,
                             &value.0,
                         ) {
                             return failure(request_id, error);
@@ -24433,6 +24464,86 @@ fn changes_coordination(kind: &str) -> bool {
             | "work_transferred"
             | "proposal_closed"
     )
+}
+
+/// Round-robin over the startup channels and keep the outstanding lease and
+/// effect rows in SQLite until a background worker has space for one page.
+struct ClaimRecovery {
+    epoch: i64,
+    lease_channels: VecDeque<String>,
+    effect_channels: VecDeque<String>,
+}
+
+impl ClaimRecovery {
+    fn start(connection: &rusqlite::Connection) -> Result<Self, ErrorBody> {
+        let mut statement = connection
+            .prepare(
+                "SELECT channel_id FROM channels
+             WHERE profile_id IS NOT NULL AND remote_channel_id IS NOT NULL
+             ORDER BY profile_id, channel_id",
+            )
+            .map_err(|_| bindings::journal_error())?;
+        let targets = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<VecDeque<_>>>())
+            .map_err(|_| bindings::journal_error())?;
+        let epoch = crate::claims::start_recovery(connection)?;
+        Ok(Self {
+            epoch,
+            lease_channels: targets.clone(),
+            effect_channels: targets,
+        })
+    }
+
+    fn next_page(
+        &mut self,
+        table: crate::claims::RecoveryTable,
+        journal: &Journal,
+        profiles: &ProfileRuntime,
+        sync_runtime: &SyncRuntime,
+        pending: &[PendingRemote],
+    ) -> Vec<String> {
+        let channels = match table {
+            crate::claims::RecoveryTable::Leases => &mut self.lease_channels,
+            crate::claims::RecoveryTable::Effects => &mut self.effect_channels,
+        };
+        let room = Room::left(pending);
+        if room.is_full() {
+            return Vec::new();
+        }
+        let db = journal.connection();
+        for _ in 0..channels.len().min(MAX_STARTUP_CLAIM_SCAN) {
+            let channel = channels.pop_front().expect("channel within the scan bound");
+            let profile = match bindings::remote_session_target(db, &channel) {
+                Ok(Some((profile, _, _))) => profile,
+                Ok(None) => continue,
+                Err(_) => {
+                    channels.push_back(channel);
+                    continue;
+                }
+            };
+            if profile_auth_stopped(profiles, sync_runtime, &profile) {
+                continue;
+            }
+            let limit = room.available(&profile);
+            if limit == 0 {
+                channels.push_back(channel);
+                continue;
+            }
+            match crate::claims::take_recovery_page(db, table, &channel, self.epoch, limit) {
+                Ok(ids) => {
+                    if ids.len() == limit {
+                        channels.push_back(channel);
+                    }
+                    if !ids.is_empty() {
+                        return ids;
+                    }
+                }
+                Err(_) => channels.push_back(channel),
+            }
+        }
+        Vec::new()
+    }
 }
 
 /// One renewal for each lease that was active at the start, as places come free.
@@ -29526,6 +29637,31 @@ mod tests {
             assert!(reports.is_empty());
             assert_eq!(leases.len(), remaining);
             assert_eq!(effects.len(), remaining);
+        }
+
+        let mut startup = ClaimRecovery::start(db).expect("bounded startup recovery");
+        for table in [
+            crate::claims::RecoveryTable::Leases,
+            crate::claims::RecoveryTable::Effects,
+        ] {
+            let mut page = |pending: &[PendingRemote]| {
+                startup.next_page(
+                    table,
+                    &harness.journal,
+                    &harness.runtime,
+                    &harness.sync_runtime,
+                    pending,
+                )
+            };
+            assert!(
+                page(&pending).is_empty(),
+                "a full profile keeps its backlog in the journal"
+            );
+            let first = page(&[]);
+            let second = page(&[]);
+            assert_eq!(first.len(), MAX_PROFILE_BACKGROUND);
+            assert_eq!(second.len(), MAX_PROFILE_BACKGROUND);
+            assert!(first.iter().all(|id| !second.contains(id)));
         }
     }
 

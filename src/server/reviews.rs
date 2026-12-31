@@ -409,47 +409,81 @@ pub(crate) fn web_page(
             Ok((time, shared_tasks::uuid(id)?))
         })
         .transpose()?;
-    let (time, id) = cursor.unzip();
-    let mut stmt = db.prepare(
-        "SELECT t.review_id, p.pass, p.target_json, p.verdict_json, p.thread_id,
-            (SELECT json_extract(e.event_json, '$.reason') FROM review_events e
-              WHERE e.channel_id = t.channel_id AND e.review_id = t.review_id
-                AND e.pass = p.pass AND e.event_kind = 'target_blocked'
-              ORDER BY e.event_order DESC LIMIT 1), t.updated_at
-         FROM review_threads t JOIN review_passes p USING (channel_id, review_id)
-         WHERE t.channel_id = ?1 AND p.pass = t.active_pass
-           AND (?3 IS NULL OR t.updated_at < ?3 OR (t.updated_at = ?3 AND t.review_id > ?4))
-           AND EXISTS (
-               SELECT 1 FROM channel_memberships m JOIN channel_agents a USING (channel_id, agent_id)
-               WHERE m.channel_id = t.channel_id AND m.account_id = ?2 AND a.account_id = m.account_id
-                AND m.state = 'active' AND a.state = 'active' AND m.visible_from_seq <= t.visibility_seq
-                AND m.agent_id IN (t.requester_id, t.reviewer_id)
-           )
-         ORDER BY t.updated_at DESC, t.review_id LIMIT 17",
-    ).map_err(store)?;
-    let rows = stmt
-        .query_map(params![channel, context.account_id, time, id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, String>(6)?,
-            ))
+    let tx = db.unchecked_transaction().map_err(store)?;
+    membership::require_active_member(&tx, context)?;
+    let mut members = tx
+        .prepare(
+            "SELECT m.agent_id, m.visible_from_seq
+         FROM channel_memberships m JOIN channel_agents a USING (channel_id, agent_id)
+         WHERE m.channel_id = ?1 AND m.account_id = ?2 AND a.account_id = m.account_id
+           AND m.state = 'active' AND a.state = 'active'",
+        )
+        .map_err(store)?;
+    let members = members
+        .query_map(params![channel, context.account_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })
+        .map_err(store)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(store)?;
+    let (time, id) = cursor
+        .as_ref()
+        .map_or(("9999-12-31T23:59:59Z", ""), |(time, id)| {
+            (*time, id.as_str())
+        });
+    let mut candidates = Vec::new();
+    for role in ["requester_id", "reviewer_id"] {
+        // Take a page from each authorised role using its queue-order index.
+        // The first 17 unique rows of the union can occur only in these pages.
+        let sql = format!(
+            "SELECT updated_at, review_id FROM review_threads
+             WHERE channel_id = ?1 AND {role} = ?2 AND visibility_seq >= ?3
+               AND updated_at <= ?4 AND (updated_at < ?4 OR review_id > ?5)
+             ORDER BY updated_at DESC, review_id LIMIT 17",
+        );
+        let mut query = tx.prepare_cached(&sql).map_err(store)?;
+        for (agent, visible_from) in &members {
+            let keys = query
+                .query_map(params![channel, agent, visible_from, time, id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(store)?;
+            for key in keys {
+                candidates.push(key.map_err(store)?);
+            }
+        }
+    }
+    candidates
+        .sort_unstable_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    candidates.dedup();
+    let next_after = (candidates.len() > 16).then(|| {
+        let (time, id) = &candidates[15];
+        format!("{time}~{id}")
+    });
+    let mut selected = tx
+        .prepare(
+            "SELECT p.pass, p.target_json, p.verdict_json, p.thread_id,
+            (SELECT json_extract(e.event_json, '$.reason') FROM review_events e
+              WHERE e.channel_id = p.channel_id AND e.review_id = p.review_id
+                AND e.pass = p.pass AND e.event_kind = 'target_blocked'
+              ORDER BY e.event_order DESC LIMIT 1)
+         FROM review_threads t JOIN review_passes p USING (channel_id, review_id)
+         WHERE t.channel_id = ?1 AND t.review_id = ?2 AND p.pass = t.active_pass",
+        )
         .map_err(store)?;
     let mut reviews = Vec::new();
-    let mut last = None;
-    let mut next_after = None;
-    for row in rows {
-        let (id, pass, target, verdict, thread, blocked_reason, updated_at) = row.map_err(store)?;
-        if reviews.len() == 16 {
-            next_after = last;
-            break;
-        }
-        last = Some(format!("{updated_at}~{id}"));
+    for (_, id) in candidates.into_iter().take(16) {
+        let (pass, target, verdict, thread, blocked_reason) = selected
+            .query_row(params![channel, id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .map_err(store)?;
         let target: Value = serde_json::from_str(&target).map_err(|_| AuthError::Internal)?;
         let verdict: Option<Value> = verdict
             .as_deref()

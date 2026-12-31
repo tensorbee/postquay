@@ -178,7 +178,7 @@ fn build_release_with_key_id(
             "--local-schema-min",
             "1",
             "--local-schema-max",
-            "29",
+            "30",
             "--protocol-major",
             "1",
         ])

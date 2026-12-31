@@ -42,6 +42,21 @@ fn project(home: &Path, name: &str) -> (std::path::PathBuf, String) {
     (root, binding)
 }
 
+fn remove_claim_recovery_schema(db: &rusqlite::Connection) {
+    db.execute_batch(
+        "DROP TRIGGER claim_leases_recovery_insert;
+         DROP TRIGGER claim_leases_recovery_update;
+         DROP TRIGGER claim_effects_recovery_insert;
+         DROP TRIGGER claim_effects_recovery_update;
+         DROP INDEX claim_leases_recovery_order;
+         DROP INDEX claim_effects_recovery_order;
+         ALTER TABLE claim_leases DROP COLUMN recovery_seen_epoch;
+         ALTER TABLE claim_effect_intents DROP COLUMN recovery_seen_epoch;
+         DROP TABLE claim_recovery_epoch;",
+    )
+    .expect("remove claim recovery from the historical fixture");
+}
+
 #[test]
 fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     let state = private_state();
@@ -56,6 +71,7 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     let db = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
     db.busy_timeout(std::time::Duration::from_secs(5))
         .expect("busy timeout");
+    remove_claim_recovery_schema(&db);
     db.execute_batch("DROP TABLE review_receipts;
                  DROP TABLE review_events;
                  DROP TABLE review_findings;
@@ -68,7 +84,7 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 29);
+    assert_eq!(version, 30);
 
     let create = json!({
         "operation_id": Uuid::new_v4().to_string(),
@@ -152,6 +168,7 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     daemon.wait().expect("reap daemon");
     {
         let conn = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        remove_claim_recovery_schema(&conn);
         conn.execute_batch(
             "DROP TABLE review_receipts;
                  DROP TABLE review_events;

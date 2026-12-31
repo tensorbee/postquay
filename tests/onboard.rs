@@ -1080,7 +1080,11 @@ fn two_computers_see_the_same_explicit_shared_task() {
     let cached = owner.agent(&["memory", "shared", "--task", task], "");
     assert_eq!(cached["sync_state"], "last_confirmed");
     assert_eq!(cached["history_coverage"], "cached_only");
-    assert_eq!(cached["online_restart_after"], 0);
+    assert_eq!(cached["cached_end_confirmed"], true);
+    assert_eq!(
+        cached["online_restart_after"],
+        cached["last_confirmed_order"]
+    );
     assert_eq!(cached["local_updates"][0]["sync_state"], "pending_sync");
     let still_absent = peer.agent(&["memory", "shared", "--task", task], "");
     assert!(!still_absent.to_string().contains("disconnected device"));

@@ -1642,7 +1642,20 @@ fn web_approvals_attachments_and_setup_security_surfaces() {
 
 #[test]
 fn review_queue_is_visible_to_the_participants_and_respects_a_withdrawn_browser() {
-    let server = start();
+    let server = start_with(&[]);
+    let address = format!("http://{}", server.address);
+    operator(
+        server.address,
+        &[
+            "setup",
+            "--organisation",
+            "Synthetic",
+            "--name",
+            "sam",
+            "--address",
+            &address,
+        ],
+    );
     operator(server.address, &["invite", "maya"]);
     operator(server.address, &["invite", "lee"]);
     let author = token(&server, "sam");
@@ -1737,6 +1750,69 @@ fn review_queue_is_visible_to_the_participants_and_respects_a_withdrawn_browser(
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(shown, expected);
     assert_eq!(observer.get(&next_path).body["reviews"], json!([]));
+
+    // The author account owns both participants of this review. Its browser
+    // sees one review even though both indexed participant pages select it.
+    let account: String = support::server::open_db(server.database())
+        .query_row(
+            "SELECT account_id FROM channel_agents WHERE agent_id = ?1",
+            [channel["agent_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .expect("author account");
+    let (status, invitation) = post(
+        server.address,
+        &format!("/v1/channels/{id}/invitations"),
+        &json!({"intended_account_id":account,"agent_name":"author-second"}),
+        Some(&author),
+    );
+    assert_eq!(status, 201, "{invitation}");
+    let (_, link) = invitation["invite"]
+        .as_str()
+        .unwrap()
+        .split_once("/join/")
+        .unwrap();
+    let (invite_id, secret) = link.split_once('#').unwrap();
+    let (status, redeemed) = post(
+        server.address,
+        "/v1/invitations/redeem",
+        &json!({"invite_id":invite_id,"secret":secret}),
+        Some(&author),
+    );
+    assert_eq!(status, 200, "{redeemed}");
+    let (status, same_account) = post(
+        server.address,
+        &format!("/v1/channels/{id}/reviews"),
+        &json!({
+            "session_id":session["session_id"],"generation":1,
+            "review":{"operation_id":uuid::Uuid::new_v4().to_string(),"reviewer":"author-second",
+                      "target":{"repository":"synthetic","base":"a".repeat(40),"head":head,"scope":"Two agents of one account"}}
+        }),
+        Some(&author),
+    );
+    assert_eq!(status, 200, "{same_account}");
+    let author_browser = Browser::open(&server, &link_code(&server, &author))
+        .ok()
+        .unwrap();
+    let first = author_browser.get(&path);
+    let after = first.body["reviews_next_after"]
+        .as_str()
+        .expect("author cursor");
+    let next = author_browser.get(&format!("{path}/reviews?after={after}"));
+    let all = first.body["reviews"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(next.body["reviews"].as_array().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(all.len(), 19);
+    assert_eq!(
+        all.iter()
+            .filter(|row| row["review_id"] == same_account["review_id"])
+            .count(),
+        1
+    );
+    assert!(next.body["next_after"].is_null());
 
     operator(server.address, &["remove", "maya"]);
     assert_eq!(reviewer.get(&path).status, 401);

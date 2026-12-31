@@ -210,6 +210,8 @@ pub fn apply_page(
     channel: &str,
     agent: &str,
     expected_generation: i64,
+    expected_task: Option<&str>,
+    after: i64,
     page: &Value,
 ) -> Result<(), ErrorBody> {
     let generation = page["generation"].as_i64().ok_or_else(bad_remote)?;
@@ -244,6 +246,14 @@ pub fn apply_page(
         return Err(regression());
     }
     let requested_task = page["task_id"].as_str().map(task_memory::id).transpose()?;
+    if requested_task.as_deref() != expected_task {
+        return Err(bad_remote());
+    }
+    let through = page["next_after"].as_i64().ok_or_else(bad_remote)?;
+    let complete = !page["has_more"].as_bool().ok_or_else(bad_remote)?;
+    if through < after || (through == after && !complete) {
+        return Err(bad_remote());
+    }
     if let Some(task) = &requested_task
         && retired_on_device(&tx, channel, task)?
     {
@@ -258,7 +268,7 @@ pub fn apply_page(
     )
     .map_err(journal_error)?;
     let mut cursors: HashMap<String, (i64, String)> = HashMap::new();
-    let mut previous_order = 0;
+    let mut previous_order = after;
     for event in events {
         let order = event["order"]
             .as_i64()
@@ -269,6 +279,12 @@ pub fn apply_page(
             .as_str()
             .ok_or_else(bad_remote)
             .and_then(task_memory::id)?;
+        if requested_task
+            .as_ref()
+            .is_some_and(|expected| *expected != task)
+        {
+            return Err(bad_remote());
+        }
         if retired_on_device(&tx, channel, &task)? {
             continue;
         }
@@ -306,6 +322,9 @@ pub fn apply_page(
         ).map_err(journal_error)?;
         cursors.insert(task, (order, id));
     }
+    if previous_order != through {
+        return Err(bad_remote());
+    }
     for (task, (last, event)) in cursors {
         tx.execute(
             "UPDATE shared_task_cursors SET last_order = ?4, last_event_id = ?5, last_confirmed_at = ?6
@@ -315,7 +334,14 @@ pub fn apply_page(
     }
     if let Some(task) = requested_task {
         tx.execute(
-            "UPDATE shared_task_cursors SET brief_json = ?4, last_confirmed_at = ?5, archived = ?6
+            "UPDATE shared_task_cursors SET brief_json = ?4, last_confirmed_at = ?5, archived = ?6,
+                 coverage_complete = CASE
+                     WHEN (?7 = 0 OR ?7 <= coverage_through)
+                          AND ?8 >= COALESCE(coverage_through, 0) THEN ?9
+                     ELSE coverage_complete END,
+                 coverage_through = CASE WHEN ?7 = 0 OR ?7 <= coverage_through
+                     THEN MAX(COALESCE(coverage_through, 0), ?8)
+                     ELSE coverage_through END
              WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
             params![
                 channel,
@@ -323,7 +349,10 @@ pub fn apply_page(
                 task,
                 page["brief"].to_string(),
                 confirmed,
-                page["archived"] == true
+                page["archived"] == true,
+                after,
+                through,
+                complete,
             ],
         )
         .map_err(journal_error)?;
@@ -530,7 +559,8 @@ pub fn cached(
     }
     let cursor = db
         .query_row(
-            "SELECT last_confirmed_at, last_order, observed_generation, brief_json
+            "SELECT last_confirmed_at, last_order, observed_generation, brief_json,
+                    coverage_through, coverage_complete
          FROM shared_task_cursors WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
             params![binding.channel_id, binding.agent_id, task],
             |row| {
@@ -539,12 +569,14 @@ pub fn cached(
                     row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             },
         )
         .optional()
         .map_err(journal_error)?;
-    let Some((confirmed_at, last_order, observed, brief)) = cursor else {
+    let Some((confirmed_at, last_order, observed, brief, covered, complete)) = cursor else {
         return Ok(None);
     };
     if observed != binding.generation {
@@ -553,13 +585,20 @@ pub fn cached(
     let mut stmt = db
         .prepare(
             "SELECT event_json FROM shared_task_received
-         WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3 AND event_order > ?4
+         WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3
+           AND event_order > ?4 AND event_order <= ?5
          ORDER BY event_order LIMIT 17",
         )
         .map_err(journal_error)?;
     let rows = stmt
         .query_map(
-            params![binding.channel_id, binding.agent_id, task, after],
+            params![
+                binding.channel_id,
+                binding.agent_id,
+                task,
+                after,
+                covered.unwrap_or(0)
+            ],
             |row| {
                 let text: String = row.get(0)?;
                 serde_json::from_str::<Value>(&text).map_err(|error| {
@@ -597,7 +636,10 @@ pub fn cached(
         "version": 1, "events": events, "next_after": next_after, "has_more": has_more,
         "confirmed_at": confirmed_at, "last_confirmed_order": last_order,
         "sync_state": "last_confirmed", "history_coverage": "cached_only",
-        "online_restart_after": 0, "local_updates": updates, "brief": brief,
+        "cached_through": covered,
+        "cached_end_confirmed": complete && covered.is_some_and(|order| order >= last_order),
+        "history_gap": covered.is_none_or(|order| after > order),
+        "online_restart_after": covered.unwrap_or(0), "local_updates": updates, "brief": brief,
     })))
 }
 
@@ -904,10 +946,11 @@ mod audit_tests {
             .unwrap();
         let task = uuid::Uuid::new_v4().to_string();
         let event = uuid::Uuid::new_v4().to_string();
-        let make_page = |floor, events| {
+        let make_page = |floor, events: Value| {
             json!({
                 "generation":1,"visible_from_seq":floor,"confirmed_at":"2026-12-31T08:00:00Z",
-                "task_id":task,"events":events,
+                "task_id":task,"events":events,"has_more":false,
+                "next_after":events.as_array().unwrap().last().and_then(|row| row["order"].as_i64()).unwrap_or(0),
             })
         };
         let initial = make_page(
@@ -917,13 +960,24 @@ mod audit_tests {
             }]),
         );
         for agent in ["first", "second"] {
-            apply_page(journal.connection_mut(), &channel, agent, 1, &initial).unwrap();
+            apply_page(
+                journal.connection_mut(),
+                &channel,
+                agent,
+                1,
+                Some(&task),
+                0,
+                &initial,
+            )
+            .unwrap();
         }
         apply_page(
             journal.connection_mut(),
             &channel,
             "first",
             1,
+            Some(&task),
+            0,
             &make_page(2, json!([])),
         )
         .unwrap();
@@ -944,6 +998,92 @@ mod audit_tests {
     }
 
     #[test]
+    fn disconnected_history_cannot_page_across_a_missing_interval() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let db = journal.connection_mut();
+        let channel = uuid::Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO channels (channel_id, name, created_at, updated_at)
+             VALUES (?1, 'fixture', 'time', 'time')",
+            [&channel],
+        )
+        .unwrap();
+        let scope = bindings::Context {
+            channel_id: channel.clone(),
+            channel: "fixture".into(),
+            agent_id: "agent".into(),
+            agent: "agent".into(),
+            binding: "binding".into(),
+            generation: 1,
+            desired: "running".into(),
+            root: String::new(),
+            profile: None,
+            profile_id: None,
+            remote_channel_id: None,
+            organisation_id: None,
+            connection: None,
+        };
+        let task = uuid::Uuid::new_v4().to_string();
+        let event = |order| {
+            json!({
+                "order":order,"task_id":task,
+                "record":{"source_event_id":uuid::Uuid::new_v4().to_string(),"text":"Synthetic record"},
+            })
+        };
+        let tail = event(70);
+        let page = |events: Vec<Value>, head, more| {
+            json!({
+                "task_id":task,"generation":1,"visible_from_seq":1,"confirmed_at":"time",
+                "events":events,"next_after":head,"has_more":more,
+            })
+        };
+        apply_page(
+            db,
+            &channel,
+            "agent",
+            1,
+            Some(&task),
+            0,
+            &page(vec![event(9)], 9, true),
+        )
+        .unwrap();
+        apply_page(
+            db,
+            &channel,
+            "agent",
+            1,
+            Some(&task),
+            50,
+            &page(vec![tail.clone()], 70, false),
+        )
+        .unwrap();
+        let prefix = cached(db, &scope, &task, 0).unwrap().unwrap();
+        assert_eq!(prefix["events"].as_array().unwrap().len(), 1);
+        assert_eq!(prefix["cached_through"], 9);
+        assert_eq!(prefix["cached_end_confirmed"], false);
+        assert_eq!(prefix["online_restart_after"], 9);
+        let missing = cached(db, &scope, &task, 50).unwrap().unwrap();
+        assert_eq!(missing["events"], json!([]));
+        assert_eq!(missing["history_gap"], true);
+
+        apply_page(
+            db,
+            &channel,
+            "agent",
+            1,
+            Some(&task),
+            9,
+            &page(vec![event(21), tail], 70, false),
+        )
+        .unwrap();
+        let complete = cached(db, &scope, &task, 9).unwrap().unwrap();
+        assert_eq!(complete["events"].as_array().unwrap().len(), 2);
+        assert_eq!(complete["cached_through"], 70);
+        assert_eq!(complete["cached_end_confirmed"], true);
+        assert_eq!(complete["history_gap"], false);
+    }
+
+    #[test]
     fn device_retirement_clears_both_agents_and_refuses_a_delayed_read() {
         let folder = tempfile::tempdir().unwrap();
         let mut journal =
@@ -959,10 +1099,10 @@ mod audit_tests {
         let task = uuid::Uuid::new_v4().to_string();
         let event = uuid::Uuid::new_v4().to_string();
         let page = json!({"generation":1,"visible_from_seq":1,"confirmed_at":"time",
-            "task_id":task,"events":[{"order":1,"task_id":task,
+            "task_id":task,"next_after":1,"has_more":false,"events":[{"order":1,"task_id":task,
                 "record":{"source_event_id":event,"text":"Synthetic shared record"}}]});
         for agent in ["first", "second"] {
-            apply_page(db, &channel, agent, 1, &page).unwrap();
+            apply_page(db, &channel, agent, 1, Some(&task), 0, &page).unwrap();
         }
         let binding = bindings::Context {
             channel_id: channel.clone(),
@@ -981,7 +1121,7 @@ mod audit_tests {
         };
         apply_retirement(db, &binding, &task, "time").unwrap();
         assert_eq!(
-            apply_page(db, &channel, "second", 1, &page)
+            apply_page(db, &channel, "second", 1, Some(&task), 0, &page)
                 .unwrap_err()
                 .code,
             "task_retired"

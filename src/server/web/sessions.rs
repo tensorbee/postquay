@@ -1516,6 +1516,37 @@ mod tests {
     }
 
     #[test]
+    fn an_already_authenticated_request_rechecks_the_session_in_its_write() {
+        let (mut connection, outcome) = set_up();
+        let first = joined(&mut connection, &outcome);
+        let authenticated = lookup(&connection, &first.session, at(2)).expect("initial session");
+        require_recent(&authenticated, at(3)).expect("the captured proof is recent");
+
+        connection
+            .execute(
+                "UPDATE web_sessions SET created_at = ?1 WHERE session_hash = ?2",
+                params![
+                    rfc3339_utc(at(3) - RECENT_SIGN_IN),
+                    authenticated.session_hash.as_slice()
+                ],
+            )
+            .expect("age the session before the writer begins");
+        let transaction = begin(&mut connection).expect("writer transaction");
+        assert_eq!(
+            still_recent(&transaction, &authenticated, at(3)),
+            Err(AuthError::PasskeyRequired),
+        );
+        goes_on(&transaction, &authenticated.session_hash, at(3))
+            .expect("older proof is still signed in");
+        transaction.rollback().expect("discard transaction");
+
+        sign_out(&mut connection, &authenticated.session_hash, at(4)).expect("sign out");
+        let transaction = begin(&mut connection).expect("writer transaction");
+        assert!(goes_on(&transaction, &authenticated.session_hash, at(5)).is_err());
+        assert!(still_recent(&transaction, &authenticated, at(5)).is_err());
+    }
+
+    #[test]
     fn a_download_outlives_a_new_proof_but_not_the_end_of_the_session() {
         let (mut connection, outcome) = set_up();
         let first = joined(&mut connection, &outcome);

@@ -875,7 +875,7 @@ postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- omp --e
 <pre class="cmd" tabindex="0" aria-label="Save a team progress update">postquay agent memory shared-append --stdin --json &lt; update.json</pre>
 <pre class="cmd" tabindex="0" aria-label="Example team progress update">{ "operation_id": "044d19b1-55cb-45fe-bd5f-88c823e40c9d",
   "task_id": "TASK_ID", "kind": "progress", "text": "Completed the checks" }</pre>
-<p>Press <span class="kbd">h</span> in Tasks from the shared project to view recent shared tasks and their last confirmed sync. The origin device can show pending and held updates. Other devices see the server's accepted updates in order. An offline read shows cached records and the last confirmed time. Its cursor pages through this device’s cache. For the full visible history after reconnecting, start a fresh read from the beginning, with no <code>--after</code> option. Check whether the saved Git revision is present before relying on its check results.</p>
+<p>Press <span class="kbd">h</span> in Tasks from the shared project to view recent shared tasks and their last confirmed sync. The origin device can show pending and held updates. Other devices see the server's accepted updates in order. An offline read shows the last confirmed time and records up to the last position this device read continuously. If <code>history_gap</code> appears, reconnect and use <code>online_restart_after</code> to continue. <code>cached_end_confirmed</code> refers to the last server read. Check whether the saved Git revision is present before relying on its check results.</p>
 <p>For a brief edit, send <code>kind: "brief"</code>, <code>title</code>, <code>text</code> and the <code>expected_brief_revision</code> from the shared brief. If another edit wins, read the shared task and compare its brief with the preserved proposal. To reconcile them, submit the chosen wording with a new operation ID and the current brief revision. If a channel was archived, access was revoked or server history changed, inspect the held reason before deciding how to proceed.</p>
 <p>After a server restore, a device may need a new sign-in link for its existing profile. On reconnect, Postquay checks whether the server still has the saved history that a queued update was based on. If that history is missing, the update stays held on this device.</p>
 
@@ -1092,7 +1092,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
 
 <p>Linux x86-64 is passed by local tests. Linux arm64 and macOS are pending CI or cross-build evidence. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
 
-<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 36 and local journal 29) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
+<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 36 and local journal 30) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
 </section>
 
 <section id="revision-reviews">
