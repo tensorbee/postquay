@@ -371,8 +371,8 @@ pub struct SyncRuntime {
     pub retry_at: HashMap<String, std::time::Instant>,
     /// Per-profile stream state, process-local only.
     pub streams: HashMap<String, StreamInfo>,
-    /// Profiles whose worker has been asked to open a stream.
-    pub stream_started: std::collections::HashSet<String>,
+    /// Sign-in of each worker that has been asked to open a stream.
+    pub stream_started: HashMap<String, u64>,
     /// Profiles whose stream paused on a lapsed credential, grant or
     /// membership. Process-local; re-login clears it.
     pub paused_streams: std::collections::HashSet<String>,
@@ -520,7 +520,7 @@ impl Default for SyncRuntime {
             refusals: HashMap::new(),
             retry_at: HashMap::new(),
             streams: HashMap::new(),
-            stream_started: std::collections::HashSet::new(),
+            stream_started: HashMap::new(),
             paused_streams: std::collections::HashSet::new(),
             upload_retry_at: HashMap::new(),
             sign_ins: HashMap::new(),

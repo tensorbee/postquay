@@ -1941,17 +1941,17 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 
 | ID | Severity | Reported finding | Status |
 |---|---|---|---|
-| [LC65-001](cycles/65/1-local-core.json) | P2 | Review availability checks block the daemon's journal and IPC loop | Open for implementer triage and remediation |
+| [LC65-001](cycles/65/1-local-core.json) | P2 | Review availability checks block the daemon's journal and IPC loop | Cycle 69 runs local review Git checks in a bounded worker and rechecks scope before completion |
 | [LC65-002](cycles/65/1-local-core.json) | P3 | Remote work saturation rejects local review mutations and lists | Local admission changed in Cycle 65 |
-| [LC65-003](cycles/65/1-local-core.json) | P2 | A restored server can reuse an inbox cursor position and silently skip new items | Open for implementer triage and remediation |
+| [LC65-003](cycles/65/1-local-core.json) | P2 | A restored server can reuse an inbox cursor position and silently skip new items | Cycle 68 binds inbox cursors to an event identity or the local-only message and committed head |
 | [LC65-004](cycles/65/1-local-core.json) | P3 | The review IPC failure response loses the mutation's operation ID | Structured operation IDs survive local IPC disconnects |
 | [LC65B-001](cycles/65/1b-local-core-files.json) | P2 | One agent can complete device-level retirement while another local copy remains | Local device cleanup changed in Cycle 65 |
 | [LC65B-002](cycles/65/1b-local-core-files.json) | P2 | A stopped or offline destination can starve other shared task replays | Replay-window progress changed in Cycle 65 |
 | [LC65B-003](cycles/65/1b-local-core-files.json) | P2 | A crash can commit a local review pass without its inbox notice | Local pass, receipt, and inbox notice commit together. Rollback tested |
 | [LC65B-004](cycles/65/1b-local-core-files.json) | P3 | Current journal diagnosis accepts missing review projection columns | Required review projection columns are checked at startup and by diagnosis |
-| [LC65C-001](cycles/65/1c-local-core-service.json) | P2 | Synchronous review Git checks block unrelated daemon requests | Open for implementer triage and remediation |
+| [LC65C-001](cycles/65/1c-local-core-service.json) | P2 | Synchronous review Git checks block unrelated daemon requests | Cycle 69 runs local review Git checks in a bounded worker and rechecks scope before completion |
 | [LC65C-002](cycles/65/1c-local-core-service.json) | P3 | Remote saturation rejects local review list, mutations and operator reads | Local admission changed in Cycle 65 |
-| [LC65C-003](cycles/65/1c-local-core-service.json) | P3 | Local review notices skip delivery records and configured wakes | Open for implementer triage and remediation |
+| [LC65C-003](cycles/65/1c-local-core-service.json) | P3 | Local review notices skip delivery records and configured wakes | Cycle 68 calls ordinary delivery and wake handling for a new committed local notice |
 | [LC65C-004](cycles/65/1c-local-core-service.json) | P2 | A committed local review pass can be left without its inbox notice | Local pass, receipt, and inbox notice commit together. Rollback tested |
 | [LC65C-005](cycles/65/1c-local-core-service.json) | P3 | Resolved findings continue to consume the allowance on later passes | Open for implementer triage and remediation |
 | [LC65D-001](cycles/65/1d-local-core-service.json) | P2 | Repeated retirement reads cannot repair an obsolete cleanup binding or generation | Fresh retirement observations now replace stale acknowledgement routing. Recovery without an observation remains open |
@@ -1979,14 +1979,14 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 | [CLI65-002](cycles/65/6-cli-agents.json) | P2 | Markdown export omits the working-tree revision and finding attribution | Selected-pass evidence changed in Cycle 65 |
 | [CLI65-003](cycles/65/6-cli-agents.json) | P2 | A committed review request cannot replay after the reviewer is renamed | A completed request replays before reviewer lookup |
 | [CLI65-004](cycles/65/6-cli-agents.json) | P2 | Review readers discard the authorized reviewer's block reason | Selected-pass output and the shared web queue expose the recorded reason |
-| [CLI65-005](cycles/65/6-cli-agents.json) | P2 | Stop hook reports success when the launcher cannot supply its session | Open for implementer triage and remediation |
+| [CLI65-005](cycles/65/6-cli-agents.json) | P2 | Stop hook reports success when the launcher cannot supply its session | Cycle 68 fails an applicable Stop event when its launcher does not reply |
 | [CLI65-006](cycles/65/6-cli-agents.json) | P2 | Task and review transport failures lose operation IDs and retry context | Structured IPC operations retain their IDs. The remaining task retry paths still need review |
 | [WT65-001](cycles/65/7-web-tui.json) | P3 | The review queue changes its page cursor before a failed read | TUI changes its cursor only on a successful page load |
 | [WT65-002](cycles/65/7-web-tui.json) | P2 | Review evidence omits the identity of a working-tree target | Selected-pass output includes the working-tree fingerprint |
 | [WT65-003](cycles/65/7-web-tui.json) | P3 | Blocked review screens discard the reason an operator needs to act | Selected-pass output and the shared web queue expose the recorded reason |
 | [WT65-004](cycles/65/7-web-tui.json) | P3 | Review export drops finding attribution and the side of its location | Selected-pass output includes finding ID, author, and diff side |
 | [WT65-005](cycles/65/7-web-tui.json) | P3 | An older channel read can overwrite a newer browser review pass | Web refresh ordering changed and the regression failed with the old hook |
-| [ARCH65-001](cycles/65/8-architecture-performance-tests.json) | P2 | Review Git and file reads stall the daemon’s request loop | Open for implementer triage and remediation |
+| [ARCH65-001](cycles/65/8-architecture-performance-tests.json) | P2 | Review Git and file reads stall the daemon’s request loop | Cycles 68 and 69 move shared review read checks to the caller and local checks to bounded workers. The held-Git fixture verifies IPC responsiveness and authorisation on completion |
 | [ARCH65-002](cycles/65/8-architecture-performance-tests.json) | P2 | The review TUI stops handling keys while it waits for IPC | Terminal review IPC no longer blocks navigation or quit |
 | [ARCH65-003](cycles/65/8-architecture-performance-tests.json) | P2 | A selected shared-task page scans unrelated task history | The selected-task read now uses the task-specific index |
 | [ARCH65-004](cycles/65/8-architecture-performance-tests.json) | P2 | Review mutations rebuild assessment history on the single server writer | Active review writes avoid historical finding reconstruction. Historical queries still need bounds |
@@ -1995,9 +1995,9 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 | [TESTA65-001](cycles/65/8b-tests-server.json) | P2 | The browser review queue omits part of the exact target and gives no reason or next action | Web shows the exact base and head and the recorded block reason |
 | [TESTA65-002](cycles/65/8b-tests-server.json) | P2 | Selected-pass Markdown drops recorded finding attribution and unavailable task references | Export prints finding and assessment authors and labels an unavailable linked task |
 | [TESTA65-003](cycles/65/8b-tests-server.json) | P2 | Delayed browser-session tests can pass without exercising delayed authorization | Open for implementer triage and remediation |
-| [TESTA65-004](cycles/65/8b-tests-server.json) | P3 | S14 purge and stale-restore tests never seed shared tasks in the channel purge fixture | Open for implementer triage and remediation |
-| [TESTB65-001](cycles/65/8c-tests-client.json) | P3 | Task and review Git fixtures inherit the developer's Git configuration | Open for implementer triage and remediation |
-| [TESTB65-002](cycles/65/8c-tests-client.json) | P3 | The keyring re-exec can report success when an onboard scenario never runs | Open for implementer triage and remediation |
+| [TESTA65-004](cycles/65/8b-tests-server.json) | P3 | S14 purge and stale-restore tests never seed shared tasks in the channel purge fixture | Cycle 69 seeds shared task and review records and verifies purge inventory, stale-restore deletion and replay refusal |
+| [TESTB65-001](cycles/65/8c-tests-client.json) | P3 | Task and review Git fixtures inherit the developer's Git configuration | Cycle 68 uses a scoped Git setup under a synthetic signing configuration |
+| [TESTB65-002](cycles/65/8c-tests-client.json) | P3 | The keyring re-exec can report success when an onboard scenario never runs | Cycle 68 checks that the exact inner onboarding scenario ran and passed |
 | [TESTB65-003](cycles/65/8c-tests-client.json) | P3 | The two-home fixture leaves the client shared-brief conflict path untested | Open for implementer triage and remediation |
 | [TESTB65-004](cycles/65/8c-tests-client.json) | P3 | The compact revision-review terminal queue has no automated keyboard regression test | Terminal keyboard and error handling have unit coverage. A real narrow-terminal walkthrough remains open |
-| [TESTB65-005](cycles/65/8c-tests-client.json) | P4 | Focused task-memory runs leave disposable homes behind | Open for implementer triage and remediation |
+| [TESTB65-005](cycles/65/8c-tests-client.json) | P4 | Focused task-memory runs leave disposable homes behind | Cycle 68 gives disposable task journals scope-bound cleanup guards |

@@ -3901,9 +3901,8 @@ pub fn addressed_item_above(
         .map_err(|_| journal_error())
 }
 
-/// The opaque inbox cursor: `base64url(channel_id|agent_id|seq)`. It carries
-/// only IDs and an integer and is validated against the session's channel and
-/// agent, so one session cannot page another's inbox.
+/// Opaque list cursors contain only IDs and a position. Inbox continuations
+/// also bind the position to its committed event or its local-only message.
 const CURSOR_MAX_BYTES: usize = crate::contract::CURSOR_BYTES;
 
 fn encode_cursor(channel_id: &str, agent_id: &str, sequence: i64) -> String {
@@ -3911,7 +3910,7 @@ fn encode_cursor(channel_id: &str, agent_id: &str, sequence: i64) -> String {
         .encode(format!("{channel_id}|{agent_id}|{sequence}"))
 }
 
-fn cursor_sequence(cursor: &str, context: &Context) -> Result<i64, ErrorBody> {
+fn cursor_parts(cursor: &str, context: &Context) -> Result<(i64, Option<String>), ErrorBody> {
     if cursor.is_empty() || cursor.len() > CURSOR_MAX_BYTES {
         return Err(ErrorBody::invalid_request());
     }
@@ -3920,9 +3919,13 @@ fn cursor_sequence(cursor: &str, context: &Context) -> Result<i64, ErrorBody> {
         .map_err(|_| ErrorBody::invalid_request())?;
     let text = std::str::from_utf8(&decoded).map_err(|_| ErrorBody::invalid_request())?;
     let mut parts = text.split('|');
-    let (Some(channel_id), Some(agent_id), Some(sequence), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
+    let (Some(channel_id), Some(agent_id), Some(sequence), identity, None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
         return Err(ErrorBody::invalid_request());
     };
     if channel_id != context.channel_id || agent_id != context.agent_id {
@@ -3934,7 +3937,60 @@ fn cursor_sequence(cursor: &str, context: &Context) -> Result<i64, ErrorBody> {
     if sequence < 0 {
         return Err(ErrorBody::invalid_request());
     }
+    Ok((sequence, identity.map(str::to_owned)))
+}
+
+fn cursor_sequence(cursor: &str, context: &Context) -> Result<i64, ErrorBody> {
+    let (sequence, identity) = cursor_parts(cursor, context)?;
+    if identity.is_some() {
+        return Err(ErrorBody::invalid_request());
+    }
     Ok(sequence)
+}
+
+fn inbox_cursor_identity(
+    connection: &Connection,
+    context: &Context,
+    sequence: i64,
+    head_seq: i64,
+) -> Result<Option<String>, ErrorBody> {
+    let connection_error = |_| journal_error();
+    if sequence < ONLY_HERE {
+        return connection
+            .query_row(
+                "SELECT e.event_id FROM messages m CROSS JOIN events e
+                  ON e.channel_id = m.channel_id AND e.sequence = m.event_sequence
+                 WHERE m.channel_id = ?1 AND m.recipient_agent_id = ?2 AND m.event_sequence = ?3",
+                params![context.channel_id, context.agent_id, sequence],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(connection_error);
+    }
+
+    // Local-only messages are sorted last. New or replaced committed items
+    // must be read from a fresh page rather than skipped beneath this cursor.
+    let head: String = if head_seq == 0 {
+        String::new()
+    } else {
+        connection
+            .query_row(
+                "SELECT event_id FROM events WHERE channel_id = ?1 AND sequence = ?2",
+                params![context.channel_id, head_seq],
+                |row| row.get(0),
+            )
+            .map_err(connection_error)?
+    };
+    let message: Option<String> = connection
+        .query_row(
+            "SELECT message_id FROM messages WHERE rowid = ?3 AND channel_id = ?1
+               AND recipient_agent_id = ?2 AND event_sequence IS NULL",
+            params![context.channel_id, context.agent_id, sequence - ONLY_HERE],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(connection_error)?;
+    Ok(message.map(|id| format!("{id}:{head}")))
 }
 
 /// `inbox --open --limit N --cursor C`: addressed summaries ordered by committed
@@ -3950,14 +4006,22 @@ pub fn inbox(
     cursor: Option<&str>,
 ) -> Result<Value, ErrorBody> {
     let limit = limit.clamp(1, MAX_INBOX);
-    let after_seq = match cursor {
-        Some(cursor) => cursor_sequence(cursor, context)?,
-        None => 0,
-    };
     let head_seq = addressed_head(connection, &context.channel_id, &context.agent_id)?;
-    if (head_seq + 1..ONLY_HERE).contains(&after_seq) {
-        return Err(cursor_of_a_lost_time());
-    }
+    let after_seq = if let Some(cursor) = cursor {
+        let (sequence, identity) = cursor_parts(cursor, context)?;
+        if identity.is_none()
+            || inbox_cursor_identity(connection, context, sequence, head_seq)? != identity
+        {
+            return Err(ErrorBody::new(
+                "cursor_expired",
+                false,
+                "This inbox position is no longer current. Read again without a cursor.",
+            ));
+        }
+        sequence
+    } else {
+        0
+    };
     // Read one row beyond the response bound so `next_cursor` can advance past a
     // block of resolved threads without claiming the inbox is exhausted.
     let scan = MAX_INBOX + 1;
@@ -4092,18 +4156,23 @@ pub fn inbox(
     if messages.len() > MAX_INBOX {
         return Err(result_too_large());
     }
-    let next_cursor = if let Some(sequence) = last_included {
-        (stopped_at_limit || truncated_scan)
-            .then(|| encode_cursor(&context.channel_id, &context.agent_id, sequence))
-    } else if truncated_scan {
-        // Every scanned row was filtered out; advance past the block so the
-        // caller can reach later items instead of seeing an empty, final page.
-        let sequence = last_scanned.unwrap_or(after_seq);
-        Some(encode_cursor(
-            &context.channel_id,
-            &context.agent_id,
-            sequence,
-        ))
+    let continued = match last_included {
+        Some(sequence) if stopped_at_limit || truncated_scan => Some(sequence),
+        // Every scanned row was filtered out. Continue after the last one.
+        None if truncated_scan => last_scanned,
+        _ => None,
+    };
+    let next_cursor = if let Some(sequence) = continued {
+        let identity = inbox_cursor_identity(connection, context, sequence, head_seq)?
+            .ok_or_else(journal_error)?;
+        let channel = &context.channel_id;
+        let agent = &context.agent_id;
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!("{channel}|{agent}|{sequence}|{identity}"));
+        if encoded.len() > CURSOR_MAX_BYTES {
+            return Err(journal_error());
+        }
+        Some(encoded)
     } else {
         None
     };
@@ -5612,6 +5681,52 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), SENT);
+    }
+
+    #[test]
+    fn an_inbox_cursor_expires_when_restored_history_reuses_its_position() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (channel, sender, recipient, attribution, _) = local_pair(&mut journal);
+        let publish = |journal: &mut crate::journal::Journal, subjects: [&str; 2]| {
+            subjects.map(|subject| {
+                send(
+                    journal.connection_mut(),
+                    &sender,
+                    &attribution,
+                    &send_fields(&Uuid::new_v4().to_string(), false, subject),
+                )
+                .unwrap()["message_id"]
+                    .clone()
+            })
+        };
+        publish(&mut journal, ["old first", "old second"]);
+        let before = inbox(journal.connection(), &recipient, false, 1, None).unwrap();
+        let old_cursor = before["next_cursor"].as_str().unwrap();
+        crate::sync_quarantine::quarantine_regression(
+            journal.connection_mut(),
+            &channel,
+            &attribution.device_id,
+            0,
+            sender.generation,
+            crate::sync_quarantine::SERVER_REGRESSION,
+        )
+        .unwrap();
+        let local_only = inbox(journal.connection(), &recipient, false, 1, None).unwrap();
+        assert_eq!(local_only["messages"][0]["only_here"], true);
+        let local_cursor = local_only["next_cursor"].as_str().unwrap();
+        let new = publish(&mut journal, ["new first", "new second"]);
+        let fresh = inbox(journal.connection(), &recipient, true, 20, None).unwrap();
+        assert_eq!(fresh["messages"][0]["message_id"], new[0]);
+        assert_eq!(fresh["messages"][1]["message_id"], new[1]);
+        assert_eq!(fresh["head_seq"], before["head_seq"]);
+        for cursor in [old_cursor, local_cursor] {
+            assert_eq!(
+                inbox(journal.connection(), &recipient, false, 20, Some(cursor))
+                    .unwrap_err()
+                    .code,
+                "cursor_expired",
+            );
+        }
     }
 
     #[test]

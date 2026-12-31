@@ -762,6 +762,7 @@ fn daemon_loop(
     let mut pending_hydrations: Vec<PendingHydration> = Vec::new();
     let mut store_check = StoreCheck::default();
     let mut pending_checksums: Vec<PendingChecksums> = Vec::new();
+    let mut pending_review_observations: Vec<PendingReviewObservation> = Vec::new();
     let mut pending_waits: Vec<PendingWait> = Vec::new();
     let mut pending_legacy_ingests: Vec<PendingIngest> = Vec::new();
     let mut pending_imports: Vec<PendingImport> = Vec::new();
@@ -776,6 +777,59 @@ fn daemon_loop(
         // journal; this thread alone writes the wake outcome.
         while let Some(report) = wake.try_report() {
             crate::wake::apply_report(journal.connection(), &report);
+        }
+        let mut read_index = 0;
+        while read_index < pending_review_observations.len() {
+            let entry = &mut pending_review_observations[read_index];
+            if entry.connection.as_ref().is_some_and(Connection::is_gone) {
+                entry.connection = None;
+            }
+            match entry.result.try_recv() {
+                Ok(observation) => {
+                    let entry = pending_review_observations.swap_remove(read_index);
+                    if let Some(connection) = entry.connection {
+                        let envelope = if Instant::now() >= entry.deadline
+                            && matches!(&observation.0, ObservedReview::Write(_))
+                        {
+                            failure(entry.request_id, review_observation_timeout())
+                        } else {
+                            complete_review_observation(
+                                entry.request_id,
+                                entry.scope,
+                                observation,
+                                journal,
+                                sessions,
+                                profiles,
+                                lifecycle,
+                                Some(wake),
+                            )
+                        };
+                        answer(connection, limit_response(envelope));
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    let entry = pending_review_observations.swap_remove(read_index);
+                    if let Some(connection) = entry.connection {
+                        answer(
+                            connection,
+                            failure(entry.request_id, review_observation_timeout()),
+                        );
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    if Instant::now() >= entry.deadline
+                        && let Some(connection) = entry.connection.take()
+                    {
+                        answer(
+                            connection,
+                            failure(entry.request_id.clone(), review_observation_timeout()),
+                        );
+                    }
+                    // Keep the slot occupied until the worker exits, including
+                    // after its caller times out on an unresponsive filesystem.
+                    read_index += 1;
+                }
+            }
         }
         // F-054: apply the legacy supervisor's content-free events here. The
         // supervisor never opens the journal; this thread alone writes.
@@ -1306,6 +1360,7 @@ fn daemon_loop(
             && pending_uploads.iter().all(PendingUpload::resting)
             && pending_hydrations.is_empty()
             && pending_checksums.is_empty()
+            && pending_review_observations.is_empty()
             && pending_legacy_ingests.is_empty()
             && pending_imports.is_empty()
             && pending_cutovers.is_empty());
@@ -1373,6 +1428,20 @@ fn daemon_loop(
                 sync_runtime.checksums.clear();
                 sync_runtime.checksum_deadline = None;
                 match result {
+                    DispatchResult::DeferredReviewObservation(plan) => {
+                        let request_id = plan.request_id.clone();
+                        if pending_review_observations.len() >= MAX_REVIEW_OBSERVATIONS {
+                            answer(connection, failure(request_id, service_busy()));
+                        } else {
+                            match PendingReviewObservation::start(*plan) {
+                                Ok(mut entry) => {
+                                    entry.connection = Some(connection);
+                                    pending_review_observations.push(entry);
+                                }
+                                Err(_) => answer(connection, failure(request_id, service_busy())),
+                            }
+                        }
+                    }
                     DispatchResult::DeferredChecksums(mut checksums) => {
                         if pending_checksums.len() >= MAX_PENDING_ATTACHMENTS {
                             let envelope = failure(checksums.request_id.clone(), service_busy());
@@ -1532,6 +1601,11 @@ fn daemon_loop(
     );
     waiting.extend(
         pending_checksums
+            .into_iter()
+            .map(|entry| (entry.request_id, entry.connection)),
+    );
+    waiting.extend(
+        pending_review_observations
             .into_iter()
             .map(|entry| (entry.request_id, entry.connection)),
     );
@@ -2969,11 +3043,21 @@ pub fn personal_preferences(command: &str, input: Value) -> Result<Value, Servic
 }
 
 pub fn task_operator(command: &str, binding: &str, input: Value) -> Result<Value, ServiceError> {
-    request_with(command, json!({"binding": binding, "input": input}), false)
+    let response = request_with(command, json!({"binding": binding, "input": input}), false)?;
+    Ok(if command == "review_operator_show" {
+        crate::review_local::annotate_shared_response(response)
+    } else {
+        response
+    })
 }
 
 pub fn task_memory(command: &str, session: &str, input: Value) -> Result<Value, ServiceError> {
-    request_with(command, json!({"session": session, "input": input}), false)
+    let response = request_with(command, json!({"session": session, "input": input}), false)?;
+    Ok(if command == "review_show" {
+        crate::review_local::annotate_shared_response(response)
+    } else {
+        response
+    })
 }
 
 pub fn send(fields: Value) -> Result<Value, ServiceError> {
@@ -7412,8 +7496,173 @@ fn start_hydration(
     }
 }
 
+const MAX_REVIEW_OBSERVATIONS: usize = 2;
+const REVIEW_OBSERVATION_BUDGET: Duration = Duration::from_secs(8);
+
+struct ReviewScope {
+    binding: bindings::Context,
+    session: Option<String>,
+    permission: &'static str,
+}
+
+impl ReviewScope {
+    fn checked_context(
+        &self,
+        journal: &Journal,
+        sessions: &mut Sessions,
+        origins: Vec<crate::review_local::Origin>,
+    ) -> Result<(bindings::Context, Option<Grant>), ErrorBody> {
+        let grant = self
+            .session
+            .as_ref()
+            .map(|token| sessions.authorize(token))
+            .transpose()?;
+        let db = journal.connection();
+        let current = if let Some(grant) = &grant {
+            bindings::validate_session_context(db, grant, self.permission)?
+        } else {
+            bindings::binding_context(db, &self.binding.binding)?
+        };
+        if current.channel_id != self.binding.channel_id
+            || current.agent_id != self.binding.agent_id
+            || current.root != self.binding.root
+            || current.generation != self.binding.generation
+            || current.remote_channel_id != self.binding.remote_channel_id
+        {
+            return Err(ErrorBody::stale_generation());
+        }
+        for origin in origins {
+            if !origin.still_current(db, &current.channel_id)? {
+                return Err(ErrorBody::stale_generation());
+            }
+        }
+        Ok((current, grant))
+    }
+}
+
+struct PlannedReviewObservation {
+    request_id: String,
+    scope: ReviewScope,
+    work: ReviewWork,
+}
+
+enum ReviewWork {
+    Read(crate::review_local::Read),
+    Write(Box<crate::review_local::WriteCheck>),
+}
+
+enum ObservedReview {
+    Read(Value),
+    Write(Box<crate::review_local::CheckedWrite>),
+}
+
+type ReviewObservation = (ObservedReview, Vec<crate::review_local::Origin>);
+
+impl ReviewWork {
+    fn observe(self, root: &Path, deadline: Instant) -> ReviewObservation {
+        match self {
+            Self::Read(read) => {
+                let (data, origins) = read.observe(root, deadline);
+                (ObservedReview::Read(data), origins)
+            }
+            Self::Write(write) => {
+                let (data, origins) = write.observe(root, deadline);
+                (ObservedReview::Write(Box::new(data)), origins)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // Completion uses the live journal and authorisation.
+fn complete_review_observation(
+    request_id: String,
+    scope: ReviewScope,
+    result: ReviewObservation,
+    journal: &mut Journal,
+    sessions: &mut Sessions,
+    profiles: &ProfileRuntime,
+    lifecycle: &Lifecycle,
+    wake: Option<&crate::wake::WakeSupervisor>,
+) -> Envelope {
+    let (outcome, origins) = result;
+    let result = (|| {
+        let (binding, grant) = scope.checked_context(journal, sessions, origins)?;
+        let data = match outcome {
+            ObservedReview::Read(data) => data,
+            ObservedReview::Write(write) => {
+                let grant = grant.as_ref().ok_or_else(ErrorBody::session_required)?;
+                let written = write.commit(journal.connection_mut(), &binding, grant)?;
+                review_write_result(&request_id, &binding, written, journal, lifecycle, wake)
+            }
+        };
+        let context = match grant {
+            Some(grant) => context_with_session(&binding, &grant, journal, profiles),
+            None => binding.to_json(),
+        };
+        Ok((context, data))
+    })();
+    context_command(request_id, result).0
+}
+
+fn review_write_result(
+    request_id: &str,
+    binding: &bindings::Context,
+    written: crate::review_local::Write,
+    journal: &Journal,
+    lifecycle: &Lifecycle,
+    wake: Option<&crate::wake::WakeSupervisor>,
+) -> Value {
+    if let Some(notice) = written.notice {
+        let delivery = Envelope::success(request_id.to_owned(), binding.to_json(), notice);
+        wake_after_delivery(journal, lifecycle, wake, &delivery);
+    }
+    written.receipt
+}
+
+struct PendingReviewObservation {
+    request_id: String,
+    scope: ReviewScope,
+    result: Receiver<ReviewObservation>,
+    deadline: Instant,
+    connection: Option<Connection>,
+}
+
+impl PendingReviewObservation {
+    fn start(plan: PlannedReviewObservation) -> io::Result<Self> {
+        let PlannedReviewObservation {
+            request_id,
+            scope,
+            work,
+        } = plan;
+        let root = PathBuf::from(&scope.binding.root);
+        let deadline = Instant::now() + REVIEW_OBSERVATION_BUDGET;
+        let (complete, result) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("review-observe".into())
+            .spawn(move || {
+                let _ = complete.send(work.observe(&root, deadline));
+            })?;
+        Ok(Self {
+            request_id,
+            scope,
+            result,
+            deadline,
+            connection: None,
+        })
+    }
+}
+
+fn review_observation_timeout() -> ErrorBody {
+    ErrorBody::new(
+        "target_unverified",
+        true,
+        "Postquay could not finish checking the review target. Refresh to try again.",
+    )
+}
+
 enum DispatchResult {
     Reply(Envelope, bool),
+    DeferredReviewObservation(Box<PlannedReviewObservation>),
     Deferred(Box<DeferredRemote>),
     /// A local attachment send: the file pool copies while the accept loop
     /// keeps answering other requests.
@@ -10307,57 +10556,57 @@ fn dispatch_async(
             })();
             (command_result(request_id, result), false)
         }
-        "review_request" | "review_mutate" | "review_show" | "review_list" => {
+        "review_request" | "review_mutate" => {
+            use crate::review_local::{CheckedWrite, PreparedWrite, WriteAction};
             let result = (|| {
                 reject_fields(
                     value,
                     &["version", "request_id", "command", "session", "input"],
                 )?;
-                let action = if matches!(command, "review_show" | "review_list") {
-                    "review_read"
-                } else {
-                    "review_write"
-                };
-                let (context, grant) =
-                    authorize_session(sessions, &session_token, journal, action)?;
+                let (binding, grant) =
+                    authorize_session(sessions, &session_token, journal, "review_write")?;
                 let input = value.get("input").cloned().ok_or_else(invalid_payload)?;
-                let data = if command == "review_list" {
-                    reject_fields(&input, &["after"])?;
-                    let after = optional_text(&input, "after", 36)?;
-                    crate::review_local::list(
-                        journal.connection(),
-                        &context,
-                        Some(&grant),
-                        after.as_deref(),
-                    )?
-                } else if command == "review_show" {
-                    crate::review_local::show(
-                        journal.connection(),
-                        &context,
-                        &grant,
+                let action = if command == "review_mutate" {
+                    WriteAction::Mutate(
                         serde_json::from_value(input).map_err(|_| invalid_payload())?,
-                    )?
-                } else if command == "review_mutate" {
-                    crate::review_local::mutate(
-                        journal.connection_mut(),
-                        &context,
-                        &grant,
-                        serde_json::from_value(input).map_err(|_| invalid_payload())?,
-                    )?
+                    )
                 } else {
-                    crate::review_local::request(
-                        journal.connection_mut(),
-                        &context,
-                        &grant,
+                    WriteAction::Request(
                         serde_json::from_value(input).map_err(|_| invalid_payload())?,
-                    )?
+                    )
                 };
-                Ok((
-                    context_with_session(&context, &grant, journal, profiles),
-                    data,
+                let written = match action.prepare(journal.connection(), &binding, &grant)? {
+                    PreparedWrite::Replay(written) => written,
+                    PreparedWrite::Ready(action) => CheckedWrite {
+                        action,
+                        fingerprint: None,
+                        available: false,
+                    }
+                    .commit(journal.connection_mut(), &binding, &grant)?,
+                    PreparedWrite::Observe(check) => {
+                        return Ok(DispatchResult::DeferredReviewObservation(Box::new(
+                            PlannedReviewObservation {
+                                request_id: request_id.clone(),
+                                scope: ReviewScope {
+                                    binding,
+                                    session: Some(session_token.clone()),
+                                    permission: "review_write",
+                                },
+                                work: ReviewWork::Write(Box::new(check)),
+                            },
+                        )));
+                    }
+                };
+                let data =
+                    review_write_result(&request_id, &binding, written, journal, lifecycle, wake);
+                let context = context_with_session(&binding, &grant, journal, profiles);
+                Ok(DispatchResult::Reply(
+                    Envelope::success(request_id.clone(), context, data),
+                    false,
                 ))
             })();
-            context_command(request_id, result)
+            return result
+                .unwrap_or_else(|error| DispatchResult::Reply(failure(request_id, error), false));
         }
         "memory_create"
         | "memory_append"
@@ -10502,34 +10751,64 @@ fn dispatch_async(
             })();
             (command_result(request_id, result), false)
         }
-        "review_operator_list" | "review_operator_show" => {
+        "review_list" | "review_show" | "review_operator_list" | "review_operator_show" => {
             let result = (|| {
+                let operator = command.starts_with("review_operator_");
+                let authority = if operator { "binding" } else { "session" };
                 reject_fields(
                     value,
-                    &["version", "request_id", "command", "binding", "input"],
+                    &["version", "request_id", "command", authority, "input"],
                 )?;
-                let context =
-                    bindings::binding_context(journal.connection(), field(value, "binding")?)?;
                 let input = value.get("input").cloned().ok_or_else(invalid_payload)?;
-                let data = if command == "review_operator_list" {
+                let db = journal.connection();
+                let (binding, grant) = if operator {
+                    (
+                        bindings::binding_context(db, field(value, "binding")?)?,
+                        None,
+                    )
+                } else {
+                    let (scope, grant) =
+                        authorize_session(sessions, &session_token, journal, "review_read")?;
+                    (scope, Some(grant))
+                };
+                let read = if command.ends_with("_list") {
                     reject_fields(&input, &["after"])?;
                     let after = optional_text(&input, "after", 36)?;
-                    crate::review_local::list(
-                        journal.connection(),
-                        &context,
-                        None,
-                        after.as_deref(),
-                    )?
+                    crate::review_local::list(db, &binding, grant.as_ref(), after.as_deref())?
                 } else {
-                    crate::review_local::operator_show(
-                        journal.connection(),
-                        &context,
-                        serde_json::from_value(input).map_err(|_| invalid_payload())?,
-                    )?
+                    let query = serde_json::from_value(input).map_err(|_| invalid_payload())?;
+                    if let Some(grant) = &grant {
+                        crate::review_local::show(db, &binding, grant, query)?
+                    } else {
+                        crate::review_local::operator_show(db, &binding, query)?
+                    }
                 };
-                Ok((context.to_json(), data))
+                Ok(match read.into_unchanged() {
+                    Ok(data) => {
+                        let context = grant.as_ref().map_or_else(
+                            || binding.to_json(),
+                            |grant| context_with_session(&binding, grant, journal, profiles),
+                        );
+                        DispatchResult::Reply(
+                            Envelope::success(request_id.clone(), context, data),
+                            false,
+                        )
+                    }
+                    Err(read) => DispatchResult::DeferredReviewObservation(Box::new(
+                        PlannedReviewObservation {
+                            request_id: request_id.clone(),
+                            scope: ReviewScope {
+                                binding,
+                                session: grant.map(|_| session_token.clone()),
+                                permission: "review_read",
+                            },
+                            work: ReviewWork::Read(read),
+                        },
+                    )),
+                })
             })();
-            context_command(request_id, result)
+            return result
+                .unwrap_or_else(|error| DispatchResult::Reply(failure(request_id, error), false));
         }
         "task_operator_shared_status" => {
             let result = (|| {
@@ -13572,6 +13851,28 @@ fn dispatch_with(
     sync_runtime.checksums.clear();
     sync_runtime.checksum_deadline = None;
     match result {
+        DispatchResult::DeferredReviewObservation(plan) => {
+            let deadline = Instant::now() + REVIEW_OBSERVATION_BUDGET;
+            let result = plan
+                .work
+                .observe(Path::new(&plan.scope.binding.root), deadline);
+            let envelope =
+                if Instant::now() >= deadline && matches!(&result.0, ObservedReview::Write(_)) {
+                    failure(plan.request_id, review_observation_timeout())
+                } else {
+                    complete_review_observation(
+                        plan.request_id,
+                        plan.scope,
+                        result,
+                        journal,
+                        sessions,
+                        profiles,
+                        lifecycle,
+                        None,
+                    )
+                };
+            (envelope, false)
+        }
         DispatchResult::DeferredChecksums(mut checksums) => {
             while Instant::now() < checksums.deadline && !checksums.poll(files) {
                 thread::sleep(WORKER_POLL);
@@ -19572,15 +19873,7 @@ fn resolve_deferred(
                             return failure(request_id, ErrorBody::stale_generation());
                         }
                         if value.0["target"].is_object() {
-                            let availability = crate::review_local::target_state(
-                                &value.0,
-                                std::path::Path::new(&binding.root),
-                                None,
-                            );
-                            value.0["target_state"] = json!(availability);
-                            if availability != "available" && value.0["verdict"].is_null() {
-                                value.0["status"] = json!("blocked");
-                            }
+                            value.0["target_state"] = json!("unverified");
                         }
                     }
                     Envelope::success(request_id, context, value.0)
@@ -25248,14 +25541,17 @@ fn start_streams(
         profile_ids.insert(target.profile_id.clone());
     }
     for profile_id in profile_ids {
+        let Some(sign_in) = workers.running_sign_in(&profile_id) else {
+            continue;
+        };
         if profile_auth_stopped(profiles, sync_runtime, &profile_id)
-            || sync_runtime.stream_started.contains(&profile_id)
+            || sync_runtime.stream_started.get(&profile_id) == Some(&sign_in)
             || sync_runtime.stream_paused(&profile_id)
         {
             continue;
         }
         if workers.start_stream(&profile_id) {
-            sync_runtime.stream_started.insert(profile_id);
+            sync_runtime.stream_started.insert(profile_id, sign_in);
         }
     }
 }
@@ -35252,6 +35548,12 @@ mod tests {
 
         fn send_request(state: &Path, value: &Value) -> Result<Value, String> {
             let mut connection = ipc::connect(state).map_err(|error| format!("{error}"))?;
+            if value["command"] == "stop" {
+                // The real client allows the daemon to fsync manual_stop.
+                connection
+                    .set_read_timeout(ipc::ANSWER_TIMEOUT)
+                    .map_err(|error| format!("{error}"))?;
+            }
             connection
                 .send(value.to_string().as_bytes())
                 .map_err(|error| format!("{error}"))?;
@@ -48524,7 +48826,7 @@ mod tests {
             harness
                 .sync_runtime
                 .stream_started
-                .insert(profile_id.clone());
+                .insert(profile_id.clone(), 1);
 
             // Locked: stops worker, resets stream to polling, clears stream_started.
             apply_worker_status_guarded(
@@ -48546,7 +48848,12 @@ mod tests {
                 !harness.sync_runtime.stream_connected(&profile_id),
                 "HTTP-observed Locked must clear connected stream state"
             );
-            assert!(!harness.sync_runtime.stream_started.contains(&profile_id));
+            assert!(
+                !harness
+                    .sync_runtime
+                    .stream_started
+                    .contains_key(&profile_id)
+            );
 
             // Even if a worker exists, start_streams must skip profile_auth_stopped profiles.
             assert!(harness.workers.ensure(WorkerIdentity::from_row(&row), None));
@@ -48558,7 +48865,10 @@ mod tests {
                 &mut harness.sync_runtime,
             );
             assert!(
-                !harness.sync_runtime.stream_started.contains(&profile_id),
+                !harness
+                    .sync_runtime
+                    .stream_started
+                    .contains_key(&profile_id),
                 "start_streams must skip locked/auth-stopped profiles"
             );
 

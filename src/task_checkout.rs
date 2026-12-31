@@ -13,6 +13,19 @@ fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 pub fn run_git(root: &Path, args: &[&str], limit: u64) -> Option<Vec<u8>> {
+    run_git_before(root, args, limit, Instant::now() + TIMEOUT)
+}
+
+pub fn run_git_before(
+    root: &Path,
+    args: &[&str],
+    limit: u64,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
+    let deadline = deadline.min(Instant::now() + TIMEOUT);
+    if Instant::now() >= deadline {
+        return None;
+    }
     let mut child = Command::new("git")
         .current_dir(root)
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
@@ -33,12 +46,15 @@ pub fn run_git(root: &Path, args: &[&str], limit: u64) -> Option<Vec<u8>> {
         let _ = child.wait();
         return None;
     };
-    let reader = std::thread::spawn(move || {
+    let (send, reader) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
         let mut output = Vec::new();
-        stdout.take(limit + 1).read_to_end(&mut output)?;
-        Ok::<Vec<u8>, std::io::Error>(output)
+        let result = stdout
+            .take(limit + 1)
+            .read_to_end(&mut output)
+            .map(|_| output);
+        let _ = send.send(result);
     });
-    let deadline = Instant::now() + TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -52,7 +68,10 @@ pub fn run_git(root: &Path, args: &[&str], limit: u64) -> Option<Vec<u8>> {
             }
         }
     };
-    let output = reader.join().ok()?.ok()?;
+    let output = reader
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?
+        .ok()?;
     (status.success() && output.len() as u64 <= limit).then_some(output)
 }
 
@@ -173,6 +192,10 @@ pub fn annotate(root: &Path, binding: Option<&str>, data: &mut Value) {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/git.rs"]
+mod fixture_git;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -181,8 +204,7 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         assert_eq!(observe(root.path())["state"], "unavailable");
         let setup = |args: &[&str]| {
-            let output = Command::new("git")
-                .current_dir(root.path())
+            let output = fixture_git::fixture(root.path())
                 .args([
                     "-c",
                     "user.name=Synthetic",

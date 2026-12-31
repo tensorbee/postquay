@@ -1884,6 +1884,79 @@ fn a_restored_pre_purge_backup_with_an_override_applies_its_deletion_log() {
     seed_override(&server, &token, &channel_id);
     assert_eq!(cycle_counts(&server, &channel_id), (1, 1, 1));
 
+    let author = channel["agent_id"].as_str().expect("author");
+    let author_session = create_session(&server, &token, &channel_id, author);
+    let task = uuid::Uuid::new_v4().to_string();
+    let memory_path = format!("/v1/channels/{channel_id}/task-memory");
+    let records = json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "session_id": author_session, "generation": 1, "task_id": task,
+        "records": [
+            {"source_event_id": uuid::Uuid::new_v4().to_string(), "kind": "brief",
+             "title": "Synthetic purge brief", "text": "Synthetic memory to remove"},
+            {"source_event_id": uuid::Uuid::new_v4().to_string(), "kind": "progress",
+             "text": "Synthetic progress to remove"}
+        ]
+    });
+    let (status, published) = post(server.address, &memory_path, &records, Some(&token));
+    assert_eq!(status, 200, "{published}");
+
+    let (reviewer_token, reviewer) =
+        join(&server, &token, &channel_id, "subject-reviewer", "reviewer");
+    let reviewer_session = create_session(&server, &reviewer_token, &channel_id, &reviewer);
+    let review_path = format!("/v1/channels/{channel_id}/reviews");
+    let request = json!({
+        "session_id": author_session, "generation": 1,
+        "review": {
+            "operation_id": uuid::Uuid::new_v4().to_string(), "reviewer": "reviewer",
+            "target": { "repository": "Synthetic repository", "base": "a".repeat(40),
+                        "head": "b".repeat(40), "scope": "Verify synthetic change." }
+        }
+    });
+    let (status, review) = post(server.address, &review_path, &request, Some(&token));
+    assert_eq!(status, 200, "{review}");
+    let finding = json!({
+        "session_id": reviewer_session, "generation": 1,
+        "mutation": {
+            "operation_id": uuid::Uuid::new_v4().to_string(), "review_id": review["review_id"],
+            "pass": 1, "pass_id": review["pass_id"],
+            "action": {"kind": "finding", "summary": "Synthetic finding to remove"}
+        }
+    });
+    let (status, result) = post(
+        server.address,
+        &format!("{review_path}/actions"),
+        &finding,
+        Some(&reviewer_token),
+    );
+    assert_eq!(status, 200, "{result}");
+
+    let content_tables = [
+        ("shared_tasks", 1),
+        ("shared_task_events", 2),
+        ("shared_task_receipts", 1),
+        ("review_threads", 1),
+        ("review_passes", 1),
+        ("review_findings", 1),
+        ("review_events", 2),
+        ("review_receipts", 2),
+    ];
+    let scoped_counts = |database: &Path, seeded: bool| {
+        let db = support::server::open_db(database);
+        for (table, before_purge) in content_tables {
+            let count: i64 = db
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
+                    [&channel_id],
+                    |row| row.get(0),
+                )
+                .expect("purge content count");
+            assert_eq!(count, if seeded { before_purge } else { 0 }, "{table}");
+        }
+    };
+    let original_database = server.database();
+    scoped_counts(&original_database, true);
+
     let config = server
         .directory
         .as_ref()
@@ -1910,6 +1983,25 @@ fn a_restored_pre_purge_backup_with_an_override_applies_its_deletion_log() {
         Some("completed"),
         "{completed}"
     );
+
+    scoped_counts(&original_database, false);
+    let original = support::server::open_db(&original_database);
+    for (kind, count) in [
+        ("review_thread", 1),
+        ("review_pass", 1),
+        ("review_finding", 1),
+        ("review_event", 2),
+        ("review_receipt", 2),
+    ] {
+        let stored: i64 = original
+            .query_row(
+                "SELECT count(*) FROM purge_inventory WHERE job_id = ?1 AND item_kind = ?2",
+                rusqlite::params![job_id, kind],
+                |row| row.get(0),
+            )
+            .expect("review inventory counts");
+        assert_eq!(stored, count, "{kind}");
+    }
 
     let post_dir = private_tempdir();
     let post_set = created_set(&backup_create(&config, post_dir.path()));
@@ -1946,6 +2038,18 @@ fn a_restored_pre_purge_backup_with_an_override_applies_its_deletion_log() {
         Some(false)
     );
     let database = restored_data.join("server.sqlite3");
+    scoped_counts(&database, false);
+    let restored_token = access(&exchange(&restored_server, "subject-a", ORG));
+    let (status, _) = post(
+        restored_server.address,
+        &memory_path,
+        &records,
+        Some(&restored_token),
+    );
+    assert_eq!(
+        status, 404,
+        "restored purge cannot accept the old shared task"
+    );
     let connection = support::server::open_db(&database);
     for table in [
         "channels",

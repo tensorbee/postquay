@@ -3,10 +3,20 @@
 
 #[path = "support/agent.rs"]
 mod agent;
+#[path = "support/git.rs"]
+mod fixture_git;
 
 use serde_json::{Value, json};
 use std::path::Path;
 use uuid::Uuid;
+
+fn private_state() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("private task journal")
+}
 
 fn ok(output: std::process::Output) -> Value {
     let result = agent::envelope(&output);
@@ -34,11 +44,12 @@ fn project(home: &Path, name: &str) -> (std::path::PathBuf, String) {
 
 #[test]
 fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
-    let home = agent::home();
-    let mut daemon = agent::start(&home);
-    agent::wait_ready(&home);
-    let (root, binding) = project(&home, "original");
-    let (other, other_binding) = project(&home, "unrelated");
+    let state = private_state();
+    let home = state.path();
+    let mut daemon = agent::start(home);
+    agent::wait_ready(home);
+    let (root, binding) = project(home, "original");
+    let (other, other_binding) = project(home, "unrelated");
 
     daemon.kill().expect("stop for the previous-schema fixture");
     daemon.wait().expect("reap daemon");
@@ -52,8 +63,8 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
                  DROP TABLE review_threads;
                  DROP TABLE shared_task_retirement_local; DROP TABLE shared_task_outbox; DROP TABLE shared_task_received; DROP TABLE shared_task_cursors; DROP TABLE task_publications; DROP TABLE personal_preferences; DROP TABLE removed_task_operations; DROP TABLE task_removals; DROP TABLE task_brief_edits; DROP TABLE task_events; DROP TABLE tasks; PRAGMA user_version = 22;")
         .expect("fixture retains the schema 22 project data");
-    daemon = agent::start(&home);
-    agent::wait_ready(&home);
+    daemon = agent::start(home);
+    agent::wait_ready(home);
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("version");
@@ -66,7 +77,7 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     });
     let create_task = || {
         agent::session_run_stdin(
-            &home,
+            home,
             &root,
             &binding,
             &["agent", "memory", "create", "--stdin", "--json"],
@@ -101,7 +112,7 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     different["goal"] = json!("different");
     error(
         agent::session_run_stdin(
-            &home,
+            home,
             &root,
             &binding,
             &["agent", "memory", "create", "--stdin", "--json"],
@@ -119,7 +130,7 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     });
     let append_at = |cwd: &Path, binding: &str, input: &Value| {
         agent::session_run_stdin(
-            &home,
+            home,
             cwd,
             binding,
             &["agent", "memory", "append", "--stdin", "--json"],
@@ -130,10 +141,10 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     error(append_at(&other, &other_binding, &append), "not_found");
     let resume = ["agent", "memory", "resume", "--task", task, "--json"];
     error(
-        agent::session_run_in(&home, &other, &other_binding, &resume),
+        agent::session_run_in(home, &other, &other_binding, &resume),
         "not_found",
     );
-    error(agent::run(&home, &resume), "session_required");
+    error(agent::run(home, &resume), "session_required");
 
     daemon
         .kill()
@@ -160,10 +171,10 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
         )
         .expect("restore pre-migration schema with existing task records");
     }
-    let _daemon = agent::start(&home);
-    agent::wait_ready(&home);
+    let _daemon = agent::start(home);
+    agent::wait_ready(home);
     assert_eq!(ok(append_at(&root, &binding, &append)), append_receipt);
-    let recovered = ok(agent::session_run_in(&home, &root, &binding, &resume));
+    let recovered = ok(agent::session_run_in(home, &root, &binding, &resume));
     assert_eq!(recovered["brief"]["title"], "Synthetic task");
     assert_eq!(recovered["sync_state"], "local_only");
     assert_eq!(recovered["events"].as_array().expect("events").len(), 2);
@@ -183,11 +194,11 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
         });
         ok(append_at(&root, &binding, &update));
     }
-    let latest = ok(agent::session_run_in(&home, &root, &binding, &resume));
+    let latest = ok(agent::session_run_in(home, &root, &binding, &resume));
     assert_eq!(latest["events"].as_array().expect("first page").len(), 16);
     let before = latest["next_before"].as_i64().expect("cursor").to_string();
     let earlier = ok(agent::session_run_in(
-        &home,
+        home,
         &root,
         &binding,
         &[
@@ -199,8 +210,7 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
 }
 
 fn git(root: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .current_dir(root)
+    let output = fixture_git::fixture(root)
         .args([
             "-c",
             "user.name=Synthetic",
@@ -221,10 +231,11 @@ fn git(root: &Path, args: &[&str]) -> String {
 
 #[test]
 fn task_resume_distinguishes_worktrees_and_keeps_conflicting_briefs() {
-    let home = agent::home();
-    let _daemon = agent::start(&home);
-    agent::wait_ready(&home);
-    let (root, first) = project(&home, "parallel");
+    let state = private_state();
+    let home = state.path();
+    let _daemon = agent::start(home);
+    agent::wait_ready(home);
+    let (root, first) = project(home, "parallel");
     git(&root, &["init", "--quiet", "--template="]);
     std::fs::write(root.join("reference"), "synthetic").expect("reference");
     git(&root, &["add", "reference"]);
@@ -242,10 +253,10 @@ fn task_resume_distinguishes_worktrees_and_keeps_conflicting_briefs() {
             &base,
         ],
     );
-    let second = agent::bind(&home, &second_root, "parallel", "reviewer");
+    let second = agent::bind(home, &second_root, "parallel", "reviewer");
     let write = |cwd: &Path, binding: &str, verb: &str, payload: Value| {
         agent::session_run_stdin(
-            &home,
+            home,
             cwd,
             binding,
             &["agent", "memory", verb, "--stdin", "--json"],
@@ -262,7 +273,7 @@ fn task_resume_distinguishes_worktrees_and_keeps_conflicting_briefs() {
     ));
     let task = created["task_id"].as_str().expect("task");
     let listed = ok(agent::session_run_in(
-        &home,
+        home,
         &root,
         &first,
         &["agent", "memory", "list", "--json"],
@@ -280,7 +291,7 @@ fn task_resume_distinguishes_worktrees_and_keeps_conflicting_briefs() {
     ok(write(&second_root, &second, "append", other));
     let resume = |cwd: &Path, binding: &str| {
         ok(agent::session_run_in(
-            &home,
+            home,
             cwd,
             binding,
             &["agent", "memory", "resume", "--task", task, "--json"],
@@ -332,11 +343,12 @@ fn task_resume_distinguishes_worktrees_and_keeps_conflicting_briefs() {
 
 #[test]
 fn opted_in_session_stages_only_its_selected_task_and_saves_once_at_stop() {
-    let home = agent::home();
-    let _daemon = agent::start(&home);
-    agent::wait_ready(&home);
-    let (root, binding) = project(&home, "capture");
-    let (unrelated, other_binding) = project(&home, "capture-refused");
+    let state = private_state();
+    let home = state.path();
+    let _daemon = agent::start(home);
+    agent::wait_ready(home);
+    let (root, binding) = project(home, "capture");
+    let (unrelated, other_binding) = project(home, "capture-refused");
     let make_task = || {
         let input = json!({
             "operation_id": Uuid::new_v4().to_string(),
@@ -344,7 +356,7 @@ fn opted_in_session_stages_only_its_selected_task_and_saves_once_at_stop() {
             "goal": "Verify one approved checkpoint.",
         });
         ok(agent::session_run_stdin(
-            &home,
+            home,
             &root,
             &binding,
             &["agent", "memory", "create", "--stdin", "--json"],
@@ -364,12 +376,12 @@ fn opted_in_session_stages_only_its_selected_task_and_saves_once_at_stop() {
     });
     let stage = ["agent", "memory", "stage", "--stdin", "--json"];
     error(
-        agent::session_run_stdin(&home, &root, &binding, &stage, input.to_string().as_bytes()),
+        agent::session_run_stdin(home, &root, &binding, &stage, input.to_string().as_bytes()),
         "capture_disabled",
     );
     error(
         agent::run_in(
-            &home,
+            home,
             &unrelated,
             &[
                 "session",
@@ -417,7 +429,7 @@ printf '%s' '{"hook_event_name":"Stop"}' | "$bin" agent memory capture-stop --st
         "capture-fixture",
         env!("CARGO_BIN_EXE_postquay"),
     ];
-    let result = agent::run_in(&home, &root, &launch);
+    let result = agent::run_in(home, &root, &launch);
     assert!(result.status.success(), "{result:?}");
     let stored = |name| {
         serde_json::from_slice::<Value>(&std::fs::read(root.join(name)).expect("capture output"))
@@ -432,7 +444,7 @@ printf '%s' '{"hook_event_name":"Stop"}' | "$bin" agent memory capture-stop --st
         stored("repeated.out")["data"]["latest_checkpoint"]
     );
     let resumed = ok(agent::session_run_in(
-        &home,
+        home,
         &root,
         &binding,
         &["agent", "memory", "resume", "--task", &task, "--json"],
@@ -447,11 +459,12 @@ printf '%s' '{"hook_event_name":"Stop"}' | "$bin" agent memory capture-stop --st
 fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
     use std::io::Read;
 
-    let home = agent::home();
-    let mut daemon = agent::start(&home);
-    agent::wait_ready(&home);
-    let (root, binding) = project(&home, "controls");
-    let (other_root, other_binding) = project(&home, "controls-unrelated");
+    let state = private_state();
+    let home = state.path();
+    let mut daemon = agent::start(home);
+    agent::wait_ready(home);
+    let (root, binding) = project(home, "controls");
+    let (other_root, other_binding) = project(home, "controls-unrelated");
     let create = json!({
         "operation_id": Uuid::new_v4().to_string(),
         "title": "Redaction Task Fixture",
@@ -459,7 +472,7 @@ fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
     });
     let create_task = || {
         agent::session_run_stdin(
-            &home,
+            home,
             &root,
             &binding,
             &["agent", "memory", "create", "--stdin", "--json"],
@@ -471,8 +484,8 @@ fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
         .expect("task ID")
         .to_owned();
     let resume = ["agent", "memory", "resume", "--task", &task, "--json"];
-    let control = |command, input| agent::local_operator(&home, command, Some(&binding), input);
-    let preference = |command, input| agent::local_operator(&home, command, None, input);
+    let control = |command, input| agent::local_operator(home, command, Some(&binding), input);
+    let preference = |command, input| agent::local_operator(home, command, None, input);
     let archive = |archived, revision| {
         control(
             "task_operator_archive",
@@ -519,12 +532,12 @@ fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
         "Redaction Edited Fixture"
     );
     assert_eq!(read["data"]["preferences"][0]["pinned"], true);
-    let payload = ok(agent::session_run_in(&home, &root, &binding, &resume)).to_string();
+    let payload = ok(agent::session_run_in(home, &root, &binding, &resume)).to_string();
     assert!(!payload.contains("Redaction Edited Fixture"));
 
     let bundle = home.join("diagnostics.json");
     ok(agent::run(
-        &home,
+        home,
         &[
             "doctor",
             "--bundle",
@@ -543,7 +556,7 @@ fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
 
     let snapshot_dir = home.join("backup-point");
     ok(agent::run(
-        &home,
+        home,
         &[
             "self",
             "snapshot",
@@ -558,23 +571,19 @@ fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
         .map(|entry| entry.path())
         .find(|path| path.extension().is_some_and(|ext| ext == "sqlite"))
         .expect("coherent SQLite snapshot");
-    use std::os::unix::fs::DirBuilderExt;
-    let restored_home = agent::home();
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&restored_home)
-        .expect("disposable restore directory");
+    let restored_state = private_state();
+    let restored_home = restored_state.path();
     std::fs::copy(snapshot, restored_home.join("journal.sqlite")).expect("restore into empty home");
-    let _restored = agent::start(&restored_home);
-    agent::wait_ready(&restored_home);
+    let _restored = agent::start(restored_home);
+    agent::wait_ready(restored_home);
     assert_eq!(
-        agent::local_operator(&restored_home, "personal_preferences_list", None, json!({}))["data"]
+        agent::local_operator(restored_home, "personal_preferences_list", None, json!({}))["data"]
             ["preferences"][0]["value"],
         "Redaction Edited Fixture"
     );
     assert_eq!(
         ok(agent::session_run_in(
-            &restored_home,
+            restored_home,
             &root,
             &binding,
             &resume
@@ -593,7 +602,7 @@ fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
     });
     error(
         agent::session_run_stdin(
-            &home,
+            home,
             &root,
             &binding,
             &["agent", "memory", "append", "--stdin", "--json"],
@@ -610,11 +619,11 @@ fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
     assert_eq!(remove(3, "REMOVE")["ok"], true);
     error(create_task(), "task_operation_removed");
     error(
-        agent::session_run_in(&home, &root, &binding, &resume),
+        agent::session_run_in(home, &root, &binding, &resume),
         "task_removed",
     );
     error(
-        agent::session_run_in(&home, &other_root, &other_binding, &resume),
+        agent::session_run_in(home, &other_root, &other_binding, &resume),
         "not_found",
     );
 
@@ -638,14 +647,15 @@ fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
 
 #[test]
 fn local_mcp_reuses_the_scoped_memory_operations() {
-    let home = agent::home();
-    let daemon = agent::start(&home);
-    agent::wait_ready(&home);
-    let (root, binding) = project(&home, "mcp-project");
-    let (other, other_binding) = project(&home, "outside-mcp");
+    let state = private_state();
+    let home = state.path();
+    let daemon = agent::start(home);
+    agent::wait_ready(home);
+    let (root, binding) = project(home, "mcp-project");
+    let (other, other_binding) = project(home, "outside-mcp");
     let create = |working: &Path, scope: &str| {
         ok(agent::session_run_stdin(
-            &home, working, scope,
+            home, working, scope,
             &["agent", "memory", "create", "--stdin", "--json"],
             json!({"operation_id": Uuid::new_v4().to_string(), "title": "MCP fixture", "goal": "Save one decision"})
                 .to_string().as_bytes(),
@@ -665,11 +675,11 @@ fn local_mcp_reuses_the_scoped_memory_operations() {
         rpc(4, "tools/call", json!({"name": "postquay_memory_resume", "arguments": {"task_id": task}})),
         rpc(5, "tools/call", json!({"name": "postquay_memory_resume", "arguments": {"task_id": unrelated}})),
     ].map(|request| request.to_string()).join("\n") + "\n";
-    let refused = agent::run_stdin(&home, &root, &["agent", "mcp"], requests.as_bytes());
+    let refused = agent::run_stdin(home, &root, &["agent", "mcp"], requests.as_bytes());
     assert_eq!(refused.status.code(), Some(5));
     assert!(refused.stdout.is_empty());
     let detached = agent::run_stdin(
-        &home,
+        home,
         &root,
         &[
             "session",
@@ -689,7 +699,7 @@ fn local_mcp_reuses_the_scoped_memory_operations() {
     assert!(detached.stdout.is_empty());
 
     let output = agent::session_run_stdin(
-        &home,
+        home,
         &root,
         &binding,
         &["agent", "mcp"],
@@ -726,7 +736,7 @@ fn local_mcp_reuses_the_scoped_memory_operations() {
     assert_eq!(replies[4]["result"]["isError"], true);
     assert_eq!(payload(4)["code"], "not_found");
     let cli_write = ok(agent::session_run_stdin(
-        &home,
+        home,
         &root,
         &binding,
         &["agent", "memory", "append", "--stdin", "--json"],
@@ -734,7 +744,7 @@ fn local_mcp_reuses_the_scoped_memory_operations() {
     ));
     assert_eq!(payload(2), cli_write);
     let cli_read = ok(agent::session_run_in(
-        &home,
+        home,
         &root,
         &binding,
         &[
@@ -748,15 +758,55 @@ fn local_mcp_reuses_the_scoped_memory_operations() {
     ));
     assert_eq!(payload(3), cli_read);
     drop(daemon);
-    agent::cleanup(&home);
 }
 
 #[test]
 fn review_requests_pin_targets_and_replay_one_notice() {
-    let home = agent::home();
-    let _daemon = agent::start(&home);
-    agent::wait_ready(&home);
-    let (root, first) = project(&home, "review-test");
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let state = private_state();
+    let home = state.path();
+    let gate = private_state();
+    let real_git = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("locate Git");
+    assert!(real_git.status.success());
+    let git_path = String::from_utf8(real_git.stdout).expect("Git path");
+    let shim = gate.path().join("git");
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+if [ -e "$PQ_REVIEW_PROBE_DIR/hold" ]; then
+  : >"$PQ_REVIEW_PROBE_DIR/entered"
+  while [ -e "$PQ_REVIEW_PROBE_DIR/hold" ]; do sleep 0.025; done
+fi
+exec "$PQ_REVIEW_FIXTURE_GIT" "$@"
+"#,
+    )
+    .expect("synthetic Git probe");
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))
+        .expect("executable Git probe");
+    let search_path = std::env::join_paths(
+        std::iter::once(gate.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .expect("disposable search path");
+    let _daemon = agent::ServiceGuard::new(
+        agent::command(home, &["service", "start"])
+            .env("PATH", search_path)
+            .env("PQ_REVIEW_PROBE_DIR", gate.path())
+            .env("PQ_REVIEW_FIXTURE_GIT", git_path.trim())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start review fixture"),
+    );
+    agent::wait_ready(home);
+    let (root, first) = project(home, "review-test");
     git(&root, &["init", "--quiet", "--template="]);
     std::fs::write(root.join("change.txt"), "initial").expect("initial file");
     git(&root, &["add", "change.txt"]);
@@ -777,11 +827,11 @@ fn review_requests_pin_targets_and_replay_one_notice() {
             &head,
         ],
     );
-    let second = agent::bind(&home, &reviewer_root, "review-test", "reviewer");
-    let (foreign, unrelated) = project(&home, "unrelated-review");
+    let second = agent::bind(home, &reviewer_root, "review-test", "reviewer");
+    let (foreign, unrelated) = project(home, "unrelated-review");
     let request = |input: &Value| {
         agent::session_run_stdin(
-            &home,
+            home,
             &root,
             &first,
             &["agent", "review", "request", "--stdin", "--json"],
@@ -818,17 +868,28 @@ fn review_requests_pin_targets_and_replay_one_notice() {
     assert_eq!(receipt["review_id"], replay["review_id"]);
     assert_eq!(receipt["thread_id"], replay["thread_id"]);
     assert_eq!(replay["replayed"], true);
+    let notice_delivery = |operation: &Value| {
+        db.query_row(
+            "SELECT count(*) FROM wake_records w JOIN outbox o
+               ON o.channel_id = w.channel_id AND o.message_id = w.message_id
+             WHERE o.operation_id = ?1 AND w.binding_id = ?2 AND w.notified_at IS NOT NULL",
+            rusqlite::params![operation.as_str().unwrap(), second],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("wake delivery count")
+    };
+    assert_eq!(notice_delivery(&receipt["review_id"]), 1);
     let mut changed = input.clone();
     changed["target"]["scope"] = json!("Different scope");
     error(request(&changed), "operation_conflict");
     let id = receipt["review_id"].as_str().expect("review ID");
     let args = ["agent", "review", "show", "--id", id, "--json"];
     error(
-        agent::session_run_in(&home, &foreign, &unrelated, &args),
+        agent::session_run_in(home, &foreign, &unrelated, &args),
         "not_found",
     );
     let inbox = ok(agent::session_run_in(
-        &home,
+        home,
         &reviewer_root,
         &second,
         &["agent", "inbox", "--json"],
@@ -852,7 +913,41 @@ fn review_requests_pin_targets_and_replay_one_notice() {
             "Move the branch",
         ],
     );
-    let view = ok(agent::session_run_in(&home, &reviewer_root, &second, &args));
+    let while_git_is_held = |run: &(dyn Fn() -> std::process::Output + Sync),
+                             before_release: &dyn Fn()| {
+        let hold = gate.path().join("hold");
+        let entered = gate.path().join("entered");
+        let _ = std::fs::remove_file(&entered);
+        std::fs::write(&hold, "").expect("hold Git observation");
+        std::thread::scope(|scope| {
+            let review = scope.spawn(run);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !entered.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let (send, received) = std::sync::mpsc::sync_channel(1);
+            scope.spawn(move || {
+                let _ = send.send(agent::run(home, &["service", "status"]));
+            });
+            let status = received.recv_timeout(Duration::from_millis(1_000));
+            if entered.exists() && status.is_ok() {
+                before_release();
+            }
+            std::fs::remove_file(&hold).expect("release Git observation");
+            assert!(entered.exists(), "the daemon accepted no Git observation");
+            assert!(
+                status
+                    .expect("unrelated status should reply while Git is held")
+                    .status
+                    .success()
+            );
+            review.join().expect("review")
+        })
+    };
+    let view = ok(while_git_is_held(
+        &|| agent::session_run_in(home, &reviewer_root, &second, &args),
+        &|| (),
+    ));
     assert_eq!(view["target"]["revision"]["head"], head);
     assert_eq!(view["target_state"], "available");
 
@@ -861,7 +956,7 @@ fn review_requests_pin_targets_and_replay_one_notice() {
     missing["target"]["head"] = json!("f".repeat(40));
     let missing = ok(request(&missing));
     let view = ok(agent::session_run_in(
-        &home,
+        home,
         &reviewer_root,
         &second,
         &[
@@ -890,10 +985,10 @@ fn review_requests_pin_targets_and_replay_one_notice() {
         dirty["review_id"].as_str().unwrap(),
         "--json",
     ];
-    let dirty_view = ok(agent::session_run_in(&home, &reviewer_root, &second, &args));
+    let dirty_view = ok(agent::session_run_in(home, &reviewer_root, &second, &args));
     assert_eq!(dirty_view["target_state"], "available");
     let dirty_export = agent::run_in(
-        &home,
+        home,
         &reviewer_root,
         &[
             "review",
@@ -914,12 +1009,12 @@ fn review_requests_pin_targets_and_replay_one_notice() {
     );
     std::fs::write(root.join("draft.txt"), "changed").expect("changed untracked file");
     assert_eq!(
-        ok(agent::session_run_in(&home, &reviewer_root, &second, &args))["target_state"],
+        ok(agent::session_run_in(home, &reviewer_root, &second, &args))["target_state"],
         "target_stale"
     );
     let write = |cwd: &Path, binding: &str, verb: &str, payload: &Value| {
         agent::session_run_stdin(
-            &home,
+            home,
             cwd,
             binding,
             &["agent", "review", verb, "--stdin", "--json"],
@@ -928,7 +1023,7 @@ fn review_requests_pin_targets_and_replay_one_notice() {
     };
     let payload = |review_id: &str, pass: i64, action: Value| {
         let view = ok(agent::session_run_in(
-            &home,
+            home,
             &reviewer_root,
             &second,
             &[
@@ -1016,6 +1111,7 @@ fn review_requests_pin_targets_and_replay_one_notice() {
     let replay = ok(write(&root, &first, "rerequest", &rerequest));
     assert_eq!(replay["thread_id"], pass_two["thread_id"]);
     assert_eq!(replay["replayed"], true);
+    assert_eq!(notice_delivery(&pass_two["notice_id"]), 1);
     error(
         write(
             &root,
@@ -1027,7 +1123,7 @@ fn review_requests_pin_targets_and_replay_one_notice() {
     );
     let active_args = ["agent", "review", "show", "--id", id, "--json"];
     let active = ok(agent::session_run_in(
-        &home,
+        home,
         &reviewer_root,
         &second,
         &active_args,
@@ -1056,9 +1152,44 @@ fn review_requests_pin_targets_and_replay_one_notice() {
             }),
         ),
     ));
+    let session_file = gate.path().join("session.json");
+    let denied = while_git_is_held(
+        &|| {
+            agent::run_stdin(
+                home,
+                &reviewer_root,
+                &[
+                    "session",
+                    "launch",
+                    "--binding",
+                    &second,
+                    "--",
+                    "sh",
+                    "-ec",
+                    r#""$1" agent context --json >"$2"
+exec "$1" agent review verdict --stdin --json"#,
+                    "review-verdict-fixture",
+                    env!("CARGO_BIN_EXE_postquay"),
+                    session_file.to_str().unwrap(),
+                ],
+                clean.to_string().as_bytes(),
+            )
+        },
+        &|| {
+            let context: Value =
+                serde_json::from_slice(&std::fs::read(&session_file).unwrap()).unwrap();
+            let session = context["context"]["session_id"].as_str().unwrap();
+            assert!(
+                agent::run(home, &["session", "revoke", session])
+                    .status
+                    .success()
+            );
+        },
+    );
+    error(denied, "session_revoked");
     ok(write(&reviewer_root, &second, "verdict", &clean));
     let active = ok(agent::session_run_in(
-        &home,
+        home,
         &reviewer_root,
         &second,
         &active_args,
@@ -1071,7 +1202,7 @@ fn review_requests_pin_targets_and_replay_one_notice() {
         "reviewer"
     );
     let historical = ok(agent::session_run_in(
-        &home,
+        home,
         &reviewer_root,
         &second,
         &[
@@ -1084,7 +1215,7 @@ fn review_requests_pin_targets_and_replay_one_notice() {
 
     let message = |cwd: &Path, binding: &str, verb: &str, input: Value| {
         ok(agent::session_run_stdin(
-            &home,
+            home,
             cwd,
             binding,
             &["agent", verb, "--stdin", "--json"],
@@ -1137,7 +1268,7 @@ fn review_requests_pin_targets_and_replay_one_notice() {
         true
     );
     let late_current = ok(agent::session_run_in(
-        &home,
+        home,
         &reviewer_root,
         &second,
         &["agent", "review", "show", "--id", late_id, "--json"],
@@ -1145,7 +1276,7 @@ fn review_requests_pin_targets_and_replay_one_notice() {
     assert_eq!(late_current["pass"], 2);
     assert!(late_current["verdict"].is_null());
     let queue = ok(agent::session_run_in(
-        &home,
+        home,
         &reviewer_root,
         &second,
         &["agent", "review", "list", "--json"],
@@ -1160,7 +1291,7 @@ fn review_requests_pin_targets_and_replay_one_notice() {
             .any(|row| row["review_id"] == missing["review_id"] && row["status"] == "blocked")
     );
     let export = agent::run_in(
-        &home,
+        home,
         &reviewer_root,
         &["review", "export", "--id", id, "--pass", "1"],
     );
@@ -1171,4 +1302,43 @@ fn review_requests_pin_targets_and_replay_one_notice() {
     assert!(markdown.contains(&format!("Finding `{finding_id}` by reviewer (pass 1)")));
     assert!(markdown.contains("Location change.txt head line 1"));
     assert!(!markdown.contains(&fixed));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_stop_with_an_unanswered_launcher_reports_a_failed_checkpoint() {
+    use std::io::Write;
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir_in("/tmp").expect("short socket path");
+    let pid = std::process::id().to_string();
+    let endpoint = home.path().join(format!("r{pid}"));
+    let listener = UnixListener::bind(&endpoint).expect("disposable launcher endpoint");
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))
+        .expect("private launcher endpoint");
+
+    for event in ["SessionEnd", "Stop"] {
+        let mut child =
+            agent::command(home.path(), &["agent", "memory", "capture-stop", "--stdin"])
+                .env("POSTQUAY_SESSION_PID", &pid)
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("run stop hook");
+        let (mut stream, _) = listener.accept().expect("launcher connection");
+        // Trigger an IPC receive failure without waiting for a real hook timeout.
+        stream.write_all(&[b'x'; 256]).expect("oversized reply");
+        drop(stream);
+        write!(
+            child.stdin.take().expect("stdin"),
+            r#"{{"hook_event_name":"{event}"}}"#
+        )
+        .expect("hook event");
+        let output = child.wait_with_output().expect("hook result");
+        assert_eq!(output.status.success(), event != "Stop", "{output:?}");
+        if event == "Stop" {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("memory append"));
+        }
+    }
 }

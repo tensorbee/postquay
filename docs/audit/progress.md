@@ -97,3 +97,7 @@ Cycle 65 resumed the independent audit from `847bd7c`, including S13–S16. [Cyc
 Cycle 66 continued the fixes on `80ce94b`. The full Linux gate, Windows cross-Clippy, operational drill, 57-step walkthrough and browser checks of the HTML guides passed. The [implementer record](cycles/66/implementer.md) covers review responsiveness and retries, deletion-log provenance, device retirement accounting, schema validation and bounded review deletion during purge. Independent clean rounds remain 0 of 2.
 
 Cycle 67 continued the fixes on `8748a2f`. The [implementer record](cycles/67/implementer.md) covers immutable review pass IDs, browser review pagination, review purge inventory, retention and deployment readiness. All Rust targets passed across the initial Linux run and targeted retries. Both HTML guides passed complete desktop and mobile accessibility scans. The independent clean-round count remains 0 of 2.
+
+Cycle 68 found a second hint-stream connection after a membership lapse. All 77 integration targets passed on that candidate. The [implementer record](cycles/68/implementer.md) covers inbox cursor continuity, checkpoint reporting, review delivery, and isolated fixtures.
+
+Cycle 69 repairs the hint-stream race and moves local review Git checks to bounded workers. The full Linux gate, Windows cross-Clippy, operational drill, walkthrough and HTML guide accessibility checks passed. The [implementer record](cycles/69/implementer.md) records the review authorisation and stale-backup purge evidence. Independent clean rounds remain 0 of 2.

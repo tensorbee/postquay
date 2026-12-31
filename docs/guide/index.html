@@ -1073,7 +1073,7 @@ postquay tui tasks</pre>
 <p>Compare the saved work with the checkout status. If HEAD moved, a file reference is missing or the checkout is dirty, verify the relevant check again before using its result. Git supplies the code and its changes. Postquay supplies the brief and saved updates.</p>
 
 <h3>Optional turn checkpoints</h3>
-<p>Save important work immediately. If you opt in to a compatible Stop hook in Claude Code or Codex, a short progress summary staged by the agent can also save when a turn ends normally. Check the last saved update after an interruption. A staged summary waiting for Stop can be lost. See the <a href="operator-reference.html#local-task-memory">operator setup and pause controls</a>.</p>
+<p>Save important work immediately. If you opt in to a compatible Stop hook in Claude Code or Codex, a short progress summary staged by the agent can also save when a turn ends normally. Check the last saved update after an interruption. A staged summary waiting for Stop can be lost. If the hook reports a failed checkpoint, ask your agent to save the update explicitly. See the <a href="operator-reference.html#local-task-memory">operator setup and pause controls</a>.</p>
 <p>If your harness supports a local MCP server, the <a href="operator-reference.html#task-memory-mcp">optional Postquay connection</a> exposes the same task reads and saves through the approved workspace session.</p>
 
 <h3>Tested harnesses on Linux</h3>

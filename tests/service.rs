@@ -110,22 +110,12 @@ fn session_run_stdin(
     run_stdin(home, cwd, &session_args(binding, args), input)
 }
 
+#[path = "support/git.rs"]
+mod fixture_git;
+
 fn git(cwd: &Path, args: &[&str]) {
-    let status = Command::new("git")
+    let status = fixture_git::fixture(cwd)
         .args(args)
-        .current_dir(cwd)
-        // Not the signing key, hooks or repository of whoever runs the tests.
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_TEMPLATE_DIR")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .status()
         .expect("run git");
     assert!(status.success(), "git {args:?} failed");

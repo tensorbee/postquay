@@ -1529,10 +1529,14 @@ impl WorkerRegistry {
         }
     }
 
-    pub fn is_running_sign_in(&self, profile_id: &str, sign_in: u64) -> bool {
+    pub fn running_sign_in(&self, profile_id: &str) -> Option<u64> {
         self.workers
             .get(profile_id)
-            .is_some_and(|handle| handle.sign_in.number == sign_in)
+            .map(|handle| handle.sign_in.number)
+    }
+
+    pub fn is_running_sign_in(&self, profile_id: &str, sign_in: u64) -> bool {
+        self.running_sign_in(profile_id) == Some(sign_in)
     }
 
     #[cfg(test)]
@@ -1559,15 +1563,16 @@ fn run_worker(
     let mut stream: Option<Box<dyn StreamTransport>> = None;
     let mut backoff = ws::StreamBackoff::new(Instant::now());
     let mut last_ping = Instant::now();
-    // A lapsed credential pauses only this profile. No reconnect is attempted
-    // until re-login restarts the worker or sends a fresh `OpenStream`.
+    // Only the daemon can enable a stream for this sign-in. A lapsed
+    // credential then pauses the stream until a replacement worker starts.
+    let mut stream_requested = false;
     let mut paused = false;
     let mut serviced = Instant::now();
 
     loop {
         match receiver.recv_timeout(WORKER_SOCKET_POLL) {
             Ok(job) => {
-                if job.is_overdue() {
+                if !matches!(job.request, WorkerRequest::OpenStream) && job.is_overdue() {
                     // Without an answer the service would take the worker for
                     // broken, and the sign-in with it.
                     let _ = job
@@ -1577,8 +1582,8 @@ fn run_worker(
                 }
                 let WorkerJob { request, reply, .. } = job;
                 if matches!(request, WorkerRequest::OpenStream) {
-                    paused = false;
-                    if stream.is_none() {
+                    if !stream_requested {
+                        stream_requested = true;
                         let now = Instant::now();
                         match try_open_stream(
                             &mut cache,
@@ -1633,7 +1638,7 @@ fn run_worker(
         }
         let now = Instant::now();
         serviced = now;
-        if stream.is_none() && !paused && backoff.ready(now) {
+        if stream_requested && stream.is_none() && !paused && backoff.ready(now) {
             match try_open_stream(
                 &mut cache,
                 &identity,
@@ -6414,6 +6419,15 @@ mod tests {
             connects: AtomicUsize::new(0),
         });
         let (jobs, events, handle) = spawn_stream_worker(client.clone());
+        assert!(
+            matches!(
+                events.recv_timeout(WORKER_SOCKET_POLL * 3),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "hint socket must wait for the daemon's request"
+        );
+        assert_eq!(client.connects.load(Ordering::SeqCst), 0);
+        submit_stream_open(&jobs);
         submit_stream_open(&jobs);
         let auth = events
             .recv_timeout(Duration::from_secs(2))

@@ -1,7 +1,7 @@
 //! Resolve declared review targets in an approved local checkout.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
 const DIFF_LIMIT: u64 = 8 * 1024 * 1024;
 
@@ -63,17 +63,22 @@ impl Target {
             })
     }
 
-    pub fn commits_available(&self, root: &Path) -> bool {
+    pub fn commits_available_before(&self, root: &Path, deadline: Instant) -> bool {
         [&self.base, &self.head].into_iter().all(|commit| {
-            crate::task_checkout::run_git(root, &["cat-file", "-t", commit], 32)
+            crate::task_checkout::run_git_before(root, &["cat-file", "-t", commit], 32, deadline)
                 .is_some_and(|kind| kind == b"commit\n")
         })
     }
 
-    pub fn fingerprint(&self, root: &Path) -> Option<String> {
+    pub fn fingerprint_before(&self, root: &Path, deadline: Instant) -> Option<String> {
         let tree = self.working_tree.as_ref()?;
         let root = root.canonicalize().ok()?;
-        let head = crate::task_checkout::run_git(&root, &["rev-parse", "--verify", "HEAD"], 80)?;
+        let head = crate::task_checkout::run_git_before(
+            &root,
+            &["rev-parse", "--verify", "HEAD"],
+            80,
+            deadline,
+        )?;
         if !std::str::from_utf8(&head)
             .ok()?
             .trim()
@@ -84,7 +89,7 @@ impl Target {
         // The superproject's patch can represent many different submodule
         // edits as the same "-dirty" marker. Committed gitlinks are exact;
         // require uncommitted submodule work to be reviewed in its own checkout.
-        let status = crate::task_checkout::run_git(
+        let status = crate::task_checkout::run_git_before(
             &root,
             &[
                 "status",
@@ -94,6 +99,7 @@ impl Target {
                 "--ignore-submodules=none",
             ],
             DIFF_LIMIT,
+            deadline,
         )?;
         if has_dirty_submodule(&status) {
             return None;
@@ -128,7 +134,7 @@ impl Target {
                 "--",
             ][..],
         ] {
-            let diff = crate::task_checkout::run_git(&root, args, DIFF_LIMIT)?;
+            let diff = crate::task_checkout::run_git_before(&root, args, DIFF_LIMIT, deadline)?;
             include(&diff)?;
         }
         let mut untracked = tree.include_untracked.iter().collect::<Vec<_>>();
@@ -138,7 +144,7 @@ impl Target {
             if !relative_path(name) {
                 return None;
             }
-            let listed = crate::task_checkout::run_git(
+            let listed = crate::task_checkout::run_git_before(
                 &root,
                 &[
                     "--literal-pathspecs",
@@ -150,6 +156,7 @@ impl Target {
                     name,
                 ],
                 513,
+                deadline,
             )?;
             if listed.strip_suffix(&[0]) != Some(name.as_bytes()) {
                 return None;

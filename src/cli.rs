@@ -598,7 +598,10 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 serde_json::json!({"review_id": review_id, "pass": pass}),
             ))
         }
-        Route::AgentMemoryStop => agent_memory_stop(session.as_deref()),
+        Route::AgentMemoryStop => agent_memory_stop(
+            session.as_deref(),
+            inherited.is_some_and(|session| session.unanswered),
+        ),
         Route::AgentSharedMemory { task, after } => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -5854,7 +5857,7 @@ fn auth_server_error(status: u16, body: &Value) -> ErrorBody {
     }
 }
 
-fn agent_memory_stop(session: Option<&str>) -> ExitCode {
+fn agent_memory_stop(session: Option<&str>, launcher_unanswered: bool) -> ExitCode {
     #[derive(serde::Deserialize)]
     struct StopInput {
         hook_event_name: String,
@@ -5875,18 +5878,20 @@ fn agent_memory_stop(session: Option<&str>) -> ExitCode {
         eprintln!("Postquay could not read the Stop event. Use memory append to save progress.");
         return ExitCode::FAILURE;
     };
-    let Some(session) = session.filter(|_| event.hook_event_name == "Stop") else {
+    if event.hook_event_name != "Stop" {
         return ExitCode::SUCCESS;
-    };
-    match service::task_memory("memory_stop", session, serde_json::json!({})) {
-        Ok(value) if value["ok"] == true => ExitCode::SUCCESS,
-        _ => {
-            eprintln!(
-                "Postquay could not save the turn checkpoint. Use memory append to save progress."
-            );
-            ExitCode::FAILURE
-        }
     }
+    if let Some(session) = session {
+        if service::task_memory("memory_stop", session, serde_json::json!({}))
+            .is_ok_and(|value| value["ok"] == true)
+        {
+            return ExitCode::SUCCESS;
+        }
+    } else if !launcher_unanswered {
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("Postquay could not save the turn checkpoint. Use memory append to save progress.");
+    ExitCode::FAILURE
 }
 
 fn stdin_payload() -> Result<serde_json::Value, ErrorBody> {

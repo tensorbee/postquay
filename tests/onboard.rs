@@ -5,6 +5,8 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/git.rs"]
+mod fixture_git;
 mod support;
 #[path = "support/terminal.rs"]
 mod terminal;
@@ -45,7 +47,7 @@ fn inside_disposable_keyring(test: &str) -> bool {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
         path
     };
-    let status = Command::new("dbus-run-session")
+    let output = Command::new("dbus-run-session")
         .arg("--")
         .arg(std::env::current_exe().expect("test binary"))
         .args([test, "--exact", "--nocapture"])
@@ -56,9 +58,18 @@ fn inside_disposable_keyring(test: &str) -> bool {
         .env("XDG_CONFIG_HOME", folder("config"))
         .env("XDG_CACHE_HOME", folder("cache"))
         .env_remove("POSTQUAY_HOME")
-        .status()
+        .output()
         .expect("run dbus-run-session");
-    assert!(status.success(), "the inner test failed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
+        "inner test {test} did not complete: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
     false
 }
 
@@ -1463,17 +1474,29 @@ fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
     let mut different = input;
     different["target"]["working_tree"] = json!({});
     assert!(!send(&different).status.success());
+    let fixture = private_tempdir();
+    let git = fixture.path().join("git");
+    fs::write(
+        &git,
+        "#!/bin/sh\nprintf '%s\\n' looked > \"$PQ_REVIEW_GIT_MARKER\"\nexit 1\n",
+    )
+    .expect("synthetic missing Git object");
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).expect("executable Git");
+    let marker = fixture.path().join("probe");
     let view = reviewer.run(&[
         "run",
+        "sh",
+        "-c",
+        r#"export PATH="$1:$PATH" PQ_REVIEW_GIT_MARKER="$2"
+exec "$3" agent review show --id "$4" --json"#,
+        "review-fixture",
+        fixture.path().to_str().unwrap(),
+        marker.to_str().unwrap(),
         env!("CARGO_BIN_EXE_postquay"),
-        "agent",
-        "review",
-        "show",
-        "--id",
         id,
-        "--json",
     ]);
     let view: Value = serde_json::from_str(&text(&view)).expect("review");
+    assert_eq!(fs::read_to_string(marker).unwrap().trim(), "looked");
     assert_eq!(view["data"]["target_state"], "target_unavailable");
     assert_eq!(view["data"]["target"]["revision"]["head"], "b".repeat(40));
     assert!(view["data"]["verdict"].is_null());
@@ -1524,9 +1547,8 @@ fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
     assert_eq!(blocked["reviews"][0]["review_id"], id);
     assert_eq!(blocked["reviews"][0]["status"], "blocked");
     let git = |folder: &Path, args: &[&str]| {
-        let mut command = Command::new("git");
+        let mut command = fixture_git::fixture(folder);
         command
-            .current_dir(folder)
             .args([
                 "-c",
                 "user.name=Synthetic",
