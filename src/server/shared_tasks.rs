@@ -21,8 +21,8 @@ const RECORD_WIRE_BYTES: usize = 56 * 1024;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
-    source_event_id: String,
-    kind: String,
+    pub(super) source_event_id: String,
+    pub(super) kind: String,
     title: Option<String>,
     text: String,
     source_agent: Option<String>,
@@ -48,11 +48,13 @@ pub struct Query {
     pub session_id: String,
     pub task_id: Option<String>,
     pub after: Option<i64>,
+    #[serde(default)]
+    pub include_conflicts: bool,
 }
 
-struct Actor {
-    agent_id: String,
-    visible_from_seq: i64,
+pub(super) struct Actor {
+    pub(super) agent_id: String,
+    pub(super) visible_from_seq: i64,
     last_seen: String,
     active: bool,
 }
@@ -61,13 +63,13 @@ fn db_error(_: rusqlite::Error) -> AuthError {
     AuthError::Internal
 }
 
-fn uuid(value: &str) -> Result<String, AuthError> {
+pub(super) fn uuid(value: &str) -> Result<String, AuthError> {
     Uuid::parse_str(value)
         .map(|id| id.to_string())
         .map_err(|_| AuthError::InvalidPayload)
 }
 
-fn actor(
+pub(super) fn actor(
     db: &Connection,
     context: &AuthContext,
     channel_id: &str,
@@ -91,14 +93,14 @@ fn actor(
     ).optional().map_err(db_error)?.ok_or(AuthError::NotFound)
 }
 
-fn live(actor: &Actor, now: SystemTime) -> Result<(), AuthError> {
+pub(super) fn live(actor: &Actor, now: SystemTime) -> Result<(), AuthError> {
     if !actor.active {
         return Err(AuthError::SessionClosed);
     }
     sessions::require_heard(now, &actor.last_seen)
 }
 
-fn channel(
+pub(super) fn channel(
     db: &Connection,
     context: &AuthContext,
     channel_id: &str,
@@ -120,56 +122,67 @@ fn valid_reference(value: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | ".."))
 }
 
-fn encode_records(mut records: Vec<Record>) -> Result<Vec<(Record, String)>, AuthError> {
-    if records.is_empty() || records.len() > MAX_RECORDS || records[0].kind != "brief" {
+pub(super) fn encode_record(mut record: Record) -> Result<(Record, String), AuthError> {
+    record.source_event_id = uuid(&record.source_event_id)?;
+    if record.text.trim().is_empty()
+        || record
+            .source_agent
+            .as_ref()
+            .is_some_and(|label| sessions::label_is_invalid(label, 96))
+        || record.commit.as_ref().is_some_and(|commit| {
+            !(commit.len() == 40 || commit.len() == 64)
+                || !commit.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        || record.references.len() > 16
+        || !record.references.iter().all(|path| valid_reference(path))
+    {
+        return Err(AuthError::InvalidPayload);
+    }
+    let length = record.text.len()
+        + record.title.as_ref().map_or(0, String::len)
+        + record.references.iter().map(String::len).sum::<usize>();
+    if length > crate::task_memory::MAX_BYTES {
+        return Err(AuthError::InvalidPayload);
+    }
+    if record.kind == "brief" {
+        if record.title.as_ref().is_none_or(|title| {
+            title.trim().is_empty() || title.len() > 256 || title.chars().any(char::is_control)
+        }) {
+            return Err(AuthError::InvalidPayload);
+        }
+    } else if record.title.is_some()
+        || !matches!(
+            record.kind.as_str(),
+            "decision" | "progress" | "blocker" | "check"
+        )
+    {
+        return Err(AuthError::InvalidPayload);
+    }
+    let body = serde_json::to_string(&record).map_err(|_| AuthError::InvalidPayload)?;
+    if body.len() > RECORD_WIRE_BYTES {
+        return Err(AuthError::InvalidPayload);
+    }
+    Ok((record, body))
+}
+
+fn encode_records(records: Vec<Record>) -> Result<Vec<(Record, String)>, AuthError> {
+    if records.is_empty() || records.len() > MAX_RECORDS {
         return Err(AuthError::InvalidPayload);
     }
     let mut identities = std::collections::HashSet::new();
-    let mut encoded = Vec::with_capacity(records.len());
-    for (index, mut record) in records.drain(..).enumerate() {
-        record.source_event_id = uuid(&record.source_event_id)?;
-        if !identities.insert(record.source_event_id.clone())
-            || record.text.trim().is_empty()
-            || record
-                .source_agent
-                .as_ref()
-                .is_some_and(|label| sessions::label_is_invalid(label, 96))
-            || record.commit.as_ref().is_some_and(|commit| {
-                !(commit.len() == 40 || commit.len() == 64)
-                    || !commit.bytes().all(|b| b.is_ascii_hexdigit())
-            })
-            || record.references.len() > 16
-            || !record.references.iter().all(|path| valid_reference(path))
-        {
-            return Err(AuthError::InvalidPayload);
-        }
-        let length = record.text.len()
-            + record.title.as_ref().map_or(0, String::len)
-            + record.references.iter().map(String::len).sum::<usize>();
-        if length > crate::task_memory::MAX_BYTES {
-            return Err(AuthError::InvalidPayload);
-        }
-        if index == 0 {
-            if record.title.as_ref().is_none_or(|title| {
-                title.trim().is_empty() || title.len() > 256 || title.chars().any(char::is_control)
-            }) {
+    records
+        .into_iter()
+        .enumerate()
+        .map(|(index, record)| {
+            let (record, body) = encode_record(record)?;
+            if (index == 0) != (record.kind == "brief")
+                || !identities.insert(record.source_event_id.clone())
+            {
                 return Err(AuthError::InvalidPayload);
             }
-        } else if record.title.is_some()
-            || !matches!(
-                record.kind.as_str(),
-                "decision" | "progress" | "blocker" | "check"
-            )
-        {
-            return Err(AuthError::InvalidPayload);
-        }
-        let body = serde_json::to_string(&record).map_err(|_| AuthError::InvalidPayload)?;
-        if body.len() > RECORD_WIRE_BYTES {
-            return Err(AuthError::InvalidPayload);
-        }
-        encoded.push((record, body));
-    }
-    Ok(encoded)
+            Ok((record, body))
+        })
+        .collect()
 }
 
 pub fn publish(
@@ -322,10 +335,46 @@ pub fn page(
     {
         return Err(AuthError::NotFound);
     }
+    let brief = if query.include_conflicts {
+        task.as_deref()
+            .map(|task| {
+                tx.query_row(
+                    "SELECT event_order, COALESCE(brief_revision, 1), record_json
+                 FROM shared_task_events
+                 WHERE channel_id = ?1 AND task_id = ?2 AND visibility_seq >= ?3
+                   AND kind = 'brief' AND (brief_applied IS NULL OR brief_applied = 1)
+                 ORDER BY event_order DESC LIMIT 1",
+                    params![channel.channel_id, task, actor.visible_from_seq],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(db_error)
+                .and_then(|row| {
+                    row.map(|(order, revision, body)| {
+                        let record: Value =
+                            serde_json::from_str(&body).map_err(|_| AuthError::Internal)?;
+                        Ok(json!({"order": order, "revision": revision,
+                        "title": record["title"], "goal": record["text"]}))
+                    })
+                    .transpose()
+                })
+            })
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
     let mut stmt = tx.prepare_cached(
-        "SELECT event_order, task_id, generation, record_json, author_json, recorded_at
+        "SELECT event_order, task_id, generation, record_json, author_json, recorded_at, brief_applied, brief_revision
              FROM shared_task_events WHERE channel_id = ?1 AND event_order > ?2 AND visibility_seq >= ?3
-               AND (?4 IS NULL OR task_id = ?4) ORDER BY event_order LIMIT ?5",
+               AND (?4 IS NULL OR task_id = ?4) AND (?5 OR brief_applied IS NULL OR brief_applied = 1)
+             ORDER BY event_order LIMIT ?6",
     ).map_err(db_error)?;
     let mut rows = stmt
         .query(params![
@@ -333,6 +382,7 @@ pub fn page(
             after,
             actor.visible_from_seq,
             task,
+            query.include_conflicts,
             MAX_RECORDS as i64 + 1
         ])
         .map_err(db_error)?;
@@ -350,6 +400,8 @@ pub fn page(
             "record": serde_json::from_str::<Value>(&record).map_err(|_| AuthError::Internal)?,
             "author": serde_json::from_str::<Value>(&author).map_err(|_| AuthError::Internal)?,
             "recorded_at": row.get::<_, String>(5).map_err(db_error)?,
+            "brief_applied": row.get::<_, Option<bool>>(6).map_err(db_error)?,
+            "brief_revision": row.get::<_, Option<i64>>(7).map_err(db_error)?,
         });
         let size = event.to_string().len() + 1;
         if events.len() >= MAX_RECORDS || used + size > FEED_BYTES {
@@ -363,5 +415,12 @@ pub fn page(
         cursor = order;
         used += size;
     }
-    Ok(json!({"version": 1, "events": events, "next_after": cursor, "has_more": more}))
+    let mut page = json!({"version": 1, "events": events, "next_after": cursor, "has_more": more,
+        "generation": channel.generation, "visible_from_seq": actor.visible_from_seq,
+        "confirmed_at": rfc3339_utc(now)});
+    if query.include_conflicts {
+        page["task_id"] = json!(task);
+        page["brief"] = json!(brief);
+    }
+    Ok(page)
 }

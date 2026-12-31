@@ -45,14 +45,14 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     let db = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
     db.busy_timeout(std::time::Duration::from_secs(5))
         .expect("busy timeout");
-    db.execute_batch("DROP TABLE task_publications; DROP TABLE personal_preferences; DROP TABLE removed_task_operations; DROP TABLE task_removals; DROP TABLE task_brief_edits; DROP TABLE task_events; DROP TABLE tasks; PRAGMA user_version = 22;")
+    db.execute_batch("DROP TABLE shared_task_outbox; DROP TABLE shared_task_received; DROP TABLE shared_task_cursors; DROP TABLE task_publications; DROP TABLE personal_preferences; DROP TABLE removed_task_operations; DROP TABLE task_removals; DROP TABLE task_brief_edits; DROP TABLE task_events; DROP TABLE tasks; PRAGMA user_version = 22;")
         .expect("fixture retains the schema 22 project data");
     daemon = agent::start(&home);
     agent::wait_ready(&home);
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 26);
+    assert_eq!(version, 27);
 
     let create = json!({
         "operation_id": Uuid::new_v4().to_string(),
@@ -137,7 +137,7 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     {
         let conn = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
         conn.execute_batch(
-            "DROP TABLE task_publications; DROP TABLE personal_preferences;
+            "DROP TABLE shared_task_outbox; DROP TABLE shared_task_received; DROP TABLE shared_task_cursors; DROP TABLE task_publications; DROP TABLE personal_preferences;
              DROP TABLE removed_task_operations;
              DROP TABLE task_removals;
              ALTER TABLE tasks DROP COLUMN archived;

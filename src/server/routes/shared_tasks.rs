@@ -39,6 +39,35 @@ pub async fn publish(
     }
 }
 
+pub async fn append(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((channel_id, task_id)): Path<(String, String)>,
+    payload: Result<Json<crate::server::shared_task_updates::Update>, JsonRejection>,
+) -> Response {
+    let Ok(Json(input)) = payload else {
+        return AuthError::InvalidPayload.into_response();
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let receiver = match runtime
+        .writer
+        .try_append_shared_task(context, channel_id, task_id, input)
+    {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(result)) if result["outcome"] == "stale_revision" => {
+            (axum::http::StatusCode::CONFLICT, Json(result)).into_response()
+        }
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
 pub async fn page(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,

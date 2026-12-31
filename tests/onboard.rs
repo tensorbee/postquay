@@ -820,10 +820,24 @@ fn two_computers_see_the_same_explicit_shared_task() {
         return;
     }
     unlock_keyring();
-    let (_server, origin) = start_server();
+    let (server, origin) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .expect("server directory")
+        .path()
+        .join("server.toml");
+    server.pin_origin_as(&config, &origin);
+    let proxy = support::proxy::DroppingProxy::start(server.address, 0);
+    let invite = invite_link(&origin, "sam");
+    let proxied_invite = format!(
+        "http://{}/join/{}",
+        proxy.address(),
+        invite.rsplit('/').next().expect("invite code")
+    );
     let owner = Computer::new();
     let peer = Computer::new();
-    text(&owner.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&owner.run(&["connect", &proxied_invite, "--yes"]));
     text(&owner.run(&[
         "here",
         "--channel",
@@ -994,6 +1008,84 @@ fn two_computers_see_the_same_explicit_shared_task() {
     assert!(!remote_on_peer.to_string().contains("outside the share"));
     assert!(!remote_on_peer.to_string().contains("outside task memory"));
 
+    let backup = private_tempdir();
+    let backup_file = backup.path().join("before-update.sqlite");
+    server
+        .open_db()
+        .execute(
+            "VACUUM INTO ?1",
+            [backup_file.to_str().expect("backup path")],
+        )
+        .expect("save older server history");
+
+    let wait = |name: &str, matches: &mut dyn FnMut() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        while !matches() {
+            assert!(std::time::Instant::now() < deadline, "{name}");
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    };
+    let operation = Uuid::new_v4().to_string();
+    proxy.go_offline();
+    let input = json!({
+        "operation_id": operation, "task_id": task, "kind": "progress",
+        "text": "Progress queued on the disconnected device",
+    });
+    let saved = owner.agent(&["memory", "shared-append", "--stdin"], &input.to_string());
+    assert_eq!(saved["operation_id"], operation);
+    let cached = owner.agent(&["memory", "shared", "--task", task], "");
+    assert_eq!(cached["sync_state"], "last_confirmed");
+    assert_eq!(cached["local_updates"][0]["sync_state"], "pending_sync");
+    let still_absent = peer.agent(&["memory", "shared", "--task", task], "");
+    assert!(!still_absent.to_string().contains("disconnected device"));
+    text(&owner.run(&["service", "stop"]));
+    proxy.hold_task_update_response();
+    let mut interrupted = support::agent::start(owner.home.path());
+    support::agent::wait_ready(owner.home.path());
+    let remote_count = || {
+        server
+            .open_db()
+            .query_row(
+                "SELECT count(*) FROM shared_task_events WHERE source_event_id = ?1",
+                [&operation],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("remote committed event")
+    };
+    wait("server did not accept the offline update", &mut || {
+        remote_count() == 1
+    });
+    interrupted
+        .kill()
+        .expect("kill the client waiting for the held response");
+    interrupted.wait().expect("reap the interrupted client");
+    let while_origin_is_offline = peer.agent(&["memory", "shared", "--task", task], "");
+    assert!(
+        while_origin_is_offline
+            .to_string()
+            .contains("disconnected device")
+    );
+    let _resumed = support::agent::start(owner.home.path());
+    support::agent::wait_ready(owner.home.path());
+    let queued_state = || {
+        support::server::open_db(owner.home.path().join("journal.sqlite"))
+            .query_row(
+                "SELECT state FROM shared_task_outbox WHERE operation_id = ?1",
+                [&operation],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("outbox state")
+    };
+    wait(
+        "response replay did not settle the original update",
+        &mut || queued_state() == "synced",
+    );
+    assert_eq!(remote_count(), 1);
+    assert_eq!(
+        owner.agent(&["memory", "shared-append", "--stdin"], &input.to_string()),
+        saved
+    );
+
     let other = private_tempdir();
     text(&peer.run_in(
         other.path(),
@@ -1023,4 +1115,85 @@ fn two_computers_see_the_same_explicit_shared_task() {
         "",
     );
     assert_eq!(error_code(&refused), "unsupported");
+
+    let last_confirmed = owner.agent(&["memory", "shared", "--task", task], "");
+    assert!(last_confirmed.to_string().contains("disconnected device"));
+    proxy.go_offline();
+    let held_id = Uuid::new_v4().to_string();
+    let later = json!({
+        "operation_id": held_id, "task_id": task, "kind": "progress",
+        "text": "Update awaiting a matching server history",
+    });
+    owner.agent(&["memory", "shared-append", "--stdin"], &later.to_string());
+    text(&owner.run(&["service", "stop"]));
+    let previous_address = server.address;
+    let database = server.database();
+    let (status, stderr, directory) = server.stop_keep_directory();
+    assert!(status.is_some_and(|status| status.success()), "{stderr}");
+    std::fs::copy(&backup_file, database).expect("restore the older server snapshot");
+    let restored = TestServer::start(&directory.path().join("server.toml"), directory);
+    assert_eq!(restored.address, previous_address);
+    proxy.clear_requests();
+    proxy.go_online();
+    let _after_restore = support::agent::start(owner.home.path());
+    support::agent::wait_ready(owner.home.path());
+    // The older snapshot predates the refresh credential issued at the last
+    // restart. Re-authorise this same device and profile before checking replay.
+    wait(
+        "restored server did not ask for re-authorisation",
+        &mut || profiles(&owner)[0]["observed_state"] == "reauth_required",
+    );
+    let before = profiles(&owner);
+    let invite = invite_link(&origin, "sam");
+    let proxied_invite = format!(
+        "http://{}/join/{}",
+        proxy.address(),
+        invite.rsplit('/').next().expect("invite code")
+    );
+    text(&owner.run(&["connect", &proxied_invite, "--yes"]));
+    let after = profiles(&owner);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["profile_id"], before[0]["profile_id"]);
+    let held_state = || {
+        support::server::open_db(owner.home.path().join("journal.sqlite"))
+            .query_row(
+                "SELECT state, COALESCE(reason, '')
+                 FROM shared_task_outbox WHERE operation_id = ?1",
+                [&held_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .expect("held operation")
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !matches!(held_state().0.as_str(), "held" | "synced") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "restore state: {:?}; profiles: {:?}; requests: {:?}",
+            held_state(),
+            profiles(&owner)
+                .iter()
+                .map(|p| (&p["observed_state"], &p["last_error"]))
+                .collect::<Vec<_>>(),
+            proxy
+                .requests()
+                .iter()
+                .rev()
+                .take(15)
+                .map(|request| request.split('?').next().unwrap_or_default())
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    assert_eq!(held_state(), ("held".into(), "server_regression".into()));
+    assert_eq!(
+        restored
+            .open_db()
+            .query_row(
+                "SELECT count(*) FROM shared_task_events WHERE source_event_id = ?1",
+                [&held_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("restored server history"),
+        0
+    );
 }

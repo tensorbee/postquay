@@ -35,6 +35,8 @@ enum Drop {
     TransitionThenReceipt = 7,
     /// Drop the next `GET /v1/operations/{id}` response.
     Receipt = 8,
+    Offline = 9,
+    HoldTaskUpdate = 10,
 }
 
 /// A loopback proxy in front of a real server.
@@ -152,6 +154,19 @@ impl DroppingProxy {
         self.upload_bytes.load(Ordering::SeqCst)
     }
 
+    pub fn go_offline(&self) {
+        self.mode.store(Drop::Offline as u8, Ordering::SeqCst);
+    }
+
+    pub fn go_online(&self) {
+        self.mode.store(Drop::None as u8, Ordering::SeqCst);
+    }
+
+    pub fn hold_task_update_response(&self) {
+        self.mode
+            .store(Drop::HoldTaskUpdate as u8, Ordering::SeqCst);
+    }
+
     pub fn clear_requests(&self) {
         self.requests
             .lock()
@@ -185,6 +200,16 @@ fn relay(
     let is_upload = is_upload_patch(&request);
     let is_receipt = is_operation_get(&request);
     let drop = mode.load(Ordering::SeqCst);
+    if drop == Drop::Offline as u8 {
+        let _ = client.shutdown(Shutdown::Both);
+        return Ok(());
+    }
+    let hold_task = drop == Drop::HoldTaskUpdate as u8
+        && request_line(&request).is_some_and(|line| {
+            line.starts_with("POST ")
+                && line.contains("/task-memory/")
+                && line.contains("/updates HTTP/")
+        });
     if is_receipt && drop == Drop::Receipt as u8 {
         mode.store(Drop::None as u8, Ordering::SeqCst);
         let _ = client.shutdown(Shutdown::Both);
@@ -247,7 +272,7 @@ fn relay(
         let _ = client.shutdown(Shutdown::Both);
         return Ok(());
     }
-    if is_publish && drop == Drop::HoldPublish as u8 {
+    if hold_task || is_publish && drop == Drop::HoldPublish as u8 {
         // The server committed. Keep the client waiting so the test can kill
         // the daemon mid-send; the detached thread never blocks process exit.
         mode.store(Drop::None as u8, Ordering::SeqCst);

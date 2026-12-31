@@ -950,7 +950,7 @@ fn account_leave_adds_no_server_migration() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 32, "a new server migration must update this check");
+    assert_eq!(version, 33, "a new server migration must update this check");
     let tables: i64 = connection
         .query_row(
             "SELECT count(*) FROM sqlite_master

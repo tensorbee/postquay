@@ -50,7 +50,7 @@ pub async fn session(
             "kind": context.org.kind.as_str(),
         },
         "expires_at": context.expires_at,
-        "capabilities": [crate::server::shared_tasks::CAPABILITY],
+        "capabilities": [crate::server::shared_tasks::CAPABILITY, "task_memory_updates_v1"],
     }))
     .into_response()
 }

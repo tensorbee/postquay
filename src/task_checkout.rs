@@ -78,6 +78,24 @@ pub fn observe(root: &Path) -> Value {
     json!({"state": state, "head": head, "dirty": dirty})
 }
 
+pub fn annotate_shared(root: &Path, data: &mut Value) {
+    let checkout = observe(root);
+    let commit = data["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter_map(|event| event["record"]["commit"].as_str())
+        .find(|commit| crate::task_memory::valid_commit(commit))
+        .map(str::to_owned);
+    if let Some(commit) = commit {
+        let reference = format!("{commit}^{{commit}}");
+        let available = git(root, &["cat-file", "-e", &reference]).is_some();
+        data["saved_checkout"] = json!({"commit": commit, "available": available});
+    }
+    data["checkout"] = checkout;
+}
+
 pub fn annotate(root: &Path, binding: Option<&str>, data: &mut Value) {
     let checkout = observe(root);
     let canonical = root.canonicalize().ok();

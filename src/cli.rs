@@ -548,13 +548,25 @@ pub fn run(args: Vec<String>) -> ExitCode {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
             };
-            service_result(service::task_memory(
+            let result = service::task_memory(
                 "memory_shared",
                 session,
                 serde_json::json!({
                     "task_id": task, "after": after,
                 }),
-            ))
+            )
+            .map(|mut envelope| {
+                if envelope["ok"] == true
+                    && let Some(root) = envelope
+                        .pointer("/context/root")
+                        .and_then(serde_json::Value::as_str)
+                {
+                    let root = std::path::PathBuf::from(root);
+                    crate::task_checkout::annotate_shared(&root, &mut envelope["data"]);
+                }
+                envelope
+            });
+            service_result(result)
         }
         Route::AgentMemoryCaptureStatus => {
             let Some(session) = session.as_deref() else {
@@ -3588,6 +3600,9 @@ fn route_agent(args: &[String]) -> Route {
                 }
                 _ => Route::Failure(ErrorBody::unsupported()),
             }
+        }
+        "memory" if exact(args, &["memory", "shared-append", "--stdin", "--json"]) => {
+            Route::AgentMemoryWrite("memory_shared_append")
         }
         "memory" if exact(args, &["memory", "stage", "--stdin", "--json"]) => {
             Route::AgentMemoryWrite("memory_stage")
@@ -6723,6 +6738,7 @@ All commands:
   postquay agent memory edit-brief --stdin --json
   postquay agent memory stage --stdin --json
   postquay agent memory shared [--task ID] [--after ORDER] --json
+  postquay agent memory shared-append --stdin --json
   postquay agent memory capture-status --json
   postquay agent memory capture-stop --stdin
                                 Read a caller-scoped operation receipt; a

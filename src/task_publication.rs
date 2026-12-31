@@ -296,3 +296,56 @@ pub fn hold(db: &Connection, operation: &str, reason: &str) -> Result<(), ErrorB
     .map_err(journal_error)?;
     Ok(())
 }
+
+pub struct PendingShare {
+    pub task: String,
+    pub operation: String,
+    pub destination: String,
+    pub profile: String,
+    pub remote: String,
+    pub generation: i64,
+    pub body: Value,
+}
+
+pub fn pending(db: &Connection, now: i64) -> Result<Vec<PendingShare>, ErrorBody> {
+    let mut stmt = db
+        .prepare(
+            "SELECT task_id, operation_id, destination_binding_id, profile_id, remote_channel_id,
+                generation, payload_json
+         FROM task_publications WHERE state = 'pending' AND retry_after <= ?1
+         ORDER BY created_at, operation_id LIMIT 16",
+        )
+        .map_err(journal_error)?;
+    let rows = stmt
+        .query_map([now], |row| {
+            let body: String = row.get(6)?;
+            let body = serde_json::from_str(&body).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            Ok(PendingShare {
+                task: row.get(0)?,
+                operation: row.get(1)?,
+                destination: row.get(2)?,
+                profile: row.get(3)?,
+                remote: row.get(4)?,
+                generation: row.get(5)?,
+                body,
+            })
+        })
+        .map_err(journal_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(journal_error)?;
+    Ok(rows)
+}
+
+pub fn delay(db: &Connection, operation: &str) {
+    let now = crate::server::sessions::epoch_seconds(std::time::SystemTime::now());
+    let _ = db.execute(
+        "UPDATE task_publications SET retry_after = ?2 WHERE operation_id = ?1 AND state = 'pending'",
+        params![operation, now.saturating_add(3)],
+    );
+}

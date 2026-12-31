@@ -50,6 +50,7 @@ mod self_update;
 mod server;
 mod service;
 mod session;
+mod shared_task_local;
 mod skills;
 mod snapshot;
 mod spool;

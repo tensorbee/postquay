@@ -1805,3 +1805,198 @@ fn shared_tasks_respect_distinct_sessions_and_from_join_history() {
     assert!(ordinary.contains("deploy"));
     assert!(!ordinary.contains("Synthetic shared task"));
 }
+
+#[test]
+fn shared_updates_keep_conflicting_briefs_and_reject_a_replaced_anchor() {
+    let server = start();
+    let owner = access(&exchange(&server, "subject-a", "author-device"));
+    add_member(&server, &owner, "subject-b");
+    let peer = access(&exchange(&server, "subject-b", "peer-device"));
+    let (status, channel) = post(
+        server.address,
+        "/v1/channels",
+        &json!({"name": "task-edits", "agent": "builder", "visibility": "team_open", "history_policy": "from_join"}),
+        Some(&owner),
+    );
+    assert_eq!(status, 201, "{channel}");
+    let channel_id = channel["channel_id"].as_str().expect("channel");
+    let owner_session = create_session(
+        &server,
+        &owner,
+        channel_id,
+        channel["agent_id"].as_str().expect("agent"),
+    );
+    let (status, joined) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/join"),
+        &json!({"agent_name": "peer"}),
+        Some(&peer),
+    );
+    assert_eq!(status, 201, "{joined}");
+    let peer_session = create_session(
+        &server,
+        &peer,
+        channel_id,
+        joined["agent_id"].as_str().expect("peer agent"),
+    );
+    let endpoint = format!("/v1/channels/{channel_id}/task-memory");
+    let task = uuid::Uuid::new_v4().to_string();
+    let original = uuid::Uuid::new_v4().to_string();
+    let (status, share) = post(
+        server.address,
+        &endpoint,
+        &json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(), "session_id": owner_session["session_id"],
+            "generation": 1, "task_id": task,
+            "records": [{"source_event_id": original, "kind": "brief", "title": "Initial brief", "text": "Synthetic goal"}],
+        }),
+        Some(&owner),
+    );
+    assert_eq!(status, 200, "{share}");
+    let anchor = json!({"order": share["last_order"], "event_id": original});
+    let append = format!("{endpoint}/{task}/updates");
+    let make = |session: &Value,
+                kind: &str,
+                title: Option<&str>,
+                text: &str,
+                expected: Option<i64>| {
+        json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(), "session_id": session["session_id"],
+            "generation": 1, "expected_brief_revision": expected, "anchor": anchor,
+            "record": {"source_event_id": uuid::Uuid::new_v4().to_string(), "kind": kind, "title": title, "text": text},
+        })
+    };
+    let primary = make(&owner_session, "progress", None, "Owner progress", None);
+    let secondary = make(&peer_session, "progress", None, "Peer progress", None);
+    let progress = std::thread::scope(|threads| {
+        let first = threads.spawn(|| post(server.address, &append, &primary, Some(&owner)));
+        let second = threads.spawn(|| post(server.address, &append, &secondary, Some(&peer)));
+        [
+            first.join().expect("first append"),
+            second.join().expect("second append"),
+        ]
+    });
+    for (status, receipt) in &progress {
+        assert_eq!(*status, 200, "{receipt}");
+        assert_eq!(receipt["outcome"], "committed");
+    }
+    assert_ne!(progress[0].1["order"], progress[1].1["order"]);
+    let first = make(
+        &owner_session,
+        "brief",
+        Some("Accepted brief"),
+        "One edit",
+        Some(1),
+    );
+    let stale = make(
+        &peer_session,
+        "brief",
+        Some("Competing brief"),
+        "Other edit",
+        Some(1),
+    );
+    let (status, accepted) = post(server.address, &append, &first, Some(&owner));
+    assert_eq!(status, 200, "{accepted}");
+    assert_eq!(accepted["brief_revision"], 2);
+    let (status, conflict) = post(server.address, &append, &stale, Some(&peer));
+    assert_eq!(status, 409, "{conflict}");
+    assert_eq!(conflict["outcome"], "stale_revision");
+    assert_eq!(conflict["brief_revision"], 2);
+    assert_eq!(
+        post(server.address, &append, &stale, Some(&peer)),
+        (409, conflict)
+    );
+    let mut replaced_anchor = make(&peer_session, "progress", None, "Quarantined replay", None);
+    replaced_anchor["anchor"]["event_id"] = json!(uuid::Uuid::new_v4().to_string());
+    let (status, error) = post(server.address, &append, &replaced_anchor, Some(&peer));
+    assert_eq!(status, 409, "{error}");
+    assert_eq!(error["error"]["code"], "server_regression");
+    let session = peer_session["session_id"].as_str().expect("peer session");
+    let path = format!("{endpoint}?session_id={session}&task_id={task}");
+    let (status, old) = get(server.address, &path, Some(&peer));
+    assert_eq!(status, 200, "{old}");
+    assert!(!old.to_string().contains("Competing brief"));
+    let (status, current) = get(
+        server.address,
+        &format!("{path}&include_conflicts=true"),
+        Some(&peer),
+    );
+    assert_eq!(status, 200, "{current}");
+    let events = current["events"].as_array().expect("feed");
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[4]["record"]["title"], "Competing brief");
+    assert_eq!(events[4]["brief_applied"], false);
+    assert_eq!(current["brief"]["title"], "Accepted brief");
+    assert_eq!(current["brief"]["revision"], 2);
+    let reconciled = make(
+        &peer_session,
+        "brief",
+        Some("Reconciled brief"),
+        "An explicit follow-up edit",
+        Some(2),
+    );
+    let (status, receipt) = post(server.address, &append, &reconciled, Some(&peer));
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["brief_revision"], 3);
+    let (status, current) = get(
+        server.address,
+        &format!("{path}&include_conflicts=true"),
+        Some(&peer),
+    );
+    assert_eq!(status, 200, "{current}");
+    assert_eq!(current["brief"]["title"], "Reconciled brief");
+    assert_eq!(current["events"][4]["record"]["title"], "Competing brief");
+
+    let queued = make(
+        &peer_session,
+        "progress",
+        None,
+        "Never silently replay",
+        None,
+    );
+    {
+        let db = server.open_db();
+        db.execute(
+            "UPDATE channel_lifecycle SET phase = 'archived' WHERE channel_id = ?1",
+            [channel_id],
+        )
+        .expect("fixture enters archive");
+    }
+    let (_, refusal) = post(server.address, &append, &queued, Some(&peer));
+    assert_eq!(refusal["error"]["code"], "channel_not_open");
+    {
+        let db = server.open_db();
+        db.execute(
+            "UPDATE channel_lifecycle SET phase = 'open' WHERE channel_id = ?1",
+            [channel_id],
+        )
+        .expect("fixture reopens channel");
+        db.execute(
+            "UPDATE channels SET generation = generation + 1 WHERE channel_id = ?1",
+            [channel_id],
+        )
+        .expect("fixture advances generation");
+    }
+    let (_, refusal) = post(server.address, &append, &queued, Some(&peer));
+    assert_eq!(refusal["error"]["code"], "stale_generation");
+    let peer_agent = joined["agent_id"].as_str().expect("peer agent");
+    let db = server.open_db();
+    db.execute(
+        "UPDATE channel_memberships SET state = 'revoked' WHERE channel_id = ?1 AND agent_id = ?2",
+        [channel_id, peer_agent],
+    )
+    .expect("fixture revokes the peer");
+    let mut queued = queued;
+    queued["generation"] = json!(2);
+    let (status, _) = post(server.address, &append, &queued, Some(&peer));
+    assert_eq!(status, 404);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM shared_task_events WHERE task_id = ?1",
+            [&task],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("only authorised events"),
+        6
+    );
+}

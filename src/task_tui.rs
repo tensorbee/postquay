@@ -12,6 +12,9 @@ enum View {
     Tasks,
     Task,
     Share(crate::task_share_tui::SharePanel),
+    Sync {
+        tasks: Vec<Value>,
+    },
     Preferences(crate::preferences_tui::Preferences),
     Remove {
         preview: Value,
@@ -159,6 +162,7 @@ impl Panel {
                 KeyCode::Enter => self.open_selected(),
                 KeyCode::Char('r') => self.refresh(),
                 KeyCode::Char('p') => self.open_preferences(),
+                KeyCode::Char('h') => self.open_sync(),
                 KeyCode::PageDown if self.next_after.is_some() => {
                     self.after = self.next_after.clone();
                     self.refresh();
@@ -194,6 +198,16 @@ impl Panel {
                 }
                 KeyCode::Char('d') if self.detail["archived"] == true => self.preview_removal(),
                 KeyCode::Char('p') => self.open_preferences(),
+                KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+                KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
+                _ => {}
+            },
+            View::Sync { .. } => match key.code {
+                KeyCode::Char('r') => self.open_sync(),
+                KeyCode::Esc => {
+                    self.view = View::Tasks;
+                    self.refresh();
+                }
                 KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
                 KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
                 _ => {}
@@ -284,6 +298,15 @@ impl Panel {
             },
         }
         true
+    }
+
+    fn open_sync(&mut self) {
+        if let Some(status) = self.request("task_operator_shared_status", json!({})) {
+            self.view = View::Sync {
+                tasks: status["tasks"].as_array().cloned().unwrap_or_default(),
+            };
+            self.scroll = 0;
+        }
     }
 
     fn open_preferences(&mut self) {
@@ -377,7 +400,7 @@ impl Panel {
                 (
                     body,
                     "↑/↓ Choose  Enter Resume  n New  p Preferences
-PgUp/PgDn Pages  r Refresh  Esc Exit",
+h Shared status  PgUp/PgDn Pages  r Refresh  Esc Exit",
                     0,
                 )
             }
@@ -458,6 +481,50 @@ PgUp/PgDn Pages  r Refresh  Esc Exit",
                     "↑/↓ Scroll  a Archive  p Preferences  Esc Tasks"
                 };
                 (lines.join("\n"), controls, self.scroll)
+            }
+            View::Sync { tasks } => {
+                let mut lines = vec!["Shared task status".to_owned(), String::new()];
+                if tasks.is_empty() {
+                    lines.push("No shared tasks read in this workspace yet.".to_owned());
+                    lines.push("Use memory shared in an approved agent session.".to_owned());
+                }
+                for task in tasks {
+                    let title = text(task, "title");
+                    lines.push(if title.is_empty() {
+                        "Brief unavailable".to_owned()
+                    } else {
+                        title
+                    });
+                    lines.push(format!("Task ID {}", text(task, "task_id")));
+                    lines.push(format!(
+                        "Last confirmed {}",
+                        text(task, "last_confirmed_at")
+                    ));
+                    let pending = task["pending"].as_u64().unwrap_or_default();
+                    if pending > 0 {
+                        lines.push(format!("Saved here · {pending} pending sync"));
+                    } else if task["held"].is_null() {
+                        lines.push("Synced as of the last confirmed read".to_owned());
+                    }
+                    if let Some(code) = task["held"].as_str() {
+                        let reason = match code {
+                            "stale_revision" => "A competing brief needs review.",
+                            "stale_generation" => "The channel generation changed.",
+                            "archived" | "channel_not_open" => "The channel is archived or closed.",
+                            "membership_revoked" | "grant_revoked" => "Sharing access was removed.",
+                            "server_regression" => "The server has an older task history.",
+                            "channel_purged" => "The remote channel was removed.",
+                            _ => "This device could not send the update.",
+                        };
+                        lines.push(format!("Held · {reason}"));
+                    }
+                    lines.push(String::new());
+                }
+                (
+                    lines.join("\n"),
+                    "↑/↓ Scroll  r Refresh  Esc Tasks",
+                    self.scroll,
+                )
             }
             View::Share(panel) => panel.body(rows[1].height.saturating_sub(2)),
             View::Preferences(panel) => {

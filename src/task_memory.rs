@@ -63,11 +63,11 @@ struct Write<'a> {
     references: &'a [String],
 }
 
-fn valid_commit(value: &str) -> bool {
+pub(crate) fn valid_commit(value: &str) -> bool {
     (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn valid_reference(value: &str) -> bool {
+pub(crate) fn valid_reference(value: &str) -> bool {
     value.len() <= 1024
         && !value.contains(['\\', ':'])
         && !value.chars().any(char::is_control)

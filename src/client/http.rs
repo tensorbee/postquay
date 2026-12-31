@@ -398,7 +398,23 @@ pub fn server_error_code(body: &Value) -> Option<&str> {
 /// Remote channel and credential operations used by the daemon. The trait keeps
 /// the daemon's journal, isolation and reconciliation paths testable in-process
 /// without a network; the production implementation is blocking `ureq`.
+pub struct TaskFeedQuery<'a> {
+    pub task_id: Option<&'a str>,
+    pub after: i64,
+    pub include_conflicts: bool,
+}
+
 pub trait RemoteApi: Send + Sync {
+    fn update_shared_task(
+        &self,
+        _origin: &str,
+        _token: &str,
+        _channel: &str,
+        _task: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn task_memory_capabilities(
         &self,
         _origin: &str,
@@ -421,8 +437,7 @@ pub trait RemoteApi: Send + Sync {
         _token: &str,
         _channel: &str,
         _session: &str,
-        _task: Option<&str>,
-        _after: i64,
+        _query: TaskFeedQuery<'_>,
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
@@ -1110,6 +1125,20 @@ fn bearer_delete(url: &str, access_token: &str) -> Result<HttpResponse, ClientEr
 pub struct UreqRemoteApi;
 
 impl RemoteApi for UreqRemoteApi {
+    fn update_shared_task(
+        &self,
+        origin: &str,
+        token: &str,
+        channel: &str,
+        task: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel}/task-memory/{task}/updates"),
+            token,
+            body,
+        )
+    }
     fn task_memory_capabilities(
         &self,
         origin: &str,
@@ -1138,17 +1167,25 @@ impl RemoteApi for UreqRemoteApi {
         token: &str,
         channel: &str,
         session: &str,
-        task: Option<&str>,
-        after: i64,
+        query: TaskFeedQuery<'_>,
     ) -> Result<HttpResponse, ClientError> {
+        let after = query.after;
         let mut url = format!(
             "{origin}/v1/channels/{channel}/task-memory?session_id={session}&after={after}"
         );
-        if let Some(task) = task {
+        if let Some(task) = query.task_id {
             url.push_str("&task_id=");
             url.push_str(task);
         }
-        bearer_get_with_limit(&url, token, MAX_RESPONSE_BYTES)
+        if query.include_conflicts {
+            url.push_str("&include_conflicts=true");
+        }
+        let limit = if query.include_conflicts {
+            128 * 1024
+        } else {
+            MAX_RESPONSE_BYTES
+        };
+        bearer_get_with_limit(&url, token, limit)
     }
 
     fn refresh(&self, origin: &str, refresh_secret: &str) -> Result<HttpResponse, ClientError> {

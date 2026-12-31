@@ -492,6 +492,7 @@ pub struct AttachmentRef {
 
 pub enum TaskMemoryAction {
     Publish(Value),
+    Update { task_id: String, body: Value },
     Read { task_id: Option<String>, after: i64 },
 }
 
@@ -499,6 +500,7 @@ impl std::fmt::Debug for TaskMemoryAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Publish(_) => "Publish",
+            Self::Update { .. } => "Update",
             Self::Read { .. } => "Read",
         })
     }
@@ -2157,6 +2159,9 @@ fn run_job(
                 {
                     return Err(WorkerFailure::Remote("unsupported".into()));
                 }
+                let updates_supported = capabilities["capabilities"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item == "task_memory_updates_v1"));
                 let session_id = ensure_session(
                     cache,
                     sessions,
@@ -2178,6 +2183,34 @@ fn run_job(
                             remote.publish_shared_task(&identity.origin, token, &channel_id, &body)
                         })
                     }
+                    TaskMemoryAction::Update { task_id, mut body } => {
+                        if !updates_supported {
+                            return Err(WorkerFailure::Remote("unsupported".into()));
+                        }
+                        if uuid::Uuid::parse_str(&task_id).is_err() {
+                            return Err(WorkerFailure::InvalidResponse);
+                        }
+                        body["session_id"] = serde_json::json!(session_id);
+                        let response = call_with_token(cache, identity, store, remote, |token| {
+                            remote.update_shared_task(
+                                &identity.origin,
+                                token,
+                                &channel_id,
+                                &task_id,
+                                &body,
+                            )
+                        })?;
+                        if (200..300).contains(&response.status)
+                            || (response.status == 409
+                                && response.body["outcome"] == "stale_revision")
+                        {
+                            Ok(response.body)
+                        } else if crate::client::http::from_a_proxy(response.status) {
+                            Err(WorkerFailure::Unavailable)
+                        } else {
+                            Err(remote_failure(&response))
+                        }
+                    }
                     TaskMemoryAction::Read { task_id, after } => {
                         if task_id
                             .as_ref()
@@ -2191,8 +2224,11 @@ fn run_job(
                                 token,
                                 &channel_id,
                                 &session_id,
-                                task_id.as_deref(),
-                                after,
+                                crate::client::http::TaskFeedQuery {
+                                    task_id: task_id.as_deref(),
+                                    after,
+                                    include_conflicts: updates_supported,
+                                },
                             )
                         })
                     }
