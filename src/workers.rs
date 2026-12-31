@@ -511,6 +511,7 @@ pub enum TaskMemoryAction {
     Read {
         task_id: Option<String>,
         after: i64,
+        anchor: Option<(i64, String)>,
     },
 }
 
@@ -2372,13 +2373,22 @@ fn run_job(
                             )
                         })
                     }
-                    TaskMemoryAction::Read { task_id, after } => {
+                    TaskMemoryAction::Read {
+                        task_id,
+                        after,
+                        anchor,
+                    } => {
                         if task_id
                             .as_ref()
                             .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
                         {
                             return Err(WorkerFailure::InvalidResponse);
                         }
+                        let anchor = anchor.as_ref().filter(|_| {
+                            capabilities["capabilities"].as_array().is_some_and(|entries| {
+                                entries.iter().any(|entry| entry == crate::server::shared_tasks::CACHE_ANCHOR_CAPABILITY)
+                            })
+                        }).map(|(order, id)| (*order, id.as_str()));
                         remote_body(cache, identity, store, remote, |token| {
                             remote.fetch_shared_tasks(
                                 &identity.origin,
@@ -2389,6 +2399,7 @@ fn run_job(
                                     task_id: task_id.as_deref(),
                                     after,
                                     include_conflicts: updates_supported,
+                                    anchor,
                                 },
                             )
                         })

@@ -14,6 +14,7 @@ use std::time::SystemTime;
 use uuid::Uuid;
 
 pub const CAPABILITY: &str = "task_memory_v1";
+pub const CACHE_ANCHOR_CAPABILITY: &str = "task_memory_cache_anchor_v1";
 const MAX_RECORDS: usize = 16;
 const FEED_BYTES: usize = 60 * 1024;
 const RECORD_WIRE_BYTES: usize = 56 * 1024;
@@ -46,6 +47,8 @@ pub struct Publish {
 #[serde(deny_unknown_fields)]
 pub struct Query {
     pub session_id: String,
+    pub anchor_order: Option<i64>,
+    pub anchor_event_id: Option<String>,
     pub task_id: Option<String>,
     pub after: Option<i64>,
     #[serde(default)]
@@ -361,6 +364,26 @@ pub fn page(
         .flatten();
     if task.is_some() && visible_head.is_none() {
         return Err(AuthError::NotFound);
+    }
+    match (
+        query.anchor_order,
+        query.anchor_event_id.as_deref(),
+        task.as_deref(),
+    ) {
+        (None, None, _) => {}
+        (Some(order), Some(id), Some(task)) if order > 0 && query.include_conflicts => {
+            let id = uuid(id)?;
+            let same: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM shared_task_events
+                 WHERE channel_id = ?1 AND task_id = ?2 AND event_order = ?3 AND source_event_id = ?4
+                  AND visibility_seq >= ?5 AND record_json <> '{}')",
+                params![channel.channel_id, task, order, id, actor.visible_from_seq], |row| row.get(0),
+            ).map_err(db_error)?;
+            if !same {
+                return Err(AuthError::ServerRegression);
+            }
+        }
+        _ => return Err(AuthError::InvalidPayload),
     }
     let brief = if query.include_conflicts {
         task.as_deref()

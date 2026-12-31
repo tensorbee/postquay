@@ -477,20 +477,29 @@ pub(crate) fn hold_membership(
     channel: &str,
     agent: Option<&str>,
 ) -> Result<(), ErrorBody> {
+    hold_channel_work(tx, channel, agent, "membership_revoked")
+}
+
+pub(crate) fn hold_channel_work(
+    tx: &rusqlite::Transaction<'_>,
+    channel: &str,
+    agent: Option<&str>,
+    reason: &str,
+) -> Result<(), ErrorBody> {
     tx.execute(
-        "UPDATE task_publications SET state = 'held', reason = 'membership_revoked'
+        "UPDATE task_publications SET state = 'held', reason = ?3
          WHERE state = 'pending' AND destination_binding_id IN (
            SELECT binding_id FROM bindings WHERE channel_id = ?1
              AND (?2 IS NULL OR agent_id = ?2)
          )",
-        params![channel, agent],
+        params![channel, agent, reason],
     )
     .map_err(journal_error)?;
     tx.execute(
-        "UPDATE shared_task_outbox SET state = 'held', reason = 'membership_revoked'
+        "UPDATE shared_task_outbox SET state = 'held', reason = ?3
          WHERE channel_id = ?1 AND (?2 IS NULL OR agent_id = ?2)
            AND state IN ('pending', 'uncertain')",
-        params![channel, agent],
+        params![channel, agent, reason],
     )
     .map_err(journal_error)?;
     Ok(())
@@ -558,6 +567,26 @@ pub fn own_updates(
         }))
     }).map_err(journal_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(journal_error)?;
     Ok(updates)
+}
+
+pub fn read_anchor(
+    db: &Connection,
+    binding: &bindings::Context,
+    task: &str,
+) -> Result<Option<(i64, String)>, ErrorBody> {
+    db.query_row(
+        "SELECT last_order, last_event_id FROM shared_task_cursors
+         WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3 AND observed_generation = ?4",
+        params![
+            binding.channel_id,
+            binding.agent_id,
+            task,
+            binding.generation
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(journal_error)
 }
 
 pub fn forget_inaccessible(

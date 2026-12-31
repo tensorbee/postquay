@@ -1034,9 +1034,39 @@ fn two_computers_see_the_same_explicit_shared_task() {
     );
     assert_eq!(confirm(&choice, &initial)["error"]["code"], "stale_preview");
     let current = preview(&choice);
-    let committed = confirm(&choice, &current);
+    let mut committed = confirm(&choice, &current);
     assert_eq!(committed["ok"], true, "{committed}");
     assert_eq!(committed["data"]["task_id"], task);
+    if committed["data"]["sync_state"] == "pending_sync" {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let state: String = support::server::open_db(owner.home.path().join("journal.sqlite"))
+                .query_row(
+                    "SELECT state FROM task_publications WHERE task_id = ?1",
+                    [task],
+                    |row| row.get(0),
+                )
+                .expect("queued share");
+            if state == "synced" {
+                break;
+            }
+            assert_eq!(state, "pending");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queued share did not sync"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        committed = confirm(&choice, &current);
+        assert_eq!(committed["ok"], true, "{committed}");
+    }
+    local_agent(
+        &["memory", "edit-brief", "--stdin"],
+        json!({
+            "operation_id": Uuid::new_v4().to_string(), "task_id": task, "expected_revision": 2,
+            "title": "New private brief", "goal": "This update stays on this device",
+        }),
+    );
     assert_eq!(confirm(&choice, &current)["data"], committed["data"]);
 
     let remote_on_peer = peer.agent(&["memory", "shared", "--task", task], "");
@@ -1057,6 +1087,7 @@ fn two_computers_see_the_same_explicit_shared_task() {
     );
     assert!(!remote_on_peer.to_string().contains("outside the share"));
     assert!(!remote_on_peer.to_string().contains("outside task memory"));
+    assert!(!remote_on_peer.to_string().contains("New private brief"));
 
     let backup = private_tempdir();
     let backup_file = backup.path().join("before-update.sqlite");

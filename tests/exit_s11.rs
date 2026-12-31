@@ -149,7 +149,7 @@ fn build_release(
             "--local-schema-min",
             "1",
             "--local-schema-max",
-            "31",
+            "32",
             "--protocol-major",
             "1",
         ])

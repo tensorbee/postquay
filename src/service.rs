@@ -3777,30 +3777,60 @@ fn request_at_with(
         .get("operation_id")
         .and_then(Value::as_str)
         .or_else(|| {
-            let operation = object.get("input")?.get("operation_id")?.as_str()?;
+            let input = object.get("input")?;
+            let operation = match command {
+                "review_request"
+                | "review_mutate"
+                | "memory_create"
+                | "memory_append"
+                | "memory_edit_brief"
+                | "memory_shared_append"
+                | "memory_stage" => input.get("operation_id")?,
+                "task_operator_share_confirm" => input.get("choice")?.get("operation_id")?,
+                _ => return None,
+            }
+            .as_str()?;
             uuid::Uuid::parse_str(operation).ok()?;
             Some(operation)
         })
         .map(str::to_owned);
     let request = Value::Object(object);
+    let reply_command = match command {
+        "task_operator_shared_manage"
+            if matches!(
+                request["input"]["action"].as_str(),
+                Some("status" | "preview")
+            ) =>
+        {
+            "task_operator_shared_status"
+        }
+        "task_operator_shared_evict" if request["input"].get("confirm").is_none() => {
+            "task_operator_shared_status"
+        }
+        _ => command,
+    };
     let text = request.to_string();
     if text.len() > REQUEST_LIMIT {
         return Err(ServiceError::Protocol("request exceeds size limit".into()));
     }
     connection.send(text.as_bytes())?;
-    connection.finish_send()?;
-
     let ended = |operation_id| ServiceError::Ended {
-        command: command.to_owned(),
+        command: reply_command.to_owned(),
         operation_id,
     };
+    if let Err(error) = connection.finish_send() {
+        return Err(match error {
+            ipc::Error::Io(_) => ended(operation_id),
+            error => error.into(),
+        });
+    }
     let buffer = match connection.recv(RESPONSE_LIMIT) {
         Ok(buffer) => buffer,
         // The daemon may still finish this remote operation on its worker, so
         // the CLI reports a background outcome instead of a bare I/O error.
         Err(ipc::Error::Io(error)) if ipc::is_timeout(&error) => {
             return Err(ServiceError::ClientTimeout {
-                command: command.to_owned(),
+                command: reply_command.to_owned(),
                 operation_id,
             });
         }
@@ -13643,7 +13673,12 @@ fn remote_command(
             command == "task_operator_shared_evict",
         )),
         "task_operator_share_confirm" => Some(confirm_task_share(
-            value, request_id, journal, profiles, workers,
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
         )),
         "review_request" | "review_mutate" | "review_show" | "review_list" => {
             remote_review_command(
@@ -18859,8 +18894,9 @@ fn confirm_task_share(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
 ) -> DispatchResult {
-    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+    let result = (|| -> Result<DispatchResult, ErrorBody> {
         reject_fields(
             value,
             &["version", "request_id", "command", "binding", "input"],
@@ -18886,6 +18922,34 @@ fn confirm_task_share(
             field(input, "digest")?,
             field(input, "confirm")?,
         )?;
+        if sync_runtime.purge_held(&destination.channel_id) {
+            crate::task_publication::hold(
+                journal.connection(),
+                &preview.operation_id,
+                "channel_purged",
+            )?;
+            return Err(ErrorBody::channel_purged());
+        }
+        if let Some(receipt) =
+            crate::task_publication::recorded_receipt(journal.connection(), &preview.operation_id)?
+        {
+            return Ok(DispatchResult::Reply(
+                success(request_id.to_owned(), receipt),
+                false,
+            ));
+        }
+        if !sync_runtime.may_replay(&destination.channel_id) {
+            sync_runtime.want_replay(&destination.channel_id);
+            return Ok(DispatchResult::Reply(
+                success(
+                    request_id.to_owned(),
+                    json!({
+                        "task_id": preview.task_id, "operation_id": preview.operation_id, "sync_state": "pending_sync",
+                    }),
+                ),
+                false,
+            ));
+        }
         let reply = workers
             .submit(
                 &row.profile_id,
@@ -18896,7 +18960,7 @@ fn confirm_task_share(
                 },
             )
             .ok_or_else(ErrorBody::profile_offline)?;
-        Ok(DeferredRemote {
+        Ok(DispatchResult::Deferred(Box::new(DeferredRemote {
             request_id: request_id.to_owned(),
             kind: DeferredKind::ShareTask {
                 operation_id: preview.operation_id,
@@ -18908,10 +18972,10 @@ fn confirm_task_share(
                 receiver: reply,
                 report: None,
             }],
-        })
+        })))
     })();
     match result {
-        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Ok(result) => result,
         Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
     }
 }
@@ -19238,6 +19302,17 @@ fn read_shared_memory(
                     channel_id,
                     agent_id: grant.agent_id.clone(),
                     action: crate::workers::TaskMemoryAction::Read {
+                        anchor: task
+                            .as_deref()
+                            .map(|task| {
+                                crate::shared_task_local::read_anchor(
+                                    journal.connection(),
+                                    &binding,
+                                    task,
+                                )
+                            })
+                            .transpose()?
+                            .flatten(),
                         task_id: task.clone(),
                         after,
                     },
@@ -20201,7 +20276,8 @@ fn resolve_deferred(
                     Envelope::success(request_id, context, value.0)
                 }
                 WorkerOutcome::Failed(WorkerFailure::Remote(refusal))
-                    if refusal.code == "not_found" && task.is_some() =>
+                    if matches!(refusal.code.as_str(), "not_found" | "server_regression")
+                        && task.is_some() =>
                 {
                     if let Some(task) = task.as_deref()
                         && let Err(error) = crate::shared_task_local::forget_inaccessible(
@@ -31220,12 +31296,42 @@ mod tests {
     #[test]
     fn a_line_closed_without_an_answer_is_a_broken_one() {
         let review = Uuid::new_v4().to_string();
-        for (verb, payload, expected) in [
-            ("claim", json!({"operation_id": "synthetic"}), "synthetic"),
+        for (verb, payload, command, expected) in [
+            (
+                "claim",
+                json!({"operation_id": "synthetic"}),
+                "claim",
+                Some("synthetic"),
+            ),
             (
                 "review_mutate",
                 json!({"input":{"operation_id": review}}),
-                review.as_str(),
+                "review_mutate",
+                Some(review.as_str()),
+            ),
+            (
+                "memory_append",
+                json!({"input":{"operation_id": review}}),
+                "memory_append",
+                Some(review.as_str()),
+            ),
+            (
+                "memory_resume",
+                json!({"input":{"operation_id": review}}),
+                "memory_resume",
+                None,
+            ),
+            (
+                "task_operator_share_confirm",
+                json!({"input":{"choice":{"operation_id": review}}}),
+                "task_operator_share_confirm",
+                Some(review.as_str()),
+            ),
+            (
+                "task_operator_shared_manage",
+                json!({"input":{"action":"preview"}}),
+                "task_operator_shared_status",
+                None,
             ),
         ] {
             let folder = private_folder();
@@ -31234,13 +31340,16 @@ mod tests {
             thread::spawn(move || drop(received.recv_timeout(Duration::from_secs(20))));
             let answer = request_at(folder.path(), verb, payload, false);
             let Err(ServiceError::Ended {
-                command,
+                command: reply_command,
                 operation_id,
             }) = answer
             else {
                 panic!("{answer:?}");
             };
-            assert_eq!((&*command, operation_id.as_deref()), (verb, Some(expected)));
+            assert_eq!(
+                (&*reply_command, operation_id.as_deref()),
+                (command, expected)
+            );
             accept.stop();
         }
     }
@@ -37495,7 +37604,7 @@ mod tests {
                 matches!(&error, ServiceError::ClientTimeout { command, .. } if command == "channel_create_remote"),
                 "unexpected error: {error}"
             );
-            let body = ErrorBody::remote_pending("channel_create_remote");
+            let body = ErrorBody::remote_pending("channel_create_remote", None);
             assert_eq!(body.code, "remote_unavailable");
             assert_eq!(body.exit_code(), 4);
             assert!(body.retryable, "a retry is idempotent for create");

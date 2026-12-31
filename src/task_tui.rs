@@ -189,6 +189,7 @@ impl Panel {
                     self.view = View::Tasks;
                     self.refresh();
                 }
+                KeyCode::Char('r') => self.open_selected(),
                 KeyCode::Char('a') => self.change_archive(),
                 KeyCode::Char('s')
                     if self.detail["archived"] != true && self.detail["publication"].is_null() =>
@@ -436,12 +437,28 @@ h Shared status  PgUp/PgDn Pages  r Refresh  Esc Exit",
                     match self.detail["sync_state"].as_str() {
                         Some("synced") => "Synced · Server confirmed this task",
                         Some("pending") => "Saved here · Pending sync",
-                        Some("held") => "Held · Check the share status",
+                        Some("held") => "Held · Sharing paused",
                         _ => "Local only",
                     }
                     .to_owned(),
                     format!("Checkout · {}", text(&self.detail["checkout"], "state")),
                 ];
+                if self.detail["sync_state"] == "held"
+                    && let Some(reason) = self.detail["publication"]["reason"].as_str()
+                {
+                    let explanation = match reason {
+                        "server_regression" => "The server's saved history changed.",
+                        "channel_purged" => "The destination channel was removed.",
+                        "channel_archived" | "archived" => "The destination channel is archived.",
+                        "stale_generation" => "The destination channel changed.",
+                        "binding_disabled" => "The destination binding changed.",
+                        "grant_revoked" | "membership_revoked" => {
+                            "Access to the destination changed."
+                        }
+                        _ => reason,
+                    };
+                    lines.push(format!("Share held · {}", terminal_text(explanation)));
+                }
                 lines.push(
                     match self.detail["latest_check"].as_str() {
                         Some("current_claim") => "The last saved check matches this checkout.",
@@ -490,11 +507,11 @@ h Shared status  PgUp/PgDn Pages  r Refresh  Esc Exit",
                     }
                 }
                 let controls = if self.detail["archived"] == true {
-                    "↑/↓ Scroll  a Reopen  d Remove  Esc Tasks"
+                    "↑/↓ Scroll  r Refresh  a Reopen  d Remove  Esc Tasks"
                 } else if self.detail["publication"].is_null() {
-                    "↑/↓ Scroll  s Share  a Archive  p Preferences  Esc Tasks"
+                    "↑/↓ Scroll  r Refresh  s Share  a Archive  p Prefs  Esc Tasks"
                 } else {
-                    "↑/↓ Scroll  a Archive  p Preferences  Esc Tasks"
+                    "↑/↓ Scroll  r Refresh  a Archive  p Preferences  Esc Tasks"
                 };
                 (lines.join("\n"), controls, self.scroll)
             }
@@ -652,6 +669,28 @@ pub fn run(
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn task_detail_explains_a_held_share_and_shows_refresh() {
+        let mut terminal = Terminal::new(TestBackend::new(64, 20)).expect("terminal");
+        let mut panel = Panel::new("binding".to_owned(), "Synthetic".to_owned());
+        panel.view = View::Task;
+        panel.detail = json!({
+            "task_id": "task",
+            "sync_state": "held",
+            "publication": { "reason": "server_regression" },
+        });
+        terminal.draw(|frame| panel.draw(frame)).expect("draw");
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(screen.contains("The server's saved history changed."));
+        assert!(screen.contains("r Refresh"));
+    }
 
     #[test]
     fn tasks_view_shows_selection_and_keyboard_setup_at_the_compact_floor() {

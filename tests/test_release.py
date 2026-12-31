@@ -190,7 +190,7 @@ class ReleaseScriptTests(unittest.TestCase):
             self.assertEqual(value["target"], TARGET)
             self.assertEqual(value["channel"], "stable")
             self.assertEqual(value["local_schema_min"], 1)
-            self.assertEqual(value["local_schema_max"], 31)
+            self.assertEqual(value["local_schema_max"], 32)
             self.assertEqual(value["protocol_major"], 1)
             self.assertEqual(value["archive"], f"postquay-{VERSION}-{TARGET}.tar.gz")
             self.assertEqual(

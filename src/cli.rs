@@ -6034,13 +6034,7 @@ fn service_error_body(error: service::ServiceError) -> ErrorBody {
         | service::ServiceError::Ended {
             command,
             operation_id,
-        } => {
-            let error = ErrorBody::remote_pending(&command);
-            match operation_id {
-                Some(operation_id) => error.with_operation_id(operation_id),
-                None => error,
-            }
-        }
+        } => ErrorBody::remote_pending(&command, operation_id.as_deref()),
         service::ServiceError::Unavailable => ErrorBody::new(
             "service_unavailable",
             true,

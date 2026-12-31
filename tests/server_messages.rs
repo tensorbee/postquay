@@ -1929,6 +1929,22 @@ fn shared_updates_keep_conflicting_briefs_and_reject_a_replaced_anchor() {
     assert_eq!(events[4]["brief_applied"], false);
     assert_eq!(current["brief"]["title"], "Accepted brief");
     assert_eq!(current["brief"]["revision"], 2);
+    let position = anchor["order"].as_i64().expect("recorded order");
+    let anchored = format!("{path}&include_conflicts=true&anchor_order={position}");
+    let (status, valid_read) = get(
+        server.address,
+        &format!("{anchored}&anchor_event_id={original}"),
+        Some(&peer),
+    );
+    assert_eq!(status, 200, "{valid_read}");
+    let replaced = uuid::Uuid::new_v4();
+    let (status, stale_read) = get(
+        server.address,
+        &format!("{anchored}&anchor_event_id={replaced}"),
+        Some(&peer),
+    );
+    assert_eq!(status, 409, "{stale_read}");
+    assert_eq!(stale_read["error"]["code"], "server_regression");
     let reconciled = make(
         &peer_session,
         "brief",

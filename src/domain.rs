@@ -531,6 +531,21 @@ const SERVER_ERRORS: &[(&str, bool, &str)] = &[
 ];
 
 impl ErrorBody {
+    pub fn to_json(&self) -> Value {
+        let mut body = json!({
+            "code": self.code,
+            "retryable": self.retryable,
+            "description": self.description,
+        });
+        if let Some(operation_id) = &self.operation_id {
+            body["operation_id"] = json!(operation_id);
+        }
+        if let Some(details) = &self.details {
+            body["details"] = details.clone();
+        }
+        body
+    }
+
     pub fn new(code: &'static str, retryable: bool, description: impl Into<String>) -> Self {
         Self {
             code,
@@ -935,7 +950,7 @@ impl ErrorBody {
     /// waiting, or the service ended. A write may still finish, so the
     /// description names the command that shows the settled state; a read is
     /// simply retried.
-    pub fn remote_pending(command: &str) -> Self {
+    pub fn remote_pending(command: &str, operation_id: Option<&str>) -> Self {
         let mut read = false;
         let description = match command {
             "profile_logout" => {
@@ -976,6 +991,13 @@ impl ErrorBody {
             | "review_show"
             | "roster"
             | "roster_remote"
+            | "personal_preferences_list"
+            | "task_operator_list"
+            | "task_operator_open"
+            | "task_operator_remove_preview"
+            | "task_operator_share_destinations"
+            | "task_operator_share_preview"
+            | "task_operator_shared_status"
             | "snapshot"
             | "state"
             | "status"
@@ -1003,7 +1025,8 @@ impl ErrorBody {
             | "memory_append"
             | "memory_edit_brief"
             | "memory_shared_append"
-            | "memory_stage" => {
+            | "memory_stage"
+            | "task_operator_share_confirm" => {
                 "The local service did not answer. Resend the same request with its original operation ID to check whether it was saved."
             }
             // Also for a command that is new and not in the list of reads.
@@ -1015,7 +1038,11 @@ impl ErrorBody {
         if read {
             return error;
         }
-        error.with_details(json!({"may_have_happened": true}))
+        let error = error.with_details(json!({"may_have_happened": true}));
+        match operation_id {
+            Some(operation_id) => error.with_operation_id(operation_id),
+            None => error,
+        }
     }
 
     pub fn profile_offline() -> Self {
@@ -1601,6 +1628,7 @@ pub fn exit_code_for(code: &str) -> u8 {
         "stale_generation"
         | "operation_conflict"
         | "review_pass_full"
+        | "task_share_held"
         | "send_held"
         | "upload_offset_mismatch"
         | "server_regression" => 6,
@@ -1726,18 +1754,7 @@ impl Envelope {
                 object.insert("data".into(), data.clone());
             }
             (_, Some(error)) => {
-                let mut body = json!({
-                    "code": error.code,
-                    "retryable": error.retryable,
-                    "description": error.description,
-                });
-                if let Some(operation_id) = &error.operation_id {
-                    body["operation_id"] = json!(operation_id);
-                }
-                if let Some(details) = &error.details {
-                    body["details"] = details.clone();
-                }
-                object.insert("error".into(), body);
+                object.insert("error".into(), error.to_json());
             }
             _ => {}
         }
@@ -1985,7 +2002,7 @@ mod tests {
             ("coordination_override_preview", false),
             ("coordination_override", true),
         ] {
-            let body = ErrorBody::remote_pending(command);
+            let body = ErrorBody::remote_pending(command, None);
             assert_eq!(body.details.is_some(), change, "{command}");
             assert!(body.retryable, "{command}");
         }

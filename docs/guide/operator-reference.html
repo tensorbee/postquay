@@ -868,8 +868,10 @@ postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- omp --e
 <p>If a host cannot read the task, open the intended workspace in a fresh approved session and confirm the task ID and channel. In Pi, confirm project trust before looking for its project skill. After a daemon restart, relaunch the host to obtain a current session. Use the last confirmed sync time and Git revision to decide which work still needs verification.</p>
 <p>The controlled runs used synthetic model responses on loopback. Native macOS, Windows and model-provider traffic remain unverified. The <a href="../host-pilot.md#seven-harness-task-memory-pilot-s15">pilot record</a> lists the per-host results.</p>
 
+<p>If a CLI or MCP save loses its reply, retry the same input with its original operation ID. If a read loses its reply, retry the read.</p>
+
 <h4>Share a local task</h4>
-<p>From task details, press <span class="kbd">s</span>, choose an approved remote binding and select the saved updates to include. The preview shows the destination and everything Postquay will send. Type <code>SHARE</code> to confirm. The confirmation records the share locally and the server replies with the same task ID. Select the same channel in the receiving agent's approved workspace to read the resulting task.</p>
+<p>From task details, press <span class="kbd">s</span>, choose an approved remote binding and select the saved updates to include. The preview shows the destination and everything Postquay will send. Type <code>SHARE</code> and press <span class="kbd">Enter</span> to confirm. Confirmation saves the share locally. If it shows pending sync, return to the task and press <span class="kbd">r</span> to check whether the server accepted it. The task detail explains a held share. If the confirmation reply was lost, press <span class="kbd">Enter</span> to retry the same approval or <span class="kbd">Esc</span> to check the task. In JSON callers, send the original operation ID, selection and preview digest. Later private edits stay local. If Postquay detects that the server was restored to an earlier point, it holds queued shares and updates for that channel. Check the task after reconnecting. The server uses the same task ID. Select the same channel in the receiving agent's approved workspace to read the resulting task.</p>
 <pre class="cmd" tabindex="0" aria-label="Read a shared task in an approved session">postquay agent memory shared --task TASK_ID --json</pre>
 <p>Use <code>--after ORDER</code> for the next page when the response reports more. A later member sees only task records inside their channel history permissions.</p>
 <h4>Save team progress and resume offline</h4>
@@ -1093,7 +1095,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
 
 <p>Linux x86-64 is passed by local tests. Linux arm64 and macOS are pending CI or cross-build evidence. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
 
-<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 37 and local journal 31) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
+<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 37 and local journal 32) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
 </section>
 
 <section id="revision-reviews">

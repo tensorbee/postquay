@@ -402,6 +402,7 @@ pub struct TaskFeedQuery<'a> {
     pub task_id: Option<&'a str>,
     pub after: i64,
     pub include_conflicts: bool,
+    pub anchor: Option<(i64, &'a str)>,
 }
 
 pub trait RemoteApi: Send + Sync {
@@ -1305,6 +1306,15 @@ impl RemoteApi for UreqRemoteApi {
         }
         if query.include_conflicts {
             url.push_str("&include_conflicts=true");
+        }
+        if let Some((order, event_id)) = query.anchor {
+            use std::fmt::Write;
+            if order <= 0 {
+                return Err(ClientError::InvalidResponse);
+            }
+            let event_id =
+                uuid::Uuid::parse_str(event_id).map_err(|_| ClientError::InvalidResponse)?;
+            let _ = write!(url, "&anchor_order={order}&anchor_event_id={event_id}");
         }
         let limit = if query.include_conflicts {
             128 * 1024

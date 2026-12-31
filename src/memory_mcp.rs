@@ -99,12 +99,28 @@ impl Tool {
                 result(envelope["data"].take(), false)
             }
             Ok(mut envelope) => result(envelope["error"].take(), true),
-            Err(_) => result(
-                json!({"code": "service_unavailable", "description": "The local Postquay service could not answer."}),
-                true,
-            ),
+            Err(error) => transport_error(error),
         }
     }
+}
+
+fn transport_error(error: service::ServiceError) -> Value {
+    let error = match error {
+        service::ServiceError::ClientTimeout {
+            command,
+            operation_id,
+        }
+        | service::ServiceError::Ended {
+            command,
+            operation_id,
+        } => crate::domain::ErrorBody::remote_pending(&command, operation_id.as_deref()),
+        _ => crate::domain::ErrorBody::new(
+            "service_unavailable",
+            true,
+            "The local Postquay service could not answer.",
+        ),
+    };
+    result(error.to_json(), true)
 }
 
 fn result(value: Value, error: bool) -> Value {
@@ -209,4 +225,34 @@ fn respond(session: &str, state: &mut State, request: Value) -> Option<Value> {
         _ => return Some(rpc_error(id, -32601, "Unknown MCP method.")),
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": value}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_memory_reply_preserves_write_retry_information() {
+        let operation = uuid::Uuid::new_v4().to_string();
+        let write = transport_error(service::ServiceError::Ended {
+            command: "memory_append".into(),
+            operation_id: Some(operation.clone()),
+        });
+        let read = transport_error(service::ServiceError::ClientTimeout {
+            command: "memory_resume".into(),
+            operation_id: None,
+        });
+        let decode = |reply: Value| {
+            assert_eq!(reply["isError"], true);
+            serde_json::from_str::<Value>(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let write_error = decode(write);
+        assert_eq!(write_error["code"], "remote_unavailable");
+        assert_eq!(write_error["retryable"], true);
+        assert_eq!(write_error["details"]["may_have_happened"], true);
+        assert_eq!(write_error["operation_id"], operation);
+        let read_error = decode(read);
+        assert_eq!(read_error["retryable"], true);
+        assert!(read_error["details"].is_null());
+    }
 }

@@ -17,7 +17,13 @@ enum View {
         confirmation: String,
         scroll: u16,
     },
-    Publishing(mpsc::Receiver<Result<Value, service::ServiceError>>),
+    Publishing {
+        input: Value,
+        receiver: mpsc::Receiver<Result<Value, service::ServiceError>>,
+    },
+    RetryConfirmation {
+        input: Value,
+    },
     Result {
         message: String,
     },
@@ -109,31 +115,60 @@ impl SharePanel {
         }
     }
 
+    fn publish(&mut self, input: Value) {
+        let binding = self.binding.clone();
+        let request = input.clone();
+        let (sender, receiver) = mpsc::channel();
+        if thread::Builder::new()
+            .name("task-share".to_owned())
+            .spawn(move || {
+                let _ = sender.send(service::task_operator(
+                    "task_operator_share_confirm",
+                    &binding,
+                    request,
+                ));
+            })
+            .is_ok()
+        {
+            self.notice.clear();
+            self.view = View::Publishing { input, receiver };
+        } else {
+            self.notice = "Could not start sharing. Try again.".to_owned();
+        }
+    }
+
     pub(crate) fn poll(&mut self) {
-        let View::Publishing(receiver) = &self.view else {
+        let View::Publishing { input, receiver } = &self.view else {
             return;
         };
-        let response = match receiver.try_recv() {
-            Ok(response) => response,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.view = View::Result {
-                    message:
-                        "The result is unavailable. Refresh the task to see the saved share state."
-                            .to_owned(),
+        match receiver.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {}
+            Ok(Ok(value)) if value["ok"] == true => {
+                let message = if value["data"]["sync_state"] == "pending_sync" {
+                    "Saved here · pending sync. Refresh the task to check server confirmation."
+                } else {
+                    "Shared. The server confirmed this task."
                 };
-                return;
+                self.view = View::Result {
+                    message: message.to_owned(),
+                };
             }
-        };
-        let message = match response {
-            Ok(value) if value["ok"] == true => {
-                "Shared. The server confirmed this task.".to_owned()
+            Ok(Ok(value))
+                if !matches!(
+                    value["error"]["code"].as_str(),
+                    Some("uncertain_outcome" | "remote_pending" | "service_unavailable")
+                ) =>
+            {
+                self.view = View::Result {
+                    message: text(&value["error"], "description"),
+                };
             }
-            Ok(value) => text(&value["error"], "description"),
-            Err(_) => "The reply is unavailable. Refresh the task to see the saved share state."
-                .to_owned(),
-        };
-        self.view = View::Result { message };
+            _ => {
+                self.view = View::RetryConfirmation {
+                    input: input.clone(),
+                }
+            }
+        }
     }
 
     pub(crate) fn key(&mut self, key: KeyEvent) -> bool {
@@ -187,28 +222,17 @@ impl SharePanel {
                 }
                 KeyCode::Enter if confirmation == "SHARE" => {
                     let input = json!({"choice": choice, "digest": plan["digest"], "confirm": confirmation});
-                    let binding = self.binding.clone();
-                    let (sender, receiver) = mpsc::channel();
-                    if thread::Builder::new()
-                        .name("task-share".to_owned())
-                        .spawn(move || {
-                            let _ = sender.send(service::task_operator(
-                                "task_operator_share_confirm",
-                                &binding,
-                                input,
-                            ));
-                        })
-                        .is_ok()
-                    {
-                        self.notice.clear();
-                        self.view = View::Publishing(receiver);
-                    } else {
-                        self.notice = "Could not start sharing. Try again.".to_owned();
-                    }
+                    self.publish(input);
                 }
                 _ => {}
             },
-            View::Publishing(_) => {}
+            View::Publishing { .. } => {}
+            View::RetryConfirmation { .. } if key.code == KeyCode::Esc => return false,
+            View::RetryConfirmation { input } if key.code == KeyCode::Enter => {
+                let input = input.clone();
+                self.publish(input);
+            }
+            View::RetryConfirmation { .. } => {}
             View::Result { .. } if matches!(key.code, KeyCode::Esc | KeyCode::Enter) => {
                 return false;
             }
@@ -356,12 +380,58 @@ impl SharePanel {
                     *scroll,
                 )
             }
-            View::Publishing(_) => (
+            View::Publishing { .. } => (
                 "Waiting for the server to confirm this share…".to_owned(),
                 "",
                 0,
             ),
+            View::RetryConfirmation { .. } => (
+                "The confirmation reply is unavailable. Retry the approved share or return to the task to check its saved state.".to_owned(),
+                "Enter Retry confirmation   Esc Return to task",
+                0,
+            ),
             View::Result { message } => (message.clone(), "Enter or Esc Return to task", 0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_reply_keeps_the_original_share_confirmation_in_the_panel() {
+        let input = json!({
+            "choice": {"operation_id": "original", "event_ids": ["selected"]},
+            "digest": "approved",
+            "confirm": "SHARE",
+        });
+        let (sender, receiver) = mpsc::channel();
+        let mut panel = SharePanel {
+            binding: "binding".to_owned(),
+            task: "task".to_owned(),
+            operation: "original".to_owned(),
+            destinations: Vec::new(),
+            updates: Vec::new(),
+            destination_index: 0,
+            update_index: 0,
+            selected: HashSet::new(),
+            view: View::Publishing {
+                input: input.clone(),
+                receiver,
+            },
+            notice: String::new(),
+        };
+        drop(sender);
+        panel.poll();
+        let View::RetryConfirmation { input: retained } = &panel.view else {
+            panic!("the panel must keep the approval for an exact retry");
+        };
+        assert_eq!(retained, &input);
+        assert!(panel.body(20).1.contains("Enter Retry confirmation"));
+        assert!(!panel.key(KeyEvent::new(
+            KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE
+        )));
     }
 }

@@ -2009,3 +2009,9 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 | A saved competing brief returned a conflict receipt without the structured error code the client required. | Cycle 71 sends the code with the receipt. The two-home fixture shows the saved losing proposal held after reconnect and verifies the explicit reconciliation on both devices. |
 | An operator review read could finish with the scope of a checkout that was disabled while the worker ran. | Cycle 72 rechecks the binding and captured routing before returning content. |
 | A server restore to an older visible task history could leave outdated records in the device cache. | Cycle 72 clears a selected cache when the server reports a shorter head or a different event at the same position. Queued writes keep their recorded anchors. |
+
+## Cycles 77–83 implementer follow-up
+
+- The shared-task read validates the cached position when the server advertises that check. The two-device fixture covers a replaced event. See [Cycle 77](cycles/77/implementer.md).
+- Shared publications observe replay checks and retain the exact approved input. A detected channel history regression holds pending task work in the same journal transaction as queued messages. A delayed response cannot convert held publication work into a synced share. A restoration that produces no observable channel or task history regression remains open. See [Cycles 79–81](cycles/81/implementer.md).
+- The MCP bridge now preserves retry information for scoped writes. The terminal keeps the original confirmation available after a lost reply and displays why a share is held. Both HTML guides describe the resulting recovery steps. See [Cycle 78](cycles/78/implementer.md), [Cycle 82](cycles/82/implementer.md) and [Cycle 83](cycles/83/implementer.md).

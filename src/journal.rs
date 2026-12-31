@@ -38,7 +38,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 32;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -72,6 +72,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (29, include_str!("schema_029.sql")),
     (30, include_str!("schema_030.sql")),
     (31, include_str!("schema_031.sql")),
+    (32, include_str!("schema_032.sql")),
 ];
 
 #[derive(Debug)]
@@ -962,6 +963,13 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
                 missing.push(index);
             }
         }
+    }
+    if version >= 32 {
+        missing.extend(missing_columns(
+            connection,
+            "task_publications",
+            &["preview_digest", "source_binding_id"],
+        )?);
     }
     if version >= 30 {
         missing.extend(missing_columns(

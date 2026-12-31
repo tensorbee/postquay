@@ -84,7 +84,7 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 31);
+    assert_eq!(version, 32);
 
     let create = json!({
         "operation_id": Uuid::new_v4().to_string(),

@@ -67,6 +67,7 @@ pub fn quarantine_regression(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| journal_error())?;
     let report = quarantine_rows(&transaction, channel_id, reason)?;
+    crate::shared_task_local::hold_channel_work(&transaction, channel_id, None, SERVER_REGRESSION)?;
     let events_deleted = transaction
         .execute(
             "DELETE FROM events WHERE channel_id = ?1 AND sequence > ?2",
@@ -119,6 +120,7 @@ pub fn quarantine_purged(
     transaction: &rusqlite::Transaction<'_>,
     channel_id: &str,
 ) -> Result<QuarantineReport, ErrorBody> {
+    crate::shared_task_local::hold_channel_work(transaction, channel_id, None, CHANNEL_PURGED)?;
     quarantine_rows(transaction, channel_id, CHANNEL_PURGED)
 }
 
@@ -384,6 +386,34 @@ mod tests {
     fn a_regression_quarantines_every_pending_row_and_keeps_local_history() {
         let mut journal = Journal::open_in_memory().unwrap();
         seed(&journal);
+        let binding = uuid::Uuid::new_v4().to_string();
+        let db = journal.connection();
+        db.execute(
+            "INSERT INTO bindings (binding_id, channel_id, agent_id, canonical_root, created_at)
+             VALUES (?1, ?2, ?3, '/synthetic', ?4)",
+            params![binding, CHANNEL, AGENT, TIMESTAMP],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO tasks (channel_id, task_id, title, goal) VALUES (?1, 'task', 'Task', 'Goal')",
+            [CHANNEL],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO task_publications
+                (channel_id, task_id, destination_binding_id, profile_id, remote_channel_id,
+                 generation, operation_id, payload_json, state, created_at)
+             VALUES (?1, 'task', ?2, 'profile', 'remote', 5, 'publish', '{}', 'pending', ?3)",
+            params![CHANNEL, binding, TIMESTAMP],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO shared_task_outbox (channel_id, agent_id, binding_id, task_id, operation_id,
+                payload_digest, generation, request_json, state, saved_at)
+             VALUES (?1, ?2, ?3, 'task', 'update', 'digest', 5, '{}', 'uncertain', ?4)",
+            params![CHANNEL, AGENT, binding, TIMESTAMP],
+        )
+        .unwrap();
         let report = quarantine_regression(
             journal.connection_mut(),
             CHANNEL,
@@ -399,6 +429,35 @@ mod tests {
         assert_eq!(report.events_deleted, 5);
         let connection = journal.connection();
         assert_eq!(count(connection, CHANNEL).unwrap(), 3);
+        let held_publication = crate::task_publication::state(connection, CHANNEL, "task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(held_publication["state"], "held");
+        assert_eq!(held_publication["reason"], SERVER_REGRESSION);
+        let held_update =
+            crate::shared_task_local::own_updates(connection, CHANNEL, AGENT, "task").unwrap();
+        assert_eq!(held_update[0]["sync_state"], "held");
+        assert_eq!(held_update[0]["reason"], SERVER_REGRESSION);
+        let earlier_reply = serde_json::json!({
+            "task_id": "task", "operation_id": "publish", "generation": 5,
+            "first_order": 1, "last_order": 2
+        });
+        assert!(
+            crate::task_publication::accept_receipt(
+                connection,
+                "publish",
+                "task",
+                5,
+                &earlier_reply
+            )
+            .is_err()
+        );
+        assert_eq!(
+            crate::task_publication::state(connection, CHANNEL, "task")
+                .unwrap()
+                .unwrap(),
+            held_publication
+        );
         let reasons: Vec<String> = {
             let mut statement = connection
                 .prepare("SELECT reason FROM sync_quarantine ORDER BY operation_id")

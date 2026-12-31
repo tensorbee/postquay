@@ -322,7 +322,7 @@ fn status_reports_running_details_and_stop_is_graceful() {
     assert_eq!(value["ok"].as_bool(), Some(true));
     assert_eq!(value["data"]["state"].as_str(), Some("running"));
     assert!(value["data"]["pid"].as_u64().is_some());
-    assert_eq!(value["data"]["schema_version"].as_u64(), Some(31));
+    assert_eq!(value["data"]["schema_version"].as_u64(), Some(32));
 
     let stop = run(&home, &["service", "stop"]);
     assert!(stop.status.success());
