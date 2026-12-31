@@ -1065,7 +1065,7 @@ postquay here</pre>
 <p>In your project's folder, set up a local workspace if you have not already done so, then open Tasks.</p>
 <pre class="cmd">postquay here --local
 postquay tui tasks</pre>
-<p>Press <kbd>n</kbd> for a new task. Enter a short title and goal, then use the arrow keys and <kbd>Enter</kbd> to open it. The detail view shows the task ID. Two approved agents in bound worktrees can use that same ID when they belong to this project.</p>
+<p>Press <kbd>n</kbd> for a new task. Enter a short title and goal, then use the arrow keys and <kbd>Enter</kbd> to open it. Press <kbd>Esc</kbd> to return to the list while Postquay checks the workspace. The detail view shows the task ID. Two approved agents in bound worktrees can use that same ID when they belong to this project.</p>
 
 <h3>Save now and resume later</h3>
 <pre class="cmd">postquay run claude</pre>
@@ -1100,7 +1100,7 @@ postquay tui tasks</pre>
 
 <h3>Keep or remove local records</h3>
 <p>Use <code>postquay tui preferences</code> to view, edit, pin or remove preferences for this device. To remove an old task, open it, press <kbd>a</kbd> to archive, then <kbd>d</kbd> to preview removal. Review the task and counts before typing <code>REMOVE</code>. <kbd>Esc</kbd> cancels. Earlier journal snapshots can still contain the task.</p>
-<p>For a shared task, open Tasks from the shared project, press <kbd>h</kbd>, choose the task and press <kbd>Enter</kbd>. A channel administrator can archive the shared task to pause updates. From there, <kbd>e</kbd> previews eviction of this device’s cached copy, and <kbd>d</kbd> previews retirement of shared records. Check the task ID and scope before confirming.</p>
+<p>For a shared task, open Tasks from the shared project, press <kbd>h</kbd>, choose the task and press <kbd>Enter</kbd>. A channel administrator can archive the shared task to pause updates. From there, <kbd>e</kbd> previews eviction of this device’s cached copy, and <kbd>d</kbd> previews retirement of shared records. Check the task ID and scope before confirming. If you press <kbd>Esc</kbd> while a request is running, it continues and you return to the same task in the list.</p>
 </section>
 <section id="revision-reviews">
 <h2>Request a revision review</h2>
@@ -1820,10 +1820,10 @@ postquay agent reply --stdin --json &lt; answer.json</pre>
 <title>Terminal output from postquay doctor, all lines ok</title><rect width="1226" height="348" rx="9" fill="#363133"/><path d="M0 28V9a9 9 0 0 1 9-9H1217a9 9 0 0 1 9 9V28z" fill="#4c4648"/>
 <circle cx="18" cy="14" r="5" fill="#8b8588"/><circle cx="35" cy="14" r="5" fill="#8b8588"/><circle cx="52" cy="14" r="5" fill="#8b8588"/>
 <text x="18.0" y="55" textLength="163.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">$ postquay doctor</text>
-<text x="18.0" y="76" textLength="844.8" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">binary: ok version 0.1.0; release source; target aarch64-unknown-linux-gnu; protocol 1.1</text>
+<text x="18.0" y="76" textLength="835.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">binary: ok version 0.1.0; release source; target x86_64-unknown-linux-gnu; protocol 1.1</text>
 <text x="18.0" y="97" textLength="518.4" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">install: ok source install (no managed install record)</text>
 <text x="18.0" y="118" textLength="1171.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">state: ok present and owner-only; lifecycle manual_stop=false paused=false; spool present, 0 bytes; cache present, 0 bytes</text>
-<text x="18.0" y="139" textLength="643.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">journal: ok schema 22; 62 objects; quick_check ok; wal_present=true</text>
+<text x="18.0" y="139" textLength="643.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">journal: ok schema 32; 96 objects; quick_check ok; wal_present=true</text>
 <text x="18.0" y="160" textLength="460.8" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">service: ok running; IPC reachable; protocol 1.1</text>
 <text x="18.0" y="181" textLength="969.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">profiles: ok observed connected 0, locked 0, logged_out 0, offline 0, reauth_required 0, signed_out 0</text>
 <text x="18.0" y="202" textLength="921.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">channels: ok desired running 1; observed running 1; queued 0, uncertain 0, held 0, quarantined 0</text>

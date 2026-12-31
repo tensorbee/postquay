@@ -1,22 +1,20 @@
 //! Keyboard-driven local task setup for the workspace's approved binding.
-use crate::{service, task_memory, terminal};
+use crate::{service, task_cleanup_tui::CleanupPanel, task_memory, terminal};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::mpsc, thread, time::Duration};
 use uuid::Uuid;
 
 enum View {
     Tasks,
+    OpeningTask,
     Task,
     Share(crate::task_share_tui::SharePanel),
-    Sync {
-        tasks: Vec<Value>,
-        selected: usize,
-    },
-    Cleanup(crate::task_cleanup_tui::CleanupPanel),
+    Sync,
+    Cleanup,
     Preferences(crate::preferences_tui::Preferences),
     Remove {
         preview: Value,
@@ -30,15 +28,24 @@ enum View {
     },
 }
 
+struct TaskRead {
+    task: String,
+    receiver: mpsc::Receiver<Result<Value, service::ServiceError>>,
+}
+
 struct Panel {
     view: View,
     binding: String,
     project: String,
     tasks: Vec<Value>,
     selected: Option<String>,
+    shared_tasks: Vec<Value>,
+    selected_shared: usize,
+    cleanup: Option<CleanupPanel>,
     after: Option<String>,
     next_after: Option<String>,
     detail: Value,
+    reading: Option<TaskRead>,
     notice: String,
     scroll: u16,
 }
@@ -66,9 +73,13 @@ impl Panel {
             project,
             tasks: Vec::new(),
             selected: None,
+            shared_tasks: Vec::new(),
+            selected_shared: 0,
+            cleanup: None,
             after: None,
             next_after: None,
             detail: Value::Null,
+            reading: None,
             notice: String::new(),
             scroll: 0,
         }
@@ -76,18 +87,8 @@ impl Panel {
 
     fn request(&mut self, command: &str, body: Value) -> Option<Value> {
         match service::task_operator(command, &self.binding, body) {
-            Ok(mut response) if response["ok"] == true => {
+            Ok(response) if response["ok"] == true => {
                 self.notice.clear();
-                if command == "task_operator_open"
-                    && let Some(root) = response.pointer("/context/root").and_then(Value::as_str)
-                {
-                    let root = std::path::PathBuf::from(root);
-                    crate::task_checkout::annotate(
-                        &root,
-                        Some(&self.binding),
-                        &mut response["data"],
-                    );
-                }
                 Some(response["data"].clone())
             }
             Ok(response) => {
@@ -121,13 +122,64 @@ impl Panel {
     }
 
     fn open_selected(&mut self) {
-        let Some(task_id) = self.selected.clone() else {
+        let Some(task) = self.selected.clone() else {
             return;
         };
-        if let Some(detail) = self.request("task_operator_open", json!({"task_id": task_id})) {
-            self.detail = detail;
-            self.view = View::Task;
-            self.scroll = 0;
+        if let Some(reading) = &self.reading {
+            if reading.task == task {
+                self.notice.clear();
+                self.view = View::OpeningTask;
+            } else {
+                self.notice = "Another task is still opening.".to_owned();
+            }
+            return;
+        }
+        let binding = self.binding.clone();
+        let input = json!({"task_id": task});
+        let (sender, receiver) = mpsc::channel();
+        if thread::Builder::new()
+            .name("task-read".to_owned())
+            .spawn(move || {
+                let result = service::task_operator("task_operator_open", &binding, input)
+                    .map(|response| crate::task_checkout::annotate_response(response, false));
+                let _ = sender.send(result);
+            })
+            .is_err()
+        {
+            self.notice = "Could not start opening the task. Try again.".to_owned();
+            return;
+        }
+        self.notice.clear();
+        self.reading = Some(TaskRead { task, receiver });
+        self.view = View::OpeningTask;
+    }
+
+    fn poll_task(&mut self) {
+        let Some(reading) = &self.reading else { return };
+        let result = reading.receiver.try_recv();
+        if matches!(result, Err(mpsc::TryRecvError::Empty)) {
+            return;
+        }
+        let reading = self.reading.take().expect("task read is present");
+        if !matches!(self.view, View::OpeningTask) || self.selected.as_ref() != Some(&reading.task)
+        {
+            return;
+        }
+        self.view = if self.detail["task_id"] == reading.task {
+            View::Task
+        } else {
+            View::Tasks
+        };
+        match result {
+            Ok(Ok(response)) if response["ok"] == true => {
+                self.detail = response["data"].clone();
+                self.view = View::Task;
+                self.scroll = 0;
+            }
+            Ok(Ok(response)) => self.notice = text(&response["error"], "description"),
+            Err(_) | Ok(Err(_)) => {
+                self.notice = "The local service could not answer. Try again.".to_owned();
+            }
         }
     }
 
@@ -184,6 +236,11 @@ impl Panel {
                 }
                 _ => {}
             },
+            View::OpeningTask => {
+                if key.code == KeyCode::Esc {
+                    self.view = View::Tasks;
+                }
+            }
             View::Task => match key.code {
                 KeyCode::Esc => {
                     self.view = View::Tasks;
@@ -205,27 +262,27 @@ impl Panel {
                 KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
                 _ => {}
             },
-            View::Sync { tasks, selected } => match key.code {
+            View::Sync => match key.code {
                 KeyCode::Char('r') => self.open_sync(),
                 KeyCode::Esc => {
                     self.view = View::Tasks;
                     self.refresh();
                 }
-                KeyCode::Up => *selected = selected.saturating_sub(1),
-                KeyCode::Down => *selected = (*selected + 1).min(tasks.len().saturating_sub(1)),
-                KeyCode::Enter => {
-                    if let Some(task) = tasks.get(*selected) {
-                        self.view = View::Cleanup(crate::task_cleanup_tui::CleanupPanel::open(
-                            &self.binding,
-                            task,
-                        ));
-                    }
+                KeyCode::Up => self.selected_shared = self.selected_shared.saturating_sub(1),
+                KeyCode::Down => {
+                    self.selected_shared =
+                        (self.selected_shared + 1).min(self.shared_tasks.len().saturating_sub(1));
                 }
+                KeyCode::Enter => self.open_cleanup(),
                 _ => {}
             },
-            View::Cleanup(panel) => {
-                if !panel.key(key) {
-                    self.open_sync();
+            View::Cleanup => {
+                let cleanup = self.cleanup.as_mut().expect("cleanup panel");
+                if !cleanup.key(key) {
+                    self.view = View::Sync;
+                    if !cleanup.is_pending() {
+                        self.open_sync();
+                    }
                 }
             }
             View::Share(panel) => {
@@ -318,12 +375,39 @@ impl Panel {
 
     fn open_sync(&mut self) {
         if let Some(status) = self.request("task_operator_shared_status", json!({})) {
-            self.view = View::Sync {
-                tasks: status["tasks"].as_array().cloned().unwrap_or_default(),
-                selected: 0,
-            };
+            let selected_id = self
+                .shared_tasks
+                .get(self.selected_shared)
+                .and_then(|task| task["task_id"].as_str());
+            let tasks = status["tasks"].as_array().cloned().unwrap_or_default();
+            self.selected_shared = tasks
+                .iter()
+                .position(|task| task["task_id"].as_str() == selected_id)
+                .unwrap_or_default();
+            self.shared_tasks = tasks;
+            self.view = View::Sync;
             self.scroll = 0;
         }
+    }
+
+    fn open_cleanup(&mut self) {
+        let Some(task) = self.shared_tasks.get(self.selected_shared) else {
+            return;
+        };
+        if let Some(panel) = &self.cleanup {
+            if task["task_id"] == panel.task_id() {
+                self.notice.clear();
+                self.view = View::Cleanup;
+                return;
+            }
+            if panel.is_pending() {
+                self.notice = "Another shared task request is still running.".to_owned();
+                return;
+            }
+        }
+        self.notice.clear();
+        self.cleanup = Some(CleanupPanel::open(&self.binding, task));
+        self.view = View::Cleanup;
     }
 
     fn open_preferences(&mut self) {
@@ -515,7 +599,14 @@ h Shared status  PgUp/PgDn Pages  r Refresh  Esc Exit",
                 };
                 (lines.join("\n"), controls, self.scroll)
             }
-            View::Sync { tasks, selected } => {
+            View::OpeningTask => (
+                "Opening the task and checking the workspace.".to_owned(),
+                "Esc Tasks",
+                0,
+            ),
+            View::Sync => {
+                let tasks = &self.shared_tasks;
+                let selected = self.selected_shared;
                 let mut lines = vec!["Shared task status".to_owned(), String::new()];
                 if tasks.is_empty() {
                     lines.push("No shared tasks read in this workspace yet.".to_owned());
@@ -533,10 +624,10 @@ h Shared status  PgUp/PgDn Pages  r Refresh  Esc Exit",
                     };
                     lines.push(format!(
                         "{} {label}",
-                        if index == *selected { ">" } else { " " }
+                        if index == selected { ">" } else { " " }
                     ));
                 }
-                if let Some(task) = tasks.get(*selected) {
+                if let Some(task) = tasks.get(selected) {
                     lines.push(String::new());
                     lines.push(format!("Task ID {}", text(task, "task_id")));
                     lines.push(format!(
@@ -573,7 +664,7 @@ h Shared status  PgUp/PgDn Pages  r Refresh  Esc Exit",
                     0,
                 )
             }
-            View::Cleanup(panel) => panel.body(),
+            View::Cleanup => self.cleanup.as_ref().expect("cleanup panel").body(),
             View::Share(panel) => panel.body(rows[1].height.saturating_sub(2)),
             View::Preferences(panel) => {
                 let (body, controls) = panel.body(rows[1].height.saturating_sub(2));
@@ -623,7 +714,7 @@ h Shared status  PgUp/PgDn Pages  r Refresh  Esc Exit",
         let notice = match &self.view {
             View::Preferences(panel) => &panel.notice,
             View::Share(panel) => &panel.notice,
-            View::Cleanup(panel) => &panel.notice,
+            View::Cleanup => &self.cleanup.as_ref().expect("cleanup panel").notice,
             _ => &self.notice,
         };
         let footer = if notice.is_empty() {
@@ -654,6 +745,12 @@ pub fn run(
             if let View::Share(share) = &mut panel.view {
                 share.poll();
             }
+            panel.poll_task();
+            if panel.cleanup.as_mut().is_some_and(CleanupPanel::poll)
+                && matches!(panel.view, View::Sync)
+            {
+                panel.open_sync();
+            }
             screen.draw(|frame| panel.draw(frame))?;
             if event::poll(Duration::from_millis(200))?
                 && let Event::Key(key) = event::read()?
@@ -669,6 +766,30 @@ pub fn run(
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn a_late_task_read_keeps_the_selection_on_the_task_list() {
+        let (sender, receiver) = mpsc::channel();
+        let mut panel = Panel::new("binding".to_owned(), "Synthetic".to_owned());
+        panel.tasks = vec![json!({"task_id":"a"}), json!({"task_id":"b"})];
+        panel.selected = Some("a".to_owned());
+        panel.reading = Some(TaskRead {
+            task: "a".to_owned(),
+            receiver,
+        });
+        panel.view = View::OpeningTask;
+
+        assert!(panel.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(panel.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        assert_eq!(panel.selected.as_deref(), Some("b"));
+        sender
+            .send(Ok(json!({"ok":true,"data":{"task_id":"a"}})))
+            .unwrap();
+        panel.poll_task();
+        assert!(matches!(panel.view, View::Tasks));
+        assert!(panel.detail.is_null());
+        assert_eq!(panel.selected.as_deref(), Some("b"));
+    }
 
     #[test]
     fn task_detail_explains_a_held_share_and_shows_refresh() {

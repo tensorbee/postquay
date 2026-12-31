@@ -2026,3 +2026,16 @@ The [implementer record](cycles/64/implementer.md) covers CLI59-002 and the perf
 | Startup could delay readiness while promoting interrupted external effects. | [Cycle 90](cycles/90/implementer.md) runs bounded promotion pages after readiness, with affected claims and effects held until recovery finishes. |
 | A scheduled cleanup could overwrite the result of a newer policy edit. | [Cycle 91](cycles/91/implementer.md) links the scheduled cleanup to the recorded policy audit head and finalises only its trim if the policy changed. |
 | An unconfirmed shared update could write again after restore when its earlier task event survived. | [Cycle 93](cycles/93/implementer.md) records the marker before sending. Replay recovers a surviving receipt and holds older work when the receipt is missing. |
+
+## Cycle 94 implementer follow-up
+
+| Finding | Disposition |
+|---|---|
+| TUI94-001 (P2). Shared task cleanup could stop drawing and handling keys while waiting on a server response. | [Cycle 94](cycles/94/implementer.md) keeps one pending request across navigation and returns to the same task in the list. A private synthetic service and 64 × 20 terminal reproduced the wait. |
+
+## Cycle 95 implementer follow-up
+
+| Finding | Disposition |
+|---|---|
+| TUI95-001 (P2). Local task detail could stop drawing and handling keys during a slow Git check. | [Cycle 95](cycles/95/implementer.md) performs task reads and workspace observation in the background and discards late results after the operator returns to the list. |
+| DOC95-001 (P3). The main guide's health-check example showed journal schema 22. | [Cycle 95](cycles/95/implementer.md) uses current `doctor` output from a disposable home. |

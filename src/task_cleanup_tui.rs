@@ -2,6 +2,20 @@
 use crate::{service, task_tui::text};
 use crossterm::event::{KeyCode, KeyEvent};
 use serde_json::{Value, json};
+use std::{sync::mpsc, thread};
+
+enum Action {
+    Status,
+    Change,
+    Preview,
+    Retire,
+    Evict,
+}
+
+struct Pending {
+    action: Action,
+    receiver: mpsc::Receiver<Result<Value, service::ServiceError>>,
+}
 
 pub struct CleanupPanel {
     binding: String,
@@ -10,6 +24,7 @@ pub struct CleanupPanel {
     status: Value,
     preview: Option<Value>,
     confirmation: String,
+    pending: Option<Pending>,
     pub notice: String,
 }
 
@@ -22,39 +37,95 @@ impl CleanupPanel {
             status: Value::Null,
             preview: None,
             confirmation: String::new(),
+            pending: None,
             notice: String::new(),
         };
         panel.refresh();
         panel
     }
 
-    fn request(&mut self, command: &str, input: Value) -> Option<Value> {
-        match service::task_operator(command, &self.binding, input) {
-            Ok(response) if response["ok"] == true => {
-                self.notice.clear();
-                Some(response["data"].clone())
-            }
-            Ok(response) => {
-                self.notice = text(&response["error"], "description");
-                None
-            }
-            Err(_) => {
-                self.notice = "The local service could not answer. Try again.".to_owned();
-                None
-            }
+    pub fn task_id(&self) -> &str {
+        &self.task
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn request(&mut self, command: &'static str, input: Value, action: Action) -> bool {
+        let binding = self.binding.clone();
+        let (sender, receiver) = mpsc::channel();
+        if thread::Builder::new()
+            .name("task-cleanup".to_owned())
+            .spawn(move || {
+                let _ = sender.send(service::task_operator(command, &binding, input));
+            })
+            .is_err()
+        {
+            self.notice = "Could not start the shared task request. Try again.".to_owned();
+            return false;
         }
+        self.notice.clear();
+        self.pending = Some(Pending { action, receiver });
+        true
     }
 
     fn refresh(&mut self) {
-        if let Some(status) = self.request(
+        self.request(
             "task_operator_shared_manage",
             json!({"task_id": self.task, "action": "status"}),
-        ) {
-            self.status = status;
+            Action::Status,
+        );
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let Some(pending) = &self.pending else {
+            return false;
+        };
+        let result = pending.receiver.try_recv();
+        if matches!(result, Err(mpsc::TryRecvError::Empty)) {
+            return false;
+        }
+        let action = self.pending.take().expect("request is present").action;
+        match result {
+            Ok(Ok(response)) if response["ok"] == true => {
+                let data = response["data"].clone();
+                match action {
+                    Action::Status | Action::Change => self.status = data,
+                    Action::Preview => self.preview = Some(data),
+                    Action::Retire => {
+                        self.status = data;
+                        self.notice = "Shared task retired.".to_owned();
+                    }
+                    Action::Evict => {
+                        self.notice = "This device's cached copy was evicted.".to_owned();
+                    }
+                }
+                true
+            }
+            Ok(Ok(response)) => {
+                self.notice = text(&response["error"], "description");
+                false
+            }
+            _ => {
+                self.notice = match action {
+                    Action::Status | Action::Preview => {
+                        "The local service could not answer. Try again."
+                    }
+                    Action::Change | Action::Retire | Action::Evict => {
+                        "The result could not be confirmed. Refresh before repeating the action."
+                    }
+                }
+                .to_owned();
+                false
+            }
         }
     }
 
     pub fn key(&mut self, key: KeyEvent) -> bool {
+        if self.is_pending() {
+            return key.code != KeyCode::Esc;
+        }
         if let Some(preview) = &self.preview {
             match key.code {
                 KeyCode::Esc => {
@@ -70,10 +141,10 @@ impl CleanupPanel {
                     self.confirmation.push(value);
                 }
                 KeyCode::Enter if self.confirmation == text(preview, "confirm") => {
-                    let command = if self.confirmation == "EVICT" {
-                        "task_operator_shared_evict"
+                    let (command, action) = if self.confirmation == "EVICT" {
+                        ("task_operator_shared_evict", Action::Evict)
                     } else {
-                        "task_operator_shared_manage"
+                        ("task_operator_shared_manage", Action::Retire)
                     };
                     let mut input = json!({
                         "task_id": self.task, "preview": preview["preview"], "confirm": self.confirmation,
@@ -81,15 +152,9 @@ impl CleanupPanel {
                     if self.confirmation == "RETIRE" {
                         input["action"] = json!("retire");
                     }
-                    self.preview = None;
-                    self.confirmation.clear();
-                    if let Some(result) = self.request(command, input) {
-                        if result["evicted"] == true {
-                            self.notice = "This device's cached copy was evicted.".to_owned();
-                        } else {
-                            self.status = result;
-                            self.notice = "Shared task retired.".to_owned();
-                        }
+                    if self.request(command, input, action) {
+                        self.preview = None;
+                        self.confirmation.clear();
                     }
                 }
                 _ => {}
@@ -107,24 +172,27 @@ impl CleanupPanel {
                 } else {
                     "archive"
                 };
-                if let Some(status) = self.request(
+                self.request(
                     "task_operator_shared_manage",
                     json!({"task_id": self.task, "action": action}),
-                ) {
-                    self.status = status;
-                }
+                    Action::Change,
+                );
             }
             KeyCode::Char('d')
                 if self.status["archived"] == true && self.status["can_manage"] == true =>
             {
-                self.preview = self.request(
+                self.request(
                     "task_operator_shared_manage",
                     json!({"task_id": self.task, "action": "preview"}),
+                    Action::Preview,
                 );
             }
             KeyCode::Char('e') if self.status["archived"] == true => {
-                self.preview =
-                    self.request("task_operator_shared_evict", json!({"task_id": self.task}));
+                self.request(
+                    "task_operator_shared_evict",
+                    json!({"task_id": self.task}),
+                    Action::Preview,
+                );
             }
             _ => {}
         }
@@ -136,6 +204,10 @@ impl CleanupPanel {
             "Shared task cleanup\n{}\nTask ID {}\n\n",
             self.label, self.task
         );
+        if self.is_pending() {
+            body.push_str("Waiting for the server. The request continues if you go back.");
+            return (body, "Esc Shared tasks", 0);
+        }
         if let Some(preview) = &self.preview {
             if preview["confirm"] == "EVICT" {
                 body.push_str(
@@ -191,5 +263,48 @@ impl CleanupPanel {
             "r Retry  Esc Shared tasks"
         };
         (body, controls, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    #[test]
+    fn a_slow_preview_keeps_back_available_and_waits_for_confirmation() {
+        let (sender, receiver) = mpsc::channel();
+        let mut panel = CleanupPanel {
+            binding: "fixture".to_owned(),
+            task: "task".to_owned(),
+            label: "Synthetic shared task".to_owned(),
+            status: json!({"archived": true, "retired": false, "can_manage": true}),
+            preview: None,
+            confirmation: String::new(),
+            pending: Some(Pending {
+                action: Action::Preview,
+                receiver,
+            }),
+            notice: String::new(),
+        };
+
+        panel.poll();
+        assert!(panel.body().0.contains("Waiting for the server"));
+        for key in [KeyCode::Char('r'), KeyCode::Char('d'), KeyCode::Enter] {
+            assert!(panel.key(KeyEvent::new(key, KeyModifiers::NONE)));
+        }
+        assert!(!panel.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(panel.is_pending());
+
+        sender
+            .send(Ok(
+                json!({"ok": true, "data": {"confirm": "RETIRE", "visible_records": 2}}),
+            ))
+            .unwrap();
+        panel.poll();
+        assert!(!panel.is_pending());
+        assert!(panel.body().0.contains("Retire 2 shared records?"));
+        assert!(panel.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(!panel.is_pending(), "the preview still requires the phrase");
     }
 }
