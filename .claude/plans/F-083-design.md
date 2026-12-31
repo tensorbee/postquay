@@ -6,7 +6,7 @@ Run the revision-linked exit scenario locally and across devices. Include OpenCo
 
 ## Design
 
-Follow [Review queue and operator guidance](../../docs/hld/18-task-memory-and-reviews.md#review-queue-and-operator-guidance). Inspect pilot fixtures, host-pilot.md, sprint exit evidence and docs/guide on the integration base before implementation.
+Follow [Review queue and operator guidance](../../docs/hld/18-task-memory-and-reviews.md#review-queue-and-operator-guidance). Exercise the local request, finding, changes-requested, fixed target, verification and clean sequence with the installed Claude Code and Codex tools under synthetic loopback model responses. Repeat the review across two disposable Postquay homes. Drop one response after the server commits and verify the same receipt on retry. Compare the two verdict heads in the queue, selected pass, export and stored events. Test visibility after the reviewer leaves and from a browser signed in as an unrelated channel member. Verify native skill and tool behavior separately in OpenCode, Pi and Oh My Pi.
 
 ## Tests
 

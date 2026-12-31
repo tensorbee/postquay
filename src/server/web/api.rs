@@ -1285,7 +1285,7 @@ async fn channel(
     Extension(context): Extension<AuthContext>,
     Path(channel_id): Path<String>,
 ) -> Reply {
-    let (channel, head_seq, agents) = runtime(&state)?
+    let (channel, head_seq, agents, reviews) = runtime(&state)?
         .read(move |connection| {
             let channel =
                 crate::server::membership::channel_detail(connection, &context, &channel_id)?;
@@ -1314,12 +1314,14 @@ async fn channel(
                     }))
                 },
             )?;
-            Ok((channel, head_seq, agents))
+            let reviews = crate::server::reviews::web_page(connection, &context, &channel_id)?;
+            Ok((channel, head_seq, agents, reviews))
         })
         .await?;
     let mut value = routes::channels::access_json(&channel);
     value["head_seq"] = json!(head_seq);
     value["agents"] = json!(agents);
+    value["reviews"] = json!(reviews);
     Ok(json_reply(value))
 }
 

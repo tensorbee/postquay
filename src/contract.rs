@@ -131,6 +131,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         remote_only: true,
     },
     CommandSpec {
+        name: "review",
+        actions: &["review_read", "review_write"],
+        remote_only: false,
+    },
+    CommandSpec {
         name: "memory",
         actions: &["memory_read", "memory_write"],
         remote_only: false,
@@ -386,6 +391,7 @@ mod tests {
                 "receipt",
                 "wait",
                 "attachment",
+                "review",
                 "memory",
             ]
         );
@@ -410,6 +416,7 @@ mod tests {
             "coordination",
             "transition",
             "transition-preview",
+            "review",
         ] {
             assert!(
                 names.contains(&expected),

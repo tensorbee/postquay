@@ -37,6 +37,7 @@ enum Drop {
     Receipt = 8,
     Offline = 9,
     HoldTaskUpdate = 10,
+    ReviewResponse = 11,
 }
 
 /// A loopback proxy in front of a real server.
@@ -100,6 +101,12 @@ impl DroppingProxy {
     /// has processed it.
     pub fn drop_next_response(&self) {
         self.mode.store(Drop::Response as u8, Ordering::SeqCst);
+    }
+
+    /// Forward one review request and lose its reply only after server commit.
+    pub fn drop_next_review_response(&self) {
+        self.mode
+            .store(Drop::ReviewResponse as u8, Ordering::SeqCst);
     }
 
     /// Forward the next `POST .../transitions` and drop its response after the
@@ -264,6 +271,17 @@ fn relay(
     }
     if is_transition && drop == Drop::TransitionThenReceipt as u8 {
         mode.store(Drop::Receipt as u8, Ordering::SeqCst);
+        let _ = client.shutdown(Shutdown::Both);
+        return Ok(());
+    }
+    if drop == Drop::ReviewResponse as u8
+        && request_line(&request).is_some_and(|line| {
+            line.starts_with("POST ")
+                && line.contains("/v1/channels/")
+                && line.contains("/reviews HTTP/")
+        })
+    {
+        mode.store(Drop::None as u8, Ordering::SeqCst);
         let _ = client.shutdown(Shutdown::Both);
         return Ok(());
     }

@@ -492,15 +492,36 @@ pub struct AttachmentRef {
 
 pub enum TaskMemoryAction {
     Publish(Value),
-    Update { task_id: String, body: Value },
-    Manage { task_id: String, body: Value },
-    Read { task_id: Option<String>, after: i64 },
+    RequestReview(Value),
+    MutateReview {
+        generation: i64,
+        mutation: Box<crate::review::mutations::Mutation>,
+        root: String,
+    },
+    ShowReview(crate::review_local::Query),
+    ListReviews(Option<String>),
+    Update {
+        task_id: String,
+        body: Value,
+    },
+    Manage {
+        task_id: String,
+        body: Value,
+    },
+    Read {
+        task_id: Option<String>,
+        after: i64,
+    },
 }
 
 impl std::fmt::Debug for TaskMemoryAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Publish(_) => "Publish",
+            Self::RequestReview(_) => "RequestReview",
+            Self::MutateReview { .. } => "MutateReview",
+            Self::ShowReview(_) => "ShowReview",
+            Self::ListReviews(_) => "ListReviews",
             Self::Update { .. } => "Update",
             Self::Manage { .. } => "Manage",
             Self::Read { .. } => "Read",
@@ -2179,6 +2200,114 @@ fn run_job(
                     return Err(WorkerFailure::InvalidResponse);
                 }
                 match action {
+                    TaskMemoryAction::RequestReview(mut body) => {
+                        if !capabilities["capabilities"]
+                            .as_array()
+                            .is_some_and(|items| {
+                                items
+                                    .iter()
+                                    .any(|item| item == crate::server::reviews::CAPABILITY)
+                            })
+                        {
+                            return Err(WorkerFailure::Remote("unsupported".into()));
+                        }
+                        body["session_id"] = serde_json::json!(session_id);
+                        remote_body(cache, identity, store, remote, |token| {
+                            remote.request_review(&identity.origin, token, &channel_id, &body)
+                        })
+                    }
+                    TaskMemoryAction::MutateReview {
+                        generation,
+                        mutation,
+                        root,
+                    } => {
+                        if !capabilities["capabilities"]
+                            .as_array()
+                            .is_some_and(|items| {
+                                items
+                                    .iter()
+                                    .any(|item| item == crate::server::reviews::CAPABILITY)
+                            })
+                        {
+                            return Err(WorkerFailure::Remote("unsupported".into()));
+                        }
+                        use crate::review::mutations::Action;
+                        let observed_head = if matches!(
+                            mutation.action,
+                            Action::Verdict { .. } | Action::Assess { .. } | Action::Block { .. }
+                        ) {
+                            let query = crate::review_local::Query {
+                                review_id: mutation.review_id.clone(),
+                                pass: Some(mutation.pass),
+                            };
+                            let view = remote_body(cache, identity, store, remote, |token| {
+                                remote.show_review(
+                                    &identity.origin,
+                                    token,
+                                    &channel_id,
+                                    &session_id,
+                                    &query,
+                                )
+                            })?;
+                            let checkout = std::path::Path::new(&root);
+                            (crate::review_local::target_state(&view, checkout, None)
+                                == "available")
+                                .then(|| view["target"]["revision"]["head"].as_str())
+                                .flatten()
+                                .map(str::to_owned)
+                        } else {
+                            None
+                        };
+                        let body = serde_json::json!({
+                            "session_id": session_id, "generation": generation,
+                            "mutation": mutation, "observed_head": observed_head,
+                        });
+                        remote_body(cache, identity, store, remote, |token| {
+                            remote.mutate_review(&identity.origin, token, &channel_id, &body)
+                        })
+                    }
+                    TaskMemoryAction::ListReviews(after) => {
+                        if !capabilities["capabilities"]
+                            .as_array()
+                            .is_some_and(|items| {
+                                items
+                                    .iter()
+                                    .any(|item| item == crate::server::reviews::CAPABILITY)
+                            })
+                        {
+                            return Err(WorkerFailure::Remote("unsupported".into()));
+                        }
+                        remote_body(cache, identity, store, remote, |token| {
+                            remote.list_reviews(
+                                &identity.origin,
+                                token,
+                                &channel_id,
+                                &session_id,
+                                after.as_deref(),
+                            )
+                        })
+                    }
+                    TaskMemoryAction::ShowReview(query) => {
+                        if !capabilities["capabilities"]
+                            .as_array()
+                            .is_some_and(|items| {
+                                items
+                                    .iter()
+                                    .any(|item| item == crate::server::reviews::CAPABILITY)
+                            })
+                        {
+                            return Err(WorkerFailure::Remote("unsupported".into()));
+                        }
+                        remote_body(cache, identity, store, remote, |token| {
+                            remote.show_review(
+                                &identity.origin,
+                                token,
+                                &channel_id,
+                                &session_id,
+                                &query,
+                            )
+                        })
+                    }
                     TaskMemoryAction::Publish(mut body) => {
                         body["session_id"] = serde_json::json!(session_id);
                         remote_body(cache, identity, store, remote, |token| {

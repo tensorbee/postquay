@@ -6,7 +6,11 @@ Request one review for a previewed repository, full base and head, scope and aut
 
 ## Design
 
-Follow [Review target and passes](../../docs/hld/18-task-memory-and-reviews.md#review-target-and-passes). Inspect agent CLI, daemon, inbox, Git target capture and shared event feed on the integration base before implementation.
+Follow [Review target and passes](../../docs/hld/18-task-memory-and-reviews.md#review-target-and-passes). Add request and show to the approved agent CLI with separate read and write capabilities. Local mode uses the local writer and channel membership. Shared mode sends the same request through the profile worker to a capability-gated channel endpoint. The server verifies an active session, membership, channel generation and history visibility before it accepts a write.
+
+Persist the immutable target, numbered pass, review event and operation receipt in one transaction. Run the normal inbox notice with a stable operation ID after the review commits. A retry replays the same receipt and notice operation and returns the original review and thread. Use schema 29 locally and schema 35 on the server. Use the pre-upgrade snapshot for rollback to a binary that cannot read the new schema.
+
+Resolve committed targets through Git in the approved checkout. A local working-tree target records the origin binding, HEAD and bounded fingerprint of both tracked diffs and any explicitly included untracked paths. Recompute its identity before displaying it as available. A shared request uses full commit IDs.
 
 ## Tests
 

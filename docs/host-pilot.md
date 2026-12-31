@@ -255,3 +255,19 @@ synthetic bodies, subjects, launcher path and tokens it created, and asserts no
   credential store or real agent message is used (S9-O1). Linux x86-64 is passed
   locally; Linux arm64 and macOS remain pending (S11-O4); Windows is deferred
   (S11-O1).
+
+## Revision-linked review pilot, S16
+
+On Linux x86-64, Claude Code 2.1.358 requested review of synthetic revision `50da32eac2dda401389fdda8a7669bde26a1729f` through its native Bash tool. Codex 0.179.0 read the pass, inspected the Git diff, recorded a finding and issued changes requested for that revision. Claude Code requested re-review at `59828e1a95802333658e07cab3bc24435ab278c7`. Codex saw the finding awaiting verification, inspected the replacement diff, recorded verified evidence and issued clean on the second revision. The first verdict remained on pass 1. Both native hosts used synthetic loopback model responses in disposable worktrees.
+
+| Native reviewer | Version | Request, read and record |
+|---|---|---|
+| OpenCode | 2.5.1 | Loaded the managed project skill and used its native shell to read the target, record a finding and verdict, and request a second review. Target `9b624a91db5bc93512aac6f98c7da464e15ebe00`. |
+| Pi | 1.12.0 | Loaded the Pi project skill and used its native Bash tool for the same actions. Target `63c44e6655874c2a6b5bc4f7e3bbd4d0ace092ea`. |
+| Oh My Pi | 19.9.1 | Loaded the Oh My Pi project skill and used its native Bash tool for the same actions. Target `e8c2a01057203fed3f4c16138616d589af3ff5c0`. |
+
+Each host ran in its own disposable home with synthetic loopback model responses. A session bound to a different project could not read the review. Grok Build and Antigravity native review flows, real provider traffic, macOS and Windows review runs remain unverified.
+
+A separate loopback fixture repeated the full review across two Postquay homes and Git checkouts. The receiving checkout first lacked the Git objects and the review was blocked without a verdict. The proxy dropped a response after commit, and retrying the original operation returned its review and inbox thread. A second pass recorded the exact fixed head, and the queue, thread, selected-pass Markdown export and stored verdict events agreed. The reviewer then left the channel and the same binding could no longer read the review. The serverless fixture also invalidated a same-machine diff after an included untracked file changed. Git transfer and review findings used synthetic content.
+
+The 64 × 20 terminal queue and both offline HTML guides passed keyboard checks. Chromium at 390 and 1,280 pixels also passed keyboard refresh and axe checks on the signed-in review queue against the loopback server. The browser changed from Review requested to Blocked on the same pass after the reviewer reported the missing checkout objects.

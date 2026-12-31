@@ -321,6 +321,12 @@ enum Route {
     TaskTui {
         preferences: bool,
     },
+    ReviewTui,
+    ReviewExport {
+        id: String,
+        pass: i64,
+    },
+    AgentReviewList(Option<String>),
     Help,
     AgentContext,
     AgentSend(Vec<String>),
@@ -342,6 +348,8 @@ enum Route {
     AgentReceipt(String),
     AgentMemoryMcp,
     AgentMemoryWrite(&'static str),
+    AgentReviewShow(String, Option<i64>),
+    AgentReviewMutation(&'static str),
     AgentMemoryResume(String, Option<i64>),
     AgentMemoryList(Option<String>),
     AgentMemoryStop,
@@ -514,6 +522,18 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::Demo(flags) => demo(flags),
         Route::Tui(flags) => tui(flags),
         Route::TaskTui { preferences } => task_tui(preferences),
+        Route::ReviewTui => review_tui(),
+        Route::ReviewExport { id, pass } => review_export(&id, pass),
+        Route::AgentReviewList(after) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            service_result(service::task_memory(
+                "review_list",
+                session,
+                serde_json::json!({"after":after}),
+            ))
+        }
         Route::Help => {
             print!("{}{}", banner(), help());
             ExitCode::SUCCESS
@@ -544,6 +564,39 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 Ok(input) => service_result(service::task_memory(command, session, input)),
                 Err(error) => failure(error),
             }
+        }
+        Route::AgentReviewMutation(kind) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            match stdin_payload() {
+                Ok(mut input) => {
+                    let Some(action) = input
+                        .get_mut("action")
+                        .and_then(serde_json::Value::as_object_mut)
+                    else {
+                        return failure(ErrorBody::invalid_payload());
+                    };
+                    if action
+                        .insert("kind".to_owned(), serde_json::json!(kind))
+                        .is_some()
+                    {
+                        return failure(ErrorBody::invalid_payload());
+                    }
+                    service_result(service::task_memory("review_mutate", session, input))
+                }
+                Err(error) => failure(error),
+            }
+        }
+        Route::AgentReviewShow(review_id, pass) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            service_result(service::task_memory(
+                "review_show",
+                session,
+                serde_json::json!({"review_id": review_id, "pass": pass}),
+            ))
         }
         Route::AgentMemoryStop => agent_memory_stop(session.as_deref()),
         Route::AgentSharedMemory { task, after } => {
@@ -853,6 +906,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                     first.as_str(),
                     "demo"
                         | "tui"
+                        | "review"
                         | "service"
                         | "serve"
                         | "channel"
@@ -887,6 +941,22 @@ fn route(args: &[String], has_session: bool) -> Route {
             Route::CommandHelp(asked_for_help(args).unwrap_or_default())
         }
         [first, rest @ ..] if first == "demo" => route_terminal(rest, false),
+        [first, second] if first == "tui" && second == "reviews" => Route::ReviewTui,
+        [first, second, args @ ..] if first == "review" && second == "export" => {
+            match parse_command_args(args, &["id", "pass"], &[]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let id = values.remove("id");
+                    let pass = values
+                        .remove("pass")
+                        .and_then(|value| value.parse::<i64>().ok());
+                    match (id, pass) {
+                        (Some(id), Some(pass)) if pass > 0 => Route::ReviewExport { id, pass },
+                        _ => Route::Failure(ErrorBody::invalid_payload()),
+                    }
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
         [first, second] if first == "tui" && second == "tasks" => {
             Route::TaskTui { preferences: false }
         }
@@ -3554,6 +3624,50 @@ fn route_agent(args: &[String]) -> Route {
         return Route::Failure(ErrorBody::json_required());
     }
     match operation {
+        "review" if exact(args, &["review", "request", "--stdin", "--json"]) => {
+            Route::AgentMemoryWrite("review_request")
+        }
+        "review" if args.get(1).is_some_and(|verb| verb == "list") => {
+            match parse_command_args(&args[2..], &["after"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    Route::AgentReviewList(values.remove("after"))
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
+        "review" if exact(args, &["review", "block", "--stdin", "--json"]) => {
+            Route::AgentReviewMutation("block")
+        }
+        "review" if exact(args, &["review", "finding", "--stdin", "--json"]) => {
+            Route::AgentReviewMutation("finding")
+        }
+        "review" if exact(args, &["review", "assess", "--stdin", "--json"]) => {
+            Route::AgentReviewMutation("assess")
+        }
+        "review" if exact(args, &["review", "verdict", "--stdin", "--json"]) => {
+            Route::AgentReviewMutation("verdict")
+        }
+        "review" if exact(args, &["review", "rerequest", "--stdin", "--json"]) => {
+            Route::AgentReviewMutation("rerequest")
+        }
+        "review" if args.get(1).is_some_and(|verb| verb == "show") => {
+            match parse_command_args(&args[2..], &["id", "pass"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let Some(id) = values.remove("id") else {
+                        return Route::Failure(ErrorBody::invalid_payload());
+                    };
+                    let pass = match values.remove("pass") {
+                        Some(value) => match value.parse::<i64>() {
+                            Ok(pass) if pass > 0 => Some(pass),
+                            _ => return Route::Failure(ErrorBody::invalid_payload()),
+                        },
+                        None => None,
+                    };
+                    Route::AgentReviewShow(id, pass)
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
         "memory" if exact(args, &["memory", "create", "--stdin", "--json"]) => {
             Route::AgentMemoryWrite("memory_create")
         }
@@ -6008,29 +6122,79 @@ fn task_tui(preferences: bool) -> ExitCode {
             }
         };
     }
-    let folder = match std::env::current_dir().and_then(|path| path.canonicalize()) {
-        Ok(folder) => folder,
-        Err(_) => return failure(ErrorBody::invalid_payload()),
+
+    let (id, project) = match review_folder_binding() {
+        Ok(binding) => binding,
+        Err(exit) => return exit,
     };
-    let Some(folder) = folder.to_str() else {
-        return failure(ErrorBody::invalid_payload());
-    };
-    let value = match service::folder_binding(folder) {
-        Ok(value) if value["ok"] == true => value,
-        Ok(value) => return print_service_value(&value),
-        Err(error) => return service_failure(error),
-    };
-    let binding = &value["data"]["binding"];
-    let (Some(id), Some(project)) = (binding["binding_id"].as_str(), binding["channel"].as_str())
-    else {
-        return failure(ErrorBody::invalid_payload());
-    };
-    match crate::task_tui::run(id.to_owned(), project.to_owned(), false) {
+    match crate::task_tui::run(id, project, false) {
         Ok(outcome) => ExitCode::from(outcome.exit_code()),
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn review_folder_binding() -> Result<(String, String), ExitCode> {
+    let folder = match std::env::current_dir().and_then(|path| path.canonicalize()) {
+        Ok(folder) => folder,
+        Err(_) => return Err(failure(ErrorBody::invalid_payload())),
+    };
+    let Some(folder) = folder.to_str() else {
+        return Err(failure(ErrorBody::invalid_payload()));
+    };
+    let value = match service::folder_binding(folder) {
+        Ok(value) if value["ok"] == true => value,
+        Ok(value) => return Err(print_service_value(&value)),
+        Err(error) => return Err(service_failure(error)),
+    };
+    let binding = &value["data"]["binding"];
+    let (Some(id), Some(project)) = (binding["binding_id"].as_str(), binding["channel"].as_str())
+    else {
+        return Err(failure(ErrorBody::invalid_payload()));
+    };
+
+    Ok((id.to_owned(), project.to_owned()))
+}
+
+fn review_tui() -> ExitCode {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return failure(ErrorBody::new(
+            "tui_required",
+            false,
+            "Open Reviews in an interactive terminal.",
+        ));
+    }
+    let (binding, channel) = match review_folder_binding() {
+        Ok(binding) => binding,
+        Err(exit) => return exit,
+    };
+    match crate::review_tui::run(binding, channel) {
+        Ok(outcome) => ExitCode::from(outcome.exit_code()),
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn review_export(id: &str, pass: i64) -> ExitCode {
+    let (binding, _) = match review_folder_binding() {
+        Ok(binding) => binding,
+        Err(exit) => return exit,
+    };
+    match service::task_operator(
+        "review_operator_show",
+        &binding,
+        serde_json::json!({"review_id":id,"pass":pass}),
+    ) {
+        Ok(reply) if reply["ok"] == true => {
+            print!("{}", crate::review::queue::markdown(&reply["data"]));
+            ExitCode::SUCCESS
+        }
+        Ok(reply) => print_service_value(&reply),
+        Err(error) => service_failure(error),
     }
 }
 
@@ -6186,6 +6350,9 @@ All commands:
                                 A window below 64x20 shows a resize hint and
                                 blocks every change.
   postquay tui tasks             Create or resume a task in the bound folder.
+  postquay tui reviews           Open the review queue for the bound folder.
+  postquay review export --id ID --pass NUMBER
+                                 Export the selected pass as Markdown.
   postquay tui preferences       Inspect or edit personal preferences on this device.
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
@@ -6743,6 +6910,14 @@ All commands:
   postquay agent memory append --stdin --json
   postquay agent memory list [--after ID] --json
   postquay agent memory resume --task ID [--before SEQUENCE] --json
+  postquay agent review list [--after ID] --json
+  postquay agent review block --stdin --json
+  postquay agent review request --stdin --json
+  postquay agent review finding --stdin --json
+  postquay agent review assess --stdin --json
+  postquay agent review verdict --stdin --json
+  postquay agent review rerequest --stdin --json
+  postquay agent review show --id ID [--pass NUMBER] --json
   postquay agent memory edit-brief --stdin --json
   postquay agent memory stage --stdin --json
   postquay agent memory shared [--task ID] [--after ORDER] --json

@@ -1,14 +1,14 @@
-# Current Sprint, S15
+# Current Sprint, S16
 
-Branch: `sprint/s15`
+Branch: `sprint/s16`
 
-## S15, Seven-harness rollout
+## S16, Revision-linked review requests
 
-Milestone: One resume contract across seven harnesses
+Milestone: Verify a fix at its exact revision
 
-Goal: Make task discovery, save and resume usable across the supported harnesses.
+Goal: Make requests, findings, re-review and verdict history easy to follow locally and across devices.
 
-Exit: Record per-harness local resume, explicit save, automatic capture where supported and manual fallback. Run a cross-device handoff using different harnesses and identify every unverified host or OS. Verify the per-host and MCP HTML instructions.
+Exit: Request review at A, record a finding, fix at B and verify B in a new pass. Repeat across two disposable homes and a loopback server, with an unavailable commit and reconnect retry. Verify the review, recovery and export HTML examples.
 
 Design: [docs/hld/18-task-memory-and-reviews.md](../hld/18-task-memory-and-reviews.md)
 
@@ -16,9 +16,10 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-077 | [plan](../../.claude/plans/F-077-design.md) | Grok Build, Antigravity, OpenCode, Pi and Oh My Pi adapters | L | done | - | F-072, F-050 |
-| F-078 | [plan](../../.claude/plans/F-078-design.md) | Optional local MCP bridge | M | done | - | F-072, F-074 |
-| F-079 | [plan](../../.claude/plans/F-079-design.md) | Seven-host pilot and operator guide | L | done | - | F-073, F-075, F-076, F-077, F-078 |
+| F-080 | [plan](../../.claude/plans/F-080-design.md) | Request a review of a fixed Git revision | M | done | - | F-071, F-075 |
+| F-081 | [plan](../../.claude/plans/F-081-design.md) | Findings, verdicts and re-review | L | done | - | F-080 |
+| F-082 | [plan](../../.claude/plans/F-082-design.md) | Review queue and evidence export | M | done | - | F-081 |
+| F-083 | [plan](../../.claude/plans/F-083-design.md) | Local and cross-machine review pilot | M | done | - | F-082, F-079 |
 
 Ready to start: none
 

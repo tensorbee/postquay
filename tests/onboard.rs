@@ -1354,3 +1354,277 @@ fn two_computers_see_the_same_explicit_shared_task() {
         },
     );
 }
+
+#[test]
+fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    if !inside_disposable_keyring(
+        "two_computers_replay_a_review_request_and_report_a_missing_commit",
+    ) {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    server.pin_origin_as(&config, &origin);
+    let proxy = support::proxy::DroppingProxy::start(server.address, 0);
+    let invite = invite_link(&origin, "sam");
+    let proxied_invite = format!(
+        "http://{}/join/{}",
+        proxy.address(),
+        invite.rsplit('/').next().unwrap(),
+    );
+    let owner = Computer::new();
+    let reviewer = Computer::new();
+    text(&owner.run(&["connect", &proxied_invite, "--yes"]));
+    text(&owner.run(&[
+        "here",
+        "--channel",
+        "revision-review",
+        "--agent",
+        "builder",
+        "--yes",
+    ]));
+    text(&reviewer.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    text(&reviewer.run(&[
+        "here",
+        "--channel",
+        "revision-review",
+        "--agent",
+        "reviewer",
+        "--yes",
+    ]));
+    let send = |input: &Value| {
+        owner.run_in(
+            owner.folder.path(),
+            &[
+                "run",
+                env!("CARGO_BIN_EXE_postquay"),
+                "agent",
+                "review",
+                "request",
+                "--stdin",
+                "--json",
+            ],
+            &input.to_string(),
+        )
+    };
+    let input = json!({
+        "operation_id":Uuid::new_v4().to_string(), "reviewer": "reviewer",
+        "target":{"repository":"synthetic","base":"a".repeat(40),"head":"b".repeat(40),"scope":"Review the specified change"},
+    });
+    proxy.drop_next_review_response();
+    let lost = send(&input);
+    assert!(!lost.status.success(), "{lost:?}");
+    let lost = support::agent::envelope(&lost);
+    assert_eq!(lost["error"]["operation_id"], input["operation_id"]);
+    let receipt: Value = serde_json::from_str(&text(&send(&input))).expect("receipt");
+    assert_eq!(receipt["data"]["replayed"], true);
+    let replay: Value = serde_json::from_str(&text(&send(&input))).expect("replay");
+    let id = receipt["data"]["review_id"].as_str().unwrap();
+    assert_eq!(replay["data"]["review_id"], id);
+    assert_eq!(replay["data"]["thread_id"], receipt["data"]["thread_id"]);
+    assert_eq!(replay["data"]["replayed"], true);
+    let mut different = input;
+    different["target"]["working_tree"] = json!({});
+    assert!(!send(&different).status.success());
+    let view = reviewer.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "review",
+        "show",
+        "--id",
+        id,
+        "--json",
+    ]);
+    let view: Value = serde_json::from_str(&text(&view)).expect("review");
+    assert_eq!(view["data"]["target_state"], "target_unavailable");
+    assert_eq!(view["data"]["target"]["revision"]["head"], "b".repeat(40));
+    assert!(view["data"]["verdict"].is_null());
+    let count: i64 = support::server::open_db(
+        server
+            .directory
+            .as_ref()
+            .unwrap()
+            .path()
+            .join("server.sqlite3"),
+    )
+    .query_row(
+        "SELECT count(*) FROM review_threads WHERE review_id = ?1",
+        [id],
+        |row| row.get(0),
+    )
+    .expect("row count");
+    assert_eq!(count, 1);
+    let mutation = |computer: &Computer, verb: &str, review: &str, pass: i64, action: Value| {
+        let input = json!({
+            "operation_id":Uuid::new_v4().to_string(), "review_id":review, "pass":pass, "action":action,
+        });
+        computer.agent(&["review", verb, "--stdin"], &input.to_string())
+    };
+    mutation(
+        &reviewer,
+        "block",
+        id,
+        1,
+        json!({
+            "reason":"The requested Git objects are unavailable in this checkout.",
+        }),
+    );
+    let blocked = reviewer.agent(&["review", "list"], "");
+    assert_eq!(blocked["reviews"][0]["review_id"], id);
+    assert_eq!(blocked["reviews"][0]["status"], "blocked");
+    let git = |folder: &Path, args: &[&str]| {
+        let mut command = Command::new("git");
+        command
+            .current_dir(folder)
+            .args([
+                "-c",
+                "user.name=Synthetic",
+                "-c",
+                "user.email=synthetic@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args);
+        text(&command.output().expect("local Git"))
+    };
+    for computer in [&owner, &reviewer] {
+        git(computer.folder.path(), &["init", "--quiet", "--template="]);
+    }
+    let commit = |title: &str| {
+        std::fs::write(owner.folder.path().join("change.txt"), title).expect("fixture change");
+        git(owner.folder.path(), &["add", "change.txt"]);
+        git(owner.folder.path(), &["commit", "--quiet", "-m", title]);
+        git(owner.folder.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned()
+    };
+    let base = commit("Initial commit");
+    let head = commit("Candidate change");
+    let fetch = |revision: &str| {
+        git(
+            reviewer.folder.path(),
+            &[
+                "fetch",
+                "--quiet",
+                owner.folder.path().to_str().unwrap(),
+                revision,
+            ],
+        );
+    };
+    fetch(&head);
+    let target = |head: &str| json!({"repository":"synthetic","base":base,"head":head,"scope":"Review the selected change"});
+    let request = json!({
+        "operation_id":Uuid::new_v4().to_string(),"reviewer":"reviewer","target":target(&head),
+    });
+    let opened = owner.agent(&["review", "request", "--stdin"], &request.to_string());
+    let id = opened["review_id"].as_str().unwrap();
+    let finding = mutation(
+        &reviewer,
+        "finding",
+        id,
+        1,
+        json!({
+            "summary":"Improve the change", "path":"change.txt","line":1,"side":"head",
+        }),
+    );
+    mutation(
+        &reviewer,
+        "verdict",
+        id,
+        1,
+        json!({
+            "head":head,"result":"changes_requested","evidence":"Reviewed revision A.",
+        }),
+    );
+    let fixed = commit("Verified change");
+    fetch(&fixed);
+    let pass_two = mutation(&owner, "rerequest", id, 1, json!({"target":target(&fixed)}));
+    assert_eq!(pass_two["pass"], 2);
+    assert_eq!(pass_two["thread_id"], opened["thread_id"]);
+    mutation(
+        &reviewer,
+        "assess",
+        id,
+        2,
+        json!({
+            "finding_id":finding["finding_id"],"state":"verified","evidence":"Checked the fixed content.",
+        }),
+    );
+    mutation(
+        &reviewer,
+        "verdict",
+        id,
+        2,
+        json!({
+            "head":fixed,"result":"clean","evidence":"Reviewed revision B.",
+        }),
+    );
+    let active = reviewer.agent(&["review", "show", "--id", id], "");
+    assert_eq!(active["verdict"]["head"], fixed);
+    assert_eq!(active["findings"][0]["state"], "verified");
+    let historical = reviewer.agent(&["review", "show", "--id", id, "--pass", "1"], "");
+    assert_eq!(historical["verdict"]["head"], head);
+    assert_eq!(historical["verdict"]["result"], "changes_requested");
+    let queue = reviewer.agent(&["review", "list"], "");
+    let rows = queue["reviews"].as_array().unwrap();
+    assert_eq!(rows.iter().filter(|row| row["review_id"] == id).count(), 1);
+    assert!(
+        rows.iter()
+            .any(|row| row["review_id"] == id && row["status"] == "clean" && row["head"] == fixed)
+    );
+    let export = reviewer.run(&["review", "export", "--id", id, "--pass", "2"]);
+    let markdown = text(&export);
+    assert!(markdown.contains(&format!("Head `{fixed}`")));
+    assert!(markdown.contains("Reviewed revision B."));
+    let database = support::server::open_db(
+        server
+            .directory
+            .as_ref()
+            .unwrap()
+            .path()
+            .join("server.sqlite3"),
+    );
+    let verdicts: Vec<String> = database
+        .prepare(
+            "SELECT json_extract(event_json, '$.head') FROM review_events
+         WHERE review_id = ?1 AND event_kind = 'verdict' ORDER BY pass",
+        )
+        .unwrap()
+        .query_map([id], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(verdicts, [head, fixed]);
+    let profile = profiles(&reviewer)[0]["name"].as_str().unwrap().to_owned();
+    text(&reviewer.run(&[
+        "channel",
+        "account-leave",
+        "--profile",
+        &profile,
+        "--channel",
+        "revision-review",
+        "--yes",
+    ]));
+    let withdrawn = reviewer.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "review",
+        "show",
+        "--id",
+        id,
+        "--json",
+    ]);
+    assert!(!withdrawn.status.success(), "{withdrawn:?}");
+    assert!(!String::from_utf8_lossy(&withdrawn.stdout).contains("Reviewed revision B."));
+}

@@ -45,14 +45,19 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     let db = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
     db.busy_timeout(std::time::Duration::from_secs(5))
         .expect("busy timeout");
-    db.execute_batch("DROP TABLE shared_task_retirement_local; DROP TABLE shared_task_outbox; DROP TABLE shared_task_received; DROP TABLE shared_task_cursors; DROP TABLE task_publications; DROP TABLE personal_preferences; DROP TABLE removed_task_operations; DROP TABLE task_removals; DROP TABLE task_brief_edits; DROP TABLE task_events; DROP TABLE tasks; PRAGMA user_version = 22;")
+    db.execute_batch("DROP TABLE review_receipts;
+                 DROP TABLE review_events;
+                 DROP TABLE review_findings;
+                 DROP TABLE review_passes;
+                 DROP TABLE review_threads;
+                 DROP TABLE shared_task_retirement_local; DROP TABLE shared_task_outbox; DROP TABLE shared_task_received; DROP TABLE shared_task_cursors; DROP TABLE task_publications; DROP TABLE personal_preferences; DROP TABLE removed_task_operations; DROP TABLE task_removals; DROP TABLE task_brief_edits; DROP TABLE task_events; DROP TABLE tasks; PRAGMA user_version = 22;")
         .expect("fixture retains the schema 22 project data");
     daemon = agent::start(&home);
     agent::wait_ready(&home);
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 28);
+    assert_eq!(version, 29);
 
     let create = json!({
         "operation_id": Uuid::new_v4().to_string(),
@@ -137,7 +142,12 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     {
         let conn = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
         conn.execute_batch(
-            "DROP TABLE shared_task_retirement_local; DROP TABLE shared_task_outbox; DROP TABLE shared_task_received; DROP TABLE shared_task_cursors; DROP TABLE task_publications; DROP TABLE personal_preferences;
+            "DROP TABLE review_receipts;
+                 DROP TABLE review_events;
+                 DROP TABLE review_findings;
+                 DROP TABLE review_passes;
+                 DROP TABLE review_threads;
+                 DROP TABLE shared_task_retirement_local; DROP TABLE shared_task_outbox; DROP TABLE shared_task_received; DROP TABLE shared_task_cursors; DROP TABLE task_publications; DROP TABLE personal_preferences;
              DROP TABLE removed_task_operations;
              DROP TABLE task_removals;
              ALTER TABLE tasks DROP COLUMN archived;
@@ -739,4 +749,324 @@ fn local_mcp_reuses_the_scoped_memory_operations() {
     assert_eq!(payload(3), cli_read);
     drop(daemon);
     agent::cleanup(&home);
+}
+
+#[test]
+fn review_requests_pin_targets_and_replay_one_notice() {
+    let home = agent::home();
+    let _daemon = agent::start(&home);
+    agent::wait_ready(&home);
+    let (root, first) = project(&home, "review-test");
+    git(&root, &["init", "--quiet", "--template="]);
+    std::fs::write(root.join("change.txt"), "initial").expect("initial file");
+    git(&root, &["add", "change.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "Initial"]);
+    let base = git(&root, &["rev-parse", "HEAD"]);
+    std::fs::write(root.join("change.txt"), "proposed").expect("proposed change");
+    git(&root, &["commit", "--quiet", "-am", "Proposed"]);
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let reviewer_root = home.join("reviewer");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            reviewer_root.to_str().unwrap(),
+            &head,
+        ],
+    );
+    let second = agent::bind(&home, &reviewer_root, "review-test", "reviewer");
+    let (foreign, unrelated) = project(&home, "unrelated-review");
+    let request = |input: &Value| {
+        agent::session_run_stdin(
+            &home,
+            &root,
+            &first,
+            &["agent", "review", "request", "--stdin", "--json"],
+            input.to_string().as_bytes(),
+        )
+    };
+    let input = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "reviewer": "reviewer",
+        "target": {"repository": "synthetic", "base":base, "head":head, "scope":"Read the change."},
+    });
+    let receipt = ok(request(&input));
+    let replay = ok(request(&input));
+    assert_eq!(receipt["review_id"], replay["review_id"]);
+    assert_eq!(receipt["thread_id"], replay["thread_id"]);
+    assert_eq!(replay["replayed"], true);
+    let mut changed = input.clone();
+    changed["target"]["scope"] = json!("Different scope");
+    error(request(&changed), "operation_conflict");
+    let id = receipt["review_id"].as_str().expect("review ID");
+    let args = ["agent", "review", "show", "--id", id, "--json"];
+    error(
+        agent::session_run_in(&home, &foreign, &unrelated, &args),
+        "not_found",
+    );
+    let inbox = ok(agent::session_run_in(
+        &home,
+        &reviewer_root,
+        &second,
+        &["agent", "inbox", "--json"],
+    ));
+    let notices = inbox["messages"].as_array().unwrap();
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|message| message.to_string().contains(id))
+            .count(),
+        1,
+        "{inbox}"
+    );
+    git(
+        &root,
+        &[
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "Move the branch",
+        ],
+    );
+    let view = ok(agent::session_run_in(&home, &reviewer_root, &second, &args));
+    assert_eq!(view["target"]["revision"]["head"], head);
+    assert_eq!(view["target_state"], "available");
+
+    let mut missing = input.clone();
+    missing["operation_id"] = json!(Uuid::new_v4().to_string());
+    missing["target"]["head"] = json!("f".repeat(40));
+    let missing = ok(request(&missing));
+    let view = ok(agent::session_run_in(
+        &home,
+        &reviewer_root,
+        &second,
+        &[
+            "agent",
+            "review",
+            "show",
+            "--id",
+            missing["review_id"].as_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(view["target_state"], "target_unavailable");
+    assert!(view["verdict"].is_null());
+
+    let mut dirty = input;
+    dirty["operation_id"] = json!(Uuid::new_v4().to_string());
+    dirty["target"]["head"] = json!(git(&root, &["rev-parse", "HEAD"]));
+    dirty["target"]["working_tree"] = json!({"include_untracked":["draft.txt"]});
+    std::fs::write(root.join("draft.txt"), "draft").expect("included untracked file");
+    let dirty = ok(request(&dirty));
+    let args = [
+        "agent",
+        "review",
+        "show",
+        "--id",
+        dirty["review_id"].as_str().unwrap(),
+        "--json",
+    ];
+    assert_eq!(
+        ok(agent::session_run_in(&home, &reviewer_root, &second, &args))["target_state"],
+        "available"
+    );
+    std::fs::write(root.join("draft.txt"), "changed").expect("changed untracked file");
+    assert_eq!(
+        ok(agent::session_run_in(&home, &reviewer_root, &second, &args))["target_state"],
+        "target_stale"
+    );
+    let write = |cwd: &Path, binding: &str, verb: &str, payload: &Value| {
+        agent::session_run_stdin(
+            &home,
+            cwd,
+            binding,
+            &["agent", "review", verb, "--stdin", "--json"],
+            payload.to_string().as_bytes(),
+        )
+    };
+    let payload = |review_id: &str, pass, action: Value| {
+        json!({
+            "operation_id":Uuid::new_v4().to_string(), "review_id":review_id, "pass":pass, "action":action,
+        })
+    };
+
+    for (review, target) in [
+        (&missing, "f".repeat(40)),
+        (&dirty, git(&root, &["rev-parse", "HEAD"])),
+    ] {
+        let request = payload(
+            review["review_id"].as_str().unwrap(),
+            1,
+            json!({
+                "head":target,"result":"clean","evidence":"Target is absent or stale.",
+            }),
+        );
+        error(
+            write(&reviewer_root, &second, "verdict", &request),
+            "target_unavailable",
+        );
+    }
+    let finding = payload(
+        id,
+        1,
+        json!({
+            "summary":"Verify the new message is meaningful.","path":"change.txt","line":1,"side":"head",
+        }),
+    );
+    let first_finding = ok(write(&reviewer_root, &second, "finding", &finding));
+    let repeated = ok(write(&reviewer_root, &second, "finding", &finding));
+    assert_eq!(first_finding["finding_id"], repeated["finding_id"]);
+    let finding_id = first_finding["finding_id"].as_str().unwrap();
+    let clean_a = payload(
+        id,
+        1,
+        json!({"head":head,"result":"clean","evidence":"One finding remains."}),
+    );
+    error(write(&root, &first, "verdict", &clean_a), "not_found");
+    error(
+        write(&reviewer_root, &second, "verdict", &clean_a),
+        "operation_conflict",
+    );
+    let revise = payload(
+        id,
+        1,
+        json!({"head":head,"result":"changes_requested","evidence":"The change needs a more descriptive message."}),
+    );
+    ok(write(&reviewer_root, &second, "verdict", &revise));
+
+    std::fs::write(root.join("change.txt"), "verified fix").expect("fix file");
+    git(&root, &["commit", "--quiet", "-am", "Fix"]);
+    let fixed = git(&root, &["rev-parse", "HEAD"]);
+    let next_target =
+        json!({"repository":"synthetic","base":base,"head":fixed,"scope":"Check the fix."});
+    let rerequest = payload(
+        id,
+        1,
+        json!({"target":next_target,"evidence":"Updated the message."}),
+    );
+    let pass_two = ok(write(&root, &first, "rerequest", &rerequest));
+    assert_eq!(pass_two["pass"], 2);
+    assert_eq!(pass_two["thread_id"], receipt["thread_id"]);
+    let replay = ok(write(&root, &first, "rerequest", &rerequest));
+    assert_eq!(replay["thread_id"], pass_two["thread_id"]);
+    assert_eq!(replay["replayed"], true);
+    error(
+        write(
+            &root,
+            &first,
+            "rerequest",
+            &payload(id, 1, rerequest["action"].clone()),
+        ),
+        "stale_revision",
+    );
+    let active_args = ["agent", "review", "show", "--id", id, "--json"];
+    let active = ok(agent::session_run_in(
+        &home,
+        &reviewer_root,
+        &second,
+        &active_args,
+    ));
+    assert_eq!(active["pass"], 2);
+    assert!(active["verdict"].is_null());
+    assert_eq!(active["findings"][0]["state"], "awaiting_verification");
+    let clean = payload(
+        id,
+        2,
+        json!({"head":fixed,"result":"clean","evidence":"Reviewed the fixed diff."}),
+    );
+    error(
+        write(&reviewer_root, &second, "verdict", &clean),
+        "operation_conflict",
+    );
+    ok(write(
+        &reviewer_root,
+        &second,
+        "assess",
+        &payload(
+            id,
+            2,
+            json!({
+                "finding_id": finding_id, "state":"verified", "evidence":"Checked the final message at the selected head.",
+            }),
+        ),
+    ));
+    ok(write(&reviewer_root, &second, "verdict", &clean));
+    let active = ok(agent::session_run_in(
+        &home,
+        &reviewer_root,
+        &second,
+        &active_args,
+    ));
+    assert_eq!(active["verdict"]["head"], fixed);
+    assert_eq!(active["verdict"]["result"], "clean");
+    assert_eq!(active["findings"][0]["state"], "verified");
+    let historical = ok(agent::session_run_in(
+        &home,
+        &reviewer_root,
+        &second,
+        &[
+            "agent", "review", "show", "--id", id, "--pass", "1", "--json",
+        ],
+    ));
+    assert_eq!(historical["verdict"]["result"], "changes_requested");
+    assert_eq!(historical["verdict"]["head"], head);
+    assert_eq!(historical["findings"][0]["state"], "open");
+
+    let late = ok(request(
+        &json!({ "operation_id":Uuid::new_v4().to_string(),"reviewer":"reviewer","target":{"repository":"synthetic","base":base,"head":head,"scope":"Check the initial pass."} }),
+    ));
+    let late_id = late["review_id"].as_str().unwrap();
+    ok(write(
+        &root,
+        &first,
+        "rerequest",
+        &payload(late_id, 1, json!({"target":next_target})),
+    ));
+    let early_clean = payload(
+        late_id,
+        1,
+        json!({"head":head,"result":"clean","evidence":"Checked the original pass."}),
+    );
+    assert_eq!(
+        ok(write(&reviewer_root, &second, "verdict", &early_clean))["historical"],
+        true
+    );
+    let late_current = ok(agent::session_run_in(
+        &home,
+        &reviewer_root,
+        &second,
+        &["agent", "review", "show", "--id", late_id, "--json"],
+    ));
+    assert_eq!(late_current["pass"], 2);
+    assert!(late_current["verdict"].is_null());
+    let queue = ok(agent::session_run_in(
+        &home,
+        &reviewer_root,
+        &second,
+        &["agent", "review", "list", "--json"],
+    ));
+    let rows = queue["reviews"].as_array().unwrap();
+    assert_eq!(rows.iter().filter(|row| row["review_id"] == id).count(), 1);
+    assert!(
+        rows.iter()
+            .any(|row| row["review_id"] == id && row["status"] == "clean" && row["head"] == fixed)
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["review_id"] == missing["review_id"] && row["status"] == "blocked")
+    );
+    let export = agent::run_in(
+        &home,
+        &reviewer_root,
+        &["review", "export", "--id", id, "--pass", "1"],
+    );
+    assert!(export.status.success(), "{export:?}");
+    let markdown = String::from_utf8(export.stdout).expect("Markdown export");
+    assert!(markdown.contains(&format!("Head `{head}`")));
+    assert!(markdown.contains("Changes requested"));
+    assert!(!markdown.contains(&fixed));
 }

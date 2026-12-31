@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 34;
+pub const SCHEMA_VERSION: i64 = 35;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -63,6 +63,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (32, include_str!("schema/032_task_memory.sql")),
     (33, include_str!("schema/033_task_updates.sql")),
     (34, include_str!("schema/034_shared_task_retention.sql")),
+    (35, include_str!("schema/035_revision_reviews.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -889,6 +890,28 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
         ] {
             if !column_exists(connection, table, column)? {
                 missing.push(format!("column {table}.{column}"));
+            }
+        }
+    }
+    if version >= 35 {
+        for table in [
+            "review_threads",
+            "review_passes",
+            "review_findings",
+            "review_events",
+            "review_receipts",
+        ] {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in [
+            "review_threads_requester",
+            "review_threads_reviewer",
+            "review_events_by_pass",
+        ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
             }
         }
     }

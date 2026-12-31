@@ -83,3 +83,7 @@ Generated from done stories and completion records.
 | F-077 | Grok Build, Antigravity, OpenCode, Pi and Oh My Pi adapters | S15 | L | not measured | 2026-12-31 |
 | F-078 | Optional local MCP bridge | S15 | M | not measured | 2026-12-31 |
 | F-079 | Seven-host pilot and operator guide | S15 | L | not measured | 2026-12-31 |
+| F-080 | Request a review of a fixed Git revision | S16 | M | not measured | 2026-12-31 |
+| F-081 | Findings, verdicts and re-review | S16 | L | not measured | 2026-12-31 |
+| F-082 | Review queue and evidence export | S16 | M | not measured | 2026-12-31 |
+| F-083 | Local and cross-machine review pilot | S16 | M | not measured | 2026-12-31 |
