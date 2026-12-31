@@ -1213,7 +1213,7 @@ impl ErrorBody {
         Self::new(
             "unsupported_host",
             false,
-            "Unknown host. Use codex, antigravity, opencode, claude-code, omp or all.",
+            "Unknown host. Use codex, antigravity, opencode, claude-code, grok, omp, pi or all.",
         )
     }
 
@@ -1222,7 +1222,7 @@ impl ErrorBody {
         Self::new(
             "host_required",
             false,
-            "No host skill root exists in this project; pass --host codex, antigravity, opencode, claude-code, omp or all.",
+            "No host skill root exists in this project; pass --host codex, antigravity, opencode, claude-code, grok, omp, pi or all.",
         )
     }
 

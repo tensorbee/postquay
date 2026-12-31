@@ -6463,7 +6463,7 @@ All commands:
                                 manifest, preserve edited or unmanaged files, and
                                 leave a shared root while another host is still
                                 registered. HOST is codex, antigravity, opencode,
-                                claude-code, omp or all.
+                                claude-code, grok, omp, pi or all.
   postquay legacy inventory --share PATH [--channel-id UUID] --json
                                 Inspect an assumed v1 Desktop/comms share
                                 read-only. It reports the protocol version,
@@ -6899,8 +6899,8 @@ identical request at most twice, and an exhausted retry exits 7
 `postquay skills plan|install|update|uninstall` is a client-only operator
 command that opens no daemon and writes no journal, so it works with the
 service stopped. It installs only into the named project (`.agents/skills` for
-codex, antigravity and opencode; `.claude/skills` for claude-code; `.omp/skills`
-for omp), never into a user-global host directory, and records ownership in
+codex, antigravity and opencode; `.claude/skills` for claude-code; `.grok/skills`
+for grok; `.omp/skills` for omp; `.pi/skills` for pi) and records ownership in
 `.postquay/skills.json` with a SHA-256 per file. Writes are temp-file-plus-rename,
 symlinks and path escapes are refused, `plan` writes nothing, an edited or
 unmanaged target refuses `skill_conflict` (exit 6) unless `--force`, and

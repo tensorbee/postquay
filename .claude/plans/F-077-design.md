@@ -6,7 +6,9 @@ Extend project-scoped discovery and the common resume and append contract to the
 
 ## Design
 
-Follow [Host integration](../../docs/hld/18-task-memory-and-reviews.md#host-integration). Inspect host adapters, project skills and agent contract on the integration base before implementation.
+Use the existing managed project skill installer and manifest. Add `grok` at `.grok/skills` and `pi` at `.pi/skills`. OpenCode and Antigravity retain `.agents/skills` and Oh My Pi retains `.omp/skills`. Each launch uses the existing approved session and task commands. The shared skill explains explicit local and remote save, last-confirmed offline reads and the current capture scope.
+
+Use synthetic loopback model responses and a disposable project to test each available executable, including an out-of-scope task ID. Exercise optional checkpoints only with a verified callback and an explicitly staged summary. Record Antigravity’s native startup and sign-in boundary in a fresh home. [Grok Build skills](https://docs.grok.com/build/features/skills-plugins-marketplaces), [Pi skills](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/skills.md), [Oh My Pi skills](https://github.com/can1357/oh-my-pi/blob/main/docs/skills.md), [OpenCode skills](https://opencode.ai/docs/skills/), [Antigravity CLI discovery](https://antigravity.google/docs/customization-discovery/?tab=cli).
 
 ## Tests
 

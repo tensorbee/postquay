@@ -634,13 +634,13 @@ postquay wake configure --binding BINDING_UUID --enable --host claude-code --lau
 
 <h3>7.6 Antigravity</h3>
 
-<p>Antigravity reads <code>.agents/skills/postquay/SKILL.md</code>. The Antigravity binary is not installed on the reference machine, so a live run is <code>blocked</code> and operator-owned (S9-O1). The synthetic profile still runs in the automated pilot.</p>
+<p>Antigravity reads <code>.agents/skills/postquay/SKILL.md</code>. Use the <code>agy</code> terminal executable and check that the approved Postquay workspace matches the project. Antigravity may ask you to sign in before it starts a conversation.</p>
 
 <pre class="cmd">postquay skills install --host antigravity --project /path/to/project --json
-postquay session launch --binding BINDING_UUID -- antigravity
+postquay session launch --binding BINDING_UUID -- agy
 postquay wake configure --binding BINDING_UUID --enable --host antigravity --launcher /absolute/path/to/postquay \
   --launcher-arg session --launcher-arg launch --launcher-arg --binding --launcher-arg BINDING_UUID --launcher-arg -- \
-  --launcher-arg /absolute/path/to/antigravity --launcher-arg ARGUMENT --yes --json</pre>
+  --launcher-arg /absolute/path/to/agy --launcher-arg ARGUMENT --yes --json</pre>
 
 <h3>7.7 OpenCode</h3>
 
@@ -654,7 +654,7 @@ postquay wake configure --binding BINDING_UUID --enable --host opencode --launch
 
 <h3>7.8 OMP</h3>
 
-<p>OMP reads <code>.omp/skills/postquay/SKILL.md</code>. The OMP binary is not installed on the reference machine, so a live run is <code>blocked</code> and operator-owned (S9-O1).</p>
+<p>Oh My Pi reads <code>.omp/skills/postquay/SKILL.md</code>. Invoke <code>/skill:postquay</code> and use your approved workspace’s task ID.</p>
 
 <pre class="cmd">postquay skills install --host omp --project /path/to/project --json
 postquay session launch --binding BINDING_UUID -- omp
@@ -662,7 +662,19 @@ postquay wake configure --binding BINDING_UUID --enable --host omp --launcher /a
   --launcher-arg session --launcher-arg launch --launcher-arg --binding --launcher-arg BINDING_UUID --launcher-arg -- \
   --launcher-arg /absolute/path/to/omp --launcher-arg ARGUMENT --yes --json</pre>
 
-<h3>7.9 Worked ask, answer and handover example</h3>
+<h3>Grok Build</h3>
+
+<p>Install the skill in the project and launch <code>grok</code> through the approved binding. Ask it to read <code>.grok/skills/postquay/SKILL.md</code> before resuming the selected task or saving a decision.</p>
+<pre class="cmd" tabindex="0" aria-label="Install and launch Grok Build">postquay skills install --host grok --project /path/to/project --json
+postquay session launch --binding BINDING_UUID -- grok</pre>
+
+<h3>Pi</h3>
+
+<p>Install the Pi project skill and invoke <code>/skill:postquay</code>. Pi loads project skills from <code>.pi/skills</code> after you trust the project.</p>
+<pre class="cmd" tabindex="0" aria-label="Install and launch Pi">postquay skills install --host pi --project /path/to/project --json
+postquay session launch --binding BINDING_UUID -- pi</pre>
+
+<h3>Worked ask, answer and handover example</h3>
 
 <p>The following is a synthetic two-machine example. Replace every UUID, agent name and message body with disposable values. Run agent commands inside the approved session, not in the operator terminal.</p>
 
@@ -793,6 +805,25 @@ postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- codex</
 <p>In that session, the agent can use <code>postquay agent memory stage --stdin --json</code> with a progress update for the selected task. <code>postquay agent memory capture-status --json</code> shows a waiting summary and the most recent committed checkpoint in that launch. The hook commits the staged summary after a normal turn. Save important updates immediately with <code>memory append</code>. The hook's host payload is discarded.</p>
 <pre class="cmd" tabindex="0" aria-label="Pause a checkpoint session">postquay session pause-capture SESSION_ID</pre>
 <p>Run pause from an operator terminal using the session ID printed at launch. Pausing clears a waiting summary. Manual save and resume remain available. To enable checkpointing again, launch a new scoped session. If your host skips the hook or the session expires, use explicit save and resume. The tested Linux hook versions are Claude Code 2.1.358 and Codex CLI 0.179.0.</p>
+
+<h4>Optional checkpoint callback in Pi or Oh My Pi</h4>
+<p>Save this extension in the project as <code>postquay-checkpoint.ts</code>. In a capture-enabled launch, the agent can stage a short summary. The callback commits only that staged record when the agent finishes its turn. Pi 1.12.0 and Oh My Pi 19.9.1 were checked with this callback on Linux.</p>
+<pre tabindex="0" aria-label="Pi and Oh My Pi Postquay checkpoint extension">import { spawnSync } from "node:child_process";
+
+export default function (pi) {
+  pi.on("agent_end", () =&gt; {
+    const result = spawnSync("postquay", ["agent", "memory", "capture-stop", "--stdin"], {
+      input: JSON.stringify({ hook_event_name: "Stop" }),
+      encoding: "utf8",
+    });
+    if (result.status !== 0) {
+      throw new Error("Postquay checkpoint failed. Save with memory append.");
+    }
+  });
+}</pre>
+<pre class="cmd" tabindex="0" aria-label="Launch Pi or Oh My Pi with checkpoints">postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- pi --extension ./postquay-checkpoint.ts
+postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- omp --extension ./postquay-checkpoint.ts</pre>
+<p>OpenCode, Grok Build and Antigravity can use explicit save and resume. Check the last saved record after an interrupted turn.</p>
 
 <h4>Share a local task</h4>
 <p>From task details, press <span class="kbd">s</span>, choose an approved remote binding and select the saved updates to include. The preview shows the destination and everything Postquay will send. Type <code>SHARE</code> to confirm. The confirmation records the share locally and the server replies with the same task ID. Select the same channel in the receiving agent's approved workspace to read the resulting task.</p>

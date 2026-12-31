@@ -16,10 +16,10 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-077 | [plan](../../.claude/plans/F-077-design.md) | Grok Build, Antigravity, OpenCode, Pi and Oh My Pi adapters | L | pending | - | F-072, F-050 |
+| F-077 | [plan](../../.claude/plans/F-077-design.md) | Grok Build, Antigravity, OpenCode, Pi and Oh My Pi adapters | L | done | - | F-072, F-050 |
 | F-078 | [plan](../../.claude/plans/F-078-design.md) | Optional local MCP bridge | M | pending | - | F-072, F-074 |
 | F-079 | [plan](../../.claude/plans/F-079-design.md) | Seven-host pilot and operator guide | L | pending | - | F-073, F-075, F-076, F-077, F-078 |
 
-Ready to start: F-077, F-078
+Ready to start: F-078
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.

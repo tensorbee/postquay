@@ -15,7 +15,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
-const ROOTS: [&str; 3] = [".agents/skills", ".claude/skills", ".omp/skills"];
+const ROOTS: [&str; 5] = [
+    ".agents/skills",
+    ".claude/skills",
+    ".grok/skills",
+    ".omp/skills",
+    ".pi/skills",
+];
 const SKILLS: [&str; 2] = ["postquay", "postquay-coordinator"];
 const FILES: [&str; 2] = ["SKILL.md", "agents/openai.yaml"];
 
@@ -134,7 +140,9 @@ fn modified(path: &Path) -> std::time::SystemTime {
 fn host_root(host: &str) -> &'static str {
     match host {
         "claude-code" => ".claude/skills",
+        "grok" => ".grok/skills",
         "omp" => ".omp/skills",
+        "pi" => ".pi/skills",
         _ => ".agents/skills",
     }
 }
@@ -152,7 +160,15 @@ fn managed_paths(project: &Path, root: &str) -> Vec<PathBuf> {
 
 #[test]
 fn each_host_writes_the_documented_paths_with_the_embedded_bytes() {
-    for host in ["codex", "antigravity", "opencode", "claude-code", "omp"] {
+    for host in [
+        "codex",
+        "antigravity",
+        "opencode",
+        "claude-code",
+        "grok",
+        "omp",
+        "pi",
+    ] {
         let project = TempDir::new().expect("temp project");
         let data = success(&run(project.path(), &["install", "--host", host, "--json"]));
         assert_eq!(data["state"].as_str(), Some("installed"), "{host}");
@@ -214,7 +230,7 @@ fn plan_on_an_empty_project_writes_nothing() {
         "plan created .postquay"
     );
     let roots = data["roots"].as_array().expect("roots");
-    assert_eq!(roots.len(), 3);
+    assert_eq!(roots.len(), ROOTS.len());
     for root in roots {
         assert_eq!(root["state"].as_str(), Some("absent"));
         for skill in root["skills"].as_array().expect("skills") {
@@ -226,7 +242,7 @@ fn plan_on_an_empty_project_writes_nothing() {
         }
     }
     let summary = &data["summary"];
-    assert_eq!(summary["missing"].as_u64(), Some(12));
+    assert_eq!(summary["missing"].as_u64(), Some(20));
     assert_eq!(summary["unchanged"].as_u64(), Some(0));
     assert_eq!(summary["update_available"].as_u64(), Some(0));
     assert_eq!(summary["modified"].as_u64(), Some(0));
@@ -987,7 +1003,7 @@ fn skills_are_refused_inside_an_approved_session() {
 }
 
 #[test]
-fn install_host_all_writes_the_three_distinct_roots() {
+fn install_host_all_writes_every_distinct_root() {
     let project = TempDir::new().expect("temp project");
     let data = success(&run(
         project.path(),
@@ -1000,16 +1016,15 @@ fn install_host_all_writes_the_three_distinct_roots() {
         .iter()
         .map(|root| root["root"].as_str().expect("root"))
         .collect();
-    assert_eq!(
-        roots,
-        vec![".agents/skills", ".claude/skills", ".omp/skills"]
-    );
+    assert_eq!(roots, ROOTS);
     assert_eq!(
         data["roots"][0]["hosts"],
         json!(["antigravity", "codex", "opencode"])
     );
     assert_eq!(data["roots"][1]["hosts"], json!(["claude-code"]));
-    assert_eq!(data["roots"][2]["hosts"], json!(["omp"]));
+    assert_eq!(data["roots"][2]["hosts"], json!(["grok"]));
+    assert_eq!(data["roots"][3]["hosts"], json!(["omp"]));
+    assert_eq!(data["roots"][4]["hosts"], json!(["pi"]));
     for root in ROOTS {
         for skill in SKILLS {
             for file in FILES {
