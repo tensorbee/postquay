@@ -9,6 +9,10 @@ const READ_LIMIT: u64 = 4096;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    run_git(root, args, READ_LIMIT)
+}
+
+pub fn run_git(root: &Path, args: &[&str], limit: u64) -> Option<Vec<u8>> {
     let mut child = Command::new("git")
         .current_dir(root)
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
@@ -17,6 +21,8 @@ fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -29,7 +35,7 @@ fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     };
     let reader = std::thread::spawn(move || {
         let mut output = Vec::new();
-        stdout.take(READ_LIMIT).read_to_end(&mut output)?;
+        stdout.take(limit + 1).read_to_end(&mut output)?;
         Ok::<Vec<u8>, std::io::Error>(output)
     });
     let deadline = Instant::now() + TIMEOUT;
@@ -47,7 +53,7 @@ fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
         }
     };
     let output = reader.join().ok()?.ok()?;
-    if status.success() { Some(output) } else { None }
+    (status.success() && output.len() as u64 <= limit).then_some(output)
 }
 
 pub fn observe(root: &Path) -> Value {

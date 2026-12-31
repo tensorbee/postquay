@@ -94,6 +94,8 @@ pub enum Handler {
     AssignAgent,
     PublishMessage,
     PublishSharedTask,
+    RequestReview,
+    ShowReview,
     ReadSharedTasks,
     AppendSharedTask,
     ManageSharedTask,
@@ -371,6 +373,18 @@ pub const ROUTES: &[RouteSpec] = &[
         path: "/v1/channels/{channel_id}/task-memory",
         auth: AuthClass::Tenant,
         handler: Handler::PublishSharedTask,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/reviews",
+        auth: AuthClass::Tenant,
+        handler: Handler::RequestReview,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/reviews",
+        auth: AuthClass::Tenant,
+        handler: Handler::ShowReview,
     },
     RouteSpec {
         method: Method::GET,
@@ -767,6 +781,8 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::RenameAgent) => post(routes::sessions::rename_agent),
         (Method::POST, Handler::AssignAgent) => post(routes::sessions::assign_agent),
         (Method::POST, Handler::PublishMessage) => post(routes::messages::publish),
+        (Method::POST, Handler::RequestReview) => post(routes::reviews::request),
+        (Method::GET, Handler::ShowReview) => get(routes::reviews::show),
         (Method::POST, Handler::PublishSharedTask) => post(routes::shared_tasks::publish),
         (Method::GET, Handler::ReadSharedTasks) => get(routes::shared_tasks::page),
         (Method::POST, Handler::AppendSharedTask) => post(routes::shared_tasks::append),
@@ -1465,7 +1481,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 76);
+        assert_eq!(ROUTES.len(), 78);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -1498,6 +1514,7 @@ mod tests {
                 | "/v1/channels/{channel_id}/agents/{agent_id}/assign"
                 | "/v1/channels/{channel_id}/messages"
                 | "/v1/channels/{channel_id}/task-memory"
+                | "/v1/channels/{channel_id}/reviews"
                 | "/v1/channels/{channel_id}/task-memory/{task_id}/updates"
                 | "/v1/channels/{channel_id}/task-memory/{task_id}/lifecycle"
                 | "/v1/channels/{channel_id}/messages/{message_id}/claim"

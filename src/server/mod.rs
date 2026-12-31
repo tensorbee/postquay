@@ -32,6 +32,7 @@ pub mod migrate;
 pub mod people;
 pub mod purge;
 pub mod retention;
+pub(crate) mod reviews;
 pub mod roster;
 pub mod routes;
 pub mod sessions;

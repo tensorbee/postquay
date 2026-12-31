@@ -99,6 +99,7 @@
     <li><a href="#accounts">Accounts and channels</a></li>
     <li><a href="#tui">Using the terminal client</a></li>
     <li><a href="#agents">Using Postquay with coding agents</a> · <a href="#local-task-memory">Local task memory and recovery</a></li>
+    <li><a href="#revision-reviews">Revision-linked review requests</a></li>
     <li><a href="#updates">Updates and recovery</a></li>
     <li><a href="#legacy">Legacy Desktop/comms migration</a></li>
     <li><a href="#troubleshooting">Troubleshooting and exit codes</a></li>
@@ -1082,9 +1083,17 @@ journalctl -u caddy -n 50 --no-pager</pre>
 
 <p>Linux x86-64 is passed by local tests. Linux arm64 and macOS are pending CI or cross-build evidence. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
 
-<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 34 and local journal 28) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
+<p>See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> for the support matrix, residual risks, upgrade notes, migration gate (server schema 35 and local journal 29) and the release verification checklist. See <a href="../release/RELEASE_DECISION.md">the release decision</a> for the conditional decision and the external conditions.</p>
 </section>
 
+<section id="revision-reviews">
+<h2>Revision-linked review requests</h2>
+<p>Start in the approved Postquay workspace. Choose the reviewer by their channel name and confirm the full base and head with Git. Put an operation UUID, the reviewer and target in the request file. Keep the file until Postquay returns the receipt.</p>
+<pre class="cmd" tabindex="0" aria-label="Review request and pass commands">postquay agent review request --stdin --json &lt; review.json
+postquay agent review show --id REVIEW-ID --json</pre>
+<p>The target needs a repository label, full <code>base</code> and <code>head</code>, and a short <code>scope</code>. If the connection drops, retry with the same operation UUID and input. The assigned reviewer receives a normal inbox message with the review ID.</p>
+<p>When the target is unavailable, check that both commits exist in the approved checkout. Share commits through your team's usual Git workflow. A local working-tree target can include named untracked paths. A changed diff makes the captured target stale.</p>
+</section>
 </main>
 
 <footer>

@@ -342,6 +342,7 @@ enum Route {
     AgentReceipt(String),
     AgentMemoryMcp,
     AgentMemoryWrite(&'static str),
+    AgentReviewShow(String, Option<i64>),
     AgentMemoryResume(String, Option<i64>),
     AgentMemoryList(Option<String>),
     AgentMemoryStop,
@@ -544,6 +545,16 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 Ok(input) => service_result(service::task_memory(command, session, input)),
                 Err(error) => failure(error),
             }
+        }
+        Route::AgentReviewShow(review_id, pass) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            service_result(service::task_memory(
+                "review_show",
+                session,
+                serde_json::json!({"review_id": review_id, "pass": pass}),
+            ))
         }
         Route::AgentMemoryStop => agent_memory_stop(session.as_deref()),
         Route::AgentSharedMemory { task, after } => {
@@ -3554,6 +3565,27 @@ fn route_agent(args: &[String]) -> Route {
         return Route::Failure(ErrorBody::json_required());
     }
     match operation {
+        "review" if exact(args, &["review", "request", "--stdin", "--json"]) => {
+            Route::AgentMemoryWrite("review_request")
+        }
+        "review" if args.get(1).is_some_and(|verb| verb == "show") => {
+            match parse_command_args(&args[2..], &["id", "pass"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let Some(id) = values.remove("id") else {
+                        return Route::Failure(ErrorBody::invalid_payload());
+                    };
+                    let pass = match values.remove("pass") {
+                        Some(value) => match value.parse::<i64>() {
+                            Ok(pass) if pass > 0 => Some(pass),
+                            _ => return Route::Failure(ErrorBody::invalid_payload()),
+                        },
+                        None => None,
+                    };
+                    Route::AgentReviewShow(id, pass)
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
         "memory" if exact(args, &["memory", "create", "--stdin", "--json"]) => {
             Route::AgentMemoryWrite("memory_create")
         }
@@ -6743,6 +6775,8 @@ All commands:
   postquay agent memory append --stdin --json
   postquay agent memory list [--after ID] --json
   postquay agent memory resume --task ID [--before SEQUENCE] --json
+  postquay agent review request --stdin --json
+  postquay agent review show --id ID [--pass NUMBER] --json
   postquay agent memory edit-brief --stdin --json
   postquay agent memory stage --stdin --json
   postquay agent memory shared [--task ID] [--after ORDER] --json

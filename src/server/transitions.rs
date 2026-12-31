@@ -7233,6 +7233,11 @@ mod tests {
         connection
             .execute_batch(
                 "ALTER TABLE work_assignments DROP COLUMN reconcile_required;
+                 DROP TABLE review_receipts;
+                 DROP TABLE review_events;
+                 DROP TABLE review_findings;
+                 DROP TABLE review_passes;
+                 DROP TABLE review_threads;
                  DROP TABLE shared_task_cleanup_receipts;
                  DROP TABLE shared_task_retirements;
                  DROP TABLE shared_task_receipts;

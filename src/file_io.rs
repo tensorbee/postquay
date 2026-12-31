@@ -383,6 +383,35 @@ impl FileOps for RealFs {
     }
 }
 
+/// Read a small regular file from an approved root, with the same identity
+/// checks used when copying an attachment.
+pub fn read_source_bounded(
+    root: &Path,
+    relative: &str,
+    limit: u64,
+) -> Result<Vec<u8>, FileFailure> {
+    let info = RealFs.inspect(root, relative)?;
+    let path = root.join(relative);
+    if path != info.canonical || info.size > limit {
+        return Err(FileFailure::Unsupported);
+    }
+    let before = std::fs::symlink_metadata(&path).map_err(|_| FileFailure::Io)?;
+    let input = open_source_regular(&path, &before, &info)?;
+    let mut bytes = Vec::new();
+    (&input)
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| FileFailure::Io)?;
+    let after = input.metadata().map_err(|_| FileFailure::Io)?;
+    if after.len() != info.size
+        || after.modified().ok() != info.mtime
+        || bytes.len() as u64 != info.size
+    {
+        return Err(FileFailure::Changed);
+    }
+    Ok(bytes)
+}
+
 /// Open an attachment source without following symlinks or blocking on a FIFO
 /// and verify via `fstat` that the opened descriptor matches the pre-open stat
 /// (LC38B-002).

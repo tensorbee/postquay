@@ -16,11 +16,11 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-080 | [plan](../../.claude/plans/F-080-design.md) | Request a review of a fixed Git revision | M | pending | - | F-071, F-075 |
+| F-080 | [plan](../../.claude/plans/F-080-design.md) | Request a review of a fixed Git revision | M | done | - | F-071, F-075 |
 | F-081 | [plan](../../.claude/plans/F-081-design.md) | Findings, verdicts and re-review | L | pending | - | F-080 |
 | F-082 | [plan](../../.claude/plans/F-082-design.md) | Review queue and evidence export | M | pending | - | F-081 |
 | F-083 | [plan](../../.claude/plans/F-083-design.md) | Local and cross-machine review pilot | M | pending | - | F-082, F-079 |
 
-Ready to start: F-080
+Ready to start: F-081
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.

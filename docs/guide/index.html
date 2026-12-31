@@ -65,6 +65,7 @@ kbd{font:600 .9em Menlo,Consolas,monospace;border:1px solid var(--line);border-b
 <li><a href="#install">Install</a></li>
 <li><a href="#use">Your first conversation</a></li>
 <li><a href="#task-memory">Save and resume a local task</a></li>
+<li><a href="#revision-reviews">Request a revision review</a></li>
 <li><a href="#agents">How agents use it</a></li>
 <li><a href="#screen">The terminal screen</a></li>
 <li><a href="#team">Work with a team</a></li>
@@ -1099,6 +1100,12 @@ postquay tui tasks</pre>
 <h3>Keep or remove local records</h3>
 <p>Use <code>postquay tui preferences</code> to view, edit, pin or remove preferences for this device. To remove an old task, open it, press <kbd>a</kbd> to archive, then <kbd>d</kbd> to preview removal. Review the task and counts before typing <code>REMOVE</code>. <kbd>Esc</kbd> cancels. Earlier journal snapshots can still contain the task.</p>
 <p>For a shared task, open Tasks from the shared project, press <kbd>h</kbd>, choose the task and press <kbd>Enter</kbd>. A channel administrator can archive the shared task to pause updates. From there, <kbd>e</kbd> previews eviction of this device’s cached copy, and <kbd>d</kbd> previews retirement of shared records. Check the task ID and scope before confirming.</p>
+</section>
+<section id="revision-reviews">
+<h2>Request a revision review</h2>
+<p>In your approved project, choose the reviewer and the two Git revisions to compare. Tell the reviewer what to check. The inbox request opens a review pass with the exact base and head you selected, even if your branch later moves.</p>
+<p>On the same computer you can also request review of a working-tree change. If the declared diff has changed, start a new pass. For shared channels, first make both commits available to your reviewer through Git.</p>
+<p>See the <a href="operator-reference.html#revision-reviews">review commands and target checks</a>.</p>
 </section>
 
 <section id="agents">

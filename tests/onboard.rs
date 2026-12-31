@@ -1354,3 +1354,94 @@ fn two_computers_see_the_same_explicit_shared_task() {
         },
     );
 }
+
+#[test]
+fn two_computers_replay_a_review_request_and_report_a_missing_commit() {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    if !inside_disposable_keyring(
+        "two_computers_replay_a_review_request_and_report_a_missing_commit",
+    ) {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let owner = Computer::new();
+    let reviewer = Computer::new();
+    text(&owner.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&owner.run(&[
+        "here",
+        "--channel",
+        "revision-review",
+        "--agent",
+        "builder",
+        "--yes",
+    ]));
+    text(&reviewer.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    text(&reviewer.run(&[
+        "here",
+        "--channel",
+        "revision-review",
+        "--agent",
+        "reviewer",
+        "--yes",
+    ]));
+    let send = |input: &Value| {
+        owner.run_in(
+            owner.folder.path(),
+            &[
+                "run",
+                env!("CARGO_BIN_EXE_postquay"),
+                "agent",
+                "review",
+                "request",
+                "--stdin",
+                "--json",
+            ],
+            &input.to_string(),
+        )
+    };
+    let input = json!({
+        "operation_id":Uuid::new_v4().to_string(), "reviewer": "reviewer",
+        "target":{"repository":"synthetic","base":"a".repeat(40),"head":"b".repeat(40),"scope":"Review the specified change"},
+    });
+    let receipt: Value = serde_json::from_str(&text(&send(&input))).expect("receipt");
+    let replay: Value = serde_json::from_str(&text(&send(&input))).expect("replay");
+    let id = receipt["data"]["review_id"].as_str().unwrap();
+    assert_eq!(replay["data"]["review_id"], id);
+    assert_eq!(replay["data"]["thread_id"], receipt["data"]["thread_id"]);
+    assert_eq!(replay["data"]["replayed"], true);
+    let mut different = input;
+    different["target"]["working_tree"] = json!({});
+    assert!(!send(&different).status.success());
+    let view = reviewer.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "review",
+        "show",
+        "--id",
+        id,
+        "--json",
+    ]);
+    let view: Value = serde_json::from_str(&text(&view)).expect("review");
+    assert_eq!(view["data"]["target_state"], "target_unavailable");
+    assert_eq!(view["data"]["target"]["revision"]["head"], "b".repeat(40));
+    assert!(view["data"]["verdict"].is_null());
+    let count: i64 = support::server::open_db(
+        server
+            .directory
+            .as_ref()
+            .unwrap()
+            .path()
+            .join("server.sqlite3"),
+    )
+    .query_row(
+        "SELECT count(*) FROM review_threads WHERE review_id = ?1",
+        [id],
+        |row| row.get(0),
+    )
+    .expect("row count");
+    assert_eq!(count, 1);
+}

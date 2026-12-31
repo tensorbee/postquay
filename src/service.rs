@@ -1055,6 +1055,11 @@ fn daemon_loop(
                         session_id,
                         binding,
                         ..
+                    }
+                    | DeferredKind::Review {
+                        session_id,
+                        binding,
+                        ..
                     } => sessions
                         .check(session_id)
                         .and_then(|_| {
@@ -3520,6 +3525,8 @@ fn client_read_timeout(command: &str) -> Duration {
         | "coordination_override_preview"
         | "queue_resubmit"
         | "memory_shared"
+        | "review_request"
+        | "review_show"
         | "task_operator_shared_manage"
         | "task_operator_shared_evict"
         | "task_operator_share_confirm" => ipc::DEFERRED_READ_TIMEOUT,
@@ -3789,6 +3796,12 @@ enum DeferredKind {
         context: Value,
         task: Option<String>,
         after: i64,
+    },
+    Review {
+        session_id: String,
+        binding: bindings::Context,
+        context: Value,
+        operation_id: Option<String>,
     },
     SharedTaskManage {
         binding: bindings::Context,
@@ -7442,7 +7455,8 @@ fn needs_a_remote_slot(
             value.get("scope").and_then(Value::as_str) == Some("server")
         }
         "history_policy_status" => value.get("profile").is_some_and(Value::is_string),
-        "send" | "reply" | "resolve" | "receipt" | "attachment" => {
+        "send" | "reply" | "resolve" | "receipt" | "attachment" | "review_request"
+        | "review_show" => {
             let channel_id = value
                 .get("session")
                 .and_then(Value::as_str)
@@ -7467,6 +7481,7 @@ fn needs_a_remote_slot(
 fn changes_the_server(kind: &DeferredKind) -> bool {
     // Without a default, so that a new kind has to be decided.
     match kind {
+        DeferredKind::Review { operation_id, .. } => operation_id.is_some(),
         DeferredKind::Create { .. }
         | DeferredKind::Join { .. }
         | DeferredKind::Logout { .. }
@@ -8233,6 +8248,8 @@ fn dispatch_async(
             | "memory_capture_status"
             | "memory_shared"
             | "memory_shared_append"
+            | "review_request"
+            | "review_show"
             | "context"
             | "send"
             | "reply"
@@ -10226,6 +10243,42 @@ fn dispatch_async(
             })();
             (command_result(request_id, result), false)
         }
+        "review_request" | "review_show" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "session", "input"],
+                )?;
+                let action = if command == "review_show" {
+                    "review_read"
+                } else {
+                    "review_write"
+                };
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, action)?;
+                let input = value.get("input").cloned().ok_or_else(invalid_payload)?;
+                let data = if command == "review_show" {
+                    crate::review_local::show(
+                        journal.connection(),
+                        &context,
+                        &grant,
+                        serde_json::from_value(input).map_err(|_| invalid_payload())?,
+                    )?
+                } else {
+                    crate::review_local::request(
+                        journal.connection_mut(),
+                        &context,
+                        &grant,
+                        serde_json::from_value(input).map_err(|_| invalid_payload())?,
+                    )?
+                };
+                Ok((
+                    context_with_session(&context, &grant, journal, profiles),
+                    data,
+                ))
+            })();
+            context_command(request_id, result)
+        }
         "memory_create"
         | "memory_append"
         | "memory_resume"
@@ -11216,6 +11269,7 @@ fn dispatch_async(
 /// agent command the adapter supports.
 fn legacy_agent_capability(command: &str) -> Option<&'static str> {
     match command {
+        "review_request" | "review_show" => Some("review"),
         "claim" => Some("claim"),
         "renew" => Some("renew"),
         "release" => Some("release"),
@@ -13079,6 +13133,16 @@ fn remote_command(
         "task_operator_share_confirm" => Some(confirm_task_share(
             value, request_id, journal, profiles, workers,
         )),
+        "review_request" | "review_show" => remote_review_command(
+            command,
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        ),
         "memory_shared" => Some(read_shared_memory(
             value,
             request_id,
@@ -18262,6 +18326,102 @@ fn submit_task_management(
         .ok_or_else(ErrorBody::profile_offline)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn remote_review_command(
+    command: &str,
+    value: &Value,
+    request_id: &str,
+    journal: &Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> Option<DispatchResult> {
+    let (binding, grant) = match authorize_session(
+        sessions,
+        session_token,
+        journal,
+        if command == "review_show" {
+            "review_read"
+        } else {
+            "review_write"
+        },
+    ) {
+        Ok(scoped) => scoped,
+        Err(error) => {
+            return Some(DispatchResult::Reply(
+                failure(request_id.to_owned(), error),
+                false,
+            ));
+        }
+    };
+    let channel_id = binding.remote_channel_id.clone()?;
+    let result = (|| {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "session", "input"],
+        )?;
+        let input = value.get("input").cloned().ok_or_else(invalid_payload)?;
+        let (action, operation_id) = if command == "review_show" {
+            let mut query: crate::review_local::Query =
+                serde_json::from_value(input).map_err(|_| invalid_payload())?;
+            query.review_id = crate::task_memory::id(&query.review_id)?;
+            (crate::workers::TaskMemoryAction::ShowReview(query), None)
+        } else {
+            let request: crate::review::Request =
+                serde_json::from_value(input).map_err(|_| invalid_payload())?;
+            let operation_id = crate::task_memory::id(&request.operation_id)?;
+            if !request.target.valid(true) {
+                return Err(invalid_payload());
+            }
+            (
+                crate::workers::TaskMemoryAction::RequestReview(json!({
+                    "generation": binding.generation, "review": request,
+                })),
+                Some(operation_id),
+            )
+        };
+        let row = profile_access(
+            journal,
+            profiles,
+            workers,
+            binding
+                .profile
+                .as_deref()
+                .ok_or_else(ErrorBody::unsupported_remote)?,
+        )?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::TaskMemory {
+                    channel_id,
+                    agent_id: grant.agent_id.clone(),
+                    action,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let context = context_with_session(&binding, &grant, journal, profiles);
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::Review {
+                session_id: grant.session_id,
+                binding,
+                context,
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    Some(match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    })
+}
+
 fn read_shared_memory(
     value: &Value,
     request_id: &str,
@@ -19125,6 +19285,53 @@ fn resolve_deferred(
                     failure(request_id, body)
                 }
                 _ => failure(request_id, uncertain()),
+            }
+        }
+        DeferredKind::Review {
+            context,
+            binding,
+            operation_id,
+            ..
+        } => {
+            let was_superseded = superseded.first() == Some(&true);
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                workers,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+                wake,
+            ) {
+                return failure(request_id, error);
+            }
+            if was_superseded {
+                return failure(request_id, ErrorBody::profile_offline());
+            }
+            match report.outcome {
+                WorkerOutcome::TaskMemory(mut value) => {
+                    if operation_id.is_none() {
+                        if value.0["generation"] != binding.generation {
+                            return failure(request_id, ErrorBody::stale_generation());
+                        }
+                        value.0["target_state"] = json!(crate::review_local::target_state(
+                            &value.0,
+                            std::path::Path::new(&binding.root),
+                            None,
+                        ));
+                    }
+                    Envelope::success(request_id, context, value.0)
+                }
+                WorkerOutcome::Failed(error) => {
+                    let mut error = remote_failure_body(&error, RemoteFailureClass::Command);
+                    if let Some(operation_id) = operation_id {
+                        error = error.with_operation_id(operation_id);
+                    }
+                    failure(request_id, error)
+                }
+                _ => failure(request_id, invalid_remote_response()),
             }
         }
         DeferredKind::SharedMemory {
@@ -22586,6 +22793,7 @@ fn operation_of(kind: &DeferredKind) -> Option<&str> {
         | DeferredKind::ShareTask { operation_id, .. }
         | DeferredKind::SharedUpdate { operation_id, .. } => Some(operation_id),
         DeferredKind::Resubmit { source, .. } => Some(&source.operation_id),
+        DeferredKind::Review { operation_id, .. } => operation_id.as_deref(),
         // These have no receipt.
         DeferredKind::Create { .. }
         | DeferredKind::Join { .. }

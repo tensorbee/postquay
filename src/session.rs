@@ -42,6 +42,8 @@ pub const ACTIONS: &[&str] = &[
     "wait",
     "memory_read",
     "memory_write",
+    "review_read",
+    "review_write",
 ];
 
 const REVOKED_GRACE_SECONDS: u64 = 60;
