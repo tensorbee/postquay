@@ -3520,6 +3520,8 @@ fn client_read_timeout(command: &str) -> Duration {
         | "coordination_override_preview"
         | "queue_resubmit"
         | "memory_shared"
+        | "task_operator_shared_manage"
+        | "task_operator_shared_evict"
         | "task_operator_share_confirm" => ipc::DEFERRED_READ_TIMEOUT,
         "legacy_import"
         | "legacy_cutover_plan"
@@ -3787,6 +3789,12 @@ enum DeferredKind {
         context: Value,
         task: Option<String>,
         after: i64,
+    },
+    SharedTaskManage {
+        binding: bindings::Context,
+        task: String,
+        action: String,
+        eviction: Option<Value>,
     },
     SharedUpdate {
         operation_id: String,
@@ -7484,6 +7492,7 @@ fn changes_the_server(kind: &DeferredKind) -> bool {
         | DeferredKind::QueueReconcile { .. }
         | DeferredKind::ShareTask { .. }
         | DeferredKind::SharedUpdate { .. }
+        | DeferredKind::SharedTaskManage { .. }
         | DeferredKind::Resubmit { .. } => true,
         DeferredKind::JoinPreview
         | DeferredKind::ChannelList
@@ -13059,6 +13068,14 @@ fn remote_command(
     wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Option<DispatchResult> {
     match command {
+        "task_operator_shared_manage" | "task_operator_shared_evict" => Some(manage_shared_task(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            command == "task_operator_shared_evict",
+        )),
         "task_operator_share_confirm" => Some(confirm_task_share(
             value, request_id, journal, profiles, workers,
         )),
@@ -18156,6 +18173,95 @@ fn confirm_task_share(
     }
 }
 
+fn manage_shared_task(
+    value: &Value,
+    request_id: &str,
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    evict: bool,
+) -> DispatchResult {
+    let result = (|| {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "binding", "input"],
+        )?;
+        let binding = bindings::binding_context(journal.connection(), field(value, "binding")?)?;
+        let input = value.get("input").ok_or_else(invalid_payload)?;
+        reject_fields(input, &["action", "task_id", "preview", "confirm"])?;
+        if evict && input.get("action").is_some() {
+            return Err(invalid_payload());
+        }
+        let task = crate::task_memory::id(field(input, "task_id")?)?;
+        let action = if evict {
+            "status"
+        } else {
+            field(input, "action")?
+        };
+        if !matches!(
+            action,
+            "status" | "archive" | "reopen" | "preview" | "retire"
+        ) {
+            return Err(invalid_payload());
+        }
+        let profile = binding
+            .profile
+            .as_deref()
+            .ok_or_else(ErrorBody::unsupported_remote)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let body = if evict {
+            json!({"action": action})
+        } else {
+            json!({"action": action, "preview": input["preview"], "confirm": input["confirm"]})
+        };
+        let receiver = submit_task_management(workers, &row.profile_id, &binding, &task, body)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::SharedTaskManage {
+                binding,
+                task,
+                action: action.to_owned(),
+                eviction: evict.then(|| input.clone()),
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn submit_task_management(
+    workers: &mut WorkerRegistry,
+    profile: &str,
+    binding: &bindings::Context,
+    task: &str,
+    body: Value,
+) -> Result<WorkerReply, ErrorBody> {
+    let channel_id = binding
+        .remote_channel_id
+        .clone()
+        .ok_or_else(ErrorBody::unsupported_remote)?;
+    workers
+        .submit(
+            profile,
+            WorkerRequest::TaskMemory {
+                channel_id,
+                agent_id: binding.agent_id.clone(),
+                action: crate::workers::TaskMemoryAction::Manage {
+                    task_id: task.to_owned(),
+                    body,
+                },
+            },
+        )
+        .ok_or_else(ErrorBody::profile_offline)
+}
+
 fn read_shared_memory(
     value: &Value,
     request_id: &str,
@@ -19047,6 +19153,25 @@ fn resolve_deferred(
             }
             match report.outcome {
                 WorkerOutcome::TaskMemory(mut value) => {
+                    if let Some(at) = value.0["retired_at"].as_str() {
+                        let Some(task) = task.as_deref() else {
+                            return failure(request_id, invalid_remote_response());
+                        };
+                        if value.0["task_id"] != task || value.0["generation"] != binding.generation
+                        {
+                            return failure(request_id, invalid_remote_response());
+                        }
+                        if let Err(error) = crate::shared_task_local::apply_retirement(
+                            journal.connection_mut(),
+                            &binding,
+                            task,
+                            at,
+                        ) {
+                            return failure(request_id, error);
+                        }
+                        value.0["sync_state"] = json!("retired");
+                        return Envelope::success(request_id, context, value.0);
+                    }
                     if value.0["generation"].is_number() {
                         if let Err(error) = crate::shared_task_local::apply_page(
                             journal.connection_mut(),
@@ -19090,6 +19215,79 @@ fn resolve_deferred(
                 ),
                 _ => failure(request_id, invalid_remote_response()),
             }
+        }
+        DeferredKind::SharedTaskManage {
+            binding,
+            task,
+            action,
+            eviction,
+        } => {
+            let (profile, report) = reports.pop().expect("one worker reply");
+            let result = (|| {
+                apply_worker_status_guarded(
+                    journal,
+                    profiles,
+                    workers,
+                    sync_runtime,
+                    &profile,
+                    &report.status,
+                    report.last_sync.as_deref(),
+                    wake,
+                )?;
+                if superseded.first() == Some(&true) {
+                    return Err(ErrorBody::profile_offline());
+                }
+                let current = bindings::binding_context(journal.connection(), &binding.binding)?;
+                if current.channel_id != binding.channel_id
+                    || current.agent_id != binding.agent_id
+                    || current.generation != binding.generation
+                {
+                    return Err(ErrorBody::stale_generation());
+                }
+                match report.outcome {
+                    WorkerOutcome::TaskMemory(value) if value.0["task_id"] == task => {
+                        if let Some(at) = value.0["retired_at"].as_str() {
+                            crate::shared_task_local::apply_retirement(
+                                journal.connection_mut(),
+                                &binding,
+                                &task,
+                                at,
+                            )?;
+                        }
+                        if value.0["archived"].is_boolean() {
+                            crate::shared_task_local::observe_archive(
+                                journal.connection(),
+                                &binding,
+                                &task,
+                                &value.0,
+                            )?;
+                        }
+                        if action == "acknowledge" && value.0["cleanup"] == "confirmed" {
+                            crate::shared_task_local::confirm_cleanup(
+                                journal.connection(),
+                                &binding,
+                                &task,
+                            )?;
+                        }
+                        if let Some(eviction) = eviction {
+                            return crate::shared_task_local::eviction(
+                                journal.connection_mut(),
+                                &binding,
+                                &task,
+                                &value.0,
+                                eviction["preview"].as_str(),
+                                eviction["confirm"].as_str(),
+                            );
+                        }
+                        Ok(value.0)
+                    }
+                    WorkerOutcome::Failed(cause) => {
+                        Err(remote_failure_body(&cause, RemoteFailureClass::Command))
+                    }
+                    _ => Err(invalid_remote_response()),
+                }
+            })();
+            command_result(request_id, result)
         }
         DeferredKind::SharedUpdate {
             operation_id,
@@ -22394,6 +22592,7 @@ fn operation_of(kind: &DeferredKind) -> Option<&str> {
         | DeferredKind::Logout { .. }
         | DeferredKind::DeviceLabel { .. }
         | DeferredKind::QueueReconcile { .. }
+        | DeferredKind::SharedTaskManage { .. }
         // These change nothing.
         | DeferredKind::JoinPreview
         | DeferredKind::ChannelList
@@ -25313,6 +25512,62 @@ fn background_shared_updates(
         })
         .collect();
     let mut jobs = Vec::new();
+    if let Ok(cleanups) = crate::shared_task_local::cleanup_pending(journal.connection(), now) {
+        for (binding_id, task) in cleanups {
+            if room.is_full() {
+                break;
+            }
+            let Ok(binding) = bindings::binding_context(journal.connection(), &binding_id) else {
+                continue;
+            };
+            let Some(profile) = binding.profile_id.clone() else {
+                continue;
+            };
+            if !room.has(&profile)
+                || profiles
+                    .by_id(&profile)
+                    .is_none_or(|entry| entry.connection() != "online")
+                || runtime.has_pending_auth_loss(&profile)
+            {
+                continue;
+            }
+            if crate::shared_task_local::defer_cleanup(
+                journal.connection(),
+                &binding_id,
+                &task,
+                now,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let action = "acknowledge";
+            let Ok(receiver) = submit_task_management(
+                workers,
+                &profile,
+                &binding,
+                &task,
+                json!({"action": action}),
+            ) else {
+                continue;
+            };
+            room.take(&profile);
+            jobs.push(DeferredRemote {
+                request_id: domain::request_id(),
+                kind: DeferredKind::SharedTaskManage {
+                    binding,
+                    task,
+                    action: action.to_owned(),
+                    eviction: None,
+                },
+                replies: vec![PendingReply {
+                    profile_id: profile,
+                    receiver,
+                    report: None,
+                }],
+            });
+        }
+    }
     if let Ok(shares) = crate::task_publication::pending(journal.connection(), now) {
         for share in shares {
             if room.is_full() {

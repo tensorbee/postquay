@@ -405,6 +405,16 @@ pub struct TaskFeedQuery<'a> {
 }
 
 pub trait RemoteApi: Send + Sync {
+    fn manage_shared_task(
+        &self,
+        _origin: &str,
+        _token: &str,
+        _channel: &str,
+        _task: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn update_shared_task(
         &self,
         _origin: &str,
@@ -1125,6 +1135,20 @@ fn bearer_delete(url: &str, access_token: &str) -> Result<HttpResponse, ClientEr
 pub struct UreqRemoteApi;
 
 impl RemoteApi for UreqRemoteApi {
+    fn manage_shared_task(
+        &self,
+        origin: &str,
+        token: &str,
+        channel: &str,
+        task: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel}/task-memory/{task}/lifecycle"),
+            token,
+            body,
+        )
+    }
     fn update_shared_task(
         &self,
         origin: &str,

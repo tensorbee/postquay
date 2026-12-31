@@ -171,15 +171,22 @@ pub enum DeletionRecord {
         retired_at: String,
         job_id: String,
     },
+    TaskRetired {
+        channel_id: String,
+        org_id: String,
+        task_id: String,
+        visibility_seq: i64,
+        retired_at: String,
+    },
 }
 
 impl DeletionRecord {
     #[cfg(test)]
     fn channel_id(&self) -> &str {
         match self {
-            Self::ChannelPurge { channel_id, .. } | Self::MessageRetired { channel_id, .. } => {
-                channel_id
-            }
+            Self::ChannelPurge { channel_id, .. }
+            | Self::MessageRetired { channel_id, .. }
+            | Self::TaskRetired { channel_id, .. } => channel_id,
         }
     }
 
@@ -210,6 +217,23 @@ impl DeletionRecord {
                         false,
                         "A deletion record is malformed.",
                     ));
+                }
+                Ok(())
+            }
+            Self::TaskRetired {
+                channel_id,
+                org_id,
+                task_id,
+                visibility_seq,
+                retired_at,
+            } => {
+                if [channel_id, org_id, task_id]
+                    .into_iter()
+                    .any(|id| uuid::Uuid::parse_str(id).is_err())
+                    || *visibility_seq < 1
+                    || retired_at.is_empty()
+                {
+                    return Err(BackupError::deletions_invalid());
                 }
                 Ok(())
             }
@@ -1954,7 +1978,8 @@ fn merge_deletions(
 /// What a deletion record says its channel or message belongs to.
 fn deletion_owner(record: &DeletionRecord) -> (&str, Option<&str>) {
     match record {
-        DeletionRecord::ChannelPurge { org_id, .. } => (org_id, None),
+        DeletionRecord::ChannelPurge { org_id, .. }
+        | DeletionRecord::TaskRetired { org_id, .. } => (org_id, None),
         DeletionRecord::MessageRetired {
             org_id, thread_id, ..
         } => (org_id, Some(thread_id)),
@@ -1966,6 +1991,11 @@ fn deletion_owner(record: &DeletionRecord) -> (&str, Option<&str>) {
 fn deletion_identity(record: &DeletionRecord) -> (&'static str, &str, Option<&str>) {
     match record {
         DeletionRecord::ChannelPurge { channel_id, .. } => ("channel_purge", channel_id, None),
+        DeletionRecord::TaskRetired {
+            channel_id,
+            task_id,
+            ..
+        } => ("task_retired", channel_id, Some(task_id)),
         DeletionRecord::MessageRetired {
             channel_id,
             message_id,
@@ -2058,6 +2088,29 @@ fn read_tombstones(connection: &Connection) -> Result<Vec<DeletionRecord>, Backu
                     job_id: row.get(4)?,
                     retention_revision: row.get(5)?,
                     retired_at: row.get(6)?,
+                })
+            })
+            .map_err(|_| BackupError::source_corrupt())?;
+        records.extend(
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|_| BackupError::source_corrupt())?,
+        );
+    }
+    if table_exists(connection, "shared_task_retirements") {
+        let mut statement = connection
+            .prepare(
+                "SELECT channel_id, org_id, task_id, visibility_seq, retired_at
+             FROM shared_task_retirements ORDER BY retired_at, channel_id, task_id",
+            )
+            .map_err(|_| BackupError::source_corrupt())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(DeletionRecord::TaskRetired {
+                    channel_id: row.get(0)?,
+                    org_id: row.get(1)?,
+                    task_id: row.get(2)?,
+                    visibility_seq: row.get(3)?,
+                    retired_at: row.get(4)?,
                 })
             })
             .map_err(|_| BackupError::source_corrupt())?;

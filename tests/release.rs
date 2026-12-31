@@ -220,7 +220,7 @@ fn fixture(directory: &Path, key_id: &str, release_seq: u64) -> Fixture {
             "--local-schema-min",
             "1",
             "--local-schema-max",
-            "27",
+            "28",
             "--protocol-major",
             "1",
         ])
@@ -490,7 +490,7 @@ fn tampered_archive_is_refused_before_execution() {
                 "--local-schema-min",
                 "1",
                 "--local-schema-max",
-                "27",
+                "28",
                 "--protocol-major",
                 "1",
             ])

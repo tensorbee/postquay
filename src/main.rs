@@ -59,6 +59,7 @@ mod sync;
 mod sync_quarantine;
 mod task_capture;
 mod task_checkout;
+mod task_cleanup_tui;
 mod task_lifecycle;
 mod task_memory;
 mod task_publication;

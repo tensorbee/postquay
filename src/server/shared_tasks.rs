@@ -214,6 +214,15 @@ pub fn publish(
     membership::require_human_member(&tx, context)?;
     let channel = channel(&tx, context, channel_id)?;
     let actor = actor(&tx, context, &channel.channel_id, &session_id)?;
+    if let Some((visibility, _)) =
+        super::shared_task_retention::retired(&tx, &channel.channel_id, &task_id)?
+    {
+        return Err(if visibility >= actor.visible_from_seq {
+            AuthError::ContentUnavailable
+        } else {
+            AuthError::NotFound
+        });
+    }
     // Receipt reconciliation cannot expose earlier history to a rejoined agent.
     if let Some((previous, first, last, at)) = tx.query_row(
         "SELECT payload_digest, first_order, last_order, recorded_at
@@ -321,6 +330,19 @@ pub fn page(
     let channel = channel(&tx, context, channel_id)?;
     let actor = actor(&tx, context, &channel.channel_id, &session)?;
     live(&actor, now)?;
+    if let Some(task) = task.as_deref()
+        && let Some((visibility, at)) =
+            super::shared_task_retention::retired(&tx, &channel.channel_id, task)?
+    {
+        if visibility < actor.visible_from_seq || !query.include_conflicts {
+            return Err(AuthError::NotFound);
+        }
+        return Ok(json!({
+            "version": 1, "task_id": task, "retired_at": at, "events": [],
+            "generation": channel.generation, "visible_from_seq": actor.visible_from_seq,
+            "confirmed_at": rfc3339_utc(now), "next_after": after, "has_more": false,
+        }));
+    }
     let task_visible = |task: &str| {
         tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM shared_task_events WHERE channel_id = ?1 AND task_id = ?2
@@ -374,6 +396,7 @@ pub fn page(
         "SELECT event_order, task_id, generation, record_json, author_json, recorded_at, brief_applied, brief_revision
              FROM shared_task_events WHERE channel_id = ?1 AND event_order > ?2 AND visibility_seq >= ?3
                AND (?4 IS NULL OR task_id = ?4) AND (?5 OR brief_applied IS NULL OR brief_applied = 1)
+               AND record_json <> '{}'
              ORDER BY event_order LIMIT ?6",
     ).map_err(db_error)?;
     let mut rows = stmt
@@ -420,6 +443,16 @@ pub fn page(
         "confirmed_at": rfc3339_utc(now)});
     if query.include_conflicts {
         page["task_id"] = json!(task);
+        if let Some(task) = &task {
+            page["archived"] = json!(
+                tx.query_row(
+                    "SELECT archived FROM shared_tasks WHERE channel_id = ?1 AND task_id = ?2",
+                    params![channel.channel_id, task],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(db_error)?
+            );
+        }
         page["brief"] = json!(brief);
     }
     Ok(page)

@@ -923,11 +923,13 @@ fn two_computers_see_the_same_explicit_shared_task() {
         }),
     );
     let task = created["task_id"].as_str().expect("task id");
+    let unavailable_revision = "a8ca53bd2727a068e96b54d293b3f3af4053a22c";
     let append = |body| {
         local_agent(
             &["memory", "append", "--stdin"],
             json!({
                 "operation_id": Uuid::new_v4().to_string(), "task_id": task, "kind": "decision", "text": body,
+                "base_commit": unavailable_revision,
             }),
         )
     };
@@ -1065,6 +1067,23 @@ fn two_computers_see_the_same_explicit_shared_task() {
             .to_string()
             .contains("disconnected device")
     );
+    assert_eq!(
+        while_origin_is_offline["saved_checkout"]["commit"],
+        unavailable_revision
+    );
+    assert_eq!(
+        while_origin_is_offline["saved_checkout"]["available"],
+        false
+    );
+    let replayed = while_origin_is_offline["events"]
+        .as_array()
+        .expect("ordered feed");
+    assert_eq!(replayed.len(), 3);
+    assert!(
+        replayed
+            .windows(2)
+            .all(|pair| pair[0]["order"].as_i64() < pair[1]["order"].as_i64())
+    );
     let _resumed = support::agent::start(owner.home.path());
     support::agent::wait_ready(owner.home.path());
     let queued_state = || {
@@ -1085,6 +1104,77 @@ fn two_computers_see_the_same_explicit_shared_task() {
         owner.agent(&["memory", "shared-append", "--stdin"], &input.to_string()),
         saved
     );
+    let manage = |input| {
+        local_operator(
+            owner.home.path(),
+            "task_operator_shared_manage",
+            Some(destination),
+            input,
+        )
+    };
+    let peer_context: Value = serde_json::from_str(&text(&peer.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "context",
+        "--json",
+    ])))
+    .expect("peer context");
+    let peer_binding = peer_context["context"]["binding"]
+        .as_str()
+        .expect("peer binding");
+    let evict = |input| {
+        local_operator(
+            peer.home.path(),
+            "task_operator_shared_evict",
+            Some(peer_binding),
+            input,
+        )
+    };
+    assert_eq!(
+        evict(json!({"task_id": task}))["error"]["code"],
+        "task_cleanup_blocked"
+    );
+    let archived = manage(json!({"task_id": task, "action": "archive"}));
+    assert_eq!(archived["data"]["archived"], true, "{archived}");
+    assert_eq!(
+        peer.agent(&["memory", "shared", "--task", task], "")["archived"],
+        true
+    );
+    let preview = evict(json!({"task_id": task}));
+    assert_eq!(preview["data"]["confirm"], "EVICT", "{preview}");
+    assert_eq!(
+        manage(json!({"task_id": task, "action": "reopen"}))["data"]["archived"],
+        false
+    );
+    assert_eq!(
+        manage(json!({"task_id": task, "action": "archive"}))["data"]["archived"],
+        true
+    );
+    let stale = evict(json!({
+        "task_id": task, "preview": preview["data"]["preview"], "confirm": "EVICT",
+    }));
+    assert_eq!(stale["error"]["code"], "stale_preview", "{stale}");
+    let preview = evict(json!({"task_id": task}));
+    let evicted = evict(json!({
+        "task_id": task, "preview": preview["data"]["preview"], "confirm": "EVICT",
+    }));
+    assert_eq!(evicted["data"]["evicted"], true, "{evicted}");
+    let locally_cached = support::server::open_db(peer.home.path().join("journal.sqlite"))
+        .query_row(
+            "SELECT count(*) FROM shared_task_received WHERE task_id = ?1",
+            [task],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("peer cache rows");
+    assert_eq!(locally_cached, 0);
+    assert!(
+        peer.agent(&["memory", "shared", "--task", task], "")
+            .to_string()
+            .contains("disconnected device")
+    );
+    let reopened = manage(json!({"task_id": task, "action": "reopen"}));
+    assert_eq!(reopened["data"]["archived"], false, "{reopened}");
 
     let other = private_tempdir();
     text(&peer.run_in(
@@ -1195,5 +1285,41 @@ fn two_computers_see_the_same_explicit_shared_task() {
             )
             .expect("restored server history"),
         0
+    );
+    assert_eq!(
+        manage(json!({"task_id": task, "action": "archive"}))["data"]["archived"],
+        true
+    );
+    let retirement = manage(json!({"task_id": task, "action": "preview"}));
+    let retired = manage(json!({
+        "task_id": task, "action": "retire", "preview": retirement["data"]["preview"],
+        "confirm": "RETIRE",
+    }));
+    assert_eq!(retired["data"]["retired"], true, "{retired}");
+    let devices = retired["data"]["devices"]
+        .as_array()
+        .expect("cleanup devices");
+    assert_eq!(devices.len(), 2);
+    assert!(
+        devices
+            .iter()
+            .all(|device| device["confirmed_at"].is_null())
+    );
+    let peer_view = peer.agent(&["memory", "shared", "--task", task], "");
+    assert_eq!(peer_view["sync_state"], "retired", "{peer_view}");
+    assert_eq!(peer_view["events"], json!([]));
+    wait(
+        "both devices did not acknowledge the retirement",
+        &mut || {
+            restored
+                .open_db()
+                .query_row(
+                    "SELECT count(*) FROM shared_task_cleanup_receipts WHERE task_id = ?1",
+                    [task],
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("cleanup receipts")
+                == 2
+        },
     );
 }

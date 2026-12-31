@@ -354,6 +354,11 @@ const SERVER_ERRORS: &[(&str, bool, &str)] = &[
         "The channel lifecycle phase does not allow this action.",
     ),
     (
+        "server_regression",
+        false,
+        "The server no longer has the history needed to settle this operation.",
+    ),
+    (
         "purge_blocked",
         false,
         "The purge is blocked by policy, retention or a missing second approval.",

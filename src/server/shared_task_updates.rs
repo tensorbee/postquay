@@ -86,6 +86,15 @@ pub fn append(
     membership::require_active_member(&tx, context)?;
     let channel = shared_tasks::channel(&tx, context, channel_id)?;
     let actor = shared_tasks::actor(&tx, context, &channel.channel_id, &session)?;
+    if let Some((visibility, _)) =
+        super::shared_task_retention::retired(&tx, &channel.channel_id, &task)?
+    {
+        return Err(if visibility >= actor.visible_from_seq {
+            AuthError::ContentUnavailable
+        } else {
+            AuthError::NotFound
+        });
+    }
     if let Some((previous, order, at, outcome, revision)) = tx
         .query_row(
             "SELECT payload_digest, last_order, recorded_at, outcome, brief_revision
@@ -133,19 +142,22 @@ pub fn append(
         return Err(AuthError::StaleGeneration);
     }
     shared_tasks::live(&actor, now)?;
-    let current: Option<i64> = tx
+    let current: Option<(i64, bool)> = tx
         .query_row(
-            "SELECT brief_revision FROM shared_tasks t WHERE channel_id = ?1 AND task_id = ?2
+            "SELECT brief_revision, archived FROM shared_tasks t WHERE channel_id = ?1 AND task_id = ?2
          AND EXISTS (SELECT 1 FROM shared_task_events e WHERE e.channel_id = t.channel_id
                       AND e.task_id = t.task_id AND e.visibility_seq >= ?3)",
             params![channel.channel_id, task, actor.visible_from_seq],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(db_error)?;
-    let Some(current) = current else {
+    let Some((current, archived)) = current else {
         return Err(AuthError::NotFound);
     };
+    if archived {
+        return Err(AuthError::ChannelNotOpen);
+    }
     let still_known: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM shared_task_events WHERE channel_id = ?1 AND task_id = ?2

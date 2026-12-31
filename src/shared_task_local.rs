@@ -115,6 +115,9 @@ pub fn enqueue(
     ]);
     let digest = format!("{:x}", Sha256::digest(digest_data.to_string()));
     let tx = db.transaction().map_err(journal_error)?;
+    if local_retired(&tx, &context.channel_id, &context.agent_id, &task)?.is_some() {
+        return Err(retired_error());
+    }
     if let Some((previous, channel, agent, task, sequence, at)) = tx
         .query_row(
             "SELECT payload_digest, channel_id, agent_id, task_id, sequence, saved_at
@@ -233,6 +236,9 @@ pub fn apply_page(
             .as_str()
             .ok_or_else(bad_remote)
             .and_then(task_memory::id)?;
+        if local_retired(&tx, channel, agent, &task)?.is_some() {
+            return Err(retired_error());
+        }
         let id = event["record"]["source_event_id"]
             .as_str()
             .ok_or_else(bad_remote)
@@ -297,9 +303,16 @@ pub fn apply_page(
     if let Some(task) = page["task_id"].as_str() {
         let task = task_memory::id(task)?;
         tx.execute(
-            "UPDATE shared_task_cursors SET brief_json = ?4, last_confirmed_at = ?5
+            "UPDATE shared_task_cursors SET brief_json = ?4, last_confirmed_at = ?5, archived = ?6
              WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
-            params![channel, agent, task, page["brief"].to_string(), confirmed],
+            params![
+                channel,
+                agent,
+                task,
+                page["brief"].to_string(),
+                confirmed,
+                page["archived"] == true
+            ],
         )
         .map_err(journal_error)?;
     }
@@ -435,6 +448,12 @@ pub fn cached(
     task: &str,
     after: i64,
 ) -> Result<Option<Value>, ErrorBody> {
+    if let Some(at) = local_retired(db, &binding.channel_id, &binding.agent_id, task)? {
+        return Ok(Some(json!({
+            "version": 1, "task_id": task, "sync_state": "retired",
+            "retired_at": at, "events": [], "next_after": after, "has_more": false,
+        })));
+    }
     let cursor = db
         .query_row(
             "SELECT last_confirmed_at, last_order, observed_generation, brief_json
@@ -516,15 +535,19 @@ pub fn dashboard(db: &Connection, context: &bindings::Context) -> Result<Value, 
             "SELECT c.task_id,
             CASE WHEN c.observed_generation = ?3
                   AND ch.observed_state NOT IN ('membership_revoked', 'purged')
-                 THEN json_extract(c.brief_json, '$.title') END, c.last_confirmed_at,
+                 THEN json_extract(c.brief_json, '$.title') END AS title, c.last_confirmed_at,
             (SELECT COUNT(*) FROM shared_task_outbox q
              WHERE q.channel_id = c.channel_id AND q.agent_id = c.agent_id
                AND q.task_id = c.task_id AND q.state IN ('pending', 'uncertain')),
             (SELECT reason FROM shared_task_outbox q
              WHERE q.channel_id = c.channel_id AND q.agent_id = c.agent_id
-               AND q.task_id = c.task_id AND q.state = 'held' ORDER BY sequence DESC LIMIT 1)
+               AND q.task_id = c.task_id AND q.state = 'held' ORDER BY sequence DESC LIMIT 1), 0 AS retired
          FROM shared_task_cursors c JOIN channels ch ON ch.channel_id = c.channel_id
          WHERE c.channel_id = ?1 AND c.agent_id = ?2
+         UNION ALL
+         SELECT task_id, NULL, retired_at, 0, NULL, 1
+         FROM shared_task_retirement_local
+         WHERE channel_id = ?1 AND agent_id = ?2 AND generation = ?3
          ORDER BY last_confirmed_at DESC, task_id LIMIT 16",
         )
         .map_err(journal_error)?;
@@ -537,6 +560,7 @@ pub fn dashboard(db: &Connection, context: &bindings::Context) -> Result<Value, 
                 Ok(json!({
                     "task_id": row.get::<_, String>(0)?, "title": row.get::<_, Option<String>>(1)?,
                     "last_confirmed_at": row.get::<_, String>(2)?, "pending": pending, "held": held,
+                    "retired": row.get::<_, bool>(5)?,
                 }))
             },
         )
@@ -544,4 +568,229 @@ pub fn dashboard(db: &Connection, context: &bindings::Context) -> Result<Value, 
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(journal_error)?;
     Ok(json!({"tasks": tasks}))
+}
+
+pub fn apply_retirement(
+    db: &mut Connection,
+    binding: &bindings::Context,
+    task: &str,
+    retired_at: &str,
+) -> Result<(), ErrorBody> {
+    if retired_at.is_empty() || retired_at.len() > 40 {
+        return Err(bad_remote());
+    }
+    let task = task_memory::id(task)?;
+    let tx = db.transaction().map_err(journal_error)?;
+    tx.execute(
+        "INSERT INTO shared_task_retirement_local
+           (channel_id, agent_id, task_id, binding_id, generation, retired_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(channel_id, agent_id, task_id) DO UPDATE
+           SET retired_at = excluded.retired_at",
+        params![
+            binding.channel_id,
+            binding.agent_id,
+            task,
+            binding.binding,
+            binding.generation,
+            retired_at
+        ],
+    )
+    .map_err(journal_error)?;
+    tx.execute(
+        "DELETE FROM shared_task_cursors WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
+        params![binding.channel_id, binding.agent_id, task],
+    )
+    .map_err(journal_error)?;
+    tx.execute(
+        "UPDATE shared_task_outbox
+         SET request_json = CASE WHEN state = 'synced' OR reason = 'stale_revision' THEN '{}' ELSE request_json END,
+             state = CASE WHEN state IN ('pending', 'uncertain') THEN 'held' ELSE state END,
+             reason = CASE WHEN state IN ('pending', 'uncertain') THEN 'task_retired' ELSE reason END
+         WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
+        params![binding.channel_id, binding.agent_id, task],
+    ).map_err(journal_error)?;
+    tx.commit().map_err(journal_error)
+}
+
+fn retired_error() -> ErrorBody {
+    ErrorBody::new("task_retired", false, "This shared task was retired.")
+}
+
+fn local_retired(
+    db: &Connection,
+    channel: &str,
+    agent: &str,
+    task: &str,
+) -> Result<Option<String>, ErrorBody> {
+    db.query_row(
+        "SELECT retired_at FROM shared_task_retirement_local
+         WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
+        params![channel, agent, task],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(journal_error)
+}
+
+pub fn eviction(
+    db: &mut Connection,
+    binding: &bindings::Context,
+    task: &str,
+    server_state: &Value,
+    preview: Option<&str>,
+    confirmation: Option<&str>,
+) -> Result<Value, ErrorBody> {
+    let task = task_memory::id(task)?;
+    let tx = db.transaction().map_err(journal_error)?;
+    let cursor = tx
+        .query_row(
+            "SELECT last_order, last_event_id, last_confirmed_at FROM shared_task_cursors
+         WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3
+           AND archived = 1 AND observed_generation = ?4",
+            params![
+                binding.channel_id,
+                binding.agent_id,
+                task,
+                binding.generation
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(journal_error)?;
+    let Some((order, anchor, confirmed)) = cursor else {
+        return Err(ErrorBody::new(
+            "task_cleanup_blocked",
+            false,
+            "Read a confirmed, archived shared task before evicting its copy.",
+        ));
+    };
+    let outstanding = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM shared_task_outbox
+         WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3 AND state <> 'synced')",
+            params![binding.channel_id, binding.agent_id, task],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(journal_error)?;
+    if outstanding {
+        return Err(ErrorBody::new(
+            "task_cleanup_blocked",
+            false,
+            "This device still has an unsettled update for the task.",
+        ));
+    }
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(
+            json!([
+                binding.channel_id,
+                binding.agent_id,
+                binding.generation,
+                task,
+                order,
+                anchor,
+                confirmed,
+                server_state["lifecycle_revision"],
+            ])
+            .to_string()
+        )
+    );
+    if let Some(preview) = preview {
+        if preview != digest {
+            return Err(ErrorBody::new(
+                "stale_preview",
+                false,
+                "Refresh the task and preview eviction again.",
+            ));
+        }
+        if confirmation != Some("EVICT") {
+            return Err(ErrorBody::invalid_payload());
+        }
+        tx.execute(
+            "DELETE FROM shared_task_cursors WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
+            params![binding.channel_id, binding.agent_id, task],
+        ).map_err(journal_error)?;
+        tx.execute(
+            "UPDATE shared_task_outbox SET request_json = '{}'
+             WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3 AND state = 'synced'",
+            params![binding.channel_id, binding.agent_id, task],
+        )
+        .map_err(journal_error)?;
+        tx.commit().map_err(journal_error)?;
+        return Ok(json!({"task_id": task, "evicted": true}));
+    }
+    Ok(
+        json!({"task_id": task, "preview": digest, "last_confirmed_at": confirmed, "confirm": "EVICT"}),
+    )
+}
+
+pub fn observe_archive(
+    db: &Connection,
+    binding: &bindings::Context,
+    task: &str,
+    response: &Value,
+) -> Result<(), ErrorBody> {
+    let archived = response["archived"].as_bool().ok_or_else(bad_remote)?;
+    let order = response["last_order"].as_i64().ok_or_else(bad_remote)?;
+    let anchor = response["last_event_id"].as_str().ok_or_else(bad_remote)?;
+    db.execute(
+        "UPDATE shared_task_cursors
+         SET archived = (?4 AND last_order = ?5 AND last_event_id = ?6)
+         WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
+        params![
+            binding.channel_id,
+            binding.agent_id,
+            task,
+            archived,
+            order,
+            anchor
+        ],
+    )
+    .map_err(journal_error)?;
+    Ok(())
+}
+
+pub fn confirm_cleanup(
+    db: &Connection,
+    binding: &bindings::Context,
+    task: &str,
+) -> Result<(), ErrorBody> {
+    db.execute(
+        "UPDATE shared_task_retirement_local SET confirmed = 1
+         WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
+        params![binding.channel_id, binding.agent_id, task],
+    )
+    .map_err(journal_error)?;
+    Ok(())
+}
+
+pub fn cleanup_pending(db: &Connection, now: i64) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut statement = db.prepare(
+        "SELECT r.binding_id, r.task_id FROM shared_task_retirement_local r
+         JOIN channels c ON c.channel_id = r.channel_id
+         WHERE r.confirmed = 0 AND r.retry_after <= ?1 AND r.generation = c.generation
+           AND c.desired_state = 'running' ORDER BY r.retry_after, r.task_id LIMIT 16",
+    )?;
+    let rows = statement.query_map([now], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
+}
+
+pub fn defer_cleanup(
+    db: &Connection,
+    binding: &str,
+    task: &str,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE shared_task_retirement_local SET retry_after = ?3
+         WHERE binding_id = ?1 AND task_id = ?2",
+        params![binding, task, now.saturating_add(30)],
+    )
 }

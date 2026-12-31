@@ -38,7 +38,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 27;
+pub const SCHEMA_VERSION: i64 = 28;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -68,6 +68,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (25, include_str!("schema_025.sql")),
     (26, include_str!("schema_026.sql")),
     (27, include_str!("schema_027.sql")),
+    (28, include_str!("schema_028.sql")),
 ];
 
 #[derive(Debug)]
@@ -919,6 +920,16 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             missing.push("shared_task_outbox_pending");
         }
     }
+    if version >= 28 {
+        missing.extend(missing_columns(
+            connection,
+            "shared_task_cursors",
+            &["archived"],
+        )?);
+        if !object_exists(connection, "table", "shared_task_retirement_local")? {
+            missing.push("shared_task_retirement_local");
+        }
+    }
     if !missing.is_empty() {
         return Err(JournalError::IncompleteSchema { missing });
     }
@@ -1184,12 +1195,12 @@ mod tests {
                     .unwrap(),
                 1
             );
-            assert_eq!(table_count(journal.connection()), 38);
+            assert_eq!(table_count(journal.connection()), 39);
         }
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen migrated database");
             assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-            assert_eq!(table_count(journal.connection()), 38);
+            assert_eq!(table_count(journal.connection()), 39);
         }
         cleanup(&path);
     }
@@ -1601,7 +1612,7 @@ mod tests {
         }
         let journal = Journal::open(&path).expect("upgrade");
         assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(table_count(journal.connection()), 38);
+        assert_eq!(table_count(journal.connection()), 39);
         assert_eq!(count(journal.connection(), "profiles"), 0);
         assert!(object_exists(journal.connection(), "table", "profiles").unwrap());
         assert!(object_exists(journal.connection(), "index", "channels_scoped_name").unwrap());
@@ -1748,11 +1759,13 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_twenty_eight_journal() {
+    fn refuses_a_journal_created_by_a_newer_release() {
         let path = temp_path();
         {
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 28).unwrap();
+            connection
+                .pragma_update(None, "user_version", SCHEMA_VERSION + 2)
+                .unwrap();
         }
         let error = match Journal::open(&path) {
             Ok(_) => panic!("a newer schema must be refused"),
@@ -1760,7 +1773,7 @@ mod tests {
         };
         match error {
             JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 28);
+                assert_eq!(found, SCHEMA_VERSION + 2);
                 assert_eq!(supported, SCHEMA_VERSION);
             }
             other => panic!("unexpected error: {other}"),

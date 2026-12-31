@@ -68,6 +68,32 @@ pub async fn append(
     }
 }
 
+pub async fn manage(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((channel_id, task_id)): Path<(String, String)>,
+    payload: Result<Json<crate::server::shared_task_retention::Request>, JsonRejection>,
+) -> Response {
+    let Ok(Json(input)) = payload else {
+        return AuthError::InvalidPayload.into_response();
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let receiver = match runtime
+        .writer
+        .try_manage_shared_task(context, channel_id, task_id, input)
+    {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
 pub async fn page(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,

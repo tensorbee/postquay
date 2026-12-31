@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 33;
+pub const SCHEMA_VERSION: i64 = 34;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -62,6 +62,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (32, include_str!("schema/032_task_memory.sql")),
     (33, include_str!("schema/033_task_updates.sql")),
+    (34, include_str!("schema/034_shared_task_retention.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -888,6 +889,18 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
         ] {
             if !column_exists(connection, table, column)? {
                 missing.push(format!("column {table}.{column}"));
+            }
+        }
+    }
+    if version >= 34 {
+        for column in ["archived", "lifecycle_revision"] {
+            if !column_exists(connection, "shared_tasks", column)? {
+                missing.push(format!("column shared_tasks.{column}"));
+            }
+        }
+        for table in ["shared_task_retirements", "shared_task_cleanup_receipts"] {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
             }
         }
     }

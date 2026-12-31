@@ -493,6 +493,7 @@ pub struct AttachmentRef {
 pub enum TaskMemoryAction {
     Publish(Value),
     Update { task_id: String, body: Value },
+    Manage { task_id: String, body: Value },
     Read { task_id: Option<String>, after: i64 },
 }
 
@@ -501,6 +502,7 @@ impl std::fmt::Debug for TaskMemoryAction {
         f.write_str(match self {
             Self::Publish(_) => "Publish",
             Self::Update { .. } => "Update",
+            Self::Manage { .. } => "Manage",
             Self::Read { .. } => "Read",
         })
     }
@@ -2210,6 +2212,29 @@ fn run_job(
                         } else {
                             Err(remote_failure(&response))
                         }
+                    }
+                    TaskMemoryAction::Manage { task_id, mut body } => {
+                        if !capabilities["capabilities"]
+                            .as_array()
+                            .is_some_and(|items| {
+                                items.iter().any(|item| item == "task_memory_retention_v1")
+                            })
+                        {
+                            return Err(WorkerFailure::Remote("unsupported".into()));
+                        }
+                        if uuid::Uuid::parse_str(&task_id).is_err() {
+                            return Err(WorkerFailure::InvalidResponse);
+                        }
+                        body["session_id"] = serde_json::json!(session_id);
+                        remote_body(cache, identity, store, remote, |token| {
+                            remote.manage_shared_task(
+                                &identity.origin,
+                                token,
+                                &channel_id,
+                                &task_id,
+                                &body,
+                            )
+                        })
                     }
                     TaskMemoryAction::Read { task_id, after } => {
                         if task_id

@@ -1,0 +1,9 @@
+# F-076 working review, pass 1
+
+Reviewed the integrated S14 diff from `0c6cc2c`. A channel administrator can archive a shared task, preview retirement against its lifecycle revision and event order, and confirm the named task. The server checks the caller’s current authority, channel phase, visibility and legal hold before changing data. Retiring the task records a content-free fence and removes the bodies while preserving event order, attribution and receipt identity. The current task feed returns a retirement marker to an eligible viewer; earlier clients cannot read the retired content. A fresh task ID is required for new work after retirement.
+
+Device-only eviction checks the server at preview and confirmation. It requires an archived task with a matching cached event and protects unsettled local work. A device applies an authoritative retirement before acknowledging it. Unconfirmed devices remain visible to the operator, and a later local read cannot bring back a known retired task. The server's independent deletion log applies retirement before readiness during restore. Previously created device copies and exports can still carry content.
+
+The Linux loopback backup tests exercised active-task and stale-preview refusals, export of a content-free deletion log, stale-backup restore, blocked replay and the existing channel-purge path. The two-home test exercised device-only eviction and reread, stale eviction preview and explicit re-authorisation after a restored sign-in and history regression. Both devices acknowledged retirement after applying it. A 64 × 20 keyboard walkthrough confirmed eviction, read the archived task again, cancelled retirement once, and then completed it from a new preview. The offline guide sections passed keyboard and axe checks at 390 and 1,280 pixels. Six CLI and POSIX guide checks passed. Native macOS and Windows, live Postquay channels and off-host production restore were not exercised.
+
+Verdict: clean
