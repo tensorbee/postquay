@@ -543,7 +543,7 @@ postquay demo --no-color</pre>
 
 <p>A coordination read older than 30 seconds, or missing after a restart, reads <code>STALE</code> and blocks mutations until <span class="kbd">R</span> re-reads. A stale, expired or consumed preview is refused with <code>stale_preview</code> (exit 6). A snapshot that is stale, overflowing or older than a pending uncertain outcome blocks mutations until a snapshot requested after that outcome reconciles the state. A refused mutation shows the server code and the current holder and revision. A lost response is settled through the receipt command with the same operation ID.</p>
 
-<p>Run a fresh local history preview if a cached attachment changes before you confirm a trim. Compare the updated counts before applying it.</p>
+<p>Run a fresh local history preview if the journal or a cached attachment changes before Postquay finishes checking the trim. Compare the updated counts before applying it.</p>
 
 <p>Below 64×20 the view shows a resize hint and keeps reads and <span class="kbd">Q</span> working, and blocks changes. In the one-pane compact mode, <span class="kbd">Tab</span> moves between panes and Pause and Resume stay visible.</p>
 

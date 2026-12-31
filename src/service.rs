@@ -763,6 +763,7 @@ fn daemon_loop(
     let mut pending_checksums: Vec<PendingChecksums> = Vec::new();
     let mut pending_review_observations: Vec<PendingReviewObservation> = Vec::new();
     let mut pending_local_preview: Option<PendingLocalPreview> = None;
+    let mut pending_local_trim: Option<PendingLocalTrim> = None;
     let mut pending_waits: Vec<PendingWait> = Vec::new();
     let mut pending_legacy_ingests: Vec<PendingIngest> = Vec::new();
     let mut pending_imports: Vec<PendingImport> = Vec::new();
@@ -874,6 +875,57 @@ fn daemon_loop(
                     }
                     // Even without a caller, one slow reader keeps this slot
                     // until its read-only transaction has finished.
+                }
+            }
+        }
+        if let Some(entry) = &mut pending_local_trim {
+            if entry.connection.as_ref().is_some_and(Connection::is_gone) {
+                entry.connection = None;
+            }
+            match entry.result.try_recv() {
+                Ok(result) => {
+                    let entry = pending_local_trim.take().expect("pending trim");
+                    if let Some(connection) = entry.connection {
+                        let result = if Instant::now() >= entry.deadline {
+                            Err(local_trim_timeout())
+                        } else {
+                            result.and_then(|preview| {
+                                if entry.journal_version
+                                    != local_trim_version(journal.connection())?
+                                {
+                                    return Err(history_stale_preview("changed"));
+                                }
+                                apply_local_trim(
+                                    entry.plan,
+                                    preview,
+                                    journal,
+                                    files,
+                                    spool_dir,
+                                    &active_imports,
+                                )
+                            })
+                        };
+                        answer(
+                            connection,
+                            limit_response(command_result(entry.request_id, result)),
+                        );
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    let entry = pending_local_trim.take().expect("pending trim");
+                    if let Some(connection) = entry.connection {
+                        answer(connection, failure(entry.request_id, local_trim_timeout()));
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    if Instant::now() >= entry.deadline
+                        && let Some(connection) = entry.connection.take()
+                    {
+                        answer(
+                            connection,
+                            failure(entry.request_id.clone(), local_trim_timeout()),
+                        );
+                    }
                 }
             }
         }
@@ -1418,6 +1470,7 @@ fn daemon_loop(
             && pending_checksums.is_empty()
             && pending_review_observations.is_empty()
             && pending_local_preview.is_none()
+            && pending_local_trim.is_none()
             && pending_legacy_ingests.is_empty()
             && pending_imports.is_empty()
             && pending_cutovers.is_empty());
@@ -1499,6 +1552,27 @@ fn daemon_loop(
                                     pending_local_preview = Some(entry);
                                 }
                                 Err(_) => answer(connection, failure(request_id, service_busy())),
+                            }
+                        }
+                    }
+                    DispatchResult::DeferredLocalTrim {
+                        request_id,
+                        preview,
+                    } => {
+                        if pending_local_trim.is_some() {
+                            answer(connection, failure(request_id, service_busy()));
+                        } else {
+                            match PendingLocalTrim::start(
+                                request_id.clone(),
+                                *preview,
+                                journal.connection(),
+                                spool_dir.state_dir().join(JOURNAL_FILE),
+                            ) {
+                                Ok(mut trim) => {
+                                    trim.connection = Some(connection);
+                                    pending_local_trim = Some(trim);
+                                }
+                                Err(error) => answer(connection, failure(request_id, error)),
                             }
                         }
                     }
@@ -1680,6 +1754,9 @@ fn daemon_loop(
     );
     if let Some(entry) = pending_local_preview {
         waiting.push((entry.plan.request_id, entry.connection));
+    }
+    if let Some(entry) = pending_local_trim {
+        waiting.push((entry.request_id, entry.connection));
     }
     waiting.extend(
         pending_review_observations
@@ -7814,6 +7891,10 @@ enum DispatchResult {
     Reply(Envelope, bool),
     DeferredReviewObservation(Box<PlannedReviewObservation>),
     DeferredLocalPreview(Box<LocalPreviewPlan>),
+    DeferredLocalTrim {
+        request_id: String,
+        preview: Box<retention::LocalHistoryPreview>,
+    },
     Deferred(Box<DeferredRemote>),
     /// A local attachment send: the file pool copies while the accept loop
     /// keeps answering other requests.
@@ -8968,15 +9049,7 @@ fn dispatch_async(
             (success(domain::request_id(), Value::Null), false)
         }
         "history_apply" => {
-            pending_result = Some(history_apply_command(
-                value,
-                &request_id,
-                journal,
-                sync_runtime,
-                files,
-                spool_dir,
-                active_imports,
-            ));
+            pending_result = Some(history_apply_command(value, &request_id, sync_runtime));
             (success(domain::request_id(), Value::Null), false)
         }
         "history_retrieve" => {
@@ -14013,6 +14086,23 @@ fn dispatch_with(
                 .and_then(|preview| plan.complete(journal.connection(), sync_runtime, preview));
             (command_result(plan.request_id, result), false)
         }
+        DispatchResult::DeferredLocalTrim {
+            request_id,
+            preview,
+        } => {
+            let result =
+                recompute_local_trim(journal.connection(), &preview).and_then(|recomputed| {
+                    apply_local_trim(
+                        *preview,
+                        recomputed,
+                        journal,
+                        files,
+                        spool_dir,
+                        &HashSet::new(),
+                    )
+                });
+            (command_result(request_id, result), false)
+        }
         DispatchResult::DeferredReviewObservation(plan) => {
             let deadline = Instant::now() + REVIEW_OBSERVATION_BUDGET;
             let result = plan
@@ -15088,20 +15178,12 @@ fn history_preview_command(
     }
 }
 
-/// Apply one unexpired, unchanged local preview (F-045). It recomputes
-/// eligibility at the preview's cutoff and high-water mark, applies one thread
-/// per short transaction, then schedules cache-file deletion on the file pool.
-/// No worker request is made, so it works offline and keeps the 2 s budget.
 fn history_apply_command(
     value: &Value,
     request_id: &str,
-    journal: &mut Journal,
     sync_runtime: &mut SyncRuntime,
-    files: &FilePool,
-    spool_dir: &Spool,
-    active_imports: &HashSet<String>,
 ) -> DispatchResult {
-    let result = (|| -> Result<DispatchResult, ErrorBody> {
+    let result = (|| {
         reject_fields(value, &["version", "request_id", "command", "preview_id"])?;
         let preview_id = &*standard_id(field(value, "preview_id")?);
         if Uuid::parse_str(preview_id).is_err() {
@@ -15110,184 +15192,261 @@ fn history_apply_command(
         let preview = sync_runtime
             .history_previews
             .take_by_id(preview_id, Instant::now())?;
-        let connection = journal.connection();
-        let exists: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)",
-                rusqlite::params![preview.channel_id],
-                |row| row.get(0),
-            )
-            .map_err(|_| bindings::journal_error())?;
-        if !exists {
-            return Err(history_stale_preview("expired"));
-        }
-        // F-055: an import in flight owns the channel; a local trim now could
-        // retire messages the deferred chunks are about to import.
-        if import_in_progress(active_imports, connection, &preview.channel_id)? {
-            return Err(ErrorBody::legacy_conflict("import_running"));
-        }
-        if bindings::channel_purged(connection, &preview.channel_id)? {
-            return Err(ErrorBody::channel_purged());
-        }
-        if history_membership_revoked(connection, &preview.channel_id)? {
-            return Err(ErrorBody::membership_revoked());
-        }
-        let local_channel: i64 = connection
-            .query_row(
-                "SELECT remote_channel_id IS NULL FROM channels WHERE channel_id = ?1",
-                rusqlite::params![preview.channel_id],
-                |row| row.get(0),
-            )
-            .map_err(|_| bindings::journal_error())?;
-        // F-054: a local-scope apply stays available on an attached legacy
-        // channel because it evicts only this device's cache, but a pending or
-        // held publication must never lose its body to a local trim.
-        let attached = crate::legacy::adapter::share_in_use(connection, &preview.channel_id)?;
-        if local_channel != 0 && !attached {
-            return Err(ErrorBody::unsupported_history());
-        }
-        if attached
-            && crate::legacy::adapter::has_pending_publication(connection, &preview.channel_id)?
-        {
-            return Err(ErrorBody::legacy_conflict("pending_publication"));
-        }
-        let attachments_only = preview
-            .data
-            .get("attachments_only")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let recomputed = retention::local_preview_at(
-            connection,
-            &preview.channel_id,
-            &preview.cutoff,
-            preview.high_water_seq,
-            attachments_only,
-        )?;
-        if recomputed.digest != preview.digest {
-            return Err(history_stale_preview("changed"));
-        }
-
-        let channel = preview
-            .data
-            .get("channel")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let profile = preview
-            .data
-            .get("profile")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let base = json!({
-            "scope": "local",
-            "channel_id": preview.channel_id,
-            "channel": channel,
-            "profile": profile,
-            "profile_id": preview.profile_id,
-            "cutoff": preview.cutoff,
-            "cutoff_local": retention::local_cutoff(&preview.cutoff),
-            "high_water_seq": preview.high_water_seq,
-            "attachments_only": attachments_only,
-            "reasons": preview.data.get("reasons").cloned().unwrap_or(Value::Null),
-        });
-        if recomputed.empty {
-            let mut body = base;
-            if let Some(object) = body.as_object_mut() {
-                object.insert("trim_id".into(), Value::Null);
-                object.insert("state".into(), json!("empty"));
-                object.insert(
-                    "counts".into(),
-                    json!({"threads": 0, "messages": 0, "attachments": 0, "files": 0, "bytes": 0}),
-                );
-                object.insert(
-                    "cache_bytes_remaining".into(),
-                    json!(retention::cache_bytes_remaining(
-                        connection,
-                        &preview.channel_id
-                    )?),
-                );
-                object.insert(
-                    "sqlite_free_pages".into(),
-                    json!(retention::sqlite_free_pages(connection)),
-                );
-                object.insert(
-                    "wal_bytes".into(),
-                    json!(journal_wal_bytes(spool_dir.state_dir())),
-                );
-            }
-            return Ok(DispatchResult::Reply(
-                success(request_id.to_owned(), body),
-                false,
-            ));
-        }
-
-        let counts_json = serde_json::json!({
-            "threads": recomputed.counts.threads,
-            "messages": recomputed.counts.messages,
-            "attachments": recomputed.counts.attachments,
-            "bytes": recomputed.counts.bytes,
+        Ok(DispatchResult::DeferredLocalTrim {
+            request_id: request_id.to_owned(),
+            preview: Box::new(preview),
         })
-        .to_string();
-        let trim_id = retention::start_local_trim(
-            journal.connection(),
-            &preview.channel_id,
-            &preview.cutoff,
-            preview.high_water_seq,
-            &counts_json,
-        )?;
-        let mut rows = match retention::apply_local_rows(
-            journal.connection_mut(),
-            &preview.channel_id,
-            &recomputed.eligible_threads,
-            attachments_only,
-        ) {
-            Ok(rows) => rows,
-            Err(error) => {
-                let code = error.code;
-                let _ = retention::set_local_trim_state(
-                    journal.connection(),
-                    &trim_id,
-                    "failed",
-                    &counts_json,
-                    Some(code),
-                );
-                return Err(error);
-            }
-        };
-        let done_counts = finish_local_trim(journal, files, &trim_id, &mut rows)?;
-        if let Some(error) = rows.stopped {
-            return Err(error);
-        }
+    })();
+    match result {
+        Ok(result) => result,
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
 
+fn local_trim_timeout() -> ErrorBody {
+    ErrorBody::new(
+        "service_busy",
+        true,
+        "The local history check did not finish. Run a new preview with an earlier cutoff.",
+    )
+}
+
+fn local_trim_version(connection: &rusqlite::Connection) -> Result<(u64, i64), ErrorBody> {
+    let external_commits = connection
+        .pragma_query_value(None, "data_version", |row| row.get(0))
+        .map_err(|_| bindings::journal_error())?;
+    Ok((connection.total_changes(), external_commits))
+}
+
+fn recompute_local_trim(
+    connection: &rusqlite::Connection,
+    preview: &retention::LocalHistoryPreview,
+) -> Result<retention::RetentionResult, ErrorBody> {
+    retention::local_preview_at(
+        connection,
+        &preview.channel_id,
+        &preview.cutoff,
+        preview.high_water_seq,
+        preview.data["attachments_only"] == true,
+    )
+}
+
+struct PendingLocalTrim {
+    request_id: String,
+    plan: retention::LocalHistoryPreview,
+    result: Receiver<Result<retention::RetentionResult, ErrorBody>>,
+    journal_version: (u64, i64),
+    deadline: Instant,
+    connection: Option<Connection>,
+}
+
+impl PendingLocalTrim {
+    fn start(
+        request_id: String,
+        plan: retention::LocalHistoryPreview,
+        writer: &rusqlite::Connection,
+        path: PathBuf,
+    ) -> Result<Self, ErrorBody> {
+        let journal_version = local_trim_version(writer)?;
+        let worker_plan = plan.clone();
+        let deadline =
+            Instant::now() + ipc::ANSWER_TIMEOUT.saturating_sub(Duration::from_millis(200));
+        let (complete, result) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("history-trim-check".into())
+            .spawn(move || {
+                let result = (|| {
+                    use rusqlite::{Connection as Sqlite, OpenFlags};
+                    let reader = Sqlite::open_with_flags(
+                        path,
+                        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )
+                    .map_err(|_| bindings::journal_error())?;
+                    recompute_local_trim(&reader, &worker_plan)
+                })();
+                let _ = complete.send(result);
+            })
+            .map_err(|_| service_busy())?;
+        Ok(Self {
+            request_id,
+            plan,
+            result,
+            journal_version,
+            deadline,
+            connection: None,
+        })
+    }
+}
+
+/// Apply the approved selection only after the reader and journal writer agree
+/// on the intervening state. The writer still checks lifecycle barriers.
+fn apply_local_trim(
+    preview: retention::LocalHistoryPreview,
+    recomputed: retention::RetentionResult,
+    journal: &mut Journal,
+    files: &FilePool,
+    spool_dir: &Spool,
+    active_imports: &HashSet<String>,
+) -> Result<Value, ErrorBody> {
+    let connection = journal.connection();
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)",
+            rusqlite::params![preview.channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| bindings::journal_error())?;
+    if !exists {
+        return Err(history_stale_preview("expired"));
+    }
+    // F-055: an import in flight owns the channel; a local trim now could
+    // retire messages the deferred chunks are about to import.
+    if import_in_progress(active_imports, connection, &preview.channel_id)? {
+        return Err(ErrorBody::legacy_conflict("import_running"));
+    }
+    if bindings::channel_purged(connection, &preview.channel_id)? {
+        return Err(ErrorBody::channel_purged());
+    }
+    if history_membership_revoked(connection, &preview.channel_id)? {
+        return Err(ErrorBody::membership_revoked());
+    }
+    let local_channel: i64 = connection
+        .query_row(
+            "SELECT remote_channel_id IS NULL FROM channels WHERE channel_id = ?1",
+            rusqlite::params![preview.channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| bindings::journal_error())?;
+    // F-054: a local-scope apply stays available on an attached legacy
+    // channel because it evicts only this device's cache, but a pending or
+    // held publication must never lose its body to a local trim.
+    let attached = crate::legacy::adapter::share_in_use(connection, &preview.channel_id)?;
+    if local_channel != 0 && !attached {
+        return Err(ErrorBody::unsupported_history());
+    }
+    if attached && crate::legacy::adapter::has_pending_publication(connection, &preview.channel_id)?
+    {
+        return Err(ErrorBody::legacy_conflict("pending_publication"));
+    }
+    let attachments_only = preview
+        .data
+        .get("attachments_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if recomputed.digest != preview.digest {
+        return Err(history_stale_preview("changed"));
+    }
+
+    let channel = preview
+        .data
+        .get("channel")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let profile = preview
+        .data
+        .get("profile")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let base = json!({
+        "scope": "local",
+        "channel_id": preview.channel_id,
+        "channel": channel,
+        "profile": profile,
+        "profile_id": preview.profile_id,
+        "cutoff": preview.cutoff,
+        "cutoff_local": retention::local_cutoff(&preview.cutoff),
+        "high_water_seq": preview.high_water_seq,
+        "attachments_only": attachments_only,
+        "reasons": preview.data.get("reasons").cloned().unwrap_or(Value::Null),
+    });
+    if recomputed.empty {
         let mut body = base;
         if let Some(object) = body.as_object_mut() {
-            object.insert("trim_id".into(), json!(trim_id));
-            object.insert("state".into(), json!("completed"));
-            object.insert("counts".into(), done_counts);
+            object.insert("trim_id".into(), Value::Null);
+            object.insert("state".into(), json!("empty"));
+            object.insert(
+                "counts".into(),
+                json!({"threads": 0, "messages": 0, "attachments": 0, "files": 0, "bytes": 0}),
+            );
             object.insert(
                 "cache_bytes_remaining".into(),
                 json!(retention::cache_bytes_remaining(
-                    journal.connection(),
+                    connection,
                     &preview.channel_id
                 )?),
             );
             object.insert(
                 "sqlite_free_pages".into(),
-                json!(retention::sqlite_free_pages(journal.connection())),
+                json!(retention::sqlite_free_pages(connection)),
             );
             object.insert(
                 "wal_bytes".into(),
                 json!(journal_wal_bytes(spool_dir.state_dir())),
             );
         }
-        Ok(DispatchResult::Reply(
-            success(request_id.to_owned(), body),
-            false,
-        ))
-    })();
-    match result {
-        Ok(result) => result,
-        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+        return Ok(body);
     }
+
+    let counts_json = serde_json::json!({
+        "threads": recomputed.counts.threads,
+        "messages": recomputed.counts.messages,
+        "attachments": recomputed.counts.attachments,
+        "bytes": recomputed.counts.bytes,
+    })
+    .to_string();
+    let trim_id = retention::start_local_trim(
+        journal.connection(),
+        &preview.channel_id,
+        &preview.cutoff,
+        preview.high_water_seq,
+        &counts_json,
+    )?;
+    let mut rows = match retention::apply_local_rows(
+        journal.connection_mut(),
+        &preview.channel_id,
+        &recomputed.eligible_threads,
+        attachments_only,
+    ) {
+        Ok(rows) => rows,
+        Err(error) => {
+            let code = error.code;
+            let _ = retention::set_local_trim_state(
+                journal.connection(),
+                &trim_id,
+                "failed",
+                &counts_json,
+                Some(code),
+            );
+            return Err(error);
+        }
+    };
+    let done_counts = finish_local_trim(journal, files, &trim_id, &mut rows)?;
+    if let Some(error) = rows.stopped {
+        return Err(error);
+    }
+
+    let mut body = base;
+    if let Some(object) = body.as_object_mut() {
+        object.insert("trim_id".into(), json!(trim_id));
+        object.insert("state".into(), json!("completed"));
+        object.insert("counts".into(), done_counts);
+        object.insert(
+            "cache_bytes_remaining".into(),
+            json!(retention::cache_bytes_remaining(
+                journal.connection(),
+                &preview.channel_id
+            )?),
+        );
+        object.insert(
+            "sqlite_free_pages".into(),
+            json!(retention::sqlite_free_pages(journal.connection())),
+        );
+        object.insert(
+            "wal_bytes".into(),
+            json!(journal_wal_bytes(spool_dir.state_dir())),
+        );
+    }
+    Ok(body)
 }
 
 /// Remove the files of a local trim and record how it ended. A trim that stopped
@@ -18938,8 +19097,7 @@ fn confirm_task_share(
                 false,
             ));
         }
-        if !sync_runtime.may_replay(&destination.channel_id) {
-            sync_runtime.want_replay(&destination.channel_id);
+        if !sync_runtime.ready_to_publish_share(&destination.channel_id) {
             return Ok(DispatchResult::Reply(
                 success(
                     request_id.to_owned(),
@@ -25476,6 +25634,8 @@ fn apply_events_page(
                     sync_runtime.clear_gap(channel_id);
                     if has_more {
                         sync_runtime.continue_with(channel_id);
+                    } else {
+                        sync_runtime.note_publish_history(channel_id);
                     }
                     // F-051: one wake decision per newly stored addressed item.
                     // The stage write already committed with the page.
@@ -25494,6 +25654,9 @@ fn apply_events_page(
                 }
                 sync::IngestResult::Duplicate => {
                     sync_runtime.clear_gap(channel_id);
+                    if !parsed.has_more {
+                        sync_runtime.note_publish_history(channel_id);
+                    }
                 }
                 sync::IngestResult::Gap { .. } => {
                     // Two honest refetches from the same cursor, then a
@@ -26816,8 +26979,7 @@ fn background_shared_updates(
             {
                 continue;
             }
-            if !runtime.may_replay(&context.channel_id) {
-                runtime.want_replay(&context.channel_id);
+            if !runtime.ready_to_publish_share(&context.channel_id) {
                 continue;
             }
             let Some(receiver) = workers.submit(
@@ -42823,7 +42985,29 @@ mod tests {
     }
 
     #[test]
-    fn local_preview_then_apply_is_a_content_free_synchronous_trim() {
+    fn local_trim_observation_distinguishes_writer_and_external_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.sqlite");
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer
+            .execute("CREATE TABLE fixture (id INTEGER)", [])
+            .unwrap();
+
+        let before_local = local_trim_version(&writer).unwrap();
+        writer
+            .execute("INSERT INTO fixture VALUES (1)", [])
+            .unwrap();
+        let after_local = local_trim_version(&writer).unwrap();
+        assert_ne!(before_local, after_local);
+
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute("INSERT INTO fixture VALUES (2)", []).unwrap();
+        let after_other = local_trim_version(&writer).unwrap();
+        assert_ne!(after_local, after_other);
+    }
+
+    #[test]
+    fn local_preview_then_apply_records_a_content_free_trim() {
         let mut harness = Harness::new();
         let profile_id = Uuid::new_v4().to_string();
         let channel_id = Uuid::new_v4().to_string();

@@ -1688,31 +1688,6 @@ pub fn apply_local_rows(
     eligible_threads: &[String],
     attachments_only: bool,
 ) -> Result<LocalTrimRows, ErrorBody> {
-    let eligible: BTreeSet<&str> = eligible_threads.iter().map(String::as_str).collect();
-    let mut retained_paths: BTreeSet<String> = BTreeSet::new();
-    {
-        let mut statement = connection
-            .prepare(
-                "SELECT ma.cache_path, m.thread_id
-                 FROM message_attachments ma
-                 JOIN messages m ON m.channel_id = ma.channel_id
-                               AND m.message_id = ma.message_id
-                 WHERE ma.channel_id = ?1 AND ma.cache_path IS NOT NULL",
-            )
-            .map_err(|_| journal_error())?;
-        let rows = statement
-            .query_map(params![channel_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|_| journal_error())?;
-        for row in rows {
-            let (path, thread_id) = row.map_err(|_| journal_error())?;
-            if !eligible.contains(thread_id.as_str()) {
-                retained_paths.insert(path);
-            }
-        }
-    }
-
     let mut report = LocalTrimRows::default();
     let mut files: BTreeMap<String, u64> = BTreeMap::new();
     for group in eligible_threads.chunks(TRIM_GROUP) {
@@ -1743,38 +1718,52 @@ pub fn apply_local_rows(
             report.threads += done.threads;
             report.messages += done.messages;
             report.attachments += done.attachments;
-            files.extend(
-                paths
-                    .into_iter()
-                    .filter(|(path, _)| !retained_paths.contains(path)),
-            );
+            files.extend(paths);
         }
         if stopped.is_some() {
             report.stopped = stopped;
             break;
         }
     }
-    for (path, size) in files {
-        // A thread that was not reached may still show the same file.
-        if report.stopped.is_some() && cached_somewhere(connection, channel_id, &path) {
-            continue;
+    if files.is_empty() {
+        return Ok(report);
+    }
+    // Check references after the commits. An untrimmed thread, or a row left
+    // intact by attachment-only trimming, can still name the same path.
+    let preserve = (|| {
+        let candidates = serde_json::to_string(&files.keys().collect::<Vec<_>>())
+            .map_err(|_| journal_error())?;
+        let mut statement = connection
+            .prepare(
+                "SELECT DISTINCT cache_path FROM message_attachments
+                 WHERE channel_id = ?1
+                   AND cache_path IN (SELECT value FROM json_each(?2))",
+            )
+            .map_err(|_| journal_error())?;
+        let paths = statement
+            .query_map(params![channel_id, candidates], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|_| journal_error())?;
+        paths
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| journal_error())
+    })();
+    match preserve {
+        Ok(paths) => {
+            for path in paths {
+                files.remove(&path);
+            }
+            for (path, size) in files {
+                report.bytes += size;
+                report.cache_files.push(std::path::PathBuf::from(path));
+            }
         }
-        report.bytes += size;
-        report.cache_files.push(std::path::PathBuf::from(path));
+        Err(error) => {
+            report.stopped.get_or_insert(error);
+        }
     }
     Ok(report)
-}
-
-/// Whether a kept row names this cache file. Without an answer it does.
-fn cached_somewhere(connection: &Connection, channel_id: &str, path: &str) -> bool {
-    connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM message_attachments
-                           WHERE channel_id = ?1 AND cache_path = ?2)",
-            params![channel_id, path],
-            |row| row.get(0),
-        )
-        .unwrap_or(true)
 }
 
 /// Trim one thread, all of it or nothing. The files it named are returned.
@@ -3546,6 +3535,85 @@ mod tests {
             false,
         )
         .expect("apply");
+        assert!(rows.cache_files.is_empty());
+        assert_eq!(rows.bytes, 0);
+    }
+
+    #[test]
+    fn attachment_only_trim_keeps_paths_still_referenced_by_its_selected_thread() {
+        let (mut journal, channel_id, agent_id) = remote_journal();
+        let connection = journal.connection_mut();
+        let now = "2025-01-01T00:00:00Z";
+        let eligible = "55555555-5555-4555-8555-555555555555";
+        {
+            let (seq, message_id) = (1, eligible);
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, ?2, ?3, 'message_published', ?4, 1, ?5, ?6)",
+                    params![
+                        channel_id,
+                        seq,
+                        uuid::Uuid::new_v4().to_string(),
+                        agent_id,
+                        now,
+                        serde_json::json!({"message_id": message_id}).to_string()
+                    ],
+                )
+                .expect("event");
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                      kind, requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?2, NULL, ?3, 'status', 0, '', 'synthetic', ?4)",
+                    params![channel_id, message_id, agent_id, now],
+                )
+                .expect("message");
+            connection
+                .execute(
+                    "INSERT INTO message_attachments
+                     (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                      sha256, blob_id, cache_path, verification_state, created_at)
+                     VALUES (?1, ?2, 1, 'remote', 'shared.bin', 100,
+                             ?3, ?4, '/synthetic/cache/shared', 'verified', ?5)",
+                    params![
+                        channel_id,
+                        message_id,
+                        "a".repeat(64),
+                        uuid::Uuid::new_v4().to_string(),
+                        now
+                    ],
+                )
+                .expect("attachment");
+        }
+
+        connection
+            .execute(
+                "INSERT INTO message_attachments
+             (channel_id, message_id, attachment_index, origin, name, size_bytes,
+              sha256, blob_id, cache_path, verification_state, created_at)
+             VALUES (?1, ?2, 2, 'remote', 'shared.bin', 100, ?3, ?4,
+                     '/synthetic/cache/shared', 'hydrating', ?5)",
+                params![
+                    channel_id,
+                    eligible,
+                    "a".repeat(64),
+                    uuid::Uuid::new_v4().to_string(),
+                    now
+                ],
+            )
+            .expect("retained attachment");
+        let rows = apply_local_rows(
+            journal.connection_mut(),
+            &channel_id,
+            &[eligible.to_owned()],
+            true,
+        )
+        .expect("apply");
+        assert_eq!(rows.attachments, 1);
         assert!(rows.cache_files.is_empty());
         assert_eq!(rows.bytes, 0);
     }

@@ -364,6 +364,7 @@ pub struct SyncRuntime {
     /// Continue past temporarily ineligible shared-memory destinations.
     pub shared_update_after: i64,
     pub shared_publication_after: Option<(String, String)>,
+    pub(crate) verified_publish_history: std::collections::HashSet<String>,
     /// Consecutive server refusals (409/410) per channel. A refusal is retried
     /// after a capped backoff, and only a bounded number of times in a row.
     pub refusals: HashMap<String, u32>,
@@ -517,6 +518,7 @@ impl Default for SyncRuntime {
             rotation: 0,
             shared_update_after: 0,
             shared_publication_after: None,
+            verified_publish_history: Default::default(),
             refusals: HashMap::new(),
             retry_at: HashMap::new(),
             streams: HashMap::new(),
@@ -829,6 +831,7 @@ impl SyncRuntime {
     }
 
     pub fn bump_epoch(&mut self, channel_id: &str) {
+        self.verified_publish_history.remove(channel_id);
         let entry = self.epochs.entry(channel_id.to_owned()).or_insert(0);
         *entry += 1;
     }
@@ -857,6 +860,7 @@ impl SyncRuntime {
     /// Mark one channel as owing a tombstone probe before any replay. A new
     /// trigger (start, reconnect, re-login) invalidates an earlier check.
     pub fn require_purge_check(&mut self, channel_id: &str) {
+        self.verified_publish_history.remove(channel_id);
         self.purge_checked.remove(channel_id);
         self.purge_held.remove(channel_id);
         self.purge_retry_at.remove(channel_id);
@@ -871,6 +875,26 @@ impl SyncRuntime {
     /// it was not deleted, and removed threads are known (F-042, F-047).
     pub fn may_replay(&self, channel_id: &str) -> bool {
         self.purge_checked(channel_id) && self.retirement_applied(channel_id)
+    }
+
+    pub fn note_publish_history(&mut self, channel_id: &str) {
+        self.verified_publish_history.insert(channel_id.to_owned());
+    }
+
+    /// Initial shares have no task feed event to anchor their replay to.
+    /// Require one verified channel catch-up after startup or reconnection.
+    pub fn ready_to_publish_share(&mut self, channel_id: &str) -> bool {
+        if !self.may_replay(channel_id) {
+            self.want_replay(channel_id);
+            return false;
+        }
+        if !self.verified_publish_history.contains(channel_id) {
+            if !self.is_inflight(channel_id) {
+                self.continue_with(channel_id);
+            }
+            return false;
+        }
+        true
     }
 
     /// Ask for the checks `may_replay` needs, unless they are already under way.
@@ -7170,6 +7194,30 @@ mod tests {
         assert!(!rt.hint_heads.contains_key(&channel_id));
         assert!(!rt.purge_due.contains(&channel_id));
         assert_eq!(rt.gap_attempts.get(&channel_id), None);
+    }
+
+    #[test]
+    fn initial_shares_wait_for_catch_up_after_reconnect() {
+        let mut runtime = SyncRuntime::default();
+        let channel = "synthetic";
+
+        assert!(!runtime.ready_to_publish_share(channel));
+        runtime.mark_purge_checked(channel);
+        runtime.mark_retirement_applied(channel);
+        assert!(!runtime.ready_to_publish_share(channel));
+        assert!(runtime.take_more(channel));
+
+        runtime.note_publish_history(channel);
+        assert!(runtime.ready_to_publish_share(channel));
+        runtime.require_purge_check(channel);
+        runtime.mark_purge_checked(channel);
+        assert!(!runtime.ready_to_publish_share(channel));
+        assert!(runtime.take_more(channel));
+
+        runtime.note_publish_history(channel);
+        runtime.bump_epoch(channel);
+        assert!(!runtime.ready_to_publish_share(channel));
+        assert!(runtime.take_more(channel));
     }
 
     #[test]
