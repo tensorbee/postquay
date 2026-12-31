@@ -19,14 +19,14 @@ The user-facing guide is [docs/guide/index.html](../guide/index.html). It is one
 | Linux x86-64, glibc 2.31+ | `postquay-0.1.0-x86_64-unknown-linux-gnu.tar.gz` | POSIX `sh` | yes | yes | yes | yes | **passed** locally |
 | Linux arm64, glibc 2.31+ | `postquay-0.1.0-aarch64-unknown-linux-gnu.tar.gz` | POSIX `sh` | yes | yes | yes | yes | **pending** CI/cross-build |
 | macOS Intel, macOS 12+ | `postquay-0.1.0-x86_64-apple-darwin.tar.gz` | POSIX `sh` | yes | yes | yes | yes | **pending** F-065 CI |
-| macOS Apple Silicon, macOS 12+ | `postquay-0.1.0-aarch64-apple-darwin.tar.gz` | POSIX `sh` | yes | yes | yes | yes | **pending** F-065 CI |
+| macOS Apple Silicon, macOS 12+ | `postquay-0.1.0-aarch64-apple-darwin.tar.gz` | POSIX `sh` | yes | yes | yes | yes | **passed** locally (macOS 27.0.1 arm64, 2026-12-31); CI & reboot pending |
 | Windows x64 and arm64 | not built | not provided | not provided | not provided | not provided | not provided | **deferred** by S11-O1 |
 
 Linux x86-64 is built and tested natively here. Linux arm64 and macOS archives use the same reproducible `scripts/release.py` path with those targets; native macOS evidence comes from F-065's `macos-native` CI job (`macos-15-intel` and `macos-15`) and remains pending until the operator runs it (S11-O4). The F-065 plan named a `tests/macos_drill.rs`; the job instead runs `native_macos`, `release`, `installer`, `self_update` and `exit_s11`, as `docs/native-macos.md` records. Windows native support is deferred by S11-O1 and is never presented as a supported target; the portable code still compiles for the Windows target and strict cross-Clippy is green. There is no deb or rpm package: the client is per-user and self-updating.
 
 ## Residual risks
 
-- macOS CI has not run yet; native macOS install, update, rollback and terminal acceptance remain pending (S11-O4).
+- macOS CI has not run yet; native Apple silicon install, update, rollback, terminal, Keychain, and suite checks passed locally on 2026-12-31, while Intel macOS, `macos-native` CI, `launchctl` reboot login, second-account isolation, and remote HTTPS server testing remain pending (S11-O4).
 - Apple signing and notarisation are not used, by operator decision on 2026-12-26: installs go through `curl`, which macOS does not quarantine. An archive downloaded in a browser may show a Gatekeeper warning. See [publishing](../publishing.md).
 - The production signing key ceremony, stable HTTPS URL and DNS ownership are not done. `get.postquay.dev` has no verified ownership or live installer in this project; do not run scripts from that address (S11-O3).
 - No real release host was contacted. The installer and updater were exercised against local `file://` mirrors with test keys generated inside temporary directories.
@@ -85,7 +85,7 @@ The checklist follows `docs/installation.md` § Release evidence. Linux x86-64 r
 | Failed migration | health check fails after replacement | previous verified release and snapshot restored; `update_health_failed` (8) | `src/self_update.rs` unit tests, `tests/self_update.rs` | passed |
 | PATH and channel states after recovery | `postquay doctor --json`, `channel list --all`, `queue list` | PATH block intact; stopped channel stopped; queued row preserved | `tests/exit_s11.rs` | passed |
 | Tested install URL | `file://` mirror built by `scripts/release.py` | signature and SHA-256 verified before extraction | `tests/installer.rs`, `tests/exit_s11.rs` | passed (offline mirror; no live URL) |
-| macOS clean install/update/rollback | F-065 CI job and `tests/native_macos.rs` | native pass | `macos-native` CI job | pending (S11-O4) |
+| macOS clean install/update/rollback | F-065 CI job and `tests/native_macos.rs` | native pass | Apple silicon local (`native_macos`, `exit_s11`, `installer`, `self_update`, `release`); Intel & CI pending | passed locally (arm64); Intel & CI pending (S11-O4) |
 | Linux arm64 clean install/update/rollback | same suite on the arm64 target | pass | cross-build and CI | pending |
 | Windows install/update/rollback | none | not supported | S11-O1 / F-065 trace | deferred |
 
@@ -177,6 +177,14 @@ The `journal_schema` suite failed once while it ran in parallel with the release
 
 No message body, subject, attachment name, token, key, header or local path is recorded in this table.
 
+## Native Apple silicon evidence (2026-12-31)
+
+Run locally on `macOS 27.0.1` (`arm64`, Build `26A434`), `rustc 1.97.1`, Node 24, at schema 37 (server) / schema 32 (local):
+
+- `uv run --with textual==7.5.0 python scripts/verify.py`: exit 0 — **2,378 Rust tests passed, 0 failed, 0 ignored** across 63 active suites (1,788 unit tests + 590 integration tests including `native_macos` 12/12, `exit_s11` 1/1, `installer` 27/27, `self_update` 33/33, `release` 14/14, `doctor` 8/8, `backup` 8/8, `server_uploads` 7/7, `web` 26/26; 15 Linux Secret Service suites compile with 0 tests on macOS), strict Clippy, `cargo fmt --check`, 94 web tests (`web/dist` unchanged), and Python checks (25 script + 46 test, 3 skipped).
+- Native interactive drill (disposable `/tmp` state and synthetic data): `demo` PTY, `here` (`--local`), `run` (messaging + operator refusal), `service stop`/`service run` manual-stop survival and restart recovery, local task memory create/append/resume, `tui` PTY resize and detach keeping the daemon running, `doctor --json` (10/10 ok), launchd plist install/idempotence/uninstall without invoking `launchctl`, and local `serve` + `connect` using the macOS login Keychain with throwaway profile `pq-validate-a` logged out and verified absent afterwards.
+- Still untested on macOS: Intel (`x86_64-apple-darwin`), GitHub Actions `macos-native` CI job, `launchctl` bootstrap/bootout + reboot login, second disposable OS account isolation, and connecting a Mac to a real remote server over HTTPS.
+
 ## External gaps and owners
 
 | Gap | Owner | Status |
@@ -185,7 +193,7 @@ No message body, subject, attachment name, token, key, header or local path is r
 | S9-O1: live Codex, Claude Code, Antigravity, OpenCode and OMP runs; no model credits spent | Operator | external; Antigravity and OMP binaries absent |
 | S10-O1: real Desktop/comms layout; the assumed v1 protocol may mismatch the real share | Operator | external; real share never read by tests |
 | S11-O3: production key ceremony, stable HTTPS URL and DNS ownership | Operator | external; `get.postquay.dev` unverified |
-| S11-O4: native macOS CI evidence | Operator/CI | pending until the `macos-native` job runs |
+| S11-O4: native macOS CI evidence | Operator/CI | Apple silicon local passed (2026-12-31); Intel, CI, reboot & remote HTTPS pending |
 | S11-O1: Windows x64/arm64 native support | Operator/F-065 | deferred |
 
 ## Release decision boundary

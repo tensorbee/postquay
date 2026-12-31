@@ -101,12 +101,12 @@ Version 0.1.0 has not been released.
 |---|---|
 | Linux, Intel or AMD | Works. The full test suite was recorded as passing. |
 | Linux, ARM | Works. The full test suite passes on Debian 12. |
-| macOS, Apple silicon | Works, including agent sessions. The full test suite passes. Connecting a Mac to a real remote server has not been tried. |
+| macOS, Apple silicon | Works on macOS 27.0.1 arm64, including agent sessions, local task memory, TUI, launchd plist generation, local `serve`/`connect` with login Keychain, and the macOS test suite (2,378 Rust tests across 63 active suites, strict Clippy, and 94 web tests; 15 Linux Secret Service suites are Linux-only). Connecting to a real remote server over HTTPS, `launchctl` reboot login, and second-account isolation have not been tried. |
 | macOS, Intel | Not tested yet |
 | Windows | Not supported in this release |
 | Server and web app | Work. Tested with two people's computers and a real browser on one machine, not yet on a public server. |
 
-The current audit runs on Linux x86-64. Linux ARM and native macOS still need verification against the current candidate.
+The current audit ran on Linux x86-64. Native Apple silicon macOS was verified on 2026-12-31; Linux ARM and Intel macOS still need verification against the current candidate.
 
 ## Find out more
 

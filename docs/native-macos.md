@@ -6,10 +6,24 @@ automatic half runs in the `macos-native` job in
 and `macos-15` (Apple Silicon), and in `tests/native_macos.rs`. The desktop half
 is run by an operator on a disposable account and recorded below.
 
-**Status: automatic half passed locally on Apple silicon (2026-12-26).** The full
-test suite, `tests/native_macos.rs` and strict Clippy pass on macOS 27 arm64.
-The CI job has not run yet, macOS on Intel is untested, and the desktop half
-below is still pending.
+**Status: automatic suite and local interactive drill passed on Apple silicon (2026-12-31).**
+On macOS 27.0.1 arm64 (Build 26A434), `python3 scripts/verify.py` (via
+`uv run --with textual==7.5.0`) passed with 2,378 Rust tests across 63 active
+suites (1,788 binary unit tests, `tests/native_macos.rs` 12/12, `tests/exit_s11.rs`,
+`tests/installer.rs` 27/27, `tests/self_update.rs` 33/33, `tests/release.rs` 14/14,
+`tests/backup.rs` 8/8, `tests/server_uploads.rs` 7/7, `tests/web.rs` 26/26;
+15 Linux Secret Service suites compile with 0 tests on macOS), strict Clippy,
+94 web tests (`web/dist` unchanged), and 71 Python tests (25 script + 46 test,
+3 skipped). A local interactive drill also exercised `demo`, `here`, `run`
+(messaging and operator refusal), `service stop`/`service run` manual-stop
+skip and restart recovery, local task memory save/resume, `tui` PTY resize and
+detach, `doctor --json` (10/10 ok, schema 32), launchd plist install/uninstall
+(without invoking `launchctl`), and local `serve` + `connect` using the macOS
+login Keychain with a throwaway profile (`pq-validate-a`) cleaned up and
+verified absent afterwards. Still pending: the GitHub Actions `macos-native`
+CI job, Intel macOS (`x86_64-apple-darwin`), `launchctl` bootstrap/bootout and
+reboot login in a disposable OS account, second-account cross-user isolation,
+and connecting a Mac to a real remote server over HTTPS.
 
 Windows native acceptance is out of scope and deferred by S11-O1; the Windows
 half of every earlier platform deferral is listed by F-ID in

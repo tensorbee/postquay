@@ -134,7 +134,7 @@
     <tr><td>Linux x86-64, glibc 2.31+</td><td><code>postquay-0.1.0-x86_64-unknown-linux-gnu.tar.gz</code></td><td>POSIX <code>sh</code></td><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td class="status passed">passed locally</td></tr>
     <tr><td>Linux arm64, glibc 2.31+</td><td><code>postquay-0.1.0-aarch64-unknown-linux-gnu.tar.gz</code></td><td>POSIX <code>sh</code></td><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td class="status pending">pending CI/cross-build</td></tr>
     <tr><td>macOS Intel, macOS 12+</td><td><code>postquay-0.1.0-x86_64-apple-darwin.tar.gz</code></td><td>POSIX <code>sh</code></td><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td class="status pending">pending F-065 CI</td></tr>
-    <tr><td>macOS Apple Silicon, macOS 12+</td><td><code>postquay-0.1.0-aarch64-apple-darwin.tar.gz</code></td><td>POSIX <code>sh</code></td><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td class="status pending">pending F-065 CI</td></tr>
+    <tr><td>macOS Apple Silicon, macOS 12+</td><td><code>postquay-0.1.0-aarch64-apple-darwin.tar.gz</code></td><td>POSIX <code>sh</code></td><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td class="status passed">passed locally (2026-12-31); CI &amp; reboot pending</td></tr>
     <tr><td>Windows x64 and arm64</td><td>not built</td><td>not provided</td><td>not provided</td><td>not provided</td><td>not provided</td><td>not provided</td><td class="status deferred">deferred</td></tr>
   </tbody>
 </table>
@@ -1097,7 +1097,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
     <tr><td>S9-O1: live Codex, Claude Code, Antigravity, OpenCode and OMP runs; no model credits are spent by tests.</td><td>Operator</td><td class="status pending">external</td></tr>
     <tr><td>S10-O1: the real Desktop/comms layout is an assumption; the operator runs inventory against the real share.</td><td>Operator</td><td class="status pending">external</td></tr>
     <tr><td>S11-O3: production key ceremony, stable HTTPS URL and DNS ownership.</td><td>Operator</td><td class="status pending">external</td></tr>
-    <tr><td>S11-O4: native macOS CI evidence is pending until F-065's job runs.</td><td>Operator/CI</td><td class="status pending">pending</td></tr>
+    <tr><td>S11-O4: native macOS CI evidence (Apple silicon passed locally 2026-12-31; Intel, CI, reboot &amp; remote HTTPS pending).</td><td>Operator/CI</td><td class="status pending">pending</td></tr>
     <tr><td>S11-O1: Windows x64/arm64 native support is deferred by the F-065 trace.</td><td>Operator/F-065</td><td class="status deferred">deferred</td></tr>
     <tr><td>No deb or rpm package; the client is per-user and self-updating.</td><td>Product</td><td class="status deferred">deferred</td></tr>
     <tr><td>No periodic update checks and no OS notifications in this release.</td><td>Product</td><td class="status deferred">deferred</td></tr>
@@ -1105,7 +1105,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
   </tbody>
 </table>
 
-<p>Linux x86-64 is passed by local tests. Linux arm64 and macOS are pending CI or cross-build evidence. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
+<p>Linux x86-64 and Apple Silicon macOS (2026-12-31) are passed by local tests. Linux arm64, Intel macOS, <code>macos-native</code> CI, reboot login and remote HTTPS server tests remain pending. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
 
 <p>Check the current versions against the migration gate (server schema 37 and local journal 32). The release candidate records the support matrix and verification checklist. The release decision records the conditions for shipping. <a href="../release/RELEASE_CANDIDATE.md">Release candidate</a> · <a href="../release/RELEASE_DECISION.md">Release decision</a></p>
 </section>
