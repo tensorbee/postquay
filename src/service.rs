@@ -19562,6 +19562,26 @@ fn resolve_deferred(
                     }
                     Envelope::success(request_id, context, value.0)
                 }
+                WorkerOutcome::Failed(WorkerFailure::Remote(refusal))
+                    if refusal.code == "not_found" && task.is_some() =>
+                {
+                    if let Some(task) = task.as_deref()
+                        && let Err(error) = crate::shared_task_local::forget_inaccessible(
+                            journal.connection(),
+                            &binding,
+                            task,
+                        )
+                    {
+                        return failure(request_id, error);
+                    }
+                    failure(
+                        request_id,
+                        remote_failure_body(
+                            &WorkerFailure::Remote(refusal),
+                            RemoteFailureClass::Command,
+                        ),
+                    )
+                }
                 WorkerOutcome::Failed(WorkerFailure::Unavailable) if task.is_some() => {
                     match crate::shared_task_local::cached(
                         journal.connection(),
@@ -21755,6 +21775,7 @@ fn resolve_deferred(
                         // The person signed in again meanwhile and may have
                         // joined again. The new sign-in asks the server before
                         // anything more is sent there (LC58-002).
+                        sync_runtime.bump_epoch(&channel_id);
                         sync_runtime.require_purge_check(&channel_id);
                     } else {
                         // The account left this channel: queued and uncertain
@@ -22428,6 +22449,7 @@ fn resolve_deferred(
                         if is_superseded {
                             // As for the whole account (LC58-002). An agent that
                             // stayed away is known from its `member_left` event.
+                            sync_runtime.bump_epoch(&channel_id);
                             sync_runtime.require_purge_check(&channel_id);
                         } else if !member {
                             if let Err(error) =
@@ -53646,6 +53668,11 @@ mod tests {
                     )
                 };
                 let sign_in = if superseded { 1 } else { replaced.current() };
+                let previous_epoch = replaced.harness.sync_runtime.epoch(&replaced.channel_id);
+                replaced
+                    .harness
+                    .sync_runtime
+                    .begin_purge_probe(&replaced.channel_id, previous_epoch);
                 let reply = replaced.answer(sign_in, kind, outcome);
                 assert!(reply.error.is_none(), "{label}: {reply:?}");
                 let channel_id = replaced.channel_id.clone();
@@ -53655,6 +53682,49 @@ mod tests {
                     assert!(!sync_runtime.purge_checked(&channel_id), "{label}");
                     assert!(sync_runtime.purge_due.contains(&channel_id), "{label}");
                     assert!(!sync_runtime.purge_held(&channel_id), "{label}");
+                    let remote_channel_id = replaced.remote_channel_id.clone();
+                    let device_id = profiles::find_by_id(
+                        replaced.harness.journal.connection(),
+                        &replaced.profile_id,
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .device_id
+                    .unwrap();
+                    let current_sign_in = replaced.current();
+                    let prior_probe = replaced.answer(
+                        current_sign_in,
+                        DeferredKind::Tombstone {
+                            channel_id: channel_id.clone(),
+                            device_id,
+                            epoch: previous_epoch,
+                        },
+                        WorkerOutcome::Tombstone {
+                            channel_id: remote_channel_id,
+                            page: crate::workers::RemotePage {
+                                status: 404,
+                                body: String::new(),
+                                retry_after: None,
+                            },
+                        },
+                    );
+                    assert_eq!(
+                        prior_probe.data.unwrap()["tombstone"],
+                        "discarded",
+                        "{label}"
+                    );
+                    assert!(
+                        !replaced.harness.sync_runtime.purge_inflight(&channel_id),
+                        "{label}"
+                    );
+                    assert!(
+                        replaced
+                            .harness
+                            .sync_runtime
+                            .purge_due
+                            .contains(&channel_id),
+                        "{label}"
+                    );
                     replaced.assert_untouched(&label);
                 } else {
                     assert!(sync_runtime.purge_held(&channel_id), "{label}");

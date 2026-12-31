@@ -83,3 +83,5 @@ Rules: work on the local branch `audit`, commit often, and do not push it withou
 ## Audit resumed on S16
 
 Cycle 60 began from `0a7b4f5` on the fast-forwarded audit branch. The [implementer pass](cycles/60/implementer.md) fixed five findings spanning rollback, credential acknowledgement, two web regressions and S16 review notices. The full Rust run, the corrected web suite, Windows cross-Clippy, 57-step walkthrough and Chromium checks passed. ShellCheck and Caddy ran using disposable tooling. The opt-in QEMU reboot check remains unverified. The earlier missing Cycle 59 specialist passes remain missing and the independent clean-round count is 0 of 2.
+
+Cycle 61 started from `9dcd821`. The [implementer pass](cycles/61/implementer.md) corrected the shared task cache, stale leave probes, used-link reset instructions and benchmark startup. The full Linux gate, Windows cross-Clippy, 57-step walkthrough and Chromium checks passed. The independent clean-round count remains 0 of 2.

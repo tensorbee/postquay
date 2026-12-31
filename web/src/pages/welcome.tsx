@@ -299,7 +299,7 @@ export function Join({
                 sign in
               </a>
               . If not, ask whoever runs the server for a reset link. They make it there with{' '}
-              <code className="font-mono">postquay server reset</code>.
+              <code className="font-mono">postquay server reset {invite.handle}</code>.
             </p>
           )}
         </section>

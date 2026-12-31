@@ -205,7 +205,7 @@ test('a used join link names somebody who can help', async () => {
   render(<Join code="synthetic" state={{ ...state, me: null }} onSignedIn={async () => {}} />)
   // No administrator can make a link for a person who has a computer and no sign-in.
   await screen.findByText(/whoever runs the server/)
-  expect(screen.getByText('postquay server reset')).toBeTruthy()
+  expect(screen.getByText('postquay server reset sam')).toBeTruthy()
   await isAccessible()
 })
 

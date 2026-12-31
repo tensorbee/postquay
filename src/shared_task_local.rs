@@ -224,6 +224,25 @@ pub fn apply_page(
         return Err(stale());
     }
     let tx = db.transaction().map_err(journal_error)?;
+    let newer: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM shared_task_cursors
+         WHERE channel_id = ?1 AND agent_id = ?2 AND observed_generation > ?3)",
+            params![channel, agent, generation],
+            |row| row.get(0),
+        )
+        .map_err(journal_error)?;
+    if newer {
+        return Err(regression());
+    }
+    // A successful page confirms the current history boundary even when it
+    // contains no events. The queued writes keep their original replay anchor.
+    tx.execute(
+        "DELETE FROM shared_task_cursors WHERE channel_id = ?1 AND agent_id = ?2
+         AND (visibility_floor <> ?3 OR observed_generation <> ?4)",
+        params![channel, agent, floor, generation],
+    )
+    .map_err(journal_error)?;
     let mut cursors: HashMap<String, (i64, String)> = HashMap::new();
     let mut previous_order = 0;
     for event in events {
@@ -243,26 +262,6 @@ pub fn apply_page(
             .as_str()
             .ok_or_else(bad_remote)
             .and_then(task_memory::id)?;
-        let previous: Option<(i64, i64)> = tx
-            .query_row(
-                "SELECT visibility_floor, observed_generation FROM shared_task_cursors
-             WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
-                params![channel, agent, task],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(journal_error)?;
-        if let Some((old_floor, old_generation)) = previous
-            && (old_floor != floor || old_generation != generation)
-        {
-            if old_generation > generation {
-                return Err(regression());
-            }
-            tx.execute(
-                "DELETE FROM shared_task_cursors WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
-                params![channel, agent, task],
-            ).map_err(journal_error)?;
-        }
         tx.execute(
             "INSERT INTO shared_task_cursors (channel_id, agent_id, task_id, visibility_floor,
                  observed_generation, last_order, last_event_id, last_confirmed_at)
@@ -440,6 +439,19 @@ pub fn own_updates(
         }))
     }).map_err(journal_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(journal_error)?;
     Ok(updates)
+}
+
+pub fn forget_inaccessible(
+    db: &Connection,
+    binding: &bindings::Context,
+    task: &str,
+) -> Result<(), ErrorBody> {
+    db.execute(
+        "DELETE FROM shared_task_cursors WHERE channel_id = ?1 AND agent_id = ?2 AND task_id = ?3",
+        params![binding.channel_id, binding.agent_id, task],
+    )
+    .map_err(journal_error)?;
+    Ok(())
 }
 
 pub fn cached(
@@ -793,4 +805,64 @@ pub fn defer_cleanup(
          WHERE binding_id = ?1 AND task_id = ?2",
         params![binding, task, now.saturating_add(30)],
     )
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_page_with_a_new_history_floor_discards_only_the_callers_cache() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut journal =
+            crate::journal::Journal::open(folder.path().join("journal.sqlite")).unwrap();
+        let channel = uuid::Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO channels (channel_id, name, created_at, updated_at)
+             VALUES (?1, 'fixture', 'time', 'time')",
+                [&channel],
+            )
+            .unwrap();
+        let task = uuid::Uuid::new_v4().to_string();
+        let event = uuid::Uuid::new_v4().to_string();
+        let make_page = |floor, events| {
+            json!({
+                "generation":1,"visible_from_seq":floor,"confirmed_at":"2026-12-31T08:00:00Z",
+                "task_id":task,"events":events,
+            })
+        };
+        let initial = make_page(
+            1,
+            json!([{
+                "order":1,"task_id":task,"record":{"source_event_id":event,"text":"Synthetic old record"},
+            }]),
+        );
+        for agent in ["first", "second"] {
+            apply_page(journal.connection_mut(), &channel, agent, 1, &initial).unwrap();
+        }
+        apply_page(
+            journal.connection_mut(),
+            &channel,
+            "first",
+            1,
+            &make_page(2, json!([])),
+        )
+        .unwrap();
+        let agents = |table| {
+            let mut stmt = journal
+                .connection()
+                .prepare(&format!(
+                    "SELECT agent_id FROM {table} WHERE channel_id = ?1 ORDER BY agent_id"
+                ))
+                .unwrap();
+            stmt.query_map([&channel], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(agents("shared_task_cursors"), ["second"]);
+        assert_eq!(agents("shared_task_received"), ["second"]);
+    }
 }

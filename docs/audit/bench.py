@@ -41,14 +41,24 @@ class User:
         if s.keyring.stdin:
             s.keyring.stdin.write(b'x\n'); s.keyring.stdin.close()
         s.dir={}; s.p=None
-    def run(s,*a,cwd=None,inp=None,ok=True):
-        r=sp.run([B,*a],env=s.env,cwd=cwd or s.home,input=inp,capture_output=True,text=True)
+    def run(s,*a,cwd=None,inp=None,ok=True,timeout=None):
+        r=sp.run([B,*a],env=s.env,cwd=cwd or s.home,input=inp,capture_output=True,text=True,timeout=timeout)
         if ok and r.returncode: raise SystemExit(f'{a}: {r.returncode} {r.stdout[-600:]} {r.stderr[-600:]}')
         return r
     def start(s):
         t=time.monotonic(); s.p=sp.Popen([B,'service','start'],env=s.env,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
-        while '"state":"running"' not in s.run('service','status',ok=False).stdout.replace(' ',''): time.sleep(.005)
-        return time.monotonic()-t
+        deadline = t + 15
+        while time.monotonic() < deadline:
+            if s.p.poll() is not None:
+                raise SystemExit(f'local service exited during startup ({s.p.returncode})')
+            try:
+                probe = s.run('service', 'status', ok=False, timeout=1)
+            except sp.TimeoutExpired:
+                continue
+            if probe.returncode == 0 and json.loads(probe.stdout).get('data', {}).get('state') == 'running':
+                return time.monotonic() - t
+            time.sleep(.005)
+        raise SystemExit('local service did not start within 15 seconds')
     def stop(s):
         if s.p is not None and s.p.poll() is None:
             s.run('service','stop',ok=False)
@@ -88,6 +98,28 @@ def idle(pid,secs=20):
     a=proc(pid); time.sleep(secs); b=proc(pid)
     return {'cpu_percent':round((b['cpu_s']-a['cpu_s'])/secs*100,2),'wakeups_per_s':round(sum(n-a['wakeups'].get(t,0) for t,n in b['wakeups'].items())/secs,1),'rss_kb':b['rss_kb'],'threads':b['threads'],'fds':b['fds']}
 
+def read_server_ready(process, logfile, offset, timeout=15):
+    """Accept readiness only from this server's own startup output."""
+    end = time.monotonic() + timeout
+    partial = ''
+    with open(logfile, encoding='utf-8') as reader:
+        reader.seek(offset)
+        while time.monotonic() < end:
+            if process.poll() is not None:
+                raise SystemExit(f'server exited during startup ({process.returncode})')
+            partial += reader.read()
+            while '\n' in partial:
+                line, partial = partial.split('\n', 1)
+                try:
+                    result = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                address = result.get('listen') if isinstance(result, dict) and result.get('ready') is True else None
+                if isinstance(address, str) and re.fullmatch(r'127\.0\.0\.1:[1-9][0-9]{0,4}', address):
+                    return address
+            time.sleep(.01)
+    raise SystemExit('server did not report readiness within its startup deadline')
+
 users=[]
 server_proc=None
 server_log=None
@@ -121,8 +153,11 @@ try:
     u.close()
     # remote
     sv=f'{ROOT}/server'; os.makedirs(sv+'/data',0o700)
-    with open(sv+'/server.toml','w',encoding='utf-8') as f: f.write(f'[server]\ndata_dir = "{sv}/data"\nlisten = "127.0.0.1:8799"\n')
-    os.chmod(sv+'/server.toml',0o600)
+    def configure_server(address):
+        with open(sv+'/server.toml','w',encoding='utf-8') as f:
+            f.write(f'[server]\ndata_dir = "{sv}/data"\nlisten = "{address}"\n')
+        os.chmod(sv+'/server.toml',0o600)
+    configure_server('127.0.0.1:0')
     se={'HOME':sv,'PATH':'/usr/bin:/bin','POSTQUAY_SERVER_CONFIG':sv+'/server.toml'}
     def srv(*a):
         r=sp.run([B,'server',*a,'--json'],env=se,capture_output=True,text=True)
@@ -131,14 +166,18 @@ try:
     def serve():
         global server_proc,server_log
         if server_log is not None: server_log.close()
-        server_log=open(sv+'/log','a',encoding='utf-8')
-        t=time.monotonic(); p=sp.Popen([B,'serve'],env=se,stdin=sp.DEVNULL,stdout=server_log,stderr=sp.STDOUT)
-        server_proc=p
-        while sp.run(['curl','-fs','-o','/dev/null','http://127.0.0.1:8799/readyz']).returncode: time.sleep(.01)
-        return p,time.monotonic()-t
-    p,_=serve()
+        log_path = sv+'/log'
+        server_log=open(log_path,'a',encoding='utf-8')
+        offset = os.path.getsize(log_path)
+        t = time.monotonic()
+        p = sp.Popen([B,'serve'],env=se,stdin=sp.DEVNULL,stdout=server_log,stderr=sp.STDOUT)
+        server_proc = p
+        address = read_server_ready(p, log_path, offset)
+        return p, time.monotonic()-t, address
+    p,_,address=serve()
+    configure_server(address)
     link=lambda o:(o.get('data') or o)['link']
-    L1=link(srv('setup','--organisation','Acme','--name','Sam','--address','http://127.0.0.1:8799')); L2=link(srv('invite','Maya'))
+    L1=link(srv('setup','--organisation','Acme','--name','Sam','--address','http://'+address)); L2=link(srv('invite','Maya'))
     sam,maya=User('sam'),User('maya'); users.extend((sam,maya))
     for x,l in((sam,L1),(maya,L2)): x.start(); x.run('connect',l,'--yes')
     prof=json.loads(sam.run('profile','list','--json',ok=False).stdout or '{}')
@@ -163,9 +202,11 @@ try:
     R['remote_arrival_after_send_returns']={**pct(lat),'not_within_10_s':late} if lat else {'not_within_10_s':late}
     settled(); R['remote_counts']=dict(zip(('sam','maya'),counts()))
     R['server_idle_two_clients']=idle(p.pid); R['client_idle_remote']=idle(sam.p.pid)
-    p.send_signal(signal.SIGKILL); p.wait(); server_proc=None; p,s2=serve(); R['server_start_ms']=round(s2*1000,1)
+    p.send_signal(signal.SIGKILL); p.wait(); server_proc=None; p,s2,restarted_address=serve(); R['server_start_ms']=round(s2*1000,1)
+    if restarted_address != address: raise SystemExit('server changed address on restart')
     t=time.monotonic(); r=1
     while r and time.monotonic()-t<60: r=sam.send('api','web',ok=False).returncode
+    if r: raise SystemExit('sending did not recover within 60 seconds')
     R['send_works_after_server_restart_s']=round(time.monotonic()-t,2)
     for x in(sam,maya): x.close()
     p.send_signal(signal.SIGTERM); t=time.monotonic(); p.wait(); server_proc=None; R['server_stop_ms']=round((time.monotonic()-t)*1000,1)
