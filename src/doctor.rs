@@ -232,6 +232,37 @@ impl Report {
         .to_json()
     }
 
+    pub(crate) fn print_setup(&self, width: usize) {
+        println!("Setup in this checkout");
+        for (key, label) in [
+            ("workspace_binding", "Workspace"),
+            ("server_connection", "Server connection"),
+            ("harness_delivery", "Harness delivery"),
+            ("manual_inbox", "Manual inbox"),
+            ("binary", "Executable"),
+            ("install", "Installation"),
+            ("service", "Local service"),
+        ] {
+            let Some(check) = self.checks.iter().find(|check| check.name == key) else {
+                continue;
+            };
+            println!("{label} ({})", check.status.as_str());
+            let mut line = String::from("  ");
+            for word in check.detail.split_whitespace() {
+                if line.len() > 2 && line.chars().count() + word.chars().count() + 1 > width {
+                    println!("{line}");
+                    line.truncate(2);
+                }
+                if line.len() > 2 {
+                    line.push(' ');
+                }
+                line.push_str(word);
+            }
+            println!("{line}");
+        }
+        println!("For all checks, run postquay doctor.");
+    }
+
     /// Human output for `postquay doctor` without `--json`. No path is printed.
     pub fn print_human(&self) {
         for check in &self.checks {

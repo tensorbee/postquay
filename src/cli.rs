@@ -5003,6 +5003,13 @@ fn doctor_command(options: DoctorOptions) -> ExitCode {
             }
             if options.json {
                 print_json(&envelope);
+            } else if options.setup {
+                let width = std::env::var("COLUMNS")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(72)
+                    .clamp(40, 120);
+                report.print_setup(width);
             } else {
                 report.print_human();
             }

@@ -87,7 +87,9 @@ postquay connect 'https://quay.example.invalid/join/YOUR-ONE-USE-CODE'
 
 `postquay web` opens your server's web app from a connected workstation. The GitHub Pages installer, when a signed release is published, downloads the executable. The server address and join link come from your own deployment. [Full setup and URL examples](docs/guide/multi-repo-fleet-playbook.html#server-setup)
 
-If you cannot connect, check the server address with the operator. Ask the operator for a fresh invitation if the join link has expired. In the checkout on the workstation, run `postquay doctor --setup` to check the service, server connection, binding, and harness delivery separately.
+If the server does not answer, ask the operator to check its address and try the same join link again. If the invitation expired, ask for a fresh join link. Use the link on the workstation that needs access.
+
+From that workstation's checkout, run `postquay doctor --setup` to see the workstation's next steps. The report checks the workspace, team connection, and harness separately. If the harness command is missing, install your chosen harness or select another installed harness with `--harness NAME` when you rerun `postquay here`.
 
 The **[full guide](docs/guide/index.html)** has screenshots of every step, including sending a message by hand. It is one offline HTML file, so open it in a browser from your copy of the repository.
 

@@ -941,6 +941,37 @@ fn guided_local_setup_reaches_the_first_reply_and_manual_inbox() {
             .unwrap()
             .contains("codex")
     );
+    let empty_path = private_tempdir();
+    let doctor = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["doctor", "--setup", "--harness", "codex"])
+            .args(flags)
+            .env("POSTQUAY_HOME", computer.home.path())
+            .env("PATH", empty_path.path())
+            .env("COLUMNS", "48")
+            .env("NO_COLOR", "1")
+            .current_dir(first)
+            .output()
+            .unwrap()
+    };
+    let narrow = text(&doctor(&[]));
+    assert!(
+        narrow.starts_with("Setup in this checkout\nWorkspace"),
+        "{narrow}"
+    );
+    assert!(
+        narrow.lines().all(|line| line.chars().count() <= 48),
+        "{narrow}"
+    );
+    let missing: Value = serde_json::from_str(&text(&doctor(&["--json"]))).unwrap();
+    assert_eq!(
+        setup_check(&missing["data"], "harness_delivery")["code"],
+        "harness_not_installed"
+    );
+    assert_eq!(
+        setup_check(&missing["data"], "manual_inbox")["status"],
+        "ok"
+    );
     let run = |folder: &Path, args: &[&str], input: Value| {
         let mut full = vec!["run", env!("CARGO_BIN_EXE_postquay"), "agent"];
         full.extend(args);
@@ -1001,6 +1032,23 @@ fn guided_team_setup_checks_invalid_and_unreachable_invites() {
     let (server, origin) = start_server();
     let operator = Computer::new();
     let invited = Computer::new();
+    let expired = invite_link(&origin, "lee");
+    server
+        .open_db()
+        .execute(
+            "UPDATE invites SET expires_at = '2000-01-01T00:00:00Z'
+         WHERE account_id = (SELECT account_id FROM accounts WHERE subject = 'lee')
+           AND connected_at IS NULL",
+            [],
+        )
+        .unwrap();
+    let recovering = Computer::new();
+    let refused = recovering.run(&["connect", &expired, "--yes"]);
+    assert_eq!(error_code(&refused), "invite_expired");
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("Ask your administrator for a new one.")
+    );
+    text(&recovering.run(&["connect", &invite_link(&origin, "lee"), "--yes"]));
     let invite = invite_link(&origin, "maya");
     let invalid = invited.run(&["connect", &origin, "--yes"]);
     assert_eq!(error_code(&invalid), "invalid_connect_args");
