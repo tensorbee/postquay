@@ -779,7 +779,12 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
         let connection = support::server::open_db(&database);
         connection
             .execute_batch(
-                "DROP TABLE github_bridge_deliveries;
+                "DROP TRIGGER remove_retired_task_broker_notices;
+                 DROP TABLE fleet_broker_steps;
+                 DROP TABLE fleet_broker_requests;
+                 DROP TABLE fleet_coordinator_actions;
+                 DROP TABLE fleet_coordinator_requests;
+                 DROP TABLE github_bridge_deliveries;
                  DROP TABLE github_bridge_poll;
                  DROP TABLE fleet_operator_send_receipts;
                  DROP TABLE fleet_action_deliveries;
