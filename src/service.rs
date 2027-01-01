@@ -3356,10 +3356,14 @@ pub fn wait(
     session: &str,
     timeout_seconds: u64,
     after_seq: Option<i64>,
+    heartbeat_seconds: Option<u64>,
 ) -> Result<Value, ServiceError> {
     let mut fields = json!({"session": session, "timeout_seconds": timeout_seconds});
     if let Some(after_seq) = after_seq {
         fields["after_seq"] = json!(after_seq);
+    }
+    if let Some(heartbeat) = heartbeat_seconds {
+        fields["heartbeat_seconds"] = json!(heartbeat);
     }
     let path = state_dir()?;
     let budget = Duration::from_secs(timeout_seconds + crate::contract::WAIT_BUDGET_SLACK_SECONDS);
@@ -5284,6 +5288,11 @@ struct PendingWait {
     deadline: Instant,
     next_check: Instant,
     fleet_reply: Option<WorkerReply>,
+    fleet_heartbeat: Duration,
+    next_heartbeat: Instant,
+    fleet_last_contact: Option<Instant>,
+    fleet_backoff: Duration,
+    fleet_disconnected: bool,
 }
 
 enum WaitPoll {
@@ -5402,11 +5411,14 @@ impl PendingWait {
                 Ok(report) if !workers.has_newer(profile_id, reply.sign_in()) => {
                     Some(report.outcome)
                 }
-                Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
+                Ok(_) => {
                     return WaitPoll::Done(failure(
                         self.request_id.clone(),
                         ErrorBody::reauth_required(),
                     ));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(WorkerOutcome::Failed(WorkerFailure::Unavailable))
                 }
                 Err(mpsc::TryRecvError::Empty) => None,
             };
@@ -5414,9 +5426,17 @@ impl PendingWait {
                 self.fleet_reply = None;
                 match outcome {
                     WorkerOutcome::Fleet(mut data) => {
+                        self.fleet_last_contact = Some(now);
+                        self.fleet_disconnected = false;
+                        self.fleet_backoff = WAIT_POLL_INTERVAL;
+                        if let Some(ttl) = data["coordinator"]["heartbeat_seconds"].as_u64() {
+                            self.next_heartbeat = self
+                                .next_heartbeat
+                                .min(now + Duration::from_secs((ttl / 2).max(1)));
+                        }
                         if matches!(
                             data["reason"].as_str(),
-                            Some("new_message" | "coordinator_offline")
+                            Some("new_message" | "approval_decided" | "coordinator_offline")
                         ) {
                             data["waited_seconds"] = json!(self.started.elapsed().as_secs());
                             return WaitPoll::Done(Envelope::success(
@@ -5424,6 +5444,15 @@ impl PendingWait {
                                 context_with_session(&self.context, &self.grant, journal, profiles),
                                 data,
                             ));
+                        }
+                    }
+                    WorkerOutcome::Failed(WorkerFailure::Unavailable) => {
+                        self.fleet_disconnected = true;
+                        self.next_heartbeat = now;
+                        self.next_check = now + self.fleet_backoff;
+                        self.fleet_backoff = (self.fleet_backoff * 2).min(Duration::from_secs(2));
+                        if now < self.deadline {
+                            return WaitPoll::Pending;
                         }
                     }
                     WorkerOutcome::Failed(cause) => {
@@ -5446,6 +5475,20 @@ impl PendingWait {
             }
         }
         if now >= self.deadline {
+            if self.fleet_disconnected
+                || self
+                    .fleet_last_contact
+                    .is_none_or(|last| now.saturating_duration_since(last) > Duration::from_secs(3))
+            {
+                return WaitPoll::Done(failure(
+                    self.request_id.clone(),
+                    ErrorBody::new(
+                        "server_unreachable",
+                        true,
+                        "The server could not be reached before the wait ended.",
+                    ),
+                ));
+            }
             return WaitPoll::Done(Envelope::success(
                 self.request_id.clone(),
                 context_with_session(&self.context, &self.grant, journal, profiles),
@@ -5453,13 +5496,18 @@ impl PendingWait {
             ));
         }
         if self.fleet_reply.is_none() {
-            let request = WorkerRequest::Fleet(fleet.request(json!({"kind": "check"})));
+            if let Some(profile) = self.context.profile.as_deref()
+                && let Err(error) = profile_access(journal, profiles, workers, profile)
+            {
+                return WaitPoll::Done(failure(self.request_id.clone(), error));
+            }
+            let heartbeat = now >= self.next_heartbeat;
+            let request = WorkerRequest::Fleet(fleet.request(json!({
+                "kind": "check", "heartbeat": heartbeat, "after_seq": self.after_seq,
+            })));
             self.fleet_reply = workers.submit(profile_id, request);
-            if self.fleet_reply.is_none() {
-                return WaitPoll::Done(failure(
-                    self.request_id.clone(),
-                    ErrorBody::profile_offline(),
-                ));
+            if self.fleet_reply.is_some() && heartbeat {
+                self.next_heartbeat = now + self.fleet_heartbeat;
             }
             self.next_check = now + Duration::from_secs(1);
         }
@@ -19529,16 +19577,29 @@ fn agent_fleet_command(
             value,
             &["version", "request_id", "command", "session", "operation"],
         )?;
-        let (context, grant) = authorize_session(sessions, session_token, journal, "wait")?;
-        let fleet = grant.fleet.ok_or_else(ErrorBody::unsupported_remote)?;
-        let profile = context.profile.ok_or_else(ErrorBody::profile_offline)?;
         let operation = value
             .get("operation")
             .ok_or_else(ErrorBody::invalid_payload)?;
+        let action = field(operation, "kind")?;
+        let capability = if action == "topic_send" {
+            "send"
+        } else {
+            "wait"
+        };
+        let (context, grant) = authorize_session(sessions, session_token, journal, capability)?;
+        let fleet = grant.fleet.ok_or_else(ErrorBody::unsupported_remote)?;
+        let profile = context.profile.ok_or_else(ErrorBody::profile_offline)?;
         if operation.get("fence").is_some()
             || !matches!(
                 field(operation, "kind")?,
-                "ack" | "check" | "lock_acquire" | "standby"
+                "ack"
+                    | "check"
+                    | "lock_acquire"
+                    | "standby"
+                    | "topic_subscribe"
+                    | "topic_send"
+                    | "topic_read"
+                    | "job"
             )
         {
             return Err(ErrorBody::invalid_payload());
@@ -28801,7 +28862,7 @@ fn wait_command(
     workers: &mut WorkerRegistry,
     session_token: &str,
 ) -> DispatchResult {
-    let result = (|| -> Result<(bindings::Context, Grant, i64, u64), ErrorBody> {
+    let result = (|| -> Result<(bindings::Context, Grant, i64, u64, u64), ErrorBody> {
         let mut allowed = crate::contract::ENVELOPE_FIELDS.to_vec();
         allowed.extend_from_slice(crate::contract::WAIT_FIELDS);
         reject_fields(value, &allowed)?;
@@ -28818,6 +28879,15 @@ fn wait_command(
             }
             Some(_) => return Err(invalid_request()),
         };
+        let heartbeat = match value.get("heartbeat_seconds") {
+            None => crate::contract::DEFAULT_FLEET_HEARTBEAT_SECONDS,
+            Some(value) => value
+                .as_u64()
+                .filter(|seconds| {
+                    (1..=crate::contract::MAX_FLEET_HEARTBEAT_SECONDS).contains(seconds)
+                })
+                .ok_or_else(invalid_request)?,
+        };
         let explicit_after = match value.get("after_seq") {
             None | Some(Value::Null) => None,
             Some(Value::Number(number)) => {
@@ -28830,16 +28900,18 @@ fn wait_command(
             Some(_) => return Err(invalid_request()),
         };
         let (context, grant) = authorize_session(sessions, session_token, journal, "wait")?;
-        let head =
-            messages::addressed_head(journal.connection(), &context.channel_id, &context.agent_id)?;
-        Ok((
-            context,
-            grant,
-            explicit_after.unwrap_or(head),
-            timeout_seconds,
-        ))
+        let after = match (explicit_after, grant.fleet.is_some()) {
+            (Some(sequence), _) => sequence,
+            (None, true) => 0,
+            (None, false) => messages::addressed_head(
+                journal.connection(),
+                &context.channel_id,
+                &context.agent_id,
+            )?,
+        };
+        Ok((context, grant, after, timeout_seconds, heartbeat))
     })();
-    let (context, grant, after_seq, timeout_seconds) = match result {
+    let (context, grant, after_seq, timeout_seconds, heartbeat) = match result {
         Ok(parsed) => parsed,
         Err(error) => return DispatchResult::Reply(failure(request_id.to_owned(), error), false),
     };
@@ -28856,6 +28928,11 @@ fn wait_command(
         deadline: started + Duration::from_secs(timeout_seconds),
         next_check: started,
         fleet_reply: None,
+        fleet_heartbeat: Duration::from_secs(heartbeat),
+        next_heartbeat: started,
+        fleet_last_contact: None,
+        fleet_backoff: WAIT_POLL_INTERVAL,
+        fleet_disconnected: false,
     };
     // An item already above `after_seq` answers without deferring.
     match pending.poll(journal, profiles, sessions, workers) {

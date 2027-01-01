@@ -38,3 +38,5 @@ Joining a channel is the user's step, not an agent's: ask them to run `postquay 
 ## Recovery
 
 For an uncertain mutation query `postquay agent receipt OPERATION_ID --json` and re-read the relevant state. Do not repeat it before the receipt shows that nothing happened. On a stale preview, lost lease or conflicting change, stop and report the actual current owner. Include channel, scope, handover ID and outstanding verification. No automatic takeover on timeout.
+
+For a fleet coordinator, read `postquay fleet --json` to confirm the current role and coordinator revision. On `coordinator_offline`, continue the responsibilities of the role you already hold. An eligible deputy can make an explicit `postquay coordinator claim` only under the project's standby policy and with the user's authority. An offline lock remains exclusive until an operator performs audited reclaim.

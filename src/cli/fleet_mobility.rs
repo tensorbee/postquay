@@ -44,6 +44,7 @@ fn parse(noun: &str, args: &[String]) -> Result<Options, ErrorBody> {
             ],
             &["force-handover", "json"],
         ),
+        ("topic", "create") => (&[], &["json"]),
         ("role", "ack") | ("lock", "acquire" | "list") => (&[], &["json"]),
         ("role", "check") => (&["coordinator-revision"], &["json"]),
         ("lock", "reclaim") => (&["reason"], &["force", "json"]),
@@ -120,6 +121,9 @@ fn parse(noun: &str, args: &[String]) -> Result<Options, ErrorBody> {
         ("coordinator", "claim", []) => Action::Standby {
             expected: number("expected-revision")?,
         },
+        ("topic", "create", [topic]) => {
+            Action::Project(json!({"kind": "topic_create", "topic": topic}))
+        }
         ("lock", "list", []) => Action::Project(json!({"kind": "lock_list"})),
         ("lock", "acquire", [key]) => Action::Bound(json!({"kind": "lock_acquire", "key": key})),
         ("lock", "reclaim", [key]) if enabled.contains("force") => {
@@ -137,6 +141,62 @@ fn parse(noun: &str, args: &[String]) -> Result<Options, ErrorBody> {
         profile,
         action,
     })
+}
+
+pub(super) fn route_agent(args: &[String]) -> Route {
+    parse_agent(args).map_or_else(Route::Failure, Route::AgentFleet)
+}
+
+fn parse_agent(args: &[String]) -> Result<Value, ErrorBody> {
+    match args {
+        [command, rest @ ..] if command == "ack" => {
+            let (words, _, switches) = parse_command_args(rest, &[], &["topic", "json"])?;
+            let [seq] = words.as_slice() else {
+                return Err(ErrorBody::invalid_request());
+            };
+            let seq = seq
+                .parse::<i64>()
+                .ok()
+                .filter(|seq| *seq >= 0)
+                .ok_or_else(ErrorBody::invalid_request)?;
+            Ok(json!({"kind": "ack", "seq": seq, "topic": switches.contains("topic")}))
+        }
+        [command, action, rest @ ..] if command == "job" => {
+            if !matches!(action.as_str(), "start" | "progress" | "finish") {
+                return Err(ErrorBody::unsupported());
+            }
+            let (words, mut flags, _) =
+                parse_command_args(rest, &["label", "stage", "percent"], &["json"])?;
+            if !words.is_empty() {
+                return Err(ErrorBody::invalid_request());
+            }
+            let label = flags
+                .remove("label")
+                .ok_or_else(ErrorBody::invalid_request)?;
+            let percent = flags
+                .remove("percent")
+                .map(|text| {
+                    text.parse::<u64>()
+                        .ok()
+                        .filter(|value| *value <= 100)
+                        .ok_or_else(ErrorBody::invalid_request)
+                })
+                .transpose()?;
+            Ok(
+                json!({"kind": "job", "job": {"action": action, "label": label,
+                     "stage": flags.remove("stage"), "percent": percent}}),
+            )
+        }
+        [command, action, rest @ ..] if command == "topic" => {
+            let (words, _, _) = parse_command_args(rest, &[], &["json"])?;
+            match (action.as_str(), words.as_slice()) {
+                ("subscribe", [topic]) => Ok(json!({"kind": "topic_subscribe", "topic": topic})),
+                ("show", [id]) => Ok(json!({"kind": "topic_read", "message_id": id})),
+                _ => Err(ErrorBody::unsupported()),
+            }
+        }
+        _ => Err(ErrorBody::invalid_request()),
+    }
 }
 
 fn missing_fleet() -> ExitCode {

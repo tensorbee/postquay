@@ -1,5 +1,6 @@
 //! Organisation-scoped fleets and device-owned role leases.
 
+mod activity;
 mod mobility;
 pub(crate) use mobility::expire_due;
 

@@ -91,7 +91,13 @@ fn help_lists_supported_commands() {
     assert!(help.contains("postquay agent reply --stdin --json"));
     assert!(help.contains("--attach PATH"));
     assert!(help.contains("postquay agent inbox [--open] [--limit N] [--cursor C] --json"));
-    assert!(help.contains("postquay agent wait [--timeout SECS] [--after-seq N] --json"));
+    assert!(
+        help.contains(
+            "postquay agent wait [--heartbeat 30s] [--timeout SECS] [--after-seq N] --json"
+        )
+    );
+    assert!(help.contains("postquay agent ack SEQ [--topic]"));
+    assert!(help.contains("postquay agent topic subscribe TOPIC"));
     assert!(help.contains("postquay agent thread ID [--cursor C] --json"));
     assert!(help.contains("postquay agent receipt OPERATION_ID --json"));
     assert!(help.contains("postquay agent attachment MESSAGE_ID FILE_ID --json"));

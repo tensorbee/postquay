@@ -1,6 +1,6 @@
 //! Fenced project roles, coordinator recovery, and durable lock exclusion.
 
-use super::{bounded, db, fleet, project_access};
+use super::{activity, bounded, db, fleet, project_access};
 use crate::names::is_valid_short_name;
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
@@ -67,10 +67,14 @@ pub(crate) enum Operation {
     Check {
         fence: Fence,
         coordinator_revision: Option<i64>,
+        heartbeat: Option<bool>,
+        after_seq: Option<i64>,
     },
     Ack {
         fence: Fence,
         seq: i64,
+        #[serde(default)]
+        topic: bool,
     },
     Configure {
         role: String,
@@ -88,6 +92,25 @@ pub(crate) enum Operation {
     Standby {
         fence: Fence,
         expected_revision: i64,
+    },
+    TopicCreate {
+        topic: String,
+    },
+    TopicSubscribe {
+        fence: Fence,
+        topic: String,
+    },
+    TopicSend {
+        fence: Fence,
+        post: activity::TopicPost,
+    },
+    TopicRead {
+        fence: Fence,
+        message_id: String,
+    },
+    Job {
+        fence: Fence,
+        job: activity::Job,
     },
     LockList,
     LockAcquire {
@@ -287,6 +310,15 @@ pub(super) fn observed_fleet(
     let (id, _) = project_access(&tx, context, project)?;
     let current = observe(&tx, &id, now)?;
     let mut view = fleet(&tx, context, project)?;
+    activity::annotate_jobs(
+        &tx,
+        &id,
+        &mut view,
+        now,
+        current
+            .as_ref()
+            .map_or(HEARTBEAT_SECONDS, |value| value.ttl),
+    )?;
     view["coordinator"] = current
         .as_ref()
         .map(Coordinator::json)
@@ -415,7 +447,8 @@ fn handover(
         "UPDATE role_leases SET account_id = ?3, device_id = ?4, lease_epoch = ?5,
              machine_name = (SELECT hostname_label FROM devices WHERE device_id = ?4),
              harness = ?6, repo = ?7, worktree_path = ?8, branch = ?9, head_sha = ?10,
-             resume_command = ?11, last_heartbeat_utc = ?12, status = 'active', active_job_summary = NULL
+             resume_command = ?11, last_heartbeat_utc = ?12, status = 'active', active_job_summary = NULL,
+             job_label = NULL, job_stage = NULL, job_progress = NULL, job_updated_at = NULL
          WHERE project_id = ?1 AND role_name = ?2",
         params![project, input.role, context.account_id, context.device_id, epoch,
                 w.harness, w.repo, w.worktree_path, w.branch, w.head_sha, w.resume_command, stamp],
@@ -452,6 +485,7 @@ fn candidate_message(
     project: &str,
     role: &str,
     through: Option<i64>,
+    after_seq: i64,
 ) -> Result<Option<Value>, AuthError> {
     db(tx.query_row(
         "SELECT r.seq, m.message_id, m.thread_id, m.channel_id, m.kind, m.requires_response
@@ -461,13 +495,13 @@ fn candidate_message(
          JOIN messages m ON m.channel_id = r.channel_id AND m.message_id = r.message_id
          WHERE l.project_id = ?1 AND l.role_name = ?2 AND c.state = 'open'
            AND r.seq > l.acknowledged_seq AND r.seq >= l.visible_from_seq
-           AND (?3 IS NULL OR r.seq = ?3)
+           AND (?3 IS NULL OR r.seq = ?3) AND r.seq > ?4
            AND m.sender_agent_id <> l.mailbox_agent_id
            AND (m.recipient_agent_id IS NULL OR m.recipient_agent_id = l.mailbox_agent_id)
            AND NOT EXISTS(SELECT 1 FROM message_retirements retired
                           WHERE retired.channel_id = m.channel_id AND retired.message_id = m.message_id)
          ORDER BY r.seq LIMIT 1",
-        params![project, role, through],
+        params![project, role, through, after_seq],
         |row| Ok(json!({
             "seq": row.get::<_, i64>(0)?, "message_id": row.get::<_, String>(1)?,
             "thread_id": row.get::<_, String>(2)?, "channel_id": row.get::<_, String>(3)?,
@@ -476,18 +510,30 @@ fn candidate_message(
     ).optional())
 }
 
+struct Watch {
+    heartbeat: bool,
+    after_seq: i64,
+}
+
 fn check(
     tx: &Transaction<'_>,
+    context: &AuthContext,
     project: &str,
     fence: &Fence,
     current: Option<&Coordinator>,
     now: SystemTime,
+    watch: Watch,
 ) -> Result<Value, AuthError> {
+    if watch.after_seq < 0 {
+        return Err(AuthError::InvalidPayload);
+    }
     set_mailbox(tx, project, &fence.role)?;
-    db(tx.execute(
-        "UPDATE role_leases SET last_heartbeat_utc = ?3 WHERE project_id = ?1 AND role_name = ?2",
-        params![project, fence.role, rfc3339_utc(now)],
-    ))?;
+    if watch.heartbeat {
+        db(tx.execute(
+            "UPDATE role_leases SET last_heartbeat_utc = ?3 WHERE project_id = ?1 AND role_name = ?2",
+            params![project, fence.role, rfc3339_utc(now)],
+        ))?;
+    }
     let alert: Option<(i64, String, i64, String)> = db(tx.query_row(
         "SELECT a.alert_id, a.role_name, a.revision, a.occurred_at FROM fleet_coordinator_alerts a
          JOIN role_leases l ON l.project_id = a.project_id
@@ -508,7 +554,15 @@ fn check(
                          "coordinator_revision": revision, "offline_since": timestamp,
                          "acknowledged_seq": lease.cursor}));
     }
-    let item = candidate_message(tx, project, &fence.role, None)?;
+    if let Some(decision) = activity::approval(tx, context, project, &fence.role)? {
+        return Ok(
+            json!({"reason": "approval_decided", "item": decision, "acknowledged_seq": lease.cursor}),
+        );
+    }
+    let item = match candidate_message(tx, project, &fence.role, None, watch.after_seq)? {
+        Some(message) => Some(message),
+        None => activity::next_topic(tx, project, &fence.role)?,
+    };
     Ok(
         json!({"reason": if item.is_some() {"new_message"} else {"idle"},
               "item": item, "acknowledged_seq": lease.cursor,
@@ -524,7 +578,7 @@ fn ack(tx: &Transaction<'_>, project: &str, role: &str, seq: i64) -> Result<Valu
     if seq <= lease.cursor {
         return Ok(json!({"acknowledged_seq": lease.cursor}));
     }
-    if candidate_message(tx, project, role, Some(seq))?.is_none() {
+    if candidate_message(tx, project, role, Some(seq), 0)?.is_none() {
         return Err(AuthError::NotFound);
     }
     db(tx.execute(
@@ -835,6 +889,8 @@ pub(super) fn run(
         Operation::Check {
             fence,
             coordinator_revision,
+            heartbeat,
+            after_seq,
         } => {
             if let Some(expected) = coordinator_revision
                 && current.as_ref().is_none_or(|c| {
@@ -844,11 +900,46 @@ pub(super) fn run(
                 return Err(AuthError::CoordinatorSuperseded);
             }
             validate_fence(&tx, context, id, &fence, restore)?;
-            check(&tx, id, &fence, current.as_ref(), now)?
+            check(
+                &tx,
+                context,
+                id,
+                &fence,
+                current.as_ref(),
+                now,
+                Watch {
+                    heartbeat: heartbeat.unwrap_or(true),
+                    after_seq: after_seq.unwrap_or_default(),
+                },
+            )?
         }
-        Operation::Ack { fence, seq } => {
+        Operation::Ack { fence, seq, topic } => {
             validate_fence(&tx, context, id, &fence, restore)?;
-            ack(&tx, id, &fence.role, seq)?
+            if topic {
+                activity::ack_topic(&tx, id, &fence.role, seq)?
+            } else {
+                ack(&tx, id, &fence.role, seq)?
+            }
+        }
+        Operation::TopicCreate { topic } => {
+            require_admin()?;
+            activity::create(&tx, id, &topic, now)?
+        }
+        Operation::TopicSubscribe { fence, topic } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            activity::subscribe(&tx, id, &fence.role, &topic)?
+        }
+        Operation::TopicSend { fence, post } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            activity::publish(&tx, id, &fence.role, post, now)?
+        }
+        Operation::TopicRead { fence, message_id } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            activity::read(&tx, id, &fence.role, &message_id)?
+        }
+        Operation::Job { fence, job } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            activity::job(&tx, id, &fence.role, job, now)?
         }
         Operation::Configure {
             role,

@@ -89,3 +89,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S17 · [F-085 One-command server Docker/binary setup and harness onboarding](as-built/S17/F-085.md) · 2026-12-31
 - S17 · [F-086 Multi-repo project fleets and durable role leases](as-built/S17/F-086.md) · 2026-12-31
 - S17 · [F-087 Atomic cross-machine role handover and durable coordinator failover](as-built/S17/F-087.md) · 2027-01-01
+- S17 · [F-088 Universal wake-up bridge, active job telemetry and topic routing](as-built/S17/F-088.md) · 2027-01-01

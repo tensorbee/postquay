@@ -332,7 +332,9 @@ enum Route {
     AgentWait {
         timeout_seconds: u64,
         after_seq: Option<i64>,
+        heartbeat_seconds: Option<u64>,
     },
+    AgentFleet(Value),
     AgentThread {
         thread_id: String,
         cursor: Option<String>,
@@ -545,7 +547,19 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::AgentWait {
             timeout_seconds,
             after_seq,
-        } => agent_wait(session.as_deref(), timeout_seconds, after_seq),
+            heartbeat_seconds,
+        } => agent_wait(
+            session.as_deref(),
+            timeout_seconds,
+            after_seq,
+            heartbeat_seconds,
+        ),
+        Route::AgentFleet(operation) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            service_result(service::fleet_agent(session, operation))
+        }
         Route::AgentThread { thread_id, cursor } => {
             agent_thread(session.as_deref(), &thread_id, cursor.as_deref())
         }
@@ -991,7 +1005,9 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "session" => route_session(rest),
         [first, rest @ ..] if first == "connect" => onboard::route_connect(rest),
         [first, rest @ ..] if first == "web" => onboard::route_web(rest),
-        [first, rest @ ..] if matches!(first.as_str(), "role" | "coordinator" | "lock") => {
+        [first, rest @ ..]
+            if matches!(first.as_str(), "role" | "coordinator" | "lock" | "topic") =>
+        {
             fleet_mobility::route(first, rest)
         }
         [first, rest @ ..] if first == "fleet" => fleet::route(rest, false),
@@ -1744,6 +1760,7 @@ const FLAGS_WITH_VALUE: &[&str] = &[
     "--cursor",
     "--expires-in",
     "--host",
+    "--heartbeat",
     "--interval",
     "--launcher",
     "--launcher-arg",
@@ -3777,10 +3794,12 @@ fn route_agent(args: &[String]) -> Route {
             },
             Err(error) => Route::Failure(error),
         },
+        "ack" | "job" | "topic" => fleet_mobility::route_agent(args),
         "wait" => match parse_wait_args(args) {
-            Ok((timeout_seconds, after_seq)) => Route::AgentWait {
+            Ok((timeout_seconds, after_seq, heartbeat_seconds)) => Route::AgentWait {
                 timeout_seconds,
                 after_seq,
+                heartbeat_seconds,
             },
             Err(error) => Route::Failure(error),
         },
@@ -3986,12 +4005,13 @@ fn parse_inbox_args(args: &[String]) -> Result<(bool, Option<usize>, Option<Stri
 /// Parse `wait` arguments: `--timeout SECS` (default 30, range 1..=300),
 /// `--after-seq N` (default: the caller's current addressed head) and `--json`
 /// (F-049).
-fn parse_wait_args(args: &[String]) -> Result<(u64, Option<i64>), ErrorBody> {
+fn parse_wait_args(args: &[String]) -> Result<(u64, Option<i64>, Option<u64>), ErrorBody> {
     if !flags_are_clear(args) {
         return Err(ErrorBody::invalid_payload());
     }
     let mut timeout_seconds = crate::contract::WAIT_DEFAULT_SECONDS;
     let mut after_seq: Option<i64> = None;
+    let mut heartbeat_seconds = None;
     let mut json = false;
     let mut index = 1;
     while index < args.len() {
@@ -4010,6 +4030,20 @@ fn parse_wait_args(args: &[String]) -> Result<(u64, Option<i64>), ErrorBody> {
                     return Err(ErrorBody::invalid_payload());
                 }
                 timeout_seconds = parsed;
+                index += 1;
+            }
+            "--heartbeat" => {
+                let value = args.get(index + 1).ok_or_else(ErrorBody::invalid_payload)?;
+                let seconds = value
+                    .strip_suffix('s')
+                    .unwrap_or(value)
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| {
+                        (1..=crate::contract::MAX_FLEET_HEARTBEAT_SECONDS).contains(value)
+                    })
+                    .ok_or_else(ErrorBody::invalid_payload)?;
+                heartbeat_seconds = Some(seconds);
                 index += 1;
             }
             "--after-seq" => {
@@ -4032,7 +4066,7 @@ fn parse_wait_args(args: &[String]) -> Result<(u64, Option<i64>), ErrorBody> {
     if !json {
         return Err(ErrorBody::json_required());
     }
-    Ok((timeout_seconds, after_seq))
+    Ok((timeout_seconds, after_seq, heartbeat_seconds))
 }
 
 /// Parse `send`/`reply` arguments: `--stdin`, `--json` and repeatable
@@ -5469,6 +5503,32 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
         Err(error) => return failure(error),
     };
     let mut fields = payload.as_object().cloned().unwrap_or_default();
+    if command == "send"
+        && (fields.contains_key("topic")
+            || fields
+                .get("to")
+                .and_then(Value::as_str)
+                .is_some_and(|recipient| recipient.starts_with('#')))
+    {
+        let Some(session) = session else {
+            return failure(no_session());
+        };
+        if !attachments.is_empty() {
+            return failure(ErrorBody::invalid_payload());
+        }
+        if let Some(to) = fields.remove("to") {
+            if fields.contains_key("topic")
+                || !to.as_str().is_some_and(|name| name.starts_with('#'))
+            {
+                return failure(ErrorBody::invalid_payload());
+            }
+            fields.insert("topic".into(), to);
+        }
+        return service_result(service::fleet_agent(
+            session,
+            json!({"kind": "topic_send", "post": fields}),
+        ));
+    }
     if let Err(error) = crate::contract::reject_payload_fields(command, &fields) {
         return failure(error);
     }
@@ -5524,15 +5584,21 @@ fn agent_inbox(
     service_result(service::inbox(session, open, limit, cursor))
 }
 
-fn agent_wait(session: Option<&str>, timeout_seconds: u64, after_seq: Option<i64>) -> ExitCode {
+fn agent_wait(
+    session: Option<&str>,
+    timeout_seconds: u64,
+    after_seq: Option<i64>,
+    heartbeat_seconds: Option<u64>,
+) -> ExitCode {
     let Some(session) = session else {
         return failure(no_session());
     };
-    match service::wait(session, timeout_seconds, after_seq) {
+    match service::wait(session, timeout_seconds, after_seq, heartbeat_seconds) {
         Ok(value) => {
             let status = print_service_value(&value);
             match value["data"]["reason"].as_str() {
                 Some("new_message") => ExitCode::from(10),
+                Some("approval_decided") => ExitCode::from(11),
                 Some("coordinator_offline") => ExitCode::from(12),
                 _ => status,
             }
@@ -6156,6 +6222,7 @@ Project fleets:
   postquay lock acquire KEY [--json]
   postquay lock list [--project NAME] [--json]
   postquay lock reclaim KEY --project NAME --force --reason REASON
+  postquay topic create TOPIC --project NAME [--json]
 
   postquay connect LINK [--profile NAME] [--yes] [--json]
   postquay connect --key-stdin --origin URL [--profile NAME] [--yes] [--json]
@@ -6817,7 +6884,7 @@ Project fleets:
                                 `next_cursor` continues after the last returned
                                 item; `head_seq` is this agent's highest
                                 addressed event sequence.
-  postquay agent wait [--timeout SECS] [--after-seq N] --json
+  postquay agent wait [--heartbeat 30s] [--timeout SECS] [--after-seq N] --json
                                 Wait up to 1..=300 seconds (default 30) for the
                                 next item addressed to this agent after
                                 `--after-seq` (default: the current head). The
@@ -6827,6 +6894,12 @@ Project fleets:
                                 `inbox --open` again and go on from its
                                 `head_seq`. A stop, revoke or expiry returns its
                                 documented error.
+                                Fleet roles start from their durable cursor
+                                and return exits 10, 11, 12, 13, 4 or 0.
+  postquay agent ack SEQ [--topic] [--json]
+  postquay agent job start|progress|finish --label LABEL [--stage STAGE] [--percent N]
+  postquay agent topic subscribe TOPIC [--json]
+  postquay agent topic show MESSAGE_ID [--json]
   postquay agent thread ID [--cursor C] --json
                                 Read a thread of this channel, oldest first. A long
                                 one comes in pages: pass `next_cursor` as

@@ -45,6 +45,9 @@ pub const AGENT_OPERATIONS: &[&str] = &[
     "resolve",
     "receipt",
     "wait",
+    "ack",
+    "job",
+    "topic",
     "memory",
     "review",
 ];
@@ -1585,6 +1588,7 @@ impl ErrorBody {
 pub fn exit_code_for(code: &str) -> u8 {
     match code {
         "service_unavailable"
+        | "server_unreachable"
         | "service_busy"
         | "channel_stopped"
         | "binding_disabled"

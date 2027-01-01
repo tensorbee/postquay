@@ -153,6 +153,7 @@ impl Computer {
 
 impl Computer {
     /// Run one agent command as the agent set up in this folder.
+    #[track_caller]
     fn agent(&self, args: &[&str], input: &str) -> Value {
         let mut full = vec!["run", env!("CARGO_BIN_EXE_postquay"), "agent"];
         full.extend(args);
@@ -227,6 +228,7 @@ impl Drop for Computer {
     }
 }
 
+#[track_caller]
 fn text(output: &Output) -> String {
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
@@ -2420,4 +2422,198 @@ fn role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working() 
     ).unwrap();
     assert_eq!(recorded, ("infra".into(), 2, reason.into(), true));
     text(&spoke.run(&["lock", "acquire", "branch/main", "--json"]));
+}
+
+#[test]
+fn fleet_wake_routes_topics_and_distinguishes_job_health_and_wait_outcomes() {
+    if !inside_disposable_keyring(
+        "fleet_wake_routes_topics_and_distinguishes_job_health_and_wait_outcomes",
+    ) {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let publisher = Computer::new();
+    let build = Computer::new();
+    let docs = Computer::new();
+    for (home, who) in [(&publisher, "sam"), (&build, "maya"), (&docs, "lee")] {
+        text(&home.run(&["connect", &invite_link(&origin, who), "--yes"]));
+    }
+    text(&publisher.run(&["project", "create", "release-fleet", "--agent", "lead"]));
+    for who in ["maya", "lee"] {
+        let member: String = server
+            .open_db()
+            .query_row(
+                "SELECT account_id FROM accounts WHERE subject = ?1",
+                [who],
+                |row| row.get(0),
+            )
+            .unwrap();
+        text(&publisher.run(&["project", "grant", "release-fleet", &member]));
+    }
+    for (home, role) in [(&publisher, "lead"), (&build, "build"), (&docs, "docs")] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            "release-fleet",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+    text(&publisher.run(&[
+        "topic",
+        "create",
+        "#releases",
+        "--project",
+        "release-fleet",
+        "--json",
+    ]));
+    for home in [&build, &docs] {
+        assert_eq!(
+            home.agent(&["topic", "subscribe", "#releases"], "")["topic"],
+            "releases"
+        );
+    }
+    let view = |home: &Computer| -> Value {
+        serde_json::from_str::<Value>(&text(&home.run(&["fleet", "--json"]))).unwrap()["data"]
+            .clone()
+    };
+    let first_view = view(&publisher);
+    let repository = first_view["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|role| role["role"] == "lead")
+        .unwrap()["repo"]
+        .clone();
+    let payload = serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "to": "#releases", "kind": "status", "subject": "Synthetic release ready",
+        "body": "@build check the disposable candidate", "mentions": ["build", "@build"],
+        "blocking": true, "priority": "urgent",
+        "git_ref": {"repo": repository, "branch": "fixture", "commit_sha": "a".repeat(40)},
+    });
+    let sent = publisher.agent(&["send", "--stdin"], &payload.to_string());
+    let replayed = publisher.agent(&["send", "--stdin"], &payload.to_string());
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(replayed["message_id"], sent["message_id"]);
+    let row_counts: (i64, i64) = server.open_db().query_row(
+        "SELECT (SELECT count(*) FROM fleet_topic_messages), (SELECT count(*) FROM fleet_topic_deliveries)",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(row_counts, (1, 2));
+
+    let wait = |home: &Computer, seconds: &str, exit: i32| -> Value {
+        let output = home.run(&[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "wait",
+            "--heartbeat",
+            "1s",
+            "--timeout",
+            seconds,
+            "--json",
+        ]);
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    for home in [&build, &docs] {
+        let item = wait(home, "4", 10)["data"]["item"].clone();
+        assert_eq!(item["message_id"], sent["message_id"]);
+        assert_eq!(item["topic"], "releases");
+        assert_eq!(item["blocking"], true);
+        assert_eq!(item["priority"], "urgent");
+        assert_eq!(item["mentions"], serde_json::json!(["build"]));
+        assert_eq!(item["git_ref"]["branch"], "fixture");
+        let id = item["message_id"].as_str().unwrap();
+        assert_eq!(
+            home.agent(&["topic", "show", id], "")["subject"],
+            "Synthetic release ready"
+        );
+        let seq = item["seq"].as_i64().unwrap().to_string();
+        assert_eq!(home.agent(&["ack", &seq, "--topic"], "")["stream"], "topic");
+    }
+    text(&build.run(&["service", "stop"]));
+    assert_eq!(view(&build)["project"], "release-fleet");
+    assert_eq!(wait(&build, "2", 0)["data"]["reason"], "timeout");
+
+    assert_eq!(
+        build.agent(&["job", "start", "--label", "Synthetic build"], "")["status"],
+        "building"
+    );
+    let progress = build.agent(
+        &[
+            "job",
+            "progress",
+            "--label",
+            "Synthetic build",
+            "--stage",
+            "link",
+            "--percent",
+            "60",
+        ],
+        "",
+    );
+    assert_eq!(progress["percent"], 60);
+    let job = |view: Value| {
+        view["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|role| role["role"] == "build")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(job(view(&build))["job"]["stage"], "link");
+    server.open_db().execute(
+        "UPDATE role_leases SET last_heartbeat_utc = '2020-01-01T00:00:00Z' WHERE role_name = 'build'",
+        [],
+    ).unwrap();
+    assert_eq!(job(view(&build))["status"], "stalled");
+    assert_eq!(wait(&build, "2", 0)["data"]["reason"], "timeout");
+    assert_eq!(job(view(&build))["status"], "building");
+    assert_eq!(
+        build.agent(&["job", "finish", "--label", "Synthetic build"], "")["status"],
+        "finished"
+    );
+
+    let approval = uuid::Uuid::new_v4().to_string();
+    server
+        .open_db()
+        .execute(
+            "INSERT INTO approvals (approval_id, org_id, account_id, channel_id, action, digest,
+             summary_json, created_at, expires_at, method, approved_at)
+         SELECT ?1, c.org_id, a.account_id, c.channel_id, 'archive', 'fixture', '{}',
+             '2027-01-01T00:00:00Z', '2099-01-01T00:00:00Z', 'server', '2027-01-01T00:00:01Z'
+         FROM accounts a JOIN channels c ON c.name = 'release-fleet' WHERE a.subject = 'maya'",
+            [&approval],
+        )
+        .unwrap();
+    let approved = wait(&build, "4", 11);
+    assert_eq!(approved["data"]["reason"], "approval_decided");
+    assert_eq!(approved["data"]["item"]["approval_id"], approval);
+
+    text(&publisher.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        "release-fleet",
+        "--deputies",
+        "build",
+    ]));
+    server.open_db().execute(
+        "UPDATE role_leases SET last_heartbeat_utc = '2020-01-01T00:00:00Z' WHERE role_name = 'lead'", [],
+    ).unwrap();
+    assert_eq!(
+        wait(&build, "4", 12)["data"]["reason"],
+        "coordinator_offline"
+    );
+    let (status, _, _data) = server.stop_keep_directory();
+    assert!(status.is_some_and(|exit| exit.success()));
+    assert_eq!(wait(&build, "4", 4)["error"]["code"], "server_unreachable");
 }

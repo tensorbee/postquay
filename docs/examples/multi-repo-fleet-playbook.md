@@ -102,6 +102,10 @@ After registering the lead and deputy roles, a project operator can set up coord
 A fresh checkout can take an already-held role with `postquay role claim infra --project clinical-imaging --force-handover --harness codex`. The server advances its lease epoch and keeps the unread cursor. When scripting retries, pass the same `--operation-id` and `--expected-epoch` from the original attempt. A bound role can advance its cursor with `postquay role ack SEQ` and acquire a key with `postquay lock acquire branch/main`. A project operator can reclaim an offline holder's lock with `postquay lock reclaim branch/main --project clinical-imaging --force --reason "Approved recovery"`.
 
 
+An operator creates a topic with `postquay topic create '#releases' --project clinical-imaging`. A bound role subscribes through `postquay agent topic subscribe '#releases' --json`. Send to the topic with `postquay agent send --stdin --json` and a JSON payload whose `to` is `#releases`. The optional `mentions`, `blocking`, `priority` and `git_ref` fields accompany the post. A role reached by both its subscription and a mention receives the same message once. Read the message with `postquay agent topic show MESSAGE_ID --json` and acknowledge its sequence with `postquay agent ack SEQ --topic --json`.
+
+Use `postquay agent wait --heartbeat 30s --timeout 120 --json` from the approved fleet session. It exits 10 for `new_message`, 11 for `approval_decided`, 12 for `coordinator_offline`, 13 for `lease_revoked`, 4 for `server_unreachable` and 0 for `timeout`. A job can publish its stage using `postquay agent job start|progress|finish --label LABEL --json` with an optional `--stage` or `--percent`.
+
 ---
 
 ## 4. Agent Instructions (Copy-Paste Role Prompts)
