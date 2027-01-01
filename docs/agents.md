@@ -333,3 +333,20 @@ Run `postquay agent sync-check --repo acme-app --branch feature --paths src/main
 Use `postquay agent approval request --stdin --json` or `postquay_approval_request` to ask a project operator for a human decision. Provide an operation UUID, action class, target, scope and the exact SHA-256 plan or diff digest as `digest`. Include a short reason if needed. The result carries a Web review path. Keep the operation ID and input to recover the same request or decision after a lost response.
 
 The operator signs in and reauthenticates with a passkey or password when approving or rejecting. On the server, `postquay server approve ID --operator NAME` reads a masked password. Add `--reject` to reject. A waiting role receives the durable signed decision with exit code 11. Use the signed request scope and digest to decide your next local step.
+
+
+## Answer a project coordinator request
+
+From the bound coordinator checkout, start the installed harness with `postquay run`. In an approved agent session, use `postquay agent coordinator inbox --json` or the local `postquay_coordinator` MCP tool with `action: inbox`. The conversation keeps unresolved operator requests when the coordinator is offline. Only the current coordinator's live role lease can handle them.
+
+To respond, run `postquay agent coordinator respond --stdin --json` in the agent session. Give it a JSON object with `action` set to `ack` or `reply`, the inbox request ID as `conversation_request`, the inbox's `coordinator_revision`, and an `operation_id` UUID for this action. Add `body` for a reply. Keep the same operation ID when retrying an uncertain result. A changed coordinator revision requires a fresh inbox read by the current holder.
+
+An acknowledgement records handling and a reply records the answering role. Both are attributable to the account and coordinator revision that acted. A request in the inbox gives no approval or broadcast permission.
+
+## Ask another fleet role through the coordinator
+
+In a fleet checkout, use `postquay agent broker inbox --json` or the local `postquay_broker` MCP tool to read the project routing inbox. To ask the coordinator to check with another role, submit `action: ask`, your question as `body`, and a fresh `operation_id` UUID. The `role` field can name the intended role. Ordinary language in the question works without it.
+
+Use `postquay agent broker submit --stdin --json` for the same actions as MCP. A coordinator submits `forward` with the `broker_id`, target `role`, final `body`, `operation_id`, and current `coordinator_revision`. The target submits `answer` with the broker ID, body and operation ID. The coordinator submits `relay` with the reply to the original requester and the current revision. Keep the same operation ID and body after a lost response. Work awaiting the coordinator stays on the server, including when its workstation is offline.
+
+Review and shared-task notices are routed to the coordinator. A review notice carries the review ID, assigned reviewer and target revision. The original reviewer uses the normal review command to inspect and act on the evidence. Brokered content carries no permission to approve an action or distribute a project instruction.

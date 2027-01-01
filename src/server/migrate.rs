@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 50;
+pub const SCHEMA_VERSION: i64 = 52;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -79,6 +79,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (48, include_str!("schema/048_action_approvals.sql")),
     (49, include_str!("schema/049_fleet_operator_sends.sql")),
     (50, include_str!("schema/050_github_bridge.sql")),
+    (51, include_str!("schema/051_coordinator_conversations.sql")),
+    (52, include_str!("schema/052_project_broker.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -905,6 +907,31 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
         ] {
             if !column_exists(connection, table, column)? {
                 missing.push(format!("column {table}.{column}"));
+            }
+        }
+    }
+    if version >= 52 {
+        for (kind, name) in [
+            ("table", "fleet_broker_requests"),
+            ("table", "fleet_broker_steps"),
+            ("index", "fleet_broker_by_project"),
+            ("index", "fleet_broker_by_channel"),
+            ("trigger", "remove_retired_task_broker_notices"),
+        ] {
+            if !object_exists(connection, kind, name)? {
+                missing.push(format!("{kind} {name}"));
+            }
+        }
+    }
+    if version >= 51 {
+        for (kind, name) in [
+            ("table", "fleet_coordinator_requests"),
+            ("table", "fleet_coordinator_actions"),
+            ("index", "coordinator_requests_in_project"),
+            ("index", "coordinator_requests_in_channel"),
+        ] {
+            if !object_exists(connection, kind, name)? {
+                missing.push(format!("{kind} {name}"));
             }
         }
     }

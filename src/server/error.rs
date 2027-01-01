@@ -71,6 +71,7 @@ pub enum AuthError {
     RoleHeld,
     LeaseRevoked,
     CoordinatorSuperseded,
+    CoordinatorRequired,
     FleetLockHeld {
         holder_role: String,
         lease_epoch: i64,
@@ -287,6 +288,7 @@ impl AuthError {
             Self::RoleHeld => "role_held",
             Self::LeaseRevoked => "lease_revoked",
             Self::CoordinatorSuperseded => "coordinator_superseded",
+            Self::CoordinatorRequired => "coordinator_required",
             Self::FleetLockHeld { .. } => "lock_held",
             Self::SequenceExhausted => "sequence_exhausted",
             Self::ResponseTooLarge => "response_too_large",
@@ -421,6 +423,7 @@ impl AuthError {
             | Self::RoleHeld
             | Self::LeaseRevoked
             | Self::CoordinatorSuperseded
+            | Self::CoordinatorRequired
             | Self::FleetLockHeld { .. }
             | Self::SequenceExhausted
             | Self::OperationConflict
@@ -534,6 +537,9 @@ impl AuthError {
             }
             Self::ProjectExists => "A fleet project already uses that name.",
             Self::LeaseRevoked => "The role lease is no longer valid on this device.",
+            Self::CoordinatorRequired => {
+                "Fleet agents send through the project coordinator. Use postquay agent broker or the postquay_broker MCP tool."
+            }
             Self::CoordinatorSuperseded => "The coordinator revision or lease has changed.",
             Self::FleetLockHeld { .. } => "An existing project lock still excludes this key.",
             Self::SequenceExhausted => "The requested range exceeds the sequence pool limit.",

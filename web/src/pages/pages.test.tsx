@@ -1764,7 +1764,13 @@ test('fleet cockpit exposes scoped controls and preserves guardrails in the send
   answers['GET /fleet'] = () => ({ projects: ['fixture'] })
   answers['GET /fleet/fixture'] = () => project
   answers['POST /fleet/fixture/promote'] = () => ({})
-  answers['POST /fleet/fixture/send'] = () => ({ sent: 1 })
+  answers['POST /fleet/fixture/instruction-preview'] = () => ({
+    project: 'fixture', audience: ['build'], mailboxes: 1, scope: {kind:'roles',names:['build']},
+    subject: '', body: 'Synthetic reminder', confirmation: { proof: 'synthetic-preview', expires_at: 30 },
+  })
+  answers['POST /fleet/fixture/instruction-confirm'] = () => ({
+    project: 'fixture', audience: ['build'], sent: 1, message_ids: ['receipt-1'],
+  })
   answers['GET /fleet/fixture/search'] = () => ({ hits: [{kind:'message', id:'m1', title:'Fixture thread', snippet:'The fixture was found.', channel_id:'c1'}] })
   render(<Fleet me={me} />)
   await screen.findByText('fixture-host')
@@ -1777,17 +1783,26 @@ test('fleet cockpit exposes scoped controls and preserves guardrails in the send
   await waitFor(() => expect(asked).toContain('POST /fleet/fixture/promote'))
   expect(JSON.parse(sent[0]!)).toEqual({ role: 'build', expected_revision: 2 })
 
-  fireEvent.change(screen.getByLabelText('Destination'), { target: { value: 'role:build' } })
-  const body = screen.getByLabelText('Message')
+  fireEvent.click(screen.getByRole('checkbox', { name: 'build' }))
+  const body = screen.getByLabelText('Instruction message')
   fireEvent.change(body, { target: { value: `AKIA${'T'.repeat(16)}` } })
-  press('Send')
-  await screen.findByText('The message contains content refused by the pre-send policy.')
-  expect(asked).not.toContain('POST /fleet/fixture/send')
+  press('Preview instruction')
+  await screen.findByText('Remove sensitive content before previewing.')
+  expect(asked).not.toContain('POST /fleet/fixture/instruction-preview')
   fireEvent.change(body, { target: { value: 'Synthetic reminder' } })
-  press('Send')
-  await screen.findByText('Sent to 1 mailbox.')
+  press('Preview instruction')
+  expect(await screen.findByText('Audience (1 mailbox) · build')).toBeTruthy()
+  expect(asked).not.toContain('POST /fleet/fixture/instruction-confirm')
+  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Review the instruction' }))
+  press('Back to edit')
+  expect(asked).not.toContain('POST /fleet/fixture/instruction-confirm')
+  press('Preview instruction')
+  await screen.findByText('Audience (1 mailbox) · build')
+  press('Confirm and send')
+  await screen.findByText('Sent to 1 mailbox · build')
   expect(JSON.parse(sent.at(-1)!)).toMatchObject({
-    destination: { kind: 'role', name: 'build' }, body: 'Synthetic reminder',
+    request: { destination: { kind: 'roles', names: ['build'] }, body: 'Synthetic reminder' },
+    confirmation: { proof: 'synthetic-preview' },
   })
   fireEvent.change(screen.getByRole('textbox', { name: 'Search fleet history' }), { target: { value: 'fixture' } })
   press('Search')
@@ -1797,6 +1812,62 @@ test('fleet cockpit exposes scoped controls and preserves guardrails in the send
   render(<Fleet me={{ ...me, can_change: false }} />)
   await screen.findByText('fixture-host')
   expect(screen.queryByRole('button', { name: 'Promote build' })).toBeNull()
-  expect(screen.queryByRole('button', { name: 'Send' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Preview instruction' })).toBeNull()
   expect(screen.getByRole('button', { name: 'Search' })).toBeTruthy()
+})
+
+test('coordinator chat keeps an uncertain request and shows real acknowledgement and reply', async () => {
+  const time = '2026-01-01T00:00:00Z'
+  const project = {
+    project: 'fixture', observed_at: time, can_manage: true, can_send: true,
+    coordinator: { role: 'lead', status: 'offline', coordinator_revision: 2, offline_since: time },
+    roles: [], topics: [], deputies: [], approvals: [], locks: [],
+    decisions: { project: [], channel: [] },
+  }
+  const request = {
+    request_id: 'request-1', author: { name: 'Operator' }, subject: 'Project status',
+    body: 'What is the current project status? Include blockers and work that needs an operator.',
+    saved_at: time, state: 'saved',
+  }
+  let delivered = false
+  answers['GET /fleet'] = () => ({ projects: ['fixture'] })
+  answers['GET /fleet/fixture'] = () => project
+  answers['GET /fleet/fixture/conversation'] = () => ({
+    requests: delivered ? [{
+      ...request, state: 'replied',
+      acknowledged: { author: { name: 'Previous lead', role: 'lead' }, recorded_at: time, body: '' },
+      reply: { author: { name: 'Current member\u202e', role: 'deputy' }, recorded_at: time, body: 'Fixture is blocked on a review.' },
+    }] : [request],
+    has_more: false,
+  })
+  answers['POST /fleet/fixture/conversation'] = () => {
+    if (!delivered) {
+      delivered = true
+      throw new TypeError('connection dropped after commit')
+    }
+    return { request, replayed: true }
+  }
+  render(<Fleet me={me} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Chat with coordinator' }))
+  const composer = screen.getByRole('textbox', { name: 'Message to the project coordinator' }) as HTMLTextAreaElement
+  expect(document.activeElement).toBe(composer)
+  expect(await screen.findByText('Waiting for coordinator')).toBeTruthy()
+  fireEvent.change(composer, { target: { value: `AKIA${'Q'.repeat(16)}` } })
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send to coordinator' }).disabled).toBe(true)
+  expect(asked).not.toContain('POST /fleet/fixture/conversation')
+  fireEvent.change(composer, { target: { value: '' } })
+  press('Ask for status')
+  expect(await screen.findByRole('button', { name: 'Retry request' })).toBeTruthy()
+  expect(composer.readOnly).toBe(true)
+  expect(composer.value).toBe(request.body)
+  press('Hide coordinator chat')
+  press('Chat with coordinator')
+  expect(composer.value).toBe(request.body)
+  press('Retry request')
+  expect(await screen.findByText('Fixture is blocked on a review.')).toBeTruthy()
+  expect(screen.getByText('Acknowledged by Previous lead (lead)', { exact: false })).toBeTruthy()
+  expect(screen.getByText('Reply from Current member (deputy)', { exact: false })).toBeTruthy()
+  expect(JSON.parse(sent[0]!)).toEqual(JSON.parse(sent[1]!))
+  expect(screen.getByText('from fleet records.', { exact: false })).toBeTruthy()
+  await isAccessible()
 })

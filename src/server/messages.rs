@@ -566,6 +566,14 @@ pub(crate) fn publish_in_transaction(
         }
     };
 
+    super::project_broker::direct(
+        transaction,
+        context,
+        &channel.channel_id,
+        &agent_id,
+        recipient_id.as_deref(),
+        now,
+    )?;
     let requires_response = i64::from(input.kind == threads::QUESTION);
     // F-033: a named lease must be the current active claim on the reply target,
     // held by the caller's agent and session with the current fencing number.

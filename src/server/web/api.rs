@@ -1,7 +1,7 @@
 //! JSON routes for the web application.
 
 use crate::server::action_approvals::{self, Decision};
-use crate::server::{fleet_audit, fleet_cockpit};
+use crate::server::{coordinator_conversation, fleet_audit, fleet_cockpit};
 
 use super::passkeys::{self, Site};
 use super::passwords::{self, Saved};
@@ -133,7 +133,19 @@ pub fn session_routes() -> Router<AppState> {
         .route("/web/api/fleet/{project}", get(fleet_project))
         .route("/web/api/fleet/{project}/search", get(fleet_search))
         .route("/web/api/fleet/{project}/promote", post(fleet_promote))
+        .route(
+            "/web/api/fleet/{project}/instruction-preview",
+            post(instruction_preview),
+        )
+        .route(
+            "/web/api/fleet/{project}/instruction-confirm",
+            post(instruction_confirm),
+        )
         .route("/web/api/fleet/{project}/send", post(fleet_send))
+        .route(
+            "/web/api/fleet/{project}/conversation",
+            get(conversation_read).post(conversation_send),
+        )
         .route("/web/api/approvals", get(list_approvals))
         .route(
             "/web/api/approvals/{approval_id}",
@@ -1709,6 +1721,88 @@ async fn fleet_promote(
     .await)
 }
 
+async fn conversation_read(
+    State(state): State<AppState>,
+    Extension(session): Extension<WebSession>,
+    Path(project): Path<String>,
+) -> Reply {
+    if !session.strong {
+        return Err(AuthError::PasskeyRequired);
+    }
+    let context = session.context;
+    let data = runtime(&state)?
+        .read(move |connection| coordinator_conversation::read(connection, &context, &project))
+        .await?;
+    Ok(json_reply(data))
+}
+
+async fn conversation_send(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(project): Path<String>,
+    body: Option<Json<coordinator_conversation::Send>>,
+) -> Reply {
+    let request = body.ok_or(AuthError::InvalidPayload)?.0;
+    Ok(write(
+        &state,
+        move |connection, now| {
+            coordinator_conversation::send(connection, &context, &project, request, now)
+        },
+        json_reply,
+    )
+    .await)
+}
+
+async fn instruction_preview(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(project): Path<String>,
+    body: Option<Json<fleet_cockpit::Send>>,
+) -> Reply {
+    let request = body.ok_or(AuthError::InvalidPayload)?.0;
+    let now = state.clock().now();
+    let key = state.instruction_key();
+    let preview = runtime(&state)?
+        .read(move |connection| {
+            fleet_cockpit::instruction_preview(connection, &context, &project, request, &key, now)
+        })
+        .await?;
+    Ok(json_reply(preview))
+}
+
+async fn instruction_confirm(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(project): Path<String>,
+    body: Option<Json<fleet_cockpit::ConfirmInstruction>>,
+) -> Reply {
+    let request = body.ok_or(AuthError::InvalidPayload)?.0;
+    let key = state.instruction_key();
+    let org = context.org.org_id.clone();
+    let hints = state.stream();
+    Ok(write(
+        &state,
+        move |connection, now| {
+            fleet_cockpit::instruction_confirm(connection, &context, &project, request, &key, now)
+        },
+        move |value| publish_fleet_delivery(&hints, &org, value),
+    )
+    .await)
+}
+
+fn publish_fleet_delivery(hints: &stream::StreamHub, org: &str, value: Value) -> Response {
+    if value["replayed"] == false
+        && let (Some(channel), Some(seq), Some(generation)) = (
+            value["channel_id"].as_str(),
+            value["seq"].as_i64(),
+            value["generation"].as_i64(),
+        )
+    {
+        hints.publish_hint(org, channel, seq, generation);
+    }
+    json_reply(value)
+}
+
 async fn fleet_send(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -1721,18 +1815,7 @@ async fn fleet_send(
     Ok(write(
         &state,
         move |connection, now| fleet_cockpit::send(connection, &context, &project, request, now),
-        move |value| {
-            if value["replayed"] == false
-                && let (Some(channel), Some(seq), Some(generation)) = (
-                    value["channel_id"].as_str(),
-                    value["seq"].as_i64(),
-                    value["generation"].as_i64(),
-                )
-            {
-                hints.publish_hint(&org, channel, seq, generation);
-            }
-            json_reply(value)
-        },
+        move |value| publish_fleet_delivery(&hints, &org, value),
     )
     .await)
 }

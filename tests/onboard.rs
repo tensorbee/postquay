@@ -75,7 +75,10 @@ fn inside_disposable_keyring(test: &str) -> bool {
         String::from_utf8_lossy(&output.stderr),
     );
     for line in String::from_utf8_lossy(&output.stderr).lines() {
-        if line.starts_with("offline origin resume pilot ") {
+        if line.starts_with("offline origin resume pilot ")
+            || line.starts_with("team first-exchange rehearsal ")
+            || line.starts_with("S22 team rehearsal ")
+        {
             eprintln!("{line}");
         }
     }
@@ -865,6 +868,230 @@ fn a_person_who_left_a_channel_can_join_it_again() {
         profile.as_str().expect("profile")
     );
     assert!(again.contains(&start), "{again}");
+}
+
+fn setup_report(computer: &Computer, folder: &Path) -> Value {
+    let result = computer.run_in(
+        folder,
+        &["doctor", "--setup", "--harness", "codex", "--json"],
+        "",
+    );
+    serde_json::from_str::<Value>(&text(&result)).unwrap()["data"].clone()
+}
+
+fn setup_check<'a>(report: &'a Value, name: &str) -> &'a Value {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == name)
+        .unwrap()
+}
+
+#[test]
+fn guided_local_setup_reaches_the_first_reply_and_manual_inbox() {
+    use serde_json::json;
+    let started = std::time::Instant::now();
+    let computer = Computer::new();
+    let _daemon = support::agent::start(computer.home.path());
+    support::agent::wait_ready(computer.home.path());
+    let first = computer.folder.path();
+    let other = private_tempdir();
+    let second = other.path();
+    fs::create_dir(first.join(".codex")).unwrap();
+    let settings = first.join(".codex/config.toml");
+    fs::write(&settings, "fixture_option = true\n").unwrap();
+    let bind = |folder: &Path, agent: &str| {
+        let result = computer.run_in(
+            folder,
+            &[
+                "here",
+                "--local",
+                "--channel",
+                "first-exchange",
+                "--agent",
+                agent,
+                "--harness",
+                "codex",
+                "--yes",
+            ],
+            "",
+        );
+        assert!(text(&result).contains("Start your agent with: postquay run codex"));
+    };
+    bind(first, "api");
+    bind(second, "web");
+    let initial = fs::read_to_string(&settings).unwrap();
+    assert!(initial.contains("fixture_option = true"));
+    bind(first, "api");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), initial);
+    let report = setup_report(&computer, first);
+    for check in [
+        "binary",
+        "service",
+        "server_connection",
+        "workspace_binding",
+        "manual_inbox",
+    ] {
+        assert_eq!(setup_check(&report, check)["status"], "ok", "{report}");
+    }
+    assert!(
+        setup_check(&report, "harness_delivery")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("codex")
+    );
+    let run = |folder: &Path, args: &[&str], input: Value| {
+        let mut full = vec!["run", env!("CARGO_BIN_EXE_postquay"), "agent"];
+        full.extend(args);
+        serde_json::from_str::<Value>(&text(&computer.run_in(folder, &full, &input.to_string())))
+            .unwrap()["data"]
+            .clone()
+    };
+    let send = run(
+        first,
+        &["send", "--stdin", "--json"],
+        json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(), "to":"web", "kind":"question",
+            "subject":"First exchange", "body":"Is the fixture ready?", "requires_response":true,
+        }),
+    );
+    let inbox = run(second, &["inbox", "--json"], Value::Null);
+    assert_eq!(
+        inbox["messages"][0]["message_id"], send["message_id"],
+        "{inbox}"
+    );
+    let thread_id = send["thread_id"].as_str().unwrap();
+    assert!(
+        run(second, &["thread", thread_id, "--json"], Value::Null)
+            .to_string()
+            .contains("Is the fixture ready?")
+    );
+    let reply = run(
+        second,
+        &["reply", "--stdin", "--json"],
+        json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(), "parent_id":send["message_id"],
+            "kind":"answer", "body":"The fixture is ready.",
+        }),
+    );
+    let seen = run(first, &["inbox", "--json"], Value::Null);
+    assert_eq!(
+        seen["messages"][0]["message_id"], reply["message_id"],
+        "{seen}"
+    );
+    assert!(
+        run(first, &["thread", thread_id, "--json"], Value::Null)
+            .to_string()
+            .contains("The fixture is ready.")
+    );
+    eprintln!(
+        "local first-exchange rehearsal elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+}
+
+#[test]
+fn guided_team_setup_checks_invalid_and_unreachable_invites() {
+    if !inside_disposable_keyring("guided_team_setup_checks_invalid_and_unreachable_invites") {
+        return;
+    }
+    unlock_keyring();
+    let started = std::time::Instant::now();
+    let (server, origin) = start_server();
+    let operator = Computer::new();
+    let invited = Computer::new();
+    let invite = invite_link(&origin, "maya");
+    let invalid = invited.run(&["connect", &origin, "--yes"]);
+    assert_eq!(error_code(&invalid), "invalid_connect_args");
+    text(&operator.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&operator.run(&["project", "create", "first-team", "--agent", "lead"]));
+    text(&invited.run(&["connect", &invite, "--yes"]));
+    let account: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    text(&operator.run(&["project", "grant", "first-team", &account]));
+    for (home, role) in [(&operator, "lead"), (&invited, "build")] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            "first-team",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+    text(&operator.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        "first-team",
+    ]));
+    assert_eq!(
+        setup_check(
+            &setup_report(&invited, invited.folder.path()),
+            "workspace_binding"
+        )["status"],
+        "ok"
+    );
+    let sent = operator.memory_tool("postquay_send", serde_json::json!({
+        "operation_id":uuid::Uuid::new_v4().to_string(), "to":"build", "kind":"question", "body":"Is the shared fixture ready?", "requires_response":true,
+    }));
+    let question_id = sent["message_id"].as_str().expect("saved question");
+    let thread_id = sent["thread_id"].as_str().unwrap_or(question_id);
+    let has_message = |home: &Computer, id: &str| {
+        home.agent(&["inbox"], "")["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["message_id"] == id)
+    };
+    wait_for_fixture(|| has_message(&invited, question_id));
+    assert!(
+        invited
+            .agent(&["thread", thread_id], "")
+            .to_string()
+            .contains("Is the shared fixture ready?")
+    );
+    let reply = invited.memory_tool("postquay_reply", serde_json::json!({
+        "operation_id":uuid::Uuid::new_v4().to_string(), "parent_id":question_id, "kind":"answer", "body":"The shared fixture is ready.",
+    }));
+    wait_for_fixture(|| {
+        has_message(
+            &operator,
+            reply["message_id"].as_str().expect("saved reply"),
+        )
+    });
+    assert!(
+        operator
+            .agent(&["thread", thread_id], "")
+            .to_string()
+            .contains("The shared fixture is ready.")
+    );
+    let stopped = Computer::new();
+    let consumed = stopped.run(&["connect", &invite, "--yes"]);
+    assert_eq!(error_code(&consumed), "invite_consumed");
+    let unreachable = invite_link(&origin, "maya");
+    drop(server);
+    let failed = stopped.run(&["connect", &unreachable, "--yes"]);
+    assert_eq!(error_code(&failed), "service_unavailable");
+    assert!(
+        !serde_json::from_slice::<Value>(&failed.stdout).unwrap()["error"]
+            .to_string()
+            .contains(&unreachable)
+    );
+    eprintln!(
+        "team first-exchange rehearsal elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
 }
 
 /// Two organisations share one server. A key does not say which one it is for,
@@ -2244,6 +2471,620 @@ fn fleet_projects_isolate_overlapping_roles_and_survive_restarts() {
 }
 
 #[test]
+fn coordinator_conversation_recovers_offline_requests_after_promotion() {
+    use serde_json::json;
+
+    if !inside_disposable_keyring(
+        "coordinator_conversation_recovers_offline_requests_after_promotion",
+    ) {
+        return;
+    }
+    unlock_keyring();
+    let (server, _) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    let origin = server.pin_origin(&config);
+    let server = server.restart();
+    let http = support::server::agent();
+    let login = |who: &str| {
+        let response = http
+            .post(&format!("{origin}/web/api/join/password"))
+            .set("origin", &origin)
+            .send_json(json!({
+                "code":support::server::invite(server.address, who, None),
+                "password":"synthetic coordinator conversation password",
+            }))
+            .unwrap();
+        assert_eq!(response.status(), 204);
+        let cookies = response
+            .all("set-cookie")
+            .into_iter()
+            .map(|line| line.split(';').next().unwrap())
+            .collect::<Vec<_>>();
+        let csrf = cookies
+            .iter()
+            .find_map(|cookie| cookie.strip_prefix("postquay-csrf="))
+            .expect("csrf cookie")
+            .to_owned();
+        (cookies.join("; "), csrf)
+    };
+    let (cookie, csrf) = login("sam");
+    let (viewer, _) = login("maya");
+    let former = Computer::new();
+    let successor = Computer::new();
+    for (home, who) in [(&former, "sam"), (&successor, "maya")] {
+        text(&home.run(&["connect", &invite_link(&origin, who), "--yes"]));
+    }
+    text(&former.run(&["project", "create", "roles-chat", "--agent", "lead"]));
+    let account: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    text(&former.run(&["project", "grant", "roles-chat", &account]));
+    for (home, role) in [(&former, "lead"), (&successor, "deputy")] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            "roles-chat",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+    text(&former.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        "roles-chat",
+        "--deputies",
+        "deputy",
+    ]));
+    let endpoint = format!("{origin}/web/api/fleet/roles-chat/conversation");
+    let send = |request: &Value| {
+        http.post(&endpoint)
+            .set("origin", &origin)
+            .set("cookie", &cookie)
+            .set("x-postquay-csrf", &csrf)
+            .send_json(request.clone())
+            .map_err(Box::new)
+    };
+    let read = || -> Value {
+        http.get(&endpoint)
+            .set("cookie", &cookie)
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap()
+    };
+    assert!(http.get(&endpoint).set("cookie", &viewer).call().is_err());
+    let db = server.open_db();
+    let admin_account: String = db
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'sam'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE web_sessions SET strong = 0 WHERE account_id = ?1",
+        [&admin_account],
+    )
+    .unwrap();
+    assert!(http.get(&endpoint).set("cookie", &cookie).call().is_err());
+    db.execute(
+        "UPDATE web_sessions SET strong = 1 WHERE account_id = ?1",
+        [&admin_account],
+    )
+    .unwrap();
+    let operation = || uuid::Uuid::new_v4().to_string();
+    let payload = |question: &str| {
+        json!({
+            "operation_id":operation(), "subject":"Fixture status", "body":question,
+        })
+    };
+    let first = payload("What has the fixture checked?");
+    drop(send(&first).unwrap());
+    let retried: Value = send(&first).unwrap().into_json().unwrap();
+    assert_eq!(retried["replayed"], true);
+    assert_eq!(read()["requests"].as_array().unwrap().len(), 1);
+    let inbox = former.agent(&["coordinator", "inbox"], "");
+    assert_eq!(
+        inbox,
+        former.memory_tool("postquay_coordinator", json!({"action":"inbox"}))
+    );
+    let old_revision = inbox["coordinator_revision"].as_i64().unwrap();
+    let first_id = retried["request"]["request_id"].as_str().unwrap();
+    let acknowledgement = operation();
+    let response = json!({
+        "action":"ack","conversation_request":first_id, "operation_id":acknowledgement,
+        "coordinator_revision":old_revision,
+    });
+    let acknowledged = former.agent(
+        &["coordinator", "respond", "--stdin"],
+        &response.to_string(),
+    );
+    assert_eq!(acknowledged["request"]["state"], "acknowledged");
+    assert_eq!(
+        acknowledged["request"]["acknowledged"]["author"]["role"],
+        "lead"
+    );
+    let other = format!("{origin}/web/api/fleet/other-chat/conversation");
+    text(&former.run(&["project", "create", "other-chat", "--agent", "other-lead"]));
+    let other_history: Value = http
+        .get(&other)
+        .set("cookie", &cookie)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert!(other_history["requests"].as_array().unwrap().is_empty());
+    assert_ne!(other_history["conversation_id"], retried["conversation_id"]);
+    let refused = payload(&format!("AKIA{}", "T".repeat(16)));
+    assert!(send(&refused).is_err());
+    assert_eq!(read()["requests"].as_array().unwrap().len(), 1);
+    let old_reply = json!({
+        "action":"reply","conversation_request":first_id, "operation_id":operation(),
+        "coordinator_revision":old_revision, "body":"The first fixture passed.",
+    });
+    let replied = former.agent(
+        &["coordinator", "respond", "--stdin"],
+        &old_reply.to_string(),
+    );
+    assert_eq!(replied["request"]["reply"]["author"]["role"], "lead");
+
+    db.execute(
+        "UPDATE role_leases SET last_heartbeat_utc = '2000-01-01T00:00:00Z'
+                 WHERE role_name = 'lead'",
+        [],
+    )
+    .unwrap();
+    text(&successor.run(&["role", "check", "--json"]));
+    let pending = payload("What is still blocked?");
+    let saved: Value = send(&pending).unwrap().into_json().unwrap();
+    let second_id = saved["request"]["request_id"].as_str().unwrap();
+    assert_eq!(saved["request"]["state"], "saved");
+    text(&former.run(&[
+        "coordinator",
+        "grant",
+        "deputy",
+        "--project",
+        "roles-chat",
+        "--json",
+    ]));
+    let inherited = successor.agent(&["coordinator", "inbox"], "");
+    assert_eq!(inherited["conversation_id"], retried["conversation_id"]);
+    assert_eq!(inherited["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(inherited["requests"][0]["request_id"], second_id);
+    let reply = json!({
+        "action":"reply","conversation_request":second_id,"operation_id":operation(),
+        "coordinator_revision":inherited["coordinator_revision"],"body":"The successor checked the fixture.",
+    });
+    let stale = former.run_in(
+        former.folder.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "coordinator",
+            "respond",
+            "--stdin",
+            "--json",
+        ],
+        &reply.to_string(),
+    );
+    assert!(
+        ["lease_revoked", "not_coordinator"].contains(&error_code(&stale).as_str()),
+        "{stale:?}"
+    );
+    let mut stale_ack = reply.clone();
+    stale_ack["action"] = json!("ack");
+    stale_ack.as_object_mut().unwrap().remove("body");
+    let stale = former.run_in(
+        former.folder.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "coordinator",
+            "respond",
+            "--stdin",
+            "--json",
+        ],
+        &stale_ack.to_string(),
+    );
+    assert!(
+        ["lease_revoked", "not_coordinator"].contains(&error_code(&stale).as_str()),
+        "{stale:?}"
+    );
+    let recorded = successor.agent(&["coordinator", "respond", "--stdin"], &reply.to_string());
+    assert_eq!(recorded["request"]["reply"]["author"]["role"], "deputy");
+    assert_eq!(
+        recorded["request"]["reply"]["author"]["account_id"],
+        account
+    );
+    assert_eq!(
+        successor.agent(&["coordinator", "respond", "--stdin"], &reply.to_string())["replayed"],
+        true
+    );
+    let history = read();
+    assert_eq!(history["requests"].as_array().unwrap().len(), 2);
+    assert!(history.to_string().contains("The first fixture passed."));
+    assert!(
+        history
+            .to_string()
+            .contains("The successor checked the fixture.")
+    );
+
+    db.execute(
+        "UPDATE channels SET state = 'archived' WHERE name = 'roles-chat'",
+        [],
+    )
+    .unwrap();
+    assert!(send(&payload("Archived call.")).is_err());
+    assert_eq!(read()["requests"].as_array().unwrap().len(), 2);
+    db.execute(
+        "UPDATE channels SET state = 'open' WHERE name = 'roles-chat'",
+        [],
+    )
+    .unwrap();
+    let channel: String = db
+        .query_row(
+            "SELECT channel_id FROM channels WHERE name = 'roles-chat'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute("INSERT INTO retention_policies
+        (channel_id, org_id, enabled, min_age_seconds, max_batch_threads, max_batch_bytes,
+         interval_seconds, granted_by_account_id, granted_at, expires_at, next_due_at, updated_at)
+        SELECT channel_id, org_id, 1, 86400, 10, 100000, 3600, created_by,
+         '2020-01-01T00:00:00Z', '2099-01-01T00:00:00Z', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z'
+         FROM channels WHERE channel_id = ?1", [&channel]).unwrap();
+    db.execute("UPDATE fleet_coordinator_requests SET created_at = '2020-01-01T00:00:00Z' WHERE request_id = ?1", [first_id]).unwrap();
+    db.execute("UPDATE fleet_coordinator_actions SET created_at = '2020-01-01T00:00:00Z' WHERE request_id = ?1", [first_id]).unwrap();
+    let _restarted = server.restart();
+    wait_for_fixture(|| {
+        let view = read();
+        view["requests"]
+            .as_array()
+            .is_some_and(|requests| requests.len() == 1)
+    });
+    assert!(
+        send(&first).is_err(),
+        "a retired retry must not restore the body"
+    );
+    let stored: (String, bool) = db.query_row(
+        "SELECT body, retired_at IS NOT NULL FROM fleet_coordinator_requests WHERE request_id = ?1",
+        [first_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    db.execute(
+        "UPDATE web_sessions SET revoked_at = '2020-01-01T00:00:00Z' WHERE account_id = ?1",
+        [&admin_account],
+    )
+    .unwrap();
+    assert!(http.get(&endpoint).set("cookie", &cookie).call().is_err());
+    assert_eq!(stored, (String::new(), true));
+}
+
+#[test]
+fn fleet_broker_routes_a_worker_question_through_the_successor() {
+    use serde_json::json;
+
+    if !inside_disposable_keyring("fleet_broker_routes_a_worker_question_through_the_successor") {
+        return;
+    }
+    unlock_keyring();
+    let started = std::time::Instant::now();
+    let (server, _) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    let origin = server.pin_origin(&config);
+    let server = server.restart();
+    let browser = support::server::agent();
+    let sign_in = browser
+        .post(&format!("{origin}/web/api/join/password"))
+        .set("origin", &origin)
+        .send_json(json!({
+            "code":support::server::invite(server.address, "sam", None),
+            "password":"synthetic shared rehearsal password",
+        }))
+        .unwrap();
+    let cookies = sign_in
+        .all("set-cookie")
+        .into_iter()
+        .map(|line| line.split(';').next().unwrap())
+        .collect::<Vec<_>>();
+    let csrf = cookies
+        .iter()
+        .find_map(|cookie| cookie.strip_prefix("postquay-csrf="))
+        .unwrap();
+    let cookie_header = cookies.join("; ");
+    let lead = Computer::new();
+    let api = Computer::new();
+    let web = Computer::new();
+    let deputy = Computer::new();
+    for (home, who) in [
+        (&lead, "sam"),
+        (&api, "maya"),
+        (&web, "lee"),
+        (&deputy, "sam"),
+    ] {
+        text(&home.run(&["connect", &invite_link(&origin, who), "--yes"]));
+    }
+    let project = "broker-fixture";
+    let endpoint = |route: &str| format!("{origin}/web/api/fleet/{project}/{route}");
+    let post = |route: &str, body: Value| -> Value {
+        browser
+            .post(&endpoint(route))
+            .set("origin", &origin)
+            .set("cookie", &cookie_header)
+            .set("x-postquay-csrf", csrf)
+            .send_json(body)
+            .unwrap()
+            .into_json()
+            .unwrap()
+    };
+    let read_chat = || -> Value {
+        browser
+            .get(&endpoint("conversation"))
+            .set("cookie", &cookie_header)
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap()
+    };
+    text(&lead.run(&["project", "create", project, "--agent", "lead"]));
+    let db = server.open_db();
+    for who in ["maya", "lee"] {
+        let id: String = db
+            .query_row(
+                "SELECT account_id FROM accounts WHERE subject = ?1",
+                [who],
+                |row| row.get(0),
+            )
+            .unwrap();
+        text(&lead.run(&["project", "grant", project, &id]));
+    }
+    for (home, role) in [
+        (&lead, "lead"),
+        (&deputy, "deputy"),
+        (&api, "api"),
+        (&web, "web"),
+    ] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            project,
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+    text(&lead.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        project,
+        "--deputies",
+        "deputy",
+    ]));
+    let op = || uuid::Uuid::new_v4().to_string();
+    let (failed, direct) = api.mcp_tool(
+        "postquay_send",
+        json!({
+            "operation_id":op(), "kind":"question", "to":"web", "body":"Direct worker question.",
+        }),
+    );
+    assert!(failed, "{direct}");
+    assert_eq!(direct["code"], "coordinator_required", "{direct}");
+
+    text(&lead.run(&["topic", "create", "fixture-topic", "--project", project]));
+    let (failed, topical) = api.mcp_tool("postquay_send", json!({
+        "operation_id":op(),"kind":"status","topic":"fixture-topic","body":"Direct worker topic notice.",
+        "mentions":["web"],
+    }));
+    assert!(failed, "{topical}");
+    assert_eq!(topical["code"], "coordinator_required", "{topical}");
+
+    db.execute("UPDATE role_leases SET last_heartbeat_utc = '2000-01-01T00:00:00Z' WHERE role_name = 'lead'", []).unwrap();
+    let status = json!({
+        "operation_id":op(),"subject":"Project status","body":"What is still blocked in the synthetic project?",
+    });
+    drop(post("conversation", status.clone()));
+    let saved_status = post("conversation", status);
+    assert_eq!(saved_status["replayed"], true);
+    assert_eq!(saved_status["request"]["state"], "saved");
+    assert_eq!(read_chat()["requests"].as_array().unwrap().len(), 1);
+    let ask = json!({
+        "action":"ask","operation_id":op(),"body":"Please ask the web role about the synthetic response shape.","role":"web",
+    });
+    let saved = api.memory_tool("postquay_broker", ask.clone());
+    assert!(saved["request"]["broker_id"].is_string());
+    assert_eq!(api.memory_tool("postquay_broker", ask)["replayed"], true);
+    assert!(
+        web.agent(&["broker", "inbox"], "")["requests"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    text(&lead.run(&[
+        "coordinator",
+        "grant",
+        "deputy",
+        "--project",
+        project,
+        "--json",
+    ]));
+    let inbox = deputy.agent(&["broker", "inbox"], "");
+    let status_inbox = deputy.agent(&["coordinator", "inbox"], "");
+    assert_eq!(
+        status_inbox["requests"][0]["request_id"],
+        saved_status["request"]["request_id"]
+    );
+    let status_action = |action| {
+        json!({
+            "action":action,"conversation_request":saved_status["request"]["request_id"],
+            "coordinator_revision":status_inbox["coordinator_revision"],"operation_id":op(),
+        })
+    };
+    deputy.memory_tool("postquay_coordinator", status_action("ack"));
+    assert_eq!(read_chat()["requests"][0]["state"], "acknowledged");
+    let mut reply_status = status_action("reply");
+    reply_status["body"] = json!("The response shape is awaiting the web role.");
+    deputy.memory_tool("postquay_coordinator", reply_status);
+    assert_eq!(
+        read_chat()["requests"][0]["reply"]["author"]["role"],
+        "deputy"
+    );
+    let id = &saved["request"]["broker_id"];
+    assert_eq!(inbox["requests"][0]["broker_id"], *id);
+    let forward = json!({
+        "action":"forward","broker_id":id,"operation_id":op(),"role":"web",
+        "coordinator_revision":inbox["coordinator_revision"], "body":"Which synthetic response shape is final?",
+    });
+    let (failed, stale) = lead.mcp_tool("postquay_broker", forward.clone());
+    assert!(failed, "{stale}");
+    assert!(
+        ["lease_revoked", "not_coordinator"].contains(&stale["code"].as_str().unwrap()),
+        "{stale}"
+    );
+    let sent = deputy.memory_tool("postquay_broker", forward);
+    assert_eq!(sent["request"]["forward"]["author"]["role"], "deputy");
+    let web_inbox = web.agent(&["broker", "inbox"], "");
+    assert_eq!(web_inbox["requests"][0]["requester"]["role"], "api");
+    assert!(web_inbox["requests"][0]["body"].is_null());
+    let answer = json!({
+        "action":"answer","broker_id":id,"operation_id":op(),"body":"The exact synthetic shape is approved for this fixture.",
+    });
+    let answered = web.memory_tool("postquay_broker", answer);
+    assert_eq!(answered["request"]["answer"]["author"]["role"], "web");
+    assert!(api.agent(&["broker", "inbox"], "")["requests"][0]["answer"].is_null());
+    let relay = json!({
+        "action":"relay","broker_id":id,"operation_id":op(),"coordinator_revision":inbox["coordinator_revision"],
+        "body":"The web role verified the synthetic response shape.",
+    });
+    deputy.memory_tool("postquay_broker", relay.clone());
+    assert_eq!(
+        deputy.memory_tool("postquay_broker", relay)["replayed"],
+        true
+    );
+    let finished = api.agent(&["broker", "inbox"], "");
+    assert_eq!(finished["requests"][0]["answer_author"]["role"], "web");
+    assert_eq!(finished["requests"][0]["relay"]["author"]["role"], "deputy");
+    assert_eq!(
+        finished["requests"][0]["relay"]["body"],
+        "The web role verified the synthetic response shape."
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM fleet_broker_steps", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+
+    let head = "b".repeat(40);
+    let review = api.agent(&["review", "request", "--stdin"], &json!({
+        "operation_id":op(), "reviewer":"web",
+        "target":{"repository":"synthetic","base":"a".repeat(40),"head":head,"scope":"Check the fixture."},
+    }).to_string());
+    let notice = deputy.agent(&["broker", "inbox"], "")["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["source"]["kind"] == "review")
+        .unwrap()
+        .clone();
+    assert_eq!(notice["source"]["target_revision"], head);
+    assert_eq!(notice["source"]["assigned_reviewer"], "web");
+    assert_eq!(notice["source"]["review_id"], review["review_id"]);
+    let reviewer_inbox = web.agent(&["broker", "inbox"], "");
+    assert!(
+        reviewer_inbox["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["source"]["kind"] != "review")
+    );
+    let forward = json!({
+        "action":"forward","broker_id":notice["broker_id"],"operation_id":op(),"role":"web",
+        "coordinator_revision":inbox["coordinator_revision"],"body":"Read the assigned review reference.",
+    });
+    deputy.memory_tool("postquay_broker", forward);
+    let reviewer_inbox = web.agent(&["broker", "inbox"], "");
+    assert!(
+        reviewer_inbox["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["source"]["review_id"] == review["review_id"])
+    );
+    let visible = web.agent(
+        &[
+            "review",
+            "show",
+            "--id",
+            review["review_id"].as_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(visible["target"]["revision"]["head"], head);
+    let instruction = json!({
+        "operation_id":op(),"destination":{"kind":"broadcast"},
+        "subject":"Synthetic project instruction","body":"Hold the response shape until the review finishes.",
+    });
+    let message_count = || {
+        db.query_row("SELECT count(*) FROM messages", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let before = message_count();
+    let preview = post("instruction-preview", instruction.clone());
+    assert_eq!(preview["audience"], json!(["api", "deputy", "lead", "web"]));
+    assert_eq!(message_count(), before);
+    let confirmation = json!({"request":instruction,"confirmation":preview["confirmation"]});
+    let receipt = post("instruction-confirm", confirmation.clone());
+    assert_eq!(receipt["audience"], preview["audience"]);
+    assert_eq!(message_count(), before + receipt["sent"].as_i64().unwrap());
+    assert_eq!(
+        post("instruction-confirm", confirmation)["message_ids"],
+        receipt["message_ids"]
+    );
+    assert_eq!(message_count(), before + receipt["sent"].as_i64().unwrap());
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM fleet_topic_subscriptions",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0,
+    );
+    eprintln!(
+        "S22 team rehearsal elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+}
+
+#[test]
 fn role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working() {
     if !inside_disposable_keyring(
         "role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working",
@@ -2405,7 +3246,10 @@ fn role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working() 
     assert_eq!(alert["reason"], "coordinator_offline", "{alert}");
     let stale = replacement.run(&["role", "check", "--coordinator-revision", "2", "--json"]);
     assert_eq!(error_code(&stale), "coordinator_superseded");
-    assert!(send("Spoke can still send")["message_id"].is_string());
+    let offline = spoke.memory_tool("postquay_broker", serde_json::json!({
+        "action":"ask", "operation_id":uuid::Uuid::new_v4().to_string(), "body":"Spoke can still send",
+    }));
+    assert!(offline["request"]["broker_id"].is_string());
     text(&spoke.run(&["lock", "acquire", "branch/spoke", "--json"]));
     let locks: Value =
         serde_json::from_str(&text(&spoke.run(&["lock", "list", "--json"]))).unwrap();
@@ -2491,6 +3335,15 @@ fn fleet_wake_routes_topics_and_distinguishes_job_health_and_wait_outcomes() {
             "--yes",
         ]));
     }
+    text(&publisher.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        "release-fleet",
+        "--deputies",
+        "build",
+    ]));
     text(&publisher.run(&[
         "topic",
         "create",
@@ -2625,15 +3478,6 @@ fn fleet_wake_routes_topics_and_distinguishes_job_health_and_wait_outcomes() {
     assert_eq!(approved["data"]["reason"], "approval_decided");
     assert_eq!(approved["data"]["item"]["approval_id"], approval);
 
-    text(&publisher.run(&[
-        "coordinator",
-        "configure",
-        "lead",
-        "--project",
-        "release-fleet",
-        "--deputies",
-        "build",
-    ]));
     server.open_db().execute(
         "UPDATE role_leases SET last_heartbeat_utc = '2020-01-01T00:00:00Z' WHERE role_name = 'lead'", [],
     ).unwrap();
@@ -2812,11 +3656,39 @@ fn pinned_decisions_keep_provenance_and_scope_through_supersession() {
         "codex",
         "--yes",
     ]));
+    let recipient = Computer::new();
+    text(&recipient.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    let account: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    text(&home.run(&["project", "grant", "fixture-decisions", &account]));
+    text(&recipient.run(&[
+        "here",
+        "--project",
+        "fixture-decisions",
+        "--role",
+        "review",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+    text(&home.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        "fixture-decisions",
+    ]));
     let announcement = home.agent(
         &["send", "--stdin"],
         &serde_json::json!({
             "operation_id": uuid::Uuid::new_v4().to_string(),
-            "kind": "status", "subject": "Synthetic policy",
+            "kind": "question", "to": "review", "subject": "Synthetic policy",
             "body": "Use the disposable checklist."
         })
         .to_string(),
@@ -3124,6 +3996,13 @@ fn role_brief_and_handoff_survive_restart_and_harness_rotation() {
     };
     here(&lead, "lead", "codex");
     here(&peer, "build", "codex");
+    text(&lead.run(&[
+        "coordinator",
+        "configure",
+        "build",
+        "--project",
+        "fixture-brief",
+    ]));
     let send = |home: &Computer, to: &str, subject: &str| {
         home.agent(
         &["send", "--stdin"], &serde_json::json!({
@@ -3331,6 +4210,13 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
             "--yes",
         ]));
     }
+    text(&lead.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        "fixture-mcp",
+    ]));
     let id = || uuid::Uuid::new_v4().to_string();
     let question = lead.memory_tool(
         "postquay_send",
@@ -3464,6 +4350,9 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
             .unwrap()
             == 2
     });
+    let task_notices = lead.agent(&["broker", "inbox"], "");
+    assert!(task_notices["requests"].as_array().unwrap().iter()
+        .any(|notice| notice["source"]["kind"] == "task" && notice["source"]["task_id"] == task));
     let unanswered = lead.memory_tool(
         "postquay_send",
         json!({
@@ -3640,6 +4529,14 @@ printf '%s' '{"hook_event_name":"SessionStart","source":"startup","session_id":"
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"].clone()
     };
     assert_eq!(missing(task), missing(&id()));
+    let task_notices = lead.agent(&["broker", "inbox"], "");
+    assert!(
+        task_notices["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|notice| notice["source"]["task_id"] != task)
+    );
 
     assert_eq!(
         lead.memory_tool("postquay_job", json!({"action":"finish","label":"fixture"}))["status"],
@@ -4368,6 +5265,82 @@ fn cockpit_delivery_wakes_the_waiting_role() {
         thread["messages"][0]["body"],
         "Synthetic build checkpoint is open."
     );
+
+    let post = |action: &str, data: Value| {
+        agent
+            .post(&format!("{origin}/web/api/fleet/cockpit-fleet/{action}"))
+            .set("origin", &origin)
+            .set("cookie", &cookies.join("; "))
+            .set("x-postquay-csrf", csrf)
+            .send_json(data)
+            .map_err(Box::new)
+    };
+    let instruction = serde_json::json!({
+        "operation_id":uuid::Uuid::new_v4().to_string(),
+        "destination":{"kind":"roles","names":["build"]},
+        "subject":"Fixture instruction","body":"Keep synthetic changes on hold.",
+    });
+    let count = || {
+        server
+            .open_db()
+            .query_row("SELECT count(*) FROM messages", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let original = count();
+    let preview = || -> Value {
+        post("instruction-preview", instruction.clone())
+            .unwrap()
+            .into_json()
+            .unwrap()
+    };
+    let proof = preview();
+    assert_eq!(proof["project"], "cockpit-fleet");
+    assert_eq!(proof["audience"], serde_json::json!(["build"]));
+    assert_eq!(proof["body"], instruction["body"]);
+    assert_eq!(count(), original);
+    let confirmation = |request: &Value, proof: &Value| serde_json::json!({"request":request,"confirmation":proof["confirmation"]});
+    let mut modified = instruction.clone();
+    modified["body"] = serde_json::json!("The audience did not approve this text.");
+    assert!(post("instruction-confirm", confirmation(&modified, &proof)).is_err());
+    let teammate = Computer::new();
+    text(&teammate.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    let new_account: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    text(&workstation.run(&["project", "grant", "cockpit-fleet", &new_account]));
+    assert!(post("instruction-confirm", confirmation(&instruction, &proof)).is_err());
+    assert_eq!(count(), original);
+    let proof = preview();
+    server
+        .open_db()
+        .execute(
+            "UPDATE role_leases SET lease_epoch = lease_epoch + 1 WHERE role_name = 'build'",
+            [],
+        )
+        .unwrap();
+    assert!(post("instruction-confirm", confirmation(&instruction, &proof)).is_err());
+    assert_eq!(count(), original);
+    let input = confirmation(&instruction, &preview());
+    let receipt: Value = post("instruction-confirm", input.clone())
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(receipt["audience"], serde_json::json!(["build"]));
+    assert_eq!(count(), original + 1);
+    let repeated: Value = post("instruction-confirm", input)
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(repeated["message_ids"], receipt["message_ids"]);
+    assert_eq!(repeated["replayed"], true);
+    assert_eq!(count(), original + 1);
 }
 
 fn wait_for_fixture(mut condition: impl FnMut() -> bool) {

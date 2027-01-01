@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
+import { ProjectInstruction } from '@/components/project-instruction'
+import { CoordinatorChat } from '@/components/coordinator-chat'
 import { Copy } from '@/components/copy'
 import { Link } from '@/components/link'
 import { Page } from '@/components/layout'
@@ -22,6 +24,7 @@ type Role = {
 }
 type View = {
   project: string
+  observed_at?: string
   can_manage: boolean
   can_send: boolean
   coordinator: { role: string; status: string; coordinator_revision: number; offline_since: string | null } | null
@@ -58,6 +61,7 @@ function FleetProject({ project, me }: { project: string; me: Me }) {
   const path = `/fleet/${encodeURIComponent(project)}`
   const { data, error, reload } = useData<View>(path)
   const promotion = useAction()
+  const [chatOpen, setChatOpen] = useState<boolean | null>(null)
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') void reload()
@@ -91,6 +95,30 @@ function FleetProject({ project, me }: { project: string; me: Me }) {
           </>
         ) : <p>No coordinator configured.</p>}
       </section>
+      {me.can_change && data.can_send ? (
+        <div className="grid min-w-0 gap-3">
+          <Button className="justify-self-start" aria-expanded={!!chatOpen}
+            aria-controls={chatOpen ? 'coordinator-chat' : undefined}
+            onClick={() => setChatOpen(!chatOpen)}>
+            {chatOpen ? 'Hide coordinator chat' : 'Chat with coordinator'}
+          </Button>
+          {chatOpen !== null ? (
+            <div hidden={!chatOpen}>
+              <CoordinatorChat path={path} project={project} coordinator={coordinator} open={chatOpen} />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      <details className="min-w-0 rounded-control border border-edge p-4">
+        <summary className="cursor-pointer font-semibold">Project status</summary>
+        {data.observed_at ? <p className="mt-2">Observed <time dateTime={data.observed_at}>
+          {new Date(data.observed_at).toLocaleString()}
+        </time> from fleet records.</p> : null}
+        <p>{data.roles.length} registered roles · {data.locks.length} recorded locks{canManage ? ` · ${data.approvals.length} pending approvals` : null}</p>
+        {data.roles.filter(role => role.job).map(role => (
+          <p className="[overflow-wrap:anywhere]" key={role.role}>{stripBidi(role.role)} · {stripBidi(role.job?.label ?? '')}</p>
+        ))}
+      </details>
       <section aria-label="Roles" className="grid gap-3">
         <h2 className="font-semibold">Roles</h2>
         <div className="grid min-w-0 gap-3 sm:grid-cols-2 2xl:grid-cols-3">
@@ -98,7 +126,7 @@ function FleetProject({ project, me }: { project: string; me: Me }) {
         </div>
         {data.roles.length === 0 ? <p>No roles registered.</p> : null}
       </section>
-      {me.can_change && data.can_send ? <DirectSend path={path} roles={data.roles} topics={data.topics} /> : null}
+      {me.can_change && data.can_send ? <ProjectInstruction path={path} roles={data.roles} /> : null}
       <section aria-label="Approvals" className="grid gap-3">
         <h2 className="font-semibold">Approvals</h2>
         {data.approvals.length ? <ul className="grid gap-2">
@@ -147,55 +175,6 @@ function RoleCard({ role }: { role: Role }) {
       </dl>
       {role.resume_command ? <Copy value={stripBidi(role.resume_command)} label={`Copy resume command for ${stripBidi(role.role)}`} /> : null}
     </article>
-  )
-}
-
-function DirectSend({ path, roles, topics }: { path: string; roles: Role[]; topics: string[] }) {
-  const [destination, setDestination] = useState('')
-  const [subject, setSubject] = useState('')
-  const [body, setBody] = useState('')
-  const [sent, setSent] = useState<number>()
-  const retry = useRef<{ payload: string; id: string } | undefined>(undefined)
-  const { busy, error, run } = useAction()
-  return (
-    <section aria-label="Direct send" className="grid gap-3 rounded-control border border-edge bg-white p-4">
-      <h2 className="font-semibold">Direct send</h2>
-      <form className="grid min-w-0 max-w-xl gap-3" onSubmit={(event) => {
-        event.preventDefault()
-        setSent(undefined)
-        void run(async () => {
-          if (hasGuardedContent(subject) || hasGuardedContent(body)) {
-            throw new Error('The message contains content refused by the pre-send policy.')
-          }
-          const [kind, name] = destination.split(':', 2)
-          const message = { destination: name ? { kind, name } : { kind }, subject, body }
-          const payload = JSON.stringify(message)
-          if (retry.current?.payload !== payload) retry.current = { payload, id: crypto.randomUUID() }
-          const answer = await api<{ sent: number }>('POST', `${path}/send`, { ...message, operation_id: retry.current.id })
-          retry.current = undefined
-          setSent(answer.sent)
-          setBody('')
-        })
-      }}>
-        <label className="grid gap-2">Destination
-          <select required value={destination} onChange={(event) => setDestination(event.target.value)}
-            className="rounded-control border border-edge bg-white p-2">
-            <option value="">Choose a destination</option>
-            {roles.map((role) => <option key={role.role} value={`role:${role.role}`}>{stripBidi(role.role)}</option>)}
-            {topics.map((topic) => <option key={topic} value={`topic:${topic}`}>#{stripBidi(topic)}</option>)}
-            <option value="broadcast">All roles</option>
-          </select>
-        </label>
-        <Field label="Subject" maxLength={512} value={subject} onChange={(event) => setSubject(event.target.value)} />
-        <label className="grid gap-2">Message
-          <textarea required rows={4} maxLength={65536}
-            className="rounded-control border border-edge p-2" value={body} onChange={(event) => setBody(event.target.value)} />
-        </label>
-        <Problem>{error}</Problem>
-        {sent !== undefined ? <p role="status">Sent to {sent} {sent === 1 ? 'mailbox' : 'mailboxes'}.</p> : null}
-        <Button className="justify-self-start" disabled={busy} type="submit">Send</Button>
-      </form>
-    </section>
   )
 }
 

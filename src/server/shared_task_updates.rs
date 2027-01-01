@@ -249,6 +249,22 @@ pub fn append(
         params![channel.channel_id, task, operation, context.account_id, context.device_id, actor.agent_id,
                 digest, order, channel.head_seq, request.generation, at, outcome, is_brief.then_some(revision)],
     ).map_err(db_error)?;
+    if outcome == "committed" && (is_brief || record.kind == "blocker") {
+        super::project_broker::enqueue_notice(
+            &tx,
+            context,
+            super::project_broker::Notice {
+                channel: &channel.channel_id,
+                original_agent: &actor.agent_id,
+                reviewer: None,
+                id: &operation,
+                body: "An agent updated a shared task in the project.",
+                source: json!({"kind":"task","task_id":task,"event_order":order,"original_agent_id":actor.agent_id}),
+                visibility: channel.head_seq,
+            },
+            now,
+        )?;
+    }
     tx.commit().map_err(db_error)?;
     Ok(receipt(
         &task,

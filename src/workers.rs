@@ -2080,7 +2080,12 @@ fn run_job(
             }
         }
         WorkerRequest::Fleet(mut body) => match (|| {
-            if body["operation"]["kind"] == "brief" && !body["operation"]["focus"].is_null() {
+            let operation = &body["operation"];
+            if matches!(
+                operation["kind"].as_str(),
+                Some("coordinator_conversation" | "project_broker")
+            ) || (operation["kind"] == "brief" && !operation["focus"].is_null())
+            {
                 let channel = body_string(&body["operation"], "channel_id")?;
                 let agent = body_string(&body["operation"], "agent_id")?;
                 with_session_retry(

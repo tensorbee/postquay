@@ -424,7 +424,9 @@ fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
             harness: None,
         }));
     }
-    println!("In a project folder, run: postquay here");
+    println!("Next, open the checkout on this workstation and run postquay here.");
+    println!("For a fleet role, use postquay here --project PROJECT --role ROLE --harness NAME.");
+    println!("This binds the checkout and installs its skill and MCP configuration.");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1064,6 +1066,9 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
     } else {
         println!("Start your agent with: {launch}");
     }
+    println!(
+        "If the agent misses a message, check this folder with postquay run postquay agent inbox --json."
+    );
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1128,6 +1133,127 @@ pub(super) fn on_path(program: &str) -> bool {
             folder.join(program).is_file() || folder.join(format!("{program}.exe")).is_file()
         })
     })
+}
+
+pub(super) fn setup_checks(requested: Option<&str>) -> Vec<crate::doctor::Check> {
+    use crate::doctor::Check;
+
+    let root = std::env::current_dir().ok();
+    let found = root
+        .as_ref()
+        .and_then(|root| service::folder_binding(&root.to_string_lossy()).ok());
+    let binding = found
+        .as_ref()
+        .filter(|value| value["ok"] == true)
+        .and_then(|value| read_binding(&value["data"]));
+    let workspace = match binding.as_ref() {
+        Some(binding) if binding.left || binding.stopped || binding.archived => Check::warn(
+            "workspace_binding",
+            "inactive_binding",
+            "The workspace is bound but inactive. In this checkout, run postquay here.",
+        ),
+        Some(_) => Check::ok("workspace_binding", "The current workspace is bound."),
+        None => Check::warn(
+            "workspace_binding",
+            "no_active_binding",
+            "In the checkout, run postquay here --local for one computer, or postquay here --project PROJECT --role ROLE for a team.",
+        ),
+    };
+    let profiles = service::profile_list(false)
+        .ok()
+        .filter(|value| value["ok"] == true);
+    let connection = match (binding.as_ref(), &profiles) {
+        (Some(binding), _) if binding.profile.is_none() => Check::ok(
+            "server_connection",
+            "This local workspace needs no server account.",
+        ),
+        (_, Some(profiles)) => {
+            let matching = profiles["data"]["profiles"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|profile| {
+                    binding
+                        .as_ref()
+                        .and_then(|b| b.profile.as_deref())
+                        .is_none_or(|name| profile["name"].as_str() == Some(name))
+                })
+                .collect::<Vec<_>>();
+            if matching
+                .iter()
+                .any(|profile| profile["observed_state"] == "connected")
+            {
+                Check::ok(
+                    "server_connection",
+                    "The local service sees a connected team profile.",
+                )
+            } else if matching.is_empty() {
+                Check::warn(
+                    "server_connection",
+                    "no_team_profile",
+                    "For team setup, run postquay connect with your one-use join link on this workstation.",
+                )
+            } else {
+                Check::warn(
+                    "server_connection",
+                    "team_connection_unavailable",
+                    "The saved team connection is unavailable. Check the server address and reachability, then run postquay doctor --setup again.",
+                )
+            }
+        }
+        _ => Check::warn(
+            "server_connection",
+            "service_unavailable",
+            "Start the local service from this checkout with postquay here, then check again.",
+        ),
+    };
+    let host_root = binding
+        .as_ref()
+        .map(|binding| &binding.folder)
+        .or(root.as_ref());
+    let host =
+        host_root.and_then(|root| workspace_setup::select(root, requested.unwrap_or("auto")).ok());
+    let harness = match (host_root, host) {
+        (_, None) => Check::warn(
+            "harness_delivery",
+            "choose_harness",
+            "Choose an installed harness with postquay doctor --setup --harness NAME.",
+        ),
+        (_, Some(host)) if !on_path(host.program) => Check::warn(
+            "harness_delivery",
+            "harness_not_installed",
+            format!(
+                "The {} launcher is missing. Install it on this workstation or choose another harness.",
+                host.name
+            ),
+        ),
+        (Some(root), Some(host)) if workspace_setup::configured(root, host) => Check::ok(
+            "harness_delivery",
+            format!(
+                "{} is configured for local MCP. Start it here with {}. Automatic wake is unverified.",
+                host.name,
+                host.launch()
+            ),
+        ),
+        _ => Check::warn(
+            "harness_delivery",
+            "harness_not_configured",
+            "In the checkout, rerun your postquay here command with --harness NAME to write its MCP configuration.",
+        ),
+    };
+    let inbox = if workspace.status == crate::doctor::CheckStatus::Ok {
+        Check::ok(
+            "manual_inbox",
+            "From this checkout, run postquay run postquay agent inbox --json.",
+        )
+    } else {
+        Check::warn(
+            "manual_inbox",
+            "binding_required",
+            "Set up the checkout before opening its manual inbox.",
+        )
+    };
+    vec![workspace, connection, harness, inbox]
 }
 
 /// `postquay run PROGRAM`: start it as the agent this folder belongs to.

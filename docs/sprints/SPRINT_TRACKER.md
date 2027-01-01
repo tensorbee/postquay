@@ -108,3 +108,9 @@ Generated from done stories and completion records.
 | F-102 | Explain and preview the selected briefing | S21 | M | not measured | 2027-01-01 |
 | F-103 | Opt-in briefing on supported harness startup | S21 | M | not measured | 2027-01-01 |
 | F-104 | Resume quality and recovery pilot | S21 | M | not measured | 2027-01-01 |
+| F-105 | Guided first message and setup diagnostics | S22 | M | not measured | 2027-01-01 |
+| F-106 | Durable coordinator conversation and handover | S22 | L | not measured | 2027-01-01 |
+| F-107 | Chat with coordinator and request project status | S22 | M | not measured | 2027-01-01 |
+| F-108 | Preview and send project instructions | S22 | M | not measured | 2027-01-01 |
+| F-110 | Route fleet agent communication through the coordinator | S22 | L | not measured | 2027-01-01 |
+| F-109 | First-run and coordinator conversation pilot | S22 | M | not measured | 2027-01-01 |

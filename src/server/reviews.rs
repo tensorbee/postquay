@@ -153,6 +153,28 @@ pub fn request(
         .as_str()
         .ok_or(AuthError::Internal)?
         .to_owned();
+    if let Some(broker_id) = super::project_broker::enqueue_notice(
+        &tx,
+        context,
+        super::project_broker::Notice {
+            channel: &channel.channel_id,
+            original_agent: &member.agent_id,
+            reviewer: Some(&reviewer),
+            id: &id,
+            body: "Review requested. Forward the review reference to its assigned reviewer.",
+            source: json!({
+                "kind":"review","review_id":id,"pass":1,"original_agent_id":member.agent_id,
+                "assigned_reviewer_id":reviewer,"assigned_reviewer":input.review.reviewer,
+                "target_revision":input.review.target.head,
+            }),
+            visibility: channel.head_seq,
+        },
+        now,
+    )? {
+        review::record_notice(&tx, &actor, &mut receipt, &broker_id).map_err(error)?;
+        tx.commit().map_err(store)?;
+        return Ok(receipt);
+    }
     let publish = messages::PublishInput {
         channel_id: channel.channel_id.clone(),
         message_id: id.clone(),
@@ -318,7 +340,7 @@ pub fn mutate(
     let mut receipt =
         review::mutations::mutate(&tx, &actor, &input.mutation, &observation).map_err(error)?;
     let mut notice_result = None;
-    if matches!(input.mutation.action, Action::Rerequest { .. }) {
+    if let Action::Rerequest { target, .. } = &input.mutation.action {
         let mut parent = view["thread_id"].as_str();
         if let Some(thread) = parent
             && crate::server::work::holder(&tx, &channel.channel_id, thread)?
@@ -328,6 +350,28 @@ pub fn mutate(
         }
         let notice = receipt["notice_id"].as_str().ok_or(AuthError::Internal)?;
         let pass = receipt["pass"].as_i64().ok_or(AuthError::Internal)?;
+        if let Some(broker_id) = super::project_broker::enqueue_notice(
+            &tx,
+            context,
+            super::project_broker::Notice {
+                channel: &channel.channel_id,
+                original_agent: &member.agent_id,
+                reviewer: view["reviewer_id"].as_str(),
+                id: notice,
+                body: "Re-review requested. Forward the review reference to its assigned reviewer.",
+                source: json!({
+                    "kind":"review","review_id":id.to_string(),"pass":pass,"original_agent_id":member.agent_id,
+                    "assigned_reviewer_id":view["reviewer_id"],"assigned_reviewer":recipient,
+                    "target_revision":target.head,
+                }),
+                visibility: channel.head_seq,
+            },
+            now,
+        )? {
+            review::record_notice(&tx, &actor, &mut receipt, &broker_id).map_err(error)?;
+            tx.commit().map_err(store)?;
+            return Ok(receipt);
+        }
         let mut publish = messages::PublishInput {
             channel_id: channel.channel_id.clone(),
             message_id: notice.to_owned(),

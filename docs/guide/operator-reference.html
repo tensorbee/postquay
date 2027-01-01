@@ -497,6 +497,13 @@ postquay wake status --channel NAME --json</pre>
 <p>Update and rollback affect the installation on this computer. Keep the local daemon and device controls in the CLI. If a local retention preview goes stale, run it again and compare the new counts.</p>
 </section>
 
+<section id="coordinator-chat">
+<h2>Chat with the project coordinator</h2>
+<p>On the operator's workstation, open the Web App and choose the project under <strong>Fleet</strong>. Open <strong>Chat with coordinator</strong> to ask a question or send an instruction to this project's coordinator. <strong>Ask for status</strong> submits a request. The separate <strong>Project status</strong> view shows timestamped fleet records.</p>
+<p><strong>Saved</strong> means the server stored the request. The coordinator can handle it after returning or after a promotion. An acknowledgement identifies the role that took it up. A reply shows the author who answered. If the server cannot confirm a send, use <strong>Retry request</strong> to reuse the same request identity.</p>
+<p>Use <strong>Send project instruction</strong> to distribute a message yourself. Choose specific roles or the whole project and enter the final text. <strong>Preview instruction</strong> shows the resolved audience and sends nothing. Use <strong>Confirm and send</strong> only when those roles and the text are correct. If the audience changes or the preview expires, create a fresh preview. Open <strong>Delivery receipt</strong> to see which mailboxes were addressed.</p>
+</section>
+
 <section id="fleet-pilot">
 <h2>Rehearse a multi-repo fleet</h2>
 <p>The <a href="multi-repo-fleet-playbook.html">five-repository fleet playbook</a> includes installation, role prompts and operational drills.</p>
@@ -1080,7 +1087,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
 
 <p>Linux x86-64 and Apple Silicon macOS (2026-12-31) are passed by local tests. Linux arm64, Intel macOS, <code>macos-native</code> CI, reboot login and remote HTTPS server tests remain pending. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
 
-<p>Check the current versions against the migration gate (server schema 50 and local journal 34). The release candidate records the support matrix and verification checklist. The release decision records the conditions for shipping. <a href="../release/RELEASE_CANDIDATE.md">Release candidate</a> · <a href="../release/RELEASE_DECISION.md">Release decision</a></p>
+<p>Check the current versions against the migration gate (server schema 52 and local journal 34). The release candidate records the support matrix and verification checklist. The release decision records the conditions for shipping. <a href="../release/RELEASE_CANDIDATE.md">Release candidate</a> · <a href="../release/RELEASE_DECISION.md">Release decision</a></p>
 </section>
 
 <section id="revision-reviews">

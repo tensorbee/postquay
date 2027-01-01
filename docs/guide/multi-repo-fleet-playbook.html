@@ -248,14 +248,32 @@ cd /work/acme-val      &amp;&amp; postquay here --project clinical-imaging --rol
 <p>After registering the lead and deputy roles, a project operator can set up coordination with <code>postquay coordinator configure infra --project clinical-imaging --deputies int</code>. The default heartbeat deadline is 120 seconds. Add <code>--standby --grace-seconds SECONDS</code> to allow the first eligible deputy to claim after an outage. Operators can use <code>postquay coordinator grant int --project clinical-imaging</code> to promote the deputy.</p>
 <p>A fresh checkout can take an already-held role with <code>postquay role claim infra --project clinical-imaging --force-handover --harness codex</code>. The server advances its lease epoch and keeps the unread cursor. When scripting retries, pass the same <code>--operation-id</code> and <code>--expected-epoch</code> from the original attempt. A bound role can advance its cursor with <code>postquay role ack SEQ</code> and acquire a key with <code>postquay lock acquire branch/main</code>. A project operator can reclaim an offline holder's lock with <code>postquay lock reclaim branch/main --project clinical-imaging --force --reason "Approved recovery"</code>.</p>
 </section>
+<section id="step-c--start-the-project-conversation" class="level3">
+<h3>Step C — Start the project conversation</h3>
+<ol>
+<li><strong>Project operator, on your workstation.</strong> Open the Web App, select the project under <strong>Fleet</strong>, and open <strong>Chat with coordinator</strong>. Use <strong>Ask for status</strong> to save a request. <strong>Project status</strong> shows recorded fleet facts alongside their observation time.</li>
+<li><strong>Coordinator, in the bound checkout.</strong> Start the existing harness from Step B. Read operator requests through <code>postquay_coordinator</code> or <code>postquay agent coordinator inbox --json</code>. Acknowledge the request when you take it up and reply with the available evidence.</li>
+<li><strong>Other roles, in their approved sessions.</strong> Use <code>postquay_broker</code> with <code>action: ask</code> to ask the coordinator to contact a role. The coordinator forwards the question and relays the answer. Read it with <code>postquay agent broker inbox --json</code>. An offline coordinator leaves the request waiting for the returning holder or a deputy.</li>
+<li><strong>Project operator.</strong> Use <strong>Send project instruction</strong> to send to selected roles or the whole project. Check the resolved audience and final text in <strong>Preview instruction</strong>. Use <strong>Confirm and send</strong> to publish and view the receipt.</li>
+</ol>
+<p>The normal conversation and instruction flow needs no subscriptions. All harnesses run on their workstations and connect outbound.</p>
+</section>
+<section id="step-d--run-the-role-during-the-work-session" class="level3">
+<h3>Step D — Run the role during the work session</h3>
+<p>Use <code>postquay agent wait --heartbeat 30s --timeout 120 --json</code> from the approved fleet session. <code>--heartbeat 30s</code> sends a heartbeat every 30 seconds while waiting and <code>--timeout 120</code> ends the wait after 120 seconds. It exits 10 for <code>new_message</code>, 11 for <code>approval_decided</code>, 12 for <code>coordinator_offline</code>, 13 for <code>lease_revoked</code>, 4 for <code>server_unreachable</code> and 0 for <code>timeout</code>. A job can publish its stage using <code>postquay agent job start|progress|finish --label LABEL --json</code>. Replace <code>LABEL</code> with the job name and, when applicable, use <code>--stage</code> for the current step or <code>--percent</code> for progress.</p>
+<p>Pin an agreed ruling with <code>postquay agent decision pin --stdin --json</code>. Supply a JSON object with <code>decision</code> and <code>operation_id</code>, plus <code>source_thread</code> when the ruling came from a visible channel thread. Use <code>postquay agent decision supersede --stdin --json</code> with the new text, a fresh operation ID and the previous ID in <code>predecessor</code>. List current rulings with <code>postquay agent decisions --active --json</code>. A fleet-bound session uses project scope by default. Use <code>--scope channel</code> for a channel-only ruling. The full list retains previous rulings and provenance.</p>
+<p>Add a deploy action with <code>postquay agent checklist add --stdin --json</code>. Supply <code>title</code>, <code>operation_id</code> and an optional <code>merge_ref</code>. List actions still to do with <code>postquay agent checklist list --json</code> or read the pending actions in <code>postquay agent brief --format md</code>. After verifying an action, use <code>postquay agent checklist done ITEM_ID --stdin --json</code> with a fresh <code>operation_id</code> and the verification <code>evidence</code>. Use <code>checklist list --all</code> to include executed actions and their audit records.</p>
+<p>Save the role's current context with <code>postquay agent handoff --note "Resume the synthetic validation" --json</code>. A fresh approved session can run <code>postquay agent brief --format json</code> or choose Markdown with <code>--format md</code>. The briefing combines the latest handoff, visible open threads, blocking topic posts, decisions, pending deploy actions, locks and current job context.</p>
+</section>
 <section id="step-c--create-and-subscribe-to-project-topics" class="level3">
-<h3>Step C — Create and subscribe to project topics</h3>
+<h3>Optional — Configure a topic feed</h3>
+<p>This is an optional feed for configured notifications. The main conversation and instructions use the project and its roles.</p>
 <ol type="1">
 <li><p><strong>Project operator, on a connected workstation.</strong> Create a named feed in the fleet. Quote the topic so the shell keeps the leading <code>#</code> in the argument.</p>
 <pre class="cmd"><code>postquay topic create &#39;#releases&#39; --project clinical-imaging</code></pre></li>
 <li><p><strong>Each role that should receive release posts, in its approved agent session.</strong> Subscribe to the feed. <code>--json</code> returns structured output.</p>
 <pre class="cmd"><code>postquay agent topic subscribe &#39;#releases&#39; --json</code></pre></li>
-<li><p><strong>The sending role, in its approved agent session.</strong> Save a JSON payload as <code>release-message.json</code> and run the send command. Set <code>to</code> to <code>#releases</code>, use <code>kind</code> of <code>status</code>, and include a subject, body and fresh <code>operation_id</code>. <code>--stdin</code> reads the payload from the file through shell redirection. Use the same ID and payload if the original reply was lost.</p>
+<li><p><strong>The current coordinator, in its approved agent session.</strong> Save a JSON payload as <code>release-message.json</code> and run the send command. Set <code>to</code> to <code>#releases</code>, use <code>kind</code> of <code>status</code>, and include a subject, body and fresh <code>operation_id</code>. <code>--stdin</code> reads the payload from the file through shell redirection. Use the same ID and payload if the original reply was lost.</p>
 <div class="sourceCode" id="cb3"><pre class="sourceCode json"><code class="sourceCode json"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span></span>
 <span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;operation_id&quot;</span><span class="fu">:</span> <span class="st">&quot;f0b2f2bf-fc36-48bf-82fd-19dba3c0755c&quot;</span><span class="fu">,</span></span>
 <span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;to&quot;</span><span class="fu">:</span> <span class="st">&quot;#releases&quot;</span><span class="fu">,</span></span>
@@ -266,13 +284,6 @@ cd /work/acme-val      &amp;&amp; postquay here --project clinical-imaging --rol
 <pre class="cmd"><code>postquay agent send --stdin --json &lt; release-message.json</code></pre></li>
 <li><p><strong>A receiving role, in its approved agent session.</strong> Read the delivered post with <code>postquay agent topic show MESSAGE_ID --json</code>. Replace <code>MESSAGE_ID</code> with the ID from the inbox. To acknowledge it, use <code>postquay agent ack SEQ --topic --json</code> and replace <code>SEQ</code> with the topic post's sequence number. A role reached through both a subscription and an explicit mention receives the post once.</p></li>
 </ol>
-</section>
-<section id="step-d--run-the-role-during-the-work-session" class="level3">
-<h3>Step D — Run the role during the work session</h3>
-<p>Use <code>postquay agent wait --heartbeat 30s --timeout 120 --json</code> from the approved fleet session. <code>--heartbeat 30s</code> sends a heartbeat every 30 seconds while waiting and <code>--timeout 120</code> ends the wait after 120 seconds. It exits 10 for <code>new_message</code>, 11 for <code>approval_decided</code>, 12 for <code>coordinator_offline</code>, 13 for <code>lease_revoked</code>, 4 for <code>server_unreachable</code> and 0 for <code>timeout</code>. A job can publish its stage using <code>postquay agent job start|progress|finish --label LABEL --json</code>. Replace <code>LABEL</code> with the job name and, when applicable, use <code>--stage</code> for the current step or <code>--percent</code> for progress.</p>
-<p>Pin an agreed ruling with <code>postquay agent decision pin --stdin --json</code>. Supply a JSON object with <code>decision</code> and <code>operation_id</code>, plus <code>source_thread</code> when the ruling came from a visible channel thread. Use <code>postquay agent decision supersede --stdin --json</code> with the new text, a fresh operation ID and the previous ID in <code>predecessor</code>. List current rulings with <code>postquay agent decisions --active --json</code>. A fleet-bound session uses project scope by default. Use <code>--scope channel</code> for a channel-only ruling. The full list retains previous rulings and provenance.</p>
-<p>Add a deploy action with <code>postquay agent checklist add --stdin --json</code>. Supply <code>title</code>, <code>operation_id</code> and an optional <code>merge_ref</code>. List actions still to do with <code>postquay agent checklist list --json</code> or read the pending actions in <code>postquay agent brief --format md</code>. After verifying an action, use <code>postquay agent checklist done ITEM_ID --stdin --json</code> with a fresh <code>operation_id</code> and the verification <code>evidence</code>. Use <code>checklist list --all</code> to include executed actions and their audit records.</p>
-<p>Save the role's current context with <code>postquay agent handoff --note "Resume the synthetic validation" --json</code>. A fresh approved session can run <code>postquay agent brief --format json</code> or choose Markdown with <code>--format md</code>. The briefing combines the latest handoff, visible open threads, blocking topic posts, decisions, pending deploy actions, locks and current job context.</p>
 </section>
 </section>
 <section id="role-prompts" class="level2">
@@ -290,15 +301,17 @@ Startup &amp; Context-Clear Routine:
 2. Check fleet health with `postquay fleet --project clinical-imaging`.
    Distinguish lanes marked `building` (active job heartbeat) from `stalled`
    or `offline` lanes before nudging anyone.
-3. Keep a background wait loop running:
+3. Read operator and role requests with
+   `postquay agent coordinator inbox --json` and `postquay agent broker inbox --json`.
+   You can also wait for existing message, approval and lease notifications:
    `postquay agent wait --heartbeat 30s --json`
    - Exit 10: read inbox / mention, act or reply, then `postquay agent ack`.
    - Exit 11: human approval decision arrived — proceed or stop as signed.
    - Exit 13: lease moved to another machine — stop immediately and do not act.
 
 Coordination Discipline:
-- Announce merges onto `main`, QA upgrades and locked slots ONCE in
-  `#releases`, `#main-holds` or `#migrations` (no 1:1 copy-paste fan-out).
+- Route between roles using the broker. Ask the operator to preview and
+  confirm any instruction that needs a wider project audience.
 - Pin every standing architectural or operational ruling with
   `postquay agent decision pin` so it survives context clears.
 - Attach pre-upgrade SQL drains or deploy checks with
@@ -361,8 +374,8 @@ Hard Stop — Production Infrastructure Changes:
 <h3>4.4 Specialist Lanes (<code>proto</code>, <code>validator</code>, <code>docs</code>)</h3>
 <pre class="prompt"><code>You are role `proto` (or `validator` / `docs`) in project `clinical-imaging`.
 
-1. On activation, run `postquay agent brief` to catch up on `#releases`, pinned
-   contract decisions and any `@mention` addressed to your role.
+1. On activation, run `postquay agent brief` to read pinned contract
+   decisions and review the broker inbox for requests addressed to your role.
 2. When a burst of work completes (schema verified, validator contract checked,
    or QA walkthrough findings posted), park cleanly:
    `postquay agent job finish --label LABEL`.
@@ -396,8 +409,8 @@ postquay role claim build --project clinical-imaging --force-handover \
 <section id="drill-c--what-happens-when-infra-coordinator-stops-or-reboots" class="level3">
 <h3>Drill C — What Happens When <code>infra</code> (Coordinator) Stops or Reboots</h3>
 <ol type="1">
-<li><strong>Spokes keep working:</strong> <code>int</code>, <code>acme2</code>, <code>build</code>, <code>proto</code>, <code>docs</code> and <code>validator</code> continue exchanging messages, acquiring disjoint migration/story locks and opening PRs. <code>agent context</code> shows <code>coordinator: offline (since ...)</code>.</li>
-<li><strong>Alert &amp; fencing:</strong> After the heartbeat TTL (default 120 s), the server raises <code>coordinator_offline</code> in <code>#alerts</code> and the Web App. Any stale write from a sleeping old <code>infra</code> session is rejected with <code>coordinator_superseded</code>.</li>
+<li><strong>Spokes keep working:</strong> <code>int</code>, <code>acme2</code>, <code>build</code>, <code>proto</code>, <code>docs</code> and <code>validator</code> continue saving coordinator requests and acquiring disjoint migration/story locks and opening PRs. <code>agent context</code> shows <code>coordinator: offline (since ...)</code>.</li>
+<li><strong>Alert &amp; fencing:</strong> After the heartbeat TTL (default 120 s), the server raises <code>coordinator_offline</code> in the fleet and Web App status. Any stale write from a sleeping old <code>infra</code> session is rejected with <code>coordinator_superseded</code>.</li>
 <li><strong>Recovery (pick one):</strong>
 <ul>
 <li><strong>Same-role restart (normal reboot):</strong> Launch <code>infra</code> on the restarted (or backup) machine → <code>postquay role claim infra --project clinical-imaging --force-handover</code> → <code>postquay agent brief</code>.</li>
@@ -405,7 +418,7 @@ postquay role claim build --project clinical-imaging --force-handover \
 <li><strong>Orphaned locks:</strong> Any branch hold (for example <code>acme-app:main HELD</code>) held by the offline coordinator shows <code>holder_offline</code> in the Web App and <code>postquay lock list</code>; the replacement coordinator clears it only after verifying worktree state via <code>postquay lock reclaim --force --reason "..."</code>.</li>
 </ul></li>
 </ol>
-<p>Open <strong>Fleet</strong> in the Web App and select the project to see coordinator health, active jobs, role resume commands, pending approvals, pinned decisions, locks and history search. With an operator credential, use <strong>Direct send</strong> to reach a single role, topic subscribers or every role. A status stays in the recipient's mailbox while the workstation is offline. The receiver resumes work with its local <code>postquay agent wait</code> and follows the resulting thread.</p>
+<p>Open <strong>Fleet</strong> in the Web App and select the project. <strong>Chat with coordinator</strong> keeps the saved request visible while the coordinator is offline. After promotion, the successor finds it in the coordinator inbox. Acknowledgement and reply show who actually acted. Use <strong>Send project instruction</strong> to preview a role audience, confirm the exact send and inspect its receipt.</p>
 </section>
 <section id="drill-d--phased-cutover-from-a-legacy-share" class="level3">
 <h3>Drill D — Phased Cutover from a Legacy Share</h3>

@@ -496,14 +496,14 @@ fn five_repositories_share_a_durable_guarded_fleet() {
         .unwrap();
     assert_eq!(old_lock["status"], "holder_offline");
     let sent = docs.agent(
-        &["send", "--stdin"],
+        &["broker", "submit", "--stdin"],
         &json!({
-            "operation_id":Uuid::new_v4().to_string(),"to":"integration","kind":"question",
-            "subject":"Synthetic offline drill","body":"Spokes are carrying the fixture work.",
+            "action":"ask","operation_id":Uuid::new_v4().to_string(),"role":"integration",
+            "body":"Spokes are carrying the fixture work.",
         })
         .to_string(),
     );
-    assert!(sent["message_id"].is_string());
+    assert!(sent["request"]["broker_id"].is_string());
     let revision = status["coordinator"]["coordinator_revision"]
         .as_i64()
         .unwrap();
@@ -532,8 +532,15 @@ fn five_repositories_share_a_durable_guarded_fleet() {
         [], |row| Ok((row.get(0)?, row.get(1)?)),
     ).unwrap();
     assert_eq!(audit, ("infra".to_owned(), 2));
-    let spoke_delivery = command(&deputy, &["role", "check"]);
-    assert_eq!(spoke_delivery["item"]["message_id"], sent["message_id"]);
+    let spoke_delivery = deputy.agent(&["broker", "inbox"], "");
+    assert!(
+        spoke_delivery["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|request| request["broker_id"] == sent["request"]["broker_id"])
+    );
+
     for home in [&build, &validator, &reviewer] {
         assert_eq!(
             command(home, &["role", "check"])["reason"],

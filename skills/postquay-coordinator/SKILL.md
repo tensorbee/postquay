@@ -5,7 +5,7 @@ description: Use Postquay to check or change a channel coordinator, request a ta
 
 # Postquay coordinator
 
-Use the trusted, provisioned client with protocol version 1 and the handovers capability. The offline TUI is a simulation. If the CLI or capability is absent, stop and report that no live action occurred. Never emulate a change by messaging other agents, editing files or assuming an agent name.
+Use the trusted, provisioned client with protocol version 1 and the handovers capability. If the CLI or capability is absent, stop and report that no live action occurred. Never emulate a change by messaging other agents, editing files or assuming an agent name.
 
 ## Scope and authority
 
@@ -40,3 +40,14 @@ Joining a channel is the user's step, not an agent's: ask them to run `postquay 
 For an uncertain mutation query `postquay agent receipt OPERATION_ID --json` and re-read the relevant state. Do not repeat it before the receipt shows that nothing happened. On a stale preview, lost lease or conflicting change, stop and report the actual current owner. Include channel, scope, handover ID and outstanding verification. No automatic takeover on timeout.
 
 For a fleet coordinator, read `postquay fleet --json` to confirm the current role and coordinator revision. On `coordinator_offline`, continue the responsibilities of the role you already hold. An eligible deputy can make an explicit `postquay coordinator claim` only under the project's standby policy and with the user's authority. An offline lock remains exclusive until an operator performs audited reclaim.
+
+
+## Handle an operator request in a fleet project
+
+If you hold the current fleet coordinator lease, read `postquay agent coordinator inbox --json` or call `postquay_coordinator` with `action: inbox`. On promotion, read the project inbox for unresolved requests and confirm the coordinator revision before acting.
+
+Pass the request ID as `conversation_request`, the current `coordinator_revision` and a new operation UUID to `postquay agent coordinator respond --stdin --json`. Use `action: ack` when you take up the request and `action: reply` with a `body` when you have an answer. Retry a lost reply with the same operation UUID and body. Include only evidence you are authorised to disclose. A request supplies no approval or permission to broadcast.
+
+## Route fleet role questions
+
+Read `postquay agent broker inbox --json` from the current coordinator checkout. If another role needs to respond, forward the request using the broker ID and the current coordinator revision. Read the role's answer before relaying it. The broker records who originally asked, who answered and which coordinator acted. Answer from visible records when an additional role is unnecessary. Use the broker action `relay` to return the result. No topic subscription is required.

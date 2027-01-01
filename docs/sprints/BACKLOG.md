@@ -110,12 +110,12 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-102 | Explain and preview the selected briefing | S21 | M | done | - | F-101, F-096 |
 | F-103 | Opt-in briefing on supported harness startup | S21 | M | done | - | F-072, F-093, F-102 |
 | F-104 | Resume quality and recovery pilot | S21 | M | done | - | F-079, F-100, F-103 |
-| F-105 | Guided first message and setup diagnostics | S22 | M | pending | - | F-085, F-088 |
-| F-106 | Durable coordinator conversation and handover | S22 | L | pending | - | F-087, F-089, F-098 |
-| F-107 | Chat with coordinator and request project status | S22 | M | pending | - | F-106 |
-| F-108 | Preview and send project instructions | S22 | M | pending | - | F-106, F-107 |
-| F-110 | Route fleet agent communication through the coordinator | S22 | L | pending | - | F-087, F-088, F-106 |
-| F-109 | First-run and coordinator conversation pilot | S22 | M | pending | - | F-104, F-105, F-107, F-108, F-110 |
+| F-105 | Guided first message and setup diagnostics | S22 | M | done | - | F-085, F-088 |
+| F-106 | Durable coordinator conversation and handover | S22 | L | done | - | F-087, F-089, F-098 |
+| F-107 | Chat with coordinator and request project status | S22 | M | done | - | F-106 |
+| F-108 | Preview and send project instructions | S22 | M | done | - | F-106, F-107 |
+| F-110 | Route fleet agent communication through the coordinator | S22 | L | done | - | F-087, F-088, F-106 |
+| F-109 | First-run and coordinator conversation pilot | S22 | M | done | - | F-104, F-105, F-107, F-108, F-110 |
 | F-111 | Expert UX audit and usability baseline | S23 | M | pending | - | F-104, F-109 |
 | F-112 | Project navigation and visual hierarchy | S23 | M | pending | - | F-111 |
 | F-113 | Setup, CLI and guide usability | S23 | M | pending | - | F-105, F-111 |

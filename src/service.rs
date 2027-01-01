@@ -2291,6 +2291,9 @@ fn fleet_content_write(operation: &Value) -> bool {
     match operation["kind"].as_str() {
         Some("topic_send" | "handoff" | "sync_check" | "approval_request") => true,
         Some("decisions" | "checklist") => operation["input"]["action"] != "list",
+        Some("coordinator_conversation" | "project_broker") => {
+            operation["input"]["action"] != "inbox"
+        }
         _ => false,
     }
 }
@@ -2300,7 +2303,13 @@ fn content_payload(value: &Value) -> &Value {
         Some("fleet_agent")
             if matches!(
                 value["operation"]["kind"].as_str(),
-                Some("decisions" | "checklist" | "handoff")
+                Some(
+                    "decisions"
+                        | "checklist"
+                        | "handoff"
+                        | "coordinator_conversation"
+                        | "project_broker"
+                )
             ) =>
         {
             &value["operation"]["input"]
@@ -20085,6 +20094,8 @@ fn agent_fleet_command(
                     | "sequence_take"
                     | "sync_check"
                     | "approval_request"
+                    | "coordinator_conversation"
+                    | "project_broker"
                     | "standby"
                     | "topic_subscribe"
                     | "topic_send"
@@ -20107,8 +20118,15 @@ fn agent_fleet_command(
                     .ok_or_else(ErrorBody::unsupported_remote)?
             );
         }
-        if operation["kind"] == "brief" {
-            reject_fields(&operation, &["kind", "focus"])?;
+        if matches!(
+            operation["kind"].as_str(),
+            Some("brief" | "coordinator_conversation" | "project_broker")
+        ) {
+            if operation["kind"] == "brief" {
+                reject_fields(&operation, &["kind", "focus"])?;
+            } else {
+                reject_fields(&operation, &["kind", "input"])?;
+            }
             operation["channel_id"] = json!(
                 context
                     .remote_channel_id

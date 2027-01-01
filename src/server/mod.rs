@@ -20,6 +20,7 @@ pub mod config;
 mod content_policy;
 pub mod context;
 pub mod coordination;
+mod coordinator_conversation;
 pub mod db;
 mod decisions;
 pub mod duties;
@@ -39,6 +40,7 @@ pub mod membership;
 pub mod messages;
 pub mod migrate;
 pub mod people;
+mod project_broker;
 pub mod purge;
 pub mod retention;
 pub(crate) mod reviews;
@@ -234,6 +236,7 @@ struct StateInner {
     /// Wrong codes and keys per source address.
     limiter: limiter::Limiter,
     sign_in_starts: limiter::Limiter,
+    instruction_key: ring::hmac::Key,
     /// Checks passwords, a few at a time.
     passwords: web::passwords::Gate,
     /// Present only while the server waits to be set up in a browser.
@@ -261,6 +264,12 @@ impl AppState {
                 trim_notify: Arc::new(Notify::new()),
                 limiter: limiter::Limiter::default(),
                 sign_in_starts: limiter::Limiter::starts(),
+                instruction_key: ring::hmac::Key::generate(
+                    ring::hmac::HMAC_SHA256,
+                    &ring::rand::SystemRandom::new(),
+                )
+                .expect("system randomness for instruction previews"),
+
                 passwords: web::passwords::Gate::default(),
                 setup: Mutex::new(None),
                 disk_refuse_percent: std::sync::atomic::AtomicU64::new(
@@ -268,6 +277,10 @@ impl AppState {
                 ),
             }),
         }
+    }
+
+    pub(crate) fn instruction_key(&self) -> ring::hmac::Key {
+        self.inner.instruction_key.clone()
     }
 
     pub fn set_disk_refuse_percent(&self, percent: u64) {

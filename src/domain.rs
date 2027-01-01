@@ -143,6 +143,11 @@ const SERVER_ERRORS: &[(&str, bool, &str)] = &[
         "The role lease is no longer valid on this device.",
     ),
     (
+        "coordinator_required",
+        false,
+        "Fleet agents send through the project coordinator. Use postquay agent broker or the postquay_broker MCP tool.",
+    ),
+    (
         "coordinator_superseded",
         false,
         "The coordinator revision or lease has changed.",
@@ -1671,7 +1676,8 @@ pub fn exit_code_for(code: &str) -> u8 {
         | "not_requester"
         | "grant_required"
         | "approval_required"
-        | "not_coordinator" => 5,
+        | "not_coordinator"
+        | "coordinator_required" => 5,
         "stale_generation"
         | "operation_conflict"
         | "review_pass_full"
