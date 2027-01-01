@@ -303,6 +303,30 @@ A focused packet puts the goal, blockers, applicable decisions and review eviden
 
 Add `--preview` to inspect the same focused packet. For example, `postquay agent brief --task ID --preview --format json` returns the selected items, their source IDs and selection reasons. Pass the displayed context revision as `--revision HASH` on the next read. The result reports whether the selection changed and carries the latest packet. Use `--explain-omissions` for details about visible records left out of the packet. In MCP, the same options use `view.preview`, `view.revision` and `view.explain_omissions` within the fleet focus or the local resume arguments.
 
+#### Opt in to a startup briefing
+
+In the trusted project's Codex `.codex/hooks.json` or Claude Code `.claude/settings.local.json`, merge a `SessionStart` command into the existing `hooks` object. Use `postquay agent briefing-start --host codex` for Codex, or `postquay agent briefing-start --host claude-code` for Claude Code. Use the installed Postquay path if the host has a different PATH. Approve the project hook in your harness.
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "postquay agent briefing-start --host codex"}]}
+    ]
+  }
+}
+```
+
+```console
+postquay session launch --binding BINDING_ID --brief-task TASK_ID -- codex
+postquay session launch --binding BINDING_ID --brief-task TASK_ID -- claude
+```
+
+Add `--brief-shared` for a published fleet task and `--brief-review ID` to select a visible review. A launch without `--brief-task` leaves automatic briefing off. Each approved launch accepts one host session identity. The hook suppresses repeats for the same selected revision and skips compaction callbacks. The server has no harness startup action. If the hook is unavailable, use the manual focused resume or agent briefing command in an approved session.
+
+Callback fixtures follow [Codex hooks](https://developers.openai.com/de-DE/docs/hooks) and [Claude Code hooks](https://code.claude.com/docs/en/hooks#sessionstart).
+
+
 
 Run `postquay agent sync-check --repo acme-app --branch feature --paths src/main.rs src/lib.rs --json` to replace your current role's touched paths. `--from-git` reads staged, unstaged and untracked paths from the approved repository root. MCP's `postquay_sync_check` accepts `repo`, `branch` and a `paths` array, as does the CLI's `--stdin` form. The reply lists the matching paths and peer roles across branches of the same repository. Registrations clear on a branch or lease-epoch change, job finish, or an empty report. A report accepts up to 128 repository-relative paths and 32 KiB of path text.
 

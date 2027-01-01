@@ -3601,10 +3601,14 @@ pub fn session_launch(
     binding_id: &str,
     ttl_seconds: u64,
     capture_task: Option<&str>,
+    startup_brief: Option<&crate::startup_brief::Settings>,
 ) -> Result<Value, ServiceError> {
     let mut fields = json!({"binding_id": binding_id, "ttl_seconds": ttl_seconds});
     if let Some(task) = capture_task {
         fields["capture_task"] = json!(task);
+    }
+    if let Some(brief) = startup_brief {
+        fields["startup_brief"] = json!(brief);
     }
     request_with("session_launch", fields, false)
 }
@@ -9392,6 +9396,7 @@ fn dispatch_async(
             | "memory_stage"
             | "memory_stop"
             | "memory_capture_status"
+            | "memory_startup"
             | "memory_shared"
             | "memory_shared_append"
             | "review_request"
@@ -9784,6 +9789,7 @@ fn dispatch_async(
                         "binding_id",
                         "ttl_seconds",
                         "capture_task",
+                        "startup_brief",
                     ],
                 )?;
                 let binding_id = &*standard_id(field(value, "binding_id")?);
@@ -9826,7 +9832,33 @@ fn dispatch_async(
                         )
                     })
                     .transpose()?;
+                let startup_brief = value
+                    .get("startup_brief")
+                    .map(|input| {
+                        let brief: crate::startup_brief::Settings =
+                            serde_json::from_value(input.clone()).map_err(|_| invalid_payload())?;
+                        if !brief.valid() {
+                            return Err(invalid_payload());
+                        }
+                        if brief.shared {
+                            if crate::fleet_binding::FleetBinding::from_context(&context)?.is_none()
+                            {
+                                return Err(ErrorBody::unsupported_remote());
+                            }
+                        } else {
+                            crate::task_memory::require_task(
+                                journal.connection(),
+                                &context.channel_id,
+                                brief.focus.task_id.as_deref().ok_or_else(invalid_payload)?,
+                            )?;
+                        }
+                        Ok(brief)
+                    })
+                    .transpose()?;
                 let (grant, capability) = sessions.create(&context, &identity, ttl_seconds)?;
+                if let Some(brief) = startup_brief {
+                    sessions.configure_startup_brief(&grant.session_id, brief);
+                }
                 if let Some(task) = capture_task.clone() {
                     sessions.enable_capture(&grant.session_id, task);
                 }
@@ -11449,6 +11481,20 @@ fn dispatch_async(
             })();
             return result
                 .unwrap_or_else(|error| DispatchResult::Reply(failure(request_id, error), false));
+        }
+        "memory_startup" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "session", "input"],
+                )?;
+                let (_, grant) =
+                    authorize_session(sessions, &session_token, journal, "memory_read")?;
+                let input = value.get("input").cloned().ok_or_else(invalid_payload)?;
+                let callback = serde_json::from_value(input).map_err(|_| invalid_payload())?;
+                Ok(sessions.startup_brief(&grant.session_id, callback))
+            })();
+            (command_result(request_id, result), false)
         }
         "memory_create"
         | "memory_append"

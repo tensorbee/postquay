@@ -104,3 +104,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S20 · [F-100 Five-repo fleet pilot and migration playbook](as-built/S20/F-100.md) · 2027-01-01
 - S21 · [F-101 Task- and revision-aware briefing selection](as-built/S21/F-101.md) · 2027-01-01
 - S21 · [F-102 Explain and preview the selected briefing](as-built/S21/F-102.md) · 2027-01-01
+- S21 · [F-103 Opt-in briefing on supported harness startup](as-built/S21/F-103.md) · 2027-01-01

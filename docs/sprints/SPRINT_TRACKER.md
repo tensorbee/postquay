@@ -106,3 +106,4 @@ Generated from done stories and completion records.
 | F-100 | Five-repo fleet pilot and migration playbook | S20 | M | not measured | 2027-01-01 |
 | F-101 | Task- and revision-aware briefing selection | S21 | M | not measured | 2027-01-01 |
 | F-102 | Explain and preview the selected briefing | S21 | M | not measured | 2027-01-01 |
+| F-103 | Opt-in briefing on supported harness startup | S21 | M | not measured | 2027-01-01 |

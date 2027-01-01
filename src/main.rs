@@ -57,6 +57,7 @@ mod shared_task_local;
 mod skills;
 mod snapshot;
 mod spool;
+mod startup_brief;
 mod supervisor;
 mod sync;
 mod sync_paths;

@@ -3519,6 +3519,40 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
     assert!(markdown.contains(revision));
     assert!(markdown.contains("Recover the published task."));
     assert!(markdown.contains("task blocker report"));
+    let peer_context: Value = serde_json::from_str(&text(&peer.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "context",
+        "--json",
+    ])))
+    .unwrap();
+    let fixture = private_tempdir();
+    let codex = fixture.path().join("codex");
+    fs::write(&codex, r#"#!/bin/sh
+printf '%s' '{"hook_event_name":"SessionStart","source":"startup","session_id":"4dcab5a4-1959-4fe9-af50-6882a141fdac"}' |
+    "$1" agent briefing-start --host codex
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let started: Value = serde_json::from_str(&text(&peer.run(&[
+        "session",
+        "launch",
+        "--binding",
+        peer_context["context"]["binding"].as_str().unwrap(),
+        "--brief-task",
+        task,
+        "--brief-shared",
+        "--",
+        codex.to_str().unwrap(),
+        env!("CARGO_BIN_EXE_postquay"),
+    ])))
+    .unwrap();
+    let attached = started["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(attached.contains("Recover the published task."));
+    assert!(attached.contains(revision));
+    assert!(!attached.contains("Private unshared progress."));
     let manage = |input| {
         support::agent::local_operator(
             lead.home.path(),

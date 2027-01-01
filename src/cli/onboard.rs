@@ -1164,7 +1164,7 @@ pub(super) fn run_agent(program: String, args: Vec<String>) -> ExitCode {
                 false,
                 // A subfolder belongs to the same agent, and the person is in it.
                 folder.to_str(),
-                None,
+                (None, None),
             )
         }
         Ok(None) => failure(ErrorBody::new(

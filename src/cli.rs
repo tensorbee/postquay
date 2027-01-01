@@ -383,6 +383,7 @@ enum Route {
     AgentMemoryList(Option<String>),
     AgentMemoryStop,
     AgentMemoryCaptureStatus,
+    AgentBriefingStart(crate::startup_brief::Host),
     AgentSharedMemory {
         task: Option<String>,
         after: i64,
@@ -459,6 +460,7 @@ enum Route {
         binding: String,
         ttl_seconds: u64,
         capture_task: Option<String>,
+        startup_brief: Option<crate::startup_brief::Settings>,
         program: String,
         args: Vec<String>,
     },
@@ -750,6 +752,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             .map(|value| crate::task_checkout::annotate_response(value, true));
             service_result(result)
         }
+        Route::AgentBriefingStart(host) => crate::startup_brief::run(session.as_deref(), host),
         Route::AgentMemoryCaptureStatus => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -882,6 +885,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             binding,
             ttl_seconds,
             capture_task,
+            startup_brief,
             program,
             args,
         } => session_launch(
@@ -891,7 +895,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             args,
             true,
             None,
-            capture_task.as_deref(),
+            (capture_task.as_deref(), startup_brief.as_ref()),
         ),
         Route::SessionPauseCapture(session_id) => {
             service_result(service::session_pause_capture(&session_id))
@@ -3630,6 +3634,9 @@ fn parse_launch(args: &[String]) -> Route {
 
     let mut binding = None;
     let mut capture_task = None;
+    let mut brief_task = None;
+    let mut brief_review = None;
+    let mut brief_shared = false;
     let mut ttl_seconds = session::DEFAULT_TTL_SECONDS;
     let mut index = 0;
     while index < options.len() {
@@ -3650,6 +3657,24 @@ fn parse_launch(args: &[String]) -> Route {
                 };
                 capture_task = Some(id.to_string());
                 index += 2;
+            }
+            "--brief-task" | "--brief-review" => {
+                let Some(id) = options
+                    .get(index + 1)
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                else {
+                    return Route::Failure(ErrorBody::invalid_payload());
+                };
+                if options[index] == "--brief-task" {
+                    brief_task = Some(id.to_string());
+                } else {
+                    brief_review = Some(id.to_string());
+                }
+                index += 2;
+            }
+            "--brief-shared" => {
+                brief_shared = true;
+                index += 1;
             }
             "--ttl" => {
                 let Some(value) = options.get(index + 1) else {
@@ -3674,10 +3699,33 @@ fn parse_launch(args: &[String]) -> Route {
     if Uuid::parse_str(&binding).is_err() {
         return Route::Failure(ErrorBody::invalid_binding());
     }
+    let startup_brief = if brief_task.is_some() {
+        let Some(host) = crate::startup_brief::Host::program(&program_args[0]) else {
+            return Route::Failure(ErrorBody::new(
+                "brief_harness_unavailable",
+                false,
+                "Startup briefing is available for Codex and Claude Code. Use task resume or agent brief for other hosts.",
+            ));
+        };
+        Some(crate::startup_brief::Settings {
+            host,
+            shared: brief_shared,
+            focus: crate::focused_briefing::Focus {
+                task_id: brief_task,
+                review_id: brief_review,
+                view: Default::default(),
+            },
+        })
+    } else if brief_review.is_some() || brief_shared {
+        return Route::Failure(ErrorBody::invalid_payload());
+    } else {
+        None
+    };
     Route::SessionLaunch {
         binding,
         ttl_seconds,
         capture_task,
+        startup_brief,
         program: program_args[0].clone(),
         args: program_args[1..].to_vec(),
     }
@@ -3773,6 +3821,18 @@ fn route_agent(args: &[String]) -> Route {
                     }
                     Route::AgentHandoff { note, operation_id }
                 }
+                _ => Route::Failure(ErrorBody::invalid_request()),
+            };
+        }
+        Some("briefing-start") => {
+            return match args {
+                [_, flag, host] if flag == "--host" => match host.as_str() {
+                    "codex" => Route::AgentBriefingStart(crate::startup_brief::Host::Codex),
+                    "claude-code" => {
+                        Route::AgentBriefingStart(crate::startup_brief::Host::ClaudeCode)
+                    }
+                    _ => Route::Failure(ErrorBody::invalid_request()),
+                },
                 _ => Route::Failure(ErrorBody::invalid_request()),
             };
         }
@@ -5890,7 +5950,7 @@ fn briefing_view(
     }
 }
 
-fn briefing_markdown(data: &Value) -> String {
+pub(crate) fn briefing_markdown(data: &Value) -> String {
     if let Some(packet) = data.get("focused_briefing") {
         let mut output = format!(
             "# Focused briefing\n\nContext revision: {}\n",
@@ -6236,12 +6296,12 @@ fn session_launch(
     args: Vec<String>,
     announce: bool,
     folder: Option<&str>,
-    capture_task: Option<&str>,
+    memory: (Option<&str>, Option<&crate::startup_brief::Settings>),
 ) -> ExitCode {
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return failure(ErrorBody::unsupported_platform());
     }
-    let value = match service::session_launch(&binding, ttl_seconds, capture_task) {
+    let value = match service::session_launch(&binding, ttl_seconds, memory.0, memory.1) {
         Ok(value) => value,
         Err(error) => return service_failure(error),
     };
@@ -7239,7 +7299,8 @@ Project fleets:
                                 Reassign a channel agent to an active member;
                                 needs an active device grant (409 otherwise).
   postquay session launch --binding BINDING_UUID [--ttl SECONDS]
-                          [--capture-task TASK_ID] -- PROGRAM ARGS
+                          [--capture-task TASK_ID] [--brief-task ID] [--brief-review ID]
+                          [--brief-shared] -- PROGRAM ARGS
   postquay session pause-capture SESSION_ID
                                 Launch a program with an approved local session.
   postquay session revoke SESSION_ID
@@ -7251,6 +7312,7 @@ Project fleets:
   postquay agent checklist add --stdin --json
   postquay agent checklist done ITEM_ID --stdin --json
   postquay agent checklist list [--all] [--after SEQ] --json
+  postquay agent briefing-start --host codex|claude-code
   postquay agent brief [--focused] [--task ID] [--review ID] [--preview]
                       [--revision HASH] [--explain-omissions] [--format md|json]
   postquay agent handoff --note TEXT [--operation-id UUID] --json

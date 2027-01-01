@@ -1589,3 +1589,147 @@ fn operator_cli_creates_resumes_and_removes_a_task_in_its_bound_folder() {
     assert_eq!(ok(remove("REMOVE"))["task_id"], id);
     error(read(&resume), "task_removed");
 }
+
+#[test]
+fn startup_briefing_deduplicates_versioned_host_callbacks_and_recovers_after_abort() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let state = private_state();
+    let home = state.path();
+    let _daemon = agent::start(home);
+    agent::wait_ready(home);
+    let (root, binding) = project(home, "startup-brief");
+    let create = |goal: &str| {
+        let created = ok(agent::session_run_stdin(
+            home, &root, &binding, &["agent", "memory", "create", "--stdin", "--json"],
+            json!({"operation_id":Uuid::new_v4().to_string(),"title":"Synthetic startup","goal":goal})
+                .to_string().as_bytes(),
+        ));
+        created["task_id"].as_str().unwrap().to_owned()
+    };
+    let first = create("Recover the first synthetic task.");
+    let second = create("Recover the other synthetic task.");
+    let hosts = private_state();
+    let fixture = r#"#!/bin/sh
+bin=$1
+host=$2
+mode=$3
+task=$4
+if [ "$mode" = revoke ]; then
+    read -r go || exit 1
+fi
+event() {
+    printf '{"hook_event_name":"SessionStart","session_id":"%s","source":"%s","transcript_path":"ignored-fixture"}' "$1" "$2" |
+        "$bin" agent briefing-start --host "$host"
+}
+event 77a68e59-3be8-4d12-bc52-84ec7d1fcd46 startup
+event 77a68e59-3be8-4d12-bc52-84ec7d1fcd46 resume
+event 77a68e59-3be8-4d12-bc52-84ec7d1fcd46 compact
+event 3658e64d-576c-4629-8bde-e21523fdba55 resume
+if [ "$mode" = change ]; then
+    printf '{"task_id":"%s","operation_id":"415b6901-2c4c-4b9f-9ded-0166b85a114e","kind":"blocker","text":"Renewed fixture blocker"}' "$task" |
+        "$bin" agent memory append --stdin --json >/dev/null || exit 1
+    event 77a68e59-3be8-4d12-bc52-84ec7d1fcd46 resume
+fi
+if [ "$mode" = abort ]; then
+    kill -KILL $$
+fi
+"#;
+    for name in ["codex", "claude"] {
+        let target = hosts.path().join(name);
+        std::fs::write(&target, fixture).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let launch = |program: &str, host: &str, task: Option<&str>, mode: &str| {
+        let mut args = vec!["session", "launch", "--binding", &binding];
+        if let Some(task) = task {
+            args.extend(["--brief-task", task]);
+        }
+        let path = hosts.path().join(program);
+        args.extend([
+            "--",
+            path.to_str().unwrap(),
+            env!("CARGO_BIN_EXE_postquay"),
+            host,
+            mode,
+            task.unwrap_or_default(),
+        ]);
+        let mut command = agent::command(home, &args);
+        command.current_dir(&root).stdin(Stdio::piped());
+        command
+    };
+    let lines = |stdout: &[u8]| {
+        std::str::from_utf8(stdout)
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str::<Value>(row).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let context = |row: &Value| {
+        row["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    // The callback shape matches codex-cli 0.179.0 and Claude Code 2.1.358.
+    // These local fixture processes exercise the adapter without model traffic.
+    let aborted = launch("codex", "codex", Some(&first), "abort")
+        .output()
+        .unwrap();
+    assert!(!aborted.status.success());
+    let first_lines = lines(&aborted.stdout);
+    assert!(context(&first_lines[0]).contains("Recover the first synthetic task."));
+    assert_eq!(first_lines[1..], [json!({}), json!({}), json!({})]);
+    let resumed = launch("claude", "claude-code", Some(&second), "change")
+        .output()
+        .unwrap();
+    assert!(resumed.status.success(), "{resumed:?}");
+    let second_lines = lines(&resumed.stdout);
+    assert!(context(&second_lines[0]).contains("Recover the other synthetic task."));
+    assert_eq!(second_lines[1..4], [json!({}), json!({}), json!({})]);
+    assert!(context(&second_lines[4]).contains("Renewed fixture blocker"));
+
+    let disabled = launch("codex", "codex", None, "").output().unwrap();
+    assert!(disabled.status.success());
+    assert_eq!(lines(&disabled.stdout), vec![json!({}); 4]);
+    let mut revoked = launch("claude", "claude-code", Some(&second), "revoke")
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut announce = String::new();
+    BufReader::new(revoked.stderr.take().unwrap())
+        .read_line(&mut announce)
+        .unwrap();
+    let info: Value = serde_json::from_str(&announce).unwrap();
+    ok(agent::run(
+        home,
+        &["session", "revoke", info["session_id"].as_str().unwrap()],
+    ));
+    revoked
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"continue\n")
+        .unwrap();
+    let ended = revoked.wait_with_output().unwrap();
+    assert_eq!(lines(&ended.stdout), vec![json!({}); 4]);
+
+    let manual = ok(agent::session_run_in(
+        home,
+        &root,
+        &binding,
+        &[
+            "agent",
+            "memory",
+            "resume",
+            "--task",
+            &second,
+            "--focused",
+            "--json",
+        ],
+    ));
+    assert!(manual.to_string().contains("Renewed fixture blocker"));
+}
