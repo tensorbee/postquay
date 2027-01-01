@@ -1877,3 +1877,147 @@ fn review_queue_is_visible_to_the_participants_and_respects_a_withdrawn_browser(
     assert_eq!(reviewer.get(&path).status, 401);
     assert_eq!(reviewer.get(&next_path).status, 401);
 }
+
+#[test]
+fn a_generic_action_decision_requires_human_reauthentication_and_binds_the_scope() {
+    let server = start();
+    let password = "violet synthetic river phrase";
+    let joined = open_post(
+        &server,
+        "/join/password",
+        json!({"code":invite(server.address,"sam",None),"password":password}),
+    );
+    let browser = password_browser(&server, &joined);
+    let admin_token = token(&server, "sam");
+    let fleet = |payload: Value| {
+        post(
+            server.address,
+            "/v1/projects/fleet",
+            &payload,
+            Some(&admin_token),
+        )
+    };
+    let (status, created) = fleet(json!({"action":"create","project":"approvals","agent":"lead"}));
+    assert_eq!(status, 200, "{created}");
+    let (status, registered) = fleet(json!({
+        "action":"register","project":"approvals","role":"lead","harness":"codex",
+        "repo":"fixture","worktree_path":"/fixture","branch":"main","resume_command":"postquay run codex",
+    }));
+    assert_eq!(status, 200, "{registered}");
+    let channel = &registered["default_channel"]["channel_id"];
+    let submit = |scope: &str| {
+        let (status, body) = fleet(
+            json!({"action":"mobility","project":"approvals","operation":{
+                "kind":"approval_request","channel_id":channel,
+                "fence":{"role":"lead","lease_epoch":1,"restore_epoch":registered["restore_epoch"]},
+                "input":{"operation_id":uuid::Uuid::new_v4().to_string(),"action_class":"release",
+                         "target":"fixture repository","scope":scope,"digest":"bc".repeat(32)},
+            }}),
+        );
+        assert_eq!(status, 200, "{body}");
+        body["request"]["request_id"].as_str().unwrap().to_owned()
+    };
+    let first = submit("staging");
+    let second = submit("production");
+    let open = |id: &str| format!("/web/api/action-approvals/{id}");
+    let view_only = Browser::open(&server, &link_code(&server, &admin_token))
+        .ok()
+        .unwrap();
+    let decision =
+        |result: &str, password: &str| json!({"decision":result,"proof":{"password":password}});
+    let denied = view_only.post(&open(&first), decision("approved", password));
+    assert_eq!(code_of(&denied), Some("passkey_required"));
+    let invite = browser.post(
+        "/web/api/people",
+        json!({"name":"Fixture member","admin":false}),
+    );
+    assert_eq!(invite.status, 200, "{}", invite.body);
+    let link = invite.body["link"].as_str().unwrap();
+    let joined = open_post(
+        &server,
+        "/join/password",
+        json!({
+            "code":link.rsplit('/').next().unwrap(),"password":"spare violet harvest phrase",
+        }),
+    );
+    let member = password_browser(&server, &joined);
+    assert_eq!(
+        member
+            .post(
+                &open(&first),
+                decision("approved", "spare violet harvest phrase")
+            )
+            .status,
+        404
+    );
+    let member_id = member.get("/web/api/state").body["me"]["account_id"].clone();
+    let (status, granted) = fleet(json!({
+        "action":"grant","project":"approvals","member_account":member_id,
+    }));
+    assert_eq!(status, 200, "{granted}");
+    let member_token = token(&server, "fixture-member");
+    let member_fleet = |payload: Value| {
+        post(
+            server.address,
+            "/v1/projects/fleet",
+            &payload,
+            Some(&member_token),
+        )
+    };
+    let (status, attached) = member_fleet(json!({
+        "action":"attach","project":"approvals","agent":"builder",
+    }));
+    assert_eq!(status, 200, "{attached}");
+    let (status, registered) = member_fleet(json!({
+        "action":"register","project":"approvals","role":"builder","harness":"codex",
+        "repo":"fixture","worktree_path":"/fixture","branch":"main","resume_command":"postquay run codex",
+    }));
+    assert_eq!(status, 200, "{registered}");
+    let (status, requested) = member_fleet(
+        json!({"action":"mobility","project":"approvals","operation":{
+            "kind":"approval_request","channel_id":channel,
+            "fence":{"role":"builder","lease_epoch":1,"restore_epoch":registered["restore_epoch"]},
+            "input":{"operation_id":uuid::Uuid::new_v4().to_string(),"action_class":"release",
+                     "target":"fixture repository","scope":"builder's proposal","digest":"cd".repeat(32)},
+        }}),
+    );
+    assert_eq!(status, 200, "{requested}");
+    let owned = requested["request"]["request_id"].as_str().unwrap();
+    assert_eq!(
+        member
+            .post(
+                &open(owned),
+                decision("approved", "spare violet harvest phrase")
+            )
+            .status,
+        404
+    );
+    let no_csrf = send(
+        agent()
+            .post(&format!("{}{}", browser.origin, open(&first)))
+            .set("origin", &browser.origin)
+            .set("cookie", &browser.cookies()),
+        Some(decision("approved", password)),
+    );
+    assert_eq!(no_csrf.status, 403);
+    let wrong = browser.post(
+        &open(&first),
+        decision("approved", "invalid synthetic password"),
+    );
+    assert_eq!(code_of(&wrong), Some("wrong_password"));
+    let approved = browser.post(&open(&first), decision("approved", password));
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    assert_eq!(approved.body["result"], "approved");
+    let rejected = browser.post(&open(&second), decision("rejected", password));
+    assert_eq!(rejected.status, 200, "{}", rejected.body);
+    assert_eq!(rejected.body["result"], "rejected");
+    assert_ne!(approved.body["signature"], rejected.body["signature"]);
+    assert_eq!(
+        browser
+            .post(&open(&second), decision("approved", password))
+            .status,
+        409
+    );
+    assert_eq!(browser.get(&open(&first)).body["decision"], approved.body);
+    assert_eq!(browser.get(&open(&second)).body["decision"], rejected.body);
+}

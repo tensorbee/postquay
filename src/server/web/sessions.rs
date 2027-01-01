@@ -798,6 +798,22 @@ pub fn change_password(
     internal(transaction.commit())
 }
 
+pub(super) fn verify_approval_password(
+    transaction: &Transaction<'_>,
+    session: &WebSession,
+    checked: &Saved,
+    now: SystemTime,
+) -> Result<(), AuthError> {
+    lookup_hash(transaction, &session.session_hash, now)?;
+    if checked.account_id != session.context.account_id
+        || checked.org_id != session.context.org.org_id
+        || !passwords::is_current(transaction, checked)?
+    {
+        return Err(AuthError::WrongPassword);
+    }
+    Ok(())
+}
+
 /// Approve one deletion with a password that was just checked.
 pub fn approve_with_password(
     connection: &mut Connection,
@@ -808,13 +824,7 @@ pub fn approve_with_password(
 ) -> Result<ApprovalView, AuthError> {
     let context = &session.context;
     let transaction = begin(connection)?;
-    lookup_hash(&transaction, &session.session_hash, now)?;
-    if checked.account_id != context.account_id
-        || checked.org_id != context.org.org_id
-        || !passwords::is_current(&transaction, checked)?
-    {
-        return Err(AuthError::WrongPassword);
-    }
+    verify_approval_password(&transaction, session, checked, now)?;
     let view = approvals::approve_in(
         &transaction,
         approval_id,
@@ -1010,6 +1020,31 @@ pub fn sign_in(
     Ok(session)
 }
 
+pub(super) fn verify_approval_passkey(
+    transaction: &Transaction<'_>,
+    session: &WebSession,
+    subject: &str,
+    assertion: &Assertion,
+    site: &Site,
+    now: SystemTime,
+) -> Result<(), AuthError> {
+    let context = &session.context;
+    lookup_hash(transaction, &session.session_hash, now)?;
+    spend_challenge(
+        transaction,
+        &assertion.challenge,
+        ChallengePurpose::Approve,
+        Some(&context.account_id),
+        Some(subject),
+        now,
+    )?;
+    let signed = check_assertion(transaction, assertion, site, now)?;
+    if signed.account_id != context.account_id || signed.org_id != context.org.org_id {
+        return Err(AuthError::PasskeyRejected);
+    }
+    Ok(())
+}
+
 /// Approve one deletion with a passkey signature made for that approval.
 pub fn approve(
     connection: &mut Connection,
@@ -1021,19 +1056,7 @@ pub fn approve(
 ) -> Result<ApprovalView, AuthError> {
     let context = &session.context;
     let transaction = begin(connection)?;
-    lookup_hash(&transaction, &session.session_hash, now)?;
-    spend_challenge(
-        &transaction,
-        &assertion.challenge,
-        ChallengePurpose::Approve,
-        Some(&context.account_id),
-        Some(approval_id),
-        now,
-    )?;
-    let signed = check_assertion(&transaction, assertion, site, now)?;
-    if signed.account_id != context.account_id || signed.org_id != context.org.org_id {
-        return Err(AuthError::PasskeyRejected);
-    }
+    verify_approval_passkey(&transaction, session, approval_id, assertion, site, now)?;
     let view = approvals::approve_in(
         &transaction,
         approval_id,
@@ -1345,6 +1368,49 @@ mod tests {
         let assertion =
             read_assertion(&passkey.sign(&challenge, &site()), &site()).expect("signed");
         assert!(sign_in(&mut connection, &assertion, &site(), at(21)).is_err());
+    }
+
+    #[test]
+    fn action_passkey_proof_is_bound_to_the_request_and_selected_decision() {
+        let (mut connection, outcome) = set_up();
+        let passkey = SoftPasskey::new(7);
+        let opened = add(
+            &mut connection,
+            &Registrant::Invite(outcome.code.clone()),
+            &passkey,
+            at(1),
+        )
+        .expect("register");
+        let session = lookup(&connection, &opened.session, at(2)).expect("session");
+        let scope = "action:fixture-request:fixture-digest:approved";
+        let challenge = new_challenge(
+            &mut connection,
+            ChallengePurpose::Approve,
+            Some(&outcome.account_id),
+            Some(scope),
+            at(3),
+        )
+        .expect("challenge");
+        let assertion =
+            read_assertion(&passkey.sign(&challenge, &site()), &site()).expect("assertion");
+        for wrong in [
+            "action:fixture-request:fixture-digest:rejected",
+            "action:another-request:fixture-digest:approved",
+        ] {
+            let tx = begin(&mut connection).expect("transaction");
+            assert!(matches!(
+                verify_approval_passkey(&tx, &session, wrong, &assertion, &site(), at(4)),
+                Err(AuthError::PasskeyRejected)
+            ));
+        }
+        let tx = begin(&mut connection).expect("transaction");
+        verify_approval_passkey(&tx, &session, scope, &assertion, &site(), at(4)).expect("verify");
+        tx.commit().expect("consume proof");
+        let tx = begin(&mut connection).expect("transaction");
+        assert!(matches!(
+            verify_approval_passkey(&tx, &session, scope, &assertion, &site(), at(5)),
+            Err(AuthError::PasskeyRejected)
+        ));
     }
 
     #[test]

@@ -10,9 +10,11 @@ use crate::server::config::{self, ValidatedConfig};
 use crate::server::context::{MembershipState, OrgKind, OrgRole};
 use crate::server::error::AuthError;
 use crate::server::people::{self, InvitePurpose, NewPerson, Person, Returning, SetupInput};
+use crate::server::{action_approvals, web::passwords};
 use crate::server::{db, fs, migrate};
 use rusqlite::{Connection, TransactionBehavior};
 use std::time::SystemTime;
+use zeroize::Zeroizing;
 
 const DAY_SECONDS: u64 = 86_400;
 
@@ -51,6 +53,9 @@ pub(super) enum ServerCommand {
     },
     Approve {
         approval_id: String,
+        operator: Option<String>,
+        reject: bool,
+        password_stdin: bool,
     },
 }
 
@@ -71,7 +76,8 @@ pub(super) fn route_server(args: &[String]) -> Route {
         "setup" => (&["name", "address"], &[]),
         "invite" => (&[], &["admin", "restore", "new"]),
         "key create" => (&["user", "label", "expires"], &[]),
-        "reset" | "people" | "remove" | "key list" | "key revoke" | "approve" => (&[], &[]),
+        "approve" => (&["operator"], &["reject", "password-stdin"]),
+        "reset" | "people" | "remove" | "key list" | "key revoke" => (&[], &[]),
         _ => return unsupported(),
     };
     // An approval names its own organisation.
@@ -131,7 +137,12 @@ pub(super) fn route_server(args: &[String]) -> Route {
             ("reset", Some(name)) => ServerCommand::Reset { name },
             ("remove", Some(name)) => ServerCommand::Remove { name },
             ("key revoke", Some(key_id)) => ServerCommand::KeyRevoke { key_id },
-            ("approve", Some(approval_id)) => ServerCommand::Approve { approval_id },
+            ("approve", Some(approval_id)) => ServerCommand::Approve {
+                approval_id,
+                operator: values.remove("operator"),
+                reject: switches.contains("reject"),
+                password_stdin: switches.contains("password-stdin"),
+            },
             _ => return unsupported(),
         },
     };
@@ -429,7 +440,13 @@ fn run(options: ServerOptions) -> Result<ExitCode, ExitCode> {
     }
 
     // An approval names its own organisation.
-    if let ServerCommand::Approve { approval_id } = &options.command {
+    if let ServerCommand::Approve {
+        approval_id,
+        operator,
+        reject,
+        password_stdin,
+    } = &options.command
+    {
         // A pasted link works as well as the bare ID.
         let approval_id = approval_id
             .split(['?', '#'])
@@ -440,6 +457,34 @@ fn run(options: ServerOptions) -> Result<ExitCode, ExitCode> {
             .next()
             .unwrap_or_default()
             .to_owned();
+        if let Some(request) =
+            action_approvals::lookup(&connection, &approval_id).map_err(server_error)?
+        {
+            let operator = operator.as_deref().ok_or_else(|| {
+                failure(ErrorBody::new(
+                    "passkey_required",
+                    false,
+                    "Name the operator with --operator to verify their password.",
+                ))
+            })?;
+            let result = if *reject {
+                action_approvals::Decision::Rejected
+            } else {
+                action_approvals::Decision::Approved
+            };
+            let decision = decide_with_password(
+                &mut connection,
+                &config.data_dir,
+                &request,
+                operator,
+                result,
+                *password_stdin,
+            )?;
+            return print(format!("Action request {}.", result.label()), decision);
+        }
+        if operator.is_some() || *reject || *password_stdin {
+            return Err(server_error(AuthError::NotFound));
+        }
         let view = approvals::approve(&mut connection, &approval_id, None, SystemTime::now())
             .map_err(server_error)?;
         return print(
@@ -620,6 +665,87 @@ fn run(options: ServerOptions) -> Result<ExitCode, ExitCode> {
             )
         }
     }
+}
+
+fn decide_with_password(
+    connection: &mut Connection,
+    directory: &std::path::Path,
+    request: &action_approvals::Request,
+    operator: &str,
+    result: action_approvals::Decision,
+    from_stdin: bool,
+) -> Result<Value, ExitCode> {
+    let available =
+        passwords::find(connection, operator, Some(&request.org_id)).map_err(server_error)?;
+    let password = action_password(from_stdin)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| server_error(AuthError::Internal))?;
+    let mut checked = runtime
+        .block_on(passwords::Gate::default().check(
+            operator,
+            available,
+            password,
+            SystemTime::now(),
+            || false,
+        ))
+        .map_err(server_error)?;
+    if checked.len() != 1 {
+        return Err(server_error(AuthError::WrongPassword));
+    }
+    let verified = checked
+        .pop()
+        .ok_or_else(|| server_error(AuthError::WrongPassword))?;
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| server_error(AuthError::Internal))?;
+    if !passwords::is_current(&tx, &verified).map_err(server_error)? {
+        return Err(server_error(AuthError::WrongPassword));
+    }
+    let result = action_approvals::decide(
+        &tx,
+        request,
+        &verified.account_id,
+        result,
+        action_approvals::Method::Password,
+        directory,
+        SystemTime::now(),
+    )
+    .map_err(server_error)?;
+    tx.commit().map_err(|_| server_error(AuthError::Internal))?;
+    Ok(result)
+}
+
+fn action_password(from_stdin: bool) -> Result<Zeroizing<String>, ExitCode> {
+    const LIMIT: usize = 1024;
+    if from_stdin {
+        let mut password = Zeroizing::new(String::new());
+        io::stdin()
+            .take((LIMIT + 2) as u64)
+            .read_to_string(&mut password)
+            .map_err(|_| server_error(AuthError::InvalidPayload))?;
+        if password.ends_with('\n') {
+            password.pop();
+            if password.ends_with('\r') {
+                password.pop();
+            }
+        }
+        if password.len() > LIMIT || password.contains(['\r', '\n']) {
+            return Err(server_error(AuthError::InvalidPayload));
+        }
+        return Ok(password);
+    }
+    if !io::stdin().is_terminal() {
+        return Err(failure(ErrorBody::new(
+            "passkey_required",
+            false,
+            "Use a terminal to enter the password or pass --password-stdin.",
+        )));
+    }
+    let password = console::read_password(LIMIT);
+    eprintln!();
+    password.map_err(|_| server_error(AuthError::InvalidPayload))
 }
 
 fn answer(json: bool, given: Option<String>, question: &str) -> Result<String, ExitCode> {

@@ -6,6 +6,7 @@ import { Frame } from '@/components/layout'
 import type { Me, ServerState } from '@/lib/api'
 import { App, SignedIn } from '../main'
 import { Approve } from './approve'
+import { ActionApprove } from './action-approve'
 import { Channels } from './channels'
 import { Computers } from './computers'
 import { People } from './people'
@@ -1704,4 +1705,39 @@ test('WT47-001: script key, passkey, person, org, and attribution labels strip b
   expect(screen.queryByText(/Picker\u202eOrg/)).toBeNull()
   expect(screen.queryByText(/Other\u2066Org/)).toBeNull()
   v6.unmount()
+})
+
+
+test.each([
+  ['Approve', 'approved', 'Approved'],
+  ['Reject', 'rejected', 'Rejected'],
+] as const)('action review binds the chosen result to fresh password proof', async (choice, result, status) => {
+  answers['GET /action-approvals/fixture'] = () => ({
+    request: {
+      project: 'synthetic fleet',
+      role: 'build',
+      action_class: 'deployment',
+      target: 'fixture',
+      scope: 'production',
+      artifact_digest: 'a'.repeat(64),
+      reason: 'Synthetic approval fixture',
+      expires_at: '2001-01-01T00:00:00Z',
+    },
+    expired: false,
+    decision: null,
+  })
+  answers['POST /action-approvals/fixture'] = () => ({ result })
+  render(<ActionApprove id="fixture" me={me} state={state} />)
+  await screen.findByText('production')
+  expect(screen.queryByLabelText('Your password')).toBeNull()
+  fireEvent.click(screen.getByRole('radio', { name: choice }))
+  fireEvent.change(await screen.findByLabelText('Your password'), {
+    target: { value: 'synthetic password' },
+  })
+  press(choice)
+  expect((await screen.findByRole('status')).textContent).toBe(status)
+  expect(JSON.parse(sent.at(-1)!)).toEqual({
+    decision: result,
+    proof: { password: 'synthetic password' },
+  })
 })

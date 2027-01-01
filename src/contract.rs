@@ -144,6 +144,11 @@ pub const COMMANDS: &[CommandSpec] = &[
 
 const FLEET_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
+        name: "approval",
+        actions: &["send"],
+        remote_only: true,
+    },
+    CommandSpec {
         name: "sync-check",
         actions: &["send"],
         remote_only: true,

@@ -20,6 +20,7 @@ import { usePath } from './lib/router'
 import { changedElsewhere, identify, IDENTITY_CHANGED } from './lib/session'
 import { stripBidi } from './lib/utils'
 import { Approve } from './pages/approve'
+import { ActionApprove } from './pages/action-approve'
 import { Channels } from './pages/channels'
 import { Computers } from './pages/computers'
 import { People } from './pages/people'
@@ -143,6 +144,7 @@ export function SignedIn({
   useEffect(() => void reload(), [path, reload])
 
   const approval = /^\/approve\/([^/]+)$/.exec(path)?.[1]
+  const actionApproval = /^\/action-approval\/([^/]+)$/.exec(path)?.[1]
   const channel = /^\/channels\/([^/]+)$/.exec(path)?.[1]
   const pages: Record<string, () => React.ReactNode> = {
     '/people': () => <People me={me} onChanged={onChanged} />,
@@ -197,6 +199,8 @@ export function SignedIn({
     >
       {approval ? (
         <Approve key={approval} id={approval} me={me} state={state} />
+      ) : actionApproval ? (
+        <ActionApprove key={actionApproval} id={actionApproval} me={me} state={state} />
       ) : channel ? (
         <Channels channelId={channel} />
       ) : (

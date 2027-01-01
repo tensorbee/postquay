@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 47;
+pub const SCHEMA_VERSION: i64 = 48;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -76,6 +76,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (45, include_str!("schema/045_fleet_allocations.sql")),
     (46, include_str!("schema/046_fleet_touched_paths.sql")),
     (47, include_str!("schema/047_fleet_audit.sql")),
+    (48, include_str!("schema/048_action_approvals.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -902,6 +903,22 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
         ] {
             if !column_exists(connection, table, column)? {
                 missing.push(format!("column {table}.{column}"));
+            }
+        }
+    }
+    if version >= 48 {
+        for (kind, name) in [
+            ("table", "fleet_action_requests"),
+            ("table", "fleet_action_decisions"),
+            ("table", "fleet_action_deliveries"),
+            ("index", "fleet_action_requests_by_channel"),
+            ("index", "fleet_action_requests_by_role"),
+            ("index", "fleet_action_deliveries_pending"),
+            ("trigger", "fleet_action_request_immutable"),
+            ("trigger", "fleet_action_decision_immutable"),
+        ] {
+            if !object_exists(connection, kind, name)? {
+                missing.push(format!("{kind} {name}"));
             }
         }
     }

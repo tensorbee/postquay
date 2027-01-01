@@ -3411,22 +3411,12 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
         "operation_id":id(),"action_class":"deploy","target":"synthetic",
         "scope":"fixture","digest":"a".repeat(64),
     });
-    let (failed, mcp) = lead.mcp_tool("postquay_approval_request", approval.clone());
-    assert!(failed, "{mcp}");
-    let output = lead.run_in(
-        lead.folder.path(),
-        &[
-            "run",
-            env!("CARGO_BIN_EXE_postquay"),
-            "agent",
-            "approval",
-            "request",
-            "--stdin",
-            "--json",
-        ],
-        &approval.to_string(),
+    let mcp = lead.memory_tool("postquay_approval_request", approval.clone());
+    assert!(mcp["request"]["request_id"].is_string());
+    assert_eq!(
+        mcp,
+        lead.agent(&["approval", "request", "--stdin"], &approval.to_string())
     );
-    assert_eq!(error_code(&output), mcp["code"].as_str().unwrap());
     let synthetic = format!("AKIA{}", "T".repeat(16));
     let (failed, error) = lead.mcp_tool(
         "postquay_send",
@@ -3884,4 +3874,164 @@ fn sync_check_reports_exact_overlaps_and_clears_inactive_edits() {
     assert!(failed);
     assert_eq!(error["code"], "lease_revoked");
     assert_eq!(sync_lead()["overlaps"], json!([]));
+}
+
+#[test]
+fn human_action_approval_wakes_the_waiting_role_with_a_signed_decision() {
+    if !inside_disposable_keyring(
+        "human_action_approval_wakes_the_waiting_role_with_a_signed_decision",
+    ) {
+        return;
+    }
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ring::signature::{ED25519, UnparsedPublicKey};
+    use serde_json::json;
+
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    let password = "synthetic violet bridge password";
+    let response = support::server::agent()
+        .post(&format!("{origin}/web/api/join/password"))
+        .set("origin", "https://comms.example.test")
+        .send_json(json!({
+            "code":support::server::invite(server.address, "sam", None),
+            "password":password,
+        }))
+        .unwrap();
+    assert_eq!(response.status(), 204);
+
+    let origin = server.pin_origin(&config);
+    let server = server.restart();
+    let lead = Computer::new();
+    text(&lead.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&lead.run(&["project", "create", "approval-fleet", "--agent", "lead"]));
+    text(&lead.run(&[
+        "here",
+        "--project",
+        "approval-fleet",
+        "--role",
+        "lead",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+    let input = json!({
+        "operation_id":uuid::Uuid::new_v4().to_string(),"action_class":"deploy",
+        "target":"synthetic infrastructure","scope":"fixture production","digest":"ab".repeat(32),
+    });
+    let request = lead.agent(&["approval", "request", "--stdin"], &input.to_string());
+    let id = request["request"]["request_id"].as_str().unwrap();
+    assert!(request["decision"].is_null());
+    let cli = [
+        "server",
+        "approve",
+        id,
+        "--operator",
+        "sam",
+        "--config",
+        config.to_str().unwrap(),
+        "--password-stdin",
+        "--json",
+    ];
+    let rejected_proof = lead.run_in(lead.folder.path(), &cli, "synthetic wrong password\n");
+    assert_eq!(error_code(&rejected_proof), "wrong_password");
+    let mut waiter = Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args([
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "wait",
+            "--timeout",
+            "20",
+            "--json",
+        ])
+        .current_dir(lead.folder.path())
+        .env("POSTQUAY_HOME", lead.home.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(waiter.try_wait().unwrap().is_none());
+    let decided: Value = serde_json::from_str(&text(&lead.run_in(
+        lead.folder.path(),
+        &cli,
+        &format!("{password}\n"),
+    )))
+    .unwrap();
+    let result = waiter.wait_with_output().unwrap();
+    assert_eq!(result.status.code(), Some(11), "{result:?}");
+    let event: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(event["data"]["reason"], "approval_decided");
+    let signed = &event["data"]["item"];
+    assert_eq!(signed, &decided["data"]);
+    assert_eq!(signed["result"], "approved");
+    let key = URL_SAFE_NO_PAD
+        .decode(signed["public_key"].as_str().unwrap())
+        .unwrap();
+    let signature = URL_SAFE_NO_PAD
+        .decode(signed["signature"].as_str().unwrap())
+        .unwrap();
+    let payload = signed["signed_payload"].as_str().unwrap();
+    let verify = UnparsedPublicKey::new(&ED25519, key);
+    verify.verify(payload.as_bytes(), &signature).unwrap();
+    let changed = payload.replace("fixture production", "fixture staging");
+    assert_ne!(changed, payload);
+    assert!(verify.verify(changed.as_bytes(), &signature).is_err());
+    assert_eq!(
+        lead.agent(&["approval", "request", "--stdin"], &input.to_string())["decision"],
+        *signed
+    );
+
+    let mut changed_request = input.clone();
+    changed_request["scope"] = json!("fixture staging");
+    let (failed, mismatch) = lead.mcp_tool("postquay_approval_request", changed_request.clone());
+    assert!(failed);
+    assert_eq!(mismatch["code"], "operation_conflict");
+    changed_request["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    let pending = lead.memory_tool("postquay_approval_request", changed_request);
+    let reject_id = pending["request"]["request_id"].as_str().unwrap();
+    let stored: Value = serde_json::from_str(&text(&lead.run_in(
+        lead.folder.path(),
+        &[
+            "server",
+            "approve",
+            reject_id,
+            "--reject",
+            "--operator",
+            "sam",
+            "--config",
+            config.to_str().unwrap(),
+            "--password-stdin",
+            "--json",
+        ],
+        &format!("{password}\n"),
+    )))
+    .unwrap();
+    assert_eq!(stored["data"]["result"], "rejected");
+    assert_eq!(stored["data"]["public_key"], signed["public_key"]);
+    let server = server.restart();
+    let queued = lead.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "wait",
+        "--timeout",
+        "8",
+        "--json",
+    ]);
+    assert_eq!(queued.status.code(), Some(11), "{queued:?}");
+    let queued: Value = serde_json::from_slice(&queued.stdout).unwrap();
+    assert_eq!(queued["data"]["item"], stored["data"]);
+    let event_count: i64 = server.open_db().query_row(
+        "SELECT count(*) FROM events WHERE kind = 'human_decision' AND json_extract(payload, '$.thread_id') = ?1",
+        [id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(event_count, 1);
 }

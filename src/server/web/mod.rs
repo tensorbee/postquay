@@ -133,6 +133,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/{page}", get(page_or_not_found))
         .route("/channels/{channel}", get(page))
         .route("/approve/{approval}", get(page))
+        .route("/action-approval/{approval}", get(page))
         .route("/join/{code}", get(join))
         .route("/web/app.js", get(|headers| asset(headers, &SCRIPT_ASSET)))
         .route("/web/app.css", get(|headers| asset(headers, &STYLE_ASSET)))

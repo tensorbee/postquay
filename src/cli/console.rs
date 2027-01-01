@@ -1,17 +1,25 @@
-//! Terminal width and bounded, non-echoing invitation input.
+//! Terminal width and bounded, non-echoing input.
 
 use std::io::{self, Read, Write};
 use zeroize::Zeroizing;
 
 pub(super) fn read_line(limit: usize) -> io::Result<String> {
-    let mut input = io::stdin().lock();
-    let _mode = ConsoleMode::hidden()?;
-    eprint!("Invitation (input is hidden): ");
-    io::stderr().flush()?;
-    read_bounded(&mut input, limit)
+    read_hidden("Invitation (input is hidden): ", limit, true)
 }
 
-fn read_bounded(input: &mut impl Read, limit: usize) -> io::Result<String> {
+pub(super) fn read_password(limit: usize) -> io::Result<Zeroizing<String>> {
+    read_hidden("Password (input is hidden): ", limit, false).map(Zeroizing::new)
+}
+
+fn read_hidden(prompt: &str, limit: usize, trim_leading: bool) -> io::Result<String> {
+    let mut input = io::stdin().lock();
+    let _mode = ConsoleMode::hidden()?;
+    eprint!("{prompt}");
+    io::stderr().flush()?;
+    read_bounded(&mut input, limit, trim_leading)
+}
+
+fn read_bounded(input: &mut impl Read, limit: usize, trim_leading: bool) -> io::Result<String> {
     let mut bytes = Zeroizing::new(Vec::new());
     let mut overflow = false;
     loop {
@@ -21,7 +29,7 @@ fn read_bounded(input: &mut impl Read, limit: usize) -> io::Result<String> {
             b'\r' | b'\n' => break,
             3 | 4 | 27 => return Err(io::ErrorKind::Interrupted.into()),
             8 | 127 => while bytes.pop().is_some_and(|last| last & 0xc0 == 0x80) {},
-            b' ' | b'\t' if bytes.is_empty() => {}
+            b' ' | b'\t' if trim_leading && bytes.is_empty() => {}
             byte if byte.is_ascii_control() => {}
             byte if bytes.len() < limit => bytes.push(byte),
             _ => overflow = true,
@@ -130,10 +138,10 @@ mod tests {
     #[test]
     fn edits_and_bounds_one_line() {
         let mut input = "  abcé\u{7f}d\rNEXT".as_bytes();
-        assert_eq!(read_bounded(&mut input, 8).unwrap(), "abcd");
+        assert_eq!(read_bounded(&mut input, 8, true).unwrap(), "abcd");
         assert_eq!(input, b"NEXT");
         assert_eq!(
-            read_bounded(&mut b"abcdef\n".as_slice(), 5)
+            read_bounded(&mut b"abcdef\n".as_slice(), 5, true)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
@@ -144,7 +152,7 @@ mod tests {
     fn cancel_does_not_return_partial_input() {
         for cancel in *b"\x03\x04\x1b" {
             assert_eq!(
-                read_bounded(&mut [b'a', cancel].as_slice(), 5)
+                read_bounded(&mut [b'a', cancel].as_slice(), 5, true)
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::Interrupted

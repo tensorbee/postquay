@@ -126,6 +126,11 @@ pub(crate) enum Operation {
         fence: Fence,
         input: super::briefing::Handoff,
     },
+    ApprovalRequest {
+        fence: Fence,
+        channel_id: String,
+        input: crate::server::action_approvals::Input,
+    },
     SyncCheck {
         fence: Fence,
         input: crate::sync_paths::Report,
@@ -588,6 +593,13 @@ fn check(
         return Ok(json!({"reason": "coordinator_offline", "role": role,
                          "coordinator_revision": revision, "offline_since": timestamp,
                          "acknowledged_seq": lease.cursor}));
+    }
+    if let Some(decision) =
+        crate::server::action_approvals::next(tx, context, project, &fence.role, now)?
+    {
+        return Ok(
+            json!({"reason": "approval_decided", "item": decision, "acknowledged_seq": lease.cursor}),
+        );
     }
     if let Some(decision) = activity::approval(tx, context, project, &fence.role)? {
         return Ok(
@@ -1119,6 +1131,22 @@ pub(super) fn run(
                 expected_revision,
                 current.as_ref().ok_or(AuthError::NotFound)?,
                 true,
+                now,
+            )?
+        }
+        Operation::ApprovalRequest {
+            fence,
+            channel_id,
+            input,
+        } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            crate::server::action_approvals::submit(
+                &tx,
+                context,
+                id,
+                &channel_id,
+                &fence,
+                input,
                 now,
             )?
         }
