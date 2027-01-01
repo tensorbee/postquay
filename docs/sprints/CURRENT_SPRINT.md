@@ -1,14 +1,14 @@
-# Current Sprint, S17
+# Current Sprint, S18
 
-Branch: `sprint/s17`
+Branch: `sprint/s18`
 
-## S17, Web/CLI-first fleets, role mobility and pre-send guardrails
+## S18, Context-clear continuity, decisions and full MCP
 
 Milestone: Multi-repo fleets
 
-Goal: Retire the TUI in favour of the web app and CLI, simplify server and agent setup, add multi-repo project fleets with durable role leases and coordinator failover, and enforce pre-send secret and PHI guardrails before pilot traffic.
+Goal: Let any freshly cleared or rotated coding session across Claude Code, Codex and Antigravity inherit open questions, pinned rulings, deploy actions and handoff context in one command or MCP call.
 
-Exit: Start a server from the streamlined setup, onboard two disposable homes into one multi-repo project, hand over a role atomically across homes, prove coordinator offline detection and deputy failover, wake on topic/@mention messages while distinguishing active builds from stalls, and refuse a secret/ARN/PHI payload before send or storage.
+Exit: Clear and rotate a session across two harnesses; `agent brief` and `agent mcp` return identical open `requires_response` items, active pinned decisions, pending deploy actions and the latest handoff note without copying prompts.
 
 Design: [docs/hld/19-fleet-coordination.md](../hld/19-fleet-coordination.md)
 
@@ -16,13 +16,11 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-084 | [plan](../../.claude/plans/F-084-design.md) | Retire TUI and Python preview with CLI and web parity | M | done | - | F-069, F-083 |
-| F-085 | [plan](../../.claude/plans/F-085-design.md) | One-command server Docker/binary setup and harness onboarding | M | done | - | F-084, F-068, F-079 |
-| F-086 | [plan](../../.claude/plans/F-086-design.md) | Multi-repo project fleets and durable role leases | L | done | - | F-085, F-064 |
-| F-087 | [plan](../../.claude/plans/F-087-design.md) | Atomic cross-machine role handover and durable coordinator failover | L | done | - | F-086, F-034 |
-| F-088 | [plan](../../.claude/plans/F-088-design.md) | Universal wake-up bridge, active job telemetry and topic routing | M | done | - | F-087, F-049 |
-| F-089 | [plan](../../.claude/plans/F-089-design.md) | Pre-send security, secret, PHI and style guardrails | M | done | - | F-086, F-028 |
+| F-090 | - | Project pinned decisions ledger | M | pending | - | F-086, F-088 |
+| F-091 | - | Pending operational and deploy runbook checklist | S | pending | - | F-086, F-090 |
+| F-092 | - | Deterministic role briefing and explicit session handoffs | M | pending | - | F-087, F-088, F-090, F-091, F-075 |
+| F-093 | - | Full-surface local MCP server | L | pending | - | F-092, F-078 |
 
-Ready to start: none
+Ready to start: F-090
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.
