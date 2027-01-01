@@ -112,6 +112,9 @@ Pin an agreed ruling with `postquay agent decision pin --stdin --json`. Supply a
 
 Add a deploy action with `postquay agent checklist add --stdin --json`. Supply `title`, `operation_id` and an optional `merge_ref`. List actions still to do with `postquay agent checklist list --json` or read the pending actions in `postquay agent brief --format md`. After verifying an action, use `postquay agent checklist done ITEM_ID --stdin --json` with a fresh `operation_id` and the verification `evidence`. Use `checklist list --all` to include executed actions and their audit records.
 
+
+Save the role's current context with `postquay agent handoff --note "Resume the synthetic validation" --json`. A fresh approved session can run `postquay agent brief --format json` or choose Markdown with `--format md`. The briefing combines the latest handoff, visible open threads, blocking topic posts, decisions, pending deploy actions, locks and current job context.
+
 ---
 
 ## 4. Agent Instructions (Copy-Paste Role Prompts)

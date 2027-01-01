@@ -341,6 +341,10 @@ enum Route {
         all: bool,
         after: i64,
     },
+    AgentHandoff {
+        note: String,
+        operation_id: String,
+    },
     AgentBrief {
         markdown: bool,
     },
@@ -627,6 +631,17 @@ pub fn run(args: Vec<String>) -> ExitCode {
             service_result(service::fleet_agent(
                 session,
                 json!({"kind": "checklist", "input": input}),
+            ))
+        }
+        Route::AgentHandoff { note, operation_id } => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            service_result(service::fleet_agent(
+                session,
+                json!({
+                    "kind": "handoff", "input": {"note": note, "operation_id": operation_id},
+                }),
             ))
         }
         Route::AgentBrief { markdown } => agent_brief(session.as_deref(), markdown),
@@ -3678,6 +3693,26 @@ fn route_agent_checklist(args: &[String]) -> Route {
 fn route_agent(args: &[String]) -> Route {
     match args.first().map(String::as_str) {
         Some("checklist") => return route_agent_checklist(&args[1..]),
+        Some("handoff") => {
+            return match parse_command_args(&args[1..], &["note", "operation-id"], &["json"]) {
+                Ok((words, mut flags, switches))
+                    if words.is_empty() && switches.contains("json") =>
+                {
+                    let Some(note) = flags.remove("note").filter(|text| !text.trim().is_empty())
+                    else {
+                        return Route::Failure(ErrorBody::invalid_request());
+                    };
+                    let operation_id = flags
+                        .remove("operation-id")
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    if !crate::server::is_uuid(&operation_id) {
+                        return Route::Failure(ErrorBody::invalid_payload());
+                    }
+                    Route::AgentHandoff { note, operation_id }
+                }
+                _ => Route::Failure(ErrorBody::invalid_request()),
+            };
+        }
         Some("brief") => {
             return match parse_command_args(&args[1..], &["format"], &["json"]) {
                 Ok((words, mut flags, switches)) if words.is_empty() => {
@@ -5757,24 +5792,116 @@ fn agent_brief(session: Option<&str>, markdown: bool) -> ExitCode {
     }
     match result {
         Ok(envelope) if envelope["ok"] == true => {
-            println!("# Role briefing\n\n## Pending deploy actions");
-            if let Some(items) = envelope["data"]["pending_checklist"].as_array() {
-                for item in items {
-                    let id = shown(item["item_id"].as_str().unwrap_or_default());
-                    let title = shown(item["title"].as_str().unwrap_or_default());
-                    println!(
-                        "- {id} {}",
-                        title.split_whitespace().collect::<Vec<_>>().join(" ")
-                    );
-                }
-            }
-            if envelope["data"]["checklist_has_more"] == true {
-                println!("\nMore items are available through postquay agent checklist list.");
-            }
+            println!("{}", briefing_markdown(&envelope["data"]));
             ExitCode::SUCCESS
         }
         result => service_result(result),
     }
+}
+
+fn briefing_markdown(data: &Value) -> String {
+    let mut output = String::from("# Role briefing");
+    let clean = |value: &Value| {
+        shown(value.as_str().unwrap_or_default())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if let Some(project) = data["project"].as_str() {
+        output.push_str(&format!(
+            "\n\nProject {} · role {} · repository {} · branch {} · harness {}",
+            shown(project),
+            clean(&data["role"]["name"]),
+            clean(&data["role"]["repo"]),
+            clean(&data["role"]["branch"]),
+            clean(&data["role"]["harness"])
+        ));
+    }
+    for (title, rows, id_field, summary_field) in [
+        ("Open inbox", &data["open_inbox"], "thread_id", "subject"),
+        ("Open outbox", &data["open_outbox"], "thread_id", "subject"),
+        (
+            "Blocking topic posts",
+            &data["blocking"],
+            "message_id",
+            "subject",
+        ),
+        (
+            "Project decisions",
+            &data["active_decisions"]["project"],
+            "decision_id",
+            "decision",
+        ),
+        (
+            "Channel decisions",
+            &data["active_decisions"]["channel"],
+            "decision_id",
+            "decision",
+        ),
+        ("Allocation locks", &data["locks"], "key", "holder_role"),
+        (
+            "Pending deploy actions",
+            &data["pending_checklist"],
+            "item_id",
+            "title",
+        ),
+        (
+            "Recent threads",
+            &data["recent_threads"],
+            "thread_id",
+            "subject",
+        ),
+    ] {
+        output.push_str(&format!("\n\n## {title}"));
+        if let Some(rows) = rows.as_array().filter(|rows| !rows.is_empty()) {
+            for row in rows {
+                output.push_str(&format!(
+                    "\n- {} {}",
+                    clean(&row[id_field]),
+                    clean(&row[summary_field])
+                ));
+            }
+        } else {
+            output.push_str("\nNone.");
+        }
+    }
+    if let Some(topics) = data["recent_topics"].as_array() {
+        let references = topics
+            .iter()
+            .filter_map(|topic| topic["git_ref"]["pr_url"].as_str());
+        let mut emitted = std::collections::HashSet::new();
+        for url in references {
+            if !emitted.insert(url) {
+                continue;
+            }
+            if emitted.len() == 1 {
+                output.push_str("\n\n## Recent pull requests");
+            }
+            output.push_str(&format!("\n- {}", shown(url)));
+        }
+    }
+    output.push_str("\n\n## Latest handoff");
+    if let Some(note) = data["latest_handoff"]["note"].as_str() {
+        output.push_str(&format!(
+            "\nVersion {}\n\n{}",
+            data["latest_handoff"]["version"],
+            shown(note)
+        ));
+    } else {
+        output.push_str("\nNone.");
+    }
+    output.push_str("\n\n## Active job");
+    if let Some(job) = data["role"]["job"]["summary"].as_str() {
+        output.push_str(&format!("\n{}", shown(job)));
+    } else {
+        output.push_str("\nNone.");
+    }
+    if data["checklist_has_more"] == true {
+        output.push_str(
+            "\n\nMore checklist items are available through postquay agent checklist list.",
+        );
+    }
+    output
 }
 
 fn agent_inbox(
@@ -6988,7 +7115,8 @@ Project fleets:
   postquay agent checklist add --stdin --json
   postquay agent checklist done ITEM_ID --stdin --json
   postquay agent checklist list [--all] [--after SEQ] --json
-  postquay agent brief [--format md|json] Read the session binding plus the versioned
+  postquay agent brief [--format md|json]
+  postquay agent handoff --note TEXT [--operation-id UUID] --json Read the session binding plus the versioned
                                 capability block: protocol, commands, limits and
                                 features.
   postquay agent send --stdin --json [--attach PATH]...

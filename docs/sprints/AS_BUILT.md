@@ -93,3 +93,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S17 · [F-089 Pre-send security, secret, PHI and style guardrails](as-built/S17/F-089.md) · 2027-01-01
 - S18 · [F-090 Project pinned decisions ledger](as-built/S18/F-090.md) · 2027-01-01
 - S18 · [F-091 Pending operational and deploy runbook checklist](as-built/S18/F-091.md) · 2027-01-01
+- S18 · [F-092 Deterministic role briefing and explicit session handoffs](as-built/S18/F-092.md) · 2027-01-01

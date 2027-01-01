@@ -125,6 +125,30 @@ fn list(
     Ok(json!({"decisions": rows, "has_more": has_more, "next": next}))
 }
 
+pub(super) fn briefing(
+    conn: &Connection,
+    context: &AuthContext,
+    project: &str,
+    channel: &str,
+) -> Result<Value, AuthError> {
+    let mut access = Access {
+        project: project.to_owned(),
+        channel,
+        scope_channel: None,
+        account: &context.account_id,
+        org: &context.org.org_id,
+        author: String::new(),
+    };
+    let project_decisions = list(conn, &access, true, 0)?;
+    access.scope_channel = Some(channel);
+    let channel_decisions = list(conn, &access, true, 0)?;
+    Ok(json!({
+        "project": project_decisions["decisions"],
+        "channel": channel_decisions["decisions"],
+        "has_more": project_decisions["has_more"] == true || channel_decisions["has_more"] == true,
+    }))
+}
+
 fn source_visible(conn: &Connection, access: &Access<'_>, thread: &str) -> Result<bool, AuthError> {
     db(conn.query_row(
         "SELECT EXISTS(

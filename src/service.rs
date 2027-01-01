@@ -2289,7 +2289,7 @@ fn offline_content(
 
 fn fleet_content_write(operation: &Value) -> bool {
     match operation["kind"].as_str() {
-        Some("topic_send") => true,
+        Some("topic_send" | "handoff") => true,
         Some("decisions" | "checklist") => operation["input"]["action"] != "list",
         _ => false,
     }
@@ -2300,7 +2300,7 @@ fn content_payload(value: &Value) -> &Value {
         Some("fleet_agent")
             if matches!(
                 value["operation"]["kind"].as_str(),
-                Some("decisions" | "checklist")
+                Some("decisions" | "checklist" | "handoff")
             ) =>
         {
             &value["operation"]["input"]
@@ -14597,7 +14597,7 @@ fn remote_command(
         "fleet"
             if matches!(
                 value["input"]["operation"]["kind"].as_str(),
-                Some("topic_send" | "checklist" | "brief")
+                Some("topic_send" | "checklist" | "brief" | "handoff")
             ) =>
         {
             Some(DispatchResult::Reply(
@@ -19945,14 +19945,25 @@ fn agent_fleet_command(
                     | "topic_read"
                     | "checklist"
                     | "brief"
+                    | "handoff"
                     | "job"
             )
         {
             return Err(ErrorBody::invalid_payload());
         }
+        let mut operation = operation.clone();
+        if operation["kind"] == "brief" {
+            reject_fields(&operation, &["kind"])?;
+            operation["channel_id"] = json!(
+                context
+                    .remote_channel_id
+                    .ok_or_else(ErrorBody::unsupported_remote)?
+            );
+            operation["agent_id"] = json!(context.agent_id);
+        }
         Ok(json!({
             "version": value["version"], "request_id": request_id, "command": "fleet",
-            "profile": profile, "input": fleet.request(operation.clone()),
+            "profile": profile, "input": fleet.request(operation),
         }))
     })();
     match input {

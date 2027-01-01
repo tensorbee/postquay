@@ -245,6 +245,15 @@ impl Policy {
         Ok(())
     }
 
+    pub fn git_ref(&self, reference: &Value) -> Result<(), Violation> {
+        for key in ["repo", "branch", "pr_url", "ci_status"] {
+            if let Some(text) = reference[key].as_str() {
+                self.scan(Field::Body, text, None)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn message(&self, value: &Value) -> Result<(), ErrorBody> {
         for (key, field) in [
             ("subject", Field::Subject),
@@ -263,6 +272,7 @@ impl Policy {
                 self.scan(field, text, None).map_err(|why| why.error())?;
             }
         }
+        self.git_ref(&value["git_ref"]).map_err(|why| why.error())?;
         Ok(())
     }
 

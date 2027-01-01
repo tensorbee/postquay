@@ -118,6 +118,12 @@ pub(crate) enum Operation {
     },
     Brief {
         fence: Fence,
+        channel_id: Option<String>,
+        agent_id: Option<String>,
+    },
+    Handoff {
+        fence: Fence,
+        input: super::briefing::Handoff,
     },
     LockList,
     LockAcquire {
@@ -940,8 +946,7 @@ pub(super) fn run(
             validate_fence(&tx, context, id, &fence, restore)?;
             let policy =
                 crate::server::content_policy::project_policy(&tx, &context.org.org_id, id)?;
-            policy.scan(crate::content_guard::Field::Subject, &post.subject, None)?;
-            policy.scan(crate::content_guard::Field::Body, &post.body, None)?;
+            post.check_content(&policy)?;
             activity::publish(&tx, id, &fence.role, post, now)?
         }
         Operation::TopicRead { fence, message_id } => {
@@ -956,9 +961,32 @@ pub(super) fn run(
             validate_fence(&tx, context, id, &fence, restore)?;
             super::checklist::run(&tx, context, id, &fence.role, input, now)?
         }
-        Operation::Brief { fence } => {
+        Operation::Brief {
+            fence,
+            channel_id,
+            agent_id,
+        } => {
             validate_fence(&tx, context, id, &fence, restore)?;
-            super::checklist::briefing(&tx, id)?
+            match (channel_id.as_deref(), agent_id.as_deref()) {
+                (Some(channel), Some(agent)) => {
+                    let locks = list_locks(&tx, id, now, ttl)?;
+                    let scope = super::briefing::Scope {
+                        project: id,
+                        role: &fence.role,
+                        channel,
+                        agent,
+                    };
+                    let mut result = super::briefing::read(&tx, context, &scope, locks)?;
+                    result["project"] = json!(project);
+                    result
+                }
+                (None, None) => super::checklist::briefing(&tx, id)?,
+                _ => return Err(AuthError::InvalidPayload),
+            }
+        }
+        Operation::Handoff { fence, input } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            super::briefing::record(&tx, context, id, &fence.role, input, now)?
         }
         Operation::Configure {
             role,

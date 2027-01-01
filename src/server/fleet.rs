@@ -1,6 +1,7 @@
 //! Organisation-scoped fleets and device-owned role leases.
 
 mod activity;
+mod briefing;
 mod checklist;
 mod mobility;
 pub(crate) use mobility::{Fence, expire_due, validate_fence};
