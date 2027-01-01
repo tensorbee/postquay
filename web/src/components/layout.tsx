@@ -131,7 +131,7 @@ export function Page({
   return (
     <div className="grid max-w-4xl gap-8 p-5 md:p-10">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <h1 className="text-3xl font-light">{title}</h1>
+        <h1 className="min-w-0 text-3xl font-light [overflow-wrap:anywhere]">{title}</h1>
         {action}
       </div>
       {children}

@@ -25,6 +25,7 @@ type Role = {
 type View = {
   project: string
   observed_at?: string
+  default_channel?: { channel_id: string; agent?: string | null } | null
   can_manage: boolean
   can_send: boolean
   coordinator: { role: string; status: string; coordinator_revision: number; offline_since: string | null } | null
@@ -41,12 +42,12 @@ export function Fleet({ project, me }: { project?: string; me: Me }) {
   const { data, error } = useData<{ projects: string[] }>('/fleet')
   const selected = project ?? data?.projects[0]
   return (
-    <Page title="Fleet">
+    <Page title={selected ? stripBidi(selected) : 'Fleet'}>
       <Problem>{error}</Problem>
       {data?.projects.length ? (
         <label className="grid max-w-sm gap-2">
-          Project
-          <select value={selected ?? ''} className="rounded-control border border-edge bg-white p-2"
+          Switch project
+          <select value={selected ?? ''} className="w-full min-w-0 rounded-control border border-edge bg-white p-2"
             onChange={(event) => go(`/fleet/${encodeURIComponent(event.target.value)}`)}>
             {data.projects.map((name) => <option key={name} value={name}>{stripBidi(name)}</option>)}
           </select>
@@ -75,7 +76,14 @@ function FleetProject({ project, me }: { project: string; me: Me }) {
   return (
     <div className="grid min-w-0 gap-7">
       <Problem>{error ?? promotion.error}</Problem>
-      <section aria-label="Coordinator health" className="grid gap-3 rounded-control border border-edge bg-raise p-4">
+      <nav aria-label="Project navigation" className="flex flex-wrap gap-x-5 gap-y-2 text-sm">
+        {me.can_change && data.can_send ? <a className="font-medium underline underline-offset-2"
+          href="#project-conversation" onClick={() => setChatOpen(true)}>Coordinator chat</a> : null}
+        <a className="font-medium underline underline-offset-2" href="#project-work">Pending work</a>
+        <a className="font-medium underline underline-offset-2" href="#project-roles">Role health</a>
+        <a className="font-medium underline underline-offset-2" href="#project-settings">Project settings</a>
+      </nav>
+      <section id="coordinator-health" tabIndex={-1} aria-label="Coordinator health" className="grid gap-3 rounded-control border border-edge bg-raise p-4">
         <h2 className="font-semibold">Coordinator</h2>
         {coordinator ? (
           <>
@@ -96,7 +104,7 @@ function FleetProject({ project, me }: { project: string; me: Me }) {
         ) : <p>No coordinator configured.</p>}
       </section>
       {me.can_change && data.can_send ? (
-        <div className="grid min-w-0 gap-3">
+        <div id="project-conversation" tabIndex={-1} className="grid min-w-0 gap-3">
           <Button className="justify-self-start" aria-expanded={!!chatOpen}
             aria-controls={chatOpen ? 'coordinator-chat' : undefined}
             onClick={() => setChatOpen(!chatOpen)}>
@@ -119,16 +127,15 @@ function FleetProject({ project, me }: { project: string; me: Me }) {
           <p className="[overflow-wrap:anywhere]" key={role.role}>{stripBidi(role.role)} · {stripBidi(role.job?.label ?? '')}</p>
         ))}
       </details>
-      <section aria-label="Roles" className="grid gap-3">
-        <h2 className="font-semibold">Roles</h2>
-        <div className="grid min-w-0 gap-3 sm:grid-cols-2 2xl:grid-cols-3">
-          {data.roles.map((role) => <RoleCard key={role.role} role={role} />)}
-        </div>
-        {data.roles.length === 0 ? <p>No roles registered.</p> : null}
-      </section>
-      {me.can_change && data.can_send ? <ProjectInstruction path={path} roles={data.roles} /> : null}
-      <section aria-label="Approvals" className="grid gap-3">
-        <h2 className="font-semibold">Approvals</h2>
+      <section id="project-work" tabIndex={-1} aria-labelledby="project-work-heading"
+        className="grid gap-2 rounded-control border border-edge bg-white p-4">
+        <h2 id="project-work-heading" className="font-semibold">Pending work</h2>
+        {data.default_channel && data.default_channel.agent !== null ? (
+          <Link className="w-fit font-medium underline underline-offset-2"
+            href={`/channels/${encodeURIComponent(data.default_channel.channel_id)}#channel-reviews`}>
+            Review evidence
+          </Link>
+        ) : null}
         {data.approvals.length ? <ul className="grid gap-2">
           {data.approvals.map((item) => <li key={item.request_id} className="break-words">
             <Link className="font-medium underline" href={`/action-approval/${item.request_id}`}>
@@ -137,23 +144,36 @@ function FleetProject({ project, me }: { project: string; me: Me }) {
           </li>)}
         </ul> : <p className="text-quiet">No pending approvals.</p>}
       </section>
-      <section aria-label="Pinned decisions" className="grid gap-3">
-        <h2 className="font-semibold">Pinned decisions</h2>
-        {data.decisions.project.length || data.decisions.channel.length ? <ul className="grid gap-2">
-          {[...data.decisions.project, ...data.decisions.channel].map((item) => (
-            <li key={item.decision_id} className="break-words">{stripBidi(item.decision)}</li>
-          ))}
-        </ul> : <p className="text-quiet">No visible pinned decisions.</p>}
+      {me.can_change && data.can_send ? <ProjectInstruction path={path} project={project} roles={data.roles} /> : null}
+      <section id="project-roles" tabIndex={-1} aria-labelledby="project-roles-heading" className="grid gap-3">
+        <h2 id="project-roles-heading" className="font-semibold">Role health</h2>
+        <div className="grid min-w-0 gap-3 sm:grid-cols-2 2xl:grid-cols-3">
+          {data.roles.map((role) => <RoleCard key={role.role} role={role} />)}
+        </div>
+        {data.roles.length === 0 ? <p>No roles registered.</p> : null}
       </section>
-      <section aria-label="Allocation locks" className="grid gap-3">
-        <h2 className="font-semibold">Allocation locks</h2>
-        {data.locks.length ? <ul className="grid gap-2">
-          {data.locks.map((lock) => <li key={lock.key} className="break-words">
-            <code>{stripBidi(lock.key)}</code>{' '}· {stripBidi(lock.holder_role)} · {stripBidi(lock.status)}
-          </li>)}
-        </ul> : <p className="text-quiet">No locks held.</p>}
+      <section id="project-settings" tabIndex={-1} aria-labelledby="project-settings-heading"
+        className="grid min-w-0 gap-4 border-t border-edge pt-5">
+        <h2 id="project-settings-heading" className="font-semibold">Project settings</h2>
+        <a className="w-fit font-medium underline underline-offset-2" href="#coordinator-health">Coordinator recovery</a>
+        <section aria-label="Pinned decisions" className="grid gap-3">
+          <h3 className="font-semibold">Pinned decisions</h3>
+          {data.decisions.project.length || data.decisions.channel.length ? <ul className="grid gap-2">
+            {[...data.decisions.project, ...data.decisions.channel].map((item) => (
+              <li key={item.decision_id} className="break-words">{stripBidi(item.decision)}</li>
+            ))}
+          </ul> : <p className="text-quiet">No visible pinned decisions.</p>}
+        </section>
+        <section aria-label="Allocation locks" className="grid gap-3">
+          <h3 className="font-semibold">Allocation locks</h3>
+          {data.locks.length ? <ul className="grid gap-2">
+            {data.locks.map((lock) => <li key={lock.key} className="break-words">
+              <code>{stripBidi(lock.key)}</code>{' '}· {stripBidi(lock.holder_role)} · {stripBidi(lock.status)}
+            </li>)}
+          </ul> : <p className="text-quiet">No locks held.</p>}
+        </section>
+        <FleetSearch path={path} />
       </section>
-      <FleetSearch path={path} />
     </div>
   )
 }

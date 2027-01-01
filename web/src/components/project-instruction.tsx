@@ -18,8 +18,9 @@ type Preview = {
 }
 type Receipt = { project: string; audience: string[]; sent: number; message_ids: string[] }
 
-export function ProjectInstruction({ path, roles }: {
+export function ProjectInstruction({ path, project, roles }: {
   path: string
+  project: string
   roles: { role: string; status: string }[]
 }) {
   const [wholeProject, setWholeProject] = useState(false)
@@ -38,6 +39,7 @@ export function ProjectInstruction({ path, roles }: {
   return (
     <section aria-labelledby="instruction-heading" className="grid min-w-0 gap-3 rounded-control border border-edge bg-white p-4">
       <h2 id="instruction-heading" className="font-semibold">Send project instruction</h2>
+      <p className="text-sm [overflow-wrap:anywhere]">{stripBidi(project)}</p>
       {preview ? (
         <div className="grid min-w-0 gap-3" aria-labelledby="instruction-preview-heading">
           <h3 ref={heading} id="instruction-preview-heading" tabIndex={-1} className="font-semibold">Review the instruction</h3>

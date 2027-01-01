@@ -314,6 +314,12 @@ function ChannelView({
   const reviewRequest = useRef(0)
   const reviewRows = reviewPage?.reviews ?? detail.data?.reviews ?? []
   const nextReviews = reviewPage ? reviewPage.next_after : detail.data?.reviews_next_after
+  const reviewHeading = useRef<HTMLHeadingElement>(null)
+  useEffect(() => {
+    if (location.hash === '#channel-reviews' && reviewRows.length && reviewHeading.current) {
+      reviewHeading.current.focus()
+    }
+  }, [channelId, reviewRows.length])
   async function loadReviewPage(cursor: string) {
     const request = ++reviewRequest.current
     setReviewWaiting(true)
@@ -480,7 +486,7 @@ function ChannelView({
         {detail.data && (reviewRows.length || reviewPage) ? (
           <section aria-labelledby="channel-reviews" className="border-b border-edge px-5 py-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 id="channel-reviews" className="font-semibold">Reviews</h2>
+              <h2 ref={reviewHeading} id="channel-reviews" tabIndex={-1} className="font-semibold">Reviews</h2>
               <button
                 type="button"
                 className="rounded px-2 py-1 text-sm underline underline-offset-2 hover:bg-line"

@@ -1871,3 +1871,37 @@ test('coordinator chat keeps an uncertain request and shows real acknowledgement
   expect(screen.getByText('from fleet records.', { exact: false })).toBeTruthy()
   await isAccessible()
 })
+
+test('project navigation opens channel review evidence and returns to the selected project', async () => {
+  history.replaceState(null, '', '/fleet/selected')
+  answers['GET /state'] = () => state
+  answers['GET /fleet'] = () => ({ projects: ['other', 'selected'] })
+  answers['GET /fleet/selected'] = () => ({
+    project: 'selected', default_channel: { channel_id: 'c1', agent: 'fixture-role' },
+    can_manage: true, can_send: true, coordinator: null, roles: [], topics: [],
+    deputies: [], approvals: [], locks: [], decisions: { project: [], channel: [] },
+  })
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  answers['GET /channels/c1'] = () => ({
+    ...channel, agents: [], head_seq: 0,
+    reviews: [{
+      review_id: 'project-review', repository: 'Selected repository', pass: 1,
+      base: 'a'.repeat(40), head: 'b'.repeat(40), status: 'review_requested',
+    }],
+  })
+  answers['GET /channels/c1/messages'] = () => ({
+    messages: [], next_after_seq: 0, visible_from_seq: 1,
+    head_seq: 0, retention_revision: 0, has_more: false,
+  })
+  render(<App />)
+  expect(await screen.findByRole('heading', { name: 'selected', level: 1 })).toBeTruthy()
+  expect((await screen.findByRole<HTMLSelectElement>('combobox', { name: 'Switch project' })).value).toBe('selected')
+  expect(await screen.findByRole('navigation', { name: 'Project navigation' })).toBeTruthy()
+  fireEvent.click(screen.getByRole('link', { name: 'Review evidence' }))
+  const reviews = await screen.findByRole('heading', { name: 'Reviews' })
+  expect(document.activeElement).toBe(reviews)
+  expect(location.pathname + location.hash).toBe('/channels/c1#channel-reviews')
+  history.back()
+  expect(await screen.findByRole('heading', { name: 'selected', level: 1 })).toBeTruthy()
+  expect((await screen.findByRole<HTMLSelectElement>('combobox', { name: 'Switch project' })).value).toBe('selected')
+})
