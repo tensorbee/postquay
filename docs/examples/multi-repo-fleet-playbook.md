@@ -168,14 +168,16 @@ Startup & Context-Clear Routine:
 2. Keep `postquay agent wait --heartbeat 30s --json` running in the background.
 
 Collision-Free Monorepo Rules:
-- Before creating a SQL migration or story key, reserve it atomically from the
-  server (never guess or copy from local files):
-  - `postquay lock next --pool migrations:root --for F-Z003`
-  - `postquay lock next --pool migrations:z4   --for F-Y769`
-  - `postquay lock next --pool story-keys`
-- Before editing shared modules or opening a PR, run:
-  `postquay agent sync-check --repo acme-app --from-git`
-  Resolve any flagged overlap with the owning role before pushing.
+- Before creating a SQL migration or story key, reserve it from the project's
+  pool using `postquay agent sequence take migrations:root --operation-id UUID --json`
+  or `postquay agent sequence take story-keys:F-Z --operation-id UUID --json`.
+- Before editing shared modules, register the planned paths with
+  `postquay agent sync-check --repo acme-app --branch feature --paths src/main.rs --json`.
+  During work, refresh from the checkout with
+  `postquay agent sync-check --from-git --json`. The result identifies exact
+  path overlaps with live roles on the same repository, including other branches.
+  Clear the set when you finish with
+  `postquay agent sync-check --repo acme-app --branch feature --clear --json`.
 - During long Rust, SQL or Docker test gates, report progress so `infra` knows
   you are working and not stuck:
   `postquay agent job start --label "Wave 2 18-stage Linux gate"`

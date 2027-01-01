@@ -131,7 +131,7 @@ impl AgentTool {
                 json!(["action"]),
             ),
             Self::SyncCheck => (
-                "Check touched-file overlap when the connected server supports it.",
+                "Replace the active role's touched paths and report overlaps in the repository.",
                 json!({"repo":{"type":"string"},"branch":{"type":"string"},
                        "paths":{"type":"array","items":{"type":"string"}}}),
                 json!(["repo", "branch", "paths"]),

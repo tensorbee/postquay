@@ -23,6 +23,7 @@ mod onboard;
 mod operator_coordination;
 mod operator_memory;
 mod server_admin;
+mod touched_paths;
 mod workspace_setup;
 
 const MAX_STDIN: usize = crate::contract::STDIN_BYTES;
@@ -336,6 +337,10 @@ enum Route {
     },
     AgentFleet(Value),
     AgentFleetRequest(&'static str),
+    AgentSyncCheckGit {
+        repo: Option<String>,
+        branch: Option<String>,
+    },
     AgentChecklist {
         action: &'static str,
         item: Option<String>,
@@ -657,6 +662,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 )),
                 Err(error) => failure(error),
             }
+        }
+        Route::AgentSyncCheckGit { repo, branch } => {
+            touched_paths::from_git(session.as_deref(), repo.as_deref(), branch.as_deref())
         }
         Route::AgentFleet(operation) => {
             let Some(session) = session.as_deref() else {
@@ -3707,8 +3715,8 @@ fn route_agent_checklist(args: &[String]) -> Route {
 }
 
 fn route_agent(args: &[String]) -> Route {
-    if exact(args, &["sync-check", "--stdin", "--json"]) {
-        return Route::AgentFleetRequest("sync_check");
+    if args.first().is_some_and(|command| command == "sync-check") {
+        return touched_paths::route(&args[1..]);
     }
     if exact(args, &["approval", "request", "--stdin", "--json"]) {
         return Route::AgentFleetRequest("approval_request");
@@ -7128,7 +7136,7 @@ Project fleets:
                                 Launch a program with an approved local session.
   postquay session revoke SESSION_ID
                                 Revoke an approved local session.
-  postquay agent context --json
+  postquay agent context --json  Read the session binding, commands, limits and features.
   postquay agent decision pin --stdin [--scope channel|project] --json
   postquay agent decision supersede --stdin [--scope channel|project] --json
   postquay agent decisions [--active] [--scope channel|project] [--after SEQ] --json
@@ -7141,10 +7149,11 @@ Project fleets:
   postquay agent lock acquire KEY --json
   postquay agent lock release KEY --operation-id UUID --json
   postquay agent sequence take NAME [--count N] --operation-id UUID --json
+  postquay agent sync-check --repo NAME --branch NAME --paths PATH... --json
+  postquay agent sync-check --repo NAME --branch NAME --clear --json
+  postquay agent sync-check --from-git --json
   postquay agent sync-check --stdin --json
-  postquay agent approval request --stdin --json Read the session binding plus the versioned
-                                capability block: protocol, commands, limits and
-                                features.
+  postquay agent approval request --stdin --json
   postquay agent send --stdin --json [--attach PATH]...
                                 Publish a question or standalone status from
                                 JSON on stdin; local channels commit locally and

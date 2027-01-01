@@ -1776,7 +1776,7 @@ fn no_local_migration_is_added_for_lifecycle() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 45, "a new server migration must update this check");
+    assert_eq!(version, 46, "a new server migration must update this check");
     for table in [
         "channel_lifecycle",
         "lifecycle_tickets",

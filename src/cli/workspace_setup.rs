@@ -180,9 +180,9 @@ pub(super) fn install(
     Ok(())
 }
 
-pub(super) fn fleet_registration(root: &Path, host: Harness, project: &str, role: &str) -> Value {
+pub(super) fn repository_name(root: &Path) -> String {
     let common = git(root, &["rev-parse", "--git-common-dir"]).map(|path| root.join(path));
-    let repository = common
+    common
         .as_deref()
         .and_then(|path| path.canonicalize().ok())
         .and_then(|path| {
@@ -197,10 +197,13 @@ pub(super) fn fleet_registration(root: &Path, host: Harness, project: &str, role
                 .and_then(|name| name.to_str())
                 .map(str::to_owned)
         })
-        .unwrap_or_else(|| "workspace".to_owned());
+        .unwrap_or_else(|| "workspace".to_owned())
+}
+
+pub(super) fn fleet_registration(root: &Path, host: Harness, project: &str, role: &str) -> Value {
     json!({
         "action": "register", "project": project, "role": role,
-        "harness": host.name, "repo": repository, "worktree_path": root,
+        "harness": host.name, "repo": repository_name(root), "worktree_path": root,
         "branch": git(root, &["symbolic-ref", "--short", "-q", "HEAD"]),
         "head_sha": git(root, &["rev-parse", "--verify", "HEAD"]),
         "resume_command": host.launch(),
@@ -214,7 +217,7 @@ pub(super) fn mcp_executable() -> std::io::Result<PathBuf> {
     }
 }
 
-fn git(root: &Path, args: &[&str]) -> Option<String> {
+pub(super) fn git(root: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(root)

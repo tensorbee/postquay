@@ -126,6 +126,10 @@ pub(crate) enum Operation {
         fence: Fence,
         input: super::briefing::Handoff,
     },
+    SyncCheck {
+        fence: Fence,
+        input: crate::sync_paths::Report,
+    },
     LockList,
     LockInspect {
         fence: Fence,
@@ -1117,6 +1121,16 @@ pub(super) fn run(
                 true,
                 now,
             )?
+        }
+        Operation::SyncCheck { fence, input } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            if !input.valid() {
+                return Err(AuthError::InvalidPayload);
+            }
+            let policy =
+                crate::server::content_policy::project_policy(&tx, &context.org.org_id, id)?;
+            input.check_content(&policy)?;
+            super::touched_paths::replace(&tx, id, &fence, input, now, ttl)?
         }
         Operation::LockList => list_locks(&tx, id, now, ttl)?,
         Operation::LockInspect { fence } => {

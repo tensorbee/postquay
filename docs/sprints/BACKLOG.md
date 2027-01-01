@@ -100,7 +100,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-092 | Deterministic role briefing and explicit session handoffs | S18 | M | done | - | F-087, F-088, F-090, F-091, F-075 |
 | F-093 | Full-surface local MCP server | S18 | L | done | - | F-092, F-078 |
 | F-094 | Disjoint allocation locks and atomic sequence pools | S19 | L | done | - | F-087, F-092 |
-| F-095 | Touched-file sync registry and overlap warnings | S19 | M | pending | - | F-086, F-094 |
+| F-095 | Touched-file sync registry and overlap warnings | S19 | M | done | - | F-086, F-094 |
 | F-096 | Searchable audit trail and Markdown export | S19 | M | pending | - | F-090, F-092, F-082 |
 | F-097 | Generic human-in-the-loop action approval gates | S20 | L | pending | - | F-067, F-088, F-089 |
 | F-098 | Web fleet cockpit and operator direct-send | S20 | L | pending | - | F-069, F-087, F-094, F-096, F-097 |

@@ -5,6 +5,7 @@ mod allocation;
 mod briefing;
 mod checklist;
 mod mobility;
+mod touched_paths;
 pub(crate) use mobility::{Fence, expire_due, validate_fence};
 
 use crate::names::is_valid_short_name;

@@ -461,7 +461,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
             .expect("manifest");
     assert_eq!(manifest["format_version"].as_i64(), Some(1));
     assert_eq!(manifest["complete"].as_bool(), Some(true));
-    assert_eq!(manifest["schema_version"].as_i64(), Some(45));
+    assert_eq!(manifest["schema_version"].as_i64(), Some(46));
     assert_eq!(manifest["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(manifest["encryption"].as_str(), Some("none"));
     assert_eq!(manifest["deletions_available"].as_bool(), Some(true));
@@ -563,7 +563,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
         String::from_utf8_lossy(&restored.stdout)
     );
     let report = restored_report(&restored);
-    assert_eq!(report["schema_version"].as_i64(), Some(45));
+    assert_eq!(report["schema_version"].as_i64(), Some(46));
     assert_eq!(report["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(report["revocations"].as_u64(), Some(2));
     assert_eq!(report["deletions"].as_u64(), Some(0));
@@ -779,7 +779,9 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
         let connection = support::server::open_db(&database);
         connection
             .execute_batch(
-                "DROP TABLE fleet_sequence_receipts;
+                "DROP TRIGGER fleet_touched_paths_clear;
+                 DROP TABLE fleet_touched_paths;
+                 DROP TABLE fleet_sequence_receipts;
                  DROP TABLE fleet_sequence_pools;
                  DROP TABLE fleet_lock_releases;
                  DROP TABLE fleet_handoffs;
@@ -950,7 +952,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
     let restored_database = restored_data.join("server.sqlite3");
     assert_eq!(
         row_count(&restored_database, "PRAGMA user_version"),
-        45,
+        46,
         "serve migrates the restored set forward"
     );
     assert_eq!(
@@ -1193,7 +1195,7 @@ fi
     );
     assert_eq!(
         restored_report(&restored)["schema_version"].as_i64(),
-        Some(45)
+        Some(46)
     );
     let restored_server = TestServer::start(&restored_config, _replacement_dir);
     wait_until_ready(restored_server.address);
@@ -1740,7 +1742,7 @@ fn fleet_role_race_and_restore_preserve_the_winning_lease() {
         &set,
         &["--deletions", deletions.to_str().unwrap()],
     );
-    assert_eq!(restored_report(&restored)["schema_version"], 45);
+    assert_eq!(restored_report(&restored)["schema_version"], 46);
     let restored_server = TestServer::start(&restored_config, directory);
     wait_until_ready(restored_server.address);
     let token = access(&exchange(&restored_server, "subject-a", "restore-operator"));

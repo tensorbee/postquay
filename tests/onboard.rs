@@ -3369,31 +3369,26 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
         "finished"
     );
 
-    for (tool, command, args) in [
-        (
-            "postquay_sync_check",
-            vec!["sync-check"],
-            json!({
-                "repo":"fixture","branch":"main","paths":["src/fixture.rs"],
-            }),
-        ),
-        (
-            "postquay_approval_request",
-            vec!["approval", "request"],
-            json!({
-                "operation_id":id(),"action_class":"deploy","target":"synthetic",
-                "scope":"fixture","digest":"a".repeat(64),
-            }),
-        ),
-    ] {
-        let (failed, mcp) = lead.mcp_tool(tool, args.clone());
-        assert!(failed, "{mcp}");
-        let mut cli = vec!["run", env!("CARGO_BIN_EXE_postquay"), "agent"];
-        cli.extend(command);
-        cli.extend(["--stdin", "--json"]);
-        let output = lead.run_in(lead.folder.path(), &cli, &args.to_string());
-        assert_eq!(error_code(&output), mcp["code"].as_str().unwrap());
-    }
+    let approval = json!({
+        "operation_id":id(),"action_class":"deploy","target":"synthetic",
+        "scope":"fixture","digest":"a".repeat(64),
+    });
+    let (failed, mcp) = lead.mcp_tool("postquay_approval_request", approval.clone());
+    assert!(failed, "{mcp}");
+    let output = lead.run_in(
+        lead.folder.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "approval",
+            "request",
+            "--stdin",
+            "--json",
+        ],
+        &approval.to_string(),
+    );
+    assert_eq!(error_code(&output), mcp["code"].as_str().unwrap());
     let synthetic = format!("AKIA{}", "T".repeat(16));
     let (failed, error) = lead.mcp_tool(
         "postquay_send",
@@ -3653,4 +3648,202 @@ fn project_allocation_races_are_disjoint_and_replay_safely() {
         )
         .unwrap();
     assert_eq!(next, 0);
+}
+
+#[test]
+fn sync_check_reports_exact_overlaps_and_clears_inactive_edits() {
+    if !inside_disposable_keyring("sync_check_reports_exact_overlaps_and_clears_inactive_edits") {
+        return;
+    }
+    use serde_json::json;
+
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let lead = Computer::new();
+    let build = Computer::new();
+    let docs = Computer::new();
+    for (home, account) in [(&lead, "sam"), (&build, "maya"), (&docs, "lee")] {
+        text(&home.run(&["connect", &invite_link(&origin, account), "--yes"]));
+    }
+    text(&lead.run(&["project", "create", "sync-fixture", "--agent", "lead"]));
+    for account in ["maya", "lee"] {
+        let member: String = server
+            .open_db()
+            .query_row(
+                "SELECT account_id FROM accounts WHERE subject = ?1",
+                [account],
+                |row| row.get(0),
+            )
+            .unwrap();
+        text(&lead.run(&["project", "grant", "sync-fixture", &member]));
+    }
+    for (home, role, repo) in [
+        (&lead, "lead", "acme-app"),
+        (&build, "build", "acme-app"),
+        (&docs, "docs", "acme-infra"),
+    ] {
+        let git = home.home.path().join(repo);
+        assert!(
+            Command::new("git")
+                .args([
+                    "init",
+                    "--initial-branch",
+                    "main",
+                    "--quiet",
+                    "--separate-git-dir"
+                ])
+                .arg(&git)
+                .current_dir(home.folder.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(git.join("info/exclude"), "*\n!src/\n!src/shared.rs\n").unwrap();
+        text(&home.run(&[
+            "here",
+            "--project",
+            "sync-fixture",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+
+    let sync_lead = || {
+        lead.agent(
+            &[
+                "sync-check",
+                "--repo",
+                "acme-app",
+                "--branch",
+                "main",
+                "--paths",
+                "src/shared.rs",
+                "src/lead.rs",
+            ],
+            "",
+        )
+    };
+    assert_eq!(sync_lead()["overlaps"], json!([]));
+    let build_paths = json!({"repo":"acme-app", "branch":"feature", "paths":["src/shared.rs", "src/build.rs", "src/shared.rs"]});
+    let overlap = build.memory_tool("postquay_sync_check", build_paths.clone());
+    assert_eq!(overlap["registered"], 2);
+    assert_eq!(
+        overlap["overlaps"],
+        json!([{"path":"src/shared.rs","roles":["lead"]}])
+    );
+    assert_eq!(overlap["peers"], json!({"lead":"main"}));
+    assert_eq!(
+        build.agent(&["sync-check", "--stdin"], &build_paths.to_string()),
+        overlap
+    );
+    assert_eq!(
+        docs.agent(
+            &[
+                "sync-check",
+                "--repo",
+                "acme-infra",
+                "--branch",
+                "main",
+                "--paths",
+                "src/shared.rs"
+            ],
+            ""
+        )["overlaps"],
+        json!([])
+    );
+    assert_eq!(
+        sync_lead()["overlaps"],
+        json!([{"path":"src/shared.rs","roles":["build"]}])
+    );
+
+    let (failed, wrong_repo) = docs.mcp_tool("postquay_sync_check", build_paths.clone());
+    assert!(failed);
+    assert_eq!(wrong_repo["code"], "invalid_payload");
+    for path in [
+        "../outside",
+        "/absolute",
+        "src//file",
+        "C:/outside",
+        "src\\file",
+    ] {
+        let (failed, error) = build.mcp_tool(
+            "postquay_sync_check",
+            json!({"repo":"acme-app","branch":"feature","paths":[path]}),
+        );
+        assert!(failed, "{path}");
+        assert_eq!(error["code"], "invalid_payload");
+    }
+    let synthetic = format!("AKIA{}", "V".repeat(16));
+    let (failed, error) = build.mcp_tool(
+        "postquay_sync_check",
+        json!({"repo":"acme-app","branch":"feature","paths":[format!("src/{synthetic}.rs")]}),
+    );
+    assert!(failed);
+    assert_eq!(error["code"], "content_policy_rejected");
+    assert!(!error.to_string().contains(&synthetic));
+
+    assert!(
+        Command::new("git")
+            .args(["symbolic-ref", "HEAD", "refs/heads/next"])
+            .current_dir(build.folder.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    text(&build.run(&[
+        "here",
+        "--project",
+        "sync-fixture",
+        "--role",
+        "build",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+    assert_eq!(sync_lead()["overlaps"], json!([]));
+
+    let cleared = build.agent(
+        &[
+            "sync-check",
+            "--repo",
+            "acme-app",
+            "--branch",
+            "next",
+            "--clear",
+        ],
+        "",
+    );
+    assert_eq!(cleared["registered"], 0);
+    assert_eq!(sync_lead()["overlaps"], json!([]));
+
+    fs::create_dir_all(build.folder.path().join("src")).unwrap();
+    fs::write(build.folder.path().join("src/shared.rs"), "synthetic\n").unwrap();
+    let local = build.agent(&["sync-check", "--from-git"], "");
+    assert_eq!(local["branch"], "next");
+    assert_eq!(local["registered"], 1);
+    assert_eq!(local["overlaps"], overlap["overlaps"]);
+    build.agent(&["job", "start", "--label", "fixture"], "");
+    build.agent(&["job", "finish", "--label", "fixture"], "");
+    assert_eq!(sync_lead()["overlaps"], json!([]));
+
+    build.agent(&["sync-check", "--from-git"], "");
+    let replacement = Computer::new();
+    text(&replacement.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    text(&replacement.run(&[
+        "role",
+        "claim",
+        "build",
+        "--project",
+        "sync-fixture",
+        "--force-handover",
+        "--harness",
+        "codex",
+    ]));
+    let (failed, error) = build.mcp_tool("postquay_sync_check", build_paths);
+    assert!(failed);
+    assert_eq!(error["code"], "lease_revoked");
+    assert_eq!(sync_lead()["overlaps"], json!([]));
 }
