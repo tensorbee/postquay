@@ -977,7 +977,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
     let restored_database = restored_data.join("server.sqlite3");
     assert_eq!(
         row_count(&restored_database, "PRAGMA user_version"),
-        50,
+        52,
         "serve migrates the restored set forward"
     );
     assert_eq!(
