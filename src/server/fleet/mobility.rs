@@ -328,7 +328,7 @@ pub(super) fn observed_fleet(
     Ok(view)
 }
 
-fn validate_fence(
+pub(crate) fn validate_fence(
     tx: &Transaction<'_>,
     context: &AuthContext,
     project: &str,

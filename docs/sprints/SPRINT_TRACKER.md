@@ -93,3 +93,4 @@ Generated from done stories and completion records.
 | F-087 | Atomic cross-machine role handover and durable coordinator failover | S17 | L | not measured | 2027-01-01 |
 | F-088 | Universal wake-up bridge, active job telemetry and topic routing | S17 | M | not measured | 2027-01-01 |
 | F-089 | Pre-send security, secret, PHI and style guardrails | S17 | M | not measured | 2027-01-01 |
+| F-090 | Project pinned decisions ledger | S18 | M | not measured | 2027-01-01 |

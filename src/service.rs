@@ -2289,6 +2289,9 @@ fn offline_content(
 
 fn content_payload(value: &Value) -> &Value {
     match value["command"].as_str() {
+        Some("fleet_agent") if value["operation"]["kind"] == "decisions" => {
+            &value["operation"]["input"]
+        }
         Some("fleet_agent") => &value["operation"]["post"],
         Some("review_mutate") => &value["input"]["action"],
         _ => value,
@@ -2317,7 +2320,13 @@ fn outbound_content(
     }
     let command = match value["command"].as_str() {
         Some(command @ ("send" | "reply" | "resolve")) => command,
-        Some("fleet_agent") if value["operation"]["kind"] == "topic_send" => "send",
+        Some("fleet_agent")
+            if value["operation"]["kind"] == "topic_send"
+                || (value["operation"]["kind"] == "decisions"
+                    && value["operation"]["input"]["action"] != "list") =>
+        {
+            "send"
+        }
         Some("review_mutate") => "review_write",
         _ => return Ok(None),
     };
@@ -19883,6 +19892,17 @@ fn agent_fleet_command(
     sessions: &mut Sessions,
     session_token: &str,
 ) -> DispatchResult {
+    if value["operation"]["kind"] == "decisions" {
+        return agent_decision_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        );
+    }
     let input = (|| -> Result<Value, ErrorBody> {
         reject_fields(
             value,
@@ -19925,6 +19945,90 @@ fn agent_fleet_command(
     })();
     match input {
         Ok(input) => fleet_command(&input, request_id, journal, profiles, workers),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn agent_decision_command(
+    value: &Value,
+    request_id: &str,
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "session", "operation"],
+        )?;
+        let operation = &value["operation"];
+        reject_fields(operation, &["kind", "scope", "input"])?;
+        let input = &operation["input"];
+        let listing = field(input, "action")? == "list";
+        let (context, grant) = authorize_session(
+            sessions,
+            session_token,
+            journal,
+            if listing { "wait" } else { "send" },
+        )?;
+        crate::content_guard::workspace(Path::new(&grant.root))?.message(input)?;
+        let row = profile_access(
+            journal,
+            profiles,
+            workers,
+            context
+                .profile
+                .as_deref()
+                .ok_or_else(ErrorBody::unsupported_remote)?,
+        )?;
+        let scope = match operation["scope"].as_str() {
+            Some("project") => "project",
+            Some("channel") => "channel",
+            None if operation["scope"].is_null() && grant.fleet.is_some() => "project",
+            None if operation["scope"].is_null() => "channel",
+            _ => return Err(invalid_request()),
+        };
+        let fence = if scope == "project" {
+            grant
+                .fleet
+                .ok_or_else(ErrorBody::unsupported_remote)?
+                .fence()
+        } else {
+            Value::Null
+        };
+        let channel_id = context
+            .remote_channel_id
+            .ok_or_else(ErrorBody::unsupported_remote)?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::Decisions {
+                    channel_id,
+                    agent_id: context.agent_id,
+                    body: json!({"input": input, "scope": scope, "fence": fence}),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            replies: vec![PendingReply {
+                profile_id: row.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+            kind: DeferredKind::Fleet {
+                row,
+                project: String::new(),
+                view: false,
+                attach: false,
+                mobility: true,
+            },
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
         Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
     }
 }

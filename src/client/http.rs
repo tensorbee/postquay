@@ -537,6 +537,15 @@ pub trait RemoteApi: Send + Sync {
     fn web_link(&self, _origin: &str, _access_token: &str) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    fn decisions(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn content_policy(
         &self,
         _origin: &str,
@@ -1430,6 +1439,20 @@ impl RemoteApi for UreqRemoteApi {
             &format!("{origin}/v1/auth/web-link"),
             access_token,
             &json!({}),
+        )
+    }
+
+    fn decisions(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post_page(
+            &format!("{origin}/v1/channels/{channel}/decisions"),
+            access_token,
+            body,
         )
     }
 

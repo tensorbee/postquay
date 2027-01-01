@@ -2,7 +2,7 @@
 
 mod activity;
 mod mobility;
-pub(crate) use mobility::expire_due;
+pub(crate) use mobility::{Fence, expire_due, validate_fence};
 
 use crate::names::is_valid_short_name;
 use crate::server::AppState;

@@ -106,6 +106,9 @@ An operator creates a topic with `postquay topic create '#releases' --project cl
 
 Use `postquay agent wait --heartbeat 30s --timeout 120 --json` from the approved fleet session. It exits 10 for `new_message`, 11 for `approval_decided`, 12 for `coordinator_offline`, 13 for `lease_revoked`, 4 for `server_unreachable` and 0 for `timeout`. A job can publish its stage using `postquay agent job start|progress|finish --label LABEL --json` with an optional `--stage` or `--percent`.
 
+
+Pin an agreed ruling with `postquay agent decision pin --stdin --json`. Supply a JSON object with `decision` and `operation_id`, plus `source_thread` when the ruling came from a visible channel thread. Use `postquay agent decision supersede --stdin --json` with the new text, a fresh operation ID and the previous ID in `predecessor`. List current rulings with `postquay agent decisions --active --json`. A fleet-bound session uses project scope by default. Use `--scope channel` for a channel-only ruling. The full list retains previous rulings and provenance.
+
 ---
 
 ## 4. Agent Instructions (Copy-Paste Role Prompts)

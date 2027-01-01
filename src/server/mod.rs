@@ -19,6 +19,7 @@ mod content_policy;
 pub mod context;
 pub mod coordination;
 pub mod db;
+mod decisions;
 pub mod duties;
 pub mod error;
 pub mod events;

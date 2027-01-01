@@ -2762,3 +2762,122 @@ fn pre_send_policy_blocks_cli_and_daemon_before_queue_and_spool_writes() {
     let (_, logs) = server.stop_gracefully();
     assert!(!logs.contains(&marker));
 }
+
+#[test]
+fn pinned_decisions_keep_provenance_and_scope_through_supersession() {
+    if !inside_disposable_keyring("pinned_decisions_keep_provenance_and_scope_through_supersession")
+    {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let home = Computer::new();
+    text(&home.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&home.run(&["project", "create", "fixture-decisions", "--agent", "lead"]));
+    text(&home.run(&[
+        "here",
+        "--project",
+        "fixture-decisions",
+        "--role",
+        "lead",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+    let announcement = home.agent(
+        &["send", "--stdin"],
+        &serde_json::json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "kind": "status", "subject": "Synthetic policy",
+            "body": "Use the disposable checklist."
+        })
+        .to_string(),
+    );
+    let thread = announcement["message_id"].as_str().unwrap();
+    let pin_payload = serde_json::json!({
+        "decision": "Use the synthetic blue plan.",
+        "source_thread": thread,
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+    });
+    let pinned = home.agent(&["decision", "pin", "--stdin"], &pin_payload.to_string());
+    let retried = home.agent(&["decision", "pin", "--stdin"], &pin_payload.to_string());
+    assert_eq!(retried["decision_id"], pinned["decision_id"]);
+    assert_eq!(retried["replayed"], true);
+    let successor = home.agent(
+        &["decision", "supersede", "--stdin"],
+        &serde_json::json!({
+            "decision": "Use the synthetic green plan.",
+            "predecessor": pinned["decision_id"],
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+        })
+        .to_string(),
+    );
+    let current = home.agent(&["decisions", "--active"], "");
+    assert_eq!(current["decisions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        current["decisions"][0]["decision_id"],
+        successor["decision_id"]
+    );
+    assert_eq!(current["decisions"][0]["source"]["thread_id"], thread);
+    assert_eq!(current["decisions"][0]["author"]["label"], "lead");
+    let history = home.agent(&["decisions"], "");
+    assert_eq!(history["decisions"].as_array().unwrap().len(), 2);
+    assert_eq!(history["decisions"][0]["active"], false);
+    assert_eq!(
+        history["decisions"][1]["predecessor"],
+        pinned["decision_id"]
+    );
+    assert!(history["decisions"][0]["created_at"].is_string());
+    assert_eq!(
+        home.agent(&["decisions", "--scope", "channel"], "")["decisions"],
+        serde_json::json!([])
+    );
+    home.agent(
+        &["decision", "pin", "--stdin", "--scope", "channel"],
+        &serde_json::json!({
+            "decision": "Channel-only ruling.",
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        home.agent(&["decisions", "--active", "--scope", "channel"], "")["decisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        home.agent(&["decisions", "--active"], "")["decisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let blocked = home.run_in(
+        home.folder.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "decision",
+            "pin",
+            "--stdin",
+            "--json",
+        ],
+        &serde_json::json!({
+            "decision": format!("AKIA{}", "Q".repeat(16)),
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+        })
+        .to_string(),
+    );
+    assert_eq!(error_code(&blocked), "content_policy_rejected");
+    let total: i64 = server
+        .open_db()
+        .query_row("SELECT count(*) FROM pinned_decisions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(total, 3);
+}

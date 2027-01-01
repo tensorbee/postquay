@@ -335,6 +335,12 @@ enum Route {
         heartbeat_seconds: Option<u64>,
     },
     AgentFleet(Value),
+    AgentDecision {
+        action: Option<&'static str>,
+        scope: Option<String>,
+        active: bool,
+        after: Option<i64>,
+    },
     AgentThread {
         thread_id: String,
         cursor: Option<String>,
@@ -554,6 +560,35 @@ pub fn run(args: Vec<String>) -> ExitCode {
             after_seq,
             heartbeat_seconds,
         ),
+        Route::AgentDecision {
+            action,
+            scope,
+            active,
+            after,
+        } => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            let input = match action {
+                Some(action) => match stdin_payload() {
+                    Ok(mut input) if input.get("action").is_none() => {
+                        input["action"] = json!(action);
+                        input
+                    }
+                    Ok(_) => return failure(ErrorBody::invalid_payload()),
+                    Err(error) => return failure(error),
+                },
+                None => {
+                    json!({"action": "list", "active": active, "after": after.unwrap_or_default()})
+                }
+            };
+            service_result(service::fleet_agent(
+                session,
+                json!({
+                    "kind": "decisions", "scope": scope, "input": input,
+                }),
+            ))
+        }
         Route::AgentFleet(operation) => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -3571,6 +3606,46 @@ fn route_agent(args: &[String]) -> Route {
         && mode == "acp"
     {
         return Route::AntigravityAcp(program.clone(), args[2..].to_vec());
+    }
+    if let Some(verb @ ("decision" | "decisions")) = args.first().map(String::as_str) {
+        let (action, args) = if verb == "decisions" {
+            (None, &args[1..])
+        } else {
+            match args.get(1).map(String::as_str) {
+                Some("pin") => (Some("pin"), &args[2..]),
+                Some("supersede") => (Some("supersede"), &args[2..]),
+                Some("list") => (None, &args[2..]),
+                _ => return Route::Failure(ErrorBody::invalid_request()),
+            }
+        };
+        return match parse_command_args(args, &["scope", "after"], &["active", "stdin", "json"]) {
+            Ok((words, mut flags, switches))
+                if words.is_empty()
+                    && switches.contains("json")
+                    && (switches.contains("stdin") == action.is_some())
+                    && (action.is_none()
+                        || (!switches.contains("active") && !flags.contains_key("after"))) =>
+            {
+                let scope = flags.remove("scope");
+                if scope
+                    .as_deref()
+                    .is_some_and(|scope| !matches!(scope, "channel" | "project"))
+                {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                let after = match flags.remove("after").map(|n| n.parse::<i64>()).transpose() {
+                    Ok(after) if after.is_none_or(|after| after >= 0) => after,
+                    _ => return Route::Failure(ErrorBody::invalid_request()),
+                };
+                Route::AgentDecision {
+                    action,
+                    scope,
+                    active: switches.contains("active"),
+                    after,
+                }
+            }
+            _ => Route::Failure(ErrorBody::invalid_request()),
+        };
     }
     if exact(args, &["mcp"]) {
         return Route::AgentMemoryMcp;
@@ -6780,7 +6855,10 @@ Project fleets:
                                 Launch a program with an approved local session.
   postquay session revoke SESSION_ID
                                 Revoke an approved local session.
-  postquay agent context --json Read the session binding plus the versioned
+  postquay agent context --json
+  postquay agent decision pin --stdin [--scope channel|project] --json
+  postquay agent decision supersede --stdin [--scope channel|project] --json
+  postquay agent decisions [--active] [--scope channel|project] [--after SEQ] --json Read the session binding plus the versioned
                                 capability block: protocol, commands, limits and
                                 features.
   postquay agent send --stdin --json [--attach PATH]...
