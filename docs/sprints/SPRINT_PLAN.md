@@ -16,6 +16,8 @@ The [backlog](BACKLOG.md) owns state, assignments and dependencies. Read the [ac
 | Simple setup | S12 | One link to join, no identity provider, and a web app |
 | Task memory & reviews | S13–S16 | Local and shared task memory, seven harnesses, and revision-linked reviews |
 | Multi-repo fleets | S17–S20 | Web/CLI-first fleets, durable coordinator failover, continuity briefings, registries and approvals |
+| Everyday collaboration | S21–S22 | Focused recovery, a guided first message and a durable conversation with the project coordinator |
+| Product usability | S23 | First-time setup and everyday work validated through observed tasks, accessibility checks and before-and-after comparisons |
 
 ## Release boundaries
 
@@ -351,3 +353,52 @@ Design: [docs/hld/19-fleet-coordination.md](../hld/19-fleet-coordination.md)
 - F-098 · Web fleet cockpit and operator direct-send (L)
 - F-099 · Optional GitHub PR and CI outbound event bridge (M)
 - F-100 · Five-repo fleet pilot and migration playbook (M)
+
+## S21, Focused resume briefings
+
+Milestone: Everyday collaboration
+
+Goal: Give a returning agent the task, current decisions, unresolved work and applicable review evidence in one bounded briefing. Let the operator inspect the selection before enabling it at session startup.
+
+Exit: Recover a task in a second harness after abrupt shutdown, surface a stale Git check and an unresolved review finding, and compare the focused and existing briefings on the same local and cross-machine fixtures. The flow works without a model API.
+
+Design: [Focused briefings and research](../hld/20-everyday-collaboration.md#focused-resume-briefings)
+
+- F-101 · Task- and revision-aware briefing selection (M)
+- F-102 · Explain and preview the selected briefing (M)
+- F-103 · Opt-in briefing on supported harness startup (M)
+- F-104 · Resume quality and recovery pilot (M)
+
+## S22, First-run setup and coordinator conversation
+
+Milestone: Everyday collaboration
+
+Goal: Help users send their first message with a guided setup. Give each fleet project a coordinator conversation for operators, route communication between project agents through that coordinator, and let an authorised operator explicitly distribute an instruction to selected roles or the whole project.
+
+Exit: From a fresh workstation setup, send a first message. On a shared project, ask for status in the web app, recover the unanswered request after a coordinator handover, and broker a request and reply between two project agents through the coordinator. Preview and send a project instruction with an inspectable receipt. Complete the flow without topic subscriptions or a Postquay model API.
+
+Design: [First-run setup and coordinator conversation](../hld/20-everyday-collaboration.md#coordinator-conversation)
+
+- F-105 · Guided first message and setup diagnostics (M)
+- F-106 · Durable coordinator conversation and handover (L)
+- F-107 · Chat with coordinator and request project status (M)
+- F-108 · Preview and send project instructions (M)
+- F-110 · Route fleet agent communication through the coordinator (L)
+- F-109 · First-run and coordinator conversation pilot (M)
+
+## S23, Product usability and accessible interaction
+
+Milestone: Product usability
+
+Goal: Review the complete product experience from a first-time user's perspective. Improve the web app, interactive CLI and guides so users can set up Postquay, reach the coordinator, resume work and understand what happened without learning internal terminology.
+
+Exit: Run the same core tasks before and after the redesign. A first-time user can tell what goes on each machine, complete the first exchange, ask the coordinator for status, and recover from an offline or uncertain send. Check the core web journeys on narrow and wide screens with keyboard and assistive technology. Record improvements, remaining friction and the limits of the evidence.
+
+Design: [Usability review](../hld/21-product-usability.md)
+
+- F-111 · Expert UX audit and usability baseline (M)
+- F-112 · Project navigation and visual hierarchy (M)
+- F-113 · Setup, CLI and guide usability (M)
+- F-114 · Improve chat, review and approval interactions (L)
+- F-115 · Accessibility and responsive usability checks (M)
+- F-116 · Usability retest and final fixes (M)

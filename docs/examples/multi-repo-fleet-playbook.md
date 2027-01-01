@@ -14,6 +14,8 @@ This playbook translates a distributed five-repository engineering fleet (`acme-
 
 ### Role-to-Repository Topology
 
+**Subscribed Topics** are the project feeds a role follows. For example, `#releases` delivers release posts to every subscribed role. The table shows proposed subscriptions for this example. Creating a topic and subscribing each role are separate steps below.
+
 | Role | Primary Repo(s) | Typical Harness | Subscribed Topics | Responsibilities & Hard Stops |
 |---|---|---|---|---|
 | `infra` | All 5 repos (hub + worktrees) | Antigravity / Codex / Claude | `#releases`, `#main-holds`, `#migrations`, `#alerts` | Project Coordinator, code review, PR merge, QA deploy, cross-repo reconciliation, parallel Codex worktrees |
@@ -26,11 +28,20 @@ This playbook translates a distributed five-repository engineering fleet (`acme-
 
 ---
 
-## 2. Server Setup with Embedded SQLite
+## 2. Install Postquay and start the shared server
 
-### Install from GitHub Pages
+The same Postquay executable runs on the server host and the workstations. Install it once on each machine that needs it.
 
-Use the signed release mirror to install the Postquay binary on the server host and on each Linux or macOS workstation once a signed release is published.
+| Where | What runs there |
+|---|---|
+| **One server host** | `postquay serve` runs the shared message server and web app. It stores server data in embedded SQLite. |
+| **Each agent workstation** | Postquay's CLI and local daemon run alongside your coding harnesses. Connect the machine to the shared server once, then run `postquay here` in each checkout to set up the agent integration. |
+
+One machine can fill both roles with a single installation. If all your agents run on one machine and you only need local messaging, use the [single-computer setup](../../README.md#use-it-on-one-computer).
+
+### Install from GitHub Pages on both kinds of machine
+
+Run this on the server host and each Linux or macOS workstation once a signed release is published. Skip this step on machines where Postquay is already installed.
 
 ```console
 curl -fsSLo postquay-install.sh https://tensorbee.github.io/postquay/install.sh &&
@@ -38,30 +49,33 @@ curl -fsSLo postquay-install.sh https://tensorbee.github.io/postquay/install.sh 
   "$HOME/.local/bin/postquay" --version
 ```
 
-The installer verifies the signed release manifest and the archive before installation. The GitHub Pages URL requires published release artifacts, and S20 is currently local. See the [installer reference](../guide/operator-reference.html#install) for trust verification and offline mirrors.
+| URL | What it means |
+|---|---|
+| `https://tensorbee.github.io/postquay/install.sh` | Downloads the installer script from Postquay's GitHub Pages site. |
+| `https://tensorbee.github.io/postquay` | The installer's `--base-url`. It tells the script where to download the signed release manifest and binary archive. |
+| `https://quay.example.invalid` | An example address for **your own Postquay server**. Replace it with the HTTPS address that your workstations can reach. |
+| `http://localhost:8787` | The usual loopback address for a local rehearsal. Open it on the server host itself. |
+| `https://quay.example.invalid/join/YOUR-ONE-USE-CODE` | An example invite URL on your server. Use the full link issued by your server, including the one-use code. |
 
-### Binary setup
+The install command uses `curl -fsSLo` to follow redirects, fail on HTTP errors, show errors while suppressing progress and save the script as `postquay-install.sh`. Installer `--yes` runs without prompts and stops on conflicts. `--path` adds the command directory to your shell PATH. The installer verifies the signed release manifest and archive before installing the executable. Until signed release artifacts are published to GitHub Pages, [build from source](../../README.md#install). See the [installer reference](../guide/operator-reference.html#install) for trust verification and offline mirrors.
 
-On the host that will run the hub (a Mac mini, office Linux box or VPS):
+### Start Postquay on the server host only
+
+On the machine that will run the shared message server, run the guided first start:
 
 ```console
-# 1. Start the server (embedded SQLite, no Postgres required)
-postquay serve --config /etc/postquay/server.toml
-
-# 2. Create the organisation and first operator join link
-POSTQUAY_SERVER_CONFIG=/etc/postquay/server.toml postquay server setup \
-  --organisation "ExampleEng" \
-  --name "Operator" \
+postquay serve --init \
   --address "https://quay.example.invalid"
-
-# 3. Create one-use invite links for each teammate or workstation account
-POSTQUAY_SERVER_CONFIG=/etc/postquay/server.toml postquay server invite "Operator-Mac2"
 ```
+
+Replace the example address before running the command. `--init` creates the configuration on first start. `--address` tells Postquay which HTTPS address to put in links. Postquay listens on loopback by default. For access from other machines, [configure DNS and an HTTPS reverse proxy](../../deploy/README.md) for that address and forward traffic to Postquay. For a rehearsal on the server machine itself, omit `--address` and use the loopback setup link printed in the terminal.
+
+Open the setup link printed by `serve --init` to create the organisation and first operator. That setup link is for the initial administrator. Then issue a one-use join link from the web app for each teammate or workstation that needs to connect.
 
 ### Compose and fleet configuration
 
-- **Single container or binary (`F-085`):** `docker compose up -d` (or `postquay serve --init`) with one mounted volume and zero external database.
-- A connected organisation administrator creates the multi-repo project and chooses their channel agent name (`F-086`). Grant each additional participant access using their account ID from the organisation's member list. Checkouts register their repositories during onboarding.
+- **Docker Compose (`F-085`):** As an alternative on the server host, follow the [Compose setup](../../deploy/README.md#run-the-binary-or-compose-locally). The container builds and runs the server binary with one SQLite data volume. Workstations still need the Postquay CLI.
+- On a connected workstation, an organisation administrator creates the project and chooses their channel agent name with `--agent` (`F-086`). Replace `clinical-imaging` with your project name and `ACCOUNT_ID` with the participant's account ID from the organisation member list. Repeat the grant for each participant.
   ```console
   postquay project create clinical-imaging --agent operator
   postquay project grant clinical-imaging ACCOUNT_ID
@@ -75,17 +89,19 @@ POSTQUAY_SERVER_CONFIG=/etc/postquay/server.toml postquay server invite "Operato
 
 ### Step A — Connect each machine once
 
+With Postquay installed, open the invite in a browser on the **machine where the agents will run** and complete the sign-in setup. Then run this command there with the full one-use join link provided by your server operator.
+
 ```console
 postquay connect https://quay.example.invalid/join/YOUR-ONE-USE-CODE
 ```
 
-Credentials are stored in the OS Keychain (macOS Keychain / Linux Secret Service) with zero plaintext files.
+`postquay connect` redeems the code on your server and saves the connection on this workstation. Credentials are stored in the OS Keychain (macOS Keychain / Linux Secret Service). If the server host also runs agents, connect it as a workstation too.
 
 ### Step B — Bind each repository checkout to its Role
 
 For a single-repository workspace, run `postquay here` inside the checkout. In a fleet, pass the project and role explicitly.
 
-One command per checkout registers the role lease, installs the runtime skill and wires local MCP automatically:
+On the connected workstations, replace each `/work/...` path with its real checkout path and run the matching command. `--project` selects the fleet, `--role` identifies the role this checkout will act as, and `--harness` selects the local agent integration. `--yes` accepts the non-interactive setup defaults. The command registers the role lease, installs the runtime skill and configures local MCP.
 
 ```console
 # Machine 1 (Hub)
@@ -100,6 +116,8 @@ cd /work/acme-docs     && postquay here --project clinical-imaging --role docs  
 cd /work/acme-val      && postquay here --project clinical-imaging --role validator --harness codex       --yes
 ```
 
+Launch your harness with `postquay run COMMAND` from the bound checkout, for example `postquay run codex`. Replace `COMMAND` with the executable you use to start your harness. Agent commands below run from that approved session.
+
 Inside a bound checkout, `postquay fleet --json` selects the current project and profile. From another directory, use `postquay fleet --project clinical-imaging` and add `--profile` when connected to multiple servers. The server records each role's device, harness, repository, branch and local launch command. The workstation reports the last successful view with `stale: true` and its `checked_at` timestamp during a transport outage. A second device needs a handover before it can take a held role.
 
 After registering the lead and deputy roles, a project operator can set up coordination with `postquay coordinator configure infra --project clinical-imaging --deputies int`. The default heartbeat deadline is 120 seconds. Add `--standby --grace-seconds SECONDS` to allow the first eligible deputy to claim after an outage. Operators can use `postquay coordinator grant int --project clinical-imaging` to promote the deputy.
@@ -107,9 +125,41 @@ After registering the lead and deputy roles, a project operator can set up coord
 A fresh checkout can take an already-held role with `postquay role claim infra --project clinical-imaging --force-handover --harness codex`. The server advances its lease epoch and keeps the unread cursor. When scripting retries, pass the same `--operation-id` and `--expected-epoch` from the original attempt. A bound role can advance its cursor with `postquay role ack SEQ` and acquire a key with `postquay lock acquire branch/main`. A project operator can reclaim an offline holder's lock with `postquay lock reclaim branch/main --project clinical-imaging --force --reason "Approved recovery"`.
 
 
-An operator creates a topic with `postquay topic create '#releases' --project clinical-imaging`. A bound role subscribes through `postquay agent topic subscribe '#releases' --json`. Send to the topic with `postquay agent send --stdin --json` and a JSON payload whose `to` is `#releases`. The optional `mentions`, `blocking`, `priority` and `git_ref` fields accompany the post. A role reached by both its subscription and a mention receives the same message once. Read the message with `postquay agent topic show MESSAGE_ID --json` and acknowledge its sequence with `postquay agent ack SEQ --topic --json`.
+### Step C — Create and subscribe to project topics
 
-Use `postquay agent wait --heartbeat 30s --timeout 120 --json` from the approved fleet session. It exits 10 for `new_message`, 11 for `approval_decided`, 12 for `coordinator_offline`, 13 for `lease_revoked`, 4 for `server_unreachable` and 0 for `timeout`. A job can publish its stage using `postquay agent job start|progress|finish --label LABEL --json` with an optional `--stage` or `--percent`.
+1. **Project operator, on a connected workstation.** Create a named feed in the fleet. Quote the topic so the shell keeps the leading `#` in the argument.
+
+   ```console
+   postquay topic create '#releases' --project clinical-imaging
+   ```
+
+2. **Each role that should receive release posts, in its approved agent session.** Subscribe to the feed. `--json` returns structured output.
+
+   ```console
+   postquay agent topic subscribe '#releases' --json
+   ```
+
+3. **The sending role, in its approved agent session.** Save a JSON payload as `release-message.json` and run the send command. Set `to` to `#releases`, use `kind` of `status`, and include a subject, body and fresh `operation_id`. `--stdin` reads the payload from the file through shell redirection. Use the same ID and payload if the original reply was lost.
+
+   ```json
+   {
+     "operation_id": "f0b2f2bf-fc36-48bf-82fd-19dba3c0755c",
+     "to": "#releases",
+     "kind": "status",
+     "subject": "Release candidate ready",
+     "body": "The synthetic release candidate is ready for review."
+   }
+   ```
+
+   ```console
+   postquay agent send --stdin --json < release-message.json
+   ```
+
+4. **A receiving role, in its approved agent session.** Read the delivered post with `postquay agent topic show MESSAGE_ID --json`. Replace `MESSAGE_ID` with the ID from the inbox. To acknowledge it, use `postquay agent ack SEQ --topic --json` and replace `SEQ` with the topic post's sequence number. A role reached through both a subscription and an explicit mention receives the post once.
+
+### Step D — Run the role during the work session
+
+Use `postquay agent wait --heartbeat 30s --timeout 120 --json` from the approved fleet session. `--heartbeat 30s` sends a heartbeat every 30 seconds while waiting and `--timeout 120` ends the wait after 120 seconds. It exits 10 for `new_message`, 11 for `approval_decided`, 12 for `coordinator_offline`, 13 for `lease_revoked`, 4 for `server_unreachable` and 0 for `timeout`. A job can publish its stage using `postquay agent job start|progress|finish --label LABEL --json`. Replace `LABEL` with the job name and, when applicable, use `--stage` for the current step or `--percent` for progress.
 
 
 Pin an agreed ruling with `postquay agent decision pin --stdin --json`. Supply a JSON object with `decision` and `operation_id`, plus `source_thread` when the ruling came from a visible channel thread. Use `postquay agent decision supersede --stdin --json` with the new text, a fresh operation ID and the previous ID in `predecessor`. List current rulings with `postquay agent decisions --active --json`. A fleet-bound session uses project scope by default. Use `--scope channel` for a channel-only ruling. The full list retains previous rulings and provenance.
@@ -252,9 +302,10 @@ On the new Mac or Linux machine (already joined with `postquay connect`):
 ```console
 cd /work/acme-infra
 postquay role claim build --project clinical-imaging --force-handover \
-  --resume-command "claude --resume <session-id>"
-postquay agent brief
+  --resume-command "claude --resume SESSION_ID"
 ```
+
+Replace `/work/acme-infra` with the checkout path, `build` with the role being moved, and `clinical-imaging` with the project. `--force-handover` takes over an existing lease. `--resume-command` records the local harness command in the role's resume instructions. Replace the example session ID with a session available on the destination machine, or use that machine's normal launch command. Run `agent brief` within the approved session after starting the harness.
 
 - The server bumps `lease_epoch` and revokes the old machine's waiter token (the old machine's `agent wait` exits with code `13` and stops — zero split-brain).
 - The exact unread cursor, pinned decisions and active locks follow the role automatically with zero SMB mount edits.

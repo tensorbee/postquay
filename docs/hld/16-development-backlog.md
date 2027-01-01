@@ -705,3 +705,105 @@ Add an opt-in outbound `ETag` poller inside `postquay serve` (requiring zero inb
 Run an end-to-end synthetic five-repository, multi-home, multi-harness pilot mirroring the real hub-and-spoke workflow (role handover, coordinator crash and deputy failover, concurrent migration/story-key lock races, touched-file overlap, pre-send secret refusal, human approval gate, outbound PR/CI stub events and legacy SMB cutover) and update both HTML guides and [the five-repo playbook](../examples/multi-repo-fleet-playbook.md). Follow [the design](19-fleet-coordination.md#web-operator-cockpit-action-approvals-and-optional-github-prci-bridge).
 
 **Acceptance**  Execute the complete synthetic five-repo pilot on loopback with disposable homes, verify zero leaked secrets and clean daemon teardown, confirm `tests/guide.rs` validates every copyable command in both HTML guides and `python3 scripts/verify.py` passes cleanly.
+
+## S21, Focused resume briefings
+
+### F-101, Task- and revision-aware briefing selection
+
+Extend task resume and the role briefing with an optional focused view. Reuse the existing records and visibility checks. Order the current goal, blockers, decisions and review evidence by relevance and applicability. Follow the [briefing design](20-everyday-collaboration.md#focused-resume-briefings).
+
+**Acceptance**  Given the same task, target and authorised journal revision, the response is repeatable and bounded. It preserves applicable blockers and unresolved findings or signals required items that need another page. It flags stale check evidence, excludes superseded decisions from current guidance, and reveals no private or out-of-scope records. Exercise both local task memory and the shared role briefing.
+
+### F-102, Explain and preview the selected briefing
+
+Expose a read-only preview of the actual briefing with source references and selection reasons the caller is authorised to see. Use the same selection and limits as the agent view.
+
+**Acceptance**  A preview against a pinned context revision matches the payload used by resume. An authorised viewer can trace relevant decisions, omissions and stale evidence. Inaccessible or retired records are neither disclosed nor inferable from counts, IDs or reason messages. Preview creates no message, receipt or new memory record.
+
+### F-103, Opt-in briefing on supported harness startup
+
+Reuse the workstation-side agent CLI and local MCP contract to deliver an explicitly enabled resume briefing in supported harnesses. Document a manual path per host.
+
+**Acceptance**  Verify startup on two versioned harnesses using disposable projects. Show one injection per configured resume target and logical startup, correct suppression of duplicate continuation callbacks, and separate handling of a deliberately changed task or target. Abort and restart without a clean exit. An unavailable hook, revoked session or disabled opt-in leaves the documented manual flow usable when permissions allow. The server never launches the harness.
+
+### F-104, Resume quality and recovery pilot
+
+Compare the focused and existing briefings on a shared synthetic evaluation set inspired by LongMemEval and MemOrch. Include local restart and a cross-device recovery with the origin unavailable.
+
+**Acceptance**  Record relevant evidence retained, irrelevant items included, stale claims flagged, unsupported answers withheld, briefing size and time to obtain a usable packet. Cover conflicting updates, a revised checkout, an unanswered request, source retirement and revocation. Require zero unauthorised content and preserve required blockers or expose overflow explicitly. Report harness versions and evidence limits.
+
+## S22, First-run setup and coordinator conversation
+
+### F-105, Guided first message and setup diagnostics
+
+Build on current install, join and workspace setup commands. Lead with the choice between one computer and a shared team server. Show the next action, what it will change and where to run it. Follow the [first-run design](20-everyday-collaboration.md#first-run-setup).
+
+**Acceptance**  A fresh operator completes a local first exchange without an account or server. A second user joins a disposable shared project, starts an existing harness and sees a reply. Diagnostics identify the installation, connection, binding and harness delivery capability independently. Re-running setup preserves unrelated configuration. Test invalid invites, unreachable servers and manual inbox fallback. Record time, steps and where a first-time user gets stuck.
+
+### F-106, Durable coordinator conversation and handover
+
+Add an authorised request and reply path for the project coordinator. Reuse fleet identity, message delivery and receipts. The conversation identifies the stable coordinator function and attributes each message to the actual human or role holder. Follow the [routing design](20-everyday-collaboration.md#coordinator-conversation).
+
+**Acceptance**  Send an operator request, lose the acknowledgement and retry without duplication. Keep an unanswered request while the coordinator is offline. After authorised failover, a successor handles it once and an old lease cannot reply or acknowledge it. Preserve the earlier messages and authorship. Verify access for permitted participants and refusal for cross-project, revoked, view-only and unauthorised callers. Exercise archival and retention, including stale retries.
+
+### F-107, Chat with coordinator and request project status
+
+Add a dedicated conversation view in the fleet cockpit. Present current coordinator, a human-readable composer, request status, explicit delivery evidence and replies. Provide a quick status request plus a factual snapshot from existing fleet records.
+
+**Acceptance**  The operator can open the project, ask for status, see a pending offline request and receive a real agent reply after reconnect. The UI distinguishes stored request, agent acknowledgement and reply. The snapshot shows its update time, never masquerades as an agent response, and remains available without model credentials. Test keyboard navigation, narrow screens, author labels, redaction and a retry after an uncertain send.
+
+### F-108, Preview and send project instructions
+
+Send instructions to the coordinator through the ordinary conversation. Provide a distinct operator action to publish an instruction to selected roles or the whole project. Reuse F-098 delivery and policy checks. Require an audience preview and explicit send. The operator does not have to create or select a topic.
+
+**Acceptance**  Sending a directive in chat reaches only the authorised coordinator conversation. Preview displays the intended project, audience and scope and sends nothing. Changed membership, recipient resolution or text invalidates the preview. Confirm sends once under retry and shows the committed audience and receipt. An agent proposal, received chat message or accepted delivery cannot grant permissions, approve an action or send to a wider audience.
+
+### F-110, Route fleet agent communication through the coordinator
+
+Enforce coordinator-mediated communication for fleet project agents at server delivery. An agent asks the current coordinator to contact another role and receives the answer through the coordinator. Preserve original attribution for relayed content. Operational events and authorised human sends use their existing distinct authorities. Follow the [project agent routing design](20-everyday-collaboration.md#project-agent-routing).
+
+**Acceptance**  Have one worker ask for information from another. The coordinator sees the intent, forwards the request, receives the reply and returns it to the original worker with traceable authorship. Hold unanswered work while the coordinator is unavailable and continue once under a new lease after failover. Refuse direct worker-to-worker delivery through messages, replies, mentions, topics or older clients. Route agent-authored review and task notices through the coordinator while retaining their original author, assigned reviewer and target revision where applicable. Show the coordinator path in the refusal and keep prior history readable under its existing permissions. Verify official system notifications, human broadcasts and standalone local messaging continue to work without providing an agent bypass.
+
+### F-109, First-run and coordinator conversation pilot
+
+Exercise a newcomer setup, status request, coordinator failover and project instruction as one coherent experience. Update the quickstart, operator reference and fleet playbook with workstation and server boundaries.
+
+**Acceptance**  Run a documented local first-message rehearsal and a disposable two-workstation scenario from setup through a coordinator reply, a brokered agent request and broadcast preview. Record steps, active time, wrong turns, recovery and fallback. Use synthetic messages without a Postquay model key or topic subscriptions. Verify that an unreachable coordinator is understandable, duplicate sends are prevented and the operator can distinguish all message states.
+
+## S23, Product usability and accessible interaction
+
+### F-111, Expert UX audit and usability baseline
+
+Review the web app, interactive CLI and onboarding guides from the perspectives of a solo developer, an invited teammate and a server operator. Follow the [audit and task design](21-product-usability.md#audit-and-task-baseline).
+
+**Acceptance**  Rehearse the core journeys against synthetic data before redesign. Record the screen or command, observed confusion or failure, severity, likely cause and where the fix belongs. Establish a reproducible baseline for time, success without help, wrong turns and recovery. Separate expert findings, scripted evidence and observed user behaviour. Prioritise fixes by their effect on the task.
+
+### F-112, Project navigation and visual hierarchy
+
+Use the audit to organise the project around its everyday actions and keep project identity, coordinator state and pending work visible. Establish a compact set of reusable visual treatments and labels.
+
+**Acceptance**  Starting from the landing page, users can choose the correct project, find coordinator chat, pending work, review evidence and project settings. Show before-and-after wide and narrow layouts. Verify keyboard navigation, existing deep links and restoration of the correct project when following a notification or returning from a linked record.
+
+### F-113, Setup, CLI and guide usability
+
+Use the same terminology and step order across app prompts, interactive commands and guides. Clarify which machine runs each command, what the URL or argument means and how the user verifies success. Keep advanced setup discoverable from the relevant step.
+
+**Acceptance**  From a clean disposable home, follow the documented one-computer and team routes verbatim with example values replaced. Recover from an expired invite, missing harness and unreachable server using the guidance shown at the failure. Copyable commands have an explicit machine, working directory and parameter explanation. Existing automation keeps its command syntax, JSON output and exit semantics.
+
+### F-114, Improve chat, review and approval interactions
+
+Improve everyday project interactions and failure states using the existing coordinator route, review evidence and human approval controls. Keep recipient, author, project, revision and action scope visible where they matter.
+
+**Acceptance**  In a fixture with two projects, users can ask the correct coordinator, tell stored from acknowledged and answered, recover an uncertain send without duplication, find the evidence for an exact review revision, and preview or cancel an instruction or approval. A stale or unauthorised action stays blocked and offers an appropriate recovery. Refresh and failover preserve the visible context and draft where supported.
+
+### F-115, Accessibility and responsive usability checks
+
+Apply the [accessibility test plan](21-product-usability.md#accessibility-and-responsive-layout) to the redesigned journeys and fix issues observed there.
+
+**Acceptance**  Complete the selected web journeys by keyboard, check screen-reader names, reading order and status announcements, verify focus after navigation and dialog dismissal, and verify contrast and reflow at narrow widths and zoom. Check readable CLI help and error output in a narrow no-colour terminal. Record browser, assistive technology, OS and cases tested. Report unverified combinations and the scope of any standards checks.
+
+### F-116, Usability retest and final fixes
+
+Repeat the tasks on the settled build, fix the most disruptive remaining issues and update the guides to match the revised experience. Use the [retest method](21-product-usability.md#retest-and-evidence).
+
+**Acceptance**  Publish a before-and-after table of independent task completion, time, wrong turns and recovery. When first-time participants are available, observe them using disposable data and record sample size and conditions. Label scripted runs separately. Fix or explicitly track any blocker in a core journey, rerun the affected checks and ensure the guides still match the shipped commands.

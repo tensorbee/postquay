@@ -1,12 +1,12 @@
 # Publishing a release
 
-Users install Postquay the way they install rustup:
+After a signed release is published, run the installer on each agent workstation and on a server host that runs the binary directly:
 
 ```console
 curl -fsSL https://tensorbee.github.io/postquay/install.sh | sh
 ```
 
-The installer picks the right build for the computer, checks its signature and SHA-256, asks before it installs, and puts `postquay` in `~/.local/bin`. For scripts, use `| sh -s -- --yes`. Afterwards `postquay self update` fetches new versions from the same address.
+This GitHub Pages URL distributes the executable. Your team's message server has its own HTTPS address, and the join links come from that server. The installer picks the right build for the computer, checks its signature and SHA-256, asks before it installs, and puts `postquay` in `~/.local/bin`. For scripts, use `| sh -s -- --yes`. Afterwards `postquay self update` fetches new versions from the same address.
 
 Apple signing and notarisation are not used. macOS checks for them on files that a browser has marked as downloaded, and `curl` does not add that mark. The operator chose this on 2026-12-26. Someone who downloads an archive in a browser may still see a macOS warning.
 

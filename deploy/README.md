@@ -67,7 +67,8 @@ the sprint review, not a defect):
 
 ### 2. Provision
 
-Copy this directory to the host, then run as root:
+Copy the `deploy/` directory and the Linux Postquay executable to the server
+host. From the parent of the copied `deploy/` directory, run as root:
 
 ```console
 deploy/provision.sh \
@@ -77,6 +78,14 @@ deploy/provision.sh \
   --binary /root/postquay \
   --yes
 ```
+
+| Option | Value to supply |
+|---|---|
+| `--domain` | The server's DNS hostname, without `https://`. The script uses it for Caddy and the HTTPS origin in generated links. |
+| `--acme-email` | The email address used for certificate registration. |
+| `--admin-cidr` | The source IPv4 network allowed to reach SSH when the firewall is applied. |
+| `--binary` | The path to the executable you copied to the server. |
+| `--yes` | Confirms the script should provision without prompting. |
 
 The script creates the `postquay` user, `/var/lib/postquay` (0700) and
 `/etc/postquay`, installs the binary and rendered configuration, installs and
@@ -138,6 +147,12 @@ ss -ltn | grep 8787
 ```console
 deploy/pilot-check.sh --domain comms.example.invalid --host root@203.0.113.10
 ```
+
+The `/livez` URL checks whether the server process is running. The `/readyz`
+URL checks whether it is ready to accept work. Both URLs above use the server
+host's loopback interface. In the workstation command, `--domain` selects the
+HTTPS hostname to check and `--host` gives the SSH login for the host checks.
+Replace both example values.
 
 The script prints `PASS`, `FAIL` and `MANUAL` lines and a final record. It
 never reads a token, invitation code or key. Copy the record into the operator
@@ -281,7 +296,15 @@ synthetic sign-in and a synthetic message. Never downgrade the schema in place.
 
 ## Run the binary or Compose locally
 
-For a single-binary server, use the guided first start.
+Choose one machine to host the shared server. Use either the Postquay
+executable on that machine or the Compose container. Both serve the same web
+app and store server data in SQLite. Each agent workstation installs the
+Postquay CLI and connects with the one-use link issued by this server.
+
+### Option A — Run the binary on the server host
+
+Install the executable first. On the server machine, run the guided first
+start:
 
 ```console
 postquay serve --init
@@ -293,13 +316,49 @@ The default listener is loopback. A first start writes an owner-only server conf
 postquay serve --init --config /path/to/server.toml --data-dir /path/to/postquay-data --organisation "Example Engineering" --name "Operator"
 ```
 
-Keep the output with the person setting up the server. It contains the one-use link. Reruns read existing configuration and preserve the existing organisation. Set `--listen` and `--address` when creating the configuration. For later changes, edit the configuration after stopping the server. Validate it with `postquay serve --config /path/to/server.toml --check-config`.
+| Option | Meaning |
+|---|---|
+| `--init` | Creates the first configuration if it is missing and starts the server. |
+| `--config` | Path on the server host for `server.toml`. Use the same path for later starts and config checks. |
+| `--data-dir` | Absolute path on the server host for SQLite and other server state. Preserve it across restarts. |
+| `--organisation`, `--name` | Names for the organisation and first operator. Supplying both creates the first operator join link from the terminal. |
+| `--listen` | Local IP and port the server listens on. The default is `127.0.0.1:8787`. |
+| `--address` | The origin used in browser and join links. Set it to the HTTPS address workstations will use, with DNS and a reverse proxy configured for it. |
 
-For a local container server, run from the repository root.
+Keep the one-use link with the person setting up the server. Reruns preserve
+the existing configuration and organisation. To change settings later, stop
+the server, edit the file and validate it with
+`postquay serve --config /path/to/server.toml --check-config`. For
+administration commands with a custom config, set `POSTQUAY_SERVER_CONFIG`
+to the same path.
+
+### Option B — Run Compose on the server host
+
+From the repository root on the server host, run:
 
 ```console
 docker compose -f deploy/docker-compose.yml up --build -d
 docker compose -f deploy/docker-compose.yml exec postquay postquay server setup --organisation "Example Engineering" --name "Operator" --address http://localhost:8787
 ```
 
-The image builds the locked binary for the platform used by Docker. Compose publishes the container's listener on host loopback and mounts one named data volume at `/var/lib/postquay`. Configure HTTPS at the reverse proxy before using the server from other computers. Use its HTTPS origin when issuing links. Keep the existing volume when replacing the container. Back up through the embedded SQLite backup command and preserve the independent deletion and revocation logs separately.
+`-f` selects the Compose file, `--build` builds the image before starting it,
+and `-d` leaves it running in the background. `exec postquay` runs the setup
+command inside the running Compose service named `postquay`. The
+`http://localhost:8787` example is for a browser on the server host. For
+other computers, configure HTTPS at the reverse proxy and replace
+`--address` with that HTTPS origin before creating links.
+
+The image builds the locked binary for the platform used by Docker. Compose
+publishes the container's listener on host loopback and mounts one named
+data volume at `/var/lib/postquay`. Keep the volume when replacing the
+container. Back up through the embedded SQLite backup command and preserve
+the independent deletion and revocation logs separately.
+
+### Connect the workstations
+
+After the first operator is set up, issue a one-use join link for each
+recipient. On each agent workstation, open the link in the browser to set up
+sign-in, then run `postquay connect` with the entire link. The hostname in
+the link is your server's HTTPS address, and the code authorises the
+workstation connection. Continue with the
+[workstation and agent setup](../docs/guide/multi-repo-fleet-playbook.html#workstation-setup).

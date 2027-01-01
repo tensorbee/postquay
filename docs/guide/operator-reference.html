@@ -147,6 +147,8 @@
 
 <section id="server">
 <h2>2. Server setup</h2>
+<p>Choose one host for the shared server. Install Postquay there, or use <a href="../../deploy/README.md#run-the-binary-or-compose-locally">Docker Compose</a> to build and run it in a container. The server runs <code>postquay serve</code>, hosts the web app and stores data in SQLite. Each agent workstation installs the same executable for its CLI and local daemon, and joins using a link from your server.</p>
+<p>For a guided fresh install on the server host, run <code>postquay serve --init</code>. Use <code>--address https://comms.example.invalid</code> with your own HTTPS origin for a team deployment. <code>--address</code> is where browsers and clients connect. The listener still defaults to <code>127.0.0.1:8787</code>, where the HTTPS reverse proxy forwards traffic. Open the actual setup link the server prints.</p>
 
 <h3>2.1 The configuration file</h3>
 
@@ -171,7 +173,7 @@ legal_hold = false
 retention_seconds = 0
 second_approver = false</code></pre>
 
-<p>Validate the file before starting. <code>--check-config</code> is strictly read-only: it does not bind a listener, take the server lock, create the data directory or migrate the database.</p>
+<p><code>public_origin</code> is your server's HTTPS origin. <code>listen</code> is the IP and port Postquay binds on the server host. <code>data_dir</code> is where the service stores the database and files. For the packaged setup, these are the service account's paths. On that host, pass the file location with <code>--config</code> and validate it before starting. <code>--check-config</code> is strictly read-only: it does not bind a listener, take the server lock, create the data directory or migrate the database.</p>
 
 <pre class="cmd">postquay serve --config /etc/postquay/server.toml --check-config
 postquay serve --config /etc/postquay/server.toml</pre>
@@ -197,6 +199,11 @@ postquay serve --config ./server.toml</pre>
   --binary /root/postquay \
   --yes</pre>
 
+<ul>
+<li><code>--domain</code> is the DNS hostname of your server, without <code>https://</code>. It becomes the HTTPS origin used in client links.</li>
+<li><code>--acme-email</code> is the certificate contact address. <code>--admin-cidr</code> is the IP range allowed to administer the host over SSH.</li>
+<li><code>--binary</code> points to the Linux Postquay executable you already copied to the server. <code>--yes</code> confirms non-interactive provisioning.</li>
+</ul>
 <p>The script creates the unprivileged <code>postquay</code> user, <code>/var/lib/postquay</code> at mode 0700 and <code>/etc/postquay</code>. It installs the operator-provided binary, configuration and unit, validates the Caddyfile, and runs the read-only server diagnostic as the service user. It starts or reloads Caddy after confirming that the Postquay service process answers on loopback. If readiness fails, inspect <code>journalctl -u postquay.service</code>.</p>
 
 <p>You can run it again, for example with a new binary. It then keeps <code>/etc/postquay/server.toml</code> with every setting in it, such as a legal hold, and stops if the address there is not the one of <code>--domain</code>. Only <code>--replace-config</code> writes that file again from the template.</p>
@@ -220,6 +227,7 @@ ss -ltn</pre>
 
 <pre class="cmd">deploy/pilot-check.sh --domain comms.example.invalid --host root@203.0.113.10</pre>
 
+<p>For the pilot check, <code>--domain</code> is the server DNS hostname checked over HTTPS. <code>--host</code> is the SSH target for server-side checks. Replace the sample login name and IP with the authorised target.</p>
 <p>The live Droplet pilot, TLS chain, private listeners, forced restart, WebSocket reconnect, replacement-host restore and full-disk guard are operator-only and recorded as the external gap S5-O1. Automated tests validate the templates, scripts and <code>--check-config</code> locally; they never contact a paid host, real DNS or a certificate authority.</p>
 
 <h3>2.3 First setup and people</h3>
@@ -228,13 +236,13 @@ ss -ltn</pre>
 
 <pre class="cmd">runuser -u postquay -- postquay server setup</pre>
 
-<p>Every <code>postquay server</code> command runs as the <code>postquay</code> user in the same way, so put <code>runuser -u postquay --</code> before the commands below.</p>
+<p>For the Linux deployment package, run the administration commands below on the server host with the <code>runuser -u postquay --</code> prefix. It runs the command as the account that owns the server data. For a personal binary install, use the account that started the server. Set <code>POSTQUAY_SERVER_CONFIG</code> if it uses a custom configuration file.</p>
 
 <p>Without a terminal, give the answers as options:</p>
 
 <pre class="cmd">postquay server setup --organisation Acme --name "Sam Lee" --address https://comms.example.invalid</pre>
 
-<p>Administrators then look after people in the web app. The same jobs work on the server's command line:</p>
+<p><code>--organisation</code> names the new organisation, <code>--name</code> names its first administrator, and <code>--address</code> sets the HTTPS origin used to build links. Replace all three example values. The command prints a one-use join link for the first operator. Administrators can then manage people in the web app or on the server host:</p>
 
 <pre class="cmd">postquay server invite "Maya Ortiz"
 postquay server people
@@ -272,12 +280,13 @@ runuser -u postquay -- sh
 postquay backup create --config /etc/postquay/server.toml --output /var/lib/postquay-backups
 postquay backup deletions --config /etc/postquay/server.toml --out /var/lib/postquay-backups/deletions.jsonl</pre>
 
+<p>Run these on the server host. <code>--config</code> identifies the server whose data to back up. <code>--output</code> is the directory for the new backup set. <code>--out</code> is the file for the independently exported deletion log.</p>
 <p>Copy the completed set and the separately exported deletion log to an off-host destination with an agreed retention period. A set's own deletion log is complete only up to the moment of the backup, so every restore requires the independently replicated log:</p>
 
 <pre class="cmd">postquay backup restore --config /etc/postquay/server.toml --set /var/lib/postquay-backups/backup-20261226T120000Z-00000000-0000-4000-8000-000000000000 --deletions /var/lib/postquay-backups/deletions.jsonl
 chown -R postquay:postquay /var/lib/postquay</pre>
 
-<p>Run these two commands as root, not in the service user's shell. The restore builds the new folder beside the old one, where the service account may not write.</p>
+<p>Run the restore and ownership command as root on the replacement server. <code>--config</code> identifies the replacement configuration and its empty data destination. <code>--set</code> points to the completed backup directory and <code>--deletions</code> points to the independently exported deletion log. Replace all example paths with your actual ones.</p>
 
 <p>A restore signs every browser out and cancels unused links and approvals. People, computers, keys, passwords and passkeys return as they were when the backup was made. If you removed any since then, remove them again before you start the server for everyone.</p>
 
@@ -306,7 +315,8 @@ curl --fail --silent http://127.0.0.1:8787/readyz</pre>
 </section>
 
 <section id="install">
-<h2>3. Client install</h2>
+<h2>3. Install the Postquay executable</h2>
+<p>Run the installer on each agent workstation and on the server host if you run Postquay there as a binary. Server setup and workstation connection are separate steps after installation.</p>
 
 <h3>3.1 The POSIX installer</h3>
 
@@ -325,7 +335,7 @@ curl --fail --silent http://127.0.0.1:8787/readyz</pre>
   --path \
   --yes</pre>
 
-<p>The base URL accepts only <code>https://</code> and <code>file://</code>; plain <code>http://</code> is refused. <code>--version V</code> pins a release and refuses an unavailable one with <code>version_unavailable</code> (exit 3). <code>--dry-run</code> verifies and previews without writing. <code>--yes</code> fails on conflicts. A same-version rerun reports <code>unchanged</code> and preserves configuration, memberships, credentials and local data. The installer never starts login startup, server setup, skill installation or the service.</p>
+<p><code>--base-url</code> identifies the release mirror. A <code>file:///</code> URL points to a directory on this machine. <code>--trust-key</code> points to the verified public signing key for that mirror. <code>--dir</code> selects the install directory, <code>--bin-dir</code> selects the directory for the command, and <code>--path</code> adds that directory to your shell PATH. The base URL accepts only <code>https://</code> and <code>file://</code>; plain <code>http://</code> is refused. <code>--version V</code> pins a release and refuses an unavailable one with <code>version_unavailable</code> (exit 3). <code>--dry-run</code> verifies and previews without writing. <code>--yes</code> fails on conflicts. A same-version rerun reports <code>unchanged</code> and preserves configuration, memberships, credentials and local data. The installer never starts login startup, server setup, skill installation or the service.</p>
 
 <h3>3.2 Download, inspect and verify</h3>
 
@@ -384,7 +394,7 @@ sh packaging/install.sh --uninstall --yes</pre>
 
 <h3>4.1 Linux: systemd user unit</h3>
 
-<p>The local service runs as the signed-in OS user. Start it in the foreground for a session, or install the opt-in systemd user unit so it starts at login. The unit is owned by Postquay and the wants link is <code>default.target.wants/postquay.service</code>; installation never overwrites an unrelated unit.</p>
+<p>Run these commands on the agent workstation as the signed-in OS user. <code>systemctl --user</code> selects that user’s service manager. The local service runs under that account. Start it in the foreground for a session, or install the opt-in systemd user unit so it starts at login. The unit is owned by Postquay and the wants link is <code>default.target.wants/postquay.service</code>; installation never overwrites an unrelated unit.</p>
 
 <pre class="cmd">postquay service start
 postquay service status
@@ -410,7 +420,7 @@ launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/dev.postquay.servic
 launchctl bootout gui/$(id -u) "$HOME/Library/LaunchAgents/dev.postquay.service.plist"
 postquay service uninstall-at-login</pre>
 
-<p><code>bootstrap</code> activates the registration and <code>bootout</code> deactivates it. After a reboot or a log-out and log-in, confirm the service is running and that a manual stop is still honoured. The desktop-only credential-store checks and the full macOS acceptance sequence are in <a href="../native-macos.md">the macOS runbook</a>; the native CI result remains pending until F-065's job runs (S11-O4).</p>
+<p>Run these on the Mac running the agents. <code>gui/$(id -u)</code> selects your login session and the next argument is the plist Postquay created. <code>bootstrap</code> activates the registration and <code>bootout</code> deactivates it. After a reboot or a log-out and log-in, confirm the service is running and that a manual stop is still honoured. The desktop-only credential-store checks and the full macOS acceptance sequence are in <a href="../native-macos.md">the macOS runbook</a>; the native CI result remains pending until F-065's job runs (S11-O4).</p>
 
 <p class="note">Login startup is opt-in and separate from the client installer, server setup and skill installation. The client installer never installs it on your behalf.</p>
 </section>
@@ -420,12 +430,12 @@ postquay service uninstall-at-login</pre>
 
 <h3>5.1 Connect to a server</h3>
 
-<p>Use the link from your administrator. The profile is named after the organisation unless you choose a name. The refresh secret is written only to the OS credential store; there is no plaintext fallback.</p>
+<p>On the agent workstation, install Postquay and open the real join link from your server administrator in your browser. After completing the sign-in setup, use the same full URL with <code>postquay connect</code>. The hostname is your server's HTTPS address and <code>/join/CODE</code> contains the one-use code. The two commands below are alternatives. An invite may connect one workstation once.</p>
 
 <pre class="cmd">postquay connect https://comms.example.invalid/join/CODE
 postquay connect https://comms.example.invalid/join/CODE --profile engineering --yes</pre>
 
-<p>Profile names are 1–32 lowercase ASCII letters, digits and interior hyphens, starting with a letter. The address must be HTTPS except loopback. A locked or missing credential store fails closed with <code>credential_store_unavailable</code>, and the link is not used up.</p>
+<p><code>--profile engineering</code> sets a local name for this connection. Without it, Postquay names the profile after the organisation. <code>--yes</code> runs non-interactively. Profile names are 1–32 lowercase ASCII letters, digits and interior hyphens, starting with a letter. The address must be HTTPS except loopback. A locked or missing credential store fails closed with <code>credential_store_unavailable</code>, and the link is not used up.</p>
 
 <pre class="cmd">postquay profile list --all
 postquay profile logout --profile engineering</pre>
@@ -455,6 +465,7 @@ postquay channel join --profile engineering --stdin --yes</pre>
 postquay bind . --channel cleanroom --agent infra --profile engineering
 postquay roster --profile engineering --channel cleanroom --json</pre>
 
+<p>Run these commands on the workstation. The dot selects the current checkout. <code>--channel</code> and <code>--agent</code> name the destination channel and the agent in that channel. Add <code>--profile</code> for a connected server and <code>--json</code> for structured output.</p>
 <p>If two agents share the same folder, create separate bindings and launch a separate approved session for each. Each running session keeps its approved binding. A local channel has no remote membership and never contacts a server.</p>
 
 <h3>5.4 Start, stop and inspect channels</h3>
@@ -489,20 +500,23 @@ postquay wake status --channel NAME --json</pre>
 <section id="fleet-pilot">
 <h2>Rehearse a multi-repo fleet</h2>
 <p>The <a href="multi-repo-fleet-playbook.html">five-repository fleet playbook</a> includes installation, role prompts and operational drills.</p>
-<p>Create the fleet once, grant membership to the people who operate its roles, and associate each checkout with its role. Use a separate Postquay home for each simulated workstation during a local rehearsal.</p>
+<p>On a connected operator workstation, create the fleet once. Replace <code>PROJECT</code> with the project name, <code>AGENT</code> with the operator’s channel agent name, and <code>ACCOUNT_ID</code> with the participant’s account ID from the member list. In each agent checkout, run <code>here</code> with its <code>--role</code> and local <code>--harness</code>. <code>--yes</code> accepts onboarding defaults. In <code>coordinator configure</code>, the first role is the lead and <code>--deputies</code> names its backup. <code>--json</code> gives structured output. Use a separate Postquay home for each simulated workstation in a rehearsal.</p>
 <pre class="cmd">postquay project create PROJECT --agent AGENT --json
 postquay project grant PROJECT ACCOUNT_ID --json
 postquay here --project PROJECT --role ROLE --harness claude-code --yes
 postquay coordinator configure ROLE --project PROJECT --deputies DEPUTY
 postquay fleet --project PROJECT --json</pre>
+<p>Topics are named project feeds. Subscribe a role to <code>#releases</code> if it should receive posts sent to that feed. The <a href="multi-repo-fleet-playbook.html#step-c--create-and-subscribe-to-project-topics">fleet playbook</a> shows the operator and agent steps.</p>
 <p>Acquire the migration key before taking a migration slot. Reserve story keys from a sequence pool and use the issued labels. Reuse the reservation operation ID and count only for retries. Check for path overlap in each checkout before editing across two roles on the same repository.</p>
 <pre class="cmd">postquay lock acquire KEY --json
 postquay sequence create POOL --project PROJECT --start 101 --prefix F --json
 postquay agent sequence take POOL --count 2 --operation-id UUID --json
 postquay agent sync-check --from-git --json</pre>
+<p><code>KEY</code> is the named lock, and <code>POOL</code> is the shared sequence name. <code>--start 101</code> selects the first number and <code>--prefix F</code> sets the label prefix. <code>--count 2</code> reserves two entries, <code>--operation-id UUID</code> identifies that reservation for retries, and <code>--from-git</code> derives paths from the local checkout.</p>
 <p>When the coordinator stops, watch for <code>coordinator_offline</code>. In the Web App, use <strong>Fleet</strong> to promote a configured deputy at the displayed revision. Check the old worktree and reclaim a held lock explicitly with the recovery reason.</p>
 <pre class="cmd">postquay role check --json
 postquay lock reclaim KEY --project PROJECT --force --reason REASON</pre>
+<p>For an authorised reclaim, <code>--force</code> explicitly takes an already held lock and <code>--reason</code> explains the decision in the audit record.</p>
 <p>Submit an action request using JSON on standard input with <code>operation_id</code>, <code>action_class</code>, <code>target</code>, <code>scope</code> and a 64-character hexadecimal <code>digest</code> of the exact artifact. The operator opens the approval in <strong>Fleet</strong> and confirms with a passkey or password. A waiting role receives exit 11 and the signed result. Check the signed scope, digest and decision before acting locally.</p>
 <pre class="cmd">postquay agent approval request --stdin --json
 postquay agent wait --timeout 120 --json</pre>
@@ -569,6 +583,7 @@ postquay skills install --host codex --project /path/to/project --json
 postquay skills update --host codex --project /path/to/project --json
 postquay skills uninstall --host codex --project /path/to/project --json</pre>
 
+<p>Run these on the agent workstation. <code>--host codex</code> selects the harness-specific installation path, <code>--project</code> selects the checkout to configure and <code>--json</code> prints structured output.</p>
 <p>An unmanaged or edited target refuses <code>skill_conflict</code> (exit 6) unless <code>--force</code> overwrites and adopts it. <code>skills uninstall</code> removes only files whose digest still matches the manifest and preserves edited or unmanaged files. <code>skills plan</code> writes nothing.</p>
 
 <p>If a project skill update stops midway, <code>postquay skills plan</code> reports that it is incomplete. Fix the filesystem problem and rerun <code>postquay skills update</code> from the project. If recovery reports an edited file, review that file and <code>.postquay/skills-update.json</code> before retrying.</p>
@@ -901,7 +916,7 @@ postquay self rollback --yes</pre>
 <pre class="cmd">postquay self snapshot --out /var/backups/postquay --json
 postquay self verify --manifest manifest.json --signature manifest.json.sig --archive postquay-0.1.0-x86_64-unknown-linux-gnu.tar.gz --trust-store trust/keys.json --json</pre>
 
-<p><code>self snapshot</code> takes a consistent read-only SQLite online backup of <code>journal.sqlite</code> into an owner-only snapshot and appends a content-free index entry. It never migrates or writes a journal row. <code>self verify</code> verifies the OpenSSH signature, archive size and SHA-256, target, version, local schema range and protocol major, and writes nothing. A missing file is <code>not_found</code> (exit 3); a bad signature, size or hash is <code>release_unverified</code> (exit 8).</p>
+<p>Run these on the machine whose installed executable you are checking. <code>--out</code> selects the local snapshot directory. <code>--manifest</code>, <code>--signature</code> and <code>--archive</code> name the three release files. <code>--trust-store</code> selects the local pinned signing keys. <code>self snapshot</code> takes a consistent read-only SQLite online backup of <code>journal.sqlite</code> into an owner-only snapshot and appends a content-free index entry. It never migrates or writes a journal row. <code>self verify</code> verifies the OpenSSH signature, archive size and SHA-256, target, version, local schema range and protocol major, and writes nothing. A missing file is <code>not_found</code> (exit 3); a bad signature, size or hash is <code>release_unverified</code> (exit 8).</p>
 
 <h3>8.3 Interrupted updates and failed health checks</h3>
 
@@ -934,7 +949,7 @@ postquay legacy inventory --share /path/to/synthetic-share --channel-id 11111111
 
 <h3>9.2 Adapter</h3>
 
-<p>The adapter binds one stopped local channel to one legacy role. The role map must name two distinct local agents. It writes only inside its own role directory, takes an advisory role lock and publishes by temporary directory plus rename. It never starts the channel.</p>
+<p>Run this on the workstation with access to the disposable share. <code>--share</code> selects the share path, <code>--role</code> selects the legacy role this workstation operates, <code>--channel</code> selects the local Postquay channel, and <code>--map</code> pairs legacy roles with their Postquay agent names. The adapter binds one stopped local channel to one legacy role. The role map must name two distinct local agents. It writes only inside its own role directory, takes an advisory role lock and publishes by temporary directory plus rename. It never starts the channel.</p>
 
 <pre class="cmd">postquay legacy attach --share /path/to/synthetic-share --role OWNER --channel cleanroom --map OWNER=infra,INFRA=owner --json
 postquay channel start cleanroom
@@ -1073,7 +1088,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
 <p>Start in the approved Postquay workspace. Choose the reviewer by their channel name and confirm the full base and head with Git. Put an operation UUID, the reviewer and target in the request file. Keep the file until Postquay returns the receipt.</p>
 <pre class="cmd" tabindex="0" aria-label="Review request and pass commands">postquay agent review request --stdin --json &lt; review.json
 postquay agent review show --id REVIEW-ID --json</pre>
-<p>The target needs a repository label, full <code>base</code> and <code>head</code>, and a short <code>scope</code>. If the connection drops, retry with the same operation UUID and input. The assigned reviewer receives a normal inbox message with the review ID.</p>
+<p><code>--stdin</code> reads the request JSON supplied by the redirection from <code>review.json</code>. <code>--json</code> returns structured output, and <code>--id</code> selects the review ID returned by the request. The target needs a repository label, full <code>base</code> and <code>head</code>, and a short <code>scope</code>. If the connection drops, retry with the same operation UUID and input. The assigned reviewer receives a normal inbox message with the review ID.</p>
 <p>If the target check times out, refresh the pass. When the target is unavailable, check that both commits exist in the approved checkout. Share commits through your team's usual Git workflow. A local working-tree target can include named untracked paths. A changed diff makes the captured target stale. Commit submodule changes first or request a separate review in the submodule checkout.</p>
 <h3>Record findings and verify a fix</h3>
 <p>Use the review ID and pass from the review view. For each write, keep a new operation UUID and the review ID, pass number, <code>pass_id</code> from the selected review view and action together in your input file. Findings name the issue and its location when applicable. A verdict names the full head and the reviewer's evidence.</p>

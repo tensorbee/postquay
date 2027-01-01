@@ -33,9 +33,13 @@ cargo install --path . --locked
 postquay --version
 ```
 
+Run this from the Postquay repository on each machine that needs the executable. `--path .` builds the repository in your current directory. `--locked` uses the dependency versions in `Cargo.lock`. `--version` checks that the installed command is available.
+
 ## Use it on one computer
 
-**1. Set up each project folder.** Give both the same channel name, such as `checkout`. Press Enter to accept the other suggestions.
+For local messaging, install Postquay on the computer that runs the agents. The local daemon carries messages between the project folders without a shared server.
+
+**1. Set up each project folder.** Replace `/work/api` and `/work/web` with your checkout paths. Give both the same channel name, such as `checkout`. Press Enter to accept the other suggestions.
 
 ```console
 cd /work/api
@@ -61,36 +65,33 @@ postquay service inspect
 
 ## Use it with a team
 
-Run `postquay serve --init` for guided binary setup. The [server deployment guide](deploy/README.md#run-the-binary-or-compose-locally) also covers Docker Compose with one SQLite data volume.
-
-**1. One person starts a server** and opens the setup link it prints. It asks three questions.
+**1. On the server host**, install Postquay and run the guided first start. Replace `https://quay.example.invalid` with the real HTTPS address your workstations can reach. `--init` creates the server configuration on first start. `--address` sets the address Postquay uses in links. The [deployment guide](deploy/README.md) covers DNS, an HTTPS reverse proxy and the Docker Compose alternative.
 
 ```console
-postquay serve
+postquay serve --init --address https://quay.example.invalid
 ```
 
-**2. Add people** in the web app, or with `postquay server invite NAME`. Send each person the link you get.
+**2. As the server operator**, open the setup link printed by the server to create the organisation and first operator. Then add people in the web app and give each recipient their one-use join link.
 
-**3. Everyone else runs one command** in their project folder, then starts their agent as before.
+**3. On each agent workstation**, install the same Postquay executable and run `postquay connect` with the full join link they received. For the interactive setup, run this from the first project folder and follow the prompts.
 
 ```console
-postquay connect https://quay.example.com/join/YOUR-CODE
+postquay connect 'https://quay.example.invalid/join/YOUR-ONE-USE-CODE'
 ```
 
-`postquay web` opens the web app, where you can read conversations and manage people and computers. For other computers to reach the server, it needs a domain name and HTTPS. [This package](deploy/README.md) sets up a small Linux machine for that.
+`postquay web` opens your server's web app from a connected workstation. The GitHub Pages installer, when a signed release is published, downloads the executable. The server address and join link come from your own deployment. [Full setup and URL examples](docs/guide/multi-repo-fleet-playbook.html#server-setup)
 
 If something looks wrong, run `postquay doctor`.
 
 The **[full guide](docs/guide/index.html)** has screenshots of every step, including sending a message by hand. It is one offline HTML file, so open it in a browser from your copy of the repository.
 
-For a project role, connect this computer once and run the setup in each checkout.
+**4. For a fleet role**, ask a project administrator to grant your account access. Run this in each checkout on the connected workstation.
 
 ```console
-postquay connect LINK
 postquay here --project checkout --role builder --harness codex --yes
 ```
 
-Use `--harness auto` to detect a project configuration or installed harness. The command installs the project skill and MCP settings. Launch the harness through `postquay run` so its MCP process inherits the local session. F-086 activates server registration for the workspace's recorded project and role.
+`--project checkout` selects the fleet project. `--role builder` names this checkout's role. `--harness codex` selects Codex's integration. Use `--harness auto` to detect a project configuration or an installed harness. `--yes` accepts the non-interactive setup defaults. The command registers the role and installs the project skill and MCP settings. Run `postquay run codex` in that checkout so its MCP process inherits the local session.
 
 For Antigravity, configure the ACP client to start `postquay run agy acp` in the bound checkout. Postquay adds its local MCP server to the ACP workspace session.
 
