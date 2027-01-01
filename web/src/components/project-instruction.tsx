@@ -18,8 +18,9 @@ type Preview = {
 }
 type Receipt = { project: string; audience: string[]; sent: number; message_ids: string[] }
 
-export function ProjectInstruction({ path, roles }: {
+export function ProjectInstruction({ path, project, roles }: {
   path: string
+  project: string
   roles: { role: string; status: string }[]
 }) {
   const [wholeProject, setWholeProject] = useState(false)
@@ -31,13 +32,22 @@ export function ProjectInstruction({ path, roles }: {
   const { busy, error, run, clear } = useAction()
   const guarded = hasGuardedContent(subject) || hasGuardedContent(body)
   const heading = useRef<HTMLHeadingElement>(null)
+  const editor = useRef<HTMLTextAreaElement>(null)
+  const returnToEditor = useRef(false)
   useEffect(() => {
     if (preview) heading.current?.focus()
   }, [preview])
+  useEffect(() => {
+    if (!preview && returnToEditor.current && !busy) {
+      returnToEditor.current = false
+      editor.current?.focus()
+    }
+  }, [preview, busy])
 
   return (
     <section aria-labelledby="instruction-heading" className="grid min-w-0 gap-3 rounded-control border border-edge bg-white p-4">
       <h2 id="instruction-heading" className="font-semibold">Send project instruction</h2>
+      <p className="text-sm [overflow-wrap:anywhere]">{stripBidi(project)}</p>
       {preview ? (
         <div className="grid min-w-0 gap-3" aria-labelledby="instruction-preview-heading">
           <h3 ref={heading} id="instruction-preview-heading" tabIndex={-1} className="font-semibold">Review the instruction</h3>
@@ -60,6 +70,7 @@ export function ProjectInstruction({ path, roles }: {
                 setBody('')
               } catch (cause) {
                 if (cause instanceof ApiError && cause.code === 'stale_preview') {
+                  returnToEditor.current = true
                   setPreview(undefined)
                   throw new Error('The preview expired or the audience changed. Review a new preview before sending.')
                 }
@@ -70,6 +81,7 @@ export function ProjectInstruction({ path, roles }: {
               }
             })}>Confirm and send</Button>
             <Button disabled={busy} variant="outline" onClick={() => {
+              returnToEditor.current = true
               setPreview(undefined)
               clear()
             }}>Back to edit</Button>
@@ -113,7 +125,7 @@ export function ProjectInstruction({ path, roles }: {
           <Field label="Instruction subject" disabled={busy} value={subject} onChange={(event) => setSubject(event.target.value)} />
           <label className="grid gap-2">
             Instruction message
-            <textarea className="w-full min-w-0 rounded-control border border-edge p-2"
+            <textarea ref={editor} className="w-full min-w-0 rounded-control border border-quiet p-2"
               rows={4} disabled={busy} value={body} onChange={(event) => setBody(event.target.value)} />
           </label>
           <Button type="submit" className="justify-self-start" disabled={busy || !body.trim() || (!wholeProject && !selected.length)}>

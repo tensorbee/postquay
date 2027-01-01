@@ -3,6 +3,57 @@
 use std::io::{self, Read, Write};
 use zeroize::Zeroizing;
 
+pub(super) fn columns() -> Option<usize> {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value > 0)
+        .or_else(|| width().map(usize::from))
+}
+
+/// Keep tokens such as URLs and flags intact when fitting prose to a terminal.
+pub(super) fn fit_terminal(text: &str) -> std::borrow::Cow<'_, str> {
+    let Some(columns) = columns().filter(|columns| *columns < 72) else {
+        return text.into();
+    };
+    let mut paragraphs: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("     ")
+            && let Some(paragraph) = paragraphs
+                .last_mut()
+                .filter(|line| line.starts_with("    "))
+        {
+            paragraph.push(' ');
+            paragraph.push_str(line.trim());
+        } else {
+            let indent = (line.len() - line.trim_start().len()).min(4);
+            paragraphs.push(format!("{:indent$}{}", "", line.trim()));
+        }
+    }
+    let mut fitted = Vec::new();
+    for paragraph in &paragraphs {
+        let indent = paragraph.len() - paragraph.trim_start().len();
+        let prefix = " ".repeat(indent);
+        let mut row = prefix.clone();
+        for word in paragraph.split_whitespace() {
+            if row.len() > indent && row.chars().count() + word.chars().count() + 1 > columns {
+                fitted.push(row);
+                row = prefix.clone();
+            }
+            if row.len() > indent {
+                row.push(' ');
+            }
+            row.push_str(word);
+        }
+        fitted.push(row.trim_end().to_owned());
+    }
+    let mut result = fitted.join("\n");
+    if text.ends_with('\n') {
+        result.push('\n');
+    }
+    result.into()
+}
+
 pub(super) fn read_line(limit: usize) -> io::Result<String> {
     read_hidden("Invitation (input is hidden): ", limit, true)
 }

@@ -271,7 +271,16 @@ fn finish_connect(
 }
 
 fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
-    let client_failure = |error: ClientError| failure(error.to_error_body());
+    let client_failure = |error: ClientError| {
+        if matches!(error, ClientError::ServiceUnavailable) {
+            return failure(ErrorBody::new(
+                error.code(),
+                error.retryable(),
+                "The team server did not answer. Check its address with the operator. On this workstation, run postquay doctor --setup from your checkout.",
+            ));
+        }
+        failure(error.to_error_body())
+    };
     let interactive = !options.yes && !options.json && is_interactive();
 
     // What is being presented, and the organisation it belongs to.
@@ -1156,7 +1165,7 @@ pub(super) fn setup_checks(requested: Option<&str>) -> Vec<crate::doctor::Check>
         None => Check::warn(
             "workspace_binding",
             "no_active_binding",
-            "In the checkout, run postquay here --local for one computer, or postquay here --project PROJECT --role ROLE for a team.",
+            "On the workstation, open the checkout. Run postquay here --local for one computer. For a team, run postquay here --project PROJECT --role ROLE.",
         ),
     };
     let profiles = service::profile_list(false)

@@ -1733,6 +1733,15 @@ test.each([
   expect(screen.queryByLabelText('Your password')).toBeNull()
   fireEvent.click(screen.getByRole('radio', { name: choice }))
   fireEvent.change(await screen.findByLabelText('Your password'), {
+    target: { value: 'discarded fixture proof' },
+  })
+  press('Cancel decision')
+  expect(screen.queryByLabelText('Your password')).toBeNull()
+  expect(document.activeElement).toBe(screen.getByRole('radio', { name: 'Approve' }))
+  expect(asked).not.toContain('POST /action-approvals/fixture')
+  fireEvent.click(screen.getByRole('radio', { name: choice }))
+  expect(screen.getByLabelText<HTMLInputElement>('Your password').value).toBe('')
+  fireEvent.change(await screen.findByLabelText('Your password'), {
     target: { value: 'synthetic password' },
   })
   press(choice)
@@ -1796,6 +1805,17 @@ test('fleet cockpit exposes scoped controls and preserves guardrails in the send
   expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Review the instruction' }))
   press('Back to edit')
   expect(asked).not.toContain('POST /fleet/fixture/instruction-confirm')
+  expect(document.activeElement).toBe(screen.getByLabelText('Instruction message'))
+  press('Preview instruction')
+  await screen.findByText('Audience (1 mailbox) · build')
+  const confirmed = answers['POST /fleet/fixture/instruction-confirm']!
+  answers['POST /fleet/fixture/instruction-confirm'] = () => new Refusal(409, 'stale_preview')
+  press('Confirm and send')
+  await screen.findByText('The preview expired or the audience changed. Review a new preview before sending.')
+  const restored = screen.getByLabelText<HTMLTextAreaElement>('Instruction message')
+  expect(document.activeElement).toBe(restored)
+  expect(restored.value).toBe('Synthetic reminder')
+  answers['POST /fleet/fixture/instruction-confirm'] = confirmed
   press('Preview instruction')
   await screen.findByText('Audience (1 mailbox) · build')
   press('Confirm and send')
@@ -1817,6 +1837,7 @@ test('fleet cockpit exposes scoped controls and preserves guardrails in the send
 })
 
 test('coordinator chat keeps an uncertain request and shows real acknowledgement and reply', async () => {
+  history.replaceState(null, '', '/fleet/fixture')
   const time = '2026-01-01T00:00:00Z'
   const project = {
     project: 'fixture', observed_at: time, can_manage: true, can_send: true,
@@ -1830,8 +1851,11 @@ test('coordinator chat keeps an uncertain request and shows real acknowledgement
     saved_at: time, state: 'saved',
   }
   let delivered = false
-  answers['GET /fleet'] = () => ({ projects: ['fixture'] })
+  answers['GET /state'] = () => state
+  answers['GET /fleet'] = () => ({ projects: ['fixture', 'other'] })
   answers['GET /fleet/fixture'] = () => project
+  answers['GET /fleet/other'] = () => ({ ...project, project: 'other', coordinator: { ...project.coordinator, role: 'other-lead' } })
+  answers['GET /fleet/other/conversation'] = () => ({ requests: [], has_more: false })
   answers['GET /fleet/fixture/conversation'] = () => ({
     requests: delivered ? [{
       ...request, state: 'replied',
@@ -1847,7 +1871,7 @@ test('coordinator chat keeps an uncertain request and shows real acknowledgement
     }
     return { request, replayed: true }
   }
-  render(<Fleet me={me} />)
+  render(<App />)
   fireEvent.click(await screen.findByRole('button', { name: 'Chat with coordinator' }))
   const composer = screen.getByRole('textbox', { name: 'Message to the project coordinator' }) as HTMLTextAreaElement
   expect(document.activeElement).toBe(composer)
@@ -1863,6 +1887,15 @@ test('coordinator chat keeps an uncertain request and shows real acknowledgement
   press('Hide coordinator chat')
   press('Chat with coordinator')
   expect(composer.value).toBe(request.body)
+  fireEvent.change(screen.getByRole('combobox', { name: 'Switch project' }), { target: { value: 'other' } })
+  fireEvent.click(await screen.findByRole('button', { name: 'Chat with coordinator' }))
+  const other = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Message to the project coordinator' })
+  expect(other.value).toBe('')
+  expect(screen.getByText('other · other-lead · offline')).toBeTruthy()
+  fireEvent.change(other, { target: { value: 'Draft for the other coordinator' } })
+  fireEvent.change(await screen.findByRole('combobox', { name: 'Switch project' }), { target: { value: 'fixture' } })
+  fireEvent.click(await screen.findByRole('button', { name: 'Chat with coordinator' }))
+  expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Message to the project coordinator' }).value).toBe(request.body)
   press('Retry request')
   expect(await screen.findByText('Fixture is blocked on a review.')).toBeTruthy()
   expect(screen.getByText('Acknowledged by Previous lead (lead)', { exact: false })).toBeTruthy()
@@ -1870,4 +1903,38 @@ test('coordinator chat keeps an uncertain request and shows real acknowledgement
   expect(JSON.parse(sent[0]!)).toEqual(JSON.parse(sent[1]!))
   expect(screen.getByText('from fleet records.', { exact: false })).toBeTruthy()
   await isAccessible()
+})
+
+test('project navigation opens channel review evidence and returns to the selected project', async () => {
+  history.replaceState(null, '', '/fleet/selected')
+  answers['GET /state'] = () => state
+  answers['GET /fleet'] = () => ({ projects: ['other', 'selected'] })
+  answers['GET /fleet/selected'] = () => ({
+    project: 'selected', default_channel: { channel_id: 'c1', agent: 'fixture-role' },
+    can_manage: true, can_send: true, coordinator: null, roles: [], topics: [],
+    deputies: [], approvals: [], locks: [], decisions: { project: [], channel: [] },
+  })
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  answers['GET /channels/c1'] = () => ({
+    ...channel, agents: [], head_seq: 0,
+    reviews: [{
+      review_id: 'project-review', repository: 'Selected repository', pass: 1,
+      base: 'a'.repeat(40), head: 'b'.repeat(40), status: 'review_requested',
+    }],
+  })
+  answers['GET /channels/c1/messages'] = () => ({
+    messages: [], next_after_seq: 0, visible_from_seq: 1,
+    head_seq: 0, retention_revision: 0, has_more: false,
+  })
+  render(<App />)
+  expect(await screen.findByRole('heading', { name: 'selected', level: 1 })).toBeTruthy()
+  expect((await screen.findByRole<HTMLSelectElement>('combobox', { name: 'Switch project' })).value).toBe('selected')
+  expect(await screen.findByRole('navigation', { name: 'Project navigation' })).toBeTruthy()
+  fireEvent.click(screen.getByRole('link', { name: 'Review evidence' }))
+  const reviews = await screen.findByRole('heading', { name: 'Reviews' })
+  expect(document.activeElement).toBe(reviews)
+  expect(location.pathname + location.hash).toBe('/channels/c1#channel-reviews')
+  history.back()
+  expect(await screen.findByRole('heading', { name: 'selected', level: 1 })).toBeTruthy()
+  expect((await screen.findByRole<HTMLSelectElement>('combobox', { name: 'Switch project' })).value).toBe('selected')
 })

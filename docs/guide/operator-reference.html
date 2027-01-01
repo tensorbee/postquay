@@ -489,19 +489,22 @@ postquay channel start NAME --profile PROFILE
 postquay channel stop NAME --profile PROFILE
 postquay roster --channel NAME --profile PROFILE --json</pre>
 <p>Use <code>postquay web</code> to open a shared channel and view its messages, shared tasks and review queue. An administrator can preview lifecycle or retention changes under <strong>Channel lifecycle and retention</strong>. Check the counts and expiry before copying the confirmation phrase. If asked for approval, open the approval link, approve with your password or passkey and return to confirm the same operation. Run a fresh preview after expiry or a stale-preview error.</p>
-<p>For a multi-repo project, open <strong>Fleet</strong> and select the project. Role cards show the repository, branch, machine, harness and active job progress. Copy a resume command to run it on the workstation. The cockpit also shows pending approvals, pinned decisions, allocation locks and project search.</p>
+<p>For a multi-repo project, open <strong>Fleet</strong> and use <strong>Switch project</strong> to choose the project. Use <strong>Pending work</strong> for approvals and review evidence, and <strong>Project settings</strong> for recovery, decisions and locks. <strong>Role health</strong> shows the repository, branch, machine, harness and active job progress. Copy a resume command to run it on the workstation. The cockpit also shows pending approvals, pinned decisions, allocation locks and project search.</p>
 <p>Sign in with an operator credential to send a status to a role, topic subscribers or every role. Delivery uses the role’s durable mailbox and pre-send policy. If the coordinator goes offline, select an available configured deputy to promote. The server checks the current revision before granting the role.</p>
 <pre class="cmd">postquay self update --check
 postquay self rollback --check --json
 postquay wake status --channel NAME --json</pre>
 <p>Update and rollback affect the installation on this computer. Keep the local daemon and device controls in the CLI. If a local retention preview goes stale, run it again and compare the new counts.</p>
+<p>For workstation setup problems, run <code>postquay doctor --setup</code> from the checkout. Start with the workspace, server connection and installed harness checks. The manual inbox command in that report works from a bound checkout when the harness cannot wake. Run <code>postquay doctor</code> for installation and service details.</p>
 </section>
+
+
 
 <section id="coordinator-chat">
 <h2>Chat with the project coordinator</h2>
 <p>On the operator's workstation, open the Web App and choose the project under <strong>Fleet</strong>. Open <strong>Chat with coordinator</strong> to ask a question or send an instruction to this project's coordinator. <strong>Ask for status</strong> submits a request. The separate <strong>Project status</strong> view shows timestamped fleet records.</p>
-<p><strong>Saved</strong> means the server stored the request. The coordinator can handle it after returning or after a promotion. An acknowledgement identifies the role that took it up. A reply shows the author who answered. If the server cannot confirm a send, use <strong>Retry request</strong> to reuse the same request identity.</p>
-<p>Use <strong>Send project instruction</strong> to distribute a message yourself. Choose specific roles or the whole project and enter the final text. <strong>Preview instruction</strong> shows the resolved audience and sends nothing. Use <strong>Confirm and send</strong> only when those roles and the text are correct. If the audience changes or the preview expires, create a fresh preview. Open <strong>Delivery receipt</strong> to see which mailboxes were addressed.</p>
+<p><strong>Saved</strong> means the server stored the request. The coordinator can handle it after returning or after a promotion. An acknowledgement identifies the role that took it up. A reply shows the author who answered. If the server cannot confirm a send, use <strong>Retry request</strong> to reuse the same request identity. Switching projects in the same signed-in tab keeps each project's draft and pending retry separate. After a full page reload, read the stored requests before composing again.</p>
+<p>Use <strong>Send project instruction</strong> to distribute a message yourself. Choose specific roles or the whole project and enter the final text. <strong>Preview instruction</strong> shows the resolved audience and sends nothing. Use <strong>Confirm and send</strong> only when those roles and the text are correct. Choose <strong>Back to edit</strong> to cancel and return to the message. If the audience changes or the preview expires, create a fresh preview. Open <strong>Delivery receipt</strong> to see which mailboxes were addressed.</p>
 </section>
 
 <section id="fleet-pilot">
@@ -524,7 +527,7 @@ postquay agent sync-check --from-git --json</pre>
 <pre class="cmd">postquay role check --json
 postquay lock reclaim KEY --project PROJECT --force --reason REASON</pre>
 <p>For an authorised reclaim, <code>--force</code> explicitly takes an already held lock and <code>--reason</code> explains the decision in the audit record.</p>
-<p>Submit an action request using JSON on standard input with <code>operation_id</code>, <code>action_class</code>, <code>target</code>, <code>scope</code> and a 64-character hexadecimal <code>digest</code> of the exact artifact. The operator opens the approval in <strong>Fleet</strong> and confirms with a passkey or password. A waiting role receives exit 11 and the signed result. Check the signed scope, digest and decision before acting locally.</p>
+<p>Submit an action request using JSON on standard input with <code>operation_id</code>, <code>action_class</code>, <code>target</code>, <code>scope</code> and a 64-character hexadecimal <code>digest</code> of the exact artifact. The operator opens the approval in <strong>Fleet</strong>, reviews the project, scope and digest, and confirms with a passkey or password. <strong>Cancel decision</strong> clears the selection and any typed proof. If the request expires, return to its project and ask the requesting role for a fresh request. A waiting role receives exit 11 and the signed result. Check the signed scope, digest and decision before acting locally.</p>
 <pre class="cmd">postquay agent approval request --stdin --json
 postquay agent wait --timeout 120 --json</pre>
 <p>Send a separate status from the Web App and confirm that the intended role wakes with exit 10. For a legacy share, follow the <a href="#legacy">inventory, freeze, parity and activation sequence</a> on a disposable copy before planning cutover.</p>
@@ -1106,7 +1109,7 @@ postquay agent review assess --stdin --json &lt; assessment.json</pre>
 <p>After a fix, the requester selects the replacement target and opens the next pass. The reviewer verifies carried findings and records a verdict for that revision. If the earlier inbox conversation has closed or been retired, Postquay sends the reviewer a fresh notice for the same review. Open findings block a clean verdict. Check the full head in the selected pass before relying on its verdict. See the <a href="../agents.md#record-findings-and-verify-a-fix">input fields</a>.</p>
 <p>A pass can hold sixteen findings, including unresolved findings carried from the previous pass. Review the carried findings before asking the requester to open another pass. Earlier passes retain their recorded findings and assessments.</p>
 <h3>Open the queue or export one pass</h3>
-<p>From the bound folder, run <code>postquay review list</code> and inspect a pass with <code>postquay review show --id REVIEW_ID --pass NUMBER</code>. Pass the previous page cursor with <code>--after</code>. The signed-in Web App shows shared review evidence in the channel queue.</p>
+<p>From the bound folder, run <code>postquay review list</code> and inspect a pass with <code>postquay review show --id REVIEW_ID --pass NUMBER</code>. Pass the previous page cursor with <code>--after</code>. The signed-in Web App shows shared review evidence in the channel queue. Open <strong>Review evidence</strong> to read the scope, full revision, pass and verdict together.</p>
 <pre class="cmd" tabindex="0" aria-label="Review queue and evidence export">postquay review list --json
 postquay review show --id REVIEW-ID --pass 2 --json
 postquay agent review list --json
