@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { resolve } from 'node:path'
 
-const [directory, browser = '/usr/bin/google-chrome'] = process.argv.slice(2)
+const [directory, browser = '/usr/bin/google-chrome', mode] = process.argv.slice(2)
 if (!directory) throw new Error('Pass a directory for the screenshots and measurement file.')
 await mkdir(directory, { recursive: true })
 const dist = resolve('web/dist')
@@ -58,6 +58,9 @@ const data = {
   } },
   '/web/api/people': { people: [] },
   '/web/api/computers': { computers: [] },
+}
+data['/web/api/action-approvals/fixture-current'] = {
+  ...data['/web/api/action-approvals/fixture-approval'], expired: false,
 }
 const types = { 'app.js': 'text/javascript', 'app.css': 'text/css', 'font.woff2': 'font/woff2' }
 const sends = []
@@ -231,10 +234,111 @@ try {
     await navigate(path)
     await contains(heading)
   }
-  const result = { ...await send('Browser.getVersion'), dimensions, measures, sameRetry: true }
+  const accessibility = mode === '--keyboard' ? await rehearseKeyboard() : undefined
+  const result = { ...await send('Browser.getVersion'), dimensions, measures, sameRetry: true, accessibility }
   await writeFile(resolve(directory, 'browser-measures.json'), JSON.stringify(result, null, 2) + '\n')
   socket.close()
   console.log(JSON.stringify(result))
+
+  async function rehearseKeyboard() {
+    const key = async (key, code = key, modifiers = 0) => {
+      const windowsVirtualKeyCode = { Tab: 9, Enter: 13, Escape: 27, Space: 32, ArrowRight: 39 }[code]
+      const text = { Enter: '\r', Space: ' ' }[code]
+      const event = { key, code, modifiers, windowsVirtualKeyCode }
+      await send('Input.dispatchKeyEvent', text ? { ...event, type: 'keyDown', text } : { ...event, type: 'rawKeyDown' })
+      await send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' })
+    }
+    const focused = (description, selector) => read(`(() => {
+      const node = document.activeElement;
+      const label = node.labels?.[0]?.cloneNode(true);
+      label?.querySelectorAll('input,textarea,select').forEach(element => element.remove());
+      return node.matches(${JSON.stringify(selector)}) &&
+        [node.textContent, label?.textContent].some(value => value?.trim() === ${JSON.stringify(description)});
+    })()`)
+    const tabTo = async (description, selector) => {
+      for (let step = 0; step < 48; step++) {
+        if (await focused(description, selector)) return
+        await key('Tab')
+      }
+      throw new Error(`Keyboard could not reach ${description}`)
+    }
+    const axe = await readFile(resolve('web/node_modules/axe-core/axe.min.js'), 'utf8')
+    const audit = async () => {
+      await read(axe)
+      const result = await read(`axe.run({runOnly: {type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']}})
+        .then(({violations}) => violations.map(item => ({id: item.id, nodes: item.nodes.map(node => node.target)})))`)
+      assert.deepEqual(result, [])
+    }
+    const reflow = []
+    for (const width of [320, 768, 1280]) {
+      await viewport(width)
+      await navigate(`/fleet/${project}`)
+      await contains('Switch project')
+      assert.equal(await read('document.documentElement.scrollWidth'), width)
+      reflow.push(width)
+    }
+    await key('Tab')
+    assert.equal(await focused('Skip to main content', 'a'), true)
+    assert.equal(await read("getComputedStyle(document.activeElement).outlineStyle"), 'solid')
+    await key('Enter')
+    assert.equal(await read('document.activeElement.id'), 'main-content')
+    await tabTo('Coordinator chat', 'a')
+    await key('Enter')
+    await until(() => focused('Message to the project coordinator', 'textarea'))
+    await contains('Waiting for coordinator')
+    await send('Input.insertText', { text: 'Keep focus while the coordinator responds.' })
+    request = { ...request, state: 'acknowledged',
+      acknowledged: { author: { name: 'Fixture coordinator', role: 'lead' }, recorded_at: time, body: '' } }
+    await contains('Coordinator acknowledged a request.')
+    assert.equal(await focused('Message to the project coordinator', 'textarea'), true)
+    const tree = await send('Accessibility.getFullAXTree')
+    const landmarks = tree.nodes.filter(node => ['heading', 'textbox'].includes(node.role?.value)).map(node => node.name?.value)
+    assert.deepEqual(landmarks.filter(name => [project, 'Chat with coordinator', 'Message to the project coordinator'].includes(name)),
+      [project, 'Chat with coordinator', 'Message to the project coordinator'])
+    await tabTo('Selected roles', 'input')
+    await key('ArrowRight')
+    await tabTo('Instruction message', 'textarea')
+    await send('Input.insertText', { text: 'Synthetic keyboard preview.' })
+    await tabTo('Preview instruction', 'button')
+    await key('Enter')
+    await until(() => focused('Review the instruction', 'h3'))
+    await tabTo('Back to edit', 'button')
+    await key('Enter')
+    assert.equal(await focused('Instruction message', 'textarea'), true)
+    await audit()
+
+    await tabTo('Review evidence', 'a')
+    await key('Enter')
+    await until(() => focused('Reviews', 'h2'))
+    await tabTo('Review evidence', 'summary')
+    await key('Enter')
+    await contains('The synthetic checks passed.')
+    await audit()
+
+    await navigate('/action-approval/fixture-current')
+    await tabTo('Approve', 'input')
+    await key(' ', 'Space')
+    await tabTo('Cancel decision', 'button')
+    await key('Enter')
+    assert.equal(await focused('Approve', 'input'), true)
+    assert.equal(await read('!!document.querySelector("input[type=password]")'), false)
+    await audit()
+
+    await viewport(320)
+    await navigate('/people')
+    await tabTo('Add person', 'button')
+    await key('Enter')
+    await until(() => focused('Name', 'input'))
+    await key('Tab', 'Tab', 8)
+    await until(() => focused('Cancel', 'button'))
+    await key('Tab')
+    await until(() => focused('Name', 'input'))
+    await key('Escape')
+    await until(() => focused('Add person', 'button'))
+    assert.equal(await read('document.documentElement.scrollWidth'), 320)
+    return { reflow, keyboard: ['instruction', 'review', 'approval', 'person dialog'],
+      checkedWithAxe: ['fleet', 'channel review', 'approval'], chatFocusAfterAnnouncement: true, landmarks }
+  }
 } finally {
   chrome.kill()
   mock.closeAllConnections()

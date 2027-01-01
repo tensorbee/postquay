@@ -116,3 +116,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S23 · [F-112 Project navigation and visual hierarchy](as-built/S23/F-112.md) · 2027-01-01
 - S23 · [F-113 Setup, CLI and guide usability](as-built/S23/F-113.md) · 2027-01-01
 - S23 · [F-114 Improve chat, review and approval interactions](as-built/S23/F-114.md) · 2027-01-01
+- S23 · [F-115 Accessibility and responsive usability checks](as-built/S23/F-115.md) · 2027-01-01

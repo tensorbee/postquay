@@ -153,7 +153,7 @@ export function CoordinatorChat({
               changeDraft(() => value ? { body: value } : undefined)
             }}
               readOnly={busy || !!attempt} rows={4} aria-describedby={guarded || oversized ? 'coordinator-draft-problem' : undefined}
-              className="w-full min-w-0 rounded-control border border-edge bg-white p-2" />
+              className="w-full min-w-0 rounded-control border border-quiet bg-white p-2" />
           </label>
           {guarded || oversized ? (
             <p id="coordinator-draft-problem" role="alert">

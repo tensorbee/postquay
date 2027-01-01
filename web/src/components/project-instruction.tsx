@@ -125,7 +125,7 @@ export function ProjectInstruction({ path, project, roles }: {
           <Field label="Instruction subject" disabled={busy} value={subject} onChange={(event) => setSubject(event.target.value)} />
           <label className="grid gap-2">
             Instruction message
-            <textarea ref={editor} className="w-full min-w-0 rounded-control border border-edge p-2"
+            <textarea ref={editor} className="w-full min-w-0 rounded-control border border-quiet p-2"
               rows={4} disabled={busy} value={body} onChange={(event) => setBody(event.target.value)} />
           </label>
           <Button type="submit" className="justify-self-start" disabled={busy || !body.trim() || (!wholeProject && !selected.length)}>

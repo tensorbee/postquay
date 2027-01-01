@@ -220,9 +220,10 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
             Can manage people and settings
           </label>
           <Problem>{error}</Problem>
-          <Button type="submit" disabled={busy} className="justify-self-start">
-            Add person
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button type="submit" disabled={busy}>Add person</Button>
+            <Button variant="outline" disabled={busy} onClick={() => show()}>Cancel</Button>
+          </div>
         </form>
       </Dialog>
 

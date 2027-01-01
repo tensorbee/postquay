@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { ProjectInstruction } from '@/components/project-instruction'
 import { CoordinatorChat, type ChatDraft } from '@/components/coordinator-chat'
 import { Copy } from '@/components/copy'
@@ -53,7 +53,7 @@ export function Fleet({ project, me, chatDrafts, setChatDrafts }: {
       {data?.projects.length ? (
         <label className="grid max-w-sm gap-2">
           Switch project
-          <select value={selected ?? ''} className="w-full min-w-0 rounded-control border border-edge bg-white p-2"
+          <select value={selected ?? ''} className="w-full min-w-0 rounded-control border border-quiet bg-white p-2"
             onChange={(event) => go(`/fleet/${encodeURIComponent(event.target.value)}`)}>
             {data.projects.map((name) => <option key={name} value={name}>{stripBidi(name)}</option>)}
           </select>
@@ -73,6 +73,7 @@ function FleetProject({ project, me, draft, setChatDrafts }: {
   const { data, error, refused, reload } = useData<View>(path)
   const promotion = useAction()
   const [chatOpen, setChatOpen] = useState<boolean | null>(null)
+  const chatSection = useRef<HTMLDivElement>(null)
   const changeDraft = useCallback((update: (current?: ChatDraft) => ChatDraft | undefined) => {
     setChatDrafts(previous => {
       const next = update(previous[path])
@@ -99,9 +100,13 @@ function FleetProject({ project, me, draft, setChatDrafts }: {
   return (
     <div className="grid min-w-0 gap-7">
       <Problem>{error ?? promotion.error}</Problem>
-      <nav aria-label="Project navigation" className="flex flex-wrap gap-x-5 gap-y-2 text-sm">
+      <nav aria-label="Project navigation" className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm [&>a]:py-0.5">
         {me.can_change && data.can_send ? <a className="font-medium underline underline-offset-2"
-          href="#project-conversation" onClick={() => setChatOpen(true)}>Coordinator chat</a> : null}
+          href="#project-conversation" onClick={(event) => {
+            event.preventDefault()
+            if (chatOpen) chatSection.current?.querySelector('textarea')?.focus()
+            else setChatOpen(true)
+          }}>Coordinator chat</a> : null}
         <a className="font-medium underline underline-offset-2" href="#project-work">Pending work</a>
         <a className="font-medium underline underline-offset-2" href="#project-roles">Role health</a>
         <a className="font-medium underline underline-offset-2" href="#project-settings">Project settings</a>
@@ -127,7 +132,7 @@ function FleetProject({ project, me, draft, setChatDrafts }: {
         ) : <p>No coordinator configured.</p>}
       </section>
       {me.can_change && data.can_send ? (
-        <div id="project-conversation" tabIndex={-1} className="grid min-w-0 gap-3">
+        <div id="project-conversation" ref={chatSection} tabIndex={-1} className="grid min-w-0 gap-3">
           <Button className="justify-self-start" aria-expanded={!!chatOpen}
             aria-controls={chatOpen ? 'coordinator-chat' : undefined}
             onClick={() => setChatOpen(!chatOpen)}>

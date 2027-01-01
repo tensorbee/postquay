@@ -570,7 +570,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             ))
         }
         Route::Help => {
-            print!("{}{}", banner(), help());
+            print!("{}{}", banner(), console::fit_terminal(help()));
             ExitCode::SUCCESS
         }
         Route::AgentContext => agent_context(session.as_deref()),
@@ -972,18 +972,18 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::SelfUpdateStatus { json } => self_update_status_command(json),
         Route::Uninstall(options) => uninstall_command(options),
         Route::CommandHelp(command) => {
-            print!("{}", command_help(&command));
+            print!("{}", console::fit_terminal(&command_help(&command)));
             ExitCode::SUCCESS
         }
         Route::Failure(error) if error.code == "missing_command" && for_a_person() => {
             // A command without its subcommand shows what it offers.
             let shown = args.first().map(|first| command_help(first));
             match shown.filter(|text| !text.is_empty()) {
-                Some(text) => print!("{text}"),
+                Some(text) => print!("{}", console::fit_terminal(&text)),
                 None => println!(
                     "{}{}postquay --help lists every command.",
                     banner(),
-                    short_help()
+                    console::fit_terminal(short_help())
                 ),
             }
             ExitCode::from(error.exit_code())
@@ -4759,7 +4759,7 @@ fn wants_json(args: &[String]) -> bool {
 
 fn print_failure(envelope: &serde_json::Value) {
     if for_a_person() {
-        eprintln!("{}", explain(envelope));
+        eprintln!("{}", console::fit_terminal(&explain(envelope)));
     } else {
         print_json(envelope);
     }
@@ -5004,12 +5004,7 @@ fn doctor_command(options: DoctorOptions) -> ExitCode {
             if options.json {
                 print_json(&envelope);
             } else if options.setup {
-                let width = std::env::var("COLUMNS")
-                    .ok()
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .unwrap_or(72)
-                    .clamp(40, 120);
-                report.print_setup(width);
+                report.print_setup(console::columns().unwrap_or(72).clamp(40, 120));
             } else {
                 report.print_human();
             }

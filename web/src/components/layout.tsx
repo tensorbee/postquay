@@ -79,12 +79,18 @@ export function Frame({
   }, [path])
   return (
     <div className="flex min-h-dvh flex-col md:h-dvh md:flex-row">
+      <a href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-10 focus:rounded-control focus:bg-white focus:px-3 focus:py-2"
+        onClick={(event) => {
+          event.preventDefault()
+          main.current?.focus()
+        }}>Skip to main content</a>
       <header className="flex shrink-0 flex-col gap-4 border-edge bg-raise p-4 max-md:border-b md:w-56 md:gap-8 md:border-r md:p-6">
         <Link href="/" className="flex items-center gap-3">
           <Logo className="w-8 shrink-0 text-ink" />
           <span className="leading-tight font-semibold">{stripBidi(me.organisation)}</span>
         </Link>
-        <nav aria-label="Main" className="-mx-2 flex gap-1 overflow-x-auto md:flex-col">
+        <nav aria-label="Main" className="-mx-2 flex flex-wrap gap-1 md:flex-col">
           {places.map((place) => {
             const here = place.matches(path)
             return (
@@ -109,7 +115,7 @@ export function Frame({
       </header>
       <div className="flex min-w-0 flex-1 flex-col md:overflow-hidden">
         {banner}
-        <main ref={main} className="min-h-0 flex-1 md:overflow-y-auto">
+        <main id="main-content" tabIndex={-1} ref={main} className="min-h-0 flex-1 md:overflow-y-auto">
           {children}
           <PoweredBy className="mx-5 mb-6 md:hidden" />
         </main>
