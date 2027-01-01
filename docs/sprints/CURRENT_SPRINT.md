@@ -1,28 +1,28 @@
-# Current Sprint, S22
+# Current Sprint, S23
 
-Branch: `sprint/s22`
+Branch: `sprint/s23`
 
-## S22, First-run setup and coordinator conversation
+## S23, Product usability and accessible interaction
 
-Milestone: Everyday collaboration
+Milestone: Product usability
 
-Goal: Help users send their first message with a guided setup. Give each fleet project a coordinator conversation for operators, route communication between project agents through that coordinator, and let an authorised operator explicitly distribute an instruction to selected roles or the whole project.
+Goal: Review the complete product experience from a first-time user's perspective. Improve the web app, interactive CLI and guides so users can set up Postquay, reach the coordinator, resume work and understand what happened without learning internal terminology.
 
-Exit: From a fresh workstation setup, send a first message. On a shared project, ask for status in the web app, recover the unanswered request after a coordinator handover, and broker a request and reply between two project agents through the coordinator. Preview and send a project instruction with an inspectable receipt. Complete the flow without topic subscriptions or a Postquay model API.
+Exit: Run the same core tasks before and after the redesign. A first-time user can tell what goes on each machine, complete the first exchange, ask the coordinator for status, and recover from an offline or uncertain send. Check the core web journeys on narrow and wide screens with keyboard and assistive technology. Record improvements, remaining friction and the limits of the evidence.
 
-Design: [First-run setup and coordinator conversation](../hld/20-everyday-collaboration.md#coordinator-conversation)
+Design: [Usability review](../hld/21-product-usability.md)
 
 Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [acceptance checks](../hld/16-development-backlog.md).
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-105 | [plan](../../.claude/plans/F-105-design.md) | Guided first message and setup diagnostics | M | done | - | F-085, F-088 |
-| F-106 | [plan](../../.claude/plans/F-106-design.md) | Durable coordinator conversation and handover | L | done | - | F-087, F-089, F-098 |
-| F-107 | [plan](../../.claude/plans/F-107-design.md) | Chat with coordinator and request project status | M | done | - | F-106 |
-| F-108 | [plan](../../.claude/plans/F-108-design.md) | Preview and send project instructions | M | done | - | F-106, F-107 |
-| F-110 | [plan](../../.claude/plans/F-110-design.md) | Route fleet agent communication through the coordinator | L | done | - | F-087, F-088, F-106 |
-| F-109 | [plan](../../.claude/plans/F-109-design.md) | First-run and coordinator conversation pilot | M | done | - | F-104, F-105, F-107, F-108, F-110 |
+| F-111 | - | Expert UX audit and usability baseline | M | pending | - | F-104, F-109 |
+| F-112 | - | Project navigation and visual hierarchy | M | pending | - | F-111 |
+| F-113 | - | Setup, CLI and guide usability | M | pending | - | F-105, F-111 |
+| F-114 | - | Improve chat, review and approval interactions | L | pending | - | F-107, F-108, F-110, F-112 |
+| F-115 | - | Accessibility and responsive usability checks | M | pending | - | F-112, F-113, F-114 |
+| F-116 | - | Usability retest and final fixes | M | pending | - | F-113, F-114, F-115 |
 
-Ready to start: none
+Ready to start: F-111
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.
