@@ -163,6 +163,12 @@ impl Computer {
     }
 
     fn memory_tool(&self, name: &str, arguments: Value) -> Value {
+        let (error, result) = self.mcp_tool(name, arguments);
+        assert!(!error, "{result}");
+        result
+    }
+
+    fn mcp_tool(&self, name: &str, arguments: Value) -> (bool, Value) {
         let messages = [
             serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": {"protocolVersion": "2025-11-25", "capabilities": {},
@@ -182,13 +188,16 @@ impl Computer {
         let response: Value = serde_json::from_str(output.lines().last().expect("MCP response"))
             .expect("MCP tool response");
         assert_eq!(response["id"], 2, "{response}");
-        assert_eq!(response["result"]["isError"], false, "{response}");
-        serde_json::from_str(
+        let error = response["result"]["isError"]
+            .as_bool()
+            .expect("MCP result status");
+        let value = serde_json::from_str(
             response["result"]["content"][0]["text"]
                 .as_str()
                 .expect("tool content"),
         )
-        .expect("tool content object")
+        .expect("tool content object");
+        (error, value)
     }
 }
 
@@ -3193,6 +3202,10 @@ fn role_brief_and_handoff_survive_restart_and_harness_rotation() {
         assert_eq!(before[key], after[key], "{key}");
     }
     assert_eq!(after, lead.agent(&["brief", "--format", "json"], ""));
+    assert_eq!(
+        after,
+        lead.memory_tool("postquay_brief", serde_json::json!({}))
+    );
     let peer_context = peer.agent(&["brief", "--format", "json"], "");
     assert!(peer_context["latest_handoff"].is_null());
     assert!(peer_context["blocking"].as_array().unwrap().is_empty());
@@ -3232,4 +3245,228 @@ fn role_brief_and_handoff_survive_restart_and_harness_rotation() {
         .query_row("SELECT count(*) FROM fleet_handoffs", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 2);
+}
+
+#[test]
+fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
+    use serde_json::json;
+
+    if !inside_disposable_keyring("full_local_mcp_routes_tools_through_approved_fleet_sessions") {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let lead = Computer::new();
+    let peer = Computer::new();
+    text(&lead.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&peer.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    text(&lead.run(&["project", "create", "fixture-mcp", "--agent", "lead"]));
+    let account: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    text(&lead.run(&["project", "grant", "fixture-mcp", &account]));
+    for (home, role) in [(&lead, "lead"), (&peer, "build")] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            "fixture-mcp",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+    let id = || uuid::Uuid::new_v4().to_string();
+    let question = lead.memory_tool(
+        "postquay_send",
+        json!({
+            "to":"build","operation_id":id(),"kind":"question","subject":"MCP fixture",
+            "body":"Please check the synthetic report.","requires_response":true,
+        }),
+    );
+    let reply = peer.memory_tool("postquay_reply", json!({
+        "operation_id": id(),"parent_id":question["message_id"],"kind":"answer","body":"Can confirm the fixture.",
+    }));
+    assert!(reply["message_id"].is_string());
+    assert!(
+        lead.memory_tool("postquay_inbox", json!({"open":true}))
+            .is_object()
+    );
+
+    text(&lead.run(&[
+        "topic",
+        "create",
+        "#mcp-fixture",
+        "--project",
+        "fixture-mcp",
+        "--json",
+    ]));
+    peer.agent(&["topic", "subscribe", "#mcp-fixture"], "");
+    let sent = lead.memory_tool("postquay_send", json!({
+        "to":"#mcp-fixture","operation_id":id(),"kind":"status","subject":"Topic fixture","body":"Ready",
+    }));
+    assert_eq!(
+        peer.memory_tool("postquay_ack", json!({"seq":sent["seq"],"topic":true}))["acknowledged_seq"],
+        sent["seq"],
+    );
+
+    let handoff = lead.memory_tool(
+        "postquay_handoff",
+        json!({"note":"Resume the synthetic handoff."}),
+    );
+    assert_eq!(handoff["version"], 1);
+    let decision = lead.memory_tool(
+        "postquay_decisions",
+        json!({
+            "action":"pin","operation_id":id(),"decision":"Keep the synthetic role briefing.",
+        }),
+    );
+    assert_eq!(
+        lead.memory_tool("postquay_decisions", json!({"action":"list","active":true}))["decisions"]
+            [0]["decision_id"],
+        decision["decision_id"]
+    );
+    let item = lead.memory_tool(
+        "postquay_checklist",
+        json!({
+            "action":"add","operation_id":id(),"title":"Check the synthetic fixture",
+        }),
+    );
+    assert_eq!(
+        lead.memory_tool("postquay_checklist", json!({"action":"list"}))["items"][0]["item_id"],
+        item["item_id"]
+    );
+    assert_eq!(lead.memory_tool("postquay_checklist", json!({
+        "action":"done","operation_id":id(),"item_id":item["item_id"],"evidence":"Synthetic check passed.",
+    }))["state"], "done");
+    assert_eq!(
+        lead.memory_tool(
+            "postquay_lock",
+            json!({"action":"acquire","key":"branch/main"})
+        )["holder_role"],
+        "lead"
+    );
+    assert_eq!(
+        lead.memory_tool("postquay_lock", json!({"action":"list"}))["locks"][0]["key"],
+        "branch/main"
+    );
+    assert_eq!(
+        lead.memory_tool("postquay_job", json!({"action":"start","label":"fixture"}))["status"],
+        "building"
+    );
+    assert_eq!(
+        lead.memory_tool("postquay_brief", json!({})),
+        lead.agent(&["brief", "--format", "json"], "")
+    );
+    assert_eq!(
+        lead.memory_tool("postquay_job", json!({"action":"finish","label":"fixture"}))["status"],
+        "finished"
+    );
+
+    for (tool, command, args) in [
+        (
+            "postquay_sync_check",
+            vec!["sync-check"],
+            json!({
+                "repo":"fixture","branch":"main","paths":["src/fixture.rs"],
+            }),
+        ),
+        (
+            "postquay_approval_request",
+            vec!["approval", "request"],
+            json!({
+                "operation_id":id(),"action_class":"deploy","target":"synthetic",
+                "scope":"fixture","digest":"a".repeat(64),
+            }),
+        ),
+    ] {
+        let (failed, mcp) = lead.mcp_tool(tool, args.clone());
+        assert!(failed, "{mcp}");
+        let mut cli = vec!["run", env!("CARGO_BIN_EXE_postquay"), "agent"];
+        cli.extend(command);
+        cli.extend(["--stdin", "--json"]);
+        let output = lead.run_in(lead.folder.path(), &cli, &args.to_string());
+        assert_eq!(error_code(&output), mcp["code"].as_str().unwrap());
+    }
+    let synthetic = format!("AKIA{}", "T".repeat(16));
+    let (failed, error) = lead.mcp_tool(
+        "postquay_send",
+        json!({
+            "operation_id":id(),"kind":"status","body":synthetic,
+        }),
+    );
+    assert!(failed);
+    assert_eq!(error["code"], "content_policy_rejected");
+    assert!(!error.to_string().contains(&synthetic));
+    let (failed, error) = lead.mcp_tool("postquay_brief", json!({"session":"fixture-forgery"}));
+    assert!(failed);
+    assert_eq!(error["code"], "invalid_payload");
+
+    let unbound = lead.run_in(lead.folder.path(), &["agent", "mcp"], "");
+    assert_eq!(unbound.status.code(), Some(5));
+    assert!(unbound.stdout.is_empty());
+    assert_mcp_revocation(&lead);
+}
+
+fn assert_mcp_revocation(home: &Computer) {
+    use std::io::{BufRead, BufReader};
+
+    let context = home.folder.path().join("mcp-context.json");
+    let program = env!("CARGO_BIN_EXE_postquay");
+    let mut child = Command::new(program)
+        .args([
+            "run",
+            "sh",
+            "-c",
+            r#""$0" agent context --json >"$1"; exec "$0" agent mcp"#,
+            program,
+        ])
+        .arg(&context)
+        .current_dir(home.folder.path())
+        .env("POSTQUAY_HOME", home.home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25"}}}}"#).unwrap();
+    writeln!(
+        input,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], 1);
+    let context: Value = serde_json::from_slice(&fs::read(context).unwrap()).unwrap();
+    let session_id = context["context"]["session_id"].as_str().unwrap();
+    text(&home.run(&["session", "revoke", session_id]));
+    let sent = writeln!(
+        input,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"postquay_brief","arguments":{{}}}}}}"#
+    );
+    drop(input);
+    line.clear();
+    if sent.is_ok() && output.read_line(&mut line).unwrap() > 0 {
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let error: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            matches!(
+                error["code"].as_str(),
+                Some("session_revoked" | "session_invalid")
+            ),
+            "{error}"
+        );
+    }
+    child.wait().unwrap();
 }

@@ -335,6 +335,7 @@ enum Route {
         heartbeat_seconds: Option<u64>,
     },
     AgentFleet(Value),
+    AgentFleetRequest(&'static str),
     AgentChecklist {
         action: &'static str,
         item: Option<String>,
@@ -645,6 +646,18 @@ pub fn run(args: Vec<String>) -> ExitCode {
             ))
         }
         Route::AgentBrief { markdown } => agent_brief(session.as_deref(), markdown),
+        Route::AgentFleetRequest(kind) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            match stdin_payload() {
+                Ok(input) => service_result(service::fleet_agent(
+                    session,
+                    json!({"kind": kind, "input": input}),
+                )),
+                Err(error) => failure(error),
+            }
+        }
         Route::AgentFleet(operation) => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -3691,6 +3704,22 @@ fn route_agent_checklist(args: &[String]) -> Route {
 }
 
 fn route_agent(args: &[String]) -> Route {
+    if exact(args, &["sync-check", "--stdin", "--json"]) {
+        return Route::AgentFleetRequest("sync_check");
+    }
+    if exact(args, &["approval", "request", "--stdin", "--json"]) {
+        return Route::AgentFleetRequest("approval_request");
+    }
+    if exact(args, &["lock", "list", "--json"]) {
+        return Route::AgentFleet(json!({"kind":"lock_inspect"}));
+    }
+    if let [noun, action, key, flag] = args
+        && noun == "lock"
+        && action == "acquire"
+        && flag == "--json"
+    {
+        return Route::AgentFleet(json!({"kind":"lock_acquire","key":key}));
+    }
     match args.first().map(String::as_str) {
         Some("checklist") => return route_agent_checklist(&args[1..]),
         Some("handoff") => {
@@ -5713,31 +5742,17 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
         return failure(error);
     }
     let mut fields = payload.as_object().cloned().unwrap_or_default();
-    if command == "send"
-        && (fields.contains_key("topic")
-            || fields
-                .get("to")
-                .and_then(Value::as_str)
-                .is_some_and(|recipient| recipient.starts_with('#')))
-    {
+    if command == "send" && crate::contract::is_topic_send(&fields) {
         let Some(session) = session else {
             return failure(no_session());
         };
         if !attachments.is_empty() {
             return failure(ErrorBody::invalid_payload());
         }
-        if let Some(to) = fields.remove("to") {
-            if fields.contains_key("topic")
-                || !to.as_str().is_some_and(|name| name.starts_with('#'))
-            {
-                return failure(ErrorBody::invalid_payload());
-            }
-            fields.insert("topic".into(), to);
-        }
-        return service_result(service::fleet_agent(
-            session,
-            json!({"kind": "topic_send", "post": fields}),
-        ));
+        return match crate::contract::topic_send(fields) {
+            Ok(operation) => service_result(service::fleet_agent(session, operation)),
+            Err(error) => failure(error),
+        };
     }
     if let Err(error) = crate::contract::reject_payload_fields(command, &fields) {
         return failure(error);
@@ -7116,7 +7131,11 @@ Project fleets:
   postquay agent checklist done ITEM_ID --stdin --json
   postquay agent checklist list [--all] [--after SEQ] --json
   postquay agent brief [--format md|json]
-  postquay agent handoff --note TEXT [--operation-id UUID] --json Read the session binding plus the versioned
+  postquay agent handoff --note TEXT [--operation-id UUID] --json
+  postquay agent lock list --json
+  postquay agent lock acquire KEY --json
+  postquay agent sync-check --stdin --json
+  postquay agent approval request --stdin --json Read the session binding plus the versioned
                                 capability block: protocol, commands, limits and
                                 features.
   postquay agent send --stdin --json [--attach PATH]...

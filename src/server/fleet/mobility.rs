@@ -126,6 +126,9 @@ pub(crate) enum Operation {
         input: super::briefing::Handoff,
     },
     LockList,
+    LockInspect {
+        fence: Fence,
+    },
     LockAcquire {
         fence: Fence,
         key: String,
@@ -1040,6 +1043,10 @@ pub(super) fn run(
             )?
         }
         Operation::LockList => list_locks(&tx, id, now, ttl)?,
+        Operation::LockInspect { fence } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            list_locks(&tx, id, now, ttl)?
+        }
         Operation::LockAcquire { fence, key } => {
             validate_fence(&tx, context, id, &fence, restore)?;
             db(tx.execute(

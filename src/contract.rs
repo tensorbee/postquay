@@ -350,6 +350,30 @@ pub fn unknown_field(field: &str) -> crate::domain::ErrorBody {
 }
 
 /// Refuse the first field outside the documented allowlist for `command`.
+pub fn is_topic_send(fields: &serde_json::Map<String, serde_json::Value>) -> bool {
+    fields.contains_key("topic")
+        || fields
+            .get("to")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| name.starts_with('#'))
+}
+
+pub fn topic_send(
+    mut fields: serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Value, crate::domain::ErrorBody> {
+    use crate::domain::ErrorBody;
+    if fields.contains_key("attachments") {
+        return Err(ErrorBody::invalid_payload());
+    }
+    if let Some(to) = fields.remove("to") {
+        if fields.contains_key("topic") || !to.as_str().is_some_and(|name| name.starts_with('#')) {
+            return Err(ErrorBody::invalid_payload());
+        }
+        fields.insert("topic".into(), to);
+    }
+    Ok(serde_json::json!({"kind":"topic_send","post":fields}))
+}
+
 pub fn reject_payload_fields(
     command: &str,
     object: &Map<String, Value>,

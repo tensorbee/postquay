@@ -742,7 +742,11 @@ fn local_mcp_reuses_the_scoped_memory_operations() {
         replies[1]["result"]["tools"]
             .as_array()
             .expect("MCP tools")
-            .len(),
+            .iter()
+            .filter(|tool| tool["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("postquay_memory_")))
+            .count(),
         4
     );
     let payload = |reply: usize| {

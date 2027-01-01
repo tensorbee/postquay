@@ -19925,13 +19925,20 @@ fn agent_fleet_command(
             .get("operation")
             .ok_or_else(ErrorBody::invalid_payload)?;
         let write = fleet_content_write(operation);
-        let capability = if write { "send" } else { "wait" };
+        let future = matches!(
+            operation["kind"].as_str(),
+            Some("sync_check" | "approval_request")
+        );
+        let capability = if write || future { "send" } else { "wait" };
         let (context, grant) = authorize_session(sessions, session_token, journal, capability)?;
         if write {
             crate::content_guard::workspace(Path::new(&grant.root))?
                 .message(content_payload(value))?;
         }
         let fleet = grant.fleet.ok_or_else(ErrorBody::unsupported_remote)?;
+        if future {
+            return Err(ErrorBody::unsupported_remote());
+        }
         let profile = context.profile.ok_or_else(ErrorBody::profile_offline)?;
         if operation.get("fence").is_some()
             || !matches!(
@@ -19939,6 +19946,7 @@ fn agent_fleet_command(
                 "ack"
                     | "check"
                     | "lock_acquire"
+                    | "lock_inspect"
                     | "standby"
                     | "topic_subscribe"
                     | "topic_send"
@@ -20105,7 +20113,7 @@ fn fleet_command(
                 project: project.to_owned(),
                 view: action == "view",
                 mutating: match (action, input["operation"]["kind"].as_str()) {
-                    ("view", _) | ("mobility", Some("brief")) => false,
+                    ("view", _) | ("mobility", Some("brief" | "lock_inspect")) => false,
                     ("mobility", Some("checklist")) => {
                         input["operation"]["input"]["action"] != "list"
                     }
