@@ -158,6 +158,7 @@ pub struct Sessions {
     grants: HashMap<String, Grant>,
     by_id: HashMap<String, String>,
     capture: HashMap<String, crate::task_capture::Capture>,
+    startup_briefs: HashMap<String, crate::startup_brief::Startup>,
 }
 
 impl Sessions {
@@ -240,6 +241,27 @@ impl Sessions {
         self.grants.get(&hash).cloned().ok_or_else(session_invalid)
     }
 
+    pub(crate) fn configure_startup_brief(
+        &mut self,
+        session_id: &str,
+        brief: crate::startup_brief::Settings,
+    ) {
+        self.startup_briefs.insert(
+            session_id.to_owned(),
+            crate::startup_brief::Startup::new(brief),
+        );
+    }
+
+    pub(crate) fn startup_brief(
+        &mut self,
+        session_id: &str,
+        callback: crate::startup_brief::Callback,
+    ) -> serde_json::Value {
+        self.startup_briefs
+            .get_mut(session_id)
+            .map_or_else(|| serde_json::json!({}), |state| state.callback(callback))
+    }
+
     pub(crate) fn enable_capture(&mut self, session_id: &str, task_id: String) {
         self.capture.insert(
             session_id.to_owned(),
@@ -284,6 +306,7 @@ impl Sessions {
         }
         grant.revoked_at = Some(Instant::now());
         self.capture.remove(session_id);
+        self.startup_briefs.remove(session_id);
         Ok(true)
     }
 
@@ -321,6 +344,7 @@ impl Sessions {
 
     fn remove(&mut self, session_id: &str) {
         self.capture.remove(session_id);
+        self.startup_briefs.remove(session_id);
         if let Some(hash) = self.by_id.remove(session_id) {
             self.grants.remove(&hash);
         }
@@ -344,6 +368,7 @@ impl Sessions {
             self.grants.remove(&hash);
             self.by_id.remove(&session_id);
             self.capture.remove(&session_id);
+            self.startup_briefs.remove(&session_id);
         }
     }
 

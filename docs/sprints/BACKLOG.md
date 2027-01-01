@@ -106,10 +106,10 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-098 | Web fleet cockpit and operator direct-send | S20 | L | done | - | F-069, F-087, F-094, F-096, F-097 |
 | F-099 | Optional GitHub PR and CI outbound event bridge | S20 | M | done | - | F-088, F-098 |
 | F-100 | Five-repo fleet pilot and migration playbook | S20 | M | done | - | F-093, F-095, F-098, F-099 |
-| F-101 | Task- and revision-aware briefing selection | S21 | M | pending | - | F-071, F-081, F-092 |
-| F-102 | Explain and preview the selected briefing | S21 | M | pending | - | F-101, F-096 |
-| F-103 | Opt-in briefing on supported harness startup | S21 | M | pending | - | F-072, F-093, F-102 |
-| F-104 | Resume quality and recovery pilot | S21 | M | pending | - | F-079, F-100, F-103 |
+| F-101 | Task- and revision-aware briefing selection | S21 | M | done | - | F-071, F-081, F-092 |
+| F-102 | Explain and preview the selected briefing | S21 | M | done | - | F-101, F-096 |
+| F-103 | Opt-in briefing on supported harness startup | S21 | M | done | - | F-072, F-093, F-102 |
+| F-104 | Resume quality and recovery pilot | S21 | M | done | - | F-079, F-100, F-103 |
 | F-105 | Guided first message and setup diagnostics | S22 | M | pending | - | F-085, F-088 |
 | F-106 | Durable coordinator conversation and handover | S22 | L | pending | - | F-087, F-089, F-098 |
 | F-107 | Chat with coordinator and request project status | S22 | M | pending | - | F-106 |

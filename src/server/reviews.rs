@@ -39,7 +39,7 @@ fn store(_: rusqlite::Error) -> AuthError {
     AuthError::Internal
 }
 
-fn error(error: review::Error) -> AuthError {
+pub(super) fn error(error: review::Error) -> AuthError {
     match error {
         review::Error::Invalid => AuthError::InvalidPayload,
         review::Error::Unavailable => AuthError::NotFound,

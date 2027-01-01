@@ -3601,10 +3601,14 @@ pub fn session_launch(
     binding_id: &str,
     ttl_seconds: u64,
     capture_task: Option<&str>,
+    startup_brief: Option<&crate::startup_brief::Settings>,
 ) -> Result<Value, ServiceError> {
     let mut fields = json!({"binding_id": binding_id, "ttl_seconds": ttl_seconds});
     if let Some(task) = capture_task {
         fields["capture_task"] = json!(task);
+    }
+    if let Some(brief) = startup_brief {
+        fields["startup_brief"] = json!(brief);
     }
     request_with("session_launch", fields, false)
 }
@@ -9392,6 +9396,7 @@ fn dispatch_async(
             | "memory_stage"
             | "memory_stop"
             | "memory_capture_status"
+            | "memory_startup"
             | "memory_shared"
             | "memory_shared_append"
             | "review_request"
@@ -9784,6 +9789,7 @@ fn dispatch_async(
                         "binding_id",
                         "ttl_seconds",
                         "capture_task",
+                        "startup_brief",
                     ],
                 )?;
                 let binding_id = &*standard_id(field(value, "binding_id")?);
@@ -9826,7 +9832,33 @@ fn dispatch_async(
                         )
                     })
                     .transpose()?;
+                let startup_brief = value
+                    .get("startup_brief")
+                    .map(|input| {
+                        let brief: crate::startup_brief::Settings =
+                            serde_json::from_value(input.clone()).map_err(|_| invalid_payload())?;
+                        if !brief.valid() {
+                            return Err(invalid_payload());
+                        }
+                        if brief.shared {
+                            if crate::fleet_binding::FleetBinding::from_context(&context)?.is_none()
+                            {
+                                return Err(ErrorBody::unsupported_remote());
+                            }
+                        } else {
+                            crate::task_memory::require_task(
+                                journal.connection(),
+                                &context.channel_id,
+                                brief.focus.task_id.as_deref().ok_or_else(invalid_payload)?,
+                            )?;
+                        }
+                        Ok(brief)
+                    })
+                    .transpose()?;
                 let (grant, capability) = sessions.create(&context, &identity, ttl_seconds)?;
+                if let Some(brief) = startup_brief {
+                    sessions.configure_startup_brief(&grant.session_id, brief);
+                }
                 if let Some(task) = capture_task.clone() {
                     sessions.enable_capture(&grant.session_id, task);
                 }
@@ -11450,6 +11482,20 @@ fn dispatch_async(
             return result
                 .unwrap_or_else(|error| DispatchResult::Reply(failure(request_id, error), false));
         }
+        "memory_startup" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "session", "input"],
+                )?;
+                let (_, grant) =
+                    authorize_session(sessions, &session_token, journal, "memory_read")?;
+                let input = value.get("input").cloned().ok_or_else(invalid_payload)?;
+                let callback = serde_json::from_value(input).map_err(|_| invalid_payload())?;
+                Ok(sessions.startup_brief(&grant.session_id, callback))
+            })();
+            (command_result(request_id, result), false)
+        }
         "memory_create"
         | "memory_append"
         | "memory_resume"
@@ -11540,18 +11586,40 @@ fn dispatch_async(
                         struct Resume {
                             task_id: String,
                             before: Option<i64>,
+                            #[serde(default)]
+                            focused: bool,
+                            review_id: Option<String>,
+                            #[serde(default)]
+                            view: crate::focused_briefing::View,
                         }
                         let resume: Resume =
                             serde_json::from_value(input).map_err(|_| invalid_payload())?;
                         if resume.before.is_some_and(|sequence| sequence <= 0) {
                             return Err(invalid_payload());
                         }
-                        crate::task_memory::resume(
-                            journal.connection(),
-                            &grant.channel_id,
-                            &resume.task_id,
-                            resume.before,
-                        )
+                        if resume.focused || resume.review_id.is_some() || resume.view.requested() {
+                            if resume.before.is_some() {
+                                return Err(invalid_payload());
+                            }
+                            crate::focused_briefing::local(
+                                journal.connection(),
+                                &grant.channel_id,
+                                &grant.agent_id,
+                                &crate::focused_briefing::Focus {
+                                    task_id: Some(resume.task_id),
+                                    review_id: resume.review_id,
+                                    view: resume.view,
+                                },
+                                grant.allows("review_read"),
+                            )
+                        } else {
+                            crate::task_memory::resume(
+                                journal.connection(),
+                                &grant.channel_id,
+                                &resume.task_id,
+                                resume.before,
+                            )
+                        }
                     }
                 }?;
                 Ok((
@@ -11723,14 +11791,31 @@ fn dispatch_async(
                         )
                     }
                     "task_operator_open" => {
-                        reject_fields(&input, &["task_id"])?;
+                        reject_fields(&input, &["task_id", "focus"])?;
                         let task = field(&input, "task_id")?;
-                        crate::task_memory::resume(
-                            journal.connection(),
-                            &context.channel_id,
-                            task,
-                            None,
-                        )
+                        if let Some(review) = input.get("focus") {
+                            let mut focus: crate::focused_briefing::Focus =
+                                serde_json::from_value(review.clone())
+                                    .map_err(|_| invalid_payload())?;
+                            if focus.task_id.is_some() {
+                                return Err(invalid_payload());
+                            }
+                            focus.task_id = Some(task.to_owned());
+                            crate::focused_briefing::local(
+                                journal.connection(),
+                                &context.channel_id,
+                                &context.agent_id,
+                                &focus,
+                                true,
+                            )
+                        } else {
+                            crate::task_memory::resume(
+                                journal.connection(),
+                                &context.channel_id,
+                                task,
+                                None,
+                            )
+                        }
                     }
                     "task_operator_archive" => {
                         reject_fields(&input, &["task_id", "archive_revision", "archived"])?;
@@ -19984,7 +20069,10 @@ fn agent_fleet_command(
                 )
                 .map_err(|violation| violation.error())?;
         }
-        let fleet = grant.fleet.ok_or_else(ErrorBody::unsupported_remote)?;
+        let fleet = grant
+            .fleet
+            .as_ref()
+            .ok_or_else(ErrorBody::unsupported_remote)?;
         let profile = context.profile.ok_or_else(ErrorBody::profile_offline)?;
         if operation.get("fence").is_some()
             || !matches!(
@@ -20020,13 +20108,17 @@ fn agent_fleet_command(
             );
         }
         if operation["kind"] == "brief" {
-            reject_fields(&operation, &["kind"])?;
+            reject_fields(&operation, &["kind", "focus"])?;
             operation["channel_id"] = json!(
                 context
                     .remote_channel_id
                     .ok_or_else(ErrorBody::unsupported_remote)?
             );
             operation["agent_id"] = json!(context.agent_id);
+            if !operation["focus"].is_null() {
+                bindings::validate_session_context(journal.connection(), &grant, "memory_read")?;
+                operation["include_reviews"] = json!(grant.allows("review_read"));
+            }
         }
         Ok(json!({
             "version": value["version"], "request_id": request_id, "command": "fleet",

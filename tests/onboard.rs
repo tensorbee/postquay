@@ -74,6 +74,11 @@ fn inside_disposable_keyring(test: &str) -> bool {
         output.status,
         String::from_utf8_lossy(&output.stderr),
     );
+    for line in String::from_utf8_lossy(&output.stderr).lines() {
+        if line.starts_with("offline origin resume pilot ") {
+            eprintln!("{line}");
+        }
+    }
     false
 }
 
@@ -3300,6 +3305,8 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
     let (server, origin) = start_server();
     let lead = Computer::new();
     let peer = Computer::new();
+    let mut origin_daemon = support::agent::start(lead.home.path());
+    support::agent::wait_ready(lead.home.path());
     text(&lead.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
     text(&peer.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
     text(&lead.run(&["project", "create", "fixture-mcp", "--agent", "lead"]));
@@ -3406,6 +3413,234 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
         lead.memory_tool("postquay_brief", json!({})),
         lead.agent(&["brief", "--format", "json"], "")
     );
+    lead.memory_tool("postquay_decisions", json!({
+        "action":"supersede", "operation_id":id(), "decision":"Use the current synthetic decision.",
+        "predecessor":decision["decision_id"],
+    }));
+    let context: Value = serde_json::from_str(&text(&lead.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "context",
+        "--json",
+    ])))
+    .unwrap();
+    let created = lead.agent(&["memory", "create", "--stdin"], &json!({
+        "operation_id":id(), "title":"Shared focused fixture", "goal":"Recover the published task.",
+    }).to_string());
+    let task = created["task_id"].as_str().unwrap();
+    let blocker = lead.agent(&["memory", "append", "--stdin"], &json!({
+        "operation_id":id(), "task_id":task, "kind":"blocker", "text":"Check the shared blocker.",
+    }).to_string());
+    lead.agent(&["memory", "append", "--stdin"], &json!({
+        "operation_id":id(), "task_id":task, "kind":"progress", "text":"Private unshared progress.",
+    }).to_string());
+    let choice = json!({
+        "operation_id":id(), "task_id":task, "destination_binding":context["context"]["binding"],
+        "event_ids":[blocker["event_id"]],
+    });
+    let share = |verb, input: Value| {
+        serde_json::from_str::<Value>(&text(&lead.run_in(
+            lead.folder.path(),
+            &["task", verb, "--stdin", "--json"],
+            &input.to_string(),
+        )))
+        .unwrap()["data"]
+            .clone()
+    };
+    let preview = share("share-preview", choice.clone());
+    share(
+        "share-confirm",
+        json!({"choice":choice,"digest":preview["digest"],"confirm":"SHARE"}),
+    );
+    wait_for_fixture(|| {
+        server
+            .open_db()
+            .query_row(
+                "SELECT count(*) FROM shared_task_events WHERE task_id = ?1",
+                [task],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            == 2
+    });
+    let unanswered = lead.memory_tool(
+        "postquay_send",
+        json!({
+            "to":"build", "operation_id":id(), "kind":"question",
+            "subject":"Unanswered synthetic request", "body":"Is the fixture still blocked?",
+            "requires_response":true,
+        }),
+    );
+    origin_daemon
+        .kill()
+        .expect("interrupt the publishing workstation");
+    origin_daemon.wait().expect("reap the origin daemon");
+    let started = std::time::Instant::now();
+    let ordinary = peer.agent(&["brief", "--format", "json"], "");
+    let ordinary_elapsed = started.elapsed();
+    let started = std::time::Instant::now();
+    let packet = peer.agent(&["brief", "--task", task, "--format", "json"], "");
+    let focused_elapsed = started.elapsed();
+    assert!(
+        ordinary["open_inbox"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|thread| thread["thread_id"] == unanswered["message_id"])
+    );
+    assert!(!packet.to_string().contains("Is the fixture still blocked?"));
+    let ordinary_json = ordinary.to_string();
+    let focused_json = packet.to_string();
+    let facts = [
+        "Recover the published task.",
+        "Check the shared blocker.",
+        "Use the current synthetic decision.",
+    ];
+    let retained = |view: &str| facts.iter().filter(|fact| view.contains(**fact)).count();
+    assert_eq!(retained(&focused_json), facts.len());
+    assert!(!ordinary_json.contains("Private unshared progress."));
+    eprintln!(
+        "offline origin resume pilot ordinary: facts={} bytes={} us={}; focused: facts={} bytes={} us={}",
+        retained(&ordinary_json),
+        ordinary_json.len(),
+        ordinary_elapsed.as_micros(),
+        retained(&focused_json),
+        focused_json.len(),
+        focused_elapsed.as_micros(),
+    );
+    let _reconnected_origin = support::agent::start(lead.home.path());
+    support::agent::wait_ready(lead.home.path());
+    assert_eq!(
+        packet,
+        peer.memory_tool("postquay_brief", json!({"focus":{"task_id":task}}))
+    );
+    let packet = &packet["focused_briefing"];
+    assert_eq!(packet["items"][0]["text"], "Recover the published task.");
+    assert_eq!(packet["items"][1]["text"], "Check the shared blocker.");
+    assert!(
+        packet
+            .to_string()
+            .contains("Use the current synthetic decision.")
+    );
+    assert!(
+        !packet
+            .to_string()
+            .contains("Keep the synthetic role briefing.")
+    );
+    assert!(!packet.to_string().contains("Private unshared progress."));
+    let revision = packet["context_revision"].as_str().unwrap();
+    let counts = || {
+        server.open_db().query_row(
+        "SELECT (SELECT count(*) FROM messages),(SELECT count(*) FROM message_receipts),(SELECT count(*) FROM shared_task_events)",
+        [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+    ).unwrap()
+    };
+    let before = counts();
+    let preview = peer.agent(
+        &[
+            "brief",
+            "--task",
+            task,
+            "--preview",
+            "--revision",
+            revision,
+            "--explain-omissions",
+            "--format",
+            "json",
+        ],
+        "",
+    );
+    assert_eq!(preview["focused_briefing"], *packet);
+    assert_eq!(preview["revision_matches"], true);
+    assert_eq!(preview["omissions"], json!([]));
+    assert_eq!(preview, peer.memory_tool("postquay_brief", json!({
+        "focus":{"task_id":task,"view":{"preview":true,"revision":revision,"explain_omissions":true}},
+    })));
+    assert_eq!(counts(), before);
+    let markdown = text(&peer.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "brief",
+        "--task",
+        task,
+        "--preview",
+        "--revision",
+        revision,
+    ]));
+    assert!(markdown.contains(revision));
+    assert!(markdown.contains("Recover the published task."));
+    assert!(markdown.contains("task blocker report"));
+    let peer_context: Value = serde_json::from_str(&text(&peer.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "context",
+        "--json",
+    ])))
+    .unwrap();
+    let fixture = private_tempdir();
+    let codex = fixture.path().join("codex");
+    fs::write(&codex, r#"#!/bin/sh
+printf '%s' '{"hook_event_name":"SessionStart","source":"startup","session_id":"4dcab5a4-1959-4fe9-af50-6882a141fdac"}' |
+    "$1" agent briefing-start --host codex
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let started: Value = serde_json::from_str(&text(&peer.run(&[
+        "session",
+        "launch",
+        "--binding",
+        peer_context["context"]["binding"].as_str().unwrap(),
+        "--brief-task",
+        task,
+        "--brief-shared",
+        "--",
+        codex.to_str().unwrap(),
+        env!("CARGO_BIN_EXE_postquay"),
+    ])))
+    .unwrap();
+    let attached = started["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(attached.contains("Recover the published task."));
+    assert!(attached.contains(revision));
+    assert!(!attached.contains("Private unshared progress."));
+    let manage = |input| {
+        support::agent::local_operator(
+            lead.home.path(),
+            "task_operator_shared_manage",
+            context["context"]["binding"].as_str(),
+            input,
+        )
+    };
+    assert_eq!(
+        manage(json!({"task_id":task,"action":"archive"}))["data"]["archived"],
+        true
+    );
+    let retire = manage(json!({"task_id":task,"action":"preview"}));
+    let retired = manage(json!({
+        "task_id":task,"action":"retire","preview":retire["data"]["preview"],"confirm":"RETIRE",
+    }));
+    assert_eq!(retired["data"]["retired"], true, "{retired}");
+    let missing = |task: &str| {
+        let output = peer.run(&[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "brief",
+            "--task",
+            task,
+            "--preview",
+            "--explain-omissions",
+            "--format",
+            "json",
+        ]);
+        assert_eq!(error_code(&output), "not_found");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"].clone()
+    };
+    assert_eq!(missing(task), missing(&id()));
+
     assert_eq!(
         lead.memory_tool("postquay_job", json!({"action":"finish","label":"fixture"}))["status"],
         "finished"

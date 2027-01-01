@@ -355,6 +355,7 @@ enum Route {
     },
     AgentBrief {
         markdown: bool,
+        focus: Option<crate::focused_briefing::Focus>,
     },
     AgentDecision {
         action: Option<&'static str>,
@@ -372,10 +373,17 @@ enum Route {
     AgentMemoryWrite(&'static str),
     AgentReviewShow(String, Option<i64>),
     AgentReviewMutation(&'static str),
-    AgentMemoryResume(String, Option<i64>),
+    AgentMemoryResume {
+        task_id: String,
+        before: Option<i64>,
+        focused: bool,
+        review_id: Option<String>,
+        view: crate::focused_briefing::View,
+    },
     AgentMemoryList(Option<String>),
     AgentMemoryStop,
     AgentMemoryCaptureStatus,
+    AgentBriefingStart(crate::startup_brief::Host),
     AgentSharedMemory {
         task: Option<String>,
         after: i64,
@@ -452,6 +460,7 @@ enum Route {
         binding: String,
         ttl_seconds: u64,
         capture_task: Option<String>,
+        startup_brief: Option<crate::startup_brief::Settings>,
         program: String,
         args: Vec<String>,
     },
@@ -652,7 +661,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 }),
             ))
         }
-        Route::AgentBrief { markdown } => agent_brief(session.as_deref(), markdown),
+        Route::AgentBrief { markdown, focus } => agent_brief(session.as_deref(), markdown, focus),
         Route::AgentFleetRequest(kind) => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -743,6 +752,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             .map(|value| crate::task_checkout::annotate_response(value, true));
             service_result(result)
         }
+        Route::AgentBriefingStart(host) => crate::startup_brief::run(session.as_deref(), host),
         Route::AgentMemoryCaptureStatus => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -763,16 +773,24 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 serde_json::json!({"after": after}),
             ))
         }
-        Route::AgentMemoryResume(task_id, before) => {
+        Route::AgentMemoryResume {
+            task_id,
+            before,
+            focused,
+            review_id,
+            view,
+        } => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
             };
-            let result = service::task_memory(
-                "memory_resume",
-                session,
-                serde_json::json!({"task_id": task_id, "before": before}),
-            )
-            .map(|value| crate::task_checkout::annotate_response(value, false));
+            let mut input = json!({"task_id": task_id, "before": before});
+            if focused || review_id.is_some() || view.requested() {
+                input["focused"] = json!(true);
+                input["review_id"] = json!(review_id);
+                input["view"] = json!(view);
+            }
+            let result = service::task_memory("memory_resume", session, input)
+                .map(|value| crate::task_checkout::annotate_response(value, false));
             service_result(result)
         }
         Route::AgentAttachment(message_id, file_id) => {
@@ -867,6 +885,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             binding,
             ttl_seconds,
             capture_task,
+            startup_brief,
             program,
             args,
         } => session_launch(
@@ -876,7 +895,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             args,
             true,
             None,
-            capture_task.as_deref(),
+            (capture_task.as_deref(), startup_brief.as_ref()),
         ),
         Route::SessionPauseCapture(session_id) => {
             service_result(service::session_pause_capture(&session_id))
@@ -3615,6 +3634,9 @@ fn parse_launch(args: &[String]) -> Route {
 
     let mut binding = None;
     let mut capture_task = None;
+    let mut brief_task = None;
+    let mut brief_review = None;
+    let mut brief_shared = false;
     let mut ttl_seconds = session::DEFAULT_TTL_SECONDS;
     let mut index = 0;
     while index < options.len() {
@@ -3635,6 +3657,24 @@ fn parse_launch(args: &[String]) -> Route {
                 };
                 capture_task = Some(id.to_string());
                 index += 2;
+            }
+            "--brief-task" | "--brief-review" => {
+                let Some(id) = options
+                    .get(index + 1)
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                else {
+                    return Route::Failure(ErrorBody::invalid_payload());
+                };
+                if options[index] == "--brief-task" {
+                    brief_task = Some(id.to_string());
+                } else {
+                    brief_review = Some(id.to_string());
+                }
+                index += 2;
+            }
+            "--brief-shared" => {
+                brief_shared = true;
+                index += 1;
             }
             "--ttl" => {
                 let Some(value) = options.get(index + 1) else {
@@ -3659,10 +3699,33 @@ fn parse_launch(args: &[String]) -> Route {
     if Uuid::parse_str(&binding).is_err() {
         return Route::Failure(ErrorBody::invalid_binding());
     }
+    let startup_brief = if brief_task.is_some() {
+        let Some(host) = crate::startup_brief::Host::program(&program_args[0]) else {
+            return Route::Failure(ErrorBody::new(
+                "brief_harness_unavailable",
+                false,
+                "Startup briefing is available for Codex and Claude Code. Use task resume or agent brief for other hosts.",
+            ));
+        };
+        Some(crate::startup_brief::Settings {
+            host,
+            shared: brief_shared,
+            focus: crate::focused_briefing::Focus {
+                task_id: brief_task,
+                review_id: brief_review,
+                view: Default::default(),
+            },
+        })
+    } else if brief_review.is_some() || brief_shared {
+        return Route::Failure(ErrorBody::invalid_payload());
+    } else {
+        None
+    };
     Route::SessionLaunch {
         binding,
         ttl_seconds,
         capture_task,
+        startup_brief,
         program: program_args[0].clone(),
         args: program_args[1..].to_vec(),
     }
@@ -3761,19 +3824,44 @@ fn route_agent(args: &[String]) -> Route {
                 _ => Route::Failure(ErrorBody::invalid_request()),
             };
         }
-        Some("brief") => {
-            return match parse_command_args(&args[1..], &["format"], &["json"]) {
-                Ok((words, mut flags, switches)) if words.is_empty() => {
-                    match flags.remove("format").as_deref() {
-                        Some("md") if !switches.contains("json") => {
-                            Route::AgentBrief { markdown: true }
-                        }
-                        Some("json") => Route::AgentBrief { markdown: false },
-                        None => Route::AgentBrief {
-                            markdown: !switches.contains("json"),
-                        },
-                        _ => Route::Failure(ErrorBody::invalid_request()),
+        Some("briefing-start") => {
+            return match args {
+                [_, flag, host] if flag == "--host" => match host.as_str() {
+                    "codex" => Route::AgentBriefingStart(crate::startup_brief::Host::Codex),
+                    "claude-code" => {
+                        Route::AgentBriefingStart(crate::startup_brief::Host::ClaudeCode)
                     }
+                    _ => Route::Failure(ErrorBody::invalid_request()),
+                },
+                _ => Route::Failure(ErrorBody::invalid_request()),
+            };
+        }
+        Some("brief") => {
+            return match parse_command_args(
+                &args[1..],
+                &["format", "task", "review", "revision"],
+                &["json", "focused", "preview", "explain-omissions"],
+            ) {
+                Ok((words, mut flags, switches)) if words.is_empty() => {
+                    let task_id = flags.remove("task");
+                    let review_id = flags.remove("review");
+                    let view = briefing_view(&mut flags, &switches);
+                    let focus = (task_id.is_some()
+                        || review_id.is_some()
+                        || switches.contains("focused")
+                        || view.requested())
+                    .then_some(crate::focused_briefing::Focus {
+                        task_id,
+                        review_id,
+                        view,
+                    });
+                    let markdown = match flags.remove("format").as_deref() {
+                        Some("md") if !switches.contains("json") => true,
+                        Some("json") => false,
+                        None => !switches.contains("json"),
+                        _ => return Route::Failure(ErrorBody::invalid_request()),
+                    };
+                    Route::AgentBrief { markdown, focus }
                 }
                 _ => Route::Failure(ErrorBody::invalid_request()),
             };
@@ -4023,8 +4111,12 @@ fn route_agent(args: &[String]) -> Route {
             }
         }
         "memory" if args.get(1).is_some_and(|verb| verb == "resume") => {
-            match parse_command_args(&args[2..], &["task", "before"], &["json"]) {
-                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+            match parse_command_args(
+                &args[2..],
+                &["task", "before", "review", "revision"],
+                &["json", "focused", "preview", "explain-omissions"],
+            ) {
+                Ok((positionals, mut values, switches)) if positionals.is_empty() => {
                     let Some(task) = values.remove("task") else {
                         return Route::Failure(ErrorBody::invalid_payload());
                     };
@@ -4035,7 +4127,13 @@ fn route_agent(args: &[String]) -> Route {
                         },
                         None => None,
                     };
-                    Route::AgentMemoryResume(task, before)
+                    Route::AgentMemoryResume {
+                        task_id: task,
+                        before,
+                        focused: switches.contains("focused"),
+                        review_id: values.remove("review"),
+                        view: briefing_view(&mut values, &switches),
+                    }
                 }
                 _ => Route::Failure(ErrorBody::unsupported()),
             }
@@ -5816,11 +5914,19 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
     service_result(result)
 }
 
-fn agent_brief(session: Option<&str>, markdown: bool) -> ExitCode {
+fn agent_brief(
+    session: Option<&str>,
+    markdown: bool,
+    focus: Option<crate::focused_briefing::Focus>,
+) -> ExitCode {
     let Some(session) = session else {
         return failure(no_session());
     };
-    let result = service::fleet_agent(session, json!({"kind": "brief"}));
+    let mut operation = json!({"kind": "brief"});
+    if let Some(focus) = focus {
+        operation["focus"] = json!(focus);
+    }
+    let result = service::fleet_agent(session, operation);
     if !markdown {
         return service_result(result);
     }
@@ -5833,7 +5939,57 @@ fn agent_brief(session: Option<&str>, markdown: bool) -> ExitCode {
     }
 }
 
-fn briefing_markdown(data: &Value) -> String {
+fn briefing_view(
+    flags: &mut HashMap<String, String>,
+    switches: &HashSet<String>,
+) -> crate::focused_briefing::View {
+    crate::focused_briefing::View {
+        preview: switches.contains("preview"),
+        revision: flags.remove("revision"),
+        explain_omissions: switches.contains("explain-omissions"),
+    }
+}
+
+pub(crate) fn briefing_markdown(data: &Value) -> String {
+    if let Some(packet) = data.get("focused_briefing") {
+        let mut output = format!(
+            "# Focused briefing\n\nContext revision: {}\n",
+            shown(packet["context_revision"].as_str().unwrap_or_default())
+        );
+        if data["revision_matches"] == false {
+            output.push_str("\nThe briefing changed since the requested revision.\n");
+        }
+        for row in packet["items"].as_array().into_iter().flatten() {
+            let kind = shown(row["kind"].as_str().unwrap_or_default());
+            let state = row["applicability"].as_str().map(shown).unwrap_or_default();
+            let text = row["text"]
+                .as_str()
+                .or_else(|| row["target"]["revision"]["head"].as_str())
+                .unwrap_or_default();
+            let source = shown(row["source_id"].as_str().unwrap_or_default());
+            let reason = shown(row["reason"].as_str().unwrap_or_default()).replace('_', " ");
+            output.push_str(&format!(
+                "\n- {kind} {state} — {} (source {source}, {reason})",
+                shown(text).replace('\n', " ")
+            ));
+        }
+        if let Some(omissions) = data["omissions"].as_array().filter(|rows| !rows.is_empty()) {
+            output.push_str("\n\n## Visible omissions");
+            for row in omissions {
+                let source = shown(row["source_id"].as_str().unwrap_or_default());
+                let reason = shown(row["reason"].as_str().unwrap_or_default()).replace('_', " ");
+                output.push_str(&format!("\n- {source} — {reason}"));
+            }
+        }
+        if let Some(steps) = packet["continue_with"]
+            .as_array()
+            .filter(|steps| !steps.is_empty())
+        {
+            let commands: Vec<_> = steps.iter().filter_map(Value::as_str).collect();
+            output.push_str(&format!("\n\nContinue with {}", commands.join(", ")));
+        }
+        return output;
+    }
     let mut output = String::from("# Role briefing");
     let clean = |value: &Value| {
         shown(value.as_str().unwrap_or_default())
@@ -6140,12 +6296,12 @@ fn session_launch(
     args: Vec<String>,
     announce: bool,
     folder: Option<&str>,
-    capture_task: Option<&str>,
+    memory: (Option<&str>, Option<&crate::startup_brief::Settings>),
 ) -> ExitCode {
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return failure(ErrorBody::unsupported_platform());
     }
-    let value = match service::session_launch(&binding, ttl_seconds, capture_task) {
+    let value = match service::session_launch(&binding, ttl_seconds, memory.0, memory.1) {
         Ok(value) => value,
         Err(error) => return service_failure(error),
     };
@@ -6674,7 +6830,7 @@ Project fleets:
                                 phrase or --yes. Operator-only.
   postquay task list [--after ID] [--json]
   postquay task show --id ID [--json]
-  postquay task resume --id ID [--json]
+  postquay task resume --id ID [--focused] [--review ID] [--preview] [--revision HASH] [--explain-omissions] [--json]
                                 Read the task and inspect this checkout.
   postquay task create --stdin [--json]
                                 Read title, goal and operation_id as JSON.
@@ -7143,7 +7299,8 @@ Project fleets:
                                 Reassign a channel agent to an active member;
                                 needs an active device grant (409 otherwise).
   postquay session launch --binding BINDING_UUID [--ttl SECONDS]
-                          [--capture-task TASK_ID] -- PROGRAM ARGS
+                          [--capture-task TASK_ID] [--brief-task ID] [--brief-review ID]
+                          [--brief-shared] -- PROGRAM ARGS
   postquay session pause-capture SESSION_ID
                                 Launch a program with an approved local session.
   postquay session revoke SESSION_ID
@@ -7155,7 +7312,9 @@ Project fleets:
   postquay agent checklist add --stdin --json
   postquay agent checklist done ITEM_ID --stdin --json
   postquay agent checklist list [--all] [--after SEQ] --json
-  postquay agent brief [--format md|json]
+  postquay agent briefing-start --host codex|claude-code
+  postquay agent brief [--focused] [--task ID] [--review ID] [--preview]
+                      [--revision HASH] [--explain-omissions] [--format md|json]
   postquay agent handoff --note TEXT [--operation-id UUID] --json
   postquay agent lock list --json
   postquay agent lock acquire KEY --json
@@ -7298,7 +7457,8 @@ Project fleets:
   postquay agent memory create --stdin --json
   postquay agent memory append --stdin --json
   postquay agent memory list [--after ID] --json
-  postquay agent memory resume --task ID [--before SEQUENCE] --json
+  postquay agent memory resume --task ID [--before SEQUENCE] [--focused] [--review ID]
+                              [--preview] [--revision HASH] [--explain-omissions] --json
   postquay agent review list [--after ID] --json
   postquay agent review block --stdin --json
   postquay agent review request --stdin --json

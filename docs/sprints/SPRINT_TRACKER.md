@@ -104,3 +104,7 @@ Generated from done stories and completion records.
 | F-098 | Web fleet cockpit and operator direct-send | S20 | L | not measured | 2027-01-01 |
 | F-099 | Optional GitHub PR and CI outbound event bridge | S20 | M | not measured | 2027-01-01 |
 | F-100 | Five-repo fleet pilot and migration playbook | S20 | M | not measured | 2027-01-01 |
+| F-101 | Task- and revision-aware briefing selection | S21 | M | not measured | 2027-01-01 |
+| F-102 | Explain and preview the selected briefing | S21 | M | not measured | 2027-01-01 |
+| F-103 | Opt-in briefing on supported harness startup | S21 | M | not measured | 2027-01-01 |
+| F-104 | Resume quality and recovery pilot | S21 | M | not measured | 2027-01-01 |

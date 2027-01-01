@@ -297,6 +297,37 @@ Run `postquay review list` from the bound folder or run `postquay agent review l
 
 Run `postquay agent mcp` inside an approved workspace session. The local tools include inbox, send, reply, acknowledge, briefing, handoff, decisions, checklist, locks and active jobs, alongside the task memory tools. The MCP adapter uses the same daemon operations and content policy as the CLI. A revoked workspace grant also ends tool access.
 
+Use `postquay task resume --id ID --focused --json` in a bound checkout, or `postquay agent memory resume --task ID --focused --json` in an approved session. For a published fleet task, use `postquay agent brief --task ID --format json`. Add `--review ID` to select one visible review. The matching MCP tools accept `focused` for local memory resume and a `focus` object with `task_id` or `review_id` for fleet briefings.
+
+A focused packet puts the goal, blockers, applicable decisions and review evidence ahead of progress. Check notes remain agent reports even when the recorded commit matches. A different commit marks the evidence stale. The packet carries a revision derived from its authorised contents and reports where to continue when required material or long text exceeds the bound.
+
+Add `--preview` to inspect the same focused packet. For example, `postquay agent brief --task ID --preview --format json` returns the selected items, their source IDs and selection reasons. Pass the displayed context revision as `--revision HASH` on the next read. The result reports whether the selection changed and carries the latest packet. Use `--explain-omissions` for details about visible records left out of the packet. In MCP, the same options use `view.preview`, `view.revision` and `view.explain_omissions` within the fleet focus or the local resume arguments.
+
+#### Opt in to a startup briefing
+
+In the trusted project's Codex `.codex/hooks.json` or Claude Code `.claude/settings.local.json`, merge a `SessionStart` command into the existing `hooks` object. Use `postquay agent briefing-start --host codex` for Codex, or `postquay agent briefing-start --host claude-code` for Claude Code. Use the installed Postquay path if the host has a different PATH. Approve the project hook in your harness.
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "postquay agent briefing-start --host codex"}]}
+    ]
+  }
+}
+```
+
+```console
+postquay session launch --binding BINDING_ID --brief-task TASK_ID -- codex
+postquay session launch --binding BINDING_ID --brief-task TASK_ID -- claude
+```
+
+Add `--brief-shared` for a published fleet task and `--brief-review ID` to select a visible review. A launch without `--brief-task` leaves automatic briefing off. Each approved launch accepts one host session identity. The hook suppresses repeats for the same selected revision and skips compaction callbacks. The server has no harness startup action. If the hook is unavailable, use the manual focused resume or agent briefing command in an approved session.
+
+Callback fixtures follow [Codex hooks](https://developers.openai.com/de-DE/docs/hooks) and [Claude Code hooks](https://code.claude.com/docs/en/hooks#sessionstart).
+
+
+
 Run `postquay agent sync-check --repo acme-app --branch feature --paths src/main.rs src/lib.rs --json` to replace your current role's touched paths. `--from-git` reads staged, unstaged and untracked paths from the approved repository root. MCP's `postquay_sync_check` accepts `repo`, `branch` and a `paths` array, as does the CLI's `--stdin` form. The reply lists the matching paths and peer roles across branches of the same repository. Registrations clear on a branch or lease-epoch change, job finish, or an empty report. A report accepts up to 128 repository-relative paths and 32 KiB of path text.
 
 Use `postquay agent approval request --stdin --json` or `postquay_approval_request` to ask a project operator for a human decision. Provide an operation UUID, action class, target, scope and the exact SHA-256 plan or diff digest as `digest`. Include a short reason if needed. The result carries a Web review path. Keep the operation ID and input to recover the same request or decision after a lost response.

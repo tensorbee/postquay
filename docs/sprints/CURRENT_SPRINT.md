@@ -1,25 +1,25 @@
-# Current Sprint, S20
+# Current Sprint, S21
 
-Branch: `sprint/s20`
+Branch: `sprint/s21`
 
-## S20, Web operator cockpit, action approvals and GitHub PR/CI bridge
+## S21, Focused resume briefings
 
-Milestone: Multi-repo fleets
+Milestone: Everyday collaboration
 
-Goal: Give operators one web control plane for multi-repo fleets, human approval gates for high-risk agent actions, optional outbound GitHub PR/CI notifications and a verified five-repo migration playbook.
+Goal: Give a returning agent the task, current decisions, unresolved work and applicable review evidence in one bounded briefing. Let the operator inspect the selection before enabling it at session startup.
 
-Exit: An agent requests approval for a synthetic production infrastructure change and waits; the operator approves in the web app with re-authentication, waking the agent with a signed decision; the operator messages a role from the web cockpit; outbound PR/CI polling wakes the reviewer channel; and the five-repo synthetic fleet pilot passes.
+Exit: Recover a task in a second harness after abrupt shutdown, surface a stale Git check and an unresolved review finding, and compare the focused and existing briefings on the same local and cross-machine fixtures. The flow works without a model API.
 
-Design: [docs/hld/19-fleet-coordination.md](../hld/19-fleet-coordination.md)
+Design: [Focused briefings and research](../hld/20-everyday-collaboration.md#focused-resume-briefings)
 
 Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [acceptance checks](../hld/16-development-backlog.md).
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-097 | [plan](../../.claude/plans/F-097-design.md) | Generic human-in-the-loop action approval gates | L | done | - | F-067, F-088, F-089 |
-| F-098 | [plan](../../.claude/plans/F-098-design.md) | Web fleet cockpit and operator direct-send | L | done | - | F-069, F-087, F-094, F-096, F-097 |
-| F-099 | [plan](../../.claude/plans/F-099-design.md) | Optional GitHub PR and CI outbound event bridge | M | done | - | F-088, F-098 |
-| F-100 | [plan](../../.claude/plans/F-100-design.md) | Five-repo fleet pilot and migration playbook | M | done | - | F-093, F-095, F-098, F-099 |
+| F-101 | [plan](../../.claude/plans/F-101-design.md) | Task- and revision-aware briefing selection | M | done | - | F-071, F-081, F-092 |
+| F-102 | [plan](../../.claude/plans/F-102-design.md) | Explain and preview the selected briefing | M | done | - | F-101, F-096 |
+| F-103 | [plan](../../.claude/plans/F-103-design.md) | Opt-in briefing on supported harness startup | M | done | - | F-072, F-093, F-102 |
+| F-104 | [plan](../../.claude/plans/F-104-design.md) | Resume quality and recovery pilot | M | done | - | F-079, F-100, F-103 |
 
 Ready to start: none
 
