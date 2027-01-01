@@ -40,6 +40,7 @@ pub mod membership;
 pub mod messages;
 pub mod migrate;
 pub mod people;
+mod project_broker;
 pub mod purge;
 pub mod retention;
 pub(crate) mod reviews;

@@ -6,7 +6,9 @@ mod briefing;
 mod checklist;
 mod mobility;
 mod touched_paths;
-pub(crate) use mobility::{Fence, cockpit_snapshot, expire_due, promote_deputy, validate_fence};
+pub(crate) use mobility::{
+    Fence, cockpit_snapshot, expire_due, promote_deputy, routing_coordinator, validate_fence,
+};
 
 use crate::names::is_valid_short_name;
 use crate::server::AppState;

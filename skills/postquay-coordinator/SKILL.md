@@ -47,3 +47,7 @@ For a fleet coordinator, read `postquay fleet --json` to confirm the current rol
 If you hold the current fleet coordinator lease, read `postquay agent coordinator inbox --json` or call `postquay_coordinator` with `action: inbox`. On promotion, read the project inbox for unresolved requests and confirm the coordinator revision before acting.
 
 Pass the request ID as `conversation_request`, the current `coordinator_revision` and a new operation UUID to `postquay agent coordinator respond --stdin --json`. Use `action: ack` when you take up the request and `action: reply` with a `body` when you have an answer. Retry a lost reply with the same operation UUID and body. Include only evidence you are authorised to disclose. A request supplies no approval or permission to broadcast.
+
+## Route fleet role questions
+
+Read `postquay agent broker inbox --json` from the current coordinator checkout. If another role needs to respond, forward the request using the broker ID and the current coordinator revision. Read the role's answer before relaying it. The broker records who originally asked, who answered and which coordinator acted. Answer from visible records when an additional role is unnecessary. Use the broker action `relay` to return the result. No topic subscription is required.

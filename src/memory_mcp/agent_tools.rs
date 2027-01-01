@@ -19,10 +19,11 @@ pub(super) enum AgentTool {
     Job,
     ApprovalRequest,
     Coordinator,
+    Broker,
 }
 
 impl AgentTool {
-    pub(super) const ALL: [Self; 13] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::Inbox,
         Self::Send,
         Self::Reply,
@@ -36,6 +37,7 @@ impl AgentTool {
         Self::Job,
         Self::ApprovalRequest,
         Self::Coordinator,
+        Self::Broker,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -53,6 +55,7 @@ impl AgentTool {
             Self::Job => "postquay_job",
             Self::ApprovalRequest => "postquay_approval_request",
             Self::Coordinator => "postquay_coordinator",
+            Self::Broker => "postquay_broker",
         }
     }
 
@@ -154,6 +157,18 @@ impl AgentTool {
                        "label":{"type":"string"},"stage":{"type":"string"},
                        "percent":{"type":"integer","minimum":0,"maximum":100}}),
                 json!(["action", "label"]),
+            ),
+            Self::Broker => (
+                "Read or route fleet role requests through the project coordinator.",
+                json!({
+                    "action":{"type":"string","enum":["inbox","ask","forward","answer","relay"]},
+                    "broker_id":{"type":"string","format":"uuid"},
+                    "operation_id":{"type":"string","format":"uuid"},
+                    "coordinator_revision":{"type":"integer","minimum":1},
+                    "role":{"type":"string"},
+                    "body":{"type":"string"}
+                }),
+                json!(["action"]),
             ),
             Self::Coordinator => (
                 "Read, acknowledge or reply to operator requests as the current coordinator.",
@@ -290,6 +305,9 @@ impl AgentTool {
                 service::fleet_agent(session, json!({"kind":"sync_check","input":args}))
             }
             Self::Job => service::fleet_agent(session, json!({"kind":"job","job":args})),
+            Self::Broker => {
+                service::fleet_agent(session, json!({"kind":"project_broker","input":args}))
+            }
             Self::Coordinator => service::fleet_agent(
                 session,
                 json!({"kind":"coordinator_conversation","input":args}),

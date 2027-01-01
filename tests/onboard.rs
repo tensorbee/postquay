@@ -1027,6 +1027,13 @@ fn guided_team_setup_checks_invalid_and_unreachable_invites() {
             "--yes",
         ]));
     }
+    text(&operator.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        "first-team",
+    ]));
     assert_eq!(
         setup_check(
             &setup_report(&invited, invited.folder.path()),
@@ -2770,6 +2777,200 @@ fn coordinator_conversation_recovers_offline_requests_after_promotion() {
 }
 
 #[test]
+fn fleet_broker_routes_a_worker_question_through_the_successor() {
+    use serde_json::json;
+
+    if !inside_disposable_keyring("fleet_broker_routes_a_worker_question_through_the_successor") {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let lead = Computer::new();
+    let api = Computer::new();
+    let web = Computer::new();
+    let deputy = Computer::new();
+    for (home, who) in [
+        (&lead, "sam"),
+        (&api, "maya"),
+        (&web, "lee"),
+        (&deputy, "sam"),
+    ] {
+        text(&home.run(&["connect", &invite_link(&origin, who), "--yes"]));
+    }
+    let project = "broker-fixture";
+    text(&lead.run(&["project", "create", project, "--agent", "lead"]));
+    let db = server.open_db();
+    for who in ["maya", "lee"] {
+        let id: String = db
+            .query_row(
+                "SELECT account_id FROM accounts WHERE subject = ?1",
+                [who],
+                |row| row.get(0),
+            )
+            .unwrap();
+        text(&lead.run(&["project", "grant", project, &id]));
+    }
+    for (home, role) in [
+        (&lead, "lead"),
+        (&deputy, "deputy"),
+        (&api, "api"),
+        (&web, "web"),
+    ] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            project,
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+    text(&lead.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        project,
+        "--deputies",
+        "deputy",
+    ]));
+    let op = || uuid::Uuid::new_v4().to_string();
+    let (failed, direct) = api.mcp_tool(
+        "postquay_send",
+        json!({
+            "operation_id":op(), "kind":"question", "to":"web", "body":"Direct worker question.",
+        }),
+    );
+    assert!(failed, "{direct}");
+    assert_eq!(direct["code"], "coordinator_required", "{direct}");
+
+    text(&lead.run(&["topic", "create", "fixture-topic", "--project", project]));
+    let (failed, topical) = api.mcp_tool("postquay_send", json!({
+        "operation_id":op(),"kind":"status","topic":"fixture-topic","body":"Direct worker topic notice.",
+        "mentions":["web"],
+    }));
+    assert!(failed, "{topical}");
+    assert_eq!(topical["code"], "coordinator_required", "{topical}");
+
+    db.execute("UPDATE role_leases SET last_heartbeat_utc = '2000-01-01T00:00:00Z' WHERE role_name = 'lead'", []).unwrap();
+    let ask = json!({
+        "action":"ask","operation_id":op(),"body":"Please ask the web role about the synthetic response shape.","role":"web",
+    });
+    let saved = api.memory_tool("postquay_broker", ask.clone());
+    assert!(saved["request"]["broker_id"].is_string());
+    assert_eq!(api.memory_tool("postquay_broker", ask)["replayed"], true);
+    assert!(
+        web.agent(&["broker", "inbox"], "")["requests"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    text(&lead.run(&[
+        "coordinator",
+        "grant",
+        "deputy",
+        "--project",
+        project,
+        "--json",
+    ]));
+    let inbox = deputy.agent(&["broker", "inbox"], "");
+    let id = &saved["request"]["broker_id"];
+    assert_eq!(inbox["requests"][0]["broker_id"], *id);
+    let forward = json!({
+        "action":"forward","broker_id":id,"operation_id":op(),"role":"web",
+        "coordinator_revision":inbox["coordinator_revision"], "body":"Which synthetic response shape is final?",
+    });
+    let (failed, stale) = lead.mcp_tool("postquay_broker", forward.clone());
+    assert!(failed, "{stale}");
+    assert!(
+        ["lease_revoked", "not_coordinator"].contains(&stale["code"].as_str().unwrap()),
+        "{stale}"
+    );
+    let sent = deputy.memory_tool("postquay_broker", forward);
+    assert_eq!(sent["request"]["forward"]["author"]["role"], "deputy");
+    let web_inbox = web.agent(&["broker", "inbox"], "");
+    assert_eq!(web_inbox["requests"][0]["requester"]["role"], "api");
+    assert!(web_inbox["requests"][0]["body"].is_null());
+    let answer = json!({
+        "action":"answer","broker_id":id,"operation_id":op(),"body":"The exact synthetic shape is approved for this fixture.",
+    });
+    let answered = web.memory_tool("postquay_broker", answer);
+    assert_eq!(answered["request"]["answer"]["author"]["role"], "web");
+    assert!(api.agent(&["broker", "inbox"], "")["requests"][0]["answer"].is_null());
+    let relay = json!({
+        "action":"relay","broker_id":id,"operation_id":op(),"coordinator_revision":inbox["coordinator_revision"],
+        "body":"The web role verified the synthetic response shape.",
+    });
+    deputy.memory_tool("postquay_broker", relay.clone());
+    assert_eq!(
+        deputy.memory_tool("postquay_broker", relay)["replayed"],
+        true
+    );
+    let finished = api.agent(&["broker", "inbox"], "");
+    assert_eq!(finished["requests"][0]["answer_author"]["role"], "web");
+    assert_eq!(finished["requests"][0]["relay"]["author"]["role"], "deputy");
+    assert_eq!(
+        finished["requests"][0]["relay"]["body"],
+        "The web role verified the synthetic response shape."
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM fleet_broker_steps", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+
+    let head = "b".repeat(40);
+    let review = api.agent(&["review", "request", "--stdin"], &json!({
+        "operation_id":op(), "reviewer":"web",
+        "target":{"repository":"synthetic","base":"a".repeat(40),"head":head,"scope":"Check the fixture."},
+    }).to_string());
+    let notice = deputy.agent(&["broker", "inbox"], "")["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["source"]["kind"] == "review")
+        .unwrap()
+        .clone();
+    assert_eq!(notice["source"]["target_revision"], head);
+    assert_eq!(notice["source"]["assigned_reviewer"], "web");
+    assert_eq!(notice["source"]["review_id"], review["review_id"]);
+    let reviewer_inbox = web.agent(&["broker", "inbox"], "");
+    assert!(
+        reviewer_inbox["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["source"]["kind"] != "review")
+    );
+    let forward = json!({
+        "action":"forward","broker_id":notice["broker_id"],"operation_id":op(),"role":"web",
+        "coordinator_revision":inbox["coordinator_revision"],"body":"Read the assigned review reference.",
+    });
+    deputy.memory_tool("postquay_broker", forward);
+    let reviewer_inbox = web.agent(&["broker", "inbox"], "");
+    assert!(
+        reviewer_inbox["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["source"]["review_id"] == review["review_id"])
+    );
+    let visible = web.agent(
+        &[
+            "review",
+            "show",
+            "--id",
+            review["review_id"].as_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(visible["target"]["revision"]["head"], head);
+}
+
+#[test]
 fn role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working() {
     if !inside_disposable_keyring(
         "role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working",
@@ -2931,7 +3132,10 @@ fn role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working() 
     assert_eq!(alert["reason"], "coordinator_offline", "{alert}");
     let stale = replacement.run(&["role", "check", "--coordinator-revision", "2", "--json"]);
     assert_eq!(error_code(&stale), "coordinator_superseded");
-    assert!(send("Spoke can still send")["message_id"].is_string());
+    let offline = spoke.memory_tool("postquay_broker", serde_json::json!({
+        "action":"ask", "operation_id":uuid::Uuid::new_v4().to_string(), "body":"Spoke can still send",
+    }));
+    assert!(offline["request"]["broker_id"].is_string());
     text(&spoke.run(&["lock", "acquire", "branch/spoke", "--json"]));
     let locks: Value =
         serde_json::from_str(&text(&spoke.run(&["lock", "list", "--json"]))).unwrap();
@@ -3017,6 +3221,15 @@ fn fleet_wake_routes_topics_and_distinguishes_job_health_and_wait_outcomes() {
             "--yes",
         ]));
     }
+    text(&publisher.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        "release-fleet",
+        "--deputies",
+        "build",
+    ]));
     text(&publisher.run(&[
         "topic",
         "create",
@@ -3151,15 +3364,6 @@ fn fleet_wake_routes_topics_and_distinguishes_job_health_and_wait_outcomes() {
     assert_eq!(approved["data"]["reason"], "approval_decided");
     assert_eq!(approved["data"]["item"]["approval_id"], approval);
 
-    text(&publisher.run(&[
-        "coordinator",
-        "configure",
-        "lead",
-        "--project",
-        "release-fleet",
-        "--deputies",
-        "build",
-    ]));
     server.open_db().execute(
         "UPDATE role_leases SET last_heartbeat_utc = '2020-01-01T00:00:00Z' WHERE role_name = 'lead'", [],
     ).unwrap();
@@ -3338,11 +3542,39 @@ fn pinned_decisions_keep_provenance_and_scope_through_supersession() {
         "codex",
         "--yes",
     ]));
+    let recipient = Computer::new();
+    text(&recipient.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    let account: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    text(&home.run(&["project", "grant", "fixture-decisions", &account]));
+    text(&recipient.run(&[
+        "here",
+        "--project",
+        "fixture-decisions",
+        "--role",
+        "review",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+    text(&home.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        "fixture-decisions",
+    ]));
     let announcement = home.agent(
         &["send", "--stdin"],
         &serde_json::json!({
             "operation_id": uuid::Uuid::new_v4().to_string(),
-            "kind": "status", "subject": "Synthetic policy",
+            "kind": "question", "to": "review", "subject": "Synthetic policy",
             "body": "Use the disposable checklist."
         })
         .to_string(),
@@ -3650,6 +3882,13 @@ fn role_brief_and_handoff_survive_restart_and_harness_rotation() {
     };
     here(&lead, "lead", "codex");
     here(&peer, "build", "codex");
+    text(&lead.run(&[
+        "coordinator",
+        "configure",
+        "build",
+        "--project",
+        "fixture-brief",
+    ]));
     let send = |home: &Computer, to: &str, subject: &str| {
         home.agent(
         &["send", "--stdin"], &serde_json::json!({
@@ -3857,6 +4096,13 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
             "--yes",
         ]));
     }
+    text(&lead.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        "fixture-mcp",
+    ]));
     let id = || uuid::Uuid::new_v4().to_string();
     let question = lead.memory_tool(
         "postquay_send",
@@ -3990,6 +4236,9 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
             .unwrap()
             == 2
     });
+    let task_notices = lead.agent(&["broker", "inbox"], "");
+    assert!(task_notices["requests"].as_array().unwrap().iter()
+        .any(|notice| notice["source"]["kind"] == "task" && notice["source"]["task_id"] == task));
     let unanswered = lead.memory_tool(
         "postquay_send",
         json!({
@@ -4166,6 +4415,14 @@ printf '%s' '{"hook_event_name":"SessionStart","source":"startup","session_id":"
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"].clone()
     };
     assert_eq!(missing(task), missing(&id()));
+    let task_notices = lead.agent(&["broker", "inbox"], "");
+    assert!(
+        task_notices["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|notice| notice["source"]["task_id"] != task)
+    );
 
     assert_eq!(
         lead.memory_tool("postquay_job", json!({"action":"finish","label":"fixture"}))["status"],

@@ -3810,6 +3810,12 @@ fn route_agent(args: &[String]) -> Route {
     if args.first().is_some_and(|command| command == "sync-check") {
         return touched_paths::route(&args[1..]);
     }
+    if exact(args, &["broker", "inbox", "--json"]) {
+        return Route::AgentFleet(json!({"kind":"project_broker","input":{"action":"inbox"}}));
+    }
+    if exact(args, &["broker", "submit", "--stdin", "--json"]) {
+        return Route::AgentFleetRequest("project_broker");
+    }
     if exact(args, &["coordinator", "inbox", "--json"]) {
         return Route::AgentFleet(
             json!({"kind":"coordinator_conversation","input":{"action":"inbox"}}),
@@ -7360,6 +7366,10 @@ Project fleets:
   postquay agent sync-check --repo NAME --branch NAME --clear --json
   postquay agent sync-check --from-git --json
   postquay agent sync-check --stdin --json
+  postquay agent broker inbox --json
+  postquay agent broker submit --stdin --json
+                                Ask, forward, answer or relay through the
+                                project coordinator's current role.
   postquay agent coordinator inbox --json
   postquay agent coordinator respond --stdin --json
                                 Acknowledge or reply to an operator request.

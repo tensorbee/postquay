@@ -134,6 +134,13 @@ pub(crate) enum Operation {
         fence: Fence,
         input: super::briefing::Handoff,
     },
+    ProjectBroker {
+        fence: Fence,
+        agent_id: String,
+        channel_id: String,
+        session_id: String,
+        input: crate::server::project_broker::Input,
+    },
     CoordinatorConversation {
         fence: Fence,
         agent_id: String,
@@ -289,6 +296,41 @@ fn live(
         params![project, role, epoch], |row| row.get(0),
     ).optional())?;
     Ok(heartbeat.is_some_and(|stamp| !expires(&stamp, now, ttl)))
+}
+
+pub(crate) struct CoordinatorRoute {
+    pub mailbox: String,
+    pub account: String,
+    pub device: String,
+}
+
+pub(crate) fn routing_coordinator(
+    connection: &Connection,
+    project: &str,
+    now: SystemTime,
+) -> Result<Option<CoordinatorRoute>, AuthError> {
+    let Some(current) = coordinator(connection, project)? else {
+        return Ok(None);
+    };
+    if current.status != "active"
+        || !live(connection, project, &current.role, None, now, current.ttl)?
+    {
+        return Ok(None);
+    }
+    db(connection
+        .query_row(
+            "SELECT mailbox_agent_id, account_id, device_id FROM role_leases
+         WHERE project_id = ?1 AND role_name = ?2 AND mailbox_agent_id IS NOT NULL",
+            params![project, current.role],
+            |row| {
+                Ok(CoordinatorRoute {
+                    mailbox: row.get(0)?,
+                    account: row.get(1)?,
+                    device: row.get(2)?,
+                })
+            },
+        )
+        .optional())
 }
 
 fn observe(
@@ -1057,6 +1099,30 @@ fn reclaim(
     Ok(json!({"key": key, "reclaimed": true, "audit_id": audit_id.to_string()}))
 }
 
+fn role_session(
+    tx: &Transaction<'_>,
+    context: &AuthContext,
+    project: &str,
+    role: &str,
+    (agent, channel, session): (&str, &str, &str),
+    now: SystemTime,
+) -> Result<i64, AuthError> {
+    let actor = crate::server::shared_tasks::actor(tx, context, channel, session)?;
+    crate::server::shared_tasks::live(&actor, now)?;
+    let belongs: bool = db(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM role_leases l JOIN channels c ON c.project_id = l.project_id
+          JOIN projects p ON p.project_id = l.project_id AND c.name = p.name
+          WHERE l.project_id = ?1 AND l.role_name = ?2 AND l.mailbox_agent_id = ?3
+          AND c.channel_id = ?4)",
+        params![project, role, agent, channel],
+        |row| row.get(0),
+    ))?;
+    if !belongs || actor.agent_id != agent {
+        return Err(AuthError::NotFound);
+    }
+    Ok(actor.visible_from_seq)
+}
+
 pub(super) fn run(
     connection: &mut Connection,
     context: &AuthContext,
@@ -1157,6 +1223,12 @@ pub(super) fn run(
         }
         Operation::TopicSend { fence, post } => {
             validate_fence(&tx, context, id, &fence, restore)?;
+            if !current.as_ref().is_some_and(|coordinator| {
+                coordinator.role == fence.role && coordinator.status == "active"
+            }) {
+                return Err(AuthError::CoordinatorRequired);
+            }
+
             let policy =
                 crate::server::content_policy::project_policy(&tx, &context.org.org_id, id)?;
             post.check_content(&policy)?;
@@ -1283,6 +1355,40 @@ pub(super) fn run(
                 now,
             )?
         }
+        Operation::ProjectBroker {
+            fence,
+            agent_id,
+            channel_id,
+            session_id,
+            input,
+        } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            let visible_from = role_session(
+                &tx,
+                context,
+                id,
+                &fence.role,
+                (&agent_id, &channel_id, &session_id),
+                now,
+            )?;
+            let coordinator_revision = current
+                .as_ref()
+                .filter(|current| current.role == fence.role && current.status == "active")
+                .map(|current| current.revision);
+            crate::server::project_broker::run(
+                &tx,
+                context,
+                crate::server::project_broker::Scope {
+                    project: id,
+                    channel: &channel_id,
+                    role: &fence.role,
+                    coordinator_revision,
+                    visible_from,
+                },
+                input,
+                now,
+            )?
+        }
         Operation::CoordinatorConversation {
             fence,
             agent_id,
@@ -1295,18 +1401,14 @@ pub(super) fn run(
             if fence.role != current.role || current.status != "active" {
                 return Err(AuthError::NotCoordinator);
             }
-            let actor = crate::server::shared_tasks::actor(&tx, context, &channel_id, &session_id)?;
-            crate::server::shared_tasks::live(&actor, now)?;
-            let belongs: bool = db(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM role_leases l JOIN channels c ON c.project_id = l.project_id
-                  JOIN projects p ON p.project_id = l.project_id AND c.name = p.name
-                  WHERE l.project_id = ?1 AND l.role_name = ?2 AND l.mailbox_agent_id = ?3
-                  AND c.channel_id = ?4)",
-                params![id, fence.role, agent_id, channel_id], |row| row.get(0),
-            ))?;
-            if !belongs || actor.agent_id != agent_id {
-                return Err(AuthError::NotFound);
-            }
+            role_session(
+                &tx,
+                context,
+                id,
+                &fence.role,
+                (&agent_id, &channel_id, &session_id),
+                now,
+            )?;
             crate::server::coordinator_conversation::agent(
                 &tx,
                 context,

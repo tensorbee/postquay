@@ -316,6 +316,20 @@ pub fn publish(
         params![channel.channel_id, task_id, operation, context.account_id, context.device_id, actor.agent_id,
                 digest, first, last, channel.head_seq, input.generation, at],
     ).map_err(db_error)?;
+    super::project_broker::enqueue_notice(
+        &tx,
+        context,
+        super::project_broker::Notice {
+            channel: &channel.channel_id,
+            original_agent: &actor.agent_id,
+            reviewer: None,
+            id: &operation,
+            body: "An agent published a task update to the project.",
+            source: json!({"kind":"task","task_id":task_id,"event_order": last, "original_agent_id": actor.agent_id}),
+            visibility: channel.head_seq,
+        },
+        now,
+    )?;
     tx.commit().map_err(db_error)?;
     Ok(json!({
         "task_id": task_id, "operation_id": operation, "first_order": first,
