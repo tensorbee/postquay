@@ -1,14 +1,14 @@
-# Current Sprint, S19
+# Current Sprint, S20
 
-Branch: `sprint/s19`
+Branch: `sprint/s20`
 
-## S19, Multi-repo coordination registries and searchable audit trail
+## S20, Web operator cockpit, action approvals and GitHub PR/CI bridge
 
 Milestone: Multi-repo fleets
 
-Goal: Prevent cross-repo migration, story-key and file-edit collisions with server-enforced registries and make messages, decisions and lease history searchable and exportable.
+Goal: Give operators one web control plane for multi-repo fleets, human approval gates for high-risk agent actions, optional outbound GitHub PR/CI notifications and a verified five-repo migration playbook.
 
-Exit: Race two roles for disjoint SQL migration slots and story keys with strict unique winners, trigger a live touched-file overlap warning before PR conflict, trace a past decision with FTS5 search and export its thread to Markdown while keeping retired/purged content absent.
+Exit: An agent requests approval for a synthetic production infrastructure change and waits; the operator approves in the web app with re-authentication, waking the agent with a signed decision; the operator messages a role from the web cockpit; outbound PR/CI polling wakes the reviewer channel; and the five-repo synthetic fleet pilot passes.
 
 Design: [docs/hld/19-fleet-coordination.md](../hld/19-fleet-coordination.md)
 
@@ -16,9 +16,10 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-094 | [plan](../../.claude/plans/F-094-design.md) | Disjoint allocation locks and atomic sequence pools | L | done | - | F-087, F-092 |
-| F-095 | [plan](../../.claude/plans/F-095-design.md) | Touched-file sync registry and overlap warnings | M | done | - | F-086, F-094 |
-| F-096 | [plan](../../.claude/plans/F-096-design.md) | Searchable audit trail and Markdown export | M | done | - | F-090, F-092, F-082 |
+| F-097 | [plan](../../.claude/plans/F-097-design.md) | Generic human-in-the-loop action approval gates | L | done | - | F-067, F-088, F-089 |
+| F-098 | [plan](../../.claude/plans/F-098-design.md) | Web fleet cockpit and operator direct-send | L | done | - | F-069, F-087, F-094, F-096, F-097 |
+| F-099 | [plan](../../.claude/plans/F-099-design.md) | Optional GitHub PR and CI outbound event bridge | M | done | - | F-088, F-098 |
+| F-100 | [plan](../../.claude/plans/F-100-design.md) | Five-repo fleet pilot and migration playbook | M | done | - | F-093, F-095, F-098, F-099 |
 
 Ready to start: none
 

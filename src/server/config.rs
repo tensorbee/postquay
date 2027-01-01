@@ -106,6 +106,7 @@ pub struct ValidatedConfig {
     pub public_origin: Option<String>,
     /// Operator-pinned organisations and their bootstrap administrators.
     pub organisations: Vec<OrganisationSeed>,
+    pub(super) github_bridge: Vec<super::github_bridge::Settings>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +121,8 @@ struct Config {
     public_origin: Option<String>,
     #[serde(default)]
     organisations: Vec<OrganisationEntry>,
+    #[serde(default)]
+    github_bridge: Vec<super::github_bridge::Settings>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -411,6 +414,9 @@ pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
         });
     }
 
+    let mut github_bridge = config.github_bridge;
+    super::github_bridge::validate(&mut github_bridge, public_origin.as_deref())?;
+
     Ok(ValidatedConfig {
         listen,
         data_dir: server.data_dir,
@@ -421,6 +427,7 @@ pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
         lifecycle,
         public_origin,
         organisations,
+        github_bridge,
     })
 }
 

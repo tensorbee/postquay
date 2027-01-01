@@ -2289,7 +2289,7 @@ fn offline_content(
 
 fn fleet_content_write(operation: &Value) -> bool {
     match operation["kind"].as_str() {
-        Some("topic_send" | "handoff" | "sync_check") => true,
+        Some("topic_send" | "handoff" | "sync_check" | "approval_request") => true,
         Some("decisions" | "checklist") => operation["input"]["action"] != "list",
         _ => false,
     }
@@ -2323,6 +2323,17 @@ fn check_outbound_content(
             return Err(ErrorBody::invalid_payload());
         }
         return report
+            .check_content(policy)
+            .map_err(|violation| violation.error());
+    }
+    if value["command"] == "fleet_agent" && value["operation"]["kind"] == "approval_request" {
+        let input: crate::server::action_approvals::Input =
+            serde_json::from_value(value["operation"]["input"].clone())
+                .map_err(|_| ErrorBody::invalid_payload())?;
+        if !input.valid() {
+            return Err(ErrorBody::invalid_payload());
+        }
+        return input
             .check_content(policy)
             .map_err(|violation| violation.error());
     }
@@ -14622,6 +14633,7 @@ fn remote_command(
                         | "handoff"
                         | "sequence_take"
                         | "sync_check"
+                        | "approval_request"
                 )
             ) =>
         {
@@ -19950,16 +19962,11 @@ fn agent_fleet_command(
             .get("operation")
             .ok_or_else(ErrorBody::invalid_payload)?;
         let write = fleet_content_write(operation);
-        let future = operation["kind"] == "approval_request";
         let allocation = matches!(
             operation["kind"].as_str(),
             Some("lock_acquire" | "lock_release" | "sequence_take")
         );
-        let capability = if write || future || allocation {
-            "send"
-        } else {
-            "wait"
-        };
+        let capability = if write || allocation { "send" } else { "wait" };
         let (context, grant) = authorize_session(sessions, session_token, journal, capability)?;
         if write {
             check_outbound_content(
@@ -19978,9 +19985,6 @@ fn agent_fleet_command(
                 .map_err(|violation| violation.error())?;
         }
         let fleet = grant.fleet.ok_or_else(ErrorBody::unsupported_remote)?;
-        if future {
-            return Err(ErrorBody::unsupported_remote());
-        }
         let profile = context.profile.ok_or_else(ErrorBody::profile_offline)?;
         if operation.get("fence").is_some()
             || !matches!(
@@ -19992,6 +19996,7 @@ fn agent_fleet_command(
                     | "lock_release"
                     | "sequence_take"
                     | "sync_check"
+                    | "approval_request"
                     | "standby"
                     | "topic_subscribe"
                     | "topic_send"
@@ -20005,6 +20010,15 @@ fn agent_fleet_command(
             return Err(ErrorBody::invalid_payload());
         }
         let mut operation = operation.clone();
+        if operation["kind"] == "approval_request" {
+            reject_fields(&operation, &["kind", "input"])?;
+            operation["channel_id"] = json!(
+                context
+                    .remote_channel_id
+                    .as_deref()
+                    .ok_or_else(ErrorBody::unsupported_remote)?
+            );
+        }
         if operation["kind"] == "brief" {
             reject_fields(&operation, &["kind"])?;
             operation["channel_id"] = json!(

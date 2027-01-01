@@ -1877,3 +1877,330 @@ fn review_queue_is_visible_to_the_participants_and_respects_a_withdrawn_browser(
     assert_eq!(reviewer.get(&path).status, 401);
     assert_eq!(reviewer.get(&next_path).status, 401);
 }
+
+#[test]
+fn a_generic_action_decision_requires_human_reauthentication_and_binds_the_scope() {
+    let server = start();
+    let password = "violet synthetic river phrase";
+    let joined = open_post(
+        &server,
+        "/join/password",
+        json!({"code":invite(server.address,"sam",None),"password":password}),
+    );
+    let browser = password_browser(&server, &joined);
+    let admin_token = token(&server, "sam");
+    let fleet = |payload: Value| {
+        post(
+            server.address,
+            "/v1/projects/fleet",
+            &payload,
+            Some(&admin_token),
+        )
+    };
+    let (status, created) = fleet(json!({"action":"create","project":"approvals","agent":"lead"}));
+    assert_eq!(status, 200, "{created}");
+    let (status, registered) = fleet(json!({
+        "action":"register","project":"approvals","role":"lead","harness":"codex",
+        "repo":"fixture","worktree_path":"/fixture","branch":"main","resume_command":"postquay run codex",
+    }));
+    assert_eq!(status, 200, "{registered}");
+    let channel = &registered["default_channel"]["channel_id"];
+    let submit = |scope: &str| {
+        let (status, body) = fleet(
+            json!({"action":"mobility","project":"approvals","operation":{
+                "kind":"approval_request","channel_id":channel,
+                "fence":{"role":"lead","lease_epoch":1,"restore_epoch":registered["restore_epoch"]},
+                "input":{"operation_id":uuid::Uuid::new_v4().to_string(),"action_class":"release",
+                         "target":"fixture repository","scope":scope,"digest":"bc".repeat(32)},
+            }}),
+        );
+        assert_eq!(status, 200, "{body}");
+        body["request"]["request_id"].as_str().unwrap().to_owned()
+    };
+    let first = submit("staging");
+    let second = submit("production");
+    let open = |id: &str| format!("/web/api/action-approvals/{id}");
+    let view_only = Browser::open(&server, &link_code(&server, &admin_token))
+        .ok()
+        .unwrap();
+    let decision =
+        |result: &str, password: &str| json!({"decision":result,"proof":{"password":password}});
+    let denied = view_only.post(&open(&first), decision("approved", password));
+    assert_eq!(code_of(&denied), Some("passkey_required"));
+    let invite = browser.post(
+        "/web/api/people",
+        json!({"name":"Fixture member","admin":false}),
+    );
+    assert_eq!(invite.status, 200, "{}", invite.body);
+    let link = invite.body["link"].as_str().unwrap();
+    let joined = open_post(
+        &server,
+        "/join/password",
+        json!({
+            "code":link.rsplit('/').next().unwrap(),"password":"spare violet harvest phrase",
+        }),
+    );
+    let member = password_browser(&server, &joined);
+    assert_eq!(
+        member
+            .post(
+                &open(&first),
+                decision("approved", "spare violet harvest phrase")
+            )
+            .status,
+        404
+    );
+    let member_id = member.get("/web/api/state").body["me"]["account_id"].clone();
+    let (status, granted) = fleet(json!({
+        "action":"grant","project":"approvals","member_account":member_id,
+    }));
+    assert_eq!(status, 200, "{granted}");
+    let member_token = token(&server, "fixture-member");
+    let member_fleet = |payload: Value| {
+        post(
+            server.address,
+            "/v1/projects/fleet",
+            &payload,
+            Some(&member_token),
+        )
+    };
+    let (status, attached) = member_fleet(json!({
+        "action":"attach","project":"approvals","agent":"builder",
+    }));
+    assert_eq!(status, 200, "{attached}");
+    let (status, registered) = member_fleet(json!({
+        "action":"register","project":"approvals","role":"builder","harness":"codex",
+        "repo":"fixture","worktree_path":"/fixture","branch":"main","resume_command":"postquay run codex",
+    }));
+    assert_eq!(status, 200, "{registered}");
+    let (status, requested) = member_fleet(
+        json!({"action":"mobility","project":"approvals","operation":{
+            "kind":"approval_request","channel_id":channel,
+            "fence":{"role":"builder","lease_epoch":1,"restore_epoch":registered["restore_epoch"]},
+            "input":{"operation_id":uuid::Uuid::new_v4().to_string(),"action_class":"release",
+                     "target":"fixture repository","scope":"builder's proposal","digest":"cd".repeat(32)},
+        }}),
+    );
+    assert_eq!(status, 200, "{requested}");
+    let owned = requested["request"]["request_id"].as_str().unwrap();
+    assert_eq!(
+        member
+            .post(
+                &open(owned),
+                decision("approved", "spare violet harvest phrase")
+            )
+            .status,
+        404
+    );
+    let no_csrf = send(
+        agent()
+            .post(&format!("{}{}", browser.origin, open(&first)))
+            .set("origin", &browser.origin)
+            .set("cookie", &browser.cookies()),
+        Some(decision("approved", password)),
+    );
+    assert_eq!(no_csrf.status, 403);
+    let wrong = browser.post(
+        &open(&first),
+        decision("approved", "invalid synthetic password"),
+    );
+    assert_eq!(code_of(&wrong), Some("wrong_password"));
+    let approved = browser.post(&open(&first), decision("approved", password));
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    assert_eq!(approved.body["result"], "approved");
+    let rejected = browser.post(&open(&second), decision("rejected", password));
+    assert_eq!(rejected.status, 200, "{}", rejected.body);
+    assert_eq!(rejected.body["result"], "rejected");
+    assert_ne!(approved.body["signature"], rejected.body["signature"]);
+    assert_eq!(
+        browser
+            .post(&open(&second), decision("approved", password))
+            .status,
+        409
+    );
+    assert_eq!(browser.get(&open(&first)).body["decision"], approved.body);
+    assert_eq!(browser.get(&open(&second)).body["decision"], rejected.body);
+}
+
+#[test]
+fn fleet_cockpit_scopes_reads_and_guards_idempotent_operator_delivery() {
+    const OTHER_ORG: &str = "00000000-0000-4000-8000-0000000000b2";
+    let server = start_with(&[
+        OrganisationSeed {
+            id: ORG,
+            name: "Primary fixture",
+            admin: "sam",
+        },
+        OrganisationSeed {
+            id: OTHER_ORG,
+            name: "Other fixture",
+            admin: "alex",
+        },
+    ]);
+    let join = |name, org| {
+        let joined = open_post(
+            &server,
+            "/join/password",
+            json!({"code":invite(server.address,name,Some(org)),"password":"synthetic violet river phrase"}),
+        );
+        password_browser(&server, &joined)
+    };
+    let primary = join("sam", ORG);
+    let other = join("alex", OTHER_ORG);
+    let (status, exchange) = post(
+        server.address,
+        "/v1/auth/exchange",
+        &json!({"invite":invite(server.address,"sam",Some(ORG)),"device":{"hostname_label":"fixture-laptop"}}),
+        None,
+    );
+    assert_eq!(status, 200, "{exchange}");
+    let access = exchange["access_token"].as_str().unwrap();
+    let fleet = |payload: Value| {
+        let (status, answer) = post(server.address, "/v1/projects/fleet", &payload, Some(access));
+        assert_eq!(status, 200, "{answer}");
+        answer
+    };
+    fleet(json!({"action":"create","project":"cockpit","agent":"build"}));
+    let lease = fleet(json!({
+        "action":"register","project":"cockpit","role":"build","harness":"codex",
+        "repo":"fixture-repo","worktree_path":"/private/fixture-path","branch":"fixture-branch",
+        "resume_command":"postquay run codex",
+    }));
+    fleet(
+        json!({"action":"mobility","project":"cockpit","operation":{"kind":"topic_create","topic":"fixture-topic"}}),
+    );
+    fleet(json!({"action":"mobility","project":"cockpit","operation":{
+        "kind":"topic_subscribe","topic":"fixture-topic",
+        "fence":{"role":"build","lease_epoch":1,"restore_epoch":lease["restore_epoch"]},
+    }}));
+
+    let path = "/web/api/fleet/cockpit";
+    let send_path = format!("{path}/send");
+    assert_eq!(
+        primary.get("/web/api/fleet").body["projects"],
+        json!(["cockpit"])
+    );
+    assert_eq!(other.get("/web/api/fleet").body["projects"], json!([]));
+    assert_eq!(other.get(path).status, 404);
+    let view = primary.get(path);
+    assert_eq!(view.status, 200, "{}", view.body);
+    assert_eq!(view.body["can_send"], true);
+    assert_eq!(view.body["roles"][0]["branch"], "fixture-branch");
+    assert!(!view.body.to_string().contains("/private/fixture-path"));
+    assert_eq!(view.body["topics"], json!(["fixture-topic"]));
+
+    let command = |destination: Value, body: &str| {
+        json!({
+            "operation_id":uuid::Uuid::new_v4().to_string(), "destination":destination,
+            "subject":"Operator fixture checkpoint", "body":body,
+        })
+    };
+    let target = json!({"kind":"role","name":"build"});
+    let direct = command(target.clone(), "Synthetic cockpit milestone.");
+    let view_only = Browser::open(&server, &link_code(&server, access))
+        .ok()
+        .unwrap();
+    assert_eq!(view_only.post(&send_path, direct.clone()).status, 403);
+    assert_eq!(other.post(&send_path, direct.clone()).status, 404);
+    let missing_csrf = send(
+        agent()
+            .post(&format!("{}{send_path}", primary.origin))
+            .set("origin", &primary.origin)
+            .set("cookie", &primary.cookies()),
+        Some(direct.clone()),
+    );
+    assert_eq!(missing_csrf.status, 403);
+
+    let sent = primary.post(&send_path, direct.clone());
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    assert_eq!(sent.body["sent"], 1);
+    let replay = primary.post(&send_path, direct.clone());
+    assert_eq!(replay.body["replayed"], true, "{}", replay.body);
+    assert_eq!(replay.body["message_ids"], sent.body["message_ids"]);
+    let mut changed = direct;
+    changed["body"] = json!("Different fixture milestone.");
+    assert_eq!(primary.post(&send_path, changed).status, 409);
+    for destination in [
+        json!({"kind":"topic","name":"fixture-topic"}),
+        json!({"kind":"broadcast"}),
+    ] {
+        let sent = primary.post(
+            &send_path,
+            command(destination, "Synthetic fixture audience."),
+        );
+        assert_eq!(sent.status, 200, "{}", sent.body);
+        assert_eq!(sent.body["sent"], 1);
+    }
+    let secret = "AKIA1234567890TEST00";
+    let blocked = primary.post(&send_path, command(target, secret));
+    assert!(blocked.status >= 400, "{}", blocked.body);
+    assert!(!blocked.body.to_string().contains(secret));
+    let db = server.open_db();
+    let stored: i64 = db
+        .query_row(
+            "SELECT count(*) FROM messages WHERE body LIKE '%' || ?1 || '%'",
+            [secret],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 0);
+    let fanouts: i64 = db
+        .query_row(
+            "SELECT count(*) FROM fleet_operator_send_receipts",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fanouts, 3);
+    let search = format!("{path}/search?query=milestone");
+    let hits = primary.get(&search);
+    assert_eq!(hits.status, 200, "{}", hits.body);
+    assert!(
+        hits.body
+            .to_string()
+            .contains("Operator fixture checkpoint")
+    );
+    assert_eq!(other.get(&search).status, 404);
+    fleet(json!({
+        "action":"register","project":"cockpit","role":"lead","harness":"claude",
+        "repo":"fixture-coordinator","worktree_path":"/fixture/lead","branch":"main",
+        "resume_command":"postquay run claude",
+    }));
+    fleet(json!({"action":"mobility","project":"cockpit","operation":{
+        "kind":"configure","role":"lead","deputies":["build"],"heartbeat_seconds":120,
+    }}));
+    let promote = format!("{path}/promote");
+    assert_eq!(
+        primary
+            .post(&promote, json!({"role":"build","expected_revision":1}))
+            .status,
+        409
+    );
+    db.execute(
+        "UPDATE role_leases SET last_heartbeat_utc = '2000-01-01T00:00:00Z' WHERE role_name = 'lead'",
+        [],
+    ).unwrap();
+    fleet(json!({"action":"view","project":"cockpit"}));
+    let offline = primary.get(path).body;
+    assert_eq!(offline["coordinator"]["status"], "offline", "{offline}");
+    assert_eq!(offline["deputies"], json!(["build"]));
+    let revision = offline["coordinator"]["coordinator_revision"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        primary
+            .post(
+                &promote,
+                json!({"role":"build","expected_revision":revision - 1})
+            )
+            .status,
+        409
+    );
+    let promoted = primary.post(
+        &promote,
+        json!({"role":"build","expected_revision":revision}),
+    );
+    assert_eq!(promoted.status, 200, "{}", promoted.body);
+    assert_eq!(promoted.body["role"], "build");
+    assert_eq!(promoted.body["coordinator_revision"], revision + 1);
+}

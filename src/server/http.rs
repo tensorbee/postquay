@@ -66,6 +66,7 @@ pub enum Handler {
     WebLink,
     Fleet,
     ContentPolicy,
+    GithubWebhook,
     Refresh,
     Logout,
     Session,
@@ -197,6 +198,12 @@ pub const ROUTES: &[RouteSpec] = &[
         path: "/v1/content-policy",
         auth: AuthClass::Tenant,
         handler: Handler::ContentPolicy,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/integrations/github/{source}",
+        auth: AuthClass::PreAuth,
+        handler: Handler::GithubWebhook,
     },
     RouteSpec {
         method: Method::POST,
@@ -778,6 +785,7 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::InviteView) => post(invite_view),
         (Method::POST, Handler::WebLink) => post(web_link),
         (Method::POST, Handler::Fleet) => post(crate::server::fleet::command),
+        (Method::POST, Handler::GithubWebhook) => post(crate::server::github_bridge::webhook),
         (Method::POST, Handler::ContentPolicy) => post(crate::server::content_policy::command),
         (Method::POST, Handler::Refresh) => post(refresh),
         (Method::POST, Handler::Logout) => post(logout),
@@ -1513,12 +1521,15 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 82);
+        assert_eq!(ROUTES.len(), 83);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
-                "/v1/auth/exchange" | "/v1/auth/invite" | "/v1/auth/refresh"
-                | "/v1/auth/logout" => {
+                "/v1/auth/exchange"
+                | "/v1/auth/invite"
+                | "/v1/auth/refresh"
+                | "/v1/auth/logout"
+                | "/v1/integrations/github/{source}" => {
                     assert_eq!(route.auth, AuthClass::PreAuth, "{}", route.path)
                 }
                 "/v1/session"

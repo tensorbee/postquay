@@ -1,5 +1,8 @@
 //! JSON routes for the web application.
 
+use crate::server::action_approvals::{self, Decision};
+use crate::server::{fleet_audit, fleet_cockpit};
+
 use super::passkeys::{self, Site};
 use super::passwords::{self, Saved};
 use super::sessions::{self, ChallengePurpose, NewSession, Registrant, WebSession};
@@ -118,6 +121,19 @@ pub fn session_routes() -> Router<AppState> {
             "/web/api/channels/{channel_id}/messages/{message_id}/attachments/{attachment_index}",
             get(routes::uploads::download_attachment),
         )
+        .route(
+            "/web/api/action-approvals/{approval_id}",
+            get(action_approval).post(decide_action),
+        )
+        .route(
+            "/web/api/action-approvals/{approval_id}/start",
+            post(start_action_approval),
+        )
+        .route("/web/api/fleet", get(fleet_projects))
+        .route("/web/api/fleet/{project}", get(fleet_project))
+        .route("/web/api/fleet/{project}/search", get(fleet_search))
+        .route("/web/api/fleet/{project}/promote", post(fleet_promote))
+        .route("/web/api/fleet/{project}/send", post(fleet_send))
         .route("/web/api/approvals", get(list_approvals))
         .route(
             "/web/api/approvals/{approval_id}",
@@ -1603,6 +1619,270 @@ async fn approve(
             sessions::approve(connection, &session, &approval_id, &assertion, &site, now)
         },
         |view| json_reply(approval_json(&view, &asked)),
+    )
+    .await)
+}
+
+async fn fleet_projects(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Reply {
+    let projects = runtime(&state)?
+        .read(move |connection| fleet_cockpit::projects(connection, &context))
+        .await?;
+    Ok(json_reply(projects))
+}
+
+async fn fleet_project(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(project): Path<String>,
+) -> Reply {
+    let now = state.clock().now();
+    let view = runtime(&state)?
+        .read(move |connection| {
+            crate::server::fleet::cockpit_snapshot(connection, &context, &project, now)
+        })
+        .await?;
+    Ok(json_reply(view))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FleetSearch {
+    query: String,
+    limit: Option<usize>,
+}
+
+async fn fleet_search(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(project): Path<String>,
+    Query(query): Query<FleetSearch>,
+) -> Reply {
+    let answer = runtime(&state)?
+        .read(move |connection| {
+            fleet_audit::read(
+                connection,
+                &context,
+                fleet_audit::Request::Search {
+                    query: query.query,
+                    project: Some(project),
+                    limit: query.limit,
+                },
+            )
+        })
+        .await?;
+    Ok(json_reply(answer))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FleetPromotion {
+    role: String,
+    expected_revision: i64,
+}
+
+async fn fleet_promote(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(project): Path<String>,
+    body: Option<Json<FleetPromotion>>,
+) -> Reply {
+    let promotion = body.ok_or(AuthError::InvalidPayload)?.0;
+    let restore = state.restore_epoch;
+    Ok(write(
+        &state,
+        move |connection, now| {
+            crate::server::fleet::promote_deputy(
+                connection,
+                &context,
+                &project,
+                promotion.role,
+                promotion.expected_revision,
+                now,
+                restore,
+            )
+        },
+        json_reply,
+    )
+    .await)
+}
+
+async fn fleet_send(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(project): Path<String>,
+    body: Option<Json<fleet_cockpit::Send>>,
+) -> Reply {
+    let request = body.ok_or(AuthError::InvalidPayload)?.0;
+    let hints = state.stream();
+    let org = context.org.org_id.clone();
+    Ok(write(
+        &state,
+        move |connection, now| fleet_cockpit::send(connection, &context, &project, request, now),
+        move |value| {
+            if value["replayed"] == false
+                && let (Some(channel), Some(seq), Some(generation)) = (
+                    value["channel_id"].as_str(),
+                    value["seq"].as_i64(),
+                    value["generation"].as_i64(),
+                )
+            {
+                hints.publish_hint(&org, channel, seq, generation);
+            }
+            json_reply(value)
+        },
+    )
+    .await)
+}
+
+async fn action_approval(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Reply {
+    let now = state.clock().now();
+    let result = runtime(&state)?
+        .read(move |connection| {
+            let request = action_approvals::required(connection, &id)?;
+            action_approvals::authorize(
+                connection,
+                &request,
+                &context.org.org_id,
+                &context.account_id,
+            )?;
+            action_approvals::view(connection, &request, now)
+        })
+        .await?;
+    Ok(json_reply(result))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActionChoice {
+    decision: Decision,
+}
+
+async fn start_action_approval(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<String>,
+    body: Option<Json<ActionChoice>>,
+) -> Reply {
+    let choice = body.ok_or(AuthError::InvalidPayload)?.0;
+    let site = site(&state).await?;
+    Ok(write(
+        &state,
+        move |connection, now| {
+            let request = action_approvals::required(connection, &id)?;
+            action_approvals::authorize(
+                connection,
+                &request,
+                &context.org.org_id,
+                &context.account_id,
+            )?;
+            action_approvals::open_channel(connection, &request)?;
+            request.ensure_pending_time(now)?;
+            sessions::new_challenge(
+                connection,
+                ChallengePurpose::Approve,
+                Some(&context.account_id),
+                Some(&request.challenge_subject(choice.decision)),
+                now,
+            )
+        },
+        |challenge| json_reply(json!({"challenge":challenge,"site":site.id})),
+    )
+    .await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActionAnswer {
+    decision: Decision,
+    proof: Approval,
+}
+
+async fn decide_action(
+    State(state): State<AppState>,
+    Extension(session): Extension<WebSession>,
+    Path(id): Path<String>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Option<Json<ActionAnswer>>,
+) -> Reply {
+    let guard = Guard::check(&state, &extensions, &headers)?;
+    let context = session.context.clone();
+    let runtime = runtime(&state)?;
+    let directory = runtime
+        .database
+        .parent()
+        .ok_or(AuthError::Internal)?
+        .to_path_buf();
+    let request_id = id.clone();
+    let checked_context = context.clone();
+    runtime
+        .read(move |connection| {
+            let request = action_approvals::required(connection, &request_id)?;
+            action_approvals::authorize(
+                connection,
+                &request,
+                &checked_context.org.org_id,
+                &checked_context.account_id,
+            )
+        })
+        .await?;
+    let answer = body.ok_or(AuthError::InvalidPayload)?.0;
+    let proof = match answer.proof {
+        Approval::Password { password } => {
+            let checked = check_own_password(&state, &guard, &context, password).await?;
+            Ok(checked)
+        }
+        Approval::Passkey(proof) => {
+            let site = site(&state).await?;
+            let assertion = passkeys::read_assertion(&proof, &site)?;
+            Err((assertion, site))
+        }
+    };
+    Ok(write(
+        &state,
+        move |connection, now| {
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|_| AuthError::Internal)?;
+            let request = action_approvals::required(&tx, &id)?;
+            action_approvals::authorize(&tx, &request, &context.org.org_id, &context.account_id)?;
+            let method = match proof {
+                Ok(checked) => {
+                    sessions::verify_approval_password(&tx, &session, &checked, now)?;
+                    action_approvals::Method::Password
+                }
+                Err((assertion, site)) => {
+                    sessions::verify_approval_passkey(
+                        &tx,
+                        &session,
+                        &request.challenge_subject(answer.decision),
+                        &assertion,
+                        &site,
+                        now,
+                    )?;
+                    action_approvals::Method::Passkey
+                }
+            };
+            let result = action_approvals::decide(
+                &tx,
+                &request,
+                &context.account_id,
+                answer.decision,
+                method,
+                &directory,
+                now,
+            )?;
+            tx.commit().map_err(|_| AuthError::Internal)?;
+            Ok(result)
+        },
+        json_reply,
     )
     .await)
 }

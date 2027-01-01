@@ -9,6 +9,8 @@
 //! arrive in later stories; no TLS is claimed here.
 
 pub mod account_leave;
+pub(crate) mod action_approvals;
+mod action_signer;
 pub mod agents;
 pub mod approvals;
 pub mod auth;
@@ -25,7 +27,9 @@ pub mod error;
 pub mod events;
 mod fleet;
 pub(crate) mod fleet_audit;
+mod fleet_cockpit;
 pub mod fs;
+mod github_bridge;
 pub mod http;
 pub(crate) mod init;
 pub mod invitations;
@@ -204,6 +208,7 @@ impl Drop for DownloadGuard {
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) restore_epoch: uuid::Uuid,
+    github_bridge: Arc<[Arc<github_bridge::Source>]>,
     inner: Arc<StateInner>,
 }
 
@@ -241,6 +246,7 @@ impl AppState {
     pub fn new(listen: SocketAddr, schema_version: i64, clock: Arc<dyn Clock>) -> Self {
         Self {
             restore_epoch: uuid::Uuid::nil(),
+            github_bridge: Arc::from([]),
             inner: Arc::new(StateInner {
                 readiness: AtomicU8::new(Readiness::Starting as u8),
                 writer_up: Arc::new(AtomicBool::new(false)),
@@ -647,6 +653,9 @@ async fn serve_async(
     };
     let mut state = AppState::new(listen, schema_version, clock.clone());
     state.restore_epoch = restore_epoch;
+    state.github_bridge = github_bridge::load(&config.github_bridge)
+        .map_err(|error| ServeError::runtime(error.code(), error.description()))?
+        .into();
     state.set_disk_refuse_percent(config.disk_refuse_percent);
     let writer = db::Writer::start(
         connection,
@@ -670,6 +679,9 @@ async fn serve_async(
     // Work that goes on without a request. Each step can be repeated after an
     // interruption, so a stop does not wait for it.
     let mut background = tokio::task::JoinSet::new();
+    for source in state.github_bridge.iter().cloned() {
+        background.spawn(github_bridge::worker(state.clone(), source));
+    }
     // Resume every non-completed purge job before readiness. The worker lists
     // jobs on a read connection and never blocks startup on a draining wait.
     {

@@ -379,7 +379,7 @@ fn select(
 
 /// Whether this hash is still the saved one, inside the caller's transaction.
 /// It may have been replaced while the slow check ran.
-pub(super) fn is_current(connection: &Connection, saved: &Saved) -> Result<bool, AuthError> {
+pub(crate) fn is_current(connection: &Connection, saved: &Saved) -> Result<bool, AuthError> {
     connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM passwords

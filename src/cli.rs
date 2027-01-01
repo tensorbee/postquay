@@ -6567,6 +6567,8 @@ Run a server for your team:
                                 Stop a script key now.
   postquay server approve LINK_OR_ID
                                 Approve a deletion someone asked for.
+  postquay server approve ID --operator NAME [--reject] [--password-stdin]
+                                Decide an action request with password reauthentication.
                                 Every server command takes --config PATH,
                                 --organisation NAME and --json. Only approve
                                 has no --organisation: the approval knows it.

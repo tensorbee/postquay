@@ -144,7 +144,7 @@ impl AgentTool {
                 json!(["action", "label"]),
             ),
             Self::ApprovalRequest => (
-                "Request a human decision when the connected server supports action approvals.",
+                "Request a scoped human decision for an action and artifact digest.",
                 json!({"operation_id":{"type":"string","format":"uuid"},"action_class":{"type":"string"},
                        "target":{"type":"string"},"scope":{"type":"string"},"digest":{"type":"string"},
                        "reason":{"type":"string"}}),

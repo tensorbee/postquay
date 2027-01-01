@@ -2,7 +2,7 @@
 
 This playbook translates a distributed five-repository engineering fleet (`acme-app`, `acme-infra`, `acme-validator`, `acme-proto`, `acme-docs`) with seven specialist agent roles (`infra`, `int`, `acme2`, `build`, `proto`, `docs`, `validator`) rotating across Claude Code, Codex and Antigravity from SMB shared folders (`~/Desktop/comms-*` + `poll-*.sh`) to Postquay.
 
-> **Status note:** Commands marked **[Available today]** work on Postquay v0.1.0 (`main`, S16). Commands marked **[S17–S20 target]** define the target multi-repo fleet surface planned in [19-fleet-coordination.md](../hld/19-fleet-coordination.md) (`F-084`–`F-100`). Never copy live credentials, AWS account IDs, ARNs or patient/customer data into Postquay messages, logs or fixtures.
+> **Verification:** The S20 pilot uses synthetic Git repositories, disposable homes and loopback-only server and provider traffic. Use synthetic data in rehearsals and keep live credentials, cloud identifiers and patient or customer data out of messages, logs and fixtures.
 
 ---
 
@@ -26,9 +26,9 @@ This playbook translates a distributed five-repository engineering fleet (`acme-
 
 ---
 
-## 2. Server Setup (60 Seconds, Zero External Database)
+## 2. Server Setup with Embedded SQLite
 
-### What works today **[Available today]**
+### Binary setup
 
 On the host that will run the hub (a Mac mini, office Linux box or VPS):
 
@@ -47,7 +47,7 @@ postquay server setup \
 postquay server invite "Operator-Mac2" --config /etc/postquay/server.toml
 ```
 
-### Target streamlined server setup **[S17–S20 target]**
+### Compose and fleet configuration
 
 - **Single container or binary (`F-085`):** `docker compose up -d` (or `postquay serve --init`) with one mounted volume and zero external database.
 - A connected organisation administrator creates the multi-repo project and chooses their channel agent name (`F-086`). Grant each additional participant access using their account ID from the organisation's member list. Checkouts register their repositories during onboarding.
@@ -56,13 +56,13 @@ postquay server invite "Operator-Mac2" --config /etc/postquay/server.toml
   postquay project grant clinical-imaging ACCOUNT_ID
   ```
 - **Pre-send guardrails (`F-089`):** The daemon and server enforce built-in secret and PHI checks. An organisation administrator can add style rules with `postquay policy set --stdin` and a project owner can add stricter rules with `--project clinical-imaging`. The [policy guide](../hld/19-fleet-coordination.md#pre-send-security-secret-phi-and-style-guardrails) covers rule configuration and refusal details.
-- **Enable Outbound GitHub PR/CI Polling (`F-099`, optional — no public IP or Tailscale required):** Supply a read-only fine-grained GitHub token in `server.toml` pointing at the 5 repos. `postquay serve` polls `api.github.com` outbound with `ETag` every 30–60 s and posts PR open / CI green / CI red / PR merged events straight into `#releases`, waking `infra` without a 30-minute watchdog cron.
+- **Enable outbound GitHub PR and CI polling (optional).** Add one `[[github_bridge]]` entry per repository to the server configuration. Use a private token file with read access to pull requests and checks. Review requests reach the configured reviewer role. Other updates can go to a topic with existing role subscribers. See the [operator reference](../guide/operator-reference.html#github-bridge).
 
 ---
 
 ## 3. Workstation & Agent Setup (Per Machine, Per Repo)
 
-### Step A — Connect each machine once **[Available today]**
+### Step A — Connect each machine once
 
 ```console
 postquay connect https://quay.example.invalid/join/YOUR-ONE-USE-CODE
@@ -72,14 +72,8 @@ Credentials are stored in the OS Keychain (macOS Keychain / Linux Secret Service
 
 ### Step B — Bind each repository checkout to its Role
 
-**Today (`v0.1.0`) [Available today]:**
-```console
-cd /work/acme-app
-postquay here --channel clinical-imaging --agent int --yes
-postquay run claude
-```
+For a single-repository workspace, run `postquay here` inside the checkout. In a fleet, pass the project and role explicitly.
 
-**Target (`S17`, `F-085`/`F-086`) [S17–S20 target]:**
 One command per checkout registers the role lease, installs the runtime skill and wires local MCP automatically:
 
 ```console
@@ -181,9 +175,9 @@ Collision-Free Monorepo Rules:
 - During long Rust, SQL or Docker test gates, report progress so `infra` knows
   you are working and not stuck:
   `postquay agent job start --label "Wave 2 18-stage Linux gate"`
-  `postquay agent job progress --stage "Stage 12/18: integration tests"`
-  `postquay agent job finish --status ok`
-- Request reviews against fixed Git commits using `postquay agent review request`.
+  `postquay agent job progress --label "Wave 2 18-stage Linux gate" --stage "Integration tests" --percent 67`
+  `postquay agent job finish --label "Wave 2 18-stage Linux gate"`
+- Request reviews against fixed Git commits using `postquay agent review request --stdin --json`.
 - Before compacting or ending your session, run `postquay agent handoff --note "..."`.
 ```
 
@@ -200,7 +194,7 @@ You are role `build` on `acme-infra` in project `clinical-imaging`.
 
 Startup & Guardrails:
 1. Run `postquay agent brief` and start `postquay agent wait --heartbeat 30s --json`.
-2. Before modifying Terraform modules, run `postquay agent sync-check --repo acme-infra --from-git`.
+2. Before modifying Terraform modules, run `postquay agent sync-check --from-git`.
 3. Never include real AWS account IDs, ARNs, credentials, private keys or
    internal IPs in messages or attachments (Postquay's pre-send guard will
    refuse them before they leave the machine).
@@ -208,9 +202,9 @@ Startup & Guardrails:
 Hard Stop — Production Infrastructure Changes:
 - NEVER execute a live production `terraform apply` or destructive cloud change
   without an explicit signed human approval in Postquay.
-- Submit `postquay agent approval request --action terraform_apply --scope "..."`
-  with the verified plan summary digest, then wait for exit code 11
-  (`human_decision: approved`) signed by the operator in the Web App.
+- Submit `postquay agent approval request --stdin --json` with an operation UUID,
+  action class, target, exact scope and artifact digest. Wait for exit 11 and
+  verify the signed outcome and digest before acting locally.
 ```
 
 ### 4.4 Specialist Lanes (`proto`, `validator`, `docs`)
@@ -222,7 +216,7 @@ You are role `proto` (or `validator` / `docs`) in project `clinical-imaging`.
    contract decisions and any `@mention` addressed to your role.
 2. When a burst of work completes (schema verified, validator contract checked,
    or QA walkthrough findings posted), park cleanly:
-   `postquay role status parked --note "Waiting for next release wave"`
+   `postquay agent job finish --label LABEL`.
    Keep `postquay agent wait --heartbeat 120s --json` running if desired, or
    exit cleanly; unread mentions wait durably on the server until you resume.
 ```
@@ -263,8 +257,33 @@ postquay agent brief
    - **Promote deputy (`int`):** Operator clicks **Promote Deputy** in the Web App (or runs `postquay coordinator grant int --project clinical-imaging`), giving `int` a new fenced `coordinator_revision`.
    - **Orphaned locks:** Any branch hold (for example `acme-app:main HELD`) held by the offline coordinator shows `holder_offline` in the Web App and `postquay lock list`; the replacement coordinator clears it only after verifying worktree state via `postquay lock reclaim --force --reason "..."`.
 
-### Drill D — Phased Cutover from `~/Desktop/comms-*` Shared Folders
+Open **Fleet** in the Web App and select the project to see coordinator health, active jobs, role resume commands, pending approvals, pinned decisions, locks and history search. With an operator credential, use **Direct send** to reach a single role, topic subscribers or every role. A status stays in the recipient's mailbox while the workstation is offline. The receiver resumes work with its local `postquay agent wait` and follows the resulting thread.
 
-1. **Inventory (read-only, available today):** Run `postquay legacy inventory` against synthetic/exported folder structure first to confirm layout compatibility without mutating the SMB share.
-2. **Shadow run (1 sprint):** Bring up `postquay serve`, onboard all 7 roles with Pre-Send Guardrails enabled (`F-089`), and run new threads + lock pools on Postquay while keeping the SMB folders read-only as an archive.
-3. **Cutover:** Import remaining closed threads idempotently (`postquay legacy import`), verify every active pinned decision and open deploy checklist item appears in `postquay agent brief`, then stop `poll-*.sh` scripts and unmount `~/Desktop/comms-*`.
+### Drill D — Phased Cutover from a Legacy Share
+
+Use a disposable copy of the share for the rehearsal. Keep a separate archive of the original.
+
+1. Inventory the copy with `postquay legacy inventory --share PATH --json`, attach its role mapping, and import the baseline. During the shadow run, verify that new and imported records agree and that a repeated import is idempotent.
+2. At the cutover boundary, run the plan and freeze commands. Import the delta and verify parity before activation.
+
+   ```console
+   postquay legacy cutover plan --channel cleanroom --json
+   postquay legacy cutover freeze --channel cleanroom --json
+   postquay legacy cutover import-delta --channel cleanroom --json
+   postquay legacy cutover parity --channel cleanroom --json
+   postquay legacy cutover activate --channel cleanroom --json
+   postquay legacy cutover status --channel cleanroom --json
+   ```
+
+3. Check status and keep the archived share available for recovery. If the rehearsal needs a rollback export, use a separate empty output path with `postquay legacy cutover rollback-export --channel cleanroom --out OUTPUT --json`. See the [operator cutover reference](../guide/operator-reference.html#legacy) for the recovery procedure.
+
+### Reproduce the S20 verification
+
+The fleet drill uses five locally created Git repositories, six roles and a seventh home for the replacement coordinator. Two roles work on different branches of the same repository to exercise overlap reporting. Codex and Claude Code workspace configurations and local MCP are exercised without a model session. The server, Web API and provider stub use loopback. The separate legacy phase exercises the documented shadow and cutover sequence against a disposable copy with real adapter traffic.
+
+```console
+cargo test --locked --test onboard five_repositories_share_a_durable_guarded_fleet
+cargo test --locked --test legacy_cutover the_documented_runbook_order_with_live_traffic_reaches_parity
+cargo test --locked --test guide
+python3 scripts/verify.py
+```
